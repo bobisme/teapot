@@ -12,7 +12,10 @@
 //!   JSON keys and `--fields` spell them, lined up like the rows; `--no-header`
 //!   leaves it out, and an empty table has none. A streamed table's header
 //!   comes before its first record.
-//! - One object is one `key  value` line per field, `id` first.
+//! - One object is one `key  value` line per field, `id` first. A command
+//!   that opts in (`CommandSpec::omit_empty`) leaves out the fields that hold
+//!   nothing (null, empty) unless `--fields` names them; a nested fact
+//!   (`health.gate.pass`) is left out under `--fields health`.
 //! - A scalar is printed alone; `null` and missing cells are `-`.
 //! - A cell that is a list or an object is plain text, never JSON: list items
 //!   joined by `; `, object fields as `key=value` joined by `, `, a list or
@@ -405,7 +408,7 @@ fn blocks(
 
 /// Breaks `text` at spaces into lines of at most `width` characters; a word
 /// longer than that is cut.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
     for mut word in text.split(' ') {
@@ -521,6 +524,11 @@ fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
             facts.push((key.clone(), raw));
         }
     }
+    if style.omit_empty {
+        facts.retain(|(key, value)| {
+            !holds_nothing(value) || (style.fields_given && style.fields.contains(key))
+        });
+    }
     let width = facts
         .iter()
         .map(|(k, _)| k.chars().count())
@@ -546,6 +554,18 @@ fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
         let value = cell(raw, style);
         let pad = width - key.chars().count() + 2;
         let _ = writeln!(out, "{key}{}{value}", " ".repeat(pad));
+    }
+}
+
+/// A value a record with `omit_empty` leaves out: null, or an empty string,
+/// list or object.
+fn holds_nothing(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(members) => members.is_empty(),
+        Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
@@ -588,6 +608,8 @@ mod tests {
             header: true,
             bool_words: &[],
             rows_field: None,
+            omit_empty: false,
+            fields_given: false,
             facts: false,
         }
     }
@@ -772,6 +794,35 @@ mod tests {
         );
         // Not opted in: the object is one line, as before.
         assert!(envelope(&e, &style(Format::Text)).contains("health   flows=(error=0, total=3)"));
+    }
+
+    /// bn-2ru6: a command that opts in leaves out fields that hold nothing;
+    /// zero and false are information and stay.
+    #[test]
+    fn omit_empty_leaves_out_fields_that_hold_nothing() {
+        let e = env(
+            json!({"job": 4, "macro": null, "with": [], "summary": "", "session": {},
+                   "once": false, "units": 0, "health": {"pass": {}, "flows": 2}}),
+            vec![],
+        );
+        let omit = Style {
+            omit_empty: true,
+            facts: true,
+            ..style(Format::Text)
+        };
+        assert_eq!(
+            envelope(&e, &omit),
+            "health.flows  2\njob           4\nonce          false\nunits         0\n"
+        );
+        // A field `--fields` names is shown even when empty.
+        let named = Style {
+            fields: vec!["macro".into(), "health".into()],
+            fields_given: true,
+            ..omit
+        };
+        assert_eq!(envelope(&e, &named), "macro         -\nhealth.flows  2\n");
+        // Not opted in: every field, empty ones as `-`.
+        assert!(envelope(&e, &style(Format::Text)).contains("macro    -\n"));
     }
 
     #[test]

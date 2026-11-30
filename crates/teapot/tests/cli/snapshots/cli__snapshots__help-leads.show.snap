@@ -30,7 +30,20 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows the lead with this id: rule, state, rank and weight, the endpoint, the insertion point (its id and name, never a value), how many times it was raised, the rule's detail, the flows it was raised on as ids (`teapot flows show <id>` reads one), its follow-up command and, for a dismissed lead, the dismissals that cover it. Text is a page of at most 80 columns; --json has every field. The store holds text the engine redacted when the lead was raised; free text and JSON are masked again at print time. `--values` prints the stored text without that second mask: it is destructive level 2 (off a terminal it needs `--yes`) and recorded in the audit log without any value. An unknown id is an error with `teapot leads list` as the fix. Read-only; works with or without a running engine.
+Shows the lead with this id: rule, state, rank and weight, the endpoint, the
+insertion point (its id and name, never a value), how many times it was raised,
+the rule's detail, the flows it was raised on as ids (`teapot flows show <id>`
+reads one), its follow-up command and, for a dismissed lead, the dismissals that
+cover it.
+
+Text is a page of at most 80 columns; --json has every field. The store holds
+text the engine redacted when the lead was raised; free text and JSON are masked
+again at print time.
+
+`--values` prints the stored text without that second mask: it is destructive
+level 2 (off a terminal it needs `--yes`) and recorded in the audit log without
+any value. An unknown id is an error with `teapot leads list` as the fix.
+Read-only; works with or without a running engine.
 
 Examples:
   # Read a lead

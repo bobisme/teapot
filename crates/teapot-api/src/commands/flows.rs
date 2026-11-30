@@ -86,7 +86,8 @@ const fn default_list_limit() -> u32 {
 pub struct FlowsListArgs {
     /// Filter terms (`host:api.example.com status:5xx`); every term must
     /// match. No filter lists every flow. The grammar is in this command's
-    /// help.
+    /// help. The words after the command, or `--filter`, as `sitemap show`
+    /// takes them.
     #[serde(default)]
     pub filter: Vec<String>,
     /// What to order by: `id`, `time`, `size` or `status` (flows in flight last).
@@ -109,11 +110,15 @@ pub struct FlowsListArgs {
     /// row's fields.
     #[serde(default)]
     pub fields: Vec<String>,
-    /// Internal bounded lookup of current rows for these IDs.
+    /// The TUI's own lookup of the current rows of these flow IDs; not part
+    /// of the command line or the published schema.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-teapot-internal" = true))]
     pub ids: Vec<u64>,
-    /// Internal request for a writer-ordered attach fence.
+    /// The TUI's own attach fence; not part of the command line or the
+    /// published schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-teapot-internal" = true))]
     pub fence: Option<String>,
 }
 
@@ -372,7 +377,7 @@ impl Command for FlowsList {
              changes later.",
         )
         .args(&[
-            ArgHint::positional("filter").value_name("FILTER"),
+            ArgHint::positional("filter").value_name("FILTER").also_flag(),
             ArgHint::flag("limit").short('n'),
             ArgHint::flag("after").value_name("CURSOR"),
         ])
@@ -828,13 +833,15 @@ pub struct FlowsTailArgs {
     /// `gap` items).
     #[serde(default)]
     pub intercept: bool,
-    /// Internal TUI subscription: send a ready barrier and current-row changes.
+    /// The TUI's own subscription: a ready barrier and current-row changes;
+    /// not part of the command line or the published schema.
     #[serde(default)]
+    #[schemars(extend("x-teapot-internal" = true))]
     pub watch_changes: bool,
-    /// Socket-only opt-in to `changes` items when `watch_changes` is true.
-    /// Omit it or set it to false to keep receiving single `change` items.
+    /// With `watch_changes`, `changes` items instead of single `change`
+    /// items; not part of the command line or the published schema.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[schemars(extend("x-teapot-socket-only" = true))]
+    #[schemars(extend("x-teapot-internal" = true))]
     pub batch_changes: bool,
 }
 

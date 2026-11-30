@@ -30,7 +30,19 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Opens the fixed or dismissed finding (id or fingerprint) again, with your reason: a retest closed it wrongly, the fix did not hold, or the dismissal was a mistake. A dismissal belongs to the one finding (there is no wider scope for findings: `leads dismiss` has scopes, findings do not), so this clears it and its reason; the earlier reason stays in the finding's note. The reason is kept in the note, which `findings show` prints, and in the audit log. Reopening an open finding changes nothing and says `already open`. It never asks for a confirmation and sends nothing. With no engine running the command takes the project lock; with one it writes through the engine's store writer, and the findings count in the header follows.
+Opens the fixed or dismissed finding (id or fingerprint) again, with your
+reason: a retest closed it wrongly, the fix did not hold, or the dismissal was a
+mistake.
+
+A dismissal belongs to the one finding (there is no wider scope for findings:
+`leads dismiss` has scopes, findings do not), so this clears it and its reason;
+the earlier reason stays in the finding's note. The reason is kept in the note,
+which `findings show` prints, and in the audit log.
+
+Reopening an open finding changes nothing and says `already open`. It never asks
+for a confirmation and sends nothing. With no engine running the command takes
+the project lock; with one it writes through the engine's store writer, and the
+findings count in the header follows.
 
 Examples:
   # Open a finding again

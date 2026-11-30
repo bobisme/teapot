@@ -29,7 +29,18 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows one macro: the steps in order with method and URL, which steps change state on the target, what each step extracts from its response and substitutes into its request, the references it uses by name (`{{csrf}}`, `{{session.cookie.sid}}`, `{{secret:alice.password}}`), and whether it is verified. A macro that changed since it was verified is `unverified`, and the reason says so. Nothing shown is a credential value: macros hold references only, and a file with a literal value is refused. A file that cannot be read is an error with the reason, line and column, and the fix. Read-only; works with or without a running engine.
+Shows one macro: the steps in order with method and URL, which steps change
+state on the target, what each step extracts from its response and substitutes
+into its request, the references it uses by name (`{{csrf}}`,
+`{{session.cookie.sid}}`, `{{secret:alice.password}}`), and whether it is
+verified.
+
+A macro that changed since it was verified is `unverified`, and the reason says
+so. Nothing shown is a credential value: macros hold references only, and a file
+with a literal value is refused. A file that cannot be read is an error with the
+reason, line and column, and the fix.
+
+Read-only; works with or without a running engine.
 
 Examples:
   # Read a macro

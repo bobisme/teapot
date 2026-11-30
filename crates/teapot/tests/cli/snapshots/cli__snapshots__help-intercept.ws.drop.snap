@@ -29,7 +29,8 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Drops the paused data message without writing it to its peer. Needs a running engine and is recorded in the audit log.
+Drops the paused data message without writing it to its peer. Needs a running
+engine and is recorded in the audit log.
 
 Examples:
   # Drop a paused WebSocket message

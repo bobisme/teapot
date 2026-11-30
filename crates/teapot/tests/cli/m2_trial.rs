@@ -623,7 +623,8 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     for field in ["spent=1", "ledger=2", "in_hand=1", "left=19", "total=20"] {
         assert!(line.contains(field), "{field}: {line}");
     }
-    let (exit, status, err) = w.text(&["proxy", "status"]);
+    // bn-2ru6: text is a summary; `--fields health` is every counter.
+    let (exit, status, err) = w.text(&["proxy", "status", "--fields", "health"]);
     assert_eq!(exit, 0, "{err}");
     for (field, value) in [("spent", "1"), ("ledger", "2"), ("in_hand", "1")] {
         let key = format!("health.requests.{field}");
@@ -859,7 +860,11 @@ fn the_help_explains_block_debits_and_unused_units() {
             .output()
             .expect("teapot runs");
         assert_eq!(code(&out), 0, "{}", stderr(&out));
+        // bn-2ru6: help prose is wrapped; read it as one run of words.
         stdout(&out)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     };
     for args in [["pass", "show"], ["proxy", "status"], ["flows", "replay"]] {
         let output = help(&args);

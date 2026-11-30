@@ -26,7 +26,8 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lists WebSocket intercept rules in config order. Payload literals are operator configuration, not captured peer data. Read-only and works offline.
+Lists WebSocket intercept rules in config order. Payload literals are operator
+configuration, not captured peer data. Read-only and works offline.
 
 Examples:
   # List rules

@@ -286,6 +286,9 @@ fn build(segment: &'static str, node: &Node<'_>) -> Command {
                 cmd = cmd.trailing_var_arg(true);
             }
             cmd = cmd.arg(clap_arg(arg));
+            if arg.also_flag {
+                cmd = cmd.arg(also_flag_arg(arg));
+            }
         }
     } else {
         let verbs: Vec<&str> = node
@@ -312,8 +315,8 @@ fn command_help(info: &CommandInfo) -> String {
     let spec = info.spec();
     let mut out = String::new();
     if !spec.about.is_empty() {
-        out.push_str(spec.about);
-        out.push_str("\n\n");
+        out.push_str(&prose(spec.about));
+        out.push('\n');
     }
     out.push_str("Examples:\n");
     push_examples(&mut out, spec.examples);
@@ -340,6 +343,168 @@ fn command_help(info: &CommandInfo) -> String {
     out.push('\n');
     out.push_str(EXIT_CODES);
     out
+}
+
+/// The column help prose is wrapped to.
+const PROSE_WIDTH: usize = 80;
+/// bn-2ru6: a paragraph of help prose longer than this is split at sentence
+/// ends into paragraphs of about [`PARAGRAPH_TARGET`] characters.
+const PARAGRAPH_MAX: usize = 400;
+/// The length a split paragraph grows to before the next one starts.
+const PARAGRAPH_TARGET: usize = 320;
+
+/// bn-2ru6: a command's longer description laid out for `--help`: each
+/// paragraph that is one long line is split into short paragraphs at
+/// sentence ends and wrapped to [`PROSE_WIDTH`]; a paragraph already laid
+/// out on several lines (a list) keeps its lines, each wrapped under its own
+/// indent. Words are never cut, so a long command or URL stays whole. Every
+/// line ends with a newline; paragraphs are separated by a blank line.
+fn prose(about: &str) -> String {
+    let mut paragraphs: Vec<String> = Vec::new();
+    for paragraph in about.split("\n\n").map(str::trim_end) {
+        if paragraph.trim().is_empty() {
+            continue;
+        }
+        if paragraph.contains('\n') {
+            let mut lines = String::new();
+            for line in paragraph.lines() {
+                let indent = line.len() - line.trim_start().len();
+                let bullet = line.trim_start().starts_with("- ");
+                let hang = if bullet { indent + 2 } else { indent };
+                // A long line of prose (not a list item) is split like a
+                // paragraph of its own.
+                let pieces = if bullet || indent > 0 {
+                    vec![line.trim_start().to_owned()]
+                } else {
+                    sentence_groups(line)
+                };
+                for (n, piece) in pieces.iter().enumerate() {
+                    if n > 0 {
+                        lines.push('\n');
+                    }
+                    for (i, wrapped) in wrap_words(piece, PROSE_WIDTH - indent).iter().enumerate() {
+                        let pad = if i == 0 { indent } else { hang };
+                        lines.push_str(&" ".repeat(pad));
+                        lines.push_str(wrapped);
+                        lines.push('\n');
+                    }
+                }
+            }
+            paragraphs.push(lines);
+            continue;
+        }
+        for chunk in sentence_groups(paragraph) {
+            let mut lines = String::new();
+            for line in wrap_words(&chunk, PROSE_WIDTH) {
+                lines.push_str(&line);
+                lines.push('\n');
+            }
+            paragraphs.push(lines);
+        }
+    }
+    paragraphs.join("\n")
+}
+
+/// `paragraph` as one piece when it is short, else its sentences grouped
+/// into pieces of about [`PARAGRAPH_TARGET`] characters.
+fn sentence_groups(paragraph: &str) -> Vec<String> {
+    if paragraph.chars().count() <= PARAGRAPH_MAX {
+        return vec![paragraph.to_owned()];
+    }
+    let mut groups: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for sentence in sentences(paragraph) {
+        if !current.is_empty()
+            && current.chars().count() + 1 + sentence.chars().count() > PARAGRAPH_TARGET
+        {
+            groups.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(sentence);
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
+/// The sentences of `text`: split after `.`, `?` or `!` followed by a space
+/// and a capital letter, a digit, a backtick or `--`, outside parentheses and
+/// code spans, and not after an abbreviation such as `e.g.`.
+fn sentences(text: &str) -> Vec<&str> {
+    const ABBREVIATIONS: &[&str] = &["e.g.", "i.e.", "etc.", "vs.", "cf."];
+    let bytes = text.as_bytes();
+    let (mut depth, mut code, mut start) = (0_usize, false, 0);
+    let mut out = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'`' => code = !code,
+            b'(' if !code => depth += 1,
+            b')' if !code => depth = depth.saturating_sub(1),
+            b'.' | b'?' | b'!' if !code && depth == 0 => {
+                let rest = &text[i + 1..];
+                let Some(next) = rest.strip_prefix(' ') else {
+                    continue;
+                };
+                let starts = next
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '`')
+                    || next.starts_with("--");
+                let word = text[start..=i].rsplit(' ').next().unwrap_or_default();
+                if starts && !ABBREVIATIONS.contains(&word) {
+                    out.push(text[start..=i].trim());
+                    start = i + 2;
+                }
+            }
+            _ => {}
+        }
+    }
+    if start < text.len() {
+        out.push(text[start..].trim());
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// `text` broken at spaces into lines of at most `width` characters; a word
+/// longer than that is a line of its own, whole. A code span (`` `a  b` ``)
+/// is one word, so it is never broken.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut words: Vec<&str> = Vec::new();
+    let (mut start, mut code) = (0, false);
+    for (i, c) in text.char_indices() {
+        match c {
+            '`' => code = !code,
+            ' ' if !code => {
+                if i > start {
+                    words.push(&text[start..i]);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < text.len() {
+        words.push(&text[start..]);
+    }
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in words {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 /// The help's line on what the command changes and whether it needs an
@@ -442,6 +607,22 @@ fn clap_arg(spec: &ArgSpec) -> Arg {
     }
 }
 
+/// bn-2nvu: the flag form of a positional argument declared `also_flag`
+/// (`--filter <FILTER>`). clap only checks the line; the shared grammar adds
+/// both forms' values to the one argument.
+fn also_flag_arg(spec: &ArgSpec) -> Arg {
+    Arg::new(format!("{}--flag", spec.name))
+        .long(spec.long.clone())
+        .value_name(spec.value_name.clone())
+        .help(format!(
+            "The same as the {} words; may be given more than once.",
+            spec.value_name
+        ))
+        .value_hint(value_hint(spec.hint))
+        .action(ArgAction::Append)
+        .num_args(1)
+}
+
 const fn value_hint(hint: ValueHint) -> clap::ValueHint {
     match hint {
         ValueHint::FilePath => clap::ValueHint::FilePath,
@@ -471,17 +652,35 @@ pub fn usage_error(err: &clap::Error, catalog: &Catalog, words: &[String]) -> Co
         .lines()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("invalid command line");
-    let mut message = if kind == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
-        "a command is needed here".to_owned()
-    } else {
-        first.strip_prefix("error: ").unwrap_or(first).to_owned()
-    };
     let suggested = |ctx: ContextKind| match err.get(ctx) {
         Some(ContextValue::String(s)) => vec![s.clone()],
         Some(ContextValue::Strings(v)) => v.clone(),
         _ => Vec::new(),
     };
     let path = known_path(catalog, words);
+    // bn-2vt5: the arguments left out, as clap shows them (`<KEY>`,
+    // `--name <NAME>`) and by name.
+    let left_out = if kind == ErrorKind::MissingRequiredArgument {
+        suggested(ContextKind::InvalidArg)
+    } else {
+        Vec::new()
+    };
+    let missing: Vec<String> = left_out
+        .iter()
+        .map(|shown| missing_name(catalog.get(&path.join(".")), shown))
+        .collect();
+    let mut message = if kind == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        "a command is needed here".to_owned()
+    } else if !left_out.is_empty() {
+        let noun = if left_out.len() == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
+        format!("missing required {noun} {}", left_out.join(", "))
+    } else {
+        first.strip_prefix("error: ").unwrap_or(first).to_owned()
+    };
     let mut args = suggested(ContextKind::SuggestedArg);
     if args.is_empty()
         && kind == ErrorKind::UnknownArgument
@@ -510,7 +709,39 @@ pub fn usage_error(err: &clap::Error, catalog: &Catalog, words: &[String]) -> Co
         },
         |f| format!("{f} --help"),
     );
-    CommandError::usage(reason, message).with_fix(fix)
+    CommandError::usage(reason, message)
+        .with_missing(missing)
+        .with_fix(fix)
+}
+
+/// The name (as `teapot schema` gives it) of the argument clap shows as
+/// `shown` in a missing-argument error: `<KEY>` or `<FLOW>...` for a
+/// positional, `--name <NAME>` for a flag. `shown` without its marks when
+/// no argument matches.
+fn missing_name(info: Option<&CommandInfo>, shown: &str) -> String {
+    let found = info.and_then(|info| {
+        let flag = shown
+            .strip_prefix("--")
+            .map(|f| f.split([' ', '=']).next().unwrap_or(f));
+        let value_name = shown
+            .trim_end_matches("...")
+            .trim_start_matches(['<', '['])
+            .trim_end_matches(['>', ']']);
+        info.cli_args().find(|a| {
+            flag.map_or_else(
+                || a.position.is_some() && a.value_name == value_name,
+                |long| a.position.is_none() && a.long == long,
+            )
+        })
+    });
+    found.map_or_else(
+        || {
+            shown
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_owned()
+        },
+        |a| a.name.clone(),
+    )
 }
 
 /// The flag of the command at `path` (or a global flag) nearest to `bad`.
@@ -539,9 +770,13 @@ pub fn compact_globals(catalog: &Catalog, words: &[String], help: String) -> Str
     let end = help[start..]
         .find("\n\n")
         .map_or(help.len(), |at| start + at);
+    let line = "Global options: --project, --format/--json, --fields, --no-header, --raw, \
+                --quiet and --no-color apply; the engine flags (--pass, --enforce, \
+                --lock-policy), --yes and --dry-run do not (see `teapot --help`).";
     format!(
-        "{}Global options: --project, --format/--json, --fields, --no-header, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).{}",
+        "{}{}{}",
         &help[..start],
+        wrap_words(line, PROSE_WIDTH).join("\n"),
         &help[end..]
     )
 }
@@ -598,6 +833,63 @@ mod tests {
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    /// bn-2ru6: a long description is short paragraphs of wrapped lines;
+    /// code spans, parentheses and abbreviations do not end a sentence, and
+    /// a long word is never cut.
+    #[test]
+    fn help_prose_is_short_wrapped_paragraphs() {
+        let long = "First sentence about `a. B` and (one. Two) things. ".repeat(12)
+            + "Then e.g. This stays. A https://example.com/a/very/long/path/that/is/longer/than/the/width/of/a/line/of/help/prose word.";
+        let out = prose(&long);
+        assert!(
+            out.lines()
+                .all(|l| l.chars().count() <= PROSE_WIDTH || !l.contains(' ')),
+            "{out}"
+        );
+        let paragraphs: Vec<&str> = out.split("\n\n").collect();
+        assert!(paragraphs.len() > 1, "{out}");
+        assert!(
+            paragraphs
+                .iter()
+                .all(|p| p.chars().count() <= PARAGRAPH_MAX),
+            "{out}"
+        );
+        assert!(
+            out.contains("`a. B`") && out.contains("(one. Two)"),
+            "{out}"
+        );
+        assert!(out.contains("e.g. This stays."), "{out}");
+        assert!(out.contains("https://example.com/a/very/long/path/that/is/longer/than/the/width/of/a/line/of/help/prose"));
+        // A short paragraph and a laid-out list keep their shape.
+        assert_eq!(
+            prose("Short.\n\nItems:\n- one\n- two"),
+            "Short.\n\nItems:\n- one\n- two\n"
+        );
+    }
+
+    /// bn-2ru6: no command's description is one long paragraph any more
+    /// (a list aside), and no line of it is wider than [`PROSE_WIDTH`].
+    #[test]
+    fn every_command_help_prose_is_short_paragraphs() {
+        let c = catalog();
+        let mut long = Vec::new();
+        for (info, _) in c.grammar.entries() {
+            let help = prose(info.spec().about);
+            for paragraph in help.split("\n\n") {
+                // A list may run long; its items are short.
+                let list = paragraph.lines().any(|l| l.starts_with("- "));
+                if !list && paragraph.lines().count() > 12 {
+                    long.push(format!("{}:\n{paragraph}", info.name()));
+                }
+            }
+        }
+        assert!(
+            long.is_empty(),
+            "paragraphs over 12 lines:\n{}",
+            long.join("\n\n")
+        );
     }
 
     #[test]

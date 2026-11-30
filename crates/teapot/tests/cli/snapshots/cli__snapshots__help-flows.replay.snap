@@ -63,7 +63,96 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Sends a flow's request again, as it was or edited, and records the answer as a new flow whose parent is the original; the result ends with the diff summary against it and `Next: teapot flows diff`. Edits: --set LOCATION:PATH=VALUE (json:, json+:, json-:, form:, query:, cookie:, path:, method:, header:, and form-:, query-:, cookie-: to remove), --header 'Name: value' ('Name:' removes), --body TEXT|@FILE|-, applied --body first, then each --set, then each --header; a coded body is decoded to be edited and sent uncompressed, and Content-Length is corrected. --request FILE|- sends a whole edited request. Parsed replay serializes the head and trims spaces and tabs from the edges of field values. --as-sent sends the stored upstream bytes (or the received bytes if unavailable) when they can be reconstructed exactly. It refuses clearance-bound flows. --raw-file FILE sends a file's bytes directly. Parsed replay uses the recorded flow protocol. A whole-request edit uses its request line's version. `--http1` and `--http2` override either choice. Raw bytes are HTTP/1 and cannot be combined with `--http2`. --times N sends N copies one after another, with every unit reserved first. --follow N follows redirects, each hop checked. Every request goes through the stop, the window, scope, the pass and the requests ceiling before anything is dialled: a refusal exits 4 with its reason and the command that fixes it (`teapot scope add HOST` for an empty or narrower scope). A refused request costs no units. The engine draws request units from hallpass in blocks, so a ledger debit can cover later requests too. A clean stop records units still in hand for the next engine of this project on the same pass. A crash or kill -9 can lose unrecorded units, which then count as spent. See `teapot pass show` for the ledger debit and the units left. Once bytes are written, an answer that never came completely exits 2 (outcome-unknown) and a send a stop cut exits 4, both naming the new flows. A --times batch or a --follow chain a stop ended exits 4 with the stop's reason, also when the stop fell between two requests; the message says how many were sent and names the flows. A later copy or hop refused for another reason (ceiling, scope) stays exit 0 with a warning. It returns once the new flows are committed. A flow whose request body was only partly captured (truncated, interrupted, or an incomplete import) is refused rather than sent as another request. Once a byte is written a lost answer is never resent: the flow is tagged outcome-unknown. --dry-run prints the request, the scope verdict (`would_refuse`, with the `scope add` fix) and the units needed against units left, and sends and counts nothing (the pass is checked when it is sent: teapot pass check). The global --raw prints the output unescaped. --session NAME sends it as that session: its cookies, and its headers only to the origins it names. `--session anon` sends it with NO credentials: Cookie, Authorization and every extra header name any session declares are removed (use it to test unauthenticated access). `--session none` sends the flow as recorded, with no session. Without --session the project default (`teapot sessions use`) applies, and a default replaces the flow's own Cookie header; PASS --session EXPLICITLY, so the result does not depend on what the project default is. The result names the session used and where the choice came from (`session.source`: flag, default, none), and the names of headers the session's origin rule kept off (`withheld`; never a value). A paused session exits 4 (session-paused), an unknown one exits 1 (no-such-session). With --macro, the session is the one that sends the steps; a macro may name only that session's secrets. --macro NAME --step N replays step N of a macro instead of a flow (no FLOW): steps 1 to N-1 run fresh in one job of kind replay-macro through the session sender, their variables go into step N, then --set, --header and --body apply to that request (an edit wins over the macro's substitution for the location it names, and the result lists the substitutions an edit replaced), and it is sent as the same session. One unit per step sent, N for the call; --dry-run lists the steps, which change state and the units, and sends nothing. An earlier step that fails (extract-missing, outcome-unknown, blocked, a refusal) stops the call before step N is sent. A {{secret:...}} or {{session.header...}} of step N goes only to the session's origins (session-origin otherwise), an edit cannot move the step to another scheme, host or port, and a macro may name only the session it runs as. The steps are real actions: with --macro the call is level 2 (off a terminal it needs --yes), --dry-run level 1. --as-sent, --raw-file, --request, --times and --follow do not apply to a macro step. The result names the steps and the variables set (names and lengths), never a value. Needs a running engine.
+Sends a flow's request again, as it was or edited, and records the answer as a
+new flow whose parent is the original; the result ends with the diff summary
+against it and `Next: teapot flows diff`.
+
+Edits: --set LOCATION:PATH=VALUE (json:, json+:, json-:, form:, query:, cookie:,
+path:, method:, header:, and form-:, query-:, cookie-: to remove), --header
+'Name: value' ('Name:' removes), --body TEXT|@FILE|-, applied --body first, then
+each --set, then each --header; a coded body is decoded to be edited and sent
+uncompressed, and Content-Length is corrected.
+
+--request FILE|- sends a whole edited request. Parsed replay serializes the head
+and trims spaces and tabs from the edges of field values. --as-sent sends the
+stored upstream bytes (or the received bytes if unavailable) when they can be
+reconstructed exactly. It refuses clearance-bound flows.
+
+--raw-file FILE sends a file's bytes directly. Parsed replay uses the recorded
+flow protocol. A whole-request edit uses its request line's version. `--http1`
+and `--http2` override either choice. Raw bytes are HTTP/1 and cannot be
+combined with `--http2`.
+
+--times N sends N copies one after another, with every unit reserved first.
+--follow N follows redirects, each hop checked.
+
+Every request goes through the stop, the window, scope, the pass and the
+requests ceiling before anything is dialled: a refusal exits 4 with its reason
+and the command that fixes it (`teapot scope add HOST` for an empty or narrower
+scope). A refused request costs no units.
+
+The engine draws request units from hallpass in blocks, so a ledger debit can
+cover later requests too. A clean stop records units still in hand for the next
+engine of this project on the same pass. A crash or kill -9 can lose unrecorded
+units, which then count as spent.
+
+See `teapot pass show` for the ledger debit and the units left. Once bytes are
+written, an answer that never came completely exits 2 (outcome-unknown) and a
+send a stop cut exits 4, both naming the new flows.
+
+A --times batch or a --follow chain a stop ended exits 4 with the stop's reason,
+also when the stop fell between two requests; the message says how many were
+sent and names the flows. A later copy or hop refused for another reason
+(ceiling, scope) stays exit 0 with a warning.
+
+It returns once the new flows are committed. A flow whose request body was only
+partly captured (truncated, interrupted, or an incomplete import) is refused
+rather than sent as another request. Once a byte is written a lost answer is
+never resent: the flow is tagged outcome-unknown.
+
+--dry-run prints the request, the scope verdict (`would_refuse`, with the
+`scope add` fix) and the units needed against units left, and sends and counts
+nothing (the pass is checked when it is sent: teapot pass check). The global
+--raw prints the output unescaped.
+
+--session NAME sends it as that session: its cookies, and its headers only to
+the origins it names. `--session anon` sends it with NO credentials: Cookie,
+Authorization and every extra header name any session declares are removed (use
+it to test unauthenticated access).
+
+`--session none` sends the flow as recorded, with no session. Without --session
+the project default (`teapot sessions use`) applies, and a default replaces the
+flow's own Cookie header; PASS --session EXPLICITLY, so the result does not
+depend on what the project default is.
+
+The result names the session used and where the choice came from
+(`session.source`: flag, default, none), and the names of headers the session's
+origin rule kept off (`withheld`; never a value). A paused session exits 4
+(session-paused), an unknown one exits 1 (no-such-session).
+
+With --macro, the session is the one that sends the steps; a macro may name only
+that session's secrets.
+
+--macro NAME --step N replays step N of a macro instead of a flow (no FLOW):
+steps 1 to N-1 run fresh in one job of kind replay-macro through the session
+sender, their variables go into step N, then --set, --header and --body apply to
+that request (an edit wins over the macro's substitution for the location it
+names, and the result lists the substitutions an edit replaced), and it is sent
+as the same session.
+
+One unit per step sent, N for the call; --dry-run lists the steps, which change
+state and the units, and sends nothing. An earlier step that fails
+(extract-missing, outcome-unknown, blocked, a refusal) stops the call before
+step N is sent.
+
+A {{secret:...}} or {{session.header...}} of step N goes only to the session's
+origins (session-origin otherwise), an edit cannot move the step to another
+scheme, host or port, and a macro may name only the session it runs as.
+
+The steps are real actions: with --macro the call is level 2 (off a terminal it
+needs --yes), --dry-run level 1. --as-sent, --raw-file, --request, --times and
+--follow do not apply to a macro step. The result names the steps and the
+variables set (names and lengths), never a value. Needs a running engine.
 
 Examples:
   # Send a flow again

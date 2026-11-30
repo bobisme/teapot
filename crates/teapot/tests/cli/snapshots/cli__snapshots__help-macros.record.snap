@@ -33,7 +33,19 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Marks the running engine as recording the macro NAME: do the steps of the action in the browser, then run `teapot macros stop`, which turns the requests made since the mark into the macro file. One recording at a time: a second `record` exits 1 and names the one running. Only the browser's own traffic through the proxy listener is taken (never replays, scripts or jobs), at most 1,000 flows and for one hour after the mark; later flows are left out and `stop` says the recording was cut. The recording lives in the engine: `proxy status --json` shows it as `health.macro_recording`, and it is lost when the engine stops. --session names the session whose secrets will hold the credentials the requests carry (see `macros stop`). Needs a running engine.
+Marks the running engine as recording the macro NAME: do the steps of the action
+in the browser, then run `teapot macros stop`, which turns the requests made
+since the mark into the macro file. One recording at a time: a second `record`
+exits 1 and names the one running.
+
+Only the browser's own traffic through the proxy listener is taken (never
+replays, scripts or jobs), at most 1,000 flows and for one hour after the mark;
+later flows are left out and `stop` says the recording was cut.
+
+The recording lives in the engine: `proxy status --json` shows it as
+`health.macro_recording`, and it is lost when the engine stops. --session names
+the session whose secrets will hold the credentials the requests carry (see
+`macros stop`). Needs a running engine.
 
 Examples:
   # Start recording a checkout

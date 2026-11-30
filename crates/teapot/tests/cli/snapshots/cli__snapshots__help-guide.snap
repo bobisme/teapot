@@ -29,7 +29,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Without a topic, lists the task recipes. With one, prints its steps: each is a command line that works as written, with a comment on when to take it. Every command teapot has is in some recipe. Read-only; reads no project and works with no engine running.
+Without a topic, lists the task recipes. With one, prints its steps: each is a
+command line that works as written, with a comment on when to take it. Every
+command teapot has is in some recipe. Read-only; reads no project and works with
+no engine running.
 
 Examples:
   # The topics

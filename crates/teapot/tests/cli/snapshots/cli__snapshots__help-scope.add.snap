@@ -37,7 +37,19 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Adds an entry to the project's scope, the list of what is interesting and, for traffic teapot originates (replay, send, rules that send), of what it may touch. Empty scope refuses all originated traffic. Adding an entry that is there already changes nothing and exits 0, and the result says so. Written to `[[scope]]` in config.toml atomically; a running engine uses the new scope at once. Scope is not policy: a locked engine accepts it, and the pass still decides what may be sent. --dry-run shows the entry and how many recorded flows it would put in scope. `--from-pass` adds the attached pass's destination names, each shown and added as one host entry; it exits 1 with no pass attached, and scope is never filled without it. Recorded in the audit log.
+Adds an entry to the project's scope, the list of what is interesting and, for
+traffic teapot originates (replay, send, rules that send), of what it may touch.
+Empty scope refuses all originated traffic. Adding an entry that is there
+already changes nothing and exits 0, and the result says so.
+
+Written to `[[scope]]` in config.toml atomically; a running engine uses the new
+scope at once. Scope is not policy: a locked engine accepts it, and the pass
+still decides what may be sent. --dry-run shows the entry and how many recorded
+flows it would put in scope.
+
+`--from-pass` adds the attached pass's destination names, each shown and added
+as one host entry; it exits 1 with no pass attached, and scope is never filled
+without it. Recorded in the audit log.
 
 Examples:
   # One host

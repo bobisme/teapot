@@ -26,7 +26,46 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Prints what `hallpass status` prints (owner, reference, window, destinations, counters) and how teapot applies it: the relay policy, the policy lock, whether playpen enforces the pass (and why not), the last playpen drop list, and who holds names to a rule. When playpen cannot enforce the pass at all (a destination includes a loopback address), that comes first: `enforcement.enforceable` is false with the reasons, and a start with enforcement on is refused (`pass-not-enforceable`, exit 4) until it is given `--no-enforce`. playpen does not enforce a destination's `names`; name rules are teapot's alone. When the pass file was edited so that it would widen what the engine allows, says a newer pass is waiting and what would change at the next start. The engine draws request units from hallpass in blocks. `ledger` is the total debited to the pass, including other projects' debits. Live request accounting uses the ledger tally last seen by the engine. `spent` is `ledger` minus `in_hand` (available in the running engine) and `unused` (units recorded by a previous engine of this project). `left` is what the ceiling still allows, including units in hand and, while stopped, any recoverable unused units. A refused request costs no units. A clean stop records the units in hand for the next engine of this project on the same pass. A crash or kill -9 can lose unrecorded units, which then count as spent. The engine sizes blocks using what it last saw available to draw. A single-unit reservation that needs a draw can draw two units at 20 available. Below 20 it draws at most one. A multi-unit reservation can draw enough to cover what it still needs. To see what one `requests send --ref REF` was charged, use `teapot requests lookup REF` (`accounting`). In upstream mode (`--mode upstream:http://host:port`), `upstream_proxy` says that a proxy is in use, whether the pass permits the proxy's own address (it must, like any destination), and what playpen sees: only the proxy, not where it forwards; teapot still checks every target by name and address and asks the proxy for the checked address. Read-only; works with no engine running.
+Prints what `hallpass status` prints (owner, reference, window, destinations,
+counters) and how teapot applies it: the relay policy, the policy lock, whether
+playpen enforces the pass (and why not), the last playpen drop list, and who
+holds names to a rule.
+
+When playpen cannot enforce the pass at all (a destination includes a loopback
+address), that comes first: `enforcement.enforceable` is false with the reasons,
+and a start with enforcement on is refused (`pass-not-enforceable`, exit 4)
+until it is given `--no-enforce`. playpen does not enforce a destination's
+`names`; name rules are teapot's alone.
+
+When the pass file was edited so that it would widen what the engine allows,
+says a newer pass is waiting and what would change at the next start. The engine
+draws request units from hallpass in blocks. `ledger` is the total debited to
+the pass, including other projects' debits.
+
+Live request accounting uses the ledger tally last seen by the engine. `spent`
+is `ledger` minus `in_hand` (available in the running engine) and `unused`
+(units recorded by a previous engine of this project).
+
+`left` is what the ceiling still allows, including units in hand and, while
+stopped, any recoverable unused units. A refused request costs no units. A clean
+stop records the units in hand for the next engine of this project on the same
+pass. A crash or kill -9 can lose unrecorded units, which then count as spent.
+
+The engine sizes blocks using what it last saw available to draw. A single-unit
+reservation that needs a draw can draw two units at 20 available. Below 20 it
+draws at most one. A multi-unit reservation can draw enough to cover what it
+still needs.
+
+To see what one `requests send --ref REF` was charged, use
+`teapot requests lookup REF` (`accounting`).
+
+In upstream mode (`--mode upstream:http://host:port`), `upstream_proxy` says
+that a proxy is in use, whether the pass permits the proxy's own address (it
+must, like any destination), and what playpen sees: only the proxy, not where it
+forwards; teapot still checks every target by name and address and asks the
+proxy for the checked address.
+
+Read-only; works with no engine running.
 
 Examples:
   # The pass and how it is applied

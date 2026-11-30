@@ -114,7 +114,8 @@ pub struct SitemapShowArgs {
     #[serde(default)]
     pub path: Option<String>,
     /// Only the nodes with a flow that matches this filter (the flow filter
-    /// language; terms are joined with a space and every one must match).
+    /// language; terms are joined with a space and every one must match):
+    /// the words after HOST, or `--filter`.
     /// Each node is looked up with `<filter> shape:<key>`: the number of
     /// nodes checked is bounded and a result cut by it says so.
     #[serde(default)]
@@ -314,8 +315,9 @@ impl Command for SitemapShow {
          shows them); a host never judged is `unknown`. Endpoints that only scan and fuzz \
          requests reached and that got no answer below 400 (probe paths that found \
          nothing) are hidden and counted (`--include-probes` shows them); their flows \
-         are kept. `--filter` keeps the nodes that \
-         have a flow matching a flow filter. A node holds no parameter values; `params \
+         are kept. A flow filter keeps the nodes that \
+         have a flow matching it: the words after HOST, as `flows list` takes them, or \
+         `--filter` (the form to use with no HOST); both forms add terms. A node holds no parameter values; `params \
          list` has those. Hosts, paths and names come from the target and are escaped. \
          With a running engine the answer says how far behind the map is; without one \
          it is read from the store. Read-only.",
@@ -329,7 +331,7 @@ impl Command for SitemapShow {
     .args(&[
         ArgHint::positional("host").value_name("HOST"),
         ArgHint::flag("path").value_name("PATH"),
-        ArgHint::flag("filter").value_name("FILTER"),
+        ArgHint::positional("filter").value_name("FILTER").also_flag(),
         ArgHint::flag("depth").value_name("N"),
         ArgHint::flag("limit").short('n'),
         ArgHint::flag("fold").value_name("N"),
@@ -340,6 +342,7 @@ impl Command for SitemapShow {
         Example::new("One directory, every child", "teapot sitemap show app.example.test --path /api --all"),
         Example::new("As JSON for an agent", "teapot sitemap show --json"),
         Example::new("Only endpoints that returned a server error", "teapot sitemap show --filter status:5xx"),
+        Example::new("One host's endpoints that returned a server error", "teapot sitemap show app.example.test status:5xx"),
         Example::new("Two levels deep", "teapot sitemap show --depth 2"),
     ])
     .workflow(&[

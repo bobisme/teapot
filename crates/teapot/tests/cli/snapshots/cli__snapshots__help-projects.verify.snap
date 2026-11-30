@@ -27,7 +27,11 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Re-hashes every blob and checks the database, the layout and the file modes. Changes nothing and needs no engine. Exits 3 when the project is not clean; exits 2 when it could not be examined at all. With an engine running, a project that is changing can show passing findings: verify a stopped project or a backup for a final answer.
+Re-hashes every blob and checks the database, the layout and the file modes.
+Changes nothing and needs no engine. Exits 3 when the project is not clean;
+exits 2 when it could not be examined at all. With an engine running, a project
+that is changing can show passing findings: verify a stopped project or a backup
+for a final answer.
 
 Examples:
   # Verify this project

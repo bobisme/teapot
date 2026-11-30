@@ -54,7 +54,21 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Creates a session with its cookies, extra headers and secrets, stored in the project database (never in config.toml; the login macro, the logged-out rule and the header names are declared there, with no values). A session's headers and secrets go only to the origins it names (--origin, repeatable: `https://app.example.test`, `https://*.example.test`, `http://127.0.0.1:8080`); with no origin it sends cookies only. A session with a header or secret and no --origin is refused, because those values could never be sent. Cookies need --domain (the host they belong to). A value is a credential: give it as `@FILE` (read the file) or `-` (read standard input) and not on the command line, where the process list and the shell history show it. The audit log records that a value was given, never the value. A session that exists is exit 1.
+Creates a session with its cookies, extra headers and secrets, stored in the
+project database (never in config.toml; the login macro, the logged-out rule and
+the header names are declared there, with no values).
+
+A session's headers and secrets go only to the origins it names (--origin,
+repeatable: `https://app.example.test`, `https://*.example.test`,
+`http://127.0.0.1:8080`); with no origin it sends cookies only. A session with a
+header or secret and no --origin is refused, because those values could never be
+sent.
+
+Cookies need --domain (the host they belong to). A value is a credential: give
+it as `@FILE` (read the file) or `-` (read standard input) and not on the
+command line, where the process list and the shell history show it. The audit
+log records that a value was given, never the value. A session that exists is
+exit 1.
 
 Examples:
   # A session of cookies only, the value read from a file

@@ -213,7 +213,11 @@ fn the_noise_terms_filter_offline() {
 fn help_says_what_noise_is_and_what_it_does_to_old_projects() {
     let (_tmp, root) = project(vec![spec("/")]);
     let out = run_in(&root, &["flows", "list", "--help"]);
-    let text = stdout(&out);
+    // bn-2ru6: help prose is wrapped; read it as one run of words.
+    let text = stdout(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for needle in [
         "noise:none",
         "noise:any",

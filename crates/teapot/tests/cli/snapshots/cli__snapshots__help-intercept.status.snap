@@ -26,7 +26,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows the global intercept switch, how many rules there are and how many can pause something, the paused-flow timeout, and how many flows are paused now (null with no engine running). Read-only.
+Shows the global intercept switch, how many rules there are and how many can
+pause something, the paused-flow timeout, and how many flows are paused now
+(null with no engine running). Read-only.
 
 Examples:
   # The switch and the queue

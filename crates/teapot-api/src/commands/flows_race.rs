@@ -278,6 +278,7 @@ impl Command for FlowsRace {
         "Send copies of a request at the same moment and group the answers",
         "raced",
     )
+    .omit_empty()
     .about(
         "Runs a job (`jobs list`; kind `race`) that tests whether the application handles concurrent identical requests safely. \
          For HTTP/1 it opens one connection for each request first, writes every request except its last byte, and only when all are staged \

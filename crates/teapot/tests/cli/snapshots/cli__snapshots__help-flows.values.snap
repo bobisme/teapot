@@ -14,9 +14,19 @@ Options:
       --prefix <PREFIX>  Only values that start with this (case-insensitive).
   -h, --help             Print help
 
-Global options: --project, --format/--json, --fields, --no-header, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
+Global options: --project, --format/--json, --fields, --no-header, --raw,
+--quiet and --no-color apply; the engine flags (--pass, --enforce,
+--lock-policy), --yes and --dry-run do not (see `teapot --help`).
 
-Lists the distinct values of one field across the project's flows, with the number of flows that have each, most used first. `--prefix` keeps the values that start with it. The list is bounded by `--limit` (default 200, at most 1000); when more exist the reply says so (`truncated`) and shows how to narrow it. The TUI completes `tag:` and `session:` from this command. Names are escaped in text output unless the global --raw is given. Read-only; works with no engine running.
+Lists the distinct values of one field across the project's flows, with the
+number of flows that have each, most used first. `--prefix` keeps the values
+that start with it. The list is bounded by `--limit` (default 200, at most
+1000); when more exist the reply says so (`truncated`) and shows how to narrow
+it.
+
+The TUI completes `tag:` and `session:` from this command. Names are escaped in
+text output unless the global --raw is given. Read-only; works with no engine
+running.
 
 Examples:
   # Every tag in use

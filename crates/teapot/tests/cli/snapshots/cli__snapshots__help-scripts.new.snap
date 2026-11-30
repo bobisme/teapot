@@ -35,7 +35,31 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Writes a template script that passes `scripts check` and explains, in its comments, how it runs. `hook` is a `t.on` script and `command` a `t.command` script (hooks run in the path of live traffic and cannot wait; commands run as jobs and can; keep shared data in `t.store`). `passive-check` is a `t.check.passive` script: it reads flows that went through the proxy and never sends. `active-check` is a `t.check.active` script: a scan calls it for each insertion point and it sends only with `ctx:send`, within the scan's budget and the engagement rules. `lead` is a `t.lead` rule: it suggests a place to look at, which is never a finding until a person promotes it. The file goes to the user's script directory (~/.config/teapot/scripts/), which needs no approval; with `--in-project` it goes to the project's .teapot/scripts/, where it runs only after `scripts trust <name>`, and the output says so. An existing file is never overwritten: pick another name or delete the file. The name is the file stem: 1 to 64 letters, digits, `-` and `_`. The API a script can call is in `teapot guide lua-api`. `scripts check` also warns about `t.http.send` in a passive check and `ctx:send` outside an active one. The result lists the next commands: `scripts check`, `scripts reload`. Works with no engine running; --dry-run shows the path and writes nothing.
+Writes a template script that passes `scripts check` and explains, in its
+comments, how it runs. `hook` is a `t.on` script and `command` a `t.command`
+script (hooks run in the path of live traffic and cannot wait; commands run as
+jobs and can; keep shared data in `t.store`).
+
+`passive-check` is a `t.check.passive` script: it reads flows that went through
+the proxy and never sends. `active-check` is a `t.check.active` script: a scan
+calls it for each insertion point and it sends only with `ctx:send`, within the
+scan's budget and the engagement rules.
+
+`lead` is a `t.lead` rule: it suggests a place to look at, which is never a
+finding until a person promotes it.
+
+The file goes to the user's script directory (~/.config/teapot/scripts/), which
+needs no approval; with `--in-project` it goes to the project's
+.teapot/scripts/, where it runs only after `scripts trust <name>`, and the
+output says so. An existing file is never overwritten: pick another name or
+delete the file.
+
+The name is the file stem: 1 to 64 letters, digits, `-` and `_`. The API a
+script can call is in `teapot guide lua-api`. `scripts check` also warns about
+`t.http.send` in a passive check and `ctx:send` outside an active one. The
+result lists the next commands: `scripts check`, `scripts reload`.
+
+Works with no engine running; --dry-run shows the path and writes nothing.
 
 Examples:
   # A hook script for yourself

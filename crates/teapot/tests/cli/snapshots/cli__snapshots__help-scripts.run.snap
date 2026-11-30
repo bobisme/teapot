@@ -34,7 +34,21 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Runs the file once, as a job in the engine's check state (the one script commands and `lua eval` run in), with `t` available through `require("teapot")` and the arguments as `...`. The job may wait on `t.http.send`, `t.flows` and the like; what it sends is originated traffic and meets the scope, the pass and the ceiling like any other, tagged `script:<name>`. The file's return value is the result; an error in it is an error here with its file and line, and exit 1. A file in the project's scripts directory must be approved first (`scripts trust`); a file outside the script directories must belong to you, and is refused while the policy is locked (the file would run unreviewed). Ctrl-C, or a closed connection, cancels the job. The run is recorded in the audit log. Needs a running engine.
+Runs the file once, as a job in the engine's check state (the one script
+commands and `lua eval` run in), with `t` available through `require("teapot")`
+and the arguments as `...`.
+
+The job may wait on `t.http.send`, `t.flows` and the like; what it sends is
+originated traffic and meets the scope, the pass and the ceiling like any other,
+tagged `script:<name>`. The file's return value is the result; an error in it is
+an error here with its file and line, and exit 1.
+
+A file in the project's scripts directory must be approved first
+(`scripts trust`); a file outside the script directories must belong to you, and
+is refused while the policy is locked (the file would run unreviewed). Ctrl-C,
+or a closed connection, cancels the job. The run is recorded in the audit log.
+
+Needs a running engine.
 
 Examples:
   # Run a file

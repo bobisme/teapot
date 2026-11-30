@@ -26,11 +26,80 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows a short summary at a terminal. Use --json or --format text for the full record. Shows the engine running for the project (instance, starter, listener, control socket, whether it is enforced and its policy locked) and its health. `engine.socks5` is the SOCKS5 URL when the main listener serves it and null otherwise. Health includes connections, flows by outcome, upstream and TLS counters, capture state and the store writer's queue and WAL (`wal_bytes` against `wal_cap_bytes`, which is not a hard bound: a reader that holds an old snapshot keeps the WAL growing until it ends, and then `wal_warning` and the `wal-over-cap` advice say so), the disk budget, the full-text index backlog, the pass state, the policy lock, the `ignore-hosts` pass-through report (hosts switched, findings), the `teapot browser` sessions' own listeners with the browser's own requests they refused, and the process. With no engine running it says so and succeeds; `health` is there whenever `running` is true. `health.requests` (a pass with a `requests` ceiling) shows how the engine draws units from hallpass in blocks. `ledger` is the pass-wide debit total last seen by the engine. `total_at_start` is the starting ceiling, and `total` can fall when the engine observes a lower ceiling during a spend. `in_hand` is drawn or carried units still available to hand out, included in `left` (the units the engine can still hand out or draw). `unused` is units a previous engine recorded that this engine could not take. `spent` is the remaining ledger debit after those two counts are subtracted. A refused request costs no units. `drawn` and `blocks` count this engine's units and block debits. `carried` counts the units it took over from an earlier engine, and `handed` counts units handed to requests, less units returned. A reservation in progress can take units out of `in_hand` before they count as `handed`. A clean stop records the units in hand for the next engine of this project on the same pass. A crash or kill -9 can lose unrecorded units, which then count as spent. `health.gate.refusals` counts every request the gate refused, by code: proxied, replayed, sent and resumed after an intercept edit. `health.scripts` is the Lua hooks' health: `disable_after` (failures in a row that disable a script), `disabled` (how many are), and per script `calls`, `errors`, `limits`, `timeouts`, `busy`, `p95_us` (round trip), `consecutive_failures`, `state` (`running` or `disabled`), the same per hook event, the `last_failure` (hook, kind, line, escaped message) and the `t.log` lines kept and dropped, and while disabled the `reason` (its failures, or the watchdog: it held a Lua thread past its limits and the state was replaced without it); `lua_off` once Lua is off and `host` while a stuck Lua state was replaced or Lua is off. A reload zeroes them and enables every script; once Lua is off only an engine restart turns it on. `health.scripts_following` lists the project scripts a person is having the engine follow (`scripts trust --follow`: it loads each saved change until it stops; empty otherwise), and `scripts list` says `followed` in the `note` of each. `health.script_refusals` counts the scripts' sends the pass or the scope refused since the engine started: `total`, the audit rows written for them (`rows`; the first per script, reason and destination at once, repeats as one counted row a minute), `pending` (counted, not written yet) and `failed_writes`; `scripts list` has the count per script. The text output is one fact per line (`health.flows.total  12`).
+Text and pretty show a short summary. --json has the full record, and
+`--fields engine,health` shows it in text, one fact per line. Shows the engine
+running for the project (instance, starter, listener, control socket, whether it
+is enforced and its policy locked) and its health.
+
+`engine.socks5` is the SOCKS5 URL when the main listener serves it and null
+otherwise.
+
+Health includes connections, flows by outcome, upstream and TLS counters,
+capture state and the store writer's queue and WAL (`wal_bytes` against
+`wal_cap_bytes`, which is not a hard bound: a reader that holds an old snapshot
+keeps the WAL growing until it ends, and then `wal_warning` and the
+`wal-over-cap` advice say so), the disk budget, the full-text index backlog, the
+pass state, the policy lock, the `ignore-hosts` pass-through report (hosts
+switched, findings), the `teapot browser` sessions' own listeners with the
+browser's own requests they refused, and the process.
+
+With no engine running it says so and succeeds; `health` is there whenever
+`running` is true. `health.requests` (a pass with a `requests` ceiling) shows
+how the engine draws units from hallpass in blocks. `ledger` is the pass-wide
+debit total last seen by the engine.
+
+`total_at_start` is the starting ceiling, and `total` can fall when the engine
+observes a lower ceiling during a spend. `in_hand` is drawn or carried units
+still available to hand out, included in `left` (the units the engine can still
+hand out or draw).
+
+`unused` is units a previous engine recorded that this engine could not take.
+`spent` is the remaining ledger debit after those two counts are subtracted. A
+refused request costs no units. `drawn` and `blocks` count this engine's units
+and block debits.
+
+`carried` counts the units it took over from an earlier engine, and `handed`
+counts units handed to requests, less units returned. A reservation in progress
+can take units out of `in_hand` before they count as `handed`. A clean stop
+records the units in hand for the next engine of this project on the same pass.
+
+A crash or kill -9 can lose unrecorded units, which then count as spent.
+`health.gate.refusals` counts every request the gate refused, by code: proxied,
+replayed, sent and resumed after an intercept edit.
+
+`health.scripts` is the Lua hooks' health: `disable_after` (failures in a row
+that disable a script), `disabled` (how many are), and per script `calls`,
+`errors`, `limits`, `timeouts`, `busy`, `p95_us` (round trip),
+`consecutive_failures`, `state` (`running` or `disabled`), the same per hook
+event, the `last_failure` (hook, kind, line, escaped message) and the `t.log`
+lines kept and dropped, and while disabled the `reason` (its failures, or the
+watchdog: it held a Lua thread past its limits and the state was replaced
+without it); `lua_off` once Lua is off and `host` while a stuck Lua state was
+replaced or Lua is off.
+
+A reload zeroes them and enables every script; once Lua is off only an engine
+restart turns it on.
+
+`health.scripts_following` lists the project scripts a person is having the
+engine follow (`scripts trust --follow`: it loads each saved change until it
+stops; empty otherwise), and `scripts list` says `followed` in the `note` of
+each.
+
+`health.script_refusals` counts the scripts' sends the pass or the scope refused
+since the engine started: `total`, the audit rows written for them (`rows`; the
+first per script, reason and destination at once, repeats as one counted row a
+minute), `pending` (counted, not written yet) and `failed_writes`;
+`scripts list` has the count per script.
+
+The full text record (`--fields`) is one fact per line
+(`health.flows.total  12`), without the empty ones.
 
 Examples:
   # Show the engine
   teapot proxy status
+
+  # Every health counter, one per line
+  teapot proxy status --fields health
 
   # Everything, as JSON
   teapot proxy status --json

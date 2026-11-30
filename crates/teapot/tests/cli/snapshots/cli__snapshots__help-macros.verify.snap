@@ -32,7 +32,47 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Runs the macro TWICE, one run after the other, in one job (`jobs list`; kind `macro-verify`), as the session, through the same runner as `macros run`, and compares the runs step by step: a value the file writes out literally that no response of the run held (a recorded token left in place: the server hands out a new one each run, so the macro goes stale); a request value that differs between the runs with nothing in the file that produces it; a step whose response class changed (2xx then 4xx) or whose redirect went elsewhere. A finding names the step, the location, the name and the size of the value, never the value. Without a finding, and with both runs complete, the macro gets its `verified` marker (the digest of what it sends and the time), which `macros list` shows and any later change to the file clears. Every state-changing step is sent twice (a checkout places two orders) and every step costs a unit in each run, so the command is level 2: off a terminal it needs --yes, and its confirmation says how many state-changing steps there are and that the macro "will run 2 times". --dry-run lists them and the units, and sends nothing. A run that stops early (an extract rule that finds nothing, a challenge, a refusal) fails with the runner's reason and exit code; an unknown outcome in the first run (the step was written or may have been emitted by an alternate transport and no complete answer came) stops everything and the second run never starts. --session NAME runs as that session; `--session anon` sends with no credentials; `--session none` sends no session, overriding the project default (`teapot sessions use`), which applies without the flag; a macro that names `{{secret:...}}` or `{{session...}}` needs a real session (`macro-foreign-secret`, exit 4, for a secret; `macro-needs-session`, exit 1, for a session cookie or header). The comparison holds at most 32 MiB of bodies in all (1 MiB each, both runs); once that is spent, later bodies count as cut and the result has an `incomplete` finding (exit 3) saying how many bytes were read and at which step the budget ended, and no marker is written. On success the macro file is rewritten in canonical form (hand formatting and comments are not kept). Exit 0 verified; exit 3 findings. Needs a running engine.
+Runs the macro TWICE, one run after the other, in one job (`jobs list`; kind
+`macro-verify`), as the session, through the same runner as `macros run`, and
+compares the runs step by step: a value the file writes out literally that no
+response of the run held (a recorded token left in place: the server hands out a
+new one each run, so the macro goes stale); a request value that differs between
+the runs with nothing in the file that produces it; a step whose response class
+changed (2xx then 4xx) or whose redirect went elsewhere.
+
+A finding names the step, the location, the name and the size of the value,
+never the value. Without a finding, and with both runs complete, the macro gets
+its `verified` marker (the digest of what it sends and the time), which
+`macros list` shows and any later change to the file clears.
+
+Every state-changing step is sent twice (a checkout places two orders) and every
+step costs a unit in each run, so the command is level 2: off a terminal it
+needs --yes, and its confirmation says how many state-changing steps there are
+and that the macro "will run 2 times".
+
+--dry-run lists them and the units, and sends nothing.
+
+A run that stops early (an extract rule that finds nothing, a challenge, a
+refusal) fails with the runner's reason and exit code; an unknown outcome in the
+first run (the step was written or may have been emitted by an alternate
+transport and no complete answer came) stops everything and the second run never
+starts.
+
+--session NAME runs as that session; `--session anon` sends with no credentials;
+`--session none` sends no session, overriding the project default
+(`teapot sessions use`), which applies without the flag; a macro that names
+`{{secret:...}}` or `{{session...}}` needs a real session
+(`macro-foreign-secret`, exit 4, for a secret; `macro-needs-session`, exit 1,
+for a session cookie or header).
+
+The comparison holds at most 32 MiB of bodies in all (1 MiB each, both runs);
+once that is spent, later bodies count as cut and the result has an `incomplete`
+finding (exit 3) saying how many bytes were read and at which step the budget
+ended, and no marker is written.
+
+On success the macro file is rewritten in canonical form (hand formatting and
+comments are not kept). Exit 0 verified; exit 3 findings. Needs a running
+engine.
 
 Examples:
   # What the two runs would send and cost

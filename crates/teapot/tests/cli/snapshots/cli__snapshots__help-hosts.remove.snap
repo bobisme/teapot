@@ -29,7 +29,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-The name resolves through the system resolver again (under --enforce, not at all). A name that is not pinned is an error that lists the pinned names. A running engine reads pins at start, so restart it to apply.
+The name resolves through the system resolver again (under --enforce, not at
+all). A name that is not pinned is an error that lists the pinned names. A
+running engine reads pins at start, so restart it to apply.
 
 Examples:
   # Unpin a name

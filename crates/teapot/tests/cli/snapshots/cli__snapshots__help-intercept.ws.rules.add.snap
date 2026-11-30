@@ -33,7 +33,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Adds a WebSocket intercept rule. Matching is performed on the upgrade flow, explicit wire direction and data opcode; an optional literal matches only valid UTF-8 text. Control frames never pause. Rules are saved atomically and a running engine uses the next message. Works offline.
+Adds a WebSocket intercept rule. Matching is performed on the upgrade flow,
+explicit wire direction and data opcode; an optional literal matches only valid
+UTF-8 text. Control frames never pause. Rules are saved atomically and a running
+engine uses the next message. Works offline.
 
 Examples:
   # Pause client chat commands

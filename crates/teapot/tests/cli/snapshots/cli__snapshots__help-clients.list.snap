@@ -26,7 +26,11 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Every client holding `clients attach` open, oldest first, with the flow it has selected. `@sel` works in single-flow selectors and comma-separated flow ID lists. With one TUI attached it is that TUI's selection; with several, name one with `--client` (`teapot flows show @sel --client tui-2`). With no engine running the list is empty.
+Every client holding `clients attach` open, oldest first, with the flow it has
+selected. `@sel` works in single-flow selectors and comma-separated flow ID
+lists. With one TUI attached it is that TUI's selection; with several, name one
+with `--client` (`teapot flows show @sel --client tui-2`). With no engine
+running the list is empty.
 
 Examples:
   # Who is attached

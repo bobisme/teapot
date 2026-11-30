@@ -8,11 +8,6 @@ expression: pretty(schema)
       "FlowsTailArgs": {
         "description": "Arguments of `teapot flows tail`.",
         "properties": {
-          "batch_changes": {
-            "description": "Socket-only opt-in to `changes` items when `watch_changes` is true.\nOmit it or set it to false to keep receiving single `change` items.",
-            "type": "boolean",
-            "x-teapot-socket-only": true
-          },
           "fields": {
             "default": [],
             "description": "Columns to show in text (the global `--fields`).",
@@ -56,11 +51,6 @@ expression: pretty(schema)
               "string",
               "null"
             ]
-          },
-          "watch_changes": {
-            "default": false,
-            "description": "Internal TUI subscription: send a ready barrier and current-row changes.",
-            "type": "boolean"
           }
         },
         "type": "object"
@@ -140,6 +130,13 @@ expression: pretty(schema)
           "message": {
             "description": "One line for people.",
             "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "reason": {
             "description": "Stable kebab-case reason.",

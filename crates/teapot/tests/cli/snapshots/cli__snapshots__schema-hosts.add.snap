@@ -104,6 +104,13 @@ expression: pretty(schema)
             "description": "One line for people.",
             "type": "string"
           },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "reason": {
             "description": "Stable kebab-case reason.",
             "type": "string"

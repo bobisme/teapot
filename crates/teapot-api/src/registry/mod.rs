@@ -386,7 +386,15 @@ impl<C: Sync + 'static> Registry<C> {
         let args = check_args(&entry.info, &request.args)?;
         let help = format!("teapot {} --help", entry.info.spec().words());
         let (parsed, declared, effect) = (entry.parse)(args).map_err(|e| {
-            CommandError::usage(reason::INVALID_ARGUMENTS, e.to_string()).with_fix(help.clone())
+            let message = e.to_string();
+            // bn-2vt5: serde names a left-out field as "missing field `key`".
+            let missing: Vec<String> = message
+                .split_once("missing field `")
+                .and_then(|(_, rest)| rest.split_once('`'))
+                .map_or_else(Vec::new, |(name, _)| vec![name.to_owned()]);
+            CommandError::usage(reason::INVALID_ARGUMENTS, message)
+                .with_missing(missing)
+                .with_fix(help.clone())
         })?;
         // bn-29js: a context may lower the level, never raise it.
         let destructive = (entry.level)(ctx, &parsed, declared).min(declared);

@@ -610,17 +610,36 @@ fn start_twice_returns_the_same_engine_and_status_shows_its_health() {
         text.contains(engine["listener"].as_str().expect("listener")),
         "{text}"
     );
-    // bn-32pm: one fact per line, as `pass show`: no `key=value, ...` run.
+    // bn-2ru6: text is a summary that fits a screen, under the JSON paths,
+    // and says where the rest is.
     assert!(
         text.lines()
             .any(|l| l.starts_with("health.capture.state ") && l.trim_end().ends_with("capturing")),
         "{text}"
     );
+    assert!(text.lines().count() <= 24, "{text}");
+    assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
     assert!(
-        text.lines().any(|l| l.starts_with("engine.instance ")),
+        text.contains("teapot proxy status --fields health"),
         "{text}"
     );
-    assert!(!text.lines().any(|l| l.starts_with("health ")), "{text}");
+    // bn-32pm: the full record, one fact per line, as `pass show`: no
+    // `key=value, ...` run; bn-2ru6: without the empty facts.
+    let full = stdout(&world.run(&["proxy", "status", "--fields", "engine,health"]));
+    assert!(
+        full.lines()
+            .any(|l| l.starts_with("health.capture.state ") && l.trim_end().ends_with("capturing")),
+        "{full}"
+    );
+    assert!(
+        full.lines().any(|l| l.starts_with("engine.instance ")),
+        "{full}"
+    );
+    assert!(!full.lines().any(|l| l.starts_with("health ")), "{full}");
+    assert!(
+        !full.lines().any(|l| l.trim_end().ends_with("  -")),
+        "{full}"
+    );
 
     // version: the engine answers and names itself.
     let (exit, version) = world.json(&["version"]);

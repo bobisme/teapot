@@ -75,6 +75,11 @@ pub struct Style {
     /// bn-32pm: nested objects one fact per line
     /// (`CommandSpec::facts_as_lines`).
     pub facts: bool,
+    /// A record leaves out its empty fields (`CommandSpec::omit_empty`),
+    /// except the ones `--fields` names.
+    pub omit_empty: bool,
+    /// `fields` is what `--fields` gave, not the command's default columns.
+    pub fields_given: bool,
 }
 
 /// Writes a finished result.
@@ -125,55 +130,77 @@ pub fn write_result(
     }
 }
 
-/// A concise terminal view of status. The ordinary text and JSON renderings
-/// remain available for the full record.
+/// The width a status summary's lines keep within: a long value is wrapped
+/// onto indented lines under its key.
+const SUMMARY_WIDTH: usize = 80;
+
+/// A concise view of status: a few facts of the full record, each under its
+/// dotted JSON path (`engine.listener`, `progress.endpoints_done`), so a key
+/// names the field `--json` has (bn-3cav: no spaced labels). The ordinary
+/// JSON rendering, and text with `--fields`, remain for the full record.
 #[must_use]
 pub fn status_summary(command: &str, env: &Envelope) -> Option<Envelope> {
-    let fields: &[(&str, &str)] = match command {
-        "proxy.status" => &[
-            ("running", "/running"),
-            ("project", "/project"),
-            ("listener", "/engine/listener"),
-            ("pid", "/engine/pid"),
-            ("mode", "/engine/mode"),
-            ("enforced", "/engine/enforced"),
-            ("policy locked", "/engine/policy_locked"),
-            ("capture", "/health/capture/state"),
-            ("pass", "/health/gate/state"),
-            ("flows completed", "/health/counters/flows/completed"),
-            ("paused messages", "/health/paused_ws_messages"),
-            ("active jobs", "/health/pending/active_jobs"),
-            ("capture warning", "/health/capture/warning"),
-            ("health unavailable", "/health/unavailable"),
-        ],
-        "scan.start" | "scan.status" => &[
-            ("job", "/job"),
-            ("state", "/state"),
-            ("stage", "/stage"),
-            ("reason", "/reason"),
-            ("requests sent", "/sent"),
-            ("requests refused", "/refused_total"),
-            ("request errors", "/errors"),
-            ("endpoints finished", "/progress/endpoints_done"),
-            ("endpoints planned", "/plan/endpoints"),
-            ("estimated requests", "/plan/requests/at_most"),
-            ("maximum units", "/plan/units"),
-            ("units left", "/plan/units_left"),
-            ("work recorded", "/progress/work_ran"),
-            ("probe requests recorded", "/probe/requests"),
-            ("findings recorded", "/findings/reported"),
-        ],
-        _ => return None,
-    };
+    let fields = summary_fields(command)?;
     let mut value: serde_json::Map<String, Value> = fields
         .iter()
-        .filter_map(|(label, path)| {
+        .filter_map(|path| {
             env.value
-                .pointer(path)
+                .pointer(&format!("/{}", path.replace('.', "/")))
                 .filter(|value| !value.is_null() && !value.is_array() && !value.is_object())
-                .map(|value| ((*label).to_owned(), value.clone()))
+                .map(|value| ((*path).to_owned(), wrapped(path, value)))
         })
         .collect();
+    summary_rest(command, env, &mut value)
+}
+
+/// The dotted JSON paths a command's summary shows, in no order (the text
+/// renderer sorts them); `None` for a command without a summary.
+fn summary_fields(command: &str) -> Option<&'static [&'static str]> {
+    Some(match command {
+        "proxy.status" => &[
+            "running",
+            "project",
+            "engine.listener",
+            "engine.pid",
+            "engine.mode",
+            "engine.enforced",
+            "engine.policy_locked",
+            "health.capture.state",
+            "health.gate.state",
+            "health.counters.flows.completed",
+            "health.paused_ws_messages",
+            "health.pending.active_jobs",
+            "health.capture.warning",
+            "health.unavailable",
+        ],
+        "scan.start" | "scan.status" => &[
+            "job",
+            "state",
+            "stage",
+            "reason",
+            "sent",
+            "refused_total",
+            "errors",
+            "progress.endpoints_done",
+            "plan.endpoints",
+            "plan.requests.at_most",
+            "plan.units",
+            "plan.units_left",
+            "progress.work_ran",
+            "probe.requests",
+            "findings.reported",
+        ],
+        _ => return None,
+    })
+}
+
+/// The rest of [`status_summary`]: the check errors, the notes and the
+/// envelope.
+fn summary_rest(
+    command: &str,
+    env: &Envelope,
+    value: &mut serde_json::Map<String, Value>,
+) -> Option<Envelope> {
     if let Some(details) = env.value.get("check_error_details")
         && let Ok(errors) = serde_json::from_value::<Vec<teapot_api::commands::scan::ScanCheckError>>(
             details.clone(),
@@ -190,14 +217,14 @@ pub fn status_summary(command: &str, env: &Envelope) -> Option<Envelope> {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        value.insert("check errors".to_owned(), Value::String(details));
+        value.insert("check_error_details".to_owned(), Value::String(details));
     }
     if value.is_empty() {
         return None;
     }
     let mut summary = Envelope {
         key: env.key.clone(),
-        value: Value::Object(value),
+        value: Value::Object(std::mem::take(value)),
         advice: env.advice.clone(),
         exit: env.exit,
     };
@@ -209,7 +236,29 @@ pub fn status_summary(command: &str, env: &Envelope) -> Option<Envelope> {
             "Requests sent is a live total. Work and probe counts are recorded as endpoints finish.",
         ));
     }
+    if command == "proxy.status" && env.value.get("health").is_some() {
+        summary.advice.push(teapot_api::registry::Advice::new(
+            teapot_api::registry::AdviceLevel::Info,
+            "full-status",
+            "the full record: teapot proxy status --fields health (or --json)",
+        ));
+    }
     Some(summary)
+}
+
+/// `value` as a summary shows it: a string too long for one line under
+/// `key` is broken at spaces into lines, which the text renderer prints
+/// indented under the key.
+fn wrapped(key: &str, value: &Value) -> Value {
+    let Value::String(s) = value else {
+        return value.clone();
+    };
+    // The longest key of a summary is about 32 columns, then two spaces.
+    let room = SUMMARY_WIDTH.saturating_sub(key.chars().count().max(32) + 2);
+    if s.chars().count() <= room || s.contains('\n') {
+        return value.clone();
+    }
+    Value::String(text::wrap(s, SUMMARY_WIDTH - 2).join("\n"))
 }
 
 /// Writes the result of a command that makes a document (`flows export`'s
@@ -377,6 +426,8 @@ mod tests {
             header: true,
             bool_words: &[],
             rows_field: None,
+            omit_empty: false,
+            fields_given: false,
             facts: false,
         }
     }
@@ -393,11 +444,28 @@ mod tests {
             exit: Exit::Success,
         };
         let summary = status_summary("scan.status", &env).expect("summary");
-        assert_eq!(summary.value["requests sent"], 42);
-        assert_eq!(summary.value["work recorded"], 0);
+        assert_eq!(summary.value["sent"], 42);
+        assert_eq!(summary.value["progress.work_ran"], 0);
         assert!(summary.value.get("plan").is_none());
         assert!(summary.advice[0].message.contains("as endpoints finish"));
         assert!(env.value["plan"].is_object());
+    }
+
+    /// bn-3cav: a summary's keys are the dotted `snake_case` JSON paths of
+    /// the record, never words with spaces.
+    #[test]
+    fn summary_keys_are_json_paths() {
+        for command in ["proxy.status", "scan.start", "scan.status"] {
+            for key in summary_fields(command).expect("a summary") {
+                assert!(
+                    key.bytes().all(|b| b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || b == b'_'
+                        || b == b'.'),
+                    "{command}: {key}"
+                );
+            }
+        }
     }
 
     #[test]

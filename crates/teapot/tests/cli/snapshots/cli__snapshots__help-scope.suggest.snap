@@ -27,7 +27,19 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lists origins you may want in scope, best first: the origin of the first page you navigated to, then every host by how many requests that are not noise went to it, then the hostnames the attached pass names (marked `pass`). Each row carries the exact `teapot scope add` command that adds it, and the separate command that also covers its subdomains. Telemetry, browser and static-asset hosts are left out: the noise class stored with each flow decides. A host the pass cannot cover is listed with the reason and with no add command. This only reads: a suggestion is never scope, and a send to a host that is suggested but not added is refused exactly as before. Read-only; works from the stored flows with no engine running; entries the scope covers already are not offered again.
+Lists origins you may want in scope, best first: the origin of the first page
+you navigated to, then every host by how many requests that are not noise went
+to it, then the hostnames the attached pass names (marked `pass`).
+
+Each row carries the exact `teapot scope add` command that adds it, and the
+separate command that also covers its subdomains. Telemetry, browser and
+static-asset hosts are left out: the noise class stored with each flow decides.
+A host the pass cannot cover is listed with the reason and with no add command.
+
+This only reads: a suggestion is never scope, and a send to a host that is
+suggested but not added is refused exactly as before. Read-only; works from the
+stored flows with no engine running; entries the scope covers already are not
+offered again.
 
 Examples:
   # What to put in scope

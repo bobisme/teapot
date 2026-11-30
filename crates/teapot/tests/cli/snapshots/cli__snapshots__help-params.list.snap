@@ -35,7 +35,26 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lists the parameters the proxy and the crawler saw (query, form, JSON, multipart, cookie, header and path), one row for each location and name, most carried first: on how many endpoints it appears, how many flows carried it, one example endpoint (`sitemap show` has the rest) and up to five sample values. `--host`, `--location` and `--name` (a part of the name, no case) narrow the list; `--limit` and `--offset` page it, and a `more` line says how. Values of cookies, `Authorization` and other credentials, sensitive names and secret formats are masked (`••••(32)`, or `[REDACTED]` as the store keeps them): the output is often pasted into agent transcripts. `--values` shows them, from the first flow that carried the parameter: it is destructive level 2 (off a terminal it needs `--yes`), marks the rows `sensitive`, warns, and is recorded in the audit log without any value. Names and values come from the target and are escaped in text output; JSON keeps them as they are. The map is folded behind capture: when it lags, the reply says by how many flows. Read-only; works with or without a running engine.
+Lists the parameters the proxy and the crawler saw (query, form, JSON,
+multipart, cookie, header and path), one row for each location and name, most
+carried first: on how many endpoints it appears, how many flows carried it, one
+example endpoint (`sitemap show` has the rest) and up to five sample values.
+
+`--host`, `--location` and `--name` (a part of the name, no case) narrow the
+list; `--limit` and `--offset` page it, and a `more` line says how.
+
+Values of cookies, `Authorization` and other credentials, sensitive names and
+secret formats are masked (`••••(32)`, or `[REDACTED]` as the store keeps them):
+the output is often pasted into agent transcripts.
+
+`--values` shows them, from the first flow that carried the parameter: it is
+destructive level 2 (off a terminal it needs `--yes`), marks the rows
+`sensitive`, warns, and is recorded in the audit log without any value. Names
+and values come from the target and are escaped in text output; JSON keeps them
+as they are.
+
+The map is folded behind capture: when it lags, the reply says by how many
+flows. Read-only; works with or without a running engine.
 
 Examples:
   # Every parameter seen

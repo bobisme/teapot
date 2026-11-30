@@ -26,7 +26,18 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Each command a loaded script registered with t.command: its name, help, script and line, whether it changes state, its confirmation level and its arguments. Run one as `teapot <its words>` (or its dotted name as one word); `teapot <its words> --help` shows its arguments. Script commands exist only while an engine that loaded the script runs: with no engine this lists nothing. The built-in commands are in `teapot --help` and `teapot schema`; the script commands are not in `teapot schema`, so `--json` here (each with its `args`, level and `mutates`) is where an agent reads their shape. Read-only.
+Each command a loaded script registered with t.command: its name, help, script
+and line, whether it changes state, its confirmation level and its arguments.
+Run one as `teapot <its words>` (or its dotted name as one word);
+`teapot <its words> --help` shows its arguments.
+
+Script commands exist only while an engine that loaded the script runs: with no
+engine this lists nothing. The built-in commands are in `teapot --help` and
+`teapot schema`; the script commands are not in `teapot schema`, so `--json`
+here (each with its `args`, level and `mutates`) is where an agent reads their
+shape.
+
+Read-only.
 
 Examples:
   # The script commands

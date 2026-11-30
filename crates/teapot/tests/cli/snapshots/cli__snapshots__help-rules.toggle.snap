@@ -29,7 +29,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Flips a rule's `enabled` flag in config.toml; a running engine uses the change from the next request. A switched-off rule is kept. Switching a `map-local` rule on does not approve it. Recorded in the audit log.
+Flips a rule's `enabled` flag in config.toml; a running engine uses the change
+from the next request. A switched-off rule is kept. Switching a `map-local` rule
+on does not approve it. Recorded in the audit log.
 
 Examples:
   # By number

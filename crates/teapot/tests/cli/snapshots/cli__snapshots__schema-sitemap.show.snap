@@ -33,7 +33,7 @@ expression: pretty(schema)
           },
           "filter": {
             "default": [],
-            "description": "Only the nodes with a flow that matches this filter (the flow filter\nlanguage; terms are joined with a space and every one must match).\nEach node is looked up with `<filter> shape:<key>`: the number of\nnodes checked is bounded and a result cut by it says so.",
+            "description": "Only the nodes with a flow that matches this filter (the flow filter\nlanguage; terms are joined with a space and every one must match):\nthe words after HOST, or `--filter`.\nEach node is looked up with `<filter> shape:<key>`: the number of\nnodes checked is bounded and a result cut by it says so.",
             "items": {
               "type": "string"
             },
@@ -167,6 +167,13 @@ expression: pretty(schema)
           "message": {
             "description": "One line for people.",
             "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "reason": {
             "description": "Stable kebab-case reason.",

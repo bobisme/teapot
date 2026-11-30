@@ -352,8 +352,10 @@ impl Command for ProxyStatusCommand {
         "Show the running engine and its health counters",
         "proxy",
     )
+    .omit_empty()
     .about(
-        "Shows a short summary at a terminal. Use --json or --format text for the full record. \
+        "Text and pretty show a short summary. --json has the full record, and \
+         `--fields engine,health` shows it in text, one fact per line. \
          Shows the engine running for the project (instance, starter, listener, control socket, \
          whether it is enforced and its policy locked) and its health. `engine.socks5` \
          is the SOCKS5 URL when the main listener serves it and null otherwise. Health includes connections, flows \
@@ -398,12 +400,13 @@ impl Command for ProxyStatusCommand {
          refused since the engine started: `total`, the audit rows written for them \
          (`rows`; the first per script, reason and destination at once, repeats as \
          one counted row a minute), `pending` (counted, not written yet) and \
-         `failed_writes`; `scripts list` has the count per script. The text output is one \
-         fact per line (`health.flows.total  12`).",
+         `failed_writes`; `scripts list` has the count per script. The full text record \
+         (`--fields`) is one fact per line (`health.flows.total  12`), without the empty ones.",
     )
     .facts_as_lines()
     .examples(&[
         Example::new("Show the engine", "teapot proxy status"),
+        Example::new("Every health counter, one per line", "teapot proxy status --fields health"),
         Example::new("Everything, as JSON", "teapot proxy status --json"),
     ])
     .workflow(&[

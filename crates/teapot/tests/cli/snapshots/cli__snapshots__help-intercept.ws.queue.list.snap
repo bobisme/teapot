@@ -26,7 +26,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lists paused WebSocket data messages without payloads or upgrade credentials. With no engine running the queue is empty. Read one explicit message with `queue show`.
+Lists paused WebSocket data messages without payloads or upgrade credentials.
+With no engine running the queue is empty. Read one explicit message with
+`queue show`.
 
 Examples:
   # List paused messages

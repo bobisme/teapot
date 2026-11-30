@@ -24,9 +24,31 @@ Options:
                              global `--raw` turns it off.
   -h, --help                 Print help
 
-Global options: --project, --format/--json, --fields, --no-header, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
+Global options: --project, --format/--json, --fields, --no-header, --raw,
+--quiet and --no-color apply; the engine flags (--pass, --enforce,
+--lock-policy), --yes and --dry-run do not (see `teapot --help`).
 
-Shows a flow's summary, heads and bodies. The summary includes the recorded request's HTTP version and HTTP/2 stream ID when known. Bodies are decoded (gzip, br, zstd, deflate) unless --stored, and cut at --max-body bytes: a cut, capped or interrupted body is never presented as whole (`whole` is false, a warning says why, and `rest` gives the command for more). Binary bodies are described, not printed, unless --binary (base64). `response_representation` says whether the captured response is physical upstream evidence or a parsed/rebuilt logical response whose origin wire form is unavailable. When teapot changed a message before passing it on (an intercept edit, a rule), `request_body` is what the client sent and `request_sent_body` is the captured sent form (`request_sent_representation` says whether it is physical upstream request or only the logical checked request; `response_sent_body`: what the client received), and a note says so; the captured sent heads (`request_sent_head`, `response_sent_head`) are shown when they differ too. Captured data is escaped in text output unless the global --raw is given. Read-only; works with no engine running.
+Shows a flow's summary, heads and bodies. The summary includes the recorded
+request's HTTP version and HTTP/2 stream ID when known.
+
+Bodies are decoded (gzip, br, zstd, deflate) unless --stored, and cut at
+--max-body bytes: a cut, capped or interrupted body is never presented as whole
+(`whole` is false, a warning says why, and `rest` gives the command for more).
+Binary bodies are described, not printed, unless --binary (base64).
+
+`response_representation` says whether the captured response is physical
+upstream evidence or a parsed/rebuilt logical response whose origin wire form is
+unavailable.
+
+When teapot changed a message before passing it on (an intercept edit, a rule),
+`request_body` is what the client sent and `request_sent_body` is the captured
+sent form (`request_sent_representation` says whether it is physical upstream
+request or only the logical checked request; `response_sent_body`: what the
+client received), and a note says so; the captured sent heads
+(`request_sent_head`, `response_sent_head`) are shown when they differ too.
+
+Captured data is escaped in text output unless the global --raw is given.
+Read-only; works with no engine running.
 
 Examples:
   # One flow

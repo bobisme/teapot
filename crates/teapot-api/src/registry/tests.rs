@@ -768,6 +768,23 @@ fn error_envelope_round_trips() {
     let parsed = Envelope::from_value(body).expect("envelope");
     assert_eq!(CommandError::from_envelope(&parsed), Some(error));
     insta::assert_json_snapshot!("error_schema", error_schema());
+    // bn-2vt5: the names of left-out arguments round-trip too.
+    let error = CommandError::usage(reason::INVALID_ARGUMENTS, "missing required argument <KEY>")
+        .with_missing(vec!["key".to_owned()]);
+    let body = error.to_envelope().to_value();
+    assert_eq!(body["error"]["missing"], json!(["key"]));
+    let parsed = Envelope::from_value(body).expect("envelope");
+    assert_eq!(CommandError::from_envelope(&parsed), Some(error));
+}
+
+/// bn-2vt5: a socket call that leaves out a required argument is told
+/// which one, by name.
+#[test]
+fn a_missing_argument_is_named() {
+    let err = invoke(&registry(), &request("sessions.create", json!({}))).expect_err("missing");
+    assert_eq!(err.reason(), reason::INVALID_ARGUMENTS);
+    assert_eq!(err.missing(), ["name"]);
+    assert!(err.message().contains("name"), "{}", err.message());
 }
 
 #[test]

@@ -26,7 +26,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-The project is `--project`, else the nearest .teapot/ above the working directory, else the default scratch project. Reads the database read-only, so it works with an engine running and on a copied project.
+The project is `--project`, else the nearest .teapot/ above the working
+directory, else the default scratch project. Reads the database read-only, so it
+works with an engine running and on a copied project.
 
 Examples:
   # The current project

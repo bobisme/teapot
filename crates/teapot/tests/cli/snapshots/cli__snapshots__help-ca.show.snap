@@ -26,7 +26,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Reports the interception root: subject, serial, SHA-256 fingerprints of the certificate and of its public key, validity, where its files are, and whether their modes and owner are safe. It never reads out the key. It does not create the CA: the engine does that on first start (`teapot proxy start`).
+Reports the interception root: subject, serial, SHA-256 fingerprints of the
+certificate and of its public key, validity, where its files are, and whether
+their modes and owner are safe. It never reads out the key. It does not create
+the CA: the engine does that on first start (`teapot proxy start`).
 
 Examples:
   # Show the CA

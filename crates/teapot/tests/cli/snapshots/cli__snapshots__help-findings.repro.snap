@@ -39,7 +39,44 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Prints the finding's minimal request, the smallest one `flows minimise` (or the scan's end-of-run minimisation) found, as a `teapot requests send` line and a `curl` command, complete: cookies, tokens and every other credential the request carried are in it, because the lines exist to be run again. It says so on standard error, and `-o FILE` writes the file mode 0600 (a relative path is relative to where you run teapot). A finding that was not minimised reproduces from an evidence flow, whole, and says `not minimised`: the first whose recorded answer meets the finding's condition (`detail.verify`), or with no condition the first; when none meets it, it shows the first with a `condition-not-in-evidence` warning. The teapot line names the finding's session (`--session`), or `none`: the project default session is never used. `--verify` sends the request ONCE through the finding's session (not a job: scope and pass decide, one unit of the requests ceiling is spent, a refused send costs nothing, nothing is retried) and answers `reproduces`, `fixed` (the retest after a fix), `changed` or `blocked` (a challenge page or a logged-out session answered, so nothing is concluded), or `condition-not-in-evidence` without sending (no evidence flow's recorded answer meets the condition, so no request is known to show it). The answer is judged by the finding's recorded condition (`detail.verify`, a response rule as `flows minimise --keep` reads) or, with none, compared with the reproduction's own recorded answer by the baseline: the same answer reproduces, a different one is `changed` (inconclusive: one sample cannot tell a fix from a page that varies by itself; it names `flows diff` to look). The verdict is stored on the finding; `fixed` (condition only) marks an open finding fixed and `reproduces` opens a fixed one again; `changed`, `blocked` and `condition-not-in-evidence` change no state. A request that is not `GET` or `HEAD` repeats its action on the target: it is level 2 and needs `--yes` (off a terminal). The exit is 0 for every verdict. Without `--verify` it reads the store and works with no engine; `--verify` needs one.
+Prints the finding's minimal request, the smallest one `flows minimise` (or the
+scan's end-of-run minimisation) found, as a `teapot requests send` line and a
+`curl` command, complete: cookies, tokens and every other credential the request
+carried are in it, because the lines exist to be run again.
+
+It says so on standard error, and `-o FILE` writes the file mode 0600 (a
+relative path is relative to where you run teapot).
+
+A finding that was not minimised reproduces from an evidence flow, whole, and
+says `not minimised`: the first whose recorded answer meets the finding's
+condition (`detail.verify`), or with no condition the first; when none meets it,
+it shows the first with a `condition-not-in-evidence` warning.
+
+The teapot line names the finding's session (`--session`), or `none`: the
+project default session is never used.
+
+`--verify` sends the request ONCE through the finding's session (not a job:
+scope and pass decide, one unit of the requests ceiling is spent, a refused send
+costs nothing, nothing is retried) and answers `reproduces`, `fixed` (the retest
+after a fix), `changed` or `blocked` (a challenge page or a logged-out session
+answered, so nothing is concluded), or `condition-not-in-evidence` without
+sending (no evidence flow's recorded answer meets the condition, so no request
+is known to show it).
+
+The answer is judged by the finding's recorded condition (`detail.verify`, a
+response rule as `flows minimise --keep` reads) or, with none, compared with the
+reproduction's own recorded answer by the baseline: the same answer reproduces,
+a different one is `changed` (inconclusive: one sample cannot tell a fix from a
+page that varies by itself; it names `flows diff` to look).
+
+The verdict is stored on the finding; `fixed` (condition only) marks an open
+finding fixed and `reproduces` opens a fixed one again; `changed`, `blocked` and
+`condition-not-in-evidence` change no state.
+
+A request that is not `GET` or `HEAD` repeats its action on the target: it is
+level 2 and needs `--yes` (off a terminal). The exit is 0 for every verdict.
+Without `--verify` it reads the store and works with no engine; `--verify` needs
+one.
 
 Examples:
   # The reproduction of finding 4

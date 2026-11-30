@@ -29,7 +29,8 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-The setting takes its default again. Unsetting a key that is not set changes nothing.
+The setting takes its default again. Unsetting a key that is not set changes
+nothing.
 
 Examples:
   # Back to the default

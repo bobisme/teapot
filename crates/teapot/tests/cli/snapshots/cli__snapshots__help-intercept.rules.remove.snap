@@ -30,7 +30,13 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Deletes one intercept rule from config.toml, named by its number, its name or its filter; a running engine stops pausing on it from the next message. Flows it already paused stay paused. The numbers of the rules after it move up. This is destructive level 1 (reversible): the advice carries the `intercept rules add` command that puts the rule back. Works with no engine running. Recorded in the audit log.
+Deletes one intercept rule from config.toml, named by its number, its name or
+its filter; a running engine stops pausing on it from the next message. Flows it
+already paused stay paused. The numbers of the rules after it move up.
+
+This is destructive level 1 (reversible): the advice carries the
+`intercept rules add` command that puts the rule back. Works with no engine
+running. Recorded in the audit log.
 
 Examples:
   # By number

@@ -29,7 +29,19 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Stops a running scan (the latest one when no job id is given): its requests in flight are cut, every check run in progress is dropped, nothing more is sent, and the job ends `stopped`. Waits up to 10 seconds for the end, then prints the scan as `scan status` does: what ran (endpoints done, work items run, requests sent) and what did not. Only that scan stops; `teapot stop` stops everything. It only narrows, so it asks for no confirmation. A scan that already ended (with no job id: the latest one, none running) is a no-op, exit 0, advice `already-ended`, that says how it ended; `no-scan` (exit 1) is for a project that never ran one. Run it again later: findings are matched by fingerprint, so nothing is reported twice. Needs a running engine.
+Stops a running scan (the latest one when no job id is given): its requests in
+flight are cut, every check run in progress is dropped, nothing more is sent,
+and the job ends `stopped`.
+
+Waits up to 10 seconds for the end, then prints the scan as `scan status` does:
+what ran (endpoints done, work items run, requests sent) and what did not. Only
+that scan stops; `teapot stop` stops everything. It only narrows, so it asks for
+no confirmation.
+
+A scan that already ended (with no job id: the latest one, none running) is a
+no-op, exit 0, advice `already-ended`, that says how it ended; `no-scan` (exit
+1) is for a project that never ran one. Run it again later: findings are matched
+by fingerprint, so nothing is reported twice. Needs a running engine.
 
 Examples:
   # Stop the running scan

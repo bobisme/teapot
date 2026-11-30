@@ -23,6 +23,12 @@ use super::redaction;
 
 /// A schema property available to socket clients but omitted from the command-line grammar.
 const SOCKET_ONLY_MARK: &str = "x-teapot-socket-only";
+/// bn-bxb9: a property for teapot's own front ends only (the TUI).
+///
+/// Like [`SOCKET_ONLY_MARK`] (the TUI's attach protocol), and also left out
+/// of the arguments schema `teapot schema` publishes. A socket call that
+/// gives it still works.
+pub const INTERNAL_MARK: &str = "x-teapot-internal";
 
 /// How an argument appears on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -90,6 +96,9 @@ pub struct ArgSpec {
     pub position: Option<usize>,
     /// Takes every remaining word after `--`.
     pub trailing: bool,
+    /// bn-2nvu: a positional argument also taken as the flag `--<long>`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub also_flag: bool,
     /// Short flag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub short: Option<char>,
@@ -187,9 +196,58 @@ fn command_schema<K: Command>(spec: &CommandSpec, item: Option<Value>) -> Comman
         summary: spec.summary,
         effect: spec.effect,
         destructive: spec.destructive,
-        arguments: generate(schemars::SchemaGenerator::subschema_for::<K::Args>),
+        arguments: public_arguments(generate(
+            schemars::SchemaGenerator::subschema_for::<K::Args>,
+        )),
         result: result_schema::<K::Output>(spec.collection),
         item,
+    }
+}
+
+/// `arguments` without the properties marked [`INTERNAL_MARK`]: from the
+/// root object, or the definition the root refers to (`#/$defs/<Args>`).
+fn public_arguments(mut arguments: Value) -> Value {
+    let def = arguments
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix("#/$defs/"))
+        .map(str::to_owned);
+    match def {
+        Some(name) => {
+            if let Some(object) = arguments
+                .get_mut("$defs")
+                .and_then(|defs| defs.get_mut(&name))
+            {
+                strip_internal(object);
+            }
+        }
+        None => strip_internal(&mut arguments),
+    }
+    arguments
+}
+
+/// Removes the properties marked [`INTERNAL_MARK`] from one object schema.
+fn strip_internal(object: &mut Value) {
+    let Some(map) = object.as_object_mut() else {
+        return;
+    };
+    let internal: Vec<String> = map
+        .get("properties")
+        .and_then(Value::as_object)
+        .map_or_else(Vec::new, |properties| {
+            properties
+                .iter()
+                .filter(|(_, schema)| has_mark(schema, INTERNAL_MARK))
+                .map(|(name, _)| name.clone())
+                .collect()
+        });
+    if let Some(Value::Object(properties)) = map.get_mut("properties") {
+        for name in &internal {
+            properties.remove(name);
+        }
+    }
+    if let Some(Value::Array(required)) = map.get_mut("required") {
+        required.retain(|r| r.as_str().is_none_or(|r| !internal.iter().any(|n| n == r)));
     }
 }
 
@@ -529,6 +587,7 @@ fn derive_args(spec: &CommandSpec, root: &Schema) -> Result<Vec<ArgSpec>, Regist
 
 fn apply_hint(arg: &mut ArgSpec, hint: &ArgHint) {
     arg.trailing = hint.trailing;
+    arg.also_flag = hint.also_flag;
     arg.short = hint.short;
     arg.hint = hint.hint;
     arg.redaction = hint.redact;
@@ -569,6 +628,13 @@ fn check_positionals(name: &'static str, positional: &mut [ArgSpec]) -> Result<(
                 name,
                 hint_name(),
                 "a trailing argument must be last and repeated",
+            ));
+        }
+        if arg.also_flag && (arg.required || arg.kind != ArgKind::Repeated || arg.trailing) {
+            return Err(RegistryError::BadPositional(
+                name,
+                hint_name(),
+                "only an optional, repeated, non-trailing positional argument is also a flag",
             ));
         }
         if arg.required && seen_optional {
@@ -627,7 +693,7 @@ fn derive_one(
         value_name: field.to_ascii_uppercase(),
         long,
         help,
-        socket_only: has_mark(schema, SOCKET_ONLY_MARK),
+        socket_only: has_mark(schema, SOCKET_ONLY_MARK) || has_mark(schema, INTERNAL_MARK),
         kind,
         value,
         required,
@@ -636,6 +702,7 @@ fn derive_one(
         digest,
         position: None,
         trailing: false,
+        also_flag: false,
         short: None,
         hint: ValueHint::Unknown,
         redaction: None,

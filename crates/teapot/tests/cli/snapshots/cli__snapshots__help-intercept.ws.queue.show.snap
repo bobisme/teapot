@@ -29,7 +29,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows one explicitly selected paused payload. Text is terminal-escaped by default; global `--raw` disables display escaping. Binary is base64. Needs a running engine.
+Shows one explicitly selected paused payload. Text is terminal-escaped by
+default; global `--raw` disables display escaping. Binary is base64. Needs a
+running engine.
 
 Examples:
   # Show the first paused message

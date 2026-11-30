@@ -26,7 +26,17 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows the current engine's cross-flow endpoint capacity, the single-session endpoints eligible for eviction, evictions and drops. At the 2,000 endpoint limit the oldest single-session endpoint is evicted; if all 2,000 have been seen in multiple sessions they can pin the table, and new endpoints are dropped and counted (repeated attempts count again). On engine restart, counters start from zero and are recomputed as the follower processes stored flows. Counts can lag by a follower pass. With no engine, or before the worker starts, counts are null. Only aggregate counts are shown. Read-only.
+Shows the current engine's cross-flow endpoint capacity, the single-session
+endpoints eligible for eviction, evictions and drops.
+
+At the 2,000 endpoint limit the oldest single-session endpoint is evicted; if
+all 2,000 have been seen in multiple sessions they can pin the table, and new
+endpoints are dropped and counted (repeated attempts count again).
+
+On engine restart, counters start from zero and are recomputed as the follower
+processes stored flows. Counts can lag by a follower pass. With no engine, or
+before the worker starts, counts are null. Only aggregate counts are shown.
+Read-only.
 
 Examples:
   # Inspect endpoint capacity

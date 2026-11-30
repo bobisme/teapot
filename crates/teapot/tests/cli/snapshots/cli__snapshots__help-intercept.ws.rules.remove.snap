@@ -29,7 +29,8 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Removes a WebSocket intercept rule by number or name, saves atomically and updates a running engine. Already paused messages remain paused. Works offline.
+Removes a WebSocket intercept rule by number or name, saves atomically and
+updates a running engine. Already paused messages remain paused. Works offline.
 
 Examples:
   # Remove the first rule

@@ -33,7 +33,31 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Starts the first stock Chromium, Chrome, Brave or Edge found (on PATH, then Playwright's under ~/.cache/ms-playwright), or browser.path, with a throwaway profile under the cache directory, every request through a proxy listener of its own on loopback (loopback targets included; open while the browser runs, shown by proxy status), and the project's CA trusted by key pin for that profile only: no system certificate install. Background traffic and WebRTC leaks are switched off; what the browser still sends on its own (time checks, account checks, updates) is refused by its listener, recorded with the tag browser-own, and never sent, unless the pass lists the host (browser.refuse-own-traffic, on by default). Its listener relays a request as browsing only when it is a navigation, comes from a page you loaded in this browser (its host, Referer or Origin), or goes to a host in scope or on the pass; any other request is refused the same way, tagged browser-own-unknown, and its host listed with the fix (teapot scope add). The browser's own sandbox always stays on; if it cannot start, nothing is launched. The engine starts the browser, so under enforcement it runs inside the sandbox. Returns when the browser exits; the profile is then removed. With no engine running, one is started for the browser and stopped afterwards. --headless loads URL, reports title and errors, and closes. browser.path and browser.args from config.toml are used only once approved (--approve-config, typed at a terminal).
+Starts the first stock Chromium, Chrome, Brave or Edge found (on PATH, then
+Playwright's under ~/.cache/ms-playwright), or browser.path, with a throwaway
+profile under the cache directory, every request through a proxy listener of its
+own on loopback (loopback targets included; open while the browser runs, shown
+by proxy status), and the project's CA trusted by key pin for that profile only:
+no system certificate install.
+
+Background traffic and WebRTC leaks are switched off; what the browser still
+sends on its own (time checks, account checks, updates) is refused by its
+listener, recorded with the tag browser-own, and never sent, unless the pass
+lists the host (browser.refuse-own-traffic, on by default).
+
+Its listener relays a request as browsing only when it is a navigation, comes
+from a page you loaded in this browser (its host, Referer or Origin), or goes to
+a host in scope or on the pass; any other request is refused the same way,
+tagged browser-own-unknown, and its host listed with the fix (teapot scope add).
+
+The browser's own sandbox always stays on; if it cannot start, nothing is
+launched. The engine starts the browser, so under enforcement it runs inside the
+sandbox. Returns when the browser exits; the profile is then removed. With no
+engine running, one is started for the browser and stopped afterwards.
+
+--headless loads URL, reports title and errors, and closes. browser.path and
+browser.args from config.toml are used only once approved (--approve-config,
+typed at a terminal).
 
 Examples:
   # Browse through the proxy

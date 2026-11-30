@@ -29,7 +29,15 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Reads the job row and Hallpass receipts without sending anything. `accounting` lists one derived reference per originated request and reports `charged` only from matching ledger receipts, `used` from the ended job's final counters, and `unused`. It is established only when the job ended and every recorded debit occurs exactly once with the same sequence, digest and amount, with no unrecorded debit found. A running, interrupted or damaged record says `established: false` and names why; never infer cost from pass totals.
+Reads the job row and Hallpass receipts without sending anything. `accounting`
+lists one derived reference per originated request and reports `charged` only
+from matching ledger receipts, `used` from the ended job's final counters, and
+`unused`.
+
+It is established only when the job ended and every recorded debit occurs
+exactly once with the same sequence, digest and amount, with no unrecorded debit
+found. A running, interrupted or damaged record says `established: false` and
+names why; never infer cost from pass totals.
 
 Examples:
   # The verified accounting fields and stable failure reasons

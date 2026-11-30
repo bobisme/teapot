@@ -26,7 +26,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Removes every entry, so teapot refuses all traffic it originates until something is added again. This only narrows what may be sent, so it is destructive level 1 (reversible): the result lists the removed entries and the advice carries the commands that add them back. Recorded in the audit log.
+Removes every entry, so teapot refuses all traffic it originates until something
+is added again. This only narrows what may be sent, so it is destructive level 1
+(reversible): the result lists the removed entries and the advice carries the
+commands that add them back. Recorded in the audit log.
 
 Examples:
   # See what would go

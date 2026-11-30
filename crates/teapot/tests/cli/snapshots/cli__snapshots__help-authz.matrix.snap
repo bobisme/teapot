@@ -36,7 +36,27 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Reads the results `authz compare` stored and lays them out: one row per endpoint shape, one column per session (--sessions, or every session with a result, anon last; at most 8), each cell the latest result: same, different, denied, blocked, skipped (with its reason), reference (the session the requests were compared against) or untested. Every same cell is surprising, as the compare marks it `check`; the reason says why: public (anonymous gets it too), seen-only-as (the site map saw the endpoint only in other sessions' own traffic) or check. Surprising rows come first, across pages: --limit rows (default 50, at most 1000), then `Next:` with --after. FILTER takes host:, path: (a template prefix), method: and shape: terms, answered from the site map without reading flows; other terms are refused. The text grid fits 80 columns, with abbreviated session names and a legend; --json has every cell's class, reason, status, time, job, evidence flow ids and the `teapot flows diff` command. Paths and names are escaped in text and whole in JSON. Read-only: sends nothing, and gives the same answer with or without an engine.
+Reads the results `authz compare` stored and lays them out: one row per endpoint
+shape, one column per session (--sessions, or every session with a result, anon
+last; at most 8), each cell the latest result: same, different, denied, blocked,
+skipped (with its reason), reference (the session the requests were compared
+against) or untested.
+
+Every same cell is surprising, as the compare marks it `check`; the reason says
+why: public (anonymous gets it too), seen-only-as (the site map saw the endpoint
+only in other sessions' own traffic) or check. Surprising rows come first,
+across pages: --limit rows (default 50, at most 1000), then `Next:` with
+--after.
+
+FILTER takes host:, path: (a template prefix), method: and shape: terms,
+answered from the site map without reading flows; other terms are refused.
+
+The text grid fits 80 columns, with abbreviated session names and a legend;
+--json has every cell's class, reason, status, time, job, evidence flow ids and
+the `teapot flows diff` command. Paths and names are escaped in text and whole
+in JSON.
+
+Read-only: sends nothing, and gives the same answer with or without an engine.
 
 Examples:
   # The whole matrix, surprising rows first

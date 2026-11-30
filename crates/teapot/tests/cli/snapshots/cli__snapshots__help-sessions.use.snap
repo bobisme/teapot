@@ -32,7 +32,17 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Writes `[sessions] default` in config.toml: the session that traffic teapot originates is sent as when a command does not name one. It is declared state: `config list` shows it, and every command that used it says so in its output. `--session NAME` on a sending command overrides it, `--session none` sends with no session, and `--session anon` sends with no credentials. Agents: pass --session explicitly instead of relying on the default. `use none` and `--none` clear the default; `use anon` is refused, because a default that strips credentials from every send is a trap. The session must exist.
+Writes `[sessions] default` in config.toml: the session that traffic teapot
+originates is sent as when a command does not name one. It is declared state:
+`config list` shows it, and every command that used it says so in its output.
+
+`--session NAME` on a sending command overrides it, `--session none` sends with
+no session, and `--session anon` sends with no credentials. Agents: pass
+--session explicitly instead of relying on the default.
+
+`use none` and `--none` clear the default; `use anon` is refused, because a
+default that strips credentials from every send is a trap. The session must
+exist.
 
 Examples:
   # Use alice for sends that name no session

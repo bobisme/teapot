@@ -26,7 +26,11 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows the rules in the order they run: their number, name, kind, filter (`in:scope` when none was given), whether they are enabled, what state they are in and how many recorded flows each has matched. A `map-local` rule that is not approved shows as `unapproved` and never reads its file. Read-only; works with no engine running.
+Shows the rules in the order they run: their number, name, kind, filter
+(`in:scope` when none was given), whether they are enabled, what state they are
+in and how many recorded flows each has matched. A `map-local` rule that is not
+approved shows as `unapproved` and never reads its file. Read-only; works with
+no engine running.
 
 Examples:
   # Every rule

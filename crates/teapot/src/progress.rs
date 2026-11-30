@@ -232,6 +232,8 @@ mod tests {
             bool_words: &[],
             rows_field: None,
             facts: false,
+            omit_empty: false,
+            fields_given: false,
         }
     }
 

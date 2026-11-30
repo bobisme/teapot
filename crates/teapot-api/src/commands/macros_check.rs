@@ -195,16 +195,16 @@ impl Command for MacrosCheck {
         "checked",
     )
     .about(
-        "Re-runs correlation on the macro's recorded requests and responses and reports, by step and location and never by value: \
-         each value a request sends that no earlier response explains (`not-found` is usually a value made by script in the browser; \
-         `encoded` means a response holds it only encoded, so a `compute` step is needed; `no-rule`, `no-substitution`, `limit`); \
-         each value an earlier response issued that the file still writes literally, with no rule and no substitution (`stale-literal`: it replays the old value and fails; the finding names the step, location, name, size and the rule that would read it, and the fix prints the rules `macros create --dry-run` would write); \
-         --again takes a second recording of the same steps (one flow per step, with --flows): a value that is the same in both is a constant and is not reported; \
-         each rule of the file that reads nothing from its recorded response any more; \
-         each `{{secret:<session>.<name>}}` whose session or secret is not in the project; \
-         each secret or `{{session.header.<name>}}` that would go to an origin its session does not send credentials to \
-         (fix: `teapot sessions set <name> --add-origin <origin>`, or take the reference out); \
-         and the steps that change state. \
+        "Re-runs correlation on the macro's recorded requests and responses and reports, by step and location and never by value:\n\
+         - each value a request sends that no earlier response explains (`not-found` is usually a value made by script in the browser; \
+         `encoded` means a response holds it only encoded, so a `compute` step is needed; `no-rule`, `no-substitution`, `limit`);\n\
+         - each value an earlier response issued that the file still writes literally, with no rule and no substitution (`stale-literal`: it replays the old value and fails; the finding names the step, location, name, size and the rule that would read it, and the fix prints the rules `macros create --dry-run` would write);\n\
+         - each rule of the file that reads nothing from its recorded response any more;\n\
+         - each `{{secret:<session>.<name>}}` whose session or secret is not in the project;\n\
+         - each secret or `{{session.header.<name>}}` that would go to an origin its session does not send credentials to \
+         (fix: `teapot sessions set <name> --add-origin <origin>`, or take the reference out);\n\
+         - and the steps that change state.\n\n\
+         --again takes a second recording of the same steps (one flow per step, with --flows): a value that is the same in both is a constant and is not reported. \
          A macro file does not record which flows it came from: name them with --flows, one per step in step order \
          (IDs or `@sel`, as `macros create --from` takes). Without --flows the check looked at no response, so it fails (exit 3, `incomplete`, `responses-not-checked`). \
          --no-responses says you want only what the file alone can tell (sessions, secrets, origins, state-changing steps): exit 0 when those are clean, `responses_checked` false, and an advice says what was not checked. \

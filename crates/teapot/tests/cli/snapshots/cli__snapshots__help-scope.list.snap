@@ -26,7 +26,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows the project's scope, the `[[scope]]` entries of config.toml in the order they were added. Read-only; works with no engine running. In text a row is `entry  path  subdomains|exact` (`subdomains` in --json: whether the entry also covers the name's subdomains). An empty scope refuses all originated traffic.
+Shows the project's scope, the `[[scope]]` entries of config.toml in the order
+they were added. Read-only; works with no engine running. In text a row is
+`entry  path  subdomains|exact` (`subdomains` in --json: whether the entry also
+covers the name's subdomains). An empty scope refuses all originated traffic.
 
 Examples:
   # Every entry

@@ -218,12 +218,16 @@ pub struct CommandError {
     fix: Option<String>,
     // Boxed: most errors carry none, and a large error makes every
     // `Result` that holds one larger.
-    advice: Option<Box<AdviceList>>,
+    extra: Option<Box<Extra>>,
 }
 
-/// The advice of a [`CommandError`], boxed as one allocation.
+/// What few errors carry, boxed as one allocation: the advice of a
+/// [`CommandError`] and (bn-2vt5) the required arguments a call left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct AdviceList(Vec<Advice>);
+struct Extra {
+    advice: Vec<Advice>,
+    missing: Vec<String>,
+}
 
 impl CommandError {
     /// An error of the given class. `reason` should be kebab-case; this is
@@ -235,7 +239,7 @@ impl CommandError {
             reason: Cow::Borrowed(reason),
             message: message.into(),
             fix: None,
-            advice: None,
+            extra: None,
         }
     }
 
@@ -277,17 +281,33 @@ impl CommandError {
         self
     }
 
+    /// bn-2vt5: names the required arguments the call left out (their names
+    /// as `teapot schema` gives them); the envelope's `missing` field.
+    #[must_use]
+    pub fn with_missing(mut self, names: Vec<String>) -> Self {
+        if !names.is_empty() {
+            self.extra.get_or_insert_default().missing = names;
+        }
+        self
+    }
+
+    /// The required arguments the call left out, by name.
+    #[must_use]
+    pub fn missing(&self) -> &[String] {
+        self.extra.as_ref().map_or(&[], |e| e.missing.as_slice())
+    }
+
     /// Adds an advice entry to the error envelope.
     #[must_use]
     pub fn with_advice(mut self, advice: Advice) -> Self {
-        self.advice.get_or_insert_default().0.push(advice);
+        self.extra.get_or_insert_default().advice.push(advice);
         self
     }
 
     /// The advice the error envelope carries.
     #[must_use]
     pub fn advice(&self) -> &[Advice] {
-        self.advice.as_ref().map_or(&[], |a| a.0.as_slice())
+        self.extra.as_ref().map_or(&[], |e| e.advice.as_slice())
     }
 
     /// The class.
@@ -328,6 +348,7 @@ impl CommandError {
             reason: self.reason.clone(),
             message: self.message.clone(),
             fix: self.fix.clone(),
+            missing: self.missing().to_vec(),
         };
         Envelope {
             key: Cow::Borrowed("error"),
@@ -350,8 +371,12 @@ impl CommandError {
             reason: body.reason,
             message: body.message,
             fix: body.fix,
-            advice: (!envelope.advice.is_empty())
-                .then(|| Box::new(AdviceList(envelope.advice.clone()))),
+            extra: (!envelope.advice.is_empty() || !body.missing.is_empty()).then(|| {
+                Box::new(Extra {
+                    advice: envelope.advice.clone(),
+                    missing: body.missing,
+                })
+            }),
         })
     }
 }
@@ -376,6 +401,10 @@ pub struct ErrorBody {
     /// The command that fixes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
+    /// For a call that left out required arguments: their names, as the
+    /// command's arguments schema gives them (`key`). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
 }
 
 /// Stable reasons the registry itself produces.

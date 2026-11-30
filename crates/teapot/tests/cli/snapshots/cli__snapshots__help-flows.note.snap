@@ -31,7 +31,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Sets the note of one flow, replacing the one it has (the result shows the note before), or with --clear removes it. The note shows in `flows show` and in the TUI's Notes tab. Give the text or --clear, not both. Recorded in the audit log. Works with or without a running engine.
+Sets the note of one flow, replacing the one it has (the result shows the note
+before), or with --clear removes it. The note shows in `flows show` and in the
+TUI's Notes tab. Give the text or --clear, not both. Recorded in the audit log.
+Works with or without a running engine.
 
 Examples:
   # Write down what you found

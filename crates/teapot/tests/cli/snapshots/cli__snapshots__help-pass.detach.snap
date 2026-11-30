@@ -26,7 +26,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Removes `[pass] path` from config.toml; the pass file itself is left alone. Level 2: needs `--yes` when not interactive. Detaching with no pass attached changes nothing. Refused while an engine's policy is locked (exit 4); stop the engine first.
+Removes `[pass] path` from config.toml; the pass file itself is left alone.
+Level 2: needs `--yes` when not interactive. Detaching with no pass attached
+changes nothing. Refused while an engine's policy is locked (exit 4); stop the
+engine first.
 
 Examples:
   # Detach (asks first at a terminal)

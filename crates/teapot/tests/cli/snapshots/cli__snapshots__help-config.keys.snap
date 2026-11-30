@@ -31,7 +31,17 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lists what config.toml accepts, whether or not it is set: `config list` shows only what is set. Each row has the key, its type, its default as the TOML text you would write, the least and largest value of an integer, when a change made in config.toml takes effect (`applies`: today always `at-start`, restart the engine), what it does, and `change_with`: the command that changes it in a running engine at once and writes the file, such as `teapot scope add` (empty when there is none). The list is read from the same types the engine loads the file with, so it cannot drift from them. Read-only; works with no engine running.
+Lists what config.toml accepts, whether or not it is set: `config list` shows
+only what is set.
+
+Each row has the key, its type, its default as the TOML text you would write,
+the least and largest value of an integer, when a change made in config.toml
+takes effect (`applies`: today always `at-start`, restart the engine), what it
+does, and `change_with`: the command that changes it in a running engine at once
+and writes the file, such as `teapot scope add` (empty when there is none).
+
+The list is read from the same types the engine loads the file with, so it
+cannot drift from them. Read-only; works with no engine running.
 
 Examples:
   # Every key

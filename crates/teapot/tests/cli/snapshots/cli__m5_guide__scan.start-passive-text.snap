@@ -2,17 +2,17 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
-endpoints finished       0
-endpoints planned        2
-estimated requests       0
-findings recorded        0
+errors                   0
+findings.reported        0
 job                      <job-1>
-maximum units            0
-probe requests recorded  0
-request errors           0
-requests refused         0
-requests sent            0
+plan.endpoints           2
+plan.requests.at_most    0
+plan.units               0
+probe.requests           0
+progress.endpoints_done  0
+progress.work_ran        0
+refused_total            0
+sent                     0
 stage                    done
 state                    completed
-work recorded            0
 Next: teapot findings list --job <job-1> --project <root>/p

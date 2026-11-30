@@ -31,7 +31,40 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Runs independent checks and reports each as ok, warn or fail with a one-line finding and a fix: platform and kernel, the I/O reactor, directories and their modes, config.toml (ranges included), the project database, the CA (modes and expiry), whether an engine holds the project and answers, SOCKS5 availability and listener exposure, the pass file (from `TEAPOT_PASS` or `[pass] path` in config.toml), free disk space against the budget, playpen, and the file-descriptor limit against the connection cap. Without `--target` it changes nothing, uses no network and works with or without an engine. The registry classifies an actual target invocation as mutating and audits it because it can emit traffic; ordinary doctor and a target dry run remain read-only, unaudited, and write nothing. With `--target URL`, a running engine sends one native GET through scope and the pass, spends one request unit, and reports the M4 challenge classification. `--fingerprint-trial` adds one impersonating GET only for a hostname whose every resolved or configured address is loopback; it pins one proved address while retaining the hostname for Host and TLS. A literal IP remains native-only and reports that the comparison needs a loopback hostname. Any mixed or non-loopback answer is refused before target traffic, as is an incomplete bounded resolver answer or configured upstream proxy. Target mode has one absolute wall deadline across resolution and every backend and closes a response when its body crosses 64 KiB. A later backend failure remains a structured failing row beside evidence from earlier requests. The command never solves a challenge, follows a redirect, or sends a method other than GET. `--dry-run` prints the exact request count, sends nothing and spends nothing. Exits 0 when no check failed and 3 when one did (warnings do not fail). With --json each installation check has `id`, `status`, `ok`, `detail` and `fix`; the target row also has a structured `target` report.
+Runs independent checks and reports each as ok, warn or fail with a one-line
+finding and a fix: platform and kernel, the I/O reactor, directories and their
+modes, config.toml (ranges included), the project database, the CA (modes and
+expiry), whether an engine holds the project and answers, SOCKS5 availability
+and listener exposure, the pass file (from `TEAPOT_PASS` or `[pass] path` in
+config.toml), free disk space against the budget, playpen, and the
+file-descriptor limit against the connection cap.
+
+Without `--target` it changes nothing, uses no network and works with or without
+an engine. The registry classifies an actual target invocation as mutating and
+audits it because it can emit traffic; ordinary doctor and a target dry run
+remain read-only, unaudited, and write nothing.
+
+With `--target URL`, a running engine sends one native GET through scope and the
+pass, spends one request unit, and reports the M4 challenge classification.
+
+`--fingerprint-trial` adds one impersonating GET only for a hostname whose every
+resolved or configured address is loopback; it pins one proved address while
+retaining the hostname for Host and TLS. A literal IP remains native-only and
+reports that the comparison needs a loopback hostname.
+
+Any mixed or non-loopback answer is refused before target traffic, as is an
+incomplete bounded resolver answer or configured upstream proxy. Target mode has
+one absolute wall deadline across resolution and every backend and closes a
+response when its body crosses 64 KiB.
+
+A later backend failure remains a structured failing row beside evidence from
+earlier requests. The command never solves a challenge, follows a redirect, or
+sends a method other than GET. `--dry-run` prints the exact request count, sends
+nothing and spends nothing.
+
+Exits 0 when no check failed and 3 when one did (warnings do not fail). With
+--json each installation check has `id`, `status`, `ok`, `detail` and `fix`; the
+target row also has a structured `target` report.
 
 Examples:
   # Check everything

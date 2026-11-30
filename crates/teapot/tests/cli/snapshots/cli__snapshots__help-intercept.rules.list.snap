@@ -26,7 +26,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows the intercept rules in config.toml order: number, name, filter (`in:scope` when none was given), direction and whether the rule is switched on. While `intercept off` is in force no rule pauses anything, and the advice says so. Read-only; works with no engine running.
+Shows the intercept rules in config.toml order: number, name, filter (`in:scope`
+when none was given), direction and whether the rule is switched on. While
+`intercept off` is in force no rule pauses anything, and the advice says so.
+Read-only; works with no engine running.
 
 Examples:
   # Every intercept rule

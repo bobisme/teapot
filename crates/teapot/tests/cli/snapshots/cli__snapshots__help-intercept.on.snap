@@ -26,7 +26,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Turns the global intercept switch on in config.toml: the intercept rules pause what they match again, from the next message in a running engine. The rules are kept while the switch is off. Works with no engine running. Recorded in the audit log.
+Turns the global intercept switch on in config.toml: the intercept rules pause
+what they match again, from the next message in a running engine. The rules are
+kept while the switch is off. Works with no engine running. Recorded in the
+audit log.
 
 Examples:
   # Turn it on

@@ -518,6 +518,11 @@ pub struct ArgHint {
     pub value_name: Option<&'static str>,
     /// Completion hint.
     pub hint: ValueHint,
+    /// bn-2nvu: an optional repeated positional argument that is also taken
+    /// as a flag (`--filter <FILTER>`, repeatable); both forms add to the
+    /// same list.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub also_flag: bool,
     /// bn-37b2: how the value is recorded; `None` records it as given. Not
     /// part of `teapot schema`.
     #[serde(skip)]
@@ -539,6 +544,7 @@ impl ArgHint {
             short: None,
             value_name: None,
             hint: ValueHint::Unknown,
+            also_flag: false,
             redact: None,
             path: None,
         }
@@ -575,6 +581,14 @@ impl ArgHint {
     #[must_use]
     pub const fn value_name(mut self, value_name: &'static str) -> Self {
         self.value_name = Some(value_name);
+        self
+    }
+
+    /// bn-2nvu: also takes the positional argument as a flag; see
+    /// [`ArgHint::also_flag`].
+    #[must_use]
+    pub const fn also_flag(mut self) -> Self {
+        self.also_flag = true;
         self
     }
 
@@ -663,6 +677,12 @@ pub struct CommandSpec {
     /// one `key=value, ...` line. Not in JSON.
     #[serde(skip)]
     pub facts_as_lines: bool,
+    /// Text and pretty output leave out a record's fields that hold nothing
+    /// (null, an empty string, list or object) when `--fields` does not name
+    /// them, so a result with many optional fields shows what it has. Not in
+    /// JSON.
+    #[serde(skip)]
+    pub omit_empty: bool,
     /// The CLI prints streamed items only in JSON. Text and pretty show
     /// the final result.
     #[serde(skip)]
@@ -736,6 +756,7 @@ impl CommandSpec {
             columns: &[],
             wide_as_blocks: false,
             facts_as_lines: false,
+            omit_empty: false,
             json_only_items: false,
             ascii_text: false,
             bool_words: &[],
@@ -836,6 +857,14 @@ impl CommandSpec {
     #[must_use]
     pub const fn facts_as_lines(mut self) -> Self {
         self.facts_as_lines = true;
+        self
+    }
+
+    /// Leaves empty fields out of text records; see
+    /// [`CommandSpec::omit_empty`].
+    #[must_use]
+    pub const fn omit_empty(mut self) -> Self {
+        self.omit_empty = true;
         self
     }
 

@@ -32,7 +32,20 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lists the project's jobs (crawls, authorization compares, macro runs and verifies), newest first: id, kind, state, when it started, seconds elapsed, requests sent against its request budget, refused, blocked, units (its sends that count against a pass ceiling, ceiling or not), requests waiting, and why it ended. With no engine it reads the store: finished jobs with their end state and reason, and a job an engine that died left running is shown as `interrupted` (reason `engine-crashed`), never as running. With an engine the same rows come with live numbers for the running jobs (`live` is true for them). Bounded: `--limit` (default 50, at most 1000) and a `more` line that names the command for the next page. `--state` and `--kind` filter. Read-only; no credential is ever shown.
+Lists the project's jobs (crawls, authorization compares, macro runs and
+verifies), newest first: id, kind, state, when it started, seconds elapsed,
+requests sent against its request budget, refused, blocked, units (its sends
+that count against a pass ceiling, ceiling or not), requests waiting, and why it
+ended.
+
+With no engine it reads the store: finished jobs with their end state and
+reason, and a job an engine that died left running is shown as `interrupted`
+(reason `engine-crashed`), never as running. With an engine the same rows come
+with live numbers for the running jobs (`live` is true for them).
+
+Bounded: `--limit` (default 50, at most 1000) and a `more` line that names the
+command for the next page. `--state` and `--kind` filter. Read-only; no
+credential is ever shown.
 
 Examples:
   # What jobs are there

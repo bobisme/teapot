@@ -26,7 +26,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lists every digest trusted for this project's scripts at this path, one row each, and whether it is the file's digest now. Read from your state directory, never from the project. Works with or without an engine.
+Lists every digest trusted for this project's scripts at this path, one row
+each, and whether it is the file's digest now. Read from your state directory,
+never from the project. Works with or without an engine.
 
 Examples:
   # Every approval

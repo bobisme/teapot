@@ -29,7 +29,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Deletes one rule from config.toml; a running engine stops applying it from the next request. The numbers of the rules after it move up, so list again before the next change. This is destructive level 1 (reversible): the advice carries the `rules add` command that puts the rule back. Recorded in the audit log.
+Deletes one rule from config.toml; a running engine stops applying it from the
+next request. The numbers of the rules after it move up, so list again before
+the next change. This is destructive level 1 (reversible): the advice carries
+the `rules add` command that puts the rule back. Recorded in the audit log.
 
 Examples:
   # By number

@@ -40,7 +40,35 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Records that you allow the named project scripts (`.teapot/scripts/`) to run, at the digest of their file and of every module they can require, read now. Until then nothing of a project script runs, not even its top level, and it does not replace a user script of its name. The approval is kept in your state directory against this project and this path, so a copied project brings none, and it lapses when a byte changes (the engine disables a changed script within a second). User scripts (`~/.config/teapot/scripts/`) need no trust. --dry-run shows each file, its digest, size, first lines, what it registers (read from the source; nothing runs) and, for a script that changed since it was trusted, the lines added and removed; it trusts nothing and works on a locked engine. --digest refuses a file that changed since you looked. Trusting is human only (destructive level 3): you type the confirmation at a terminal, and no flag skips it; an agent cannot trust a script that was never trusted. --changed re-trusts a script that changed since it was trusted at level 2 (--yes works): only with --digest from a --dry-run whose diff was shown in full, and only for a script with an earlier trusted revision whose text teapot kept. --follow (level 3, needs a running engine) makes the engine trust and load each saved change of the named scripts until it stops; it is kept in memory only, so after a restart a changed file is untrusted again. Never from a script (t.cmd). A locked engine refuses all but --dry-run. A running engine loads the trusted scripts at once. Recorded in the audit log.
+Records that you allow the named project scripts (`.teapot/scripts/`) to run, at
+the digest of their file and of every module they can require, read now. Until
+then nothing of a project script runs, not even its top level, and it does not
+replace a user script of its name.
+
+The approval is kept in your state directory against this project and this path,
+so a copied project brings none, and it lapses when a byte changes (the engine
+disables a changed script within a second). User scripts
+(`~/.config/teapot/scripts/`) need no trust.
+
+--dry-run shows each file, its digest, size, first lines, what it registers
+(read from the source; nothing runs) and, for a script that changed since it was
+trusted, the lines added and removed; it trusts nothing and works on a locked
+engine. --digest refuses a file that changed since you looked.
+
+Trusting is human only (destructive level 3): you type the confirmation at a
+terminal, and no flag skips it; an agent cannot trust a script that was never
+trusted.
+
+--changed re-trusts a script that changed since it was trusted at level 2 (--yes
+works): only with --digest from a --dry-run whose diff was shown in full, and
+only for a script with an earlier trusted revision whose text teapot kept.
+
+--follow (level 3, needs a running engine) makes the engine trust and load each
+saved change of the named scripts until it stops; it is kept in memory only, so
+after a restart a changed file is untrusted again. Never from a script (t.cmd).
+A locked engine refuses all but --dry-run.
+
+A running engine loads the trusted scripts at once. Recorded in the audit log.
 
 Examples:
   # Look before you trust

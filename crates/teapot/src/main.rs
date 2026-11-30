@@ -377,6 +377,8 @@ pub(crate) fn apply_spec(style: &mut format::Style, spec: &teapot_api::registry:
     style.bool_words = spec.bool_words;
     style.rows_field = spec.rows_field.map(str::to_owned);
     style.facts = spec.facts_as_lines;
+    style.omit_empty = spec.omit_empty;
+    style.fields_given = !style.fields.is_empty();
     if style.fields.is_empty() {
         style.fields = spec.columns.iter().map(|c| (*c).to_owned()).collect();
     }
@@ -426,9 +428,12 @@ fn run(
     };
     let mut style = parsed.globals.style(env);
     let info = parsed.info;
+    // bn-2ru6: `proxy status` text is the summary too (its full record is
+    // ~170 lines); `--fields` or `--json` give the full record.
     let summarize_status = style.fields.is_empty()
         && (style.format == format::Format::Pretty
-            || (style.format == format::Format::Text && info.name() == "scan.start"));
+            || (style.format == format::Format::Text
+                && matches!(info.name(), "scan.start" | "proxy.status")));
     apply_spec(&mut style, info.spec());
     // bn-1nb: then `--client`, the TUI whose selection `@sel` is.
     if let Err(e) = tui::apply_globals(&mut parsed, &catalog) {

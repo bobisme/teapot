@@ -29,7 +29,14 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Reads one job from the store without sending anything. For a `race` job that has ended, `race` holds the recorded release counts, the release span and the outcome groups (state, status, body length, success, count), also when the race recorded no finding. A record that did not keep a field shows null for it, not zero. Other kinds have `race` null: use their own status command. An id that no job has exits 1 and names the nearest ids. Works with or without a running engine.
+Reads one job from the store without sending anything. For a `race` job that has
+ended, `race` holds the recorded release counts, the release span and the
+outcome groups (state, status, body length, success, count), also when the race
+recorded no finding. A record that did not keep a field shows null for it, not
+zero.
+
+Other kinds have `race` null: use their own status command. An id that no job
+has exits 1 and names the nearest ids. Works with or without a running engine.
 
 Examples:
   # Read a race job

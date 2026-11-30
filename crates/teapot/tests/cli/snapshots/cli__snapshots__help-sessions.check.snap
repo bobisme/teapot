@@ -34,7 +34,21 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Sends one GET of the probe URL as the session and one as anon (2 units; both are admitted before either is written, so a refusal spends nothing) and reports `logged-in`, `logged-out` (with the rule that matched) or `unknown` (no rule, a rule that cannot be used, a challenge blocked the probe, or the probe failed). With no rule, or with --infer, the two answers are diffed and a rule is PROPOSED (a 401, a redirect's location, or a sign-in phrase, never a value that looks generated) with why; --save writes it to config.toml, nothing else does. The probe URL is --url, else the last page the session fetched with a 2xx GET while this engine runs. A state report is exit 0 whatever the state: read `state`. Exit 1 for an unknown session or no probe URL, exit 4 when scope, the pass or a stop refuses the probe. No cookie or header value is printed. Needs a running engine; recorded in the audit log.
+Sends one GET of the probe URL as the session and one as anon (2 units; both are
+admitted before either is written, so a refusal spends nothing) and reports
+`logged-in`, `logged-out` (with the rule that matched) or `unknown` (no rule, a
+rule that cannot be used, a challenge blocked the probe, or the probe failed).
+
+With no rule, or with --infer, the two answers are diffed and a rule is PROPOSED
+(a 401, a redirect's location, or a sign-in phrase, never a value that looks
+generated) with why; --save writes it to config.toml, nothing else does.
+
+The probe URL is --url, else the last page the session fetched with a 2xx GET
+while this engine runs. A state report is exit 0 whatever the state: read
+`state`. Exit 1 for an unknown session or no probe URL, exit 4 when scope, the
+pass or a stop refuses the probe. No cookie or header value is printed.
+
+Needs a running engine; recorded in the audit log.
 
 Examples:
   # Is alice still logged in?

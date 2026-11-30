@@ -50,7 +50,31 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lists the leads of the project, best first. A lead is a hint that an endpoint deserves a person's attention; its rank is the rule's weight, made lower when the rule fires on many endpoints and halved once the endpoint has been tested. Only open leads are listed unless `--state` says otherwise (`dismissed`, `promoted`, `all`). Filters: `--rule`, `--host`, `--untested` or `--tested`. `-n/--limit` bounds the page (default 50, at most 1000); `--after` continues it, and the `next-page` advice carries the command. The `Next:` line is the top lead's follow-up command, ready to run; with `--json` every row has its `follow_up`. Titles and names come from targets and rules and are escaped in text. Lead rules run after a flow is stored: `--wait` answers once they have run on every flow stored when the command arrived (the per-flow rules, the site map and the cross-flow rules), at most `--wait-timeout` seconds (default 30); past it the list is what is there and the `lead-rules-behind` advice says how many flows the rules were behind. Without `--wait`, a list made while they are behind says so (`lead-rules-running`, and the `Next:` line is `teapot leads list --wait`). When nothing runs them (no engine, capture paused) `lead-rules-not-running` says why and `--wait` answers at once. Exit 0 in every case. Read-only; works with or without a running engine.
+Lists the leads of the project, best first. A lead is a hint that an endpoint
+deserves a person's attention; its rank is the rule's weight, made lower when
+the rule fires on many endpoints and halved once the endpoint has been tested.
+
+Only open leads are listed unless `--state` says otherwise (`dismissed`,
+`promoted`, `all`). Filters: `--rule`, `--host`, `--untested` or `--tested`.
+`-n/--limit` bounds the page (default 50, at most 1000); `--after` continues it,
+and the `next-page` advice carries the command.
+
+The `Next:` line is the top lead's follow-up command, ready to run; with
+`--json` every row has its `follow_up`. Titles and names come from targets and
+rules and are escaped in text.
+
+Lead rules run after a flow is stored: `--wait` answers once they have run on
+every flow stored when the command arrived (the per-flow rules, the site map and
+the cross-flow rules), at most `--wait-timeout` seconds (default 30); past it
+the list is what is there and the `lead-rules-behind` advice says how many flows
+the rules were behind.
+
+Without `--wait`, a list made while they are behind says so
+(`lead-rules-running`, and the `Next:` line is `teapot leads list --wait`). When
+nothing runs them (no engine, capture paused) `lead-rules-not-running` says why
+and `--wait` answers at once. Exit 0 in every case.
+
+Read-only; works with or without a running engine.
 
 Examples:
   # The open leads, best first

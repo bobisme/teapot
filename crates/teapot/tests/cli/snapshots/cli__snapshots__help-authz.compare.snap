@@ -46,7 +46,40 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Selects the flows FILTER matches (one per endpoint shape, the newest, unless --all) and runs a job (`jobs list`; kind `authz-compare`): each flow's request is sent TWICE as its reference session (the session it was recorded with, or --reference), then once as each session of --sessions (`anon`: no credentials) through the session sender, which removes the recorded Cookie and Authorization and applies the session's own (its CSRF tokens too), under each session's origins. Each answer is classified against the two references: same (the candidate got what the reference got: an IDOR when it should not), different, denied (401, 403, 404, a redirect away, a short refusal, logged out), blocked (a challenge, a refused send) or skipped (a paused session, a destination outside the session's origins, a reference that did not answer 2xx). What varies between the two references (a timestamp, a request id) is masked first. By default only GET and HEAD go out and nothing asks for a confirmation: the level-2 line below is about `--methods all` only, which sends state-changing requests again (off a terminal it needs --yes; the confirmation says how many are sent per session). Each flow costs 2 units plus one per session; --dry-run prints that count beside the units left and sends nothing; --max-requests is the job's budget. Without --wait it answers at once with the job id. With --wait it answers when the job ends with up to 2,000 stored rows, one per flow and session with the class, status, length and, for same and different, the `teapot flows diff` command. Ctrl-C ends the wait; the comparison keeps running. Results are stored for `authz matrix`; rows hold codes, statuses and lengths, never response text or a credential value. Exit 0 whatever the classes; exit 2 with --wait when the job was stopped; exit 4 when the run is refused. Needs a running engine.
+Selects the flows FILTER matches (one per endpoint shape, the newest, unless
+--all) and runs a job (`jobs list`; kind `authz-compare`): each flow's request
+is sent TWICE as its reference session (the session it was recorded with, or
+--reference), then once as each session of --sessions (`anon`: no credentials)
+through the session sender, which removes the recorded Cookie and Authorization
+and applies the session's own (its CSRF tokens too), under each session's
+origins.
+
+Each answer is classified against the two references: same (the candidate got
+what the reference got: an IDOR when it should not), different, denied (401,
+403, 404, a redirect away, a short refusal, logged out), blocked (a challenge, a
+refused send) or skipped (a paused session, a destination outside the session's
+origins, a reference that did not answer 2xx).
+
+What varies between the two references (a timestamp, a request id) is masked
+first.
+
+By default only GET and HEAD go out and nothing asks for a confirmation: the
+level-2 line below is about `--methods all` only, which sends state-changing
+requests again (off a terminal it needs --yes; the confirmation says how many
+are sent per session).
+
+Each flow costs 2 units plus one per session; --dry-run prints that count beside
+the units left and sends nothing; --max-requests is the job's budget. Without
+--wait it answers at once with the job id.
+
+With --wait it answers when the job ends with up to 2,000 stored rows, one per
+flow and session with the class, status, length and, for same and different, the
+`teapot flows diff` command. Ctrl-C ends the wait; the comparison keeps running.
+
+Results are stored for `authz matrix`; rows hold codes, statuses and lengths,
+never response text or a credential value. Exit 0 whatever the classes; exit 2
+with --wait when the job was stopped; exit 4 when the run is refused. Needs a
+running engine.
 
 Examples:
   # What a comparison would send and cost

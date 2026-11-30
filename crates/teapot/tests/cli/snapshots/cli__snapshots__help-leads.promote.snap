@@ -30,7 +30,15 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Turns the lead into one finding: its check id is the lead's rule, its confidence `tentative`, its severity `info` (a person grades it later), its source `lead`, the lead's title and detail are kept and the flows the lead was raised on are its evidence. `--note` is what you found; it is kept on the finding. The lead is then `promoted` and leaves `leads list`. Promoting a promoted lead changes nothing and says `already promoted`. It needs the running engine (the findings recorder lives there) and never asks for a confirmation: it deletes nothing and sends nothing.
+Turns the lead into one finding: its check id is the lead's rule, its confidence
+`tentative`, its severity `info` (a person grades it later), its source `lead`,
+the lead's title and detail are kept and the flows the lead was raised on are
+its evidence. `--note` is what you found; it is kept on the finding.
+
+The lead is then `promoted` and leaves `leads list`. Promoting a promoted lead
+changes nothing and says `already promoted`. It needs the running engine (the
+findings recorder lives there) and never asks for a confirmation: it deletes
+nothing and sends nothing.
 
 Examples:
   # Keep a lead as a finding

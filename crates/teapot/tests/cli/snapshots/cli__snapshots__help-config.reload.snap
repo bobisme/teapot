@@ -26,7 +26,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Use it after editing config.toml by hand: the file is checked and an invalid one is reported. An engine reads config.toml only at start-up and has no live reload yet, so the result says `applied: false` and advises a restart; nothing is pretended. Policy keys are refused while the engine's policy is locked.
+Use it after editing config.toml by hand: the file is checked and an invalid one
+is reported. An engine reads config.toml only at start-up and has no live reload
+yet, so the result says `applied: false` and advises a restart; nothing is
+pretended. Policy keys are refused while the engine's policy is locked.
 
 Examples:
   # Apply a hand edit

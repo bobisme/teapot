@@ -31,7 +31,14 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Fixes what a name resolves to for this project: the connector looks here before the system resolver, and under --enforce the pin is passed to playpen as `--host NAME=ADDR`. The name is written in canonical form (lower case, internationalized labels as `xn--`); an IP address is not a name. A name already pinned to other addresses needs `--replace`. Edits config.toml atomically and keeps your comments. A running engine reads pins at start, so restart it to apply.
+Fixes what a name resolves to for this project: the connector looks here before
+the system resolver, and under --enforce the pin is passed to playpen as
+`--host NAME=ADDR`. The name is written in canonical form (lower case,
+internationalized labels as `xn--`); an IP address is not a name.
+
+A name already pinned to other addresses needs `--replace`. Edits config.toml
+atomically and keeps your comments. A running engine reads pins at start, so
+restart it to apply.
 
 Examples:
   # Pin one address

@@ -30,7 +30,20 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Stops a running job: its requests in flight are cut before their next byte, no further request is admitted, and the job ends `stopped` with reason `operator`. The command returns when the job has ended, or after at most 10 seconds: then the job's `state` is `ending` and `ended` is false (it is cut and ends at its next step; look at `teapot jobs list`). Only that job stops: relayed traffic, other jobs and `teapot stop` are not touched; use --all for every running job. It only narrows, so it asks for no confirmation and is allowed while the policy is locked. Idempotent: a job that already ended is a no-op that exits 0 and says how it ended, and with no engine running no job is running, which it says too. An id that no job has exits 1 and names the nearest ids. Recorded in the audit log. Works with or without a running engine.
+Stops a running job: its requests in flight are cut before their next byte, no
+further request is admitted, and the job ends `stopped` with reason `operator`.
+
+The command returns when the job has ended, or after at most 10 seconds: then
+the job's `state` is `ending` and `ended` is false (it is cut and ends at its
+next step; look at `teapot jobs list`). Only that job stops: relayed traffic,
+other jobs and `teapot stop` are not touched; use --all for every running job.
+
+It only narrows, so it asks for no confirmation and is allowed while the policy
+is locked. Idempotent: a job that already ended is a no-op that exits 0 and says
+how it ended, and with no engine running no job is running, which it says too.
+An id that no job has exits 1 and names the nearest ids.
+
+Recorded in the audit log. Works with or without a running engine.
 
 Examples:
   # Stop a job

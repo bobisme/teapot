@@ -31,7 +31,11 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Removes one entry from the scope. Spell it as `scope list` shows it, with `--subdomains` and `--path` if it has them: an entry is the whole combination. An entry that is not in scope is an error that lists what is. A running engine refuses originated traffic to the host from the moment this returns. Recorded in the audit log.
+Removes one entry from the scope. Spell it as `scope list` shows it, with
+`--subdomains` and `--path` if it has them: an entry is the whole combination.
+An entry that is not in scope is an error that lists what is. A running engine
+refuses originated traffic to the host from the moment this returns. Recorded in
+the audit log.
 
 Examples:
   # Remove a host

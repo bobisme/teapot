@@ -36,7 +36,14 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Exports the public CA certificate as PEM (default) or DER, to a file or in the result. `--with-key` also exports the PRIVATE KEY, which lets its holder intercept your TLS wherever the root is trusted: it is a level 3 operation. A person must type the confirmation at a terminal; no flag skips it, and a script or agent is refused (exit 4). The key goes only to the file named by `--key-out`, created mode 0600; the command refuses if that file exists. The key is never printed or put in the result or the audit log. The attempt is audited.
+Exports the public CA certificate as PEM (default) or DER, to a file or in the
+result. `--with-key` also exports the PRIVATE KEY, which lets its holder
+intercept your TLS wherever the root is trusted: it is a level 3 operation.
+
+A person must type the confirmation at a terminal; no flag skips it, and a
+script or agent is refused (exit 4). The key goes only to the file named by
+`--key-out`, created mode 0600; the command refuses if that file exists. The key
+is never printed or put in the result or the audit log. The attempt is audited.
 
 Examples:
   # Print the certificate

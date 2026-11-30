@@ -32,7 +32,15 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Prints the session's state, origins, cookie names with domain and expiry, header names, secret names, the login macro and the logged-out rule: no values. --values adds the values (marked sensitive): they are credentials, so keep the output out of reports. It is destructive level 2 (off a terminal it needs --yes) so that it is a deliberate act, and it is recorded in the audit log (command and session name, never a value); a plain show is not recorded. Read-only otherwise, so a locked project can still be inspected; works with no engine running.
+Prints the session's state, origins, cookie names with domain and expiry, header
+names, secret names, the login macro and the logged-out rule: no values.
+--values adds the values (marked sensitive): they are credentials, so keep the
+output out of reports.
+
+It is destructive level 2 (off a terminal it needs --yes) so that it is a
+deliberate act, and it is recorded in the audit log (command and session name,
+never a value); a plain show is not recorded. Read-only otherwise, so a locked
+project can still be inspected; works with no engine running.
 
 Examples:
   # One session

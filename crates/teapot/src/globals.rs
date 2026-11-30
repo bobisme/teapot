@@ -294,6 +294,8 @@ impl Globals {
             header: !self.no_header,
             bool_words: &[],
             rows_field: None,
+            omit_empty: false,
+            fields_given: false,
             facts: false,
         }
     }

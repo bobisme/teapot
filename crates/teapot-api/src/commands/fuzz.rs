@@ -677,7 +677,8 @@ impl Command for FuzzStatus {
     type Output = FuzzReport;
     const SPEC: CommandSpec =
         CommandSpec::new("fuzz.status", "Show a fuzz run's progress or result", "fuzz")
-            .about(
+            .omit_empty()
+    .about(
                 "Shows one fuzz run: its state, the positions and payload sources, the requests planned, sent and refused, the \
                  rows stored, how many matched and how many differed from the baseline, the commonest statuses, the units and \
                  the pass's units left, start and end, and the command that shows the rows. With no job id, the latest fuzz \

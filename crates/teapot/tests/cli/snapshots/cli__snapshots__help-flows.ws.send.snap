@@ -32,7 +32,14 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Injects one complete text or binary message into an existing live WebSocket connection; it never opens a connection. Server-bound injection is originated traffic: current scope, pass, exact connected address, stop state and one request unit are checked before enqueue. It is level 2 and needs `--yes` off a terminal. Client-bound injection spends no request unit. `--dry-run` validates arguments and live-flow identity but sends nothing.
+Injects one complete text or binary message into an existing live WebSocket
+connection; it never opens a connection. Server-bound injection is originated
+traffic: current scope, pass, exact connected address, stop state and one
+request unit are checked before enqueue. It is level 2 and needs `--yes` off a
+terminal.
+
+Client-bound injection spends no request unit. `--dry-run` validates arguments
+and live-flow identity but sends nothing.
 
 Examples:
   # Preview a server-bound message

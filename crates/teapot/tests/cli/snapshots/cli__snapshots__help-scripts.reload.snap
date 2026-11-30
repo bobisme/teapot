@@ -31,7 +31,17 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Reads the script directories again and loads what changed into both Lua states at once: a flow meets the old set or the new one, never half of each. A script that fails to load keeps its previous revision running (the result and `scripts list` show the error with file and line); a new project script, or one whose file changed, does not run until `scripts trust` approves its digest. `name` limits the rows shown, not what is loaded. Needs a running engine; an engine reads the scripts once at start-up, and when a reload is already running this one is refused at once. The change is recorded in the audit log.
+Reads the script directories again and loads what changed into both Lua states
+at once: a flow meets the old set or the new one, never half of each.
+
+A script that fails to load keeps its previous revision running (the result and
+`scripts list` show the error with file and line); a new project script, or one
+whose file changed, does not run until `scripts trust` approves its digest.
+`name` limits the rows shown, not what is loaded.
+
+Needs a running engine; an engine reads the scripts once at start-up, and when a
+reload is already running this one is refused at once. The change is recorded in
+the audit log.
 
 Examples:
   # Load the scripts again

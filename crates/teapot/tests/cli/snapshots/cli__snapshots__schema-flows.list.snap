@@ -21,13 +21,6 @@ expression: pretty(schema)
             "description": "Count the matching flows instead of listing them.",
             "type": "boolean"
           },
-          "fence": {
-            "description": "Internal request for a writer-ordered attach fence.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "fields": {
             "default": [],
             "description": "Columns to show in text (the global `--fields`); checked against the\nrow's fields.",
@@ -38,18 +31,9 @@ expression: pretty(schema)
           },
           "filter": {
             "default": [],
-            "description": "Filter terms (`host:api.example.com status:5xx`); every term must\nmatch. No filter lists every flow. The grammar is in this command's\nhelp.",
+            "description": "Filter terms (`host:api.example.com status:5xx`); every term must\nmatch. No filter lists every flow. The grammar is in this command's\nhelp. The words after the command, or `--filter`, as `sitemap show`\ntakes them.",
             "items": {
               "type": "string"
-            },
-            "type": "array"
-          },
-          "ids": {
-            "description": "Internal bounded lookup of current rows for these IDs.",
-            "items": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
             },
             "type": "array"
           },
@@ -188,6 +172,13 @@ expression: pretty(schema)
           "message": {
             "description": "One line for people.",
             "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "reason": {
             "description": "Stable kebab-case reason.",

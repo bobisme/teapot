@@ -29,7 +29,18 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Sets a paused session back to active, so sends as it are no longer refused (session-paused), and the next logged-out answer is handled as a first one: one login with its login macro and one retry of a GET or HEAD, then a pause again if it is still logged out. Use it after dealing with why it was paused (the reason and evidence flows are in the result and in `sessions show`). It does NOT log in and does NOT test the session: `sessions capture` logs in again, `sessions check` tests it. A session that is not paused is left as it is (exit 0). It sends nothing. --dry-run says what would change. A running engine sees the change at once. Recorded in the audit log without any value.
+Sets a paused session back to active, so sends as it are no longer refused
+(session-paused), and the next logged-out answer is handled as a first one: one
+login with its login macro and one retry of a GET or HEAD, then a pause again if
+it is still logged out.
+
+Use it after dealing with why it was paused (the reason and evidence flows are
+in the result and in `sessions show`). It does NOT log in and does NOT test the
+session: `sessions capture` logs in again, `sessions check` tests it. A session
+that is not paused is left as it is (exit 0). It sends nothing.
+
+--dry-run says what would change. A running engine sees the change at once.
+Recorded in the audit log without any value.
 
 Examples:
   # See why it is paused and what would change

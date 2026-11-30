@@ -30,7 +30,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Defined by the script `orders` (line 7) with t.command. It exists only while an engine that loaded the script runs (`teapot commands list` lists them); the result is the value the handler returned, under `result`.
+Defined by the script `orders` (line 7) with t.command. It exists only while an
+engine that loaded the script runs (`teapot commands list` lists them); the
+result is the value the handler returned, under `result`.
 
 Examples:
   # Run orders.show

@@ -30,7 +30,15 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Marks the finding (id or fingerprint) dismissed with your reason. A dismissed fingerprint that a later scan finds again stays dismissed (its seen count and evidence still grow), so it does not come back into `findings list`; `findings list --state dismissed` shows what was dismissed and why. It never asks for a confirmation: it deletes nothing. Dismissing a dismissed finding changes nothing and says `already dismissed`, with the reason it has. With no engine running the command takes the project lock; with one it writes through the engine's store writer, and the findings count in the header follows.
+Marks the finding (id or fingerprint) dismissed with your reason. A dismissed
+fingerprint that a later scan finds again stays dismissed (its seen count and
+evidence still grow), so it does not come back into `findings list`;
+`findings list --state dismissed` shows what was dismissed and why.
+
+It never asks for a confirmation: it deletes nothing. Dismissing a dismissed
+finding changes nothing and says `already dismissed`, with the reason it has.
+With no engine running the command takes the project lock; with one it writes
+through the engine's store writer, and the findings count in the header follows.
 
 Examples:
   # Dismiss a finding

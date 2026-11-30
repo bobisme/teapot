@@ -2,18 +2,18 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
-endpoints finished       0
-endpoints planned        1
-estimated requests       10176
-findings recorded        0
-maximum units            10000
-probe requests recorded  0
-request errors           0
-requests refused         0
-requests sent            0
+errors                   0
+findings.reported        0
+plan.endpoints           1
+plan.requests.at_most    10176
+plan.units               10000
+probe.requests           0
+progress.endpoints_done  0
+progress.work_ran        0
+refused_total            0
+sent                     0
 stage                    planned
 state                    planned
-work recorded            0
 Warn: authz.idor did not run: it compares the answers of two stored sessions and --sessions named none; give --sessions with two or more sessions to run it; nothing was sent for it
 Note: nothing was sent; the scan sends at most 10176 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1440 if no probe reacts and nothing is found); unmetered (no pass ceiling)
 Warn: with --methods all, 360 request(s) go to endpoints that are not GET or HEAD if nothing reacts, at most 2544: each repeats a state-changing request

@@ -906,6 +906,29 @@ fn state_is_a_filter_field_and_status_is_not_state() {
             .collect();
         assert_eq!(got, ids, "{filter}");
     }
+    // bn-2nvu: `--filter` is the same filter as the words, as `sitemap show`
+    // takes it; both forms add terms.
+    for args in [
+        vec!["flows", "list", "--filter", "state:error", "--json"],
+        vec!["flows", "list", "--filter=state:error", "--json"],
+        vec![
+            "flows",
+            "list",
+            "not",
+            "--filter",
+            "state:complete",
+            "--json",
+        ],
+    ] {
+        let v = json(&run(&root, &args));
+        let got: Vec<u64> = v["flows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| r["id"].as_u64().expect("id"))
+            .collect();
+        assert_eq!(got, [2], "{args:?}");
+    }
     // `status:live` is an HTTP-status test and says so.
     let out = run(&root, &["flows", "list", "status:live"]);
     assert_eq!(code(&out), 1);

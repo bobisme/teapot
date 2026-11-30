@@ -29,7 +29,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Forwards the paused post-Lua message unchanged. This explicit bypass does not reinterpret an out-of-scope connection as originated traffic. Needs a running engine.
+Forwards the paused post-Lua message unchanged. This explicit bypass does not
+reinterpret an out-of-scope connection as originated traffic. Needs a running
+engine.
 
 Examples:
   # Forward a paused WebSocket message

@@ -29,7 +29,11 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Deletes the session's row, with its cookies, header values and secrets, and its `[sessions.<name>]` table in config.toml; when it is the default session there is none afterwards. The values cannot be recovered. Destructive level 2: off a terminal it needs --yes, and without it exits 1 and removes nothing. --dry-run says what would go. Recorded in the audit log without any value.
+Deletes the session's row, with its cookies, header values and secrets, and its
+`[sessions.<name>]` table in config.toml; when it is the default session there
+is none afterwards. The values cannot be recovered. Destructive level 2: off a
+terminal it needs --yes, and without it exits 1 and removes nothing. --dry-run
+says what would go. Recorded in the audit log without any value.
 
 Examples:
   # See what would go

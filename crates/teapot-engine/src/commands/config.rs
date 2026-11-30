@@ -183,20 +183,63 @@ fn unknown_field(message: &str) -> Option<&str> {
         .map(|(name, _)| name)
 }
 
-fn unknown_key(key: &str, parts: &[String], bad: &str, valid: &[String]) -> CommandError {
-    let suggestion = nearest(bad, valid.iter().map(String::as_str));
-    let mut message = format!("no setting named `{key}`");
-    let mut fix = "teapot config keys".to_owned();
-    if let Some(good) = suggestion {
-        let fixed: Vec<&str> = parts
-            .iter()
-            .map(|p| if p == bad { good } else { p.as_str() })
-            .collect();
-        let _ = write!(message, "; did you mean `{}`?", fixed.join("."));
-        fix = format!("teapot config set {} <value>", fixed.join("."));
-    } else if !valid.is_empty() {
-        let _ = write!(message, "; valid here: {}", valid.join(", "));
+/// The command a key error names in its fix: `get`, `set` or `unset`, and
+/// the sections the key was checked against.
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    verb: &'static str,
+    registry: &'a [SectionEntry],
+}
+
+impl Asked<'_> {
+    /// The command that runs this verb on `key`.
+    fn command(self, key: &str) -> String {
+        if self.verb == "set" {
+            format!("teapot config set {key} <value>")
+        } else {
+            format!("teapot config {} {key}", self.verb)
+        }
     }
+}
+
+/// bn-2s0g: suggests a registered key close to the whole of `key` (or `key`
+/// with the bad part replaced, when that is a registered key), with the same
+/// verb; with none close, points to `config keys`.
+fn unknown_key(
+    key: &str,
+    parts: &[String],
+    bad: &str,
+    valid: &[String],
+    asked: Asked<'_>,
+) -> CommandError {
+    let known: Vec<&str> = asked
+        .registry
+        .iter()
+        .flat_map(|s| s.keys().iter().map(|k| k.key))
+        .collect();
+    let suggestion = nearest(key, known.iter().copied())
+        .map(str::to_owned)
+        .or_else(|| {
+            let good = nearest(bad, valid.iter().map(String::as_str))?;
+            let fixed: Vec<&str> = parts
+                .iter()
+                .map(|p| if p == bad { good } else { p.as_str() })
+                .collect();
+            let fixed = fixed.join(".");
+            known.contains(&fixed.as_str()).then_some(fixed)
+        });
+    let mut message = format!("no setting named `{key}`");
+    let fix = if let Some(good) = suggestion {
+        let _ = write!(message, "; did you mean `{good}`?");
+        asked.command(&good)
+    } else {
+        // A short list helps; every section name does not.
+        if !valid.is_empty() && valid.len() <= 8 {
+            let _ = write!(message, "; valid here: {}", valid.join(", "));
+        }
+        message.push_str("; `teapot config keys` lists every key");
+        "teapot config keys".to_owned()
+    };
     CommandError::usage("unknown-key", message).with_fix(fix)
 }
 
@@ -205,24 +248,20 @@ fn section_names(registry: &[SectionEntry]) -> Vec<String> {
     registry.iter().map(|e| e.name().to_owned()).collect()
 }
 
-fn check_section(
-    key: &str,
-    parts: &[String],
-    registry: &[SectionEntry],
-) -> Result<(), CommandError> {
-    let names = section_names(registry);
+fn check_section(key: &str, parts: &[String], asked: Asked<'_>) -> Result<(), CommandError> {
+    let names = section_names(asked.registry);
     if names.iter().any(|n| *n == parts[0]) {
         Ok(())
     } else {
-        Err(unknown_key(key, parts, &parts[0], &names))
+        Err(unknown_key(key, parts, &parts[0], &names, asked))
     }
 }
 
 /// A [`ConfigError`] from validating an edit of `key`.
-fn edit_error(error: &ConfigError, key: &str, parts: &[String]) -> CommandError {
+fn edit_error(error: &ConfigError, key: &str, parts: &[String], asked: Asked<'_>) -> CommandError {
     if let ConfigError::Section { message, .. } = error {
         if let Some(bad) = unknown_field(message) {
-            return unknown_key(key, parts, bad, &expected_fields(message));
+            return unknown_key(key, parts, bad, &expected_fields(message), asked);
         }
         return CommandError::usage("invalid-value", format!("`{key}`: {message}"))
             .with_fix(format!("teapot config get {key}"));
@@ -233,7 +272,13 @@ fn edit_error(error: &ConfigError, key: &str, parts: &[String]) -> CommandError 
 /// [`edit_error`] for a value given to `config set`, with the value taken out
 /// of the message: it is a secret argument (it may be a pasted token), and a
 /// validation message can quote it (``unknown variant `...` ``).
-fn set_error(error: &ConfigError, key: &str, parts: &[String], value: &str) -> CommandError {
+fn set_error(
+    error: &ConfigError,
+    key: &str,
+    parts: &[String],
+    value: &str,
+    asked: Asked<'_>,
+) -> CommandError {
     if let ConfigError::Section { message, .. } = error
         && unknown_field(message).is_none()
         && let Some(message) = replace_word(message, value, "<value>")
@@ -241,7 +286,7 @@ fn set_error(error: &ConfigError, key: &str, parts: &[String], value: &str) -> C
         return CommandError::usage("invalid-value", format!("`{key}`: {message}"))
             .with_fix(format!("teapot config get {key}"));
     }
-    edit_error(error, key, parts)
+    edit_error(error, key, parts, asked)
 }
 
 /// `text` with each whole-word occurrence of `word` (not inside a longer run
@@ -504,7 +549,11 @@ pub(crate) fn get(
 ) -> Result<Reply<SettingValue>, CommandError> {
     let parts = parse_key(&args.key)?;
     let config = load(ctx, registry, false)?;
-    check_section(&args.key, &parts, registry)?;
+    let asked = Asked {
+        verb: "get",
+        registry,
+    };
+    check_section(&args.key, &parts, asked)?;
     if let Some(item) = lookup(&config, &parts) {
         return Ok(Reply::new(SettingValue {
             key: args.key.clone(),
@@ -512,7 +561,7 @@ pub(crate) fn get(
             set: true,
         }));
     }
-    check_known(&config, &args.key, &parts)?;
+    check_known(&config, &args.key, &parts, asked)?;
     Ok(Reply::new(SettingValue {
         key: args.key.clone(),
         value: None,
@@ -526,13 +575,18 @@ pub(crate) fn get(
 }
 
 /// Fails with the nearest key when the section has no setting `parts`.
-fn check_known(config: &Config, key: &str, parts: &[String]) -> Result<(), CommandError> {
+fn check_known(
+    config: &Config,
+    key: &str,
+    parts: &[String],
+    asked: Asked<'_>,
+) -> Result<(), CommandError> {
     let mut probe = config.clone();
     apply(&mut probe, key, parts, Value::from(0))?;
     match probe.validate() {
         Err(e @ ConfigError::Section { .. }) => match &e {
             ConfigError::Section { message, .. } if unknown_field(message).is_some() => {
-                Err(edit_error(&e, key, parts))
+                Err(edit_error(&e, key, parts, asked))
             }
             _ => Ok(()),
         },
@@ -549,7 +603,11 @@ pub(crate) fn set(
     let key = args.key.as_str();
     let parts = parse_key(key)?;
     refuse_secret(key, &parts, registry)?;
-    check_section(key, &parts, registry)?;
+    let asked = Asked {
+        verb: "set",
+        registry,
+    };
+    check_section(key, &parts, asked)?;
     let config = load(ctx, registry, true)?;
     let previous = lookup(&config, &parts).map(to_json);
     let mut first_error = None;
@@ -570,13 +628,15 @@ pub(crate) fn set(
     let Some(config) = chosen else {
         return Err(first_error.map_or_else(
             || bad_key(key, "the value was not accepted"),
-            |e| set_error(&e, key, &parts, args.value.expose()),
+            |e| set_error(&e, key, &parts, args.value.expose(), asked),
         ));
     };
     let value = lookup(&config, &parts).map(to_json);
     let changed = value != previous;
     if changed && !args.dry_run {
-        config.save().map_err(|e| edit_error(&e, key, &parts))?;
+        config
+            .save()
+            .map_err(|e| edit_error(&e, key, &parts, asked))?;
     }
     let saved = changed && !args.dry_run;
     let reply = Reply::new(SettingChange {
@@ -607,13 +667,19 @@ pub(crate) fn unset(
 ) -> Result<Reply<SettingChange>, CommandError> {
     let key = args.key.as_str();
     let parts = parse_key(key)?;
-    check_section(key, &parts, registry)?;
+    let asked = Asked {
+        verb: "unset",
+        registry,
+    };
+    check_section(key, &parts, asked)?;
     let mut config = load(ctx, registry, true)?;
-    check_known(&config, key, &parts)?;
+    check_known(&config, key, &parts, asked)?;
     let previous = remove(&mut config, &parts).map(|i| to_json(&i));
     let changed = previous.is_some();
     if changed && !args.dry_run {
-        config.save().map_err(|e| edit_error(&e, key, &parts))?;
+        config
+            .save()
+            .map_err(|e| edit_error(&e, key, &parts, asked))?;
     }
     let saved = changed && !args.dry_run;
     let reply = Reply::new(SettingChange {
@@ -932,7 +998,37 @@ mod tests {
             );
             let err = call(&dir, "config.get", json!({"key": key})).expect_err("get typo");
             assert_eq!(err.reason(), "unknown-key", "{key}");
+            // bn-2s0g: the fix repeats the command that was run.
+            assert_eq!(
+                err.fix(),
+                Some(format!("teapot config get {near}").as_str()),
+                "{key}"
+            );
+            let err = call(&dir, "config.unset", json!({"key": key})).expect_err("unset typo");
+            assert_eq!(
+                err.fix(),
+                Some(format!("teapot config unset {near}").as_str())
+            );
         }
+        // bn-2s0g: a key near no registered key suggests no key (`nope` is
+        // near the section `scope`, but `scope.key` is no setting either);
+        // the fix lists the keys.
+        let err = call(&dir, "config.get", json!({"key": "nope.key"})).expect_err("unknown");
+        assert_eq!(err.reason(), "unknown-key");
+        assert!(!err.message().contains("did you mean"), "{}", err.message());
+        assert!(
+            err.message().contains("teapot config keys"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(err.fix(), Some("teapot config keys"));
+        let err = call(&dir, "config.get", json!({"key": "proxy.prot"})).expect_err("near");
+        assert!(
+            err.message().contains("did you mean `proxy.port`?"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(err.fix(), Some("teapot config get proxy.port"));
         let err = set(&dir, "zzzzzz.q", "1").expect_err("far");
         assert_eq!(err.reason(), "unknown-key");
         assert!(err.message().contains("no setting named"));

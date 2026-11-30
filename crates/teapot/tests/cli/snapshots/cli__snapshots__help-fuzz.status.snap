@@ -29,7 +29,15 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows one fuzz run: its state, the positions and payload sources, the requests planned, sent and refused, the rows stored, how many matched and how many differed from the baseline, the commonest statuses, the units and the pass's units left, start and end, and the command that shows the rows. With no job id, the latest fuzz job. It reads the job's row and the result rows' counts only, never the flows, so it is cheap to call often. Works with or without a running engine (without one, a run left running is shown as interrupted).
+Shows one fuzz run: its state, the positions and payload sources, the requests
+planned, sent and refused, the rows stored, how many matched and how many
+differed from the baseline, the commonest statuses, the units and the pass's
+units left, start and end, and the command that shows the rows.
+
+With no job id, the latest fuzz job. It reads the job's row and the result rows'
+counts only, never the flows, so it is cheap to call often. Works with or
+without a running engine (without one, a run left running is shown as
+interrupted).
 
 Examples:
   # The latest fuzz run

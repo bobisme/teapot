@@ -26,7 +26,17 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lists the macros in .teapot/macros/: name, steps, how many of them change state on the target, `verified` or `unverified` (a macro that was only checked, or changed since it was verified, is unverified wherever it is used), and when it last ran. A file that cannot be read is listed as `broken` with the reason word, line and column, and the command still exits 0: look at the `status` of each row. Macro files can come from someone else's project, so names are escaped, and no credential value is ever shown (a file that holds one is broken). Read-only; works with or without a running engine.
+Lists the macros in .teapot/macros/: name, steps, how many of them change state
+on the target, `verified` or `unverified` (a macro that was only checked, or
+changed since it was verified, is unverified wherever it is used), and when it
+last ran.
+
+A file that cannot be read is listed as `broken` with the reason word, line and
+column, and the command still exits 0: look at the `status` of each row. Macro
+files can come from someone else's project, so names are escaped, and no
+credential value is ever shown (a file that holds one is broken).
+
+Read-only; works with or without a running engine.
 
 Examples:
   # What macros are there

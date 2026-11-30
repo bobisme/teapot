@@ -782,6 +782,32 @@ fn a_filter_asks_the_flows_of_each_node_and_the_nodes_commands_list_their_flows(
     assert_eq!(kinds(&posts, "node")[0]["method"], "POST");
     let none = json(&["sitemap", "show", "--filter", "status:404"]);
     assert_eq!(kinds(&none, "node").len(), 0);
+    // bn-2nvu: the filter words after HOST are the same filter, as
+    // `flows list` takes them; both forms add terms.
+    let label = a["host"].as_str().expect("host");
+    let host = label.split_once("://").map_or(label, |(_, h)| h);
+    let host = host.split(':').next().expect("name").to_owned();
+    let words = json(&["sitemap", "show", &host, "status:5xx"]);
+    assert_eq!(words["sitemap"]["nodes"], 1, "{words:#}");
+    assert_eq!(kinds(&words, "node")[0]["path"], "/api/b");
+    let both = json(&[
+        "sitemap",
+        "show",
+        &host,
+        "method:get",
+        "--filter",
+        "status:5xx",
+    ]);
+    assert_eq!(kinds(&both, "node").len(), 1, "{both:#}");
+    let none = json(&[
+        "sitemap",
+        "show",
+        &host,
+        "method:get",
+        "--filter",
+        "status:404",
+    ]);
+    assert_eq!(kinds(&none, "node").len(), 0, "{none:#}");
     // A bad filter is the same usage error `flows list` gives.
     let bad = run_in(
         tmp.path(),

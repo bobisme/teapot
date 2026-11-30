@@ -761,6 +761,7 @@ impl Command for ScanStatus {
         "Show a scan's progress or result",
         "scan",
     )
+    .omit_empty()
     .about(
         "Shows one scan (the latest when no job id is given): its state and stage, the plan and its \
          estimate, the endpoints and how far each got, the probe stage's counts (silent points \

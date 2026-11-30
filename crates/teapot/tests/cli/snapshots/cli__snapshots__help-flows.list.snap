@@ -9,26 +9,96 @@ Usage: teapot flows list [OPTIONS] [FILTER]...
 Arguments:
   [FILTER]...  Filter terms (`host:api.example.com status:5xx`); every term must
                match. No filter lists every flow. The grammar is in this command's
-               help.
+               help. The words after the command, or `--filter`, as `sitemap show`
+               takes them.
 
 Options:
-      --after <CURSOR>  Continue after this cursor, from the `next-page` advice of the call
-                        before (same filter, sort and order).
-      --count           Count the matching flows instead of listing them.
-      --fence <FENCE>   Internal request for a writer-ordered attach fence.
-      --ids <IDS>       Internal bounded lookup of current rows for these IDs.
-  -n, --limit <LIMIT>   Most rows, 1 to 1000. [default: 50]
-      --order <ORDER>   `newest` (default) or `oldest` first. [default: newest] [possible values: newest, oldest]
-      --sort <SORT>     What to order by: `id`, `time`, `size` or `status` (flows in flight last). [default: id] [possible values: id, time, size, status]
-  -h, --help            Print help
+      --filter <FILTER>  The same as the FILTER words; may be given more than once.
+      --after <CURSOR>   Continue after this cursor, from the `next-page` advice of the call
+                         before (same filter, sort and order).
+      --count            Count the matching flows instead of listing them.
+  -n, --limit <LIMIT>    Most rows, 1 to 1000. [default: 50]
+      --order <ORDER>    `newest` (default) or `oldest` first. [default: newest] [possible values: newest, oldest]
+      --sort <SORT>      What to order by: `id`, `time`, `size` or `status` (flows in flight last). [default: id] [possible values: id, time, size, status]
+  -h, --help             Print help
 
-Global options: --project, --format/--json, --fields, --no-header, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
+Global options: --project, --format/--json, --fields, --no-header, --raw,
+--quiet and --no-color apply; the engine flags (--pass, --enforce,
+--lock-policy), --yes and --dry-run do not (see `teapot --help`).
 
-Lists the project's flows, newest first, filtered by the filter language. Pages are cut by a keyset cursor: the `next-page` advice gives the cursor and the command for the next page. Paging by ID (the default) visits every matching flow once even while flows are being captured. With `--sort time|size|status`, flows still in flight (live or intercepted) come last, by ID, in either order: paging lists no flow twice and every flow that did not end meanwhile once, but a flow that ends while you page moves to its final place and is missed if the pages already passed it. Filters on bodies and other terms the index cannot answer are checked flow by flow; that work is bounded per call, and when it stops early the reply says so (`scan-stopped`) with the command that continues. Text shows the columns of `--fields` (default: id method host path status size type time refused); --json has every field. Use `--fields id,proto` to show the protocol in text. With the engine running, the list first waits (at most one store batch) for what the engine has already captured, so a flow whose client has its answer is there; one still in flight shows as `state:live`. Read-only; works with no engine running.
+Lists the project's flows, newest first, filtered by the filter language. Pages
+are cut by a keyset cursor: the `next-page` advice gives the cursor and the
+command for the next page. Paging by ID (the default) visits every matching flow
+once even while flows are being captured.
 
-Filter grammar: terms separated by a space must all match; `or`, `not` (or a leading `-`) and parentheses combine them; a bare word or "quoted phrase" searches the URL, headers and bodies; `field:value` tests one field; `field~/regex/i` is a regular expression (`i`: ignore case). Fields: host, status, method, path, url, scheme, port, type, size, req.size, res.size, time, header, req.header, res.header, body, req.body, res.body, is, has, state, proto, noise, tag, session, in. `host:example.com` includes its subdomains. `path:/admin` is a prefix on a segment boundary (/admin, /admin/x; not /administrator) and `path:/api/*` is a glob over the whole path. `status:` is the HTTP status (`404`, `5xx`, `>=400`), never the flow's state: use `state:` (live, intercepted, complete, error, passthrough, malformed, interrupted). `proto:h1` matches HTTP/1.0 and HTTP/1.1, `proto:h2` HTTP/2, and `proto:ws` recorded WebSocket upgrades. Upgraded flows match `proto:ws` only. `is:` takes intercepted, replay, websocket, error, refused, noise, tls, challenge (a bot-protection challenge, tagged `challenge`); `has:` takes finding, response, body, cookie. `tag:` takes a tag name or glob: the browser's own service calls that teapot refused carry `tag:browser-own`; every refused flow, with its code in the `refused` field, matches `is:refused`. Sizes take kb/mb, times take ms/s (`size:>1mb time:>2s`).
+With `--sort time|size|status`, flows still in flight (live or intercepted) come
+last, by ID, in either order: paging lists no flow twice and every flow that did
+not end meanwhile once, but a flow that ends while you page moves to its final
+place and is missed if the pages already passed it.
 
-Noise: every flow has a noise class, given when it was captured: `static` (images, fonts, stylesheets and media, by content type or file extension; a script is never static), `telemetry` (analytics and ad beacons), `browser` (the browser's own updates, Safe Browsing, connectivity and captive-portal checks), or `none`. `noise:none`, `noise:static`, `noise:telemetry`, `noise:browser` and `noise:any` (every class but `none`, the same as `is:noise`) filter on it; `--fields noise` shows it. This command never hides noise: every flow is listed, and when some of the rows shown are noise an advice line (`noise-shown`) gives how many and the command that leaves them out. (The TUI hides noise by default.) Traffic to a host in scope is never noise, except static assets (a stylesheet of the target is `static`). The bundled list can be extended and overridden in `config.toml` (`[noise] extra`, `never`; read when the engine starts). A flow captured before noise classes existed (project schema 3) has no class until the engine first starts over the project: it classifies each such flow once, with the `[noise]` and scope of that start, and until then the flow reads as `none`. Stored classes are not recomputed when the config or scope changes later.
+Filters on bodies and other terms the index cannot answer are checked flow by
+flow; that work is bounded per call, and when it stops early the reply says so
+(`scan-stopped`) with the command that continues.
+
+Text shows the columns of `--fields` (default: id method host path status size
+type time refused); --json has every field. Use `--fields id,proto` to show the
+protocol in text.
+
+With the engine running, the list first waits (at most one store batch) for what
+the engine has already captured, so a flow whose client has its answer is there;
+one still in flight shows as `state:live`. Read-only; works with no engine
+running.
+
+Filter grammar: terms separated by a space must all match; `or`, `not` (or a
+leading `-`) and parentheses combine them; a bare word or "quoted phrase"
+searches the URL, headers and bodies; `field:value` tests one field;
+`field~/regex/i` is a regular expression (`i`: ignore case).
+
+Fields: host, status, method, path, url, scheme, port, type, size, req.size,
+res.size, time, header, req.header, res.header, body, req.body, res.body, is,
+has, state, proto, noise, tag, session, in. `host:example.com` includes its
+subdomains.
+
+`path:/admin` is a prefix on a segment boundary (/admin, /admin/x; not
+/administrator) and `path:/api/*` is a glob over the whole path. `status:` is
+the HTTP status (`404`, `5xx`, `>=400`), never the flow's state: use `state:`
+(live, intercepted, complete, error, passthrough, malformed, interrupted).
+
+`proto:h1` matches HTTP/1.0 and HTTP/1.1, `proto:h2` HTTP/2, and `proto:ws`
+recorded WebSocket upgrades. Upgraded flows match `proto:ws` only. `is:` takes
+intercepted, replay, websocket, error, refused, noise, tls, challenge (a
+bot-protection challenge, tagged `challenge`); `has:` takes finding, response,
+body, cookie.
+
+`tag:` takes a tag name or glob: the browser's own service calls that teapot
+refused carry `tag:browser-own`; every refused flow, with its code in the
+`refused` field, matches `is:refused`. Sizes take kb/mb, times take ms/s
+(`size:>1mb time:>2s`).
+
+Noise: every flow has a noise class, given when it was captured: `static`
+(images, fonts, stylesheets and media, by content type or file extension; a
+script is never static), `telemetry` (analytics and ad beacons), `browser` (the
+browser's own updates, Safe Browsing, connectivity and captive-portal checks),
+or `none`.
+
+`noise:none`, `noise:static`, `noise:telemetry`, `noise:browser` and `noise:any`
+(every class but `none`, the same as `is:noise`) filter on it; `--fields noise`
+shows it.
+
+This command never hides noise: every flow is listed, and when some of the rows
+shown are noise an advice line (`noise-shown`) gives how many and the command
+that leaves them out. (The TUI hides noise by default.) Traffic to a host in
+scope is never noise, except static assets (a stylesheet of the target is
+`static`).
+
+The bundled list can be extended and overridden in `config.toml`
+(`[noise] extra`, `never`; read when the engine starts).
+
+A flow captured before noise classes existed (project schema 3) has no class
+until the engine first starts over the project: it classifies each such flow
+once, with the `[noise]` and scope of that start, and until then the flow reads
+as `none`. Stored classes are not recomputed when the config or scope changes
+later.
 
 Examples:
   # Server errors from one API

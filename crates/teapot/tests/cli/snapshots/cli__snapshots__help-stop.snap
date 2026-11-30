@@ -26,7 +26,23 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Cancels every replay, send, edited intercept resume, rule-originated request and job in flight before its next byte is written: a request already partly written is cut, its flow marked interrupted with the reason and never retried. It is one-shot: traffic the browser or another client sends through the proxy keeps flowing under pass.relay, and new commands are accepted at once without `teapot resume`. It only narrows, so it asks for no confirmation. Exit 0, also when nothing was running or no engine runs. The stop is in the audit log and in `teapot proxy status`. Script jobs (script commands, `scripts run`) are jobs: each running one ends at once, even one only sleeping or reading flows, with exit 4, reason `operator` and error kind `stopped`, and is listed as cancelled. Hooks are not jobs: they keep running on relayed traffic, which a stop does not halt, and their edits follow the rules of any edit to relayed traffic (scope and pass checks; under a pass stop the gate refuses as before).
+Cancels every replay, send, edited intercept resume, rule-originated request and
+job in flight before its next byte is written: a request already partly written
+is cut, its flow marked interrupted with the reason and never retried.
+
+It is one-shot: traffic the browser or another client sends through the proxy
+keeps flowing under pass.relay, and new commands are accepted at once without
+`teapot resume`. It only narrows, so it asks for no confirmation. Exit 0, also
+when nothing was running or no engine runs.
+
+The stop is in the audit log and in `teapot proxy status`. Script jobs (script
+commands, `scripts run`) are jobs: each running one ends at once, even one only
+sleeping or reading flows, with exit 4, reason `operator` and error kind
+`stopped`, and is listed as cancelled.
+
+Hooks are not jobs: they keep running on relayed traffic, which a stop does not
+halt, and their edits follow the rules of any edit to relayed traffic (scope and
+pass checks; under a pass stop the gate refuses as before).
 
 Examples:
   # Stop everything teapot sends

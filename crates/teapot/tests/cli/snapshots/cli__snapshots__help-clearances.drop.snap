@@ -29,7 +29,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Revokes the stored browser clearance for exactly HOST. Parent names, subdomains, and sibling names are never matched. It is safe and idempotent when the host has no clearance. Works through a running engine or directly while it is stopped.
+Revokes the stored browser clearance for exactly HOST. Parent names, subdomains,
+and sibling names are never matched. It is safe and idempotent when the host has
+no clearance. Works through a running engine or directly while it is stopped.
 
 Examples:
   # Drop one exact host

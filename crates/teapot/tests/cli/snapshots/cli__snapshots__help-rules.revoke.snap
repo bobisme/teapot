@@ -29,7 +29,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Withdraws the approval of a `map-local` rule, so it never reads its file again until it is approved again. It only narrows what runs, so a locked engine accepts it. A running engine stops reading the file from the next request. Recorded in the audit log.
+Withdraws the approval of a `map-local` rule, so it never reads its file again
+until it is approved again. It only narrows what runs, so a locked engine
+accepts it. A running engine stops reading the file from the next request.
+Recorded in the audit log.
 
 Examples:
   # Withdraw it

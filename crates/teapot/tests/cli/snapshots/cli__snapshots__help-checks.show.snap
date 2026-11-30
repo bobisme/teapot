@@ -29,7 +29,15 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows the check with this id: kind, title, severity, default confidence, profile, the methods and point classes it applies to, its description and remediation as declared, and where it is registered (place, script, file and line). When another place registers the same id, `others` lists those registrations and the state and reason say which one runs. Never the script's source. An unknown id is an error with the nearest id. With no engine, only built-in and bundled checks are known (see `checks list`). Read-only; it is not audited.
+Shows the check with this id: kind, title, severity, default confidence,
+profile, the methods and point classes it applies to, its description and
+remediation as declared, and where it is registered (place, script, file and
+line).
+
+When another place registers the same id, `others` lists those registrations and
+the state and reason say which one runs. Never the script's source. An unknown
+id is an error with the nearest id. With no engine, only built-in and bundled
+checks are known (see `checks list`). Read-only; it is not audited.
 
 Examples:
   # Read a check

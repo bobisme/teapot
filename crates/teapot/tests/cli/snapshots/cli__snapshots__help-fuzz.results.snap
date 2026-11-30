@@ -41,7 +41,21 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows the rows of a fuzz run (the latest when no job id is given), one per request: the payload at each position, the status, the body length, the time to the last byte in milliseconds, the similarity of stable body content to the baseline (0 to 1, 1.0 = nothing changed outside what varies), whether --match held, the values --extract kept and how the request ended. --sort orders them by seq (the order sent, default), status, length, time or similarity; similarity ascending puts the answers that differ most first; --desc reverses; --matched shows only the rows the match rule held on; --limit and --offset page through a long run (50 a page, at most 1,000). It reads the stored rows, so it works while the run goes on, and with no engine. A row names the payload and never the request or the response: `teapot flows show FLOW` has those, redacted as every flow is. Payload and extracted text came from a list and a target and is escaped at a terminal.
+Shows the rows of a fuzz run (the latest when no job id is given), one per
+request: the payload at each position, the status, the body length, the time to
+the last byte in milliseconds, the similarity of stable body content to the
+baseline (0 to 1, 1.0 = nothing changed outside what varies), whether --match
+held, the values --extract kept and how the request ended.
+
+--sort orders them by seq (the order sent, default), status, length, time or
+similarity; similarity ascending puts the answers that differ most first; --desc
+reverses; --matched shows only the rows the match rule held on; --limit and
+--offset page through a long run (50 a page, at most 1,000).
+
+It reads the stored rows, so it works while the run goes on, and with no engine.
+A row names the payload and never the request or the response:
+`teapot flows show FLOW` has those, redacted as every flow is. Payload and
+extracted text came from a list and a target and is escaped at a terminal.
 
 Examples:
   # The latest run, in the order sent

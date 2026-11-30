@@ -32,7 +32,34 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Ends the recording `macros record` started and writes the macro file. The steps are the browser's document and API requests since the mark, in order; noise (static assets, telemetry, the browser's own calls, by the class stored at capture), fonts, images, styles and scripts, requests the gate refused, and requests with no response are left out and counted in `dropped`. Correlation then explains each value a later request sends from an earlier response, as an extract rule and a substitution. No credential value is written: a cookie the session's jar carries is left out, and every value correlation could not explain, every cookie and every field or header with a sensitive name is stored as a secret of --session (default: the one given to `record`) and written as {{secret:<session>.<name>}}. Without a session such a macro is not written: it exits 1 (credentials-need-session) with the locations, never the values, and the recording goes on, so `teapot macros stop --session NAME` can follow. A session with no origin gets the recorded origins (said in `origins_set`); one whose origins do not cover them is refused (session-origin). --keep-literals writes values that look like no credential as they are. A step changes state unless its method is GET, HEAD or OPTIONS. An existing macro is replaced only with --replace (level 2: --yes off a terminal); --dry-run writes nothing and keeps recording; --discard ends it and writes nothing. With no recording (none was started, or the engine restarted since) it exits 1. Needs a running engine.
+Ends the recording `macros record` started and writes the macro file.
+
+The steps are the browser's document and API requests since the mark, in order;
+noise (static assets, telemetry, the browser's own calls, by the class stored at
+capture), fonts, images, styles and scripts, requests the gate refused, and
+requests with no response are left out and counted in `dropped`.
+
+Correlation then explains each value a later request sends from an earlier
+response, as an extract rule and a substitution.
+
+No credential value is written: a cookie the session's jar carries is left out,
+and every value correlation could not explain, every cookie and every field or
+header with a sensitive name is stored as a secret of --session (default: the
+one given to `record`) and written as {{secret:<session>.<name>}}.
+
+Without a session such a macro is not written: it exits 1
+(credentials-need-session) with the locations, never the values, and the
+recording goes on, so `teapot macros stop --session NAME` can follow.
+
+A session with no origin gets the recorded origins (said in `origins_set`); one
+whose origins do not cover them is refused (session-origin). --keep-literals
+writes values that look like no credential as they are. A step changes state
+unless its method is GET, HEAD or OPTIONS.
+
+An existing macro is replaced only with --replace (level 2: --yes off a
+terminal); --dry-run writes nothing and keeps recording; --discard ends it and
+writes nothing. With no recording (none was started, or the engine restarted
+since) it exits 1. Needs a running engine.
 
 Examples:
   # Write the macro

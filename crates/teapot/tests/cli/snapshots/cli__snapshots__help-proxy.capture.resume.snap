@@ -26,7 +26,11 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Once capture has failed (the disk budget was reached, the disk filled, the store writer failed) the engine keeps relaying without capture until this command. It runs start-up recovery, measures the disk and starts a new store writer. Refused with exit 2 while the disk is still over a limit: free space or raise [budget] first.
+Once capture has failed (the disk budget was reached, the disk filled, the store
+writer failed) the engine keeps relaying without capture until this command. It
+runs start-up recovery, measures the disk and starts a new store writer. Refused
+with exit 2 while the disk is still over a limit: free space or raise [budget]
+first.
 
 Examples:
   # Resume capture

@@ -817,6 +817,7 @@ impl Command for CrawlStatus {
         "Show a crawl's progress or result",
         "crawl",
     )
+    .omit_empty()
     .about(
         "Shows one crawl: its state, pages fetched, frontier size, shapes found, \
                  refused requests by reason, avoided links, blocked hosts, units, the GETs \

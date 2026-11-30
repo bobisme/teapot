@@ -71,24 +71,97 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Sends a request that was never captured: `requests send POST https://app.example.test/api/items --body '{"qty":1}'`. It is originated traffic: the destination, and every host the request names, must be in scope (an empty scope refuses everything) and the pass must allow it; one unit of the requests ceiling is spent. The result is a new flow with origin `replay` and no parent. Default headers, and only these: `Host` (from the URL; the port only when it is not the scheme's default), `User-Agent: teapot/<version>` unless you set one, `Content-Length` when there is a body. Nothing else is added: no Accept, no Connection, no Accept-Encoding. `--header`, `--body` and `--set` edit that request; --body is text, @FILE or - for standard input. `--raw-file FILE` writes the file's bytes exactly, with no correction, to the scheme, host and port of the URL; a Host header inside the bytes is checked against scope like any other name, and the global `--raw` (unescaped output) is a different flag. `--http1` forces HTTP/1.1; `--http2` offers HTTP/2 over TLS with HTTP/1.1 fallback, and the two flags are mutually exclusive. Raw bytes are HTTP/1 and cannot be combined with `--http2`. `--follow N` follows up to N redirects, each checked. `--timeout SECS` bounds the wait for the response. `--dry-run` shows the command input and what scope would say (`would_refuse`), and sends nothing and spends nothing; the pass is not consulted. If the connection is lost after the request was written, or an alternate transport may have emitted it, the outcome is unknown (exit 2, reason `outcome-unknown`) and the request is never sent again; a send cut by a stop exits 4 with the stop's reason, also when the stop fell before a redirect hop (the message says how many requests were sent and names the flows); a redirect hop that scope or the pass refuses leaves the first result with a warning, exit 0. Needs a running engine. Recorded in the audit log.
+Sends a request that was never captured:
+`requests send POST https://app.example.test/api/items --body '{"qty":1}'`. It
+is originated traffic: the destination, and every host the request names, must
+be in scope (an empty scope refuses everything) and the pass must allow it; one
+unit of the requests ceiling is spent.
+
+The result is a new flow with origin `replay` and no parent. Default headers,
+and only these: `Host` (from the URL; the port only when it is not the scheme's
+default), `User-Agent: teapot/<version>` unless you set one, `Content-Length`
+when there is a body.
+
+Nothing else is added: no Accept, no Connection, no Accept-Encoding. `--header`,
+`--body` and `--set` edit that request; --body is text, @FILE or - for standard
+input.
+
+`--raw-file FILE` writes the file's bytes exactly, with no correction, to the
+scheme, host and port of the URL; a Host header inside the bytes is checked
+against scope like any other name, and the global `--raw` (unescaped output) is
+a different flag.
+
+`--http1` forces HTTP/1.1; `--http2` offers HTTP/2 over TLS with HTTP/1.1
+fallback, and the two flags are mutually exclusive. Raw bytes are HTTP/1 and
+cannot be combined with `--http2`. `--follow N` follows up to N redirects, each
+checked. `--timeout SECS` bounds the wait for the response.
+
+`--dry-run` shows the command input and what scope would say (`would_refuse`),
+and sends nothing and spends nothing; the pass is not consulted.
+
+If the connection is lost after the request was written, or an alternate
+transport may have emitted it, the outcome is unknown (exit 2, reason
+`outcome-unknown`) and the request is never sent again; a send cut by a stop
+exits 4 with the stop's reason, also when the stop fell before a redirect hop
+(the message says how many requests were sent and names the flows); a redirect
+hop that scope or the pass refuses leaves the first result with a warning, exit
+0.
+
+Needs a running engine. Recorded in the audit log.
 
 Edits:
 --set LOCATION:PATH=VALUE edits the request (repeatable). Locations:
-  json:items[0].qty=-1    a value in a JSON body; the path must exist
-  form:name=value         a field of a urlencoded body
-  query:page=2            a query parameter
-  cookie:session=abc      a cookie in the Cookie header
-  path:=/v2/items         the path of the target (the query is kept)
-  method:=PUT             the method
-  header:Name=value       same as --header
-(also json+:, json-:, form-:, query-:, cookie-:; a value starting with @ is a file, @@ a literal @). Edits apply in this order: --body, each --set, each --header.
+  json:items[0].qty=-1 a value in a JSON body; the path must exist
+  form:name=value a field of a urlencoded body
+  query:page=2 a query parameter
+  cookie:session=abc a cookie in the Cookie header
+  path:=/v2/items the path of the target (the query is kept)
+  method:=PUT the method
+  header:Name=value same as --header
+(also json+:, json-:, form-:, query-:, cookie-:; a value starting with @ is a
+file, @@ a literal @). Edits apply in this order: --body, each --set, each
+--header.
 
 Sessions:
---session NAME sends the request as that session: its cookies, and its headers only to the origins it names. `--session anon` sends with NO credentials: Cookie, Authorization and every extra header name any session declares are removed. `--session none` sends no session at all. Without --session the project default (`teapot sessions use`) applies, then none: PASS --session EXPLICITLY, so the result does not depend on what the project default is. The result names the session used and where the choice came from (`session.source`: flag, default, none) and the names of headers the origin rule kept off (`withheld`; never a value). A paused session exits 4 (session-paused), an unknown one exits 1 (no-such-session).
+--session NAME sends the request as that session: its cookies, and its headers
+only to the origins it names. `--session anon` sends with NO credentials:
+Cookie, Authorization and every extra header name any session declares are
+removed. `--session none` sends no session at all.
+
+Without --session the project default (`teapot sessions use`) applies, then
+none: PASS --session EXPLICITLY, so the result does not depend on what the
+project default is.
+
+The result names the session used and where the choice came from
+(`session.source`: flag, default, none) and the names of headers the origin rule
+kept off (`withheld`; never a value). A paused session exits 4 (session-paused),
+an unknown one exits 1 (no-such-session).
 
 References (for a caller that must learn what happened if the reply is lost):
---ref REF names the send with a reference of your own: 1 to 128 bytes of A-Z a-z 0-9 . _ : -, unique in the project. It is recorded in the project before anything is admitted or dialled, with each step as it happens (refused, dispatching, then completed or failed with every hop's flow). A session with a CSRF source may fetch its token before the send is admitted; a crash there reads uncertain with the dial not started. A second send with the same reference is refused before it is admitted (exit 4, `ref-in-use`) and sends nothing, so a retry under one reference never sends twice. If the reply is lost, `teapot requests lookup REF` says what became of it, also after an engine restart or with the engine stopped: recover with the lookup, never by sending again. Each flow the send records is tagged `send-ref:REF`. The reference is not a secret: the audit log keeps it as typed. `--run RUN` groups this send with other durable referenced work and requires --ref; `runs show RUN --json` returns the current membership and receipt-backed aggregate. Runs have no close operation, so later members change later snapshots. A CSRF source fetch is charged to this send. If this standalone send wins an automatic login turn under --run, the login is a separate deterministic job member of the run; waiters do not share its cost. Without --run, login steps keep their existing shared accounting. `--dry-run` records nothing and does not use the reference.
+--ref REF names the send with a reference of your own: 1 to 128 bytes of A-Z a-z
+0-9 . _ : -, unique in the project. It is recorded in the project before
+anything is admitted or dialled, with each step as it happens (refused,
+dispatching, then completed or failed with every hop's flow).
+
+A session with a CSRF source may fetch its token before the send is admitted; a
+crash there reads uncertain with the dial not started. A second send with the
+same reference is refused before it is admitted (exit 4, `ref-in-use`) and sends
+nothing, so a retry under one reference never sends twice.
+
+If the reply is lost, `teapot requests lookup REF` says what became of it, also
+after an engine restart or with the engine stopped: recover with the lookup,
+never by sending again. Each flow the send records is tagged `send-ref:REF`. The
+reference is not a secret: the audit log keeps it as typed.
+
+`--run RUN` groups this send with other durable referenced work and requires
+--ref; `runs show RUN --json` returns the current membership and receipt-backed
+aggregate. Runs have no close operation, so later members change later
+snapshots. A CSRF source fetch is charged to this send.
+
+If this standalone send wins an automatic login turn under --run, the login is a
+separate deterministic job member of the run; waiters do not share its cost.
+Without --run, login steps keep their existing shared accounting. `--dry-run`
+records nothing and does not use the reference.
 
 Examples:
   # A GET

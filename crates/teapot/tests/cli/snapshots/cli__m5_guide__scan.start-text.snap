@@ -2,19 +2,19 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
-endpoints finished       2
-endpoints planned        2
-estimated requests       4108
-findings recorded        2
+errors                   0
+findings.reported        2
 job                      <job-1>
-maximum units            1500
-probe requests recorded  54
-request errors           0
-requests refused         0
-requests sent            498
+plan.endpoints           2
+plan.requests.at_most    4108
+plan.units               1500
+probe.requests           54
+progress.endpoints_done  2
+progress.work_ran        93
+refused_total            0
+sent                     498
 stage                    done
 state                    completed
-work recorded            93
 Warn: authz.idor did not run: it compares the answers of two stored sessions and --sessions named none; give --sessions with two or more sessions to run it; nothing was sent for it
 Error: findings: scan <job-1>: 1 open finding(s) of severity high or worse
 Next: teapot findings list --job <job-1> --project <root>/p

@@ -26,7 +26,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Deletes everything captured and declared in the project: flows, blobs, config.toml, scripts and macros. The directory itself stays. Refused while an engine runs for the project. The audit log goes with the project.
+Deletes everything captured and declared in the project: flows, blobs,
+config.toml, scripts and macros. The directory itself stays. Refused while an
+engine runs for the project. The audit log goes with the project.
 
 Examples:
   # Preview

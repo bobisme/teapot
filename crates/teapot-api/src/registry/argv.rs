@@ -962,7 +962,7 @@ impl FlagRef<'_> {
 /// The command's own flags: every flag argument but the ones a global fills.
 fn own_flags(info: &CommandInfo) -> impl Iterator<Item = &ArgSpec> {
     info.cli_args()
-        .filter(|a| a.position.is_none() && !SHARED.contains(&a.name.as_str()))
+        .filter(|a| (a.position.is_none() || a.also_flag) && !SHARED.contains(&a.name.as_str()))
 }
 
 /// The command's positional arguments, in order.
@@ -989,7 +989,10 @@ fn flag_of<'a>(info: &'a CommandInfo, word: &str) -> Option<FlagRef<'a>> {
 /// A flag argument `info` declares that a word names, globals' namesakes
 /// included (for what completion leaves out).
 fn declared_flag<'a>(info: &'a CommandInfo, word: &str) -> Option<&'a ArgSpec> {
-    let flags = || info.cli_args().filter(|a| a.position.is_none());
+    let flags = || {
+        info.cli_args()
+            .filter(|a| a.position.is_none() || a.also_flag)
+    };
     if let Some(long) = word.strip_prefix("--") {
         let long = long.split_once('=').map_or(long, |(l, _)| l);
         return flags().find(|a| a.long == long);
@@ -1100,7 +1103,7 @@ pub fn nearest_flag(info: Option<&CommandInfo>, bad: &str) -> Option<String> {
     info.into_iter()
         .flat_map(|i| {
             i.cli_args()
-                .filter(|a| a.position.is_none())
+                .filter(|a| a.position.is_none() || a.also_flag)
                 .map(|a| a.long.as_str())
         })
         .chain(GLOBALS.iter().map(|g| g.long))

@@ -29,7 +29,19 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Reads every referenced send and job recorded with `--run RUN` and returns one current snapshot without sending anything. A run is a grouping key, not a mutable object: there is no close operation, and adding another member later changes the next snapshot. `accounting.established` is true only when every current member is final and its own receipt-backed accounting is established. Aggregate charged, used and unused units are sums only when every member has that value; otherwise the field is null. Each member retains its complete individual accounting so agents can identify exactly what is incomplete. An unknown name exits 1 with `unknown-run`. Works with the engine stopped and never infers cost from pass totals.
+Reads every referenced send and job recorded with `--run RUN` and returns one
+current snapshot without sending anything. A run is a grouping key, not a
+mutable object: there is no close operation, and adding another member later
+changes the next snapshot.
+
+`accounting.established` is true only when every current member is final and its
+own receipt-backed accounting is established. Aggregate charged, used and unused
+units are sums only when every member has that value; otherwise the field is
+null.
+
+Each member retains its complete individual accounting so agents can identify
+exactly what is incomplete. An unknown name exits 1 with `unknown-run`. Works
+with the engine stopped and never infers cost from pass totals.
 
 Examples:
   # Show the current run snapshot as JSON

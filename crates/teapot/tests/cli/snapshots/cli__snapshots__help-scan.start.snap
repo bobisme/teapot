@@ -89,9 +89,85 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-A scan tests only endpoints already in history. Browse through the proxy or use `teapot crawl start` to record pages. To record a POST form, submit it through the proxy, send the form with `teapot requests send`, or import a HAR with `teapot flows import`. Confirm the POST is in history with `teapot flows list method:POST`.
+A scan tests only endpoints already in history. Browse through the proxy or use
+`teapot crawl start` to record pages. To record a POST form, submit it through
+the proxy, send the form with `teapot requests send`, or import a HAR with
+`teapot flows import`. Confirm the POST is in history with
+`teapot flows list method:POST`.
 
-Starts a scan job in the engine and returns its job id. --wait follows it to completion and prints its result. Ctrl-C stops the scan when waiting. Use `teapot scan stop` to stop a detached scan. Select a flow id (that flow's endpoint), a URL (the in-scope flows under that prefix), or a `flows list` filter. With no selection, the scan uses every in-scope flow. Bulk selections skip flows from scans, fuzzing, races and minimisation. One representative flow per endpoint shape is tested. The plan: the insertion points of each representative (`[scan] headers` adds header points) of the classes the profile or --points selects, times the active checks of the profile (--checks limits them by id or family). --profile quick tests query, body and path points; standard every class, ambient points once per host and session; thorough everything everywhere. First a probe stage: the endpoint's request three times as a baseline, then three harmless requests per point (a marker, a marker with quotes and angle brackets, a value of another type) that tell whether the point reflects, errors or changes the answer. In quick and standard a check that needs a reaction sends its payloads only where the probe saw one; the result counts the silent points skipped (probe.skipped_silent). Then each check runs once per endpoint and point, its findings recorded. Only GET and HEAD endpoints are tested unless --methods all, which repeats state-changing requests; the result always says how many points were skipped for their method and the command that includes them. A scan that sends needs --yes off a terminal (a dry run and --passive alone send nothing and do not). --passive runs passive checks again over the selected history. Alone, it sends nothing. Enabled passive checks also run on capture. See those findings with `teapot findings list`. Every request is admitted in the job (budget, stop, window, the per-host rate and concurrency of [jobs]) and sent by the session sender, so the scope and the pass decide and a unit is spent; a refused request costs nothing and is counted by reason; an answer that is a challenge is blocked, never content, and a host that blocks three times in a row is not asked again. --session NAME scans as that session (`anon`: no credentials, `none`: as recorded); without it the project default applies. Budgets: --max-requests, --max-time (seconds), --rate (requests a second per host). --dry-run prints the plan and the estimate (exact when nothing reacts, and an upper bound) beside the pass's units left and sends nothing. A scan that cannot finish inside the units left even when nothing reacts is refused whole (ceiling-reached). With --wait the exit is 3 when the scan is incomplete (stopped, a pass stop, the budget before the plan finished, more than half the endpoints blocked, or passive replay could not check all selected history) or, with --fail-on SEVERITY, when an open finding of this scan is that severity or worse. --sessions names the sessions the authorization check compares. --macro NAME --step N scans step N of a recorded macro instead of flows of history (no target, --passive or --sessions with it): the steps before it run first in the job (an admission and a unit each, the same session and budget) and bind the values step N needs, and every request the scan sends (probe, check, reproduction) carries the current values. --macro-each once (default) runs them again only when an answer's class differs from the first baseline's and an unmodified control differs too (an expired value: then the request is sent once more); request runs them before every request (single-use tokens). The dry run counts them (stage macro_steps); an earlier step that changes state needs --methods all; one that does not complete stops the scan (earlier-step-failed), never retried. A stopped scan is run again: findings are matched by fingerprint, so nothing is reported twice. Needs a running engine.
+Starts a scan job in the engine and returns its job id. --wait follows it to
+completion and prints its result. Ctrl-C stops the scan when waiting. Use
+`teapot scan stop` to stop a detached scan. Select a flow id (that flow's
+endpoint), a URL (the in-scope flows under that prefix), or a `flows list`
+filter.
+
+With no selection, the scan uses every in-scope flow. Bulk selections skip flows
+from scans, fuzzing, races and minimisation. One representative flow per
+endpoint shape is tested.
+
+The plan: the insertion points of each representative (`[scan] headers` adds
+header points) of the classes the profile or --points selects, times the active
+checks of the profile (--checks limits them by id or family).
+
+--profile quick tests query, body and path points; standard every class, ambient
+points once per host and session; thorough everything everywhere.
+
+First a probe stage: the endpoint's request three times as a baseline, then
+three harmless requests per point (a marker, a marker with quotes and angle
+brackets, a value of another type) that tell whether the point reflects, errors
+or changes the answer.
+
+In quick and standard a check that needs a reaction sends its payloads only
+where the probe saw one; the result counts the silent points skipped
+(probe.skipped_silent). Then each check runs once per endpoint and point, its
+findings recorded.
+
+Only GET and HEAD endpoints are tested unless --methods all, which repeats
+state-changing requests; the result always says how many points were skipped for
+their method and the command that includes them. A scan that sends needs --yes
+off a terminal (a dry run and --passive alone send nothing and do not).
+
+--passive runs passive checks again over the selected history. Alone, it sends
+nothing. Enabled passive checks also run on capture. See those findings with
+`teapot findings list`.
+
+Every request is admitted in the job (budget, stop, window, the per-host rate
+and concurrency of [jobs]) and sent by the session sender, so the scope and the
+pass decide and a unit is spent; a refused request costs nothing and is counted
+by reason; an answer that is a challenge is blocked, never content, and a host
+that blocks three times in a row is not asked again.
+
+--session NAME scans as that session (`anon`: no credentials, `none`: as
+recorded); without it the project default applies. Budgets: --max-requests,
+--max-time (seconds), --rate (requests a second per host).
+
+--dry-run prints the plan and the estimate (exact when nothing reacts, and an
+upper bound) beside the pass's units left and sends nothing. A scan that cannot
+finish inside the units left even when nothing reacts is refused whole
+(ceiling-reached).
+
+With --wait the exit is 3 when the scan is incomplete (stopped, a pass stop, the
+budget before the plan finished, more than half the endpoints blocked, or
+passive replay could not check all selected history) or, with --fail-on
+SEVERITY, when an open finding of this scan is that severity or worse.
+
+--sessions names the sessions the authorization check compares.
+
+--macro NAME --step N scans step N of a recorded macro instead of flows of
+history (no target, --passive or --sessions with it): the steps before it run
+first in the job (an admission and a unit each, the same session and budget) and
+bind the values step N needs, and every request the scan sends (probe, check,
+reproduction) carries the current values.
+
+--macro-each once (default) runs them again only when an answer's class differs
+from the first baseline's and an unmodified control differs too (an expired
+value: then the request is sent once more); request runs them before every
+request (single-use tokens).
+
+The dry run counts them (stage macro_steps); an earlier step that changes state
+needs --methods all; one that does not complete stops the scan
+(earlier-step-failed), never retried. A stopped scan is run again: findings are
+matched by fingerprint, so nothing is reported twice. Needs a running engine.
 
 Examples:
   # What a scan of a site's history would test and cost

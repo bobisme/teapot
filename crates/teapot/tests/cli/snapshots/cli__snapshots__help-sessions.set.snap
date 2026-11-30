@@ -34,7 +34,13 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Changes where a session's headers and secrets may go (--origin replaces the list, --add-origin and --remove-origin edit it), the macro that logs it in (--login MACRO, or `--login none`) and its logged-out rule (--logged-out FILTER, or `none`). It never touches cookies, header values or secrets. Taking away every origin of a session that has a header or secret is refused, because those values could then never be sent.
+Changes where a session's headers and secrets may go (--origin replaces the
+list, --add-origin and --remove-origin edit it), the macro that logs it in
+(--login MACRO, or `--login none`) and its logged-out rule (--logged-out FILTER,
+or `none`). It never touches cookies, header values or secrets.
+
+Taking away every origin of a session that has a header or secret is refused,
+because those values could then never be sent.
 
 Examples:
   # Add an origin

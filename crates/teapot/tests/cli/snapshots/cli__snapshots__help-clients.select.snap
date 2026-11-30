@@ -30,7 +30,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Sets what `@sel` means for the client: the flow the TUI has selected, or nothing. The client must be attached (`teapot clients list`). The flow ID is taken as given; a command that acts on @sel checks it. Changes nothing that is kept; needs a running engine.
+Sets what `@sel` means for the client: the flow the TUI has selected, or
+nothing. The client must be attached (`teapot clients list`). The flow ID is
+taken as given; a command that acts on @sel checks it. Changes nothing that is
+kept; needs a running engine.
 
 Examples:
   # tui-1 has flow 12 selected

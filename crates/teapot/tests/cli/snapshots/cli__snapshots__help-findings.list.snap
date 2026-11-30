@@ -53,7 +53,24 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lists the findings of the project, by id. Findings of one check at the same point on several endpoints are one group (the group key is the check id and the point name): a grouped row names its first finding, how many findings and endpoints it holds and their ids; `--ungrouped` lists every finding. Only open findings are listed unless `--state` says otherwise (`dismissed`, `fixed`, `all`). Filters: `--severity` (repeat), `--min-severity`, `--check` (repeat), `--state` (repeat), `--host`, `--job`, `--group`. A value that is not one of the allowed ones is refused with the allowed values. The reply counts the matching findings by severity, whatever the page. `-n/--limit` bounds the page (default 50, at most 1000); `--after` continues it, and the `next-page` advice and a `Next:` line carry the command. `--fail-on <severity>` exits 3 with reason `findings` when an open finding of that severity or worse matches the filters, and 0 otherwise: a gate for CI. Titles and names come from checks and targets and are escaped in text. Read-only; works with or without a running engine.
+Lists the findings of the project, by id. Findings of one check at the same
+point on several endpoints are one group (the group key is the check id and the
+point name): a grouped row names its first finding, how many findings and
+endpoints it holds and their ids; `--ungrouped` lists every finding.
+
+Only open findings are listed unless `--state` says otherwise (`dismissed`,
+`fixed`, `all`). Filters: `--severity` (repeat), `--min-severity`, `--check`
+(repeat), `--state` (repeat), `--host`, `--job`, `--group`. A value that is not
+one of the allowed ones is refused with the allowed values.
+
+The reply counts the matching findings by severity, whatever the page.
+`-n/--limit` bounds the page (default 50, at most 1000); `--after` continues it,
+and the `next-page` advice and a `Next:` line carry the command.
+
+`--fail-on <severity>` exits 3 with reason `findings` when an open finding of
+that severity or worse matches the filters, and 0 otherwise: a gate for CI.
+Titles and names come from checks and targets and are escaped in text.
+Read-only; works with or without a running engine.
 
 Examples:
   # The open findings, grouped

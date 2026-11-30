@@ -50,7 +50,26 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Adds a rule that changes or answers matching traffic as it passes the proxy: `block` answers 403 and sends nothing, `map-remote` sends the request elsewhere, `map-local` answers from a local file, `set-header` sets or removes a header, `replace` rewrites text in the body or the header values. The filter is the filter language; `-` means none, and a rule with no filter applies to in-scope traffic only (`rules list` shows it as `in:scope`). A `host:` term naming a host that no scope entry covers is refused with exit 4; the error names the `teapot scope add` that fixes it. The rule is written to `[[rules]]` in config.toml atomically and a running engine applies it to the next request. A `map-local` rule reads a file on this machine, so it does nothing until you approve it (it is listed as `unapproved`): `--approve` asks you to type the command at a terminal, and off a terminal the advice carries `teapot rules approve`, which a locked engine refuses. --dry-run lists the recorded flows the filter matches and changes nothing. Recorded in the audit log.
+Adds a rule that changes or answers matching traffic as it passes the proxy:
+`block` answers 403 and sends nothing, `map-remote` sends the request elsewhere,
+`map-local` answers from a local file, `set-header` sets or removes a header,
+`replace` rewrites text in the body or the header values.
+
+The filter is the filter language; `-` means none, and a rule with no filter
+applies to in-scope traffic only (`rules list` shows it as `in:scope`). A
+`host:` term naming a host that no scope entry covers is refused with exit 4;
+the error names the `teapot scope add` that fixes it.
+
+The rule is written to `[[rules]]` in config.toml atomically and a running
+engine applies it to the next request.
+
+A `map-local` rule reads a file on this machine, so it does nothing until you
+approve it (it is listed as `unapproved`): `--approve` asks you to type the
+command at a terminal, and off a terminal the advice carries
+`teapot rules approve`, which a locked engine refuses.
+
+--dry-run lists the recorded flows the filter matches and changes nothing.
+Recorded in the audit log.
 
 Examples:
   # Add a header to one host's requests

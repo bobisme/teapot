@@ -26,7 +26,11 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-What a TUI does when it starts: the first item is the client ID the engine gave this connection (tui-1), and the client stays in `teapot clients list` until the request ends, when the connection closes or the engine stops. Publish the selection with `teapot clients select`. Changes nothing that is kept; needs a running engine.
+What a TUI does when it starts: the first item is the client ID the engine gave
+this connection (tui-1), and the client stays in `teapot clients list` until the
+request ends, when the connection closes or the engine stops. Publish the
+selection with `teapot clients select`. Changes nothing that is kept; needs a
+running engine.
 
 Examples:
   # Attach, as a TUI does (runs until interrupted)

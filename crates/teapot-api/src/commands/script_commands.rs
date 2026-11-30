@@ -362,6 +362,7 @@ impl ScriptCommand {
                     position - 1
                 }),
                 trailing: false,
+                also_flag: false,
                 short: None,
                 value_name: a.name.to_ascii_uppercase(),
                 hint: ValueHint::Unknown,

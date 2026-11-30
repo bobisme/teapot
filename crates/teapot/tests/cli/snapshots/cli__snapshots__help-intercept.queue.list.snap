@@ -30,7 +30,14 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lists the flows the intercept rules paused, oldest first, with how long each has waited. `--wait` blocks until at least one flow is paused, then lists them: an agent's way to wait for traffic. A wait that runs out (`--timeout`) lists nothing, exits 0 and says so in the advice. With no engine running nothing can be paused: the list is empty, and `--wait` exits 2. Method, target and status are bytes a peer sent; text output escapes them. Read-only.
+Lists the flows the intercept rules paused, oldest first, with how long each has
+waited. `--wait` blocks until at least one flow is paused, then lists them: an
+agent's way to wait for traffic. A wait that runs out (`--timeout`) lists
+nothing, exits 0 and says so in the advice.
+
+With no engine running nothing can be paused: the list is empty, and `--wait`
+exits 2. Method, target and status are bytes a peer sent; text output escapes
+them. Read-only.
 
 Examples:
   # What is paused

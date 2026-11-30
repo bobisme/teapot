@@ -31,7 +31,10 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Replaces one paused data-message payload and forwards it. Text messages require UTF-8. A client-to-server edit rechecks current scope and pass before release. A policy refusal exits 4 and leaves the message paused. Content edits spend no request unit.
+Replaces one paused data-message payload and forwards it. Text messages require
+UTF-8. A client-to-server edit rechecks current scope and pass before release. A
+policy refusal exits 4 and leaves the message paused. Content edits spend no
+request unit.
 
 Examples:
   # Replace text

@@ -26,7 +26,8 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows the `[hosts]` section of config.toml. Read-only; works with no engine running.
+Shows the `[hosts]` section of config.toml. Read-only; works with no engine
+running.
 
 Examples:
   # Every pinned name

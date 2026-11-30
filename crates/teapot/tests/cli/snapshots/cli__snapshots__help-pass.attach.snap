@@ -30,7 +30,11 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Reads and validates the pass, then records its path in `[pass] path` of config.toml; teapot never writes the pass. A pass that does not validate is not attached. A running engine fixed its pass at start, so this takes effect at the next start. Refused while an engine's policy is locked (exit 4); stop the engine first.
+Reads and validates the pass, then records its path in `[pass] path` of
+config.toml; teapot never writes the pass. A pass that does not validate is not
+attached. A running engine fixed its pass at start, so this takes effect at the
+next start. Refused while an engine's policy is locked (exit 4); stop the engine
+first.
 
 Examples:
   # Attach the owner's pass

@@ -30,7 +30,19 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Resolves the host as the connector does (pinned names first, then the system resolver), then asks the gate's own decision for each address with the port and the canonical name. Allowed when at least one address is allowed, as the connector would connect. When every address is refused it exits 4 with the address, hallpass's refusal code and message verbatim, and the fix. Upper case, a trailing dot and internationalized spellings are read as the gate reads them. Says first when playpen cannot enforce the pass at all (`enforceable` false, with the reasons). In upstream mode the proxy's own address is checked too (`via_proxy`): when the pass permits none of it, the answer is exit 4 (`upstream-proxy-not-permitted`), as the engine start would be. Sends no traffic and spends nothing.
+Resolves the host as the connector does (pinned names first, then the system
+resolver), then asks the gate's own decision for each address with the port and
+the canonical name. Allowed when at least one address is allowed, as the
+connector would connect.
+
+When every address is refused it exits 4 with the address, hallpass's refusal
+code and message verbatim, and the fix. Upper case, a trailing dot and
+internationalized spellings are read as the gate reads them. Says first when
+playpen cannot enforce the pass at all (`enforceable` false, with the reasons).
+
+In upstream mode the proxy's own address is checked too (`via_proxy`): when the
+pass permits none of it, the answer is exit 4 (`upstream-proxy-not-permitted`),
+as the engine start would be. Sends no traffic and spends nothing.
 
 Examples:
   # A URL

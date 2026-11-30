@@ -13,9 +13,14 @@ Arguments:
 Options:
   -h, --help  Print help
 
-Global options: --project, --format/--json, --fields, --no-header, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
+Global options: --project, --format/--json, --fields, --no-header, --raw,
+--quiet and --no-color apply; the engine flags (--pass, --enforce,
+--lock-policy), --yes and --dry-run do not (see `teapot --help`).
 
-Shows one message and its bounded payload. Text payloads are terminal-escaped by default; global `--raw` disables only that display escaping. Binary payloads are base64. An edited message also shows the separately captured original. Works with no engine running.
+Shows one message and its bounded payload. Text payloads are terminal-escaped by
+default; global `--raw` disables only that display escaping. Binary payloads are
+base64. An edited message also shows the separately captured original. Works
+with no engine running.
 
 Examples:
   # Show message zero

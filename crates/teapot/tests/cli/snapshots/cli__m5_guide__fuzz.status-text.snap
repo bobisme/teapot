@@ -4,7 +4,6 @@ expression: body
 ---
 job           <job-1>
 state         completed
-reason        -
 flow          <flow-1>
 mode          sniper
 planned       100

@@ -347,6 +347,145 @@ fn schemas_name_no_internal_references() {
     );
 }
 
+/// The property names under every `properties` object of `schema`, with
+/// the path to each.
+fn property_names(schema: &Value, at: &str, out: &mut Vec<String>) {
+    match schema {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if key == "properties"
+                    && let Value::Object(properties) = value
+                {
+                    for (name, inner) in properties {
+                        out.push(format!("{at}.{name}"));
+                        property_names(inner, &format!("{at}.{name}"), out);
+                    }
+                } else {
+                    property_names(value, &format!("{at}.{key}"), out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                property_names(item, &format!("{at}[{i}]"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// bn-3cav: every key a command's JSON has is `snake_case` (or kebab-case):
+/// no published arguments, result or item schema names a property with a
+/// space in it.
+#[test]
+fn schemas_have_no_keys_with_spaces() {
+    let mut spaced = Vec::new();
+    for info in infos() {
+        let schema = info.schema();
+        let mut names = Vec::new();
+        property_names(&schema.arguments, "arguments", &mut names);
+        property_names(&schema.result, "result", &mut names);
+        if let Some(item) = &schema.item {
+            property_names(item, "item", &mut names);
+        }
+        spaced.extend(
+            names
+                .into_iter()
+                .filter(|path| {
+                    path.rsplit('.')
+                        .next()
+                        .is_some_and(|n| n.contains(char::is_whitespace))
+                })
+                .map(|path| format!("{}: {path}", info.name())),
+        );
+    }
+    assert!(spaced.is_empty(), "keys with spaces: {spaced:#?}");
+    let mut names = Vec::new();
+    property_names(
+        &serde_json::json!({"properties": {"a b": {"properties": {"c": {}}}}}),
+        "result",
+        &mut names,
+    );
+    assert_eq!(names, ["result.a b", "result.a b.c"]);
+}
+
+/// bn-bxb9: the TUI's own arguments (`flows list --fence/--ids`, `flows
+/// tail --watch-changes/--batch-changes`) are not in help, the command
+/// line or the published schema, and a socket call still takes them.
+#[test]
+fn tui_only_arguments_are_hidden_but_accepted() {
+    for (command, hidden) in [
+        ("flows.list", ["fence", "ids"]),
+        ("flows.tail", ["watch_changes", "batch_changes"]),
+    ] {
+        let info = infos()
+            .into_iter()
+            .find(|i| i.name() == command)
+            .expect("command");
+        let words: Vec<&str> = command.split('.').collect();
+        let help = stdout(&teapot(&[words[0], words[1], "--help"]));
+        let schema = serde_json::to_string(&info.schema().arguments).expect("JSON");
+        for name in hidden {
+            let long = format!("--{}", name.replace('_', "-"));
+            assert!(!help.contains(&long), "{command}: {long} in help");
+            assert!(
+                !schema.contains(&format!("\"{name}\"")),
+                "{command}: {name} in schema"
+            );
+            assert!(
+                info.arg(name).is_some(),
+                "{command}: the socket still takes {name}"
+            );
+            assert!(
+                info.cli_args().all(|a| a.name != name),
+                "{command}: {name} on the line"
+            );
+        }
+    }
+    let out = teapot(&["flows", "list", "--fence", "x", "--json"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+}
+
+/// bn-2vt5: a usage error for a left-out argument names it, positional or
+/// flag, in the message and in the `missing` field (by its schema name).
+#[test]
+fn a_json_usage_error_names_the_missing_arguments() {
+    let out = teapot(&["config", "get", "--json"]);
+    assert_eq!(code(&out), 1);
+    let error: Value = serde_json::from_str(stderr(&out).trim()).expect("error envelope");
+    assert_eq!(
+        error["error"]["missing"],
+        serde_json::json!(["key"]),
+        "{error}"
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("<KEY>"),
+        "{error}"
+    );
+    let out = teapot(&["findings", "fix", "--json"]);
+    let error: Value = serde_json::from_str(stderr(&out).trim()).expect("error envelope");
+    assert_eq!(
+        error["error"]["missing"],
+        serde_json::json!(["reason", "target"]),
+        "{error}"
+    );
+    let message = error["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("--reason <TEXT>") && message.contains("<ID|FINGERPRINT>"),
+        "{error}"
+    );
+    // Text names it as before (clap's lines), with the fix.
+    let out = teapot(&["config", "get"]);
+    assert!(stderr(&out).contains("<KEY>"), "{}", stderr(&out));
+    // An error with nothing missing has no `missing` field.
+    let out = teapot(&["flows", "list", "--nope", "--json"]);
+    let error: Value = serde_json::from_str(stderr(&out).trim()).expect("error envelope");
+    assert!(error["error"].get("missing").is_none(), "{error}");
+}
+
 #[test]
 fn schema_names_the_nearest_command_and_lists_a_noun() {
     let out = teapot(&["schema", "flows", "lst", "--json"]);

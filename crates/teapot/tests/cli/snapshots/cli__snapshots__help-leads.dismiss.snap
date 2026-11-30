@@ -32,7 +32,16 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Hides a lead from `leads list`. `--scope lead` (the default) hides this lead; `--scope endpoint` hides the lead's rule on this endpoint, every point; `--scope rule` hides the rule everywhere. A dismissal outlives the lead: a lead raised again stays hidden, and `leads list --state dismissed` shows what was hidden. `--reason` says why (optional). It never asks for a confirmation: it deletes nothing. Dismissing again changes nothing and says `already dismissed`. With no engine running the command takes the project lock; with one it goes through the engine's leads handle.
+Hides a lead from `leads list`. `--scope lead` (the default) hides this lead;
+`--scope endpoint` hides the lead's rule on this endpoint, every point;
+`--scope rule` hides the rule everywhere. A dismissal outlives the lead: a lead
+raised again stays hidden, and `leads list --state dismissed` shows what was
+hidden.
+
+`--reason` says why (optional). It never asks for a confirmation: it deletes
+nothing. Dismissing again changes nothing and says `already dismissed`. With no
+engine running the command takes the project lock; with one it goes through the
+engine's leads handle.
 
 Examples:
   # Dismiss one lead

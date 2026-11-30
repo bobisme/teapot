@@ -40,7 +40,39 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Runs a job (`jobs list`; kind `minimise`) that sends the flow's request again 3 times, so what varies on its own (a timestamp, a request id) is known, then removes headers, cookies, query and form parameters and JSON members by delta debugging, halves first, then single items, in that order. A candidate is the same when its answer has the original's status and no header or body region changed outside what varies (the baseline-aware comparison of the scanner); with --keep FILTER, when its answer matches that filter of response terms instead (the original is sent once to check it does). The smallest request judged the same is stored as a flow (`minimised`; `teapot flows show` redacts it as any flow), and the result names what was needed and what was not, by name, never by value: `needed: cookie sid, header x-tenant; not needed: 14 others`. Host and the framing headers are never removed. With a session (--session NAME, or the project default) its cookies and headers go with every candidate and are never removed; --session none minimises the flow as recorded, its own cookies and Authorization included. Every send is one unit, admitted by the job like any job send (scope, the pass, the window, the per-host rate); --max-requests N (default 64) is the job's budget, samples included, so at most N - 3 candidates go; --dry-run prints that upper bound beside the units left and sends nothing. A refused send, a challenge or an answer that did not come whole stops the run (exit 4 or 2) and is never taken as not the same. A request that is not GET or HEAD is refused (state-changing) unless --methods all: every candidate repeats the action, so that is level 2 (off a terminal it needs --yes). A flow whose request body was only partly captured is refused (body-incomplete). Original answers that do not agree, or a challenge, stop it before anything is removed (exit 3). Needs a running engine.
+Runs a job (`jobs list`; kind `minimise`) that sends the flow's request again 3
+times, so what varies on its own (a timestamp, a request id) is known, then
+removes headers, cookies, query and form parameters and JSON members by delta
+debugging, halves first, then single items, in that order.
+
+A candidate is the same when its answer has the original's status and no header
+or body region changed outside what varies (the baseline-aware comparison of the
+scanner); with --keep FILTER, when its answer matches that filter of response
+terms instead (the original is sent once to check it does).
+
+The smallest request judged the same is stored as a flow (`minimised`;
+`teapot flows show` redacts it as any flow), and the result names what was
+needed and what was not, by name, never by value:
+`needed: cookie sid, header x-tenant; not needed: 14 others`. Host and the
+framing headers are never removed.
+
+With a session (--session NAME, or the project default) its cookies and headers
+go with every candidate and are never removed; --session none minimises the flow
+as recorded, its own cookies and Authorization included.
+
+Every send is one unit, admitted by the job like any job send (scope, the pass,
+the window, the per-host rate); --max-requests N (default 64) is the job's
+budget, samples included, so at most N - 3 candidates go; --dry-run prints that
+upper bound beside the units left and sends nothing.
+
+A refused send, a challenge or an answer that did not come whole stops the run
+(exit 4 or 2) and is never taken as not the same. A request that is not GET or
+HEAD is refused (state-changing) unless --methods all: every candidate repeats
+the action, so that is level 2 (off a terminal it needs --yes).
+
+A flow whose request body was only partly captured is refused (body-incomplete).
+Original answers that do not agree, or a challenge, stop it before anything is
+removed (exit 3). Needs a running engine.
 
 Examples:
   # What it would remove and the most it would send

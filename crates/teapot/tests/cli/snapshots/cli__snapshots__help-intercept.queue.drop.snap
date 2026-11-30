@@ -29,7 +29,11 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Drops paused flow ID. A dropped request is never sent: its client gets a local 502 (`intercept-dropped`). A dropped response is never written: the client's connection closes. The flow is tagged `intercept-dropped`. Destructive level 1: it changes no stored data and the client may send again. A number that is not paused exits 1. Needs a running engine. Recorded in the audit log.
+Drops paused flow ID. A dropped request is never sent: its client gets a local
+502 (`intercept-dropped`). A dropped response is never written: the client's
+connection closes. The flow is tagged `intercept-dropped`. Destructive level 1:
+it changes no stored data and the client may send again. A number that is not
+paused exits 1. Needs a running engine. Recorded in the audit log.
 
 Examples:
   # Drop it

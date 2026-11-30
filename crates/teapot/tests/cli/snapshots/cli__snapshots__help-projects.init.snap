@@ -30,7 +30,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Creates .teapot/ with the database, blob directory, config.toml, scripts/ and macros/. The directory is owner-only (0700) and every file in it 0600. Running it in a directory that already has a project changes nothing and says so.
+Creates .teapot/ with the database, blob directory, config.toml, scripts/ and
+macros/. The directory is owner-only (0700) and every file in it 0600. Running
+it in a directory that already has a project changes nothing and says so.
 
 Examples:
   # A project in this directory

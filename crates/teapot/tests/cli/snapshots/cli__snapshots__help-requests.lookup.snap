@@ -29,7 +29,52 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Says what became of the `requests send --ref REF` with this reference, from the project's store alone: it never sends, never replays, and works with the engine stopped and after a restart. This, not sending again, is how a caller whose reply was lost recovers. `state` is one of: `refused` (no byte of the request was written to the target; after admission the connection may have reached it; `reason` says why), `completed` (every hop answered; `flows` holds every hop's flow and outcome, first first), `failed` (admitted and dialled, and the exchange did not complete: the peer closed, a timeout, a reset or a stop; bytes of the request may have reached the target, so do not assume it was not processed; `reason` says why and `flows` has the flow), `in-progress` (the running engine is sending it now), `uncertain` (the send ended with no end recorded: its engine stopped, or its caller went away mid-send: `evidence` says what was recorded and when, whether it was admitted, whether the dial started, and `flows` lists every committed flow tagged `send-ref:REF`; bytes may have reached the target, and teapot does not guess). Every state the lookup finds exits 0 with the full result, `uncertain` and `failed` too: read `state`, not the exit code, to learn what happened. A reference that was never recorded exits 1 with reason `unknown-ref`: nothing was sent under it, because the reference is recorded before anything is admitted. A malformed reference exits 1 with reason `invalid-ref`. `accounting` says what the hallpass ledger charged the send, checked against hallpass's receipts at the time of the lookup (read-only, offline too): each request of a referenced send is its own debit under a reference derived from REF, so `charges` lists every debit with its ledger sequence and what the receipts say, and `units` gives `charged` (from the receipts only, never from teapot's own record, the pass's totals or the project's counters), `used` (from the send's record) and `unused`. `established: true` means every debit the send recorded is in the ledger exactly once with the same sequence, digest and amount, the ledger holds no other debit of it, and the send has ended. `established: false` means the charge is NOT established: do not treat `units.charged` as the send's cost; `why` names what is missing (`no-pass`, `not-metered`, `not-dedicated`, `receipt-error`, `receipt-ambiguous`, `receipt-absent`, `digest-differs`, `charge-differs`, `record-invalid`, `record-incomplete`) and `message` says it in words. A CSRF source fetch is in this send's accounting. Login steps are separate: under `--run`, the login-turn winner is its own job member; without `--run`, login keeps shared accounting.
+Says what became of the `requests send --ref REF` with this reference, from the
+project's store alone: it never sends, never replays, and works with the engine
+stopped and after a restart. This, not sending again, is how a caller whose
+reply was lost recovers.
+
+`state` is one of: `refused` (no byte of the request was written to the target;
+after admission the connection may have reached it; `reason` says why),
+`completed` (every hop answered; `flows` holds every hop's flow and outcome,
+first first), `failed` (admitted and dialled, and the exchange did not complete:
+the peer closed, a timeout, a reset or a stop; bytes of the request may have
+reached the target, so do not assume it was not processed; `reason` says why and
+`flows` has the flow), `in-progress` (the running engine is sending it now),
+`uncertain` (the send ended with no end recorded: its engine stopped, or its
+caller went away mid-send: `evidence` says what was recorded and when, whether
+it was admitted, whether the dial started, and `flows` lists every committed
+flow tagged `send-ref:REF`; bytes may have reached the target, and teapot does
+not guess).
+
+Every state the lookup finds exits 0 with the full result, `uncertain` and
+`failed` too: read `state`, not the exit code, to learn what happened. A
+reference that was never recorded exits 1 with reason `unknown-ref`: nothing was
+sent under it, because the reference is recorded before anything is admitted.
+
+A malformed reference exits 1 with reason `invalid-ref`.
+
+`accounting` says what the hallpass ledger charged the send, checked against
+hallpass's receipts at the time of the lookup (read-only, offline too): each
+request of a referenced send is its own debit under a reference derived from
+REF, so `charges` lists every debit with its ledger sequence and what the
+receipts say, and `units` gives `charged` (from the receipts only, never from
+teapot's own record, the pass's totals or the project's counters), `used` (from
+the send's record) and `unused`.
+
+`established: true` means every debit the send recorded is in the ledger exactly
+once with the same sequence, digest and amount, the ledger holds no other debit
+of it, and the send has ended.
+
+`established: false` means the charge is NOT established: do not treat
+`units.charged` as the send's cost; `why` names what is missing (`no-pass`,
+`not-metered`, `not-dedicated`, `receipt-error`, `receipt-ambiguous`,
+`receipt-absent`, `digest-differs`, `charge-differs`, `record-invalid`,
+`record-incomplete`) and `message` says it in words.
+
+A CSRF source fetch is in this send's accounting. Login steps are separate:
+under `--run`, the login-turn winner is its own job member; without `--run`,
+login keeps shared accounting.
 
 Examples:
   # What became of the send with reference order-7
