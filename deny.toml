@@ -115,6 +115,14 @@ allow = ["MPL-2.0"]
 # Defaults: fail on vulnerabilities, unmaintained and unsound crates in the
 # dependency tree, and on yanked crates.
 yanked = "deny"
+ignore = [
+  # bn-17uu: curve25519-dalek 4.1.3 (asupersync -> nkeys -> ed25519-dalek).
+  # In 4.0.0-4.1.3 the AVX-512 bug needs a nightly compiler plus a CPU with
+  # avx512ifma/avx512vl; teapot builds only with the pinned stable toolchain.
+  # The fix is >=5.1.0, which the chain does not allow yet. Drop this entry
+  # when asupersync's nkeys/ed25519-dalek move to curve25519-dalek >=5.1.
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512 path needs nightly; teapot builds on pinned stable" },
+]
 
 [bans]
 multiple-versions = "warn"
