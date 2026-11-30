@@ -287,6 +287,10 @@ struct Reading {
     read: bool,
     loading: bool,
     problem: Option<String>,
+    /// bn-3p7w: a command changed what this part shows while a read was
+    /// on its way (that read may be older than the change): read again
+    /// once it lands.
+    stale: bool,
 }
 
 #[derive(Debug, Default)]
@@ -830,6 +834,9 @@ pub fn arrived(app: &mut App) -> Cmd<Msg> {
     let mut cmds = Vec::new();
     if let Some(read) = sessions {
         take_sessions(app, read);
+        if std::mem::take(&mut app.sessions.sessions.state.stale) {
+            cmds.push(read_sessions(app));
+        }
     }
     if let Some(page) = matrix {
         take_matrix(app, page);
@@ -851,6 +858,9 @@ pub fn arrived(app: &mut App) -> Cmd<Msg> {
                 }
             }
             Err(why) => m.state.problem = Some(why),
+        }
+        if std::mem::take(&mut app.sessions.macros.state.stale) {
+            cmds.push(read_macros(app));
         }
     }
     if let Some((name, read)) = steps {
@@ -1131,6 +1141,27 @@ pub fn footer_for_panel(panel: Panel, keys: &mut Vec<crate::app::keymap::FooterK
             key.chord = key.chord.replace(['←', '→'], "");
         }
     }
+    // bn-3p7w: the reread key goes before the keys a narrow footer can lose
+    // first (compare, the other views), so it shows at 120 columns; at 80
+    // the panel's own note line carries it.
+    if let Some(at) = keys.iter().position(|k| k.action == "sessions-view.reread") {
+        let reread = keys.remove(at);
+        let before = keys
+            .iter()
+            .position(|k| {
+                matches!(
+                    k.action,
+                    "sessions-view.compare"
+                        | "sessions-view.surprising"
+                        | "sessions-view.run-macro"
+                        | "sessions-view.to-flows"
+                        | "sessions-view.to-scripts"
+                        | "sessions-view.to-sitemap"
+                )
+            })
+            .unwrap_or(keys.len());
+        keys.insert(before, reread);
+    }
 }
 
 /// `4`: shows the Sessions view (read at once the first time).
@@ -1157,6 +1188,44 @@ pub fn show_scripts(app: &mut App) -> Cmd<Msg> {
 /// `3` in the view: Sitemap.
 pub fn show_sitemap(app: &mut App) -> Cmd<Msg> {
     crate::views::sitemap::show(app)
+}
+
+/// bn-3p7w: a command from the `:` line or the palette finished.
+///
+/// One that can change sessions or macros (every `sessions` and `macros`
+/// command but `list` and `show`) has the view read again what it has read,
+/// so it never shows a list from before the change (Ctrl-R is not needed). A part not
+/// read yet is read when the view is first shown; a part being read is read
+/// once more when that read lands.
+pub fn command_done(app: &mut App, command: &str) -> Cmd<Msg> {
+    let Some((group, verb)) = command.split_once('.') else {
+        return Cmd::None;
+    };
+    if !matches!(group, "sessions" | "macros") || matches!(verb, "list" | "show") {
+        return Cmd::None;
+    }
+    let mut cmds = Vec::new();
+    // The header's `session:` follows a sessions command too.
+    if group == "sessions" {
+        cmds.push(crate::shell::session_state::refresh(app));
+    }
+    let v = &mut app.sessions;
+    if v.sessions.state.loading {
+        v.sessions.state.stale = true;
+    } else if v.sessions.state.read {
+        cmds.push(read_sessions(app));
+    }
+    let v = &mut app.sessions;
+    if v.macros.state.loading {
+        v.macros.state.stale = true;
+    } else if v.macros.state.read {
+        cmds.push(read_macros(app));
+    }
+    // A fresh matrix read drops the pages of any older one (generation).
+    if app.sessions.matrix.state.read || app.sessions.matrix.state.loading {
+        cmds.push(read_matrix(app));
+    }
+    Cmd::Batch(cmds)
 }
 
 /// Ctrl-R: reads everything again.

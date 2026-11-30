@@ -45,4 +45,4 @@ checkout                       3      unverified (changed since)     -          
 Enter steps · r run (asks first)
 
 
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab panel  Enter steps  r run  Ctrl+r reread  1 flows  2 scripts  3 sitemap  5 findings  6 leads  7 jobs  ? help
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab panel  Enter steps  Ctrl+r reread  r run  1 flows  2 scripts  3 sitemap  5 findings  6 leads  7 jobs  ? help

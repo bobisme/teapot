@@ -2,22 +2,24 @@
 source: crates/teapot/tests/cli/crawl.rs
 expression: w.steady(&status)
 ---
-job                1
-state              completed
-reason             -
-session            name=-, source=flag
-pages              7
-failed             0
-blocked            0
-frontier           0
-shapes             7
-refused_by_reason  -
-avoided_count      0
-login_redirects    (flow=1, from=http://127.0.0.1:<port>/app/account, location=/app/login?next=/app/account, status=302)
-blocked_hosts      -
-units              7
-started            <time>
-ended              <time>
-browser            -
-sitemap            teapot sitemap show 127.0.0.1
+job                   1
+state                 completed
+reason                -
+session               name=-, source=flag
+pages                 7
+failed                0
+blocked               0
+frontier              0
+shapes                7
+refused_by_reason     -
+avoided_count         0
+login_redirects       (flow=1, from=http://127.0.0.1:<port>/app/account, location=/app/login?next=/app/account, status=302)
+blocked_hosts         -
+units                 7
+logged_out            -
+logged_out_detection  no-session
+started               <time>
+ended                 <time>
+browser               -
+sitemap               teapot sitemap show 127.0.0.1
 Next: teapot sitemap show 127.0.0.1 --project <root>/p

@@ -829,6 +829,13 @@ expression: pretty(schema)
             ],
             "description": "The answer that showed the session logged out, if one did."
           },
+          "logged_out_detection": {
+            "description": "Whether the crawl could tell a logged-out answer: `rule` (the\nsession's logged-out rule judged every answer), `not-configured`\n(the session has no logged-out rule, so a logged-out answer is read\nas a page and `logged_out` stays null), or `no-session` (no session\nor `anon`: there is no login to lose). Absent on a crawl recorded\nbefore it was kept.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "login_redirects": {
             "description": "Redirects to a sign-in page (the first [`LISTED`]).",
             "items": {

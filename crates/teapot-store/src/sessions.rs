@@ -553,6 +553,20 @@ pub fn list(conn: &Connection) -> Result<Vec<SessionSummary>> {
         .collect()
 }
 
+/// When flow `id` was sent, or `None` when it is not in the store: the
+/// time a paused session's evidence shows it logged out (`sessions list`).
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn flow_sent_at(conn: &Connection, id: FlowId) -> Result<Option<OffsetDateTime>> {
+    let nanos: Option<i64> = conn
+        .prepare_cached("SELECT started_at FROM flows WHERE id = ?1")?
+        .query_row([i64::try_from(id.0).unwrap_or(i64::MAX)], |row| row.get(0))
+        .optional()?;
+    Ok(nanos.and_then(|n| OffsetDateTime::from_unix_timestamp_nanos(i128::from(n)).ok()))
+}
+
 /// Removes a session and its secrets; true when there was a row.
 ///
 /// # Errors

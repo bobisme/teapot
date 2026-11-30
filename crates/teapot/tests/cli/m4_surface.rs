@@ -1245,6 +1245,10 @@ const PRINTED_TEMPLATES: &[(&str, &str)] = &[
         "teapot/tests/cli/sessions_check.rs",
     ),
     (
+        "teapot sessions check {} --save",
+        "teapot/tests/cli/crawl.rs",
+    ),
+    (
         "teapot sessions create {}",
         "teapot/tests/cli/macros_record.rs",
     ),

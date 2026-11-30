@@ -929,3 +929,226 @@ fn waiting_crawl_ends_when_caller_disconnects() {
     );
     assert_eq!(testbed.recorder().request_count(), 1, "no later send");
 }
+
+/// The testbed's logged-out answers to a page: a redirect to the sign-in
+/// page (and `401` from its API).
+const LOGGED_OUT_RULE: &str = "status:401 or (status:3xx and res.header:location=\"/app/login\")";
+
+/// The advice entry of type `kind`, if there is one.
+fn advice_of<'a>(value: &'a Value, kind: &str) -> Option<&'a Value> {
+    value["advice"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["type"] == kind)
+}
+
+/// bn-2ted: a session whose answers turn into a login redirect (its login
+/// ended at the target, as after an app reset). With a logged-out rule the
+/// crawl stops and says so, `sessions list` marks the session logged out
+/// with the time and the flow, and both name the capture command. With no
+/// rule nothing is marked, and the result says detection is not configured
+/// instead of a bare null, and warns about the sign-in redirects.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "two sessions through one reset, in the order a person meets them"
+)]
+fn a_session_whose_answers_turn_into_a_login_redirect_is_reported_and_marked_logged_out() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(at, hostile_origin());
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    // alice: logged in, with the rule. carol: logged in, no rule.
+    let sid = log_in(at);
+    fs::write(w.root().join("sid.txt"), format!("{sid}\n")).expect("sid file");
+    let made = w.json(&[
+        "sessions",
+        "create",
+        "alice",
+        "--domain",
+        "127.0.0.1",
+        "--cookie",
+        "sid=@sid.txt",
+        "--logged-out",
+        LOGGED_OUT_RULE,
+    ]);
+    assert_eq!(made.0, 0, "{:#}", made.1);
+    let carol_sid = log_in(at);
+    fs::write(w.root().join("carol.txt"), format!("{carol_sid}\n")).expect("sid file");
+    let made = w.json(&[
+        "sessions",
+        "create",
+        "carol",
+        "--domain",
+        "127.0.0.1",
+        "--cookie",
+        "sid=@carol.txt",
+    ]);
+    assert_eq!(made.0, 0, "{:#}", made.1);
+    let account = w.url("/app/account");
+
+    // Before the reset, the rule holds and alice reads her account.
+    let fine = w.crawl(
+        "start",
+        &[
+            &account,
+            "--mode",
+            "http",
+            "--session",
+            "alice",
+            "--max-requests",
+            "3",
+            "--wait",
+        ],
+        0,
+    );
+    assert_eq!(fine["crawl"]["logged_out"], Value::Null, "{fine:#}");
+    assert_eq!(fine["crawl"]["logged_out_detection"], "rule", "{fine:#}");
+    assert!(
+        advice_of(&fine, "logged-out-not-detected").is_none(),
+        "{fine:#}"
+    );
+
+    // The target forgets every login.
+    let expired = exchange(
+        at,
+        &format!(
+            "POST /app/_expire?all=1 HTTP/1.1\r\nHost: {at}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(expired.starts_with("HTTP/1.1 200"), "{expired}");
+
+    // alice: the first answer is a sign-in redirect, her rule matches, she
+    // has no login macro: the crawl stops (exit 2) with the evidence and
+    // the command that logs her in again.
+    let out = w.crawl(
+        "start",
+        &[&account, "--mode", "http", "--session", "alice", "--wait"],
+        2,
+    );
+    assert_eq!(out["error"]["reason"], "session-logged-out", "{out:#}");
+    let note = advice_of(&out, "session-logged-out").unwrap_or_else(|| panic!("{out:#}"));
+    assert!(
+        note["command"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("teapot sessions capture alice --wait --replace")),
+        "{out:#}"
+    );
+    let job = w.json(&["jobs", "list", "--kind", "crawl"]).1["jobs"][0]["id"]
+        .as_u64()
+        .expect("a crawl job");
+    let status = w.crawl("status", &[&job.to_string()], 0);
+    let seen = &status["crawl"]["logged_out"];
+    let flow = seen["flow"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{status:#}"));
+    assert!(
+        seen["url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/app/account")),
+        "{status:#}"
+    );
+    assert_eq!(
+        status["crawl"]["reason"], "session-logged-out",
+        "{status:#}"
+    );
+    assert!(
+        advice_of(&status, "session-logged-out").is_some(),
+        "{status:#}"
+    );
+
+    // sessions list: alice is marked logged out, with the time and the
+    // flow; carol is not (no rule), and the note says she is unwatched.
+    let (exit, list) = w.json(&["sessions", "list"]);
+    assert_eq!(exit, 0, "{list:#}");
+    let row = |name: &str| {
+        list["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name}: {list:#}"))
+    };
+    let alice = row("alice");
+    assert_eq!(alice["state"], "paused", "{list:#}");
+    assert_eq!(alice["evidence"], serde_json::json!([flow]), "{list:#}");
+    let when = alice["logged_out_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{list:#}"));
+    assert!(OffsetDateTime::parse(when, &Rfc3339).is_ok(), "{when}");
+    let carol = row("carol");
+    assert_eq!(carol["state"], "active", "{list:#}");
+    assert_eq!(carol["logged_out_at"], Value::Null, "{list:#}");
+    let marked = advice_of(&list, "session-logged-out").unwrap_or_else(|| panic!("{list:#}"));
+    assert!(
+        marked["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("alice")
+                && m.contains(&format!("flow {flow}"))
+                && m.contains(when)),
+        "{list:#}"
+    );
+    assert!(
+        marked["command"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("teapot sessions capture alice --wait --replace")),
+        "{list:#}"
+    );
+    let unwatched =
+        advice_of(&list, "logged-out-not-detected").unwrap_or_else(|| panic!("{list:#}"));
+    let message = unwatched["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("carol") && !message.contains("alice"),
+        "{message}"
+    );
+    let text = stdout(&w.run(&["sessions", "list"]));
+    assert!(text.contains("logged_out_at"), "{text}");
+    assert!(text.contains(when), "{text}");
+
+    // carol: no rule. The crawl reads the sign-in redirect as a page and
+    // ends normally, says detection is not configured (not a bare null),
+    // and warns about the redirects; nothing marks her logged out.
+    let out = w.crawl(
+        "start",
+        &[&account, "--mode", "http", "--session", "carol", "--wait"],
+        0,
+    );
+    assert_eq!(out["crawl"]["logged_out"], Value::Null, "{out:#}");
+    assert_eq!(
+        out["crawl"]["logged_out_detection"], "not-configured",
+        "{out:#}"
+    );
+    let undetected =
+        advice_of(&out, "logged-out-not-detected").unwrap_or_else(|| panic!("{out:#}"));
+    assert!(
+        undetected["command"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("teapot sessions check carol --save")),
+        "{out:#}"
+    );
+    let redirects =
+        advice_of(&out, "login-redirects-unjudged").unwrap_or_else(|| panic!("{out:#}"));
+    assert!(
+        redirects["command"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("teapot sessions capture carol --wait --replace")),
+        "{out:#}"
+    );
+    let text = w.text("status", &[], 0);
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("logged_out_detection") && l.ends_with("not-configured")),
+        "{text}"
+    );
+    let (_, list) = w.json(&["sessions", "list"]);
+    let carol = list["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["name"] == "carol")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(carol["state"], "active", "{list:#}");
+}

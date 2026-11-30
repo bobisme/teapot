@@ -189,6 +189,16 @@ expression: pretty(schema)
             "description": "True for the project's default session (`sessions use`).",
             "type": "boolean"
           },
+          "evidence": {
+            "default": [],
+            "description": "The flows that showed it logged out; empty for an active session.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
           "headers": {
             "description": "How many extra headers it has.",
             "format": "uint64",
@@ -197,6 +207,14 @@ expression: pretty(schema)
           },
           "last_used": {
             "description": "When it last sent a request (RFC 3339), or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "logged_out_at": {
+            "default": null,
+            "description": "A paused session is logged out: an answer matched its logged-out\nrule and no login restored it. When the first flow that showed it\nwas sent (RFC 3339); null for an active session, or when that flow\nis not in the store.",
             "type": [
               "string",
               "null"
@@ -219,6 +237,14 @@ expression: pretty(schema)
               "type": "string"
             },
             "type": "array"
+          },
+          "paused_reason": {
+            "default": null,
+            "description": "Why it is paused, in words; null for an active session.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "rule": {
             "description": "The logged-out rule.",

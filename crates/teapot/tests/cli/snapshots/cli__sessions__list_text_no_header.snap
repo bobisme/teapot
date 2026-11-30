@@ -2,6 +2,7 @@
 source: crates/teapot/tests/cli/sessions.rs
 expression: "steady(&root, &text(&root, &[\"sessions\", \"list\", \"--no-header\"], 0))"
 ---
-alice  -  active  1  headers-to-origins  https://app.example.test  login-alice  -  -
-bob    -  active  1  cookies-only        -                         -            -  -
+alice  -  active  1  headers-to-origins  https://app.example.test  login-alice  -  -  -  -
+bob    -  active  1  cookies-only        -                         -            -  -  -  -
+Note: no logged-out rule for alice, bob: teapot cannot tell when their login stops holding, so they are never marked logged out; while a session is logged in, `teapot sessions check alice --save` proposes a rule and saves it  Try: teapot sessions check alice --save
 Next: teapot sessions show alice

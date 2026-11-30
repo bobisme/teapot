@@ -161,6 +161,13 @@ impl Engine {
                     "playpen_last_drops": null}}
             }),
             "sessions.list" => Value::Array(self.sessions.clone()),
+            // bn-3p7w: a session made from the `:` line is listed after.
+            "sessions.create" => {
+                self.sessions.push(session(&name, false, false, &[], None));
+                json!({"name": name, "saved": true, "sends": "cookies-only", "origins": [],
+                    "cookies": 0, "headers": [], "secrets": [], "login": null,
+                    "logged_out": null})
+            }
             "sessions.show" => self.shows.get(&name).cloned().unwrap_or_else(|| json!({})),
             "sessions.check" => json!({
                 "name": name, "dry_run": false, "url": "https://shop.test/account",
@@ -1372,6 +1379,77 @@ fn the_view_with_no_sessions_no_results_and_no_macros_says_what_to_do() {
     assert_eq!(fake.calls("sessions.check").len(), 0);
     assert_eq!(fake.calls("macros.run").len(), 0);
     assert_eq!(sim.model().overlays().top(), None);
+}
+
+/// bn-3p7w: the footer line of a screen.
+fn footer_line(screen: &Screen) -> String {
+    screen.text().lines().last().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn a_session_made_on_the_command_line_shows_at_once_and_the_reread_key_stays_in_the_footer() {
+    let fake = Fake::default();
+    let (mut sim, _feed) = opened(&fake);
+    assert!(
+        sim.screen(SMALL.0, SMALL.1)
+            .text()
+            .contains("No sessions yet"),
+        "{}",
+        sim.screen(SMALL.0, SMALL.1).text()
+    );
+    // The reread key shows at 120 (the footer) and 80 columns (the view's
+    // own line: the footer keeps Tab and Enter there).
+    reread_key_shows(&mut sim);
+    let reads = fake.calls("sessions.list").len();
+    sim.key(Key::char(':'));
+    sim.type_text("sessions create alice");
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(fake.calls("sessions.create").len(), 1);
+    // The reply's overlay closes; the view lists alice with no Ctrl-R.
+    while sim.model().overlays().top().is_some() {
+        key(&mut sim, KeyCode::Esc);
+    }
+    sim.event(&Event::Tick);
+    assert!(fake.calls("sessions.list").len() > reads, "read again");
+    let text = sim.screen(SMALL.0, SMALL.1).text();
+    assert!(!text.contains("No sessions yet"), "{text}");
+    assert!(text.contains("alice"), "{text}");
+    // A read-only command reads nothing again.
+    let reads = fake.calls("sessions.list").len();
+    sim.key(Key::char(':'));
+    sim.type_text("sessions show alice");
+    key(&mut sim, KeyCode::Enter);
+    while sim.model().overlays().top().is_some() {
+        key(&mut sim, KeyCode::Esc);
+    }
+    let after = fake
+        .all_calls()
+        .iter()
+        .filter(|c| c.command == "sessions.list" && c.args == json!({}))
+        .count();
+    // The header's own poll may read once; the view adds nothing.
+    assert!(after <= reads + 1, "{after} > {reads} + 1");
+    // With sessions listed, the key still shows at both widths.
+    reread_key_shows(&mut sim);
+}
+
+/// bn-3p7w: Ctrl+r is on screen at 120 columns (in the footer) and at 80
+/// (the footer keeps its other keys, the view's line has it).
+fn reread_key_shows(sim: &mut Simulator<App>) {
+    let wide = sim.screen(120, 24);
+    let footer = footer_line(&wide);
+    assert!(footer.contains("Ctrl+r reread"), "{footer}");
+    assert!(footer.contains("? help"), "{footer}");
+    let narrow = sim.screen(SMALL.0, SMALL.1);
+    let footer = footer_line(&narrow);
+    assert!(
+        footer.contains("Tab panel") && footer.contains("? help"),
+        "{footer}"
+    );
+    let text = narrow.text();
+    let lines: Vec<&str> = text.lines().collect();
+    let body = lines[..lines.len() - 1].join("\n");
+    assert!(body.contains("Ctrl+r"), "{}", narrow.text());
 }
 
 // ---- size and paging ---------------------------------------------------------------

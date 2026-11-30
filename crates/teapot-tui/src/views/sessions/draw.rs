@@ -592,6 +592,16 @@ impl SessionsView {
                 Role::Muted
             };
             muted(surface, area.row(0), &text, role);
+            // bn-3p7w: the reread key, where a footer at 80 columns has
+            // no room for it.
+            if s.state.read && area.height > 1 {
+                muted(
+                    surface,
+                    area.row(1),
+                    " Ctrl+r reads them again (a command from the : line reads them by itself).",
+                    Role::Muted,
+                );
+            }
             return;
         }
         let width = usize::from(area.width);
@@ -614,7 +624,10 @@ impl SessionsView {
         let note = s.state.problem.as_ref().map_or_else(
             || {
                 (
-                    "* the project default · c check · u use · R resume · Enter details".to_owned(),
+                    // bn-3p7w: the reread key too (the 80-column footer
+                    // has no room for it).
+                    "* project default · c check · u use · R resume · Enter details · Ctrl+r reread"
+                        .to_owned(),
                     Role::Muted,
                 )
             },

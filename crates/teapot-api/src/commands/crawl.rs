@@ -409,6 +409,14 @@ pub struct CrawlReport {
     pub units_left: Option<u64>,
     /// The answer that showed the session logged out, if one did.
     pub logged_out: Option<LoggedOutSeen>,
+    /// Whether the crawl could tell a logged-out answer: `rule` (the
+    /// session's logged-out rule judged every answer), `not-configured`
+    /// (the session has no logged-out rule, so a logged-out answer is read
+    /// as a page and `logged_out` stays null), or `no-session` (no session
+    /// or `anon`: there is no login to lose). Absent on a crawl recorded
+    /// before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logged_out_detection: Option<String>,
     /// Header names the session's origin rule kept off requests.
     pub withheld: Option<WithheldHeaders>,
     // bn-3pp4: how the session authenticates.
@@ -692,7 +700,10 @@ impl Command for CrawlStart {
          second unknown outcome is final. When the session's logged-out rule matches an \
          answer, the session's login runs once and the GET is sent once more; the crawl \
          stops (session-logged-out, with the flows as evidence) only when the login fails or \
-         is stopped or the session ends up paused. The retries and the login's steps spend \
+         is stopped or the session ends up paused (`sessions list` then shows it \
+         logged out, with the time and the flow). A session with no logged-out rule cannot \
+         be told logged out: the result says so (logged_out_detection not-configured) and \
+         warns when answers redirected to a sign-in page, but nothing is marked. The retries and the login's steps spend \
          units of the crawl's budget, and the result counts them (retries). Budgets: --max-requests, --max-time (seconds), --depth, \
          --max-pages, --rate (requests a second per host; the crawl sends one request at a \
          time, so it is a ceiling, not a concurrency), --max-actions (browser). Bodies, \
@@ -726,6 +737,7 @@ impl Command for CrawlStart {
         "units",
         "units_left",
         "logged_out",
+        "logged_out_detection",
         // bn-1lsm: shown only when the retry rules did something.
         "retries",
         "started",
@@ -835,6 +847,8 @@ impl Command for CrawlStatus {
         "login_redirects",
         "blocked_hosts",
         "units",
+        "logged_out",
+        "logged_out_detection",
         // bn-1lsm: shown only when the retry rules did something.
         "retries",
         "started",
@@ -893,6 +907,8 @@ impl Command for CrawlStop {
         "refused_by_reason",
         "avoided_count",
         "units",
+        "logged_out",
+        "logged_out_detection",
         "ended",
         "sitemap",
     ])

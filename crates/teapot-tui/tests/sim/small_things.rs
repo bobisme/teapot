@@ -241,6 +241,7 @@ fn crawl_report() -> CrawlReport {
         units: 137,
         units_left: Some(463),
         logged_out: None,
+        logged_out_detection: None,
         withheld: None,
         // bn-29ty: bn-3pp4 added a header-session auth field to CrawlReport;
         // this stand-in crawl has a cookie session, so it authenticates with

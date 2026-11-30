@@ -699,7 +699,7 @@ async fn create(
 
 // ---- list and show ----------------------------------------------------------------
 
-fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<SessionRow>>, CommandError> {
+fn list(ctx: &impl SessionHost) -> Result<Reply<Vec<SessionRow>>, CommandError> {
     let sessions = declared(&load_config(ctx)?)?;
     let conn = reader(ctx)?;
     let rows = store::list(&conn)
@@ -707,10 +707,29 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<SessionRow>>, CommandError> {
         .into_iter()
         .map(|s| {
             let declared = sessions.get(&s.name);
-            SessionRow {
+            // bn-2ted: a running engine pauses in memory first.
+            let state = ctx.live_state(&s.name).unwrap_or(s.state);
+            let (paused_reason, evidence) = match &state {
+                SessionState::Active => (None, Vec::new()),
+                SessionState::Paused { reason, evidence } => (
+                    Some(reason.clone()),
+                    evidence.iter().map(|f| f.0).collect::<Vec<_>>(),
+                ),
+            };
+            let logged_out_at = match &state {
+                SessionState::Paused { evidence, .. } => evidence
+                    .first()
+                    .map(|flow| store::flow_sent_at(&conn, *flow))
+                    .transpose()
+                    .map_err(|e| store_error(&e))?
+                    .flatten()
+                    .map(time_text),
+                SessionState::Active => None,
+            };
+            Ok(SessionRow {
                 default: sessions.default.as_deref() == Some(s.name.as_str()),
                 name: s.name.to_string(),
-                state: s.state.as_str().to_owned(),
+                state: state.as_str().to_owned(),
                 cookies: s.cookies as u64,
                 sends: if s.origins.is_empty() {
                     COOKIES_ONLY
@@ -724,15 +743,22 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<SessionRow>>, CommandError> {
                 login: declared.and_then(|d| d.login.clone()),
                 rule: declared.and_then(|d| d.logged_out.clone()),
                 last_used: s.last_used_at.map(time_text),
-            }
+                logged_out_at,
+                evidence,
+                paused_reason,
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, CommandError>>()?;
     // A runnable next step: the first session, or how to make one.
     let next = rows.first().map_or_else(
         || "teapot sessions create --help".to_owned(),
         |row| format!("teapot sessions show {}", row.name),
     );
+    let advice = logged_out_advice(&rows);
     let mut reply = Reply::new(rows);
+    for note in advice {
+        reply = reply.advise(note);
+    }
     // bn-slr6: a `default = "anon"` from before `sessions use` refused it.
     if sessions
         .default
@@ -749,6 +775,93 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<SessionRow>>, CommandError> {
         );
     }
     Ok(reply.next(next))
+}
+
+/// bn-2ted: the warning for a logged-out (paused) session: since when, the
+/// flows that showed it, and the command that logs it in again.
+fn logged_out_notice(
+    name: &str,
+    at: Option<&str>,
+    evidence: &[u64],
+) -> teapot_api::registry::Advice {
+    let when = at.map_or_else(String::new, |at| format!(" since {at}"));
+    let flows = if evidence.is_empty() {
+        String::new()
+    } else {
+        let ids: Vec<String> = evidence.iter().map(ToString::to_string).collect();
+        format!(" (flow {})", ids.join(", "))
+    };
+    let capture = format!("teapot sessions capture {name} --wait --replace");
+    teapot_api::registry::Advice::new(
+        teapot_api::registry::AdviceLevel::Warn,
+        "session-logged-out",
+        format!(
+            "session {name} is logged out{when}{flows} and its sends are refused; log in again \
+             with `{capture}`"
+        ),
+    )
+    .with_command(capture)
+}
+
+/// bn-2ted: when the session a job sent as (`name`) is logged out now
+/// (paused), the warning `sessions list` gives for it; `None` when it is
+/// active, gone, or cannot be read (the job's own result stands).
+pub(crate) fn logged_out_now(
+    ctx: &impl SessionHost,
+    name: &str,
+) -> Option<teapot_api::registry::Advice> {
+    let name = SessionName::new(name).ok()?;
+    let conn = reader(ctx).ok()?;
+    let state = match ctx.live_state(&name) {
+        Some(state) => state,
+        None => store::load(&conn, &name).ok()??.state,
+    };
+    let SessionState::Paused { evidence, .. } = state else {
+        return None;
+    };
+    let at = evidence
+        .first()
+        .and_then(|flow| store::flow_sent_at(&conn, *flow).ok().flatten())
+        .map(time_text);
+    let ids: Vec<u64> = evidence.iter().map(|f| f.0).collect();
+    Some(logged_out_notice(name.as_str(), at.as_deref(), &ids))
+}
+
+/// bn-2ted: what `sessions list` says about logins: each logged-out
+/// (paused) session with the command that logs it in again, and the
+/// sessions no logged-out rule watches.
+fn logged_out_advice(rows: &[SessionRow]) -> Vec<teapot_api::registry::Advice> {
+    use teapot_api::registry::{Advice, AdviceLevel};
+    let mut out = Vec::new();
+    for row in rows.iter().filter(|r| r.state == "paused") {
+        out.push(logged_out_notice(
+            &row.name,
+            row.logged_out_at.as_deref(),
+            &row.evidence,
+        ));
+    }
+    let unwatched: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.rule.is_none())
+        .map(|r| r.name.as_str())
+        .collect();
+    if let Some(first) = unwatched.first() {
+        let check = format!("teapot sessions check {first} --save");
+        out.push(
+            Advice::new(
+                AdviceLevel::Info,
+                "logged-out-not-detected",
+                format!(
+                    "no logged-out rule for {}: teapot cannot tell when their login stops \
+                     holding, so they are never marked logged out; while a session is logged \
+                     in, `{check}` proposes a rule and saves it",
+                    unwatched.join(", ")
+                ),
+            )
+            .with_command(check),
+        );
+    }
+    out
 }
 
 /// bn-k64x: the way back from a pause, after the person has dealt with the

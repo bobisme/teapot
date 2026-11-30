@@ -1631,11 +1631,22 @@ const SESSION_COMMANDS: &[&str] = &["macros.verify", "macros.run", "crawl.start"
 /// again with a confirm dialog; everything else is kept for the shell
 /// (`App::last_command`) and logged.
 fn on_done(app: &mut App, done: CommandDone) -> Cmd<Msg> {
+    // bn-3p7w: a command that may have changed sessions or macros has the
+    // Sessions view read them again (nothing ran when it asks for a yes).
+    let reread = if done
+        .result
+        .as_ref()
+        .is_err_and(|e| e.reason() == reason::CONFIRMATION_REQUIRED)
+    {
+        Cmd::None
+    } else {
+        crate::views::sessions::command_done(app, &done.call.command)
+    };
     // bn-fh0: a `:` line's reply opens the result overlay, or asks first.
     if done.action == crate::overlays::command_line::RUN
         && crate::overlays::result::on_done(app, &done)
     {
-        return Cmd::None;
+        return reread;
     }
     if let Err(error) = &done.result
         && error.reason() == reason::CONFIRMATION_REQUIRED
@@ -1657,7 +1668,7 @@ fn on_done(app: &mut App, done: CommandDone) -> Cmd<Msg> {
     // bn-2to: a scope change goes on to refresh the table's scope.
     let next = crate::overlays::scope::on_done(app, &done);
     app.last_command = Some(done);
-    next
+    Cmd::Batch(vec![reread, next])
 }
 
 #[cfg(test)]

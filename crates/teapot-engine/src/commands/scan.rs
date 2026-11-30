@@ -84,6 +84,7 @@ use super::jobs::{
     JobsCtx, Live as LiveJobs, challenge_advice, challenge_error, challenge_result, counters_shown,
 };
 use super::projects::existing;
+use super::sessions::SessionHost;
 use crate::checks::passive::skipped_origin;
 use crate::clock::Clock as _;
 use crate::engine::EngineCtx;
@@ -1507,6 +1508,11 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
             ),
         ));
     }
+    if args.wait
+        && let Some(note) = session_logged_out(ctx, &reply)
+    {
+        notes.push(note);
+    }
     for note in notes {
         reply = reply.advise(note);
     }
@@ -1525,12 +1531,23 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
 
 /// Every scan lifecycle reply passes through this one retained-notice seam.
 fn scan_reply(
-    ctx: &impl JobsCtx,
+    ctx: &(impl JobsCtx + SessionHost),
     id: u64,
-    reply: Reply<ScanReport>,
+    mut reply: Reply<ScanReport>,
     next: String,
 ) -> Reply<ScanReport> {
+    if let Some(note) = session_logged_out(ctx, &reply) {
+        reply = reply.advise(note);
+    }
     challenge_advice(ctx, id, reply).next(next)
+}
+
+/// bn-2ted: the scan's session is logged out now (its rule matched an
+/// answer and no login restored it): the warning and the command that logs
+/// it in again.
+fn session_logged_out(ctx: &impl SessionHost, reply: &Reply<ScanReport>) -> Option<Advice> {
+    let name = reply.value.session.name.as_deref()?;
+    super::sessions::logged_out_now(ctx, name)
 }
 
 /// The scan as its row and (if it runs here) its live report say.
@@ -1668,7 +1685,10 @@ fn report_of(ctx: &impl JobsCtx, id: u64) -> Result<ScanReport, CommandError> {
     Ok(shown(&row, ctx.live().as_ref()))
 }
 
-fn status(ctx: &impl JobsCtx, args: &ScanStatusArgs) -> Result<Reply<ScanReport>, CommandError> {
+fn status(
+    ctx: &(impl JobsCtx + SessionHost),
+    args: &ScanStatusArgs,
+) -> Result<Reply<ScanReport>, CommandError> {
     let row = row_of(ctx, args.job, false)?;
     let report = shown(&row, ctx.live().as_ref());
     let id = row.id;

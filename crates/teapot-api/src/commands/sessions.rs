@@ -357,6 +357,18 @@ pub struct SessionRow {
     pub rule: Option<String>,
     /// When it last sent a request (RFC 3339), or null.
     pub last_used: Option<String>,
+    /// A paused session is logged out: an answer matched its logged-out
+    /// rule and no login restored it. When the first flow that showed it
+    /// was sent (RFC 3339); null for an active session, or when that flow
+    /// is not in the store.
+    #[serde(default)]
+    pub logged_out_at: Option<String>,
+    /// The flows that showed it logged out; empty for an active session.
+    #[serde(default)]
+    pub evidence: Vec<u64>,
+    /// Why it is paused, in words; null for an active session.
+    #[serde(default)]
+    pub paused_reason: Option<String>,
 }
 
 /// What `create` and `set` stored. No values.
@@ -546,8 +558,13 @@ impl Command for SessionsList {
             "One row per session: its state, how many cookies it holds, whether it sends \
              cookies only or headers to origins (and which), its login macro, its \
              logged-out rule and when it last sent a request. The default session \
-             (`sessions use`) is marked. Values are never shown. Read-only; works with no \
-             engine running.",
+             (`sessions use`) is marked. A paused session is logged out: an answer matched \
+             its logged-out rule (in a crawl, a scan or another job) and no login restored \
+             it; its row has the time of the first flow that showed it (logged_out_at), the \
+             flows (evidence) and the reason, and the advice names the command that logs it \
+             in again. A session with no logged-out rule is never marked: a note names the \
+             sessions with none and how to add one. Values are never shown. Read-only; \
+             works with no engine running.",
         )
         .columns(&[
             "name",
@@ -559,6 +576,8 @@ impl Command for SessionsList {
             "login",
             "rule",
             "last_used",
+            "logged_out_at",
+            "evidence",
         ])
         .bool_words(&[("default", "default", "-")])
         .examples(&[

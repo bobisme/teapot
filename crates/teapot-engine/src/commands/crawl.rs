@@ -114,6 +114,10 @@ struct Stored {
     /// bn-3pp4: how the session authenticates (names, never values).
     #[serde(default)]
     auth: Option<CrawlAuth>,
+    /// bn-2ted: whether a logged-out answer can be told
+    /// (`CrawlReport::logged_out_detection`).
+    #[serde(default)]
+    logged_out_detection: Option<String>,
 }
 
 fn clip(text: &str) -> String {
@@ -159,6 +163,9 @@ fn base(stored: &Stored) -> CrawlReport {
     );
     report.mode_guess.clone_from(&stored.mode_guess);
     report.auth.clone_from(&stored.auth);
+    report
+        .logged_out_detection
+        .clone_from(&stored.logged_out_detection);
     report
 }
 
@@ -481,12 +488,18 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
     };
     // bn-3pp4: how the session authenticates in this mode.
     let authenticates = session_auth(ctx.sessions.sessions(), &chosen, &inside, args, &mut advice)?;
+    // bn-2ted: whether a logged-out answer can be told, said up front.
+    let detection = logged_out::detection(ctx.sessions.sessions(), chosen.reference.as_ref());
+    if let Some(note) = logged_out::undetected(chosen.used.name.as_deref(), detection) {
+        advice.push(note);
+    }
     let stored = Stored {
         seeds: inside.iter().map(|(u, _)| u.as_str().to_owned()).collect(),
         session: chosen.used.clone(),
         settings,
         mode_guess: auto.as_ref().map(|a| a.pending.clone()),
         auth: Some(authenticates),
+        logged_out_detection: Some(detection.to_owned()),
     };
     // bn-37b2: the job row keeps the seeds as the audit log records a URL
     // (no user information, no secret parameter value); the result of this
@@ -1050,8 +1063,11 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
     }
     let report = report_of(ctx, id).map_err(|error| challenge_error(ctx, id, error))?;
     if args.wait
-        && let Some(error) = waited_failure(id, &report)
+        && let Some(mut error) = waited_failure(id, &report)
     {
+        for note in logged_out::advice(&report) {
+            error = error.with_advice(note);
+        }
         return Err(challenge_error(ctx, id, error));
     }
     let mut reply = Reply::new(report.clone());
@@ -1064,7 +1080,9 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
             guess::describe(guess),
         ));
     }
-    if !args.wait {
+    if args.wait {
+        notes.extend(logged_out::advice(&report));
+    } else {
         notes.push(Advice::new(
             AdviceLevel::Info,
             "crawl-started",
@@ -1171,6 +1189,7 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> CrawlReport {
             },
             mode_guess: None,
             auth: None,
+            logged_out_detection: None,
         });
         let mut r = base(&stored);
         r.pages = counters.sent;
@@ -1257,6 +1276,9 @@ fn status(ctx: &impl JobsCtx, args: &CrawlStatusArgs) -> Result<Reply<CrawlRepor
             "the engine that ran this crawl is gone; the numbers are those of its last write",
         ));
     }
+    for note in logged_out::advice(&report) {
+        reply = reply.advise(note);
+    }
     Ok(challenge_advice(ctx, row.id, reply).next(report.sitemap))
 }
 
@@ -1301,6 +1323,9 @@ async fn stop(ctx: &EngineCtx, args: CrawlStopArgs) -> Result<Reply<CrawlReport>
                  request in flight"
             ),
         ));
+    }
+    for note in logged_out::advice(&report) {
+        reply = reply.advise(note);
     }
     Ok(challenge_advice(ctx, id, reply).next(report.sitemap))
 }
@@ -1360,6 +1385,131 @@ impl Handler<Offline> for CrawlStatus {
         args: CrawlStatusArgs,
     ) -> impl Future<Output = Result<Reply<CrawlReport>, CommandError>> + Send {
         std::future::ready(status(ctx, &args))
+    }
+}
+
+// ---- logged out (bn-2ted) ---------------------------------------------------------
+
+/// Whether a crawl can tell that its session's login no longer holds, and
+/// what it says when it could not, or did.
+///
+/// The rule: a session is reported and marked logged out only when an
+/// answer matches the session's own logged-out rule (`sessions set
+/// --logged-out`, or the rule `sessions check --save` proposes) and no
+/// login restores it. A redirect to a sign-in page on its own is weaker
+/// evidence (a link to the sign-in page answers the same): with no rule it
+/// is reported as a warning and nothing is marked.
+mod logged_out {
+    use teapot_api::commands::crawl::CrawlReport;
+    use teapot_api::registry::{Advice, AdviceLevel};
+    use teapot_core::session::SessionRef;
+
+    use super::shell_word;
+    use crate::sessions::Sessions;
+
+    /// The session's rule judges every answer.
+    pub(super) const RULE: &str = "rule";
+    /// The session has no logged-out rule.
+    pub(super) const NOT_CONFIGURED: &str = "not-configured";
+    /// No session, or `anon`: no login to lose.
+    pub(super) const NO_SESSION: &str = "no-session";
+
+    /// `CrawlReport::logged_out_detection` for a crawl as `session`.
+    pub(super) fn detection(sessions: &Sessions, session: Option<&SessionRef>) -> &'static str {
+        match session {
+            Some(SessionRef::Named(name)) => {
+                if sessions
+                    .with(name, |s| s.logged_out.is_some())
+                    .unwrap_or(false)
+                {
+                    RULE
+                } else {
+                    NOT_CONFIGURED
+                }
+            }
+            Some(SessionRef::Anon) | None => NO_SESSION,
+        }
+    }
+
+    /// The note a crawl as a session with no logged-out rule starts with.
+    pub(super) fn undetected(session: Option<&str>, detection: &str) -> Option<Advice> {
+        let name = session.filter(|_| detection == NOT_CONFIGURED)?;
+        let word = shell_word(name);
+        Some(
+            Advice::new(
+                AdviceLevel::Info,
+                "logged-out-not-detected",
+                format!(
+                    "session {name} has no logged-out rule, so this crawl cannot tell when its \
+                     login stops holding (logged_out stays null); while the session is logged in, \
+                     `teapot sessions check {word} --save` proposes a rule and saves it"
+                ),
+            )
+            .with_command(format!("teapot sessions check {word} --save")),
+        )
+    }
+
+    /// The command that logs `name` in again.
+    pub(super) fn capture(name: &str) -> String {
+        format!(
+            "teapot sessions capture {} --wait --replace",
+            shell_word(name)
+        )
+    }
+
+    /// What an ended (or running) crawl says about its session's login:
+    /// logged out by its rule, or sign-in redirects that no rule judged.
+    pub(super) fn advice(report: &CrawlReport) -> Vec<Advice> {
+        let mut out = Vec::new();
+        let Some(name) = report.session.name.as_deref() else {
+            return out;
+        };
+        if let Some(seen) = &report.logged_out
+            && report.reason.as_deref() == Some("session-logged-out")
+        {
+            let flow = seen
+                .flow
+                .map_or_else(String::new, |f| format!(", flow {f}"));
+            out.push(
+                Advice::new(
+                    AdviceLevel::Warn,
+                    "session-logged-out",
+                    format!(
+                        "session {name}'s login no longer holds: {} answered logged out{flow} \
+                         (rule {}); `teapot sessions list` shows it; log in again with `{}`",
+                        super::clip(&seen.url),
+                        super::clip(&seen.rule),
+                        capture(name)
+                    ),
+                )
+                .with_command(capture(name)),
+            );
+            return out;
+        }
+        if report.logged_out_detection.as_deref() == Some(NOT_CONFIGURED)
+            && let Some(first) = report.login_redirects.first()
+        {
+            let flow = first
+                .flow
+                .map_or_else(String::new, |f| format!(", flow {f}"));
+            out.push(
+                Advice::new(
+                    AdviceLevel::Warn,
+                    "login-redirects-unjudged",
+                    format!(
+                        "answers as session {name} redirected to a sign-in page (the first: {} \
+                         to {}{flow}); with no logged-out rule they were read as pages and the \
+                         session was not marked logged out; if its login no longer holds, log in \
+                         again with `{}`",
+                        super::clip(&first.from),
+                        super::clip(&first.location),
+                        capture(name)
+                    ),
+                )
+                .with_command(capture(name)),
+            );
+        }
+        out
     }
 }
 

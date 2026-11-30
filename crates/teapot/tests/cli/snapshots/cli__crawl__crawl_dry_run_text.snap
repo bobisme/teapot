@@ -2,28 +2,30 @@
 source: crates/teapot/tests/cli/crawl.rs
 expression: w.steady(&dry)
 ---
-job                -
-state              planned
-reason             -
-session            name=alice, source=flag
-seeds              http://127.0.0.1:<port>/app/account
-pages              0
-failed             0
-blocked            0
-frontier           0
-shapes             0
-state_changing     0
-refused_by_reason  -
-avoided            -
-avoided_count      0
-login_redirects    -
-blocked_hosts      -
-units              10000
-units_left         -
-logged_out         -
-started            -
-ended              -
-browser            -
-sitemap            teapot sitemap show 127.0.0.1
+job                   -
+state                 planned
+reason                -
+session               name=alice, source=flag
+seeds                 http://127.0.0.1:<port>/app/account
+pages                 0
+failed                0
+blocked               0
+frontier              0
+shapes                0
+state_changing        0
+refused_by_reason     -
+avoided               -
+avoided_count         0
+login_redirects       -
+blocked_hosts         -
+units                 10000
+units_left            -
+logged_out            -
+logged_out_detection  not-configured
+started               -
+ended                 -
+browser               -
+sitemap               teapot sitemap show 127.0.0.1
 Note: every request goes through the session sender as alice: its cookies by cookie matching (1 for the seeds)
+Note: session alice has no logged-out rule, so this crawl cannot tell when its login stops holding (logged_out stays null); while the session is logged in, `teapot sessions check alice --save --project <root>/p` proposes a rule and saves it  Try: teapot sessions check alice --save --project <root>/p
 Note: nothing was sent; the crawl sends at most 10000 request(s) and spends a unit for each; POST forms are not sent (--forms get)

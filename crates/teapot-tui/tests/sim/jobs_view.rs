@@ -602,6 +602,7 @@ fn crawl_report(job: u64) -> CrawlReport {
         units: 89,
         units_left: None,
         logged_out: None,
+        logged_out_detection: None,
         withheld: None,
         auth: Some(CrawlAuth {
             using: "cookies-and-header".to_owned(),
