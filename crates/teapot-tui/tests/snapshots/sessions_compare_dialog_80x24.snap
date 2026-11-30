@@ -6,14 +6,14 @@ Endpoint                   alice   bob     anon
 GET /api/orders/{id}       R       !So 200 N 401
   ┌Compare as which sessions?────────────────────────────────────────────────┐
   │ Flows: the Flows filter `noise:none (host:shop.test)`                    │
-  │ Reference: each flow's own session. GET and HEAD only.                   │
+  │ Reference: each flow's own session (r: choose one). GET and HEAD only.   │
   │ [x] alice                                                                │
   │ [ ] bob (paused: its cells are skipped)                                  │
   │ [x] carol                                                                │
   │ [x] anon (no credentials)                                                │
   │                                                                          │
   │                                                                          │
-  │ Space: choose   Enter: count the requests   Esc: cancel                  │
+  │ Space: choose   r: reference   Enter: count the requests   Esc: cancel   │
   │ --methods all is not offered here: run it with teapot authz compare.     │
   └──────────────────────────────────────────────────────────────────────────┘
 alice on GET /api/orders/{id} https://shop.test: the reference session of this …

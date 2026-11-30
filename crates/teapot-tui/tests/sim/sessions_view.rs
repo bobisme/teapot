@@ -56,6 +56,9 @@ struct Engine {
     steps: BTreeMap<String, Value>,
     running: Vec<u64>,
     refuse: BTreeMap<String, CommandError>,
+    /// bn-2g1x: the flows carry no session, so a compare without
+    /// `--reference` selects nothing.
+    no_reference: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -183,11 +186,14 @@ impl Engine {
                 if !dry {
                     self.running.push(12);
                 }
+                let reference = call.args["reference"].clone();
+                let unreferenced = self.no_reference && reference.is_null();
+                let (flows, skipped, units) = if unreferenced { (0, 8, 0) } else { (4, 0, 16) };
                 json!({"job": if dry { Value::Null } else { json!(12) },
                     "state": if dry { "planned" } else { "running" }, "dry_run": dry,
-                    "sessions": sessions, "reference": null, "methods": "get", "matched": 9,
-                    "flows": 4, "not_taken": 0, "skipped_state_changing": 1,
-                    "skipped_no_reference": 0, "state_changing_per_session": 0, "units": 16,
+                    "sessions": sessions, "reference": reference, "methods": "get", "matched": 9,
+                    "flows": flows, "not_taken": 0, "skipped_state_changing": 1,
+                    "skipped_no_reference": skipped, "state_changing_per_session": 0, "units": units,
                     "units_left": 84, "max_requests": 10000, "within_ceiling": true, "sent": 0,
                     "counts": {"same": 0, "different": 0, "denied": 0, "blocked": 0,
                         "skipped": 0},
@@ -854,6 +860,106 @@ fn the_compare_confirm_shows_the_count_from_the_dry_run_then_the_job_refreshes_t
     assert_eq!(fake.calls("authz.matrix").len(), reads + 1);
     assert_eq!(sim.model().sessions().running_jobs(), [] as [u64; 0]);
     assert!(status(&sim).contains("job 12 ended"), "{}", status(&sim));
+}
+
+/// bn-2g1x: a dry run that sends nothing because the flows have no session
+/// says why and how to fix it, and the dialog opens again with a stored
+/// session as the reference; `r` goes through the others.
+#[test]
+fn a_zero_estimate_explains_the_missing_reference_and_r_chooses_one() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| e.no_reference = true);
+    let (mut sim, _feed) = opened(&fake);
+    sim.key(Key::char('a'));
+    let dialog = flat(&sim.screen(SMALL.0, SMALL.1));
+    assert!(
+        dialog.contains("Reference: each flow's own session (r: choose one)"),
+        "{dialog}"
+    );
+    // carol off: only alice and anon.
+    key(&mut sim, KeyCode::Down);
+    key(&mut sim, KeyCode::Down);
+    sim.key(Key::char(' '));
+    key(&mut sim, KeyCode::Enter);
+    let line = status(&sim);
+    assert!(line.contains("nothing to send"), "{line}");
+    assert!(line.contains("8 without a reference session"), "{line}");
+    assert!(
+        line.contains("Fix: r in the compare dialog chooses a reference (such as alice)"),
+        "{line}"
+    );
+    // The dialog is open again: why, and alice as the reference.
+    assert_eq!(sim.model().overlays().top(), Some("sessions.compare"));
+    let dialog = flat(&sim.screen(SMALL.0, SMALL.1));
+    assert!(
+        dialog.contains("Reference: alice (r: the next)"),
+        "{dialog}"
+    );
+    assert!(
+        dialog.contains("8 of 9 flows were captured without a session"),
+        "{dialog}"
+    );
+    assert!(dialog.contains("[ ] carol"), "the choice is kept: {dialog}");
+    sim.key(Key::char('r'));
+    let dialog = flat(&sim.screen(SMALL.0, SMALL.1));
+    assert!(
+        dialog.contains("Reference: carol (r: the next)"),
+        "{dialog}"
+    );
+    assert!(
+        !dialog.contains("Reference: bob"),
+        "bob is paused: {dialog}"
+    );
+    assert_snapshot(
+        "sessions_compare_reference_80x24",
+        &sim.screen(SMALL.0, SMALL.1),
+    );
+    key(&mut sim, KeyCode::Enter);
+    let dry = fake.calls("authz.compare");
+    assert_eq!(dry.len(), 2);
+    assert_eq!(dry[0].args["reference"], Value::Null);
+    assert_eq!(dry[1].args["reference"], "carol");
+    assert_eq!(dry[1].args["sessions"], "alice,anon");
+    assert_eq!(sim.model().overlays().top(), Some("confirm"));
+    let question = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(
+        question.contains("as alice, anon against carol"),
+        "{question}"
+    );
+    sim.key(Key::char('y'));
+    let runs = fake.calls("authz.compare");
+    let run = runs.last().expect("the run");
+    assert_eq!(run.args["dry_run"], false);
+    assert_eq!(run.args["reference"], "carol");
+}
+
+/// bn-2g1x: with no stored session the zero estimate says how to store one.
+#[test]
+fn a_zero_estimate_with_no_session_says_how_to_store_one() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        e.no_reference = true;
+        e.sessions.clear();
+    });
+    let (mut sim, _feed) = opened(&fake);
+    sim.key(Key::char('a'));
+    sim.key(Key::char('r'));
+    let dialog = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(
+        dialog.contains("no stored session to be the reference"),
+        "{dialog}"
+    );
+    key(&mut sim, KeyCode::Enter);
+    let line = status(&sim);
+    assert!(
+        line.contains("Fix: :sessions capture NAME --from @sel on a login flow"),
+        "{line}"
+    );
+    assert_eq!(sim.model().overlays().top(), Some("sessions.compare"));
+    let dialog = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(dialog.contains("No session is stored"), "{dialog}");
 }
 
 #[test]

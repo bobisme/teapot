@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+  Sessions   Matrix   Macros   Tab: next panel
+  Name             State                  Sends        Login macro  Logged-out…
+  ┌Compare as which sessions?────────────────────────────────────────────────┐
+  │ Flows: the Flows filter `noise:none`                                     │
+  │ Reference: carol (r: the next). GET and HEAD only.                       │
+  │ Nothing to send: 8 of 9 flows were captured without a session, so they   │
+  │ have no reference. A stored session is now the reference (above): Enter  │
+  │ counts again, r changes it.                                              │
+  │ [x] alice                                                                │
+  │ [ ] bob (paused: its cells are skipped)                                  │
+  │ [ ] carol                                                                │
+  │ [x] anon (no credentials)                                                │
+  │                                                                          │
+  │                                                                          │
+  │ Space: choose   r: reference   Enter: count the requests   Esc: cancel   │
+  │ --methods all is not offered here: run it with teapot authz compare.     │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+* the project default · c check · u use · R resume · Enter details
+
+ authz compare: nothing to send: 9 flows matched, 8 without a reference session,
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab panel  Enter details  ? help

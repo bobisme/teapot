@@ -137,6 +137,8 @@ pub struct App {
     pub(crate) websocket_editor: crate::overlays::websocket_intercept::Handle,
     // bn-f6h6: the commands that wait, each on its own thread.
     pub(crate) waits: crate::overlays::result::waiting::Waits,
+    // bn-zt85: the CLI's text output for the `:` line's results.
+    result_text: Option<crate::overlays::result::TextRenderer>,
 }
 
 impl App {
@@ -217,7 +219,22 @@ impl App {
             // bn-q1xx: WebSocket message pane and editor.
             websocket_editor: crate::overlays::websocket_intercept::Handle::default(),
             waits: crate::overlays::result::waiting::Waits::default(),
+            result_text: None,
         }
+    }
+
+    /// bn-zt85: shows the `:` line's results as `renderer` writes them (the
+    /// CLI's text output), with the JSON a key away.
+    #[must_use]
+    pub fn with_result_text(mut self, renderer: crate::overlays::result::TextRenderer) -> Self {
+        self.result_text = Some(renderer);
+        self
+    }
+
+    /// The renderer of the `:` line's results, if the app has one.
+    #[must_use]
+    pub const fn result_text(&self) -> Option<&crate::overlays::result::TextRenderer> {
+        self.result_text.as_ref()
     }
 
     // bn-1vd: keymap and commands.
@@ -772,6 +789,9 @@ impl Model for App {
             areas.body.height -= 1;
             Rect::new(areas.body.x, areas.body.bottom(), areas.body.width, 1)
         });
+        // bn-3ax5: the docked tour takes the bottom rows of the view; it
+        // takes no keys.
+        let tour_dock = crate::overlays::tour::dock_area(&self.tour, &mut areas.body);
         let keys = self.footer_keys();
         self.shell.draw_frame(surface, &areas, &keys);
         if self.shell.status().is_none()
@@ -815,6 +835,9 @@ impl Model for App {
             crate::views::View::Leads => self.draw_leads(surface, areas.body),
             // bn-20dy: the Jobs view.
             crate::views::View::Jobs => self.draw_jobs(surface, areas.body),
+        }
+        if let Some((area, dock)) = tour_dock {
+            crate::overlays::tour::draw_dock(&self.tour, surface, area, dock);
         }
         self.shell.draw_toasts(surface, areas.body);
 

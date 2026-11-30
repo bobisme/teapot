@@ -1,24 +1,24 @@
  teapot  proxy ?  intercept -
- Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-     # Method  Host       Path               St│Request Response Timing Notes
-     7 GET     api.exampl /v1/orders/7      200│#7 GET https://api.example.com/v
-                                               │GET /v1/orders/7 HTTP/1.1
   ┌Tour──────────────────────────────────────────────────────────────────────┐
-  │[ ] Intercept login: i opens the queue. A types a rule filter.            │
-  │[ ] Replay order: e opens the request editor.                             │
-  │[ ] Compare access: 4 opens Sessions. a opens Compare.                    │
-  │[ ] Scan a form: a opens the Scan dialog from Flows.                      │
-  │[ ] Race coupon: see the demo guide.                                      │
-  │[ ] Read and export: 5 opens Findings.                                    │
-  │Walkthrough: teapot guide demo                                            │
-  │Esc or t closes. Ctrl+P and search for tour to reopen.                    │
-  │                                                                          │
-  │                                                                          │
-  │                                                                          │
+  │[ ] Intercept login                                                       │
+  │    i opens the queue; A adds the rule path:/app/login method:POST.       │
+  │    In a browser that uses the proxy, log in to ORIGIN/app/login as bob / │
+  │    bob-pass-1.                                                           │
+  │    Enter on the held login opens it; change a field and Ctrl+S forwards  │
+  │    it.                                                                   │
+  │[ ] Replay order                                                          │
+  │    Make an order: :requests send POST ORIGIN/v1/orders --header          │
+  │    'Content-Type: application/json' --body '{"items":[{"qty":1}]}'       │
+  │    Select it in Flows; e opens the request editor; set qty to -1 and     │
+  │    Ctrl+S sends it.                                                      │
+  │[ ] Compare access                                                        │
+  │    Capture a request: :requests send GET                                 │
+  │    'ORIGIN/app/race/record-idor/alice?as=bob&step=2'                     │
+  │    Select your forwarded login and :sessions capture bob --from @sel     │
+  │    stores bob.                                                           │
+  │    4 opens Sessions; a opens Compare; r makes bob the reference; Enter   │
+  │    counts.                                                               │
+  │[ ] Scan a form                                                           │
+  │Esc, t or T closes   Up/Down scroll                                       │
   └──────────────────────────────────────────────────────────────────────────┘
-                                               │
-                                               │
-                                               │
-
-
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

@@ -62,7 +62,7 @@ pub const TOPICS: &[Topic] = &[
         summary: "start the loopback-only practice target and work through the tour",
         steps: &[
             step(
-                "Start the demo in one terminal; leave it running. Its JSON names the project, loopback URL and proxy. In the commands below replace PROJECT with that project and ORIGIN with the URL's http://127.0.0.1:PORT (without /app/demo). Use the proxy address for browser traffic; no external target is needed. In another terminal run teapot --project PROJECT --tour; Esc closes the checklist and Ctrl-P then 'Open the project tour' reopens it",
+                "Start the demo in one terminal; leave it running. Its JSON names the project, loopback URL and proxy. In the commands below replace PROJECT with that project and ORIGIN with the URL's http://127.0.0.1:PORT (without /app/demo). Use the proxy address for browser traffic; no external target is needed. In another terminal run teapot --project PROJECT --tour; the checklist stays docked under the view while its keys work: t makes it one line or hides it, T shows every step in full",
                 "teapot demo --print-url --json",
             ),
             step(

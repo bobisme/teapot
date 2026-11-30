@@ -24,14 +24,24 @@
 //! (bn-f6h6: the wait takes in its own answer and closes its note). An
 //! advice whose message is its own command (a `next`) is printed once.
 //!
+//! bn-zt85: when the app has a [`TextRenderer`] (the `teapot` binary gives
+//! it the CLI's own text output), the result opens as the text the CLI
+//! prints for the command, `Next:` advice and all; `v` switches to the JSON
+//! view above and back. Without one (a test's app) the JSON view is all
+//! there is.
+//!
 //! Owner: bn-fh0.
 
 pub mod waiting;
 
 use std::cell::Cell;
+use std::fmt;
+use std::sync::Arc;
 
 use teapot_api::commands::{authz_compare, crawl::CrawlReport};
-use teapot_api::registry::{Advice, Confirmation, Exit, default_command, reason};
+use teapot_api::registry::{
+    Advice, CommandError, Confirmation, Envelope, Exit, default_command, reason,
+};
 
 use super::command_line::Request;
 use crate::app::actions::CommandDone;
@@ -50,6 +60,54 @@ pub const MAX_LINES: usize = 2_000;
 /// Widest the box gets.
 const WIDTH: u16 = 100;
 
+/// bn-zt85: renders a command's reply (the command's dotted name and the
+/// reply) as the CLI prints it in text; the `teapot` binary supplies it.
+#[derive(Clone)]
+pub struct TextRenderer(Arc<RenderFn>);
+
+/// What renders a reply: the command's dotted name and the reply, to text.
+type RenderFn = dyn Fn(&str, &Result<Envelope, CommandError>) -> String + Send + Sync;
+
+impl TextRenderer {
+    /// A renderer calling `render`.
+    pub fn new(
+        render: impl Fn(&str, &Result<Envelope, CommandError>) -> String + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(render))
+    }
+
+    /// The text of `result`, one entry per line.
+    #[must_use]
+    pub fn lines(&self, command: &str, result: &Result<Envelope, CommandError>) -> Vec<String> {
+        (self.0)(command, result)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl fmt::Debug for TextRenderer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TextRenderer")
+    }
+}
+
+/// The role a line of the CLI's text output is drawn in: its advice and
+/// error labels set it.
+fn text_role(line: &str) -> Role {
+    if line.starts_with("Next:") {
+        Role::Accent
+    } else if line.starts_with("Warn:") {
+        Role::Warning
+    } else if line.starts_with("Error:") {
+        Role::Error
+    } else if line.starts_with("Note:") {
+        Role::Muted
+    } else {
+        Role::Text
+    }
+}
+
 /// Handles a reply to the `:` line. True when it asked for a yes instead of
 /// showing the result (the caller then does nothing more with it).
 pub(crate) fn on_done(app: &mut App, done: &CommandDone) -> bool {
@@ -62,7 +120,12 @@ pub(crate) fn on_done(app: &mut App, done: &CommandDone) -> bool {
         app.confirm(Confirm::new("Confirm", question, again).labels("Run", "Cancel"));
         return true;
     }
-    app.open(ResultView::of(done));
+    let view = ResultView::of(done);
+    let view = match app.result_text() {
+        Some(renderer) => view.with_text(renderer, done),
+        None => view,
+    };
+    app.open(view);
     false
 }
 
@@ -104,6 +167,10 @@ fn crawl_line(command: &str, value: &serde_json::Value) -> Option<String> {
     ))
 }
 
+/// bn-nqg1: why a comparison sends nothing when no flow has a reference.
+const MISSING_REFERENCE: &str = "No requests to send. The selected flows have no reference \
+     session. Capture a matching request with a named session and retry.";
+
 fn authz_missing_reference(command: &str, value: &serde_json::Value) -> bool {
     command == authz_compare::NAME
         && value["flows"]
@@ -137,6 +204,10 @@ pub struct ResultView {
     /// Enter, and the row it goes in at.
     held: Option<(usize, Vec<(String, Role)>)>,
     next: Option<String>,
+    /// bn-zt85: the CLI's text output, and whether the JSON view is shown
+    /// in its place (`v`).
+    cli_text: Option<Vec<(String, Role)>>,
+    json: bool,
     scroll: usize,
     /// Rows the last frame had for the text.
     height: Cell<usize>,
@@ -179,12 +250,7 @@ impl ResultView {
                     ));
                 }
                 let summary = if authz_missing_reference(&done.call.command, &envelope.value) {
-                    Some((
-                        "No requests to send. The selected flows have no reference session. \
-                         Capture a matching request with a named session and retry."
-                            .to_owned(),
-                        Role::Warning,
-                    ))
+                    Some((MISSING_REFERENCE.to_owned(), Role::Warning))
                 } else {
                     proxy_line(&done.call.command, &envelope.value)
                         .or_else(|| crawl_line(&done.call.command, &envelope.value))
@@ -239,9 +305,52 @@ impl ResultView {
             lines,
             held,
             next,
+            cli_text: None,
+            json: true,
             scroll: 0,
             height: Cell::new(1),
         }
+    }
+
+    /// bn-zt85: shows `done` as `renderer` writes it (the CLI's text), with
+    /// the JSON view behind `v`.
+    #[must_use]
+    pub fn with_text(mut self, renderer: &TextRenderer, done: &CommandDone) -> Self {
+        let mut lines: Vec<(String, Role)> = Vec::new();
+        if let Ok(envelope) = &done.result
+            && authz_missing_reference(&done.call.command, &envelope.value)
+        {
+            lines.push((MISSING_REFERENCE.to_owned(), Role::Warning));
+        }
+        lines.extend(
+            renderer
+                .lines(&done.call.command, &done.result)
+                .into_iter()
+                .map(|line| {
+                    let role = text_role(&line);
+                    (line, role)
+                }),
+        );
+        if lines.is_empty() {
+            lines.push(("ok".to_owned(), Role::Success));
+        }
+        self.cli_text = Some(lines);
+        self.json = false;
+        self
+    }
+
+    /// The lines drawn now: the CLI's text, or the JSON view.
+    fn shown(&self) -> &[(String, Role)] {
+        match &self.cli_text {
+            Some(text) if !self.json => text,
+            _ => &self.lines,
+        }
+    }
+
+    /// Whether the JSON view is shown (`v` switches when there is text).
+    #[must_use]
+    pub const fn showing_json(&self) -> bool {
+        self.json
     }
 
     /// The command Enter puts on the `:` line, if there is one.
@@ -253,11 +362,11 @@ impl ResultView {
     /// The lines shown, as text.
     #[must_use]
     pub fn text(&self) -> Vec<&str> {
-        self.lines.iter().map(|(l, _)| l.as_str()).collect()
+        self.shown().iter().map(|(l, _)| l.as_str()).collect()
     }
 
     fn scroll_by(&mut self, delta: isize) {
-        let max = self.lines.len().saturating_sub(self.height.get());
+        let max = self.shown().len().saturating_sub(self.height.get());
         self.scroll = self.scroll.saturating_add_signed(delta).min(max);
     }
 
@@ -268,8 +377,14 @@ impl ResultView {
     fn on_key(&mut self, key: Key) -> Handled<Msg> {
         match (key.code, key.typed()) {
             (KeyCode::Esc, _) | (_, Some('q')) => Handled::Close,
+            // bn-zt85: the CLI's text or the JSON.
+            (_, Some('v')) if self.cli_text.is_some() => {
+                self.json = !self.json;
+                self.scroll = 0;
+                Handled::Consumed
+            }
             // bn-29ty: the first Enter on a summary shows the whole result.
-            (KeyCode::Enter, _) if self.held.is_some() => {
+            (KeyCode::Enter, _) if self.json && self.held.is_some() => {
                 if let Some((at, body)) = self.held.take() {
                     self.lines.splice(at..at, body);
                 }
@@ -327,7 +442,7 @@ impl Modal<Msg> for ResultView {
         // line take the rest).
         let text_width = usize::from(width.saturating_sub(4)).max(1);
         let rows: usize = self
-            .lines
+            .shown()
             .iter()
             .skip(self.scroll)
             .map(|(l, _)| Span::raw(l.as_str()).width().div_ceil(text_width).max(1))
@@ -345,14 +460,15 @@ impl Modal<Msg> for ResultView {
         );
         self.height.set(usize::from(text_area.height));
         let shown: Vec<Line<'_>> = self
-            .lines
+            .shown()
             .iter()
             .skip(self.scroll)
             .take(usize::from(text_area.height))
             .map(|(l, role)| Line::from_spans([Span::role(l.as_str(), *role)]))
             .collect();
         surface.text(text_area, &shown, Wrap::Word);
-        let keys = match (&self.held, &self.next) {
+        let held = if self.json { &self.held } else { &None };
+        let mut keys = match (held, &self.next) {
             (Some(_), Some(next)) => {
                 format!(" Enter full result  n :{next}  Esc close  Up/Down scroll")
             }
@@ -360,6 +476,9 @@ impl Modal<Msg> for ResultView {
             (None, Some(next)) => format!(" Enter :{next}  Esc close  Up/Down scroll"),
             (None, None) => " Esc close  Up/Down scroll".to_owned(),
         };
+        if self.cli_text.is_some() {
+            keys.push_str(if self.json { "  v text" } else { "  v JSON" });
+        }
         let row = inner.row(inner.height.saturating_sub(1));
         surface.line(row, &Line::from_spans([Span::role(keys, Role::Muted)]));
     }

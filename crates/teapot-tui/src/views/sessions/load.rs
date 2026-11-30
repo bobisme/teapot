@@ -45,6 +45,7 @@ pub(super) enum DoneKind {
     CompareDry {
         sessions: Vec<String>,
         filter: Option<String>,
+        reference: Option<String>,
     },
     CompareRun,
     MacroAsk {
@@ -70,8 +71,9 @@ pub(super) struct Inbox {
     pub macros: Option<Result<Vec<MacroRow>, String>>,
     pub steps: Option<(String, Result<Vec<StepView>, String>)>,
     pub done: Vec<Done>,
-    /// The sessions the compare dialog chose.
-    pub chosen: Option<Vec<String>>,
+    /// The sessions the compare dialog chose, and the reference session it
+    /// chose (`None`: each flow's own session).
+    pub chosen: Option<(Vec<String>, Option<String>)>,
     /// bn-29ty: the session the macro dialog chose (`anon`, `none` or a name).
     pub macro_as: Option<String>,
     /// The ids of the running `authz compare` jobs.
@@ -198,12 +200,18 @@ pub(super) fn read_jobs(client: &SharedClient) -> Result<Vec<u64>, String> {
 }
 
 /// The arguments of `authz compare` from the view: the Flows filter, the
-/// chosen sessions, GET and HEAD only (the TUI never offers `--methods
-/// all`), without `--wait`.
-pub(super) fn compare_args(filter: Option<&str>, sessions: &[String], dry_run: bool) -> Value {
+/// chosen sessions and reference (bn-2g1x), GET and HEAD only (the TUI never
+/// offers `--methods all`), without `--wait`.
+pub(super) fn compare_args(
+    filter: Option<&str>,
+    sessions: &[String],
+    reference: Option<&str>,
+    dry_run: bool,
+) -> Value {
     let args = AuthzCompareArgs {
         filter: filter.map(str::to_owned).into_iter().collect(),
         sessions: sessions.join(","),
+        reference: reference.map(str::to_owned),
         methods: Methods::Get,
         dry_run,
         ..AuthzCompareArgs::default()

@@ -18,13 +18,13 @@ GET /api/invoices/{id}                   R       N 403   .
 
                                           ┌Compare as which sessions?────────────────────────────────────────────────┐
                                           │ Flows: the Flows filter `shape:s1-00000000000000000000000000000002`      │
-                                          │ Reference: each flow's own session. GET and HEAD only.                   │
+                                          │ Reference: each flow's own session (r: choose one). GET and HEAD only.   │
                                           │ [x] alice                                                                │
                                           │ [x] bob                                                                  │
                                           │ [x] anon (no credentials)                                                │
                                           │                                                                          │
                                           │                                                                          │
-                                          │ Space: choose   Enter: count the requests   Esc: cancel                  │
+                                          │ Space: choose   r: reference   Enter: count the requests   Esc: cancel   │
                                           │ --methods all is not offered here: run it with teapot authz compare.     │
                                           └──────────────────────────────────────────────────────────────────────────┘
 

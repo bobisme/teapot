@@ -27,6 +27,7 @@
 
 mod bootstrap;
 mod detached;
+mod result_text;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -501,6 +502,8 @@ fn run_inner(
         .with_client(client.clone())
         .with_project_path(dir.root().display().to_string())
         .with_printed_project(printed_project)
+        // bn-zt85: the `:` line's results as the CLI prints them.
+        .with_result_text(result_text::renderer())
         .with_filter_values(CommandValues::new(client))
         .with_selection(attachment.selection())
         // bn-2dne: the noise choice is kept per project; before the tail filter.

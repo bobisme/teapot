@@ -31,6 +31,20 @@ struct State {
     inbox: Option<[bool; 6]>,
     unsaved: bool,
     every: Option<Duration>,
+    dock: Dock,
+}
+
+/// bn-3ax5: how the tour checklist is shown. It never takes keys: the app's
+/// keys work while it is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Dock {
+    /// A panel at the bottom of the view: the checklist and the next step.
+    #[default]
+    Panel,
+    /// One line at the bottom of the view: the count and the next step.
+    Line,
+    /// Not shown.
+    Hidden,
 }
 
 /// Shared by the app and an open overlay so refreshes appear immediately.
@@ -60,6 +74,24 @@ impl TourHandle {
 
     pub(super) fn demo_proxy(&self) -> Option<String> {
         self.lock().demo_proxy.clone()
+    }
+
+    /// How the checklist is shown now.
+    #[must_use]
+    pub fn dock(&self) -> Dock {
+        self.lock().dock
+    }
+
+    /// Panel, then one line, then hidden, then the panel again. Returns the
+    /// new state.
+    pub(super) fn cycle_dock(&self) -> Dock {
+        let mut state = self.lock();
+        state.dock = match state.dock {
+            Dock::Panel => Dock::Line,
+            Dock::Line => Dock::Hidden,
+            Dock::Hidden => Dock::Panel,
+        };
+        state.dock
     }
 
     /// Sets the refresh period, for simulator tests.
@@ -100,19 +132,24 @@ impl App {
         }
         // Do not claim a shortcut in projects where the tour is disabled or
         // override an existing global binding chosen by the user.
-        if !self
-            .keymap
-            .keys()
-            .bindings()
-            .iter()
-            .any(|b| b.context.is_none() && b.chord == "t")
-            && let Ok(chord) = crate::render_backend::keys::Chord::parse("t")
-        {
-            self.keymap
-                .keys_mut()
-                .bind(&chord, None, super::OPEN, "Open the project tour");
+        for (key, action, help) in [
+            ("t", super::OPEN, super::OPEN_HELP),
+            ("T", super::READ, super::READ_HELP),
+        ] {
+            if let Ok(chord) = crate::render_backend::keys::Chord::parse(key)
+                && !self
+                    .keymap
+                    .keys()
+                    .bindings()
+                    .iter()
+                    .any(|b| b.context.is_none() && b.chord == chord.to_string())
+            {
+                self.keymap.keys_mut().bind(&chord, None, action, help);
+            }
         }
-        let _ = super::open(&mut self);
+        // bn-3ax5: the checklist starts docked, not as a dialog, so the keys
+        // it names work at once.
+        self.tour.lock().dock = Dock::Panel;
         self
     }
 }

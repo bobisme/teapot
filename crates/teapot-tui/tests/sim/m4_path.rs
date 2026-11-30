@@ -1352,9 +1352,11 @@ fn a_dry_run_that_selects_no_flow_says_so_on_the_status_line_and_asks_nothing() 
     let calls = r.engine.calls("authz.compare");
     assert_eq!(calls.len(), 1, "the dry run only");
     assert_eq!(calls[0].args["dry_run"], true);
-    assert_eq!(r.top(), None, "no confirm");
+    // bn-2g1x: no confirm; the dialog opens again with why and the fix.
+    assert_eq!(r.top(), Some("sessions.compare"), "no confirm");
     let line = r.status();
     assert!(line.contains("authz compare: nothing to send"), "{line}");
+    assert!(line.contains("Fix: r in the compare dialog"), "{line}");
     assert!(line.contains("1 flow matched"), "{line}");
     assert!(line.contains("1 without a reference session"), "{line}");
     assert_eq!(r.sim.model().sessions().running_jobs(), &[] as &[u64]);

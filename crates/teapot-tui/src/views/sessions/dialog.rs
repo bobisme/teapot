@@ -2,7 +2,9 @@
 //!
 //! One line per session the view read, then `anon` (no credentials); Space
 //! (or a click) chooses or unchooses the selected line, `j`/`k` or the
-//! arrows move, Enter goes on to the dry run, Esc cancels. At most
+//! arrows move, `r` chooses the reference session (bn-2g1x: each flow's own
+//! session, then each stored session that is not paused, in turn), Enter
+//! goes on to the dry run, Esc cancels. At most
 //! [`MAX_SESSIONS`](teapot_api::commands::authz_compare::MAX_SESSIONS) can
 //! be chosen. Names are target-free but still the person's own text: drawn
 //! escaped and cut.
@@ -40,9 +42,16 @@ pub struct Choice {
 #[derive(Debug)]
 pub struct CompareDialog {
     choices: Vec<Choice>,
+    /// bn-2g1x: the sessions that can be the reference, and the one chosen
+    /// (`None`: each flow's own session).
+    references: Vec<String>,
+    reference: Option<usize>,
     selected: usize,
     filter: String,
     problem: Option<String>,
+    /// bn-2g1x: why the last count was 0 and what to do, when the dialog
+    /// was opened again for it.
+    note: Option<String>,
     inbox: Arc<Mutex<Inbox>>,
 }
 
@@ -50,16 +59,34 @@ impl CompareDialog {
     /// The dialog over `choices`; `filter` says which flows, in words.
     pub(super) const fn new(
         choices: Vec<Choice>,
+        references: Vec<String>,
         filter: String,
         inbox: Arc<Mutex<Inbox>>,
     ) -> Self {
         Self {
             choices,
+            references,
+            reference: None,
             selected: 0,
             filter,
             problem: None,
+            note: None,
             inbox,
         }
+    }
+
+    /// bn-2g1x: opened again after a count of 0: `note` says why, and
+    /// `reference` starts chosen when it is one of the references.
+    pub(super) fn again(mut self, note: String, reference: Option<&str>) -> Self {
+        self.note = Some(note);
+        self.reference = reference.and_then(|r| self.references.iter().position(|n| n == r));
+        self
+    }
+
+    fn note_lines(&self, width: usize) -> Vec<String> {
+        self.note.as_deref().map_or_else(Vec::new, |note| {
+            crate::overlays::tour::items::wrap(note, width)
+        })
     }
 
     fn chosen(&self) -> Vec<String> {
@@ -82,13 +109,39 @@ impl CompareDialog {
         }
     }
 
+    /// `r`: the next reference: each flow's own session, then each stored
+    /// session in turn.
+    fn next_reference(&mut self) {
+        if self.references.is_empty() {
+            self.problem = Some(
+                "no stored session to be the reference: :sessions capture NAME --from @sel \
+                 stores one"
+                    .to_owned(),
+            );
+            return;
+        }
+        self.reference = match self.reference {
+            None => Some(0),
+            Some(i) if i + 1 < self.references.len() => Some(i + 1),
+            Some(_) => None,
+        };
+        self.problem = None;
+    }
+
+    fn reference_name(&self) -> Option<&str> {
+        self.reference
+            .and_then(|i| self.references.get(i))
+            .map(String::as_str)
+    }
+
     fn go_on(&mut self) -> Handled<Msg> {
         let chosen = self.chosen();
         if chosen.is_empty() {
             self.problem = Some("choose at least one session (Space)".to_owned());
             return Handled::Consumed;
         }
-        super::lock(&self.inbox).chosen = Some(chosen);
+        let reference = self.reference_name().map(str::to_owned);
+        super::lock(&self.inbox).chosen = Some((chosen, reference));
         Handled::CloseWith(Msg::Action(COMPARE_CHOSEN))
     }
 }
@@ -115,6 +168,10 @@ impl Modal<Msg> for CompareDialog {
                     self.toggle(self.selected);
                     Handled::Consumed
                 }
+                (_, Some('r')) => {
+                    self.next_reference();
+                    Handled::Consumed
+                }
                 _ => Handled::Consumed,
             },
             Event::Mouse(m) if m.kind == MouseKind::Down(MouseButton::Left) => {
@@ -131,7 +188,9 @@ impl Modal<Msg> for CompareDialog {
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let width = screen.width.saturating_sub(4).clamp(24, 76);
         let shown = u16::try_from(self.choices.len().min(12)).unwrap_or(12);
-        let area = screen.centered(width, shown + 8);
+        let note = self.note_lines(usize::from(width.saturating_sub(4)));
+        let note_rows = u16::try_from(note.len()).unwrap_or(0);
+        let area = screen.centered(width, shown + 8 + note_rows);
         crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, "Compare as which sessions?", Style::new());
         let w = usize::from(inner.width.saturating_sub(2));
@@ -145,13 +204,16 @@ impl Modal<Msg> for CompareDialog {
         };
         put(surface, y, &format!("Flows: {}", self.filter), Role::Text);
         y += 1;
-        put(
-            surface,
-            y,
-            "Reference: each flow's own session. GET and HEAD only.",
-            Role::Muted,
+        let reference = self.reference_name().map_or_else(
+            || "Reference: each flow's own session (r: choose one). GET and HEAD only.".to_owned(),
+            |name| format!("Reference: {name} (r: the next). GET and HEAD only."),
         );
+        put(surface, y, &reference, Role::Muted);
         y += 1;
+        for line in &note {
+            put(surface, y, line, Role::Warning);
+            y += 1;
+        }
         // The window of choices that holds the selection.
         let first = self
             .selected
@@ -190,7 +252,7 @@ impl Modal<Msg> for CompareDialog {
         put(
             surface,
             y,
-            "Space: choose   Enter: count the requests   Esc: cancel",
+            "Space: choose   r: reference   Enter: count the requests   Esc: cancel",
             Role::Muted,
         );
         y += 1;

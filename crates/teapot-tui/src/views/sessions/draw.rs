@@ -224,15 +224,69 @@ pub(super) fn resume_question(item: &SessionItem) -> String {
     )
 }
 
-/// The status line when a dry run selects nothing.
-pub(super) fn nothing_to_compare(plan: &AuthzCompared) -> String {
-    format!(
+/// The status line when a dry run selects nothing: the counts, then why
+/// and the fix (bn-2g1x). `filtered`: the Flows filter is set; `stored`: a
+/// stored session that is not paused, to name as a reference.
+pub(super) fn nothing_to_compare(
+    plan: &AuthzCompared,
+    filtered: bool,
+    stored: Option<&str>,
+) -> String {
+    let mut text = format!(
         "authz compare: nothing to send: {} matched, {} without a reference session, {} \
-         state-changing (only GET and HEAD are sent)",
+         state-changing (only GET and HEAD are sent).",
         plural(plan.matched, "flow", "flows"),
         plan.skipped_no_reference,
         plan.skipped_state_changing
-    )
+    );
+    if plan.matched == 0 {
+        text.push_str(if filtered {
+            " No flow matches the Flows filter: change or clear it (f in Flows)."
+        } else {
+            " There are no flows yet: capture some traffic first."
+        });
+    } else if plan.skipped_no_reference > 0 && plan.reference.is_none() {
+        match stored {
+            Some(name) => {
+                let _ = write!(
+                    text,
+                    " Those flows were captured without a session. Fix: r in the compare \
+                     dialog chooses a reference (such as {}).",
+                    words(name, 64)
+                );
+            }
+            None => text.push_str(
+                " No session is stored. Fix: :sessions capture NAME --from @sel on a login \
+                 flow, then r in the compare dialog.",
+            ),
+        }
+    } else if plan.skipped_state_changing > 0 {
+        text.push_str(
+            " Only GET and HEAD are sent from here: teapot authz compare --methods all \
+             sends the rest.",
+        );
+    }
+    text
+}
+
+/// bn-2g1x: what the compare dialog says when it opens again after a count
+/// of 0 because the flows have no reference session.
+pub(super) fn no_reference_note(plan: &AuthzCompared, stored: Option<&str>) -> String {
+    let why = format!(
+        "Nothing to send: {} of {} were captured without a session, so they have no reference.",
+        plan.skipped_no_reference,
+        plural(plan.matched, "flow", "flows")
+    );
+    match stored {
+        Some(_) => format!(
+            "{why} A stored session is now the reference (above): Enter counts again, r \
+             changes it."
+        ),
+        None => format!(
+            "{why} No session is stored: select a login flow in Flows, then \
+             :sessions capture NAME --from @sel stores one."
+        ),
+    }
 }
 
 /// The question of the compare confirm, from the dry run.
@@ -242,8 +296,14 @@ pub(super) fn compare_question(
     plan: &AuthzCompared,
 ) -> String {
     let names: Vec<String> = sessions.iter().map(|s| words(s, 64)).collect();
+    // bn-2g1x: the reference the dialog chose, when not each flow's own.
+    let against = plan
+        .reference
+        .as_deref()
+        .map_or_else(String::new, |r| format!(" against {}", words(r, 64)));
     let mut text = format!(
-        "Compare {} (one per endpoint, of {} matched by {}) as {}? That is {} ({} units",
+        "Compare {} (one per endpoint, of {} matched by {}) as {}{against}? That is {} ({} \
+         units",
         plural(plan.flows, "flow", "flows"),
         plan.matched,
         filter_words(filter),

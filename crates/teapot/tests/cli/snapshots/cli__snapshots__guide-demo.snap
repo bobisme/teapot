@@ -4,7 +4,7 @@ expression: text
 ---
 Practice against the bundled local app
 
-1. Start the demo in one terminal; leave it running. Its JSON names the project, loopback URL and proxy. In the commands below replace PROJECT with that project and ORIGIN with the URL's http://127.0.0.1:PORT (without /app/demo). Use the proxy address for browser traffic; no external target is needed. In another terminal run teapot --project PROJECT --tour; Esc closes the checklist and Ctrl-P then 'Open the project tour' reopens it
+1. Start the demo in one terminal; leave it running. Its JSON names the project, loopback URL and proxy. In the commands below replace PROJECT with that project and ORIGIN with the URL's http://127.0.0.1:PORT (without /app/demo). Use the proxy address for browser traffic; no external target is needed. In another terminal run teapot --project PROJECT --tour; the checklist stays docked under the view while its keys work: t makes it one line or hides it, T shows every step in full
    teapot demo --print-url --json
 
 2. Add a rule for login POSTs. Adding the rule enables intercept. Fetch ORIGIN/app/login through the printed proxy with curl --noproxy '' -x http://PROXY and extract the hidden csrf_token value. In a background curl POST through that proxy send form fields username=bob, password=bob-pass-1, csrf_token=TOKEN, next=/app/account and save response headers to a private file. It waits in the queue; use the queue's id below

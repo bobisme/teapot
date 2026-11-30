@@ -59,7 +59,7 @@ pub fn items(catalog: &Catalog, app: &App) -> Vec<PaletteItem> {
             .filter(|k| k.action == def.id)
             .map(|k| k.chord.as_str())
             .collect();
-        let tour = def.id == crate::overlays::tour::OPEN;
+        let tour = def.id == crate::overlays::tour::OPEN || def.id == crate::overlays::tour::READ;
         if (tour && !app.tour().enabled()) || (!tour && chords.is_empty()) {
             continue;
         }

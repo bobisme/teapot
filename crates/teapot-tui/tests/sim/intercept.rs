@@ -1049,6 +1049,8 @@ fn tour_help_editor_intercept_and_palette_share_one_border_at_80x24() {
             assert!(!text.contains(other), "{name} draws {other}:\n{text}");
         }
     };
+    // bn-3ax5: the tour is docked; `T` opens every step as a dialog.
+    sim.key(Key::char('T'));
     check(&mut sim, "tour");
     sim.key(key(KeyCode::Esc));
     sim.key(Key::char('?'));

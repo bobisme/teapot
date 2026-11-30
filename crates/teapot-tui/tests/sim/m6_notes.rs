@@ -85,7 +85,11 @@ fn the_tour_clears_the_right_gutter() {
     sim.key(Key::new(KeyCode::Esc));
     let before = small(&mut sim);
     assert!(before.row(3).ends_with("/v"), "{before}");
+    // bn-3ax5: the docked tour is hidden after panel and line (`t` twice);
+    // `T` opens every step as a dialog.
     sim.key(Key::char('t'));
+    sim.key(Key::char('t'));
+    sim.key(Key::char('T'));
     assert_eq!(sim.model().overlays().top(), Some("tour"));
     let screen = small(&mut sim);
     assert_narrow_modal_gutters(&screen, "Tour");

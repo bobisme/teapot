@@ -355,6 +355,7 @@ enum Pending {
     Compare {
         sessions: Vec<String>,
         filter: Option<String>,
+        reference: Option<String>,
     },
     Macro {
         name: String,
@@ -999,9 +1000,16 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
             app.show_result(Role::Success, &line);
             reread_sessions(app)
         }
-        (DoneKind::CompareDry { sessions, filter }, Ok(envelope)) => {
+        (
+            DoneKind::CompareDry {
+                sessions,
+                filter,
+                reference,
+            },
+            Ok(envelope),
+        ) => {
             match serde_json::from_value::<AuthzCompared>(envelope.value) {
-                Ok(plan) => ask_compare(app, sessions, filter, &plan),
+                Ok(plan) => ask_compare(app, sessions, filter, reference, &plan),
                 Err(e) => app.show_result(
                     Role::Error,
                     &format!("authz compare answered something else: {e}"),
@@ -1426,9 +1434,18 @@ pub fn resume_confirmed(app: &mut App) -> Cmd<Msg> {
 
 /// `a`: the sessions dialog of `authz compare`.
 pub fn compare(app: &mut App) -> Cmd<Msg> {
+    if let Some(dialog) = compare_dialog(app, None) {
+        app.open(dialog);
+    }
+    Cmd::None
+}
+
+/// The compare dialog over the sessions read; `chosen`: the sessions that
+/// start chosen (`None`: every one that is not paused, at most eight).
+fn compare_dialog(app: &mut App, chosen: Option<&[String]>) -> Option<dialog::CompareDialog> {
     if !app.sessions.sessions.state.read {
         app.show_result(Role::Muted, "The sessions are still being read");
-        return Cmd::None;
+        return None;
     }
     let mut choices: Vec<Choice> = app
         .sessions
@@ -1440,14 +1457,14 @@ pub fn compare(app: &mut App) -> Cmd<Msg> {
             Choice {
                 name: i.row.name.clone(),
                 note: paused.then(|| "paused: its cells are skipped".to_owned()),
-                on: !paused,
+                on: chosen.map_or(!paused, |c| c.contains(&i.row.name)),
             }
         })
         .collect();
     choices.push(Choice {
         name: "anon".to_owned(),
         note: Some("no credentials".to_owned()),
-        on: true,
+        on: chosen.is_none_or(|c| c.iter().any(|n| n == "anon")),
     });
     // At most eight start chosen; anon is one of them.
     let mut on = 0;
@@ -1459,35 +1476,75 @@ pub fn compare(app: &mut App) -> Cmd<Msg> {
             c.on = false;
         }
     }
+    // bn-2g1x: the stored sessions that are not paused can be the reference.
+    let references: Vec<String> = app
+        .sessions
+        .sessions
+        .items
+        .iter()
+        .filter(|i| i.row.state != "paused")
+        .map(|i| i.row.name.clone())
+        .collect();
     let filter = app.effective_filter();
     let words = draw::filter_words(filter.as_deref());
-    app.open(dialog::CompareDialog::new(
+    Some(dialog::CompareDialog::new(
         choices,
+        references,
         words,
         Arc::clone(&app.sessions.inbox),
-    ));
-    Cmd::None
+    ))
 }
 
 /// The compare dialog's Enter: the dry run.
 pub fn compare_chosen(app: &mut App) -> Cmd<Msg> {
-    let Some(sessions) = lock(&app.sessions.inbox).chosen.take() else {
+    let Some((sessions, reference)) = lock(&app.sessions.inbox).chosen.take() else {
         return Cmd::None;
     };
     let filter = app.effective_filter();
-    let args = load::compare_args(filter.as_deref(), &sessions, true);
+    let args = load::compare_args(filter.as_deref(), &sessions, reference.as_deref(), true);
     app.show_result(Role::Muted, "authz compare: counting the requests…");
     send(
         app,
-        DoneKind::CompareDry { sessions, filter },
+        DoneKind::CompareDry {
+            sessions,
+            filter,
+            reference,
+        },
         "authz.compare",
         Call::new("authz.compare", args),
     )
 }
 
-fn ask_compare(app: &mut App, sessions: Vec<String>, filter: Option<String>, plan: &AuthzCompared) {
+fn ask_compare(
+    app: &mut App,
+    sessions: Vec<String>,
+    filter: Option<String>,
+    reference: Option<String>,
+    plan: &AuthzCompared,
+) {
     if plan.flows == 0 {
-        app.show_result(Role::Warning, &draw::nothing_to_compare(plan));
+        // bn-2g1x: why nothing would be sent, and the fix.
+        let stored = app
+            .sessions
+            .sessions
+            .items
+            .iter()
+            .find(|i| i.row.state != "paused")
+            .map(|i| i.row.name.clone());
+        app.show_result(
+            Role::Warning,
+            &draw::nothing_to_compare(plan, filter.is_some(), stored.as_deref()),
+        );
+        // The fix is in the dialog: it opens again, saying why, with a
+        // stored session as the reference.
+        if plan.matched > 0
+            && plan.skipped_no_reference > 0
+            && plan.reference.is_none()
+            && let Some(dialog) = compare_dialog(app, Some(&sessions))
+        {
+            let note = draw::no_reference_note(plan, stored.as_deref());
+            app.open(dialog.again(note, stored.as_deref()));
+        }
         return;
     }
     let question = draw::compare_question(&sessions, filter.as_deref(), plan);
@@ -1495,7 +1552,11 @@ fn ask_compare(app: &mut App, sessions: Vec<String>, filter: Option<String>, pla
         Role::Muted,
         "authz compare: counted; nothing is sent before the yes",
     );
-    app.sessions.pending = Some(Pending::Compare { sessions, filter });
+    app.sessions.pending = Some(Pending::Compare {
+        sessions,
+        filter,
+        reference,
+    });
     app.confirm(
         Confirm::new(
             "Compare as other sessions",
@@ -1508,10 +1569,15 @@ fn ask_compare(app: &mut App, sessions: Vec<String>, filter: Option<String>, pla
 
 /// The yes of the compare confirm: the comparison, as an engine job.
 pub fn compare_confirmed(app: &mut App) -> Cmd<Msg> {
-    let Some(Pending::Compare { sessions, filter }) = app.sessions.pending.take() else {
+    let Some(Pending::Compare {
+        sessions,
+        filter,
+        reference,
+    }) = app.sessions.pending.take()
+    else {
         return Cmd::None;
     };
-    let args = load::compare_args(filter.as_deref(), &sessions, false);
+    let args = load::compare_args(filter.as_deref(), &sessions, reference.as_deref(), false);
     send(
         app,
         DoneKind::CompareRun,

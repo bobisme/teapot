@@ -1369,7 +1369,11 @@ pub const ACTIONS: &[ActionDef] = &[
     // bn-2tug: Tour overlay and progress.
     ActionDef::ui(crate::overlays::tour::OPEN, crate::overlays::tour::open)
         .hint("tour")
-        .help("Open the project tour when enabled"),
+        .help(crate::overlays::tour::OPEN_HELP),
+    // bn-3ax5: every step in full, as a dialog.
+    ActionDef::ui(crate::overlays::tour::READ, crate::overlays::tour::read)
+        .hint("tour steps")
+        .help(crate::overlays::tour::READ_HELP),
     ActionDef::ui(
         crate::overlays::tour::progress::REFRESHED,
         crate::overlays::tour::progress::refreshed,

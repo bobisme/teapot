@@ -370,7 +370,7 @@ fn script_commands_noted(
 }
 
 /// What a command's declaration says about how its text is laid out.
-fn apply_spec(style: &mut format::Style, spec: &teapot_api::registry::CommandSpec) {
+pub(crate) fn apply_spec(style: &mut format::Style, spec: &teapot_api::registry::CommandSpec) {
     style.blocks = spec.wide_as_blocks;
     style.ascii = spec.ascii_text;
     style.bool_words = spec.bool_words;

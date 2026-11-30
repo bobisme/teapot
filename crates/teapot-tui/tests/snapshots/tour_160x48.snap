@@ -15,19 +15,6 @@
                                                                                                │
                                                                                                │
                                                                                                │
-                                          ┌Tour──────────────────────────────────────────────────────────────────────┐
-                                          │[ ] Intercept login: i opens the queue. A types a rule filter.            │
-                                          │[ ] Replay order: e opens the request editor.                             │
-                                          │[ ] Compare access: 4 opens Sessions. a opens Compare.                    │
-                                          │[ ] Scan a form: a opens the Scan dialog from Flows.                      │
-                                          │[ ] Race coupon: see the demo guide.                                      │
-                                          │[ ] Read and export: 5 opens Findings.                                    │
-                                          │Walkthrough: teapot guide demo                                            │
-                                          │Esc or t closes. Ctrl+P and search for tour to reopen.                    │
-                                          │                                                                          │
-                                          │                                                                          │
-                                          │                                                                          │
-                                          └──────────────────────────────────────────────────────────────────────────┘
                                                                                                │
                                                                                                │
                                                                                                │
@@ -43,6 +30,19 @@
                                                                                                │
                                                                                                │
                                                                                                │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+── Tour 0/6 done   t: one line   T: every step ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[ ] Intercept login  [ ] Replay order     [ ] Compare access
+[ ] Scan a form      [ ] Race coupon      [ ] Read and export
+Next, Intercept login: i opens the queue; A adds the rule path:/app/login method:POST.
+In a browser that uses the proxy, log in to ORIGIN/app/login as bob / bob-pass-1.
+Enter on the held login opens it; change a field and Ctrl+S forwards it.
 
 
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort
