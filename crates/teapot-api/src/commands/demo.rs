@@ -11,6 +11,10 @@ use crate::registry::{Command, CommandSpec, Example};
 pub const NAME: &str = "demo";
 
 /// Arguments for the demo launcher.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is its own command-line switch"
+)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct DemoArgs {
     /// Print the origin and keep the demo running headlessly.
@@ -23,6 +27,14 @@ pub struct DemoArgs {
     /// Reset launcher-owned demo-1; unknown directories are retained.
     #[serde(default)]
     pub reset: bool,
+    /// Start a new demo project instead of resuming the most recent one.
+    #[serde(default)]
+    pub new: bool,
+    /// `--pass FILE` (global flag): start the demo engine with this pass,
+    /// as `proxy start` does. The pass must cover the practice app's
+    /// loopback address and port.
+    #[serde(default)]
+    pub pass: Option<String>,
     /// Enforcement is refused for the loopback demo.
     #[serde(default)]
     pub enforce: Option<bool>,
@@ -37,6 +49,10 @@ pub struct DemoStarted {
     pub project: String,
     /// The local proxy listener.
     pub proxy: String,
+    /// The project was resumed: an earlier demo project was reused with its
+    /// flows and sessions. False for a new or reset project.
+    #[serde(default)]
+    pub resumed: bool,
 }
 
 /// Start the bundled practice app and a scoped project.
@@ -48,9 +64,15 @@ impl Command for Demo {
     type Output = DemoStarted;
     const SPEC: CommandSpec = CommandSpec::new(NAME, "Start a local practice app", "demo")
         .about(
-            "Starts the bundled practice app on loopback in a new demo project. \
-                The project remains available after the demo exits. --reset reuses only a \
-                launcher-owned demo-1 and retains unknown directories. With no terminal, \
+            "Starts the bundled practice app on loopback. Resumes the most recent demo \
+                project, with its flows and sessions, or makes the first one; --new makes a \
+                new demo project, and --project NAME_OR_PATH resumes that demo project (a \
+                resumed project keeps the practice app's port when it is free). The output \
+                says which project and whether it was resumed. The project remains \
+                available after the demo exits. --reset reuses only a launcher-owned demo-1 \
+                and retains unknown directories. --pass FILE starts the engine with that \
+                pass, as proxy start does; the pass must list 127.0.0.1 and the practice \
+                app's port, which a resumed project keeps. With no terminal, \
                 prints a quick start and runs until stopped. --print-url runs headlessly \
                 and prints the URL. --detach starts it in the background, prints one \
                 response and returns; the demo keeps running until `teapot proxy stop \
@@ -61,6 +83,8 @@ impl Command for Demo {
         .offline()
         .examples(&[
             Example::new("Open the demo", "teapot demo"),
+            Example::new("Start a fresh demo project", "teapot demo --new"),
+            Example::new("Practise a pass", "teapot demo --pass engagement.pass.toml"),
             Example::new("Start headlessly", "teapot demo --print-url --json"),
             Example::new("Start in the background and return", "teapot demo --detach --json"),
         ])

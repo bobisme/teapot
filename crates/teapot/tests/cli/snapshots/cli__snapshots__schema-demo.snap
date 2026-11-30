@@ -21,6 +21,19 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "new": {
+            "default": false,
+            "description": "Start a new demo project instead of resuming the most recent one.",
+            "type": "boolean"
+          },
+          "pass": {
+            "default": null,
+            "description": "`--pass FILE` (global flag): start the demo engine with this pass,\nas `proxy start` does. The pass must cover the practice app's\nloopback address and port.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "print_url": {
             "default": false,
             "description": "Print the origin and keep the demo running headlessly.",
@@ -210,6 +223,11 @@ expression: pretty(schema)
           "proxy": {
             "description": "The local proxy listener.",
             "type": "string"
+          },
+          "resumed": {
+            "default": false,
+            "description": "The project was resumed: an earlier demo project was reused with its\nflows and sessions. False for a new or reset project.",
+            "type": "boolean"
           },
           "url": {
             "description": "The HTTP origin of the bundled local testbed.",

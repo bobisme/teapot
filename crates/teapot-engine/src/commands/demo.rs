@@ -123,6 +123,142 @@ pub fn prepare(
     ))
 }
 
+/// The demo project directory a `--project` value names: a bare name such as
+/// `demo-2` is looked up in `data_dir`, anything else is a path.
+#[must_use]
+pub fn resolve_named(data_dir: &Path, project: &Path) -> std::path::PathBuf {
+    let mut parts = project.components();
+    let bare = matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if bare && data_dir.join(project).symlink_metadata().is_ok() {
+        data_dir.join(project)
+    } else {
+        project.to_owned()
+    }
+}
+
+/// The most recent launcher-created demo project in `data_dir`: the intact,
+/// marked `demo-N` with the highest `N`. Unmarked directories are ignored.
+#[must_use]
+pub fn most_recent(data_dir: &Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(data_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let n: u32 = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix("demo-")?
+                .parse()
+                .ok()?;
+            let path = entry.path();
+            let meta = path.symlink_metadata().ok()?;
+            (meta.is_dir() && is_demo(&ProjectDir::new(&path))).then_some((n, path))
+        })
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, path)| path)
+}
+
+/// Whether `entry` names a loopback HTTP origin, the form the launcher writes.
+fn is_demo_origin(entry: &ScopeEntry) -> bool {
+    let text = entry.to_string();
+    text.starts_with("http://127.0.0.1:") || text.starts_with("http://[::1]:")
+}
+
+/// The port of the practice app a demo project last ran on, from its scope.
+#[must_use]
+pub fn previous_port(project: &ProjectDir) -> Option<u16> {
+    let config = Config::load(&project.config_path()).ok()?;
+    let scope = config
+        .section::<teapot_store::config::scope::Scope>()
+        .ok()?
+        .0;
+    scope
+        .entries()
+        .iter()
+        .filter(|e| is_demo_origin(e))
+        .find_map(|e| {
+            let text = e.to_string();
+            let port = text.rsplit_once(':')?.1;
+            port.trim_end_matches('/').parse().ok()
+        })
+}
+
+/// Resumes the demo project at `path` for a practice app now on `origin`.
+///
+/// Its flows, sessions and notes stay, and its scope names exactly that origin
+/// in place of the previous run's (the port is free to change). Only a
+/// launcher-marked project is touched.
+///
+/// # Errors
+/// Refuses a non-loopback origin, a directory that is not a demo project and
+/// a project another engine holds.
+pub fn resume(path: &Path, origin: SocketAddr) -> Result<ProjectDir, CommandError> {
+    if !origin.ip().is_loopback() || origin.port() == 0 {
+        return Err(CommandError::usage(
+            "invalid-demo-origin",
+            "demo origin must be a loopback address with a bound port",
+        ));
+    }
+    let dir = ProjectDir::new(path);
+    if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) || !is_demo(&dir) {
+        return Err(CommandError::refused(
+            "not-a-demo-project",
+            format!(
+                "{} is not a demo project made by teapot demo",
+                path.display()
+            ),
+        )
+        .with_fix("teapot demo --new"));
+    }
+    let acquired = dir
+        .acquire(&format!("demo-resume-{}", std::process::id()))
+        .map_err(|e| match e {
+            teapot_store::project::ProjectError::Lock(_) => CommandError::refused(
+                "demo-running",
+                format!("the demo project {} is already running", path.display()),
+            )
+            .with_fix(format!("teapot proxy stop --project {}", path.display())),
+            e => CommandError::system("demo-project", format!("resuming {}: {e}", path.display())),
+        })?;
+    let failed = |error: &dyn std::fmt::Display| {
+        CommandError::system(
+            "demo-project",
+            format!(
+                "resuming {}: {error}; the directory was retained",
+                path.display()
+            ),
+        )
+    };
+    let anchored = dir.anchored(&acquired).map_err(|e| failed(&e))?;
+    let mut config = Config::load(&anchored.config_path()).map_err(|e| failed(&e))?;
+    let mut scope = config
+        .section::<teapot_store::config::scope::Scope>()
+        .map_err(|e| failed(&e))?
+        .0;
+    let want = ScopeEntry::parse(&format!("http://{origin}")).map_err(|e| failed(&e))?;
+    if !scope.entries().contains(&want) {
+        let old: Vec<ScopeEntry> = scope
+            .entries()
+            .iter()
+            .filter(|e| is_demo_origin(e))
+            .cloned()
+            .collect();
+        for entry in &old {
+            scope.remove(entry);
+        }
+        scope.add(want).map_err(|e| failed(&e))?;
+        config
+            .set_section(&teapot_store::config::scope::Scope(scope))
+            .map_err(|e| failed(&e))?;
+        config.save().map_err(|e| failed(&e))?;
+    }
+    drop(acquired);
+    Ok(dir)
+}
+
 fn configure_project(
     dir: ProjectDir,
     acquired: Acquired,

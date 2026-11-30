@@ -35,8 +35,12 @@ impl RunningEngine {
     fn start(
         project: teapot_store::project::ProjectDir,
         env: &teapot_core::dirs::Env,
+        pass: Option<std::path::PathBuf>,
     ) -> Result<Self, CommandError> {
         let mut options = EngineOptions::new(project, env.clone()).with_demo_containment();
+        // The demo's egress stays loopback-only whatever the pass allows; the
+        // pass only adds the gate's checks, as for `proxy start`.
+        options.policy.pass = pass;
         options.handle_signals = false;
         options.listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
         // The launcher owns diagnostics and the TUI's terminal. A demo engine
@@ -237,6 +241,7 @@ fn detach(
 )]
 pub fn run(
     args: serde_json::Value,
+    project_flag: Option<&std::path::Path>,
     env: &Env,
     stdout: &mut (dyn Write + Send),
     stderr: &mut dyn Write,
@@ -266,7 +271,61 @@ pub fn run(
     if args.detach {
         return detach(env, stdout, stderr, style);
     }
-    let testbed = match Testbed::start() {
+    let data = match teapot_core::dirs::data_dir(&env.vars) {
+        Ok(path) => path,
+        Err(e) => {
+            return fail(
+                stderr,
+                style,
+                &CommandError::system("demo-project", e.to_string()),
+            );
+        }
+    };
+    let pass = args.pass.as_deref().map(|pass| {
+        let pass = std::path::PathBuf::from(pass);
+        match &env.cwd {
+            Some(cwd) if pass.is_relative() => cwd.join(pass),
+            _ => pass,
+        }
+    });
+    if let Some(pass) = &pass
+        && !pass.is_file()
+    {
+        return fail(
+            stderr,
+            style,
+            &CommandError::usage(
+                "pass-not-found",
+                format!("the pass file {} does not exist", pass.display()),
+            )
+            .with_fix("teapot demo --pass /absolute/path/engagement.pass.toml"),
+        );
+    }
+    // Resume the named project, else the most recent one, unless a new or
+    // reset project was asked for. A resumed project keeps the practice
+    // app's port when it is free, so its captured URLs and any pass naming
+    // that port still fit.
+    let resume_path = if args.reset || args.new {
+        None
+    } else if let Some(named) = project_flag {
+        Some(teapot_engine::commands::demo::resolve_named(&data, named))
+    } else {
+        teapot_engine::commands::demo::most_recent(&data)
+    };
+    let wanted_port = resume_path
+        .as_deref()
+        .and_then(|path| {
+            teapot_engine::commands::demo::previous_port(&teapot_store::project::ProjectDir::new(
+                path,
+            ))
+        })
+        .unwrap_or(0);
+    let started = Testbed::start_with(teapot_testbed::server::Options {
+        port: wanted_port,
+        ..teapot_testbed::server::Options::default()
+    })
+    .or_else(|_| Testbed::start());
+    let testbed = match started {
         Ok(testbed) => testbed,
         Err(e) => {
             return fail(
@@ -284,21 +343,16 @@ pub fn run(
             &CommandError::system("demo-testbed", "the bundled testbed did not bind loopback"),
         );
     }
-    let data = match teapot_core::dirs::data_dir(&env.vars) {
-        Ok(path) => path,
-        Err(e) => {
-            return fail(
-                stderr,
-                style,
-                &CommandError::system("demo-project", e.to_string()),
-            );
-        }
+    let prepared = match &resume_path {
+        Some(path) => teapot_engine::commands::demo::resume(path, origin),
+        None => teapot_engine::commands::demo::prepare(&data, origin, args.reset),
     };
-    let project = match teapot_engine::commands::demo::prepare(&data, origin, args.reset) {
+    let project = match prepared {
         Ok(project) => project,
         Err(e) => return fail(stderr, style, &e),
     };
-    let mut engine = match RunningEngine::start(project.clone(), &env.vars) {
+    let resumed = resume_path.is_some();
+    let mut engine = match RunningEngine::start(project.clone(), &env.vars, pass.clone()) {
         Ok(engine) => engine,
         Err(e) => return fail(stderr, style, &e),
     };
@@ -307,9 +361,25 @@ pub fn run(
         url: url.clone(),
         project: project.root().display().to_string(),
         proxy: engine.started.listener.to_string(),
+        resumed,
     };
     let project_arg = project.root().display().to_string();
+    let name = project
+        .root()
+        .file_name()
+        .map_or_else(|| project_arg.clone(), |n| n.to_string_lossy().into_owned());
     let mut advice = vec![
+        Advice::new(
+            AdviceLevel::Info,
+            "demo-project",
+            if resumed {
+                format!(
+                    "Resumed demo project {name} ({project_arg}); its flows and sessions are kept. `teapot demo --new` starts a fresh one"
+                )
+            } else {
+                format!("Started new demo project {name} ({project_arg})")
+            },
+        ),
         Advice::new(
             AdviceLevel::Info,
             "demo-proxy",
@@ -320,6 +390,17 @@ pub fn run(
         ),
         Advice::next(format!("teapot --project {project_arg} flows list")),
     ];
+    if let Some(pass) = &pass {
+        advice.push(Advice::new(
+            AdviceLevel::Info,
+            "demo-pass",
+            format!(
+                "Engine started with the pass {}; it must list 127.0.0.1 and port {} or the proxy refuses the practice app. Egress stays loopback-only",
+                pass.display(),
+                origin.port()
+            ),
+        ));
+    }
     if args.print_url {
         advice.push(
             Advice::new(

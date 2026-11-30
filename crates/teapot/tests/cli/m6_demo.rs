@@ -325,3 +325,349 @@ fn detach_prints_one_response_returns_and_stops_with_proxy_stop() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// Starts `demo --detach --json` with `extra` arguments and returns the exit
+/// code, the parsed envelope (stdout, or stderr when it failed) and, when it
+/// started, a guard that stops that project.
+fn start_detached<'a>(
+    home: &'a std::path::Path,
+    extra: &[&str],
+) -> (i32, Value, Option<DetachedDemo<'a>>) {
+    let mut args = vec!["demo", "--detach", "--json"];
+    args.extend_from_slice(extra);
+    let output = run(home, &args);
+    let exit = code(&output);
+    if exit != 0 {
+        let text = stderr(&output);
+        let value = serde_json::from_str(text.trim()).unwrap_or(Value::Null);
+        return (exit, value, None);
+    }
+    let value: Value = serde_json::from_str(stdout(&output).trim()).expect("envelope");
+    let guard = DetachedDemo {
+        home,
+        project: value["demo"]["project"]
+            .as_str()
+            .expect("project")
+            .to_owned(),
+    };
+    (exit, value, Some(guard))
+}
+
+fn stop_and_wait(home: &std::path::Path, started: &Value) {
+    let project = started["demo"]["project"].as_str().expect("project");
+    let stopped = run(home, &["proxy", "stop", "--project", project]);
+    assert_eq!(code(&stopped), 0, "{}", stderr(&stopped));
+    let url = started["demo"]["url"].as_str().expect("url");
+    let origin = url
+        .strip_prefix("http://")
+        .and_then(|url| url.split_once('/'))
+        .expect("HTTP URL")
+        .0;
+    let proxy = started["demo"]["proxy"].as_str().expect("proxy");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(origin).is_ok() || TcpStream::connect(proxy).is_ok() {
+        assert!(Instant::now() < deadline, "the demo kept running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn advice_of<'a>(started: &'a Value, kind: &str) -> Option<&'a Value> {
+    started["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == kind)
+}
+
+/// Directory names under `$XDG_RUNTIME_DIR/teapot`.
+fn runtime_entries(home: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(home.join("run/teapot"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one project through stop, resume, --new, --project and cleanup, in the order a person meets them"
+)]
+fn a_stopped_demo_resumes_with_its_flows_and_sessions_and_engines_clean_up() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    // bn-1ytf: planted runtime directories. An old empty one is stale; one
+    // holding a file is not ours to remove.
+    let runtime = home.join("run/teapot");
+    fs::create_dir_all(&runtime).expect("runtime");
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).expect("mode");
+    let stale = runtime.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let busy = runtime.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    fs::create_dir(&stale).expect("stale");
+    fs::create_dir(&busy).expect("busy");
+    fs::write(busy.join("control.sock"), b"").expect("busy file");
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    fs::File::open(&stale)
+        .and_then(|dir| dir.set_modified(long_ago))
+        .expect("age the stale directory");
+
+    // First run: nothing to resume, so a new project.
+    let (exit, first, guard) = start_detached(home, &[]);
+    assert_eq!(exit, 0, "{first}");
+    let guard = guard.expect("guard");
+    assert_eq!(first["demo"]["resumed"], false);
+    let project = first["demo"]["project"]
+        .as_str()
+        .expect("project")
+        .to_owned();
+    assert!(project.ends_with("demo-1"), "{project}");
+    let note = advice_of(&first, "demo-project").expect("project advice");
+    assert!(
+        note["message"]
+            .as_str()
+            .expect("message")
+            .contains("Started new demo project demo-1"),
+        "{note}"
+    );
+    assert!(!stale.exists(), "the start swept the stale empty directory");
+    assert!(busy.exists(), "a directory holding something is kept");
+    assert_eq!(runtime_entries(home).len(), 2, "plus the live engine's");
+
+    // A flow and a session to keep.
+    let url = first["demo"]["url"].as_str().expect("url").to_owned();
+    let origin = url.strip_suffix("/app/demo").expect("origin").to_owned();
+    let sent = run(
+        home,
+        &[
+            "requests",
+            "send",
+            "GET",
+            &url,
+            "--project",
+            &project,
+            "--json",
+        ],
+    );
+    assert_eq!(code(&sent), 0, "{}", stderr(&sent));
+    let session = run(
+        home,
+        &[
+            "sessions",
+            "create",
+            "bob",
+            "--origin",
+            &origin,
+            "--domain",
+            "127.0.0.1",
+            "--cookie",
+            "sid=abc123",
+            "--project",
+            &project,
+            "--json",
+        ],
+    );
+    assert_eq!(code(&session), 0, "{}", stderr(&session));
+    // A second demo while this one runs is refused with the fix.
+    let refused = run(home, &["demo", "--print-url", "--json"]);
+    assert_eq!(code(&refused), 4, "{}", stderr(&refused));
+    let refused: Value = serde_json::from_str(stderr(&refused).trim()).expect("error envelope");
+    assert_eq!(refused["error"]["reason"], "demo-running");
+    assert_eq!(
+        refused["error"]["fix"],
+        format!("teapot proxy stop --project {project}")
+    );
+
+    stop_and_wait(home, &first);
+    drop(guard);
+    assert_eq!(
+        runtime_entries(home),
+        vec!["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()],
+        "a clean stop removed the engine's runtime directory"
+    );
+
+    // Resume: the same project, flows and sessions kept, scope on the new origin.
+    let (exit, second, guard) = start_detached(home, &[]);
+    assert_eq!(exit, 0, "{second}");
+    let guard = guard.expect("guard");
+    assert_eq!(second["demo"]["resumed"], true, "{second}");
+    assert_eq!(second["demo"]["project"], project.as_str());
+    let note = advice_of(&second, "demo-project").expect("project advice");
+    assert!(
+        note["message"]
+            .as_str()
+            .expect("message")
+            .contains("Resumed demo project demo-1")
+    );
+    let flows = run(home, &["flows", "list", "--project", &project, "--json"]);
+    assert_eq!(code(&flows), 0, "{}", stderr(&flows));
+    assert!(stdout(&flows).contains("/app/demo"), "{}", stdout(&flows));
+    let sessions = run(home, &["sessions", "list", "--project", &project, "--json"]);
+    assert_eq!(code(&sessions), 0, "{}", stderr(&sessions));
+    assert!(stdout(&sessions).contains("bob"), "{}", stdout(&sessions));
+    let new_origin = second["demo"]["url"]
+        .as_str()
+        .expect("url")
+        .strip_suffix("/app/demo")
+        .expect("origin")
+        .to_owned();
+    let scope = run(home, &["--project", &project, "scope", "list", "--json"]);
+    let scope: Value = serde_json::from_str(stdout(&scope).trim()).expect("scope");
+    assert_eq!(scope["scope"].as_array().expect("rows").len(), 1, "{scope}");
+    assert_eq!(scope["scope"][0]["entry"], new_origin.as_str());
+    stop_and_wait(home, &second);
+    drop(guard);
+
+    // --new makes demo-2; naming demo-1 resumes it although demo-2 is newer.
+    let (exit, third, guard) = start_detached(home, &["--new"]);
+    assert_eq!(exit, 0, "{third}");
+    let guard = guard.expect("guard");
+    assert_eq!(third["demo"]["resumed"], false);
+    assert!(
+        third["demo"]["project"]
+            .as_str()
+            .expect("project")
+            .ends_with("demo-2")
+    );
+    stop_and_wait(home, &third);
+    drop(guard);
+    let (exit, named, guard) = start_detached(home, &["--project", "demo-1"]);
+    assert_eq!(exit, 0, "{named}");
+    let guard = guard.expect("guard");
+    assert_eq!(named["demo"]["resumed"], true);
+    assert_eq!(named["demo"]["project"], project.as_str());
+    stop_and_wait(home, &named);
+    drop(guard);
+    // Plain `demo` now resumes the most recent: demo-2.
+    let (exit, latest, guard) = start_detached(home, &[]);
+    assert_eq!(exit, 0, "{latest}");
+    let guard = guard.expect("guard");
+    assert!(
+        latest["demo"]["project"]
+            .as_str()
+            .expect("project")
+            .ends_with("demo-2")
+    );
+    assert_eq!(latest["demo"]["resumed"], true);
+    stop_and_wait(home, &latest);
+    drop(guard);
+    assert_eq!(
+        runtime_entries(home),
+        vec!["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()],
+        "several start/stop cycles left no runtime directories"
+    );
+
+    // Something that is not a demo project is refused and left alone.
+    let other = home.join("not-a-demo");
+    fs::create_dir(&other).expect("other");
+    let other = other.to_str().expect("path");
+    let refused = run(home, &["demo", "--print-url", "--json", "--project", other]);
+    assert_eq!(code(&refused), 4, "{}", stderr(&refused));
+    let refused: Value = serde_json::from_str(stderr(&refused).trim()).expect("error envelope");
+    assert_eq!(refused["error"]["reason"], "not-a-demo-project");
+    assert_eq!(fs::read_dir(other).expect("dir").count(), 0);
+}
+
+#[test]
+fn demo_accepts_a_pass_and_the_gate_judges_the_loopback_practice_app() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let (exit, first, guard) = start_detached(home, &[]);
+    assert_eq!(exit, 0, "{first}");
+    let guard = guard.expect("guard");
+    let url = first["demo"]["url"].as_str().expect("url").to_owned();
+    let port: u16 = url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|port| port.parse().ok())
+        .expect("port");
+    stop_and_wait(home, &first);
+    drop(guard);
+
+    let missing = run(
+        home,
+        &[
+            "demo",
+            "--print-url",
+            "--pass",
+            "no-such.pass.toml",
+            "--json",
+        ],
+    );
+    assert_eq!(code(&missing), 1, "{}", stderr(&missing));
+    assert!(
+        stderr(&missing).contains("pass-not-found"),
+        "{}",
+        stderr(&missing)
+    );
+
+    let pass = home.join("engagement.pass.toml");
+    let stamp = |at: time::OffsetDateTime| {
+        at.replace_nanosecond(0)
+            .expect("ns")
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("format")
+    };
+    let now = time::OffsetDateTime::now_utc();
+    fs::write(
+        &pass,
+        format!(
+            "format = 1\nid = \"teapot-demo-pass-cli\"\nname = \"demo pass test\"\n\n\
+             [approval]\nowner = \"teapot tests (loopback only)\"\nreference = \"bn-1h58\"\n\
+             operator = \"teapot tests\"\nvalid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
+             [[destination]]\nlabel = \"demo\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = [{port}]\n",
+            stamp(now - time::Duration::hours(1)),
+            stamp(now + time::Duration::days(1)),
+        ),
+    )
+    .expect("pass");
+    fs::set_permissions(&pass, fs::Permissions::from_mode(0o600)).expect("mode");
+    let pass_arg = pass.to_str().expect("path");
+
+    let (exit, second, guard) = start_detached(home, &["--pass", pass_arg]);
+    assert_eq!(exit, 0, "{second}");
+    let _guard = guard.expect("guard");
+    assert_eq!(second["demo"]["resumed"], true, "{second}");
+    let note = advice_of(&second, "demo-pass").expect("pass advice");
+    assert!(
+        note["message"]
+            .as_str()
+            .expect("message")
+            .contains(&port.to_string()),
+        "{note}"
+    );
+    // The resumed demo keeps its port, so the pass covers it.
+    let new_url = second["demo"]["url"].as_str().expect("url");
+    assert_eq!(new_url, url, "the practice app kept its port");
+    let status = run(
+        home,
+        &[
+            "proxy",
+            "status",
+            "--project",
+            second["demo"]["project"].as_str().expect("project"),
+            "--json",
+        ],
+    );
+    assert_eq!(code(&status), 0, "{}", stderr(&status));
+    assert!(
+        stdout(&status).contains("engagement.pass.toml")
+            || stdout(&status).contains("teapot-demo-pass-cli"),
+        "{}",
+        stdout(&status)
+    );
+    let origin = new_url
+        .strip_prefix("http://")
+        .and_then(|u| u.split_once('/'))
+        .expect("url")
+        .0;
+    let proxied = request(
+        second["demo"]["proxy"].as_str().expect("proxy"),
+        new_url,
+        origin,
+    );
+    assert!(proxied.starts_with("HTTP/1.1 200"), "{proxied}");
+    stop_and_wait(home, &second);
+}

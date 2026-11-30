@@ -269,6 +269,57 @@ impl SocketPaths {
         check_socket_dir(&self.dir, uid)
     }
 
+    /// Removes this project's socket directory when it is empty. For a clean
+    /// engine stop, after the socket file has gone. A directory that still
+    /// holds anything, or is already gone, is left alone.
+    pub fn remove_dir(&self) {
+        let _ = fs::remove_dir(&self.dir);
+    }
+
+    /// Removes empty socket directories that engines of other projects left
+    /// behind (a crash, or an older teapot that never removed them).
+    ///
+    /// Only real directories we own, named like a project ID, other than
+    /// this project's, and not modified within `grace` are considered, and
+    /// removal is `rmdir`, which fails on a directory that holds a socket.
+    /// A live engine's directory holds its socket, so it is never touched;
+    /// `grace` covers an engine that has made its directory but not yet
+    /// bound. Returns how many were removed.
+    #[must_use]
+    pub fn sweep_stale(&self, grace: std::time::Duration) -> usize {
+        let Ok(entries) = fs::read_dir(&self.runtime) else {
+            return 0;
+        };
+        let uid = own_uid();
+        let now = std::time::SystemTime::now();
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if ProjectKey::parse(name).is_err()
+                || self.dir.file_name() == Some(entry.file_name().as_os_str())
+            {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.uid() != uid {
+                continue;
+            }
+            let idle = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= grace);
+            if idle && fs::remove_dir(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// Checks, without creating anything, that the runtime directory is the
     /// user's and not writable by others, and that the socket directory is
     /// a real directory, owned by the user, mode 0700 and holding nothing but
@@ -486,6 +537,60 @@ mod tests {
         // Idempotent.
         paths.prepare().expect("again");
         paths.check().expect("check");
+    }
+
+    #[test]
+    fn remove_dir_removes_only_an_empty_directory() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let paths = SocketPaths::new(&tmp.path().join("teapot"), &key()).expect("paths");
+        paths.prepare().expect("prepare");
+        fs::write(paths.socket(), b"x").expect("file");
+        paths.remove_dir();
+        assert!(paths.dir().exists(), "a directory holding the socket stays");
+        fs::remove_file(paths.socket()).expect("rm");
+        paths.remove_dir();
+        assert!(!paths.dir().exists());
+        paths.remove_dir();
+    }
+
+    #[test]
+    fn sweep_removes_only_old_empty_directories_of_other_projects() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let runtime = tmp.path().join("teapot");
+        let paths = SocketPaths::new(&runtime, &key()).expect("paths");
+        paths.prepare().expect("prepare");
+        let make = |name: &str| {
+            let dir = runtime.join(name);
+            fs::create_dir(&dir).expect("dir");
+            dir
+        };
+        let stale = make("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let live = make("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        fs::write(live.join(SOCKET_NAME), b"").expect("socket stand-in");
+        let foreign = make("not-a-project-id");
+        let young = make("cccccccccccccccccccccccccccccccc");
+        // Own directory: empty, but this engine's, so left to its own stop.
+        assert_eq!(paths.sweep_stale(std::time::Duration::ZERO), 3 - 1);
+        assert!(!stale.exists() && !young.exists());
+        assert!(live.exists() && foreign.exists() && paths.dir().exists());
+
+        let young = make("dddddddddddddddddddddddddddddddd");
+        assert_eq!(paths.sweep_stale(std::time::Duration::from_secs(3600)), 0);
+        assert!(young.exists(), "an engine still starting is left alone");
+    }
+
+    #[test]
+    fn sweep_leaves_symlinks_alone() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let runtime = tmp.path().join("teapot");
+        let paths = SocketPaths::new(&runtime, &key()).expect("paths");
+        paths.prepare().expect("prepare");
+        let target = tmp.path().join("elsewhere");
+        fs::create_dir(&target).expect("target");
+        let link = runtime.join("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        assert_eq!(paths.sweep_stale(std::time::Duration::ZERO), 0);
+        assert!(link.symlink_metadata().is_ok() && target.exists());
     }
 
     #[test]

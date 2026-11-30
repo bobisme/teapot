@@ -434,7 +434,14 @@ fn run(
         return errors::report(stderr, &e, &style);
     }
     if info.name() == teapot_api::commands::demo::NAME {
-        return demo::run(parsed.args, env, stdout, stderr, &style);
+        return demo::run(
+            parsed.args,
+            parsed.globals.project.as_deref().map(std::path::Path::new),
+            env,
+            stdout,
+            stderr,
+            &style,
+        );
     }
     let project = parsed.globals.project.clone();
     let printed = printed::Printed::new(project.as_deref(), env.cwd.as_deref(), &env.vars);

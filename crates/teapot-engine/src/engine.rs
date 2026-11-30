@@ -943,6 +943,19 @@ fn instance_id() -> Result<String, EngineError> {
 /// Runs an engine: starts it (see the module doc), calls `on_started` once
 /// it accepts, serves until shutdown, and stops it.
 ///
+/// An empty runtime directory younger than this may belong to an engine that
+/// is still starting, so the start-up sweep leaves it.
+const STALE_RUNTIME_DIR_GRACE: Duration = Duration::from_secs(10);
+
+/// Removes the engine's (by then empty) socket directory when it ends.
+struct RuntimeDirGuard(SocketPaths);
+
+impl Drop for RuntimeDirGuard {
+    fn drop(&mut self) {
+        self.0.remove_dir();
+    }
+}
+
 /// Blocks the calling thread for the engine's life.
 ///
 /// # Errors
@@ -1145,6 +1158,11 @@ pub fn run(
     if let Some(enforced) = &enforced {
         enforced.check_socket_dir(paths.dir())?;
     }
+    // bn-1ytf: empty directories of engines that are gone, not live ones.
+    let _swept = paths.sweep_stale(STALE_RUNTIME_DIR_GRACE);
+    // Declared before the server, so it drops after the socket file is gone,
+    // on a clean stop and on a failed start alike.
+    let _runtime_dir = RuntimeDirGuard(paths.clone());
     let server = ControlServer::bind(&paths, EngineIdentity::this_process(key, &instance))?;
 
     // 9. The proxy listener.

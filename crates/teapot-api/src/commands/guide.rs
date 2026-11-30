@@ -138,6 +138,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot findings export --as markdown --output /absolute/path/report.md --project PROJECT",
             ),
             step(
+                "Optional, to practise a pass: stop the demo with the command in the last step, write a hallpass pass that lists address 127.0.0.1 and the demo's port (the port in its URL), then start the same demo project again with the pass. The project resumes with its flows and sessions and keeps its port while that port is free. The demo's traffic stays on loopback whatever the pass allows",
+                "teapot demo --pass /absolute/path/engagement.pass.toml --print-url --json",
+            ),
+            step(
                 "When finished, stop the demo and its loopback target",
                 "teapot proxy stop --project PROJECT",
             ),
