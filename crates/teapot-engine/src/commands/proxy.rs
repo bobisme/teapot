@@ -1289,7 +1289,11 @@ const fn class_of(exit: Exit) -> ErrorClass {
 }
 
 /// This binary's command line, for playpen or the background process.
-fn own_command(argv: &[OsString]) -> Result<Vec<OsString>, CommandError> {
+///
+/// # Errors
+///
+/// A system error when this binary's path cannot be found.
+pub fn own_command(argv: &[OsString]) -> Result<Vec<OsString>, CommandError> {
     let exe = std::env::current_exe().map_err(|e| {
         CommandError::system(
             "no-executable",
@@ -1450,7 +1454,11 @@ fn run_enforced(
 }
 
 /// Where a background start's standard error goes until it answers.
-fn detach_stderr(env: &Env) -> Result<(PathBuf, File), CommandError> {
+///
+/// # Errors
+///
+/// A system error when the private log file cannot be created.
+pub fn detach_stderr(env: &Env) -> Result<(PathBuf, File), CommandError> {
     let fail = |e: &dyn std::fmt::Display| {
         CommandError::system(
             "detach-failed",

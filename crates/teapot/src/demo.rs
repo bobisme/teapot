@@ -144,6 +144,92 @@ fn install_signals() -> Result<(Arc<AtomicBool>, Arc<AtomicBool>), CommandError>
     Ok((interrupted, terminated))
 }
 
+/// `--detach`: runs this command line again in the background (its own
+/// process group, as `proxy start --detach` does), forwards the one JSON
+/// response it prints and returns. The background demo is stopped with
+/// `teapot proxy stop --project PROJECT`, like any engine.
+fn detach(
+    env: &Env,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut dyn Write,
+    style: &Style,
+) -> Exit {
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    let fail_start = |stderr: &mut dyn Write, message: String| {
+        fail(
+            stderr,
+            style,
+            &CommandError::system("detach-failed", message),
+        )
+    };
+    let mut argv: Vec<std::ffi::OsString> =
+        std::env::args_os().filter(|a| a != "--detach").collect();
+    if !argv.iter().any(|a| a == "--print-url") {
+        argv.push("--print-url".into());
+    }
+    let command = match teapot_engine::commands::proxy::own_command(&argv) {
+        Ok(command) => command,
+        Err(e) => return fail(stderr, style, &e),
+    };
+    let (log_path, log) = match teapot_engine::commands::proxy::detach_stderr(&env.vars) {
+        Ok(pair) => pair,
+        Err(e) => return fail(stderr, style, &e),
+    };
+    let mut child = match std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log)
+        // Its own process group: the terminal's ^C does not reach it.
+        .process_group(0)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => return fail_start(stderr, format!("cannot start the background demo: {e}")),
+    };
+    let pipe = child.stdout.take().expect("piped stdout");
+    let (line_tx, line_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = BufReader::new(pipe).read_line(&mut line);
+        let _ = line_tx.send(read.map(|_| line));
+    });
+    let line = match line_rx.recv_timeout(START_GUARD) {
+        Ok(Ok(line)) if !line.trim().is_empty() => line,
+        other => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let detail = match other {
+                Err(_) => "timed out".to_owned(),
+                _ => log_text.lines().last().unwrap_or("it exited").to_owned(),
+            };
+            return fail_start(
+                stderr,
+                format!(
+                    "the background demo did not start: {detail}; log {}",
+                    log_path.display()
+                ),
+            );
+        }
+    };
+    // The demo prints nothing more; closing our end cannot disturb it.
+    drop(reader);
+    let _ = std::fs::remove_file(&log_path);
+    if stdout
+        .write_all(line.as_bytes())
+        .and_then(|()| stdout.flush())
+        .is_err()
+    {
+        return Exit::System;
+    }
+    Exit::Success
+}
+
 /// Runs `teapot demo` after the common front end has parsed its arguments.
 #[allow(
     clippy::too_many_lines,
@@ -176,6 +262,9 @@ pub fn run(
             )
             .with_fix("teapot demo --no-enforce"),
         );
+    }
+    if args.detach {
+        return detach(env, stdout, stderr, style);
     }
     let testbed = match Testbed::start() {
         Ok(testbed) => testbed,
@@ -219,6 +308,28 @@ pub fn run(
         project: project.root().display().to_string(),
         proxy: engine.started.listener.to_string(),
     };
+    let project_arg = project.root().display().to_string();
+    let mut advice = vec![
+        Advice::new(
+            AdviceLevel::Info,
+            "demo-proxy",
+            format!(
+                "Open {url} through the proxy at http://{}",
+                engine.started.listener
+            ),
+        ),
+        Advice::next(format!("teapot --project {project_arg} flows list")),
+    ];
+    if args.print_url {
+        advice.push(
+            Advice::new(
+                AdviceLevel::Info,
+                "demo-stop",
+                "Stop the demo and its loopback target with this command",
+            )
+            .with_command(format!("teapot proxy stop --project {project_arg}")),
+        );
+    }
     let envelope = Envelope {
         key: Cow::Borrowed("demo"),
         value: match serde_json::to_value(value) {
@@ -231,20 +342,7 @@ pub fn run(
                 );
             }
         },
-        advice: vec![
-            Advice::new(
-                AdviceLevel::Info,
-                "demo-proxy",
-                format!(
-                    "Open {url} through the proxy at http://{}",
-                    engine.started.listener
-                ),
-            ),
-            Advice::next(format!(
-                "teapot --project {} flows list",
-                project.root().display()
-            )),
-        ],
+        advice,
         exit: Exit::Success,
     };
     if crate::format::write_result(stdout, &envelope, style, false).is_err() {

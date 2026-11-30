@@ -16,6 +16,10 @@ pub struct DemoArgs {
     /// Print the origin and keep the demo running headlessly.
     #[serde(default)]
     pub print_url: bool,
+    /// Start the demo in the background: print one JSON response and return
+    /// while the demo keeps running. Stop it with `proxy stop`.
+    #[serde(default)]
+    pub detach: bool,
     /// Reset launcher-owned demo-1; unknown directories are retained.
     #[serde(default)]
     pub reset: bool,
@@ -48,13 +52,17 @@ impl Command for Demo {
                 The project remains available after the demo exits. --reset reuses only a \
                 launcher-owned demo-1 and retains unknown directories. With no terminal, \
                 prints a quick start and runs until stopped. --print-url runs headlessly \
-                and prints the URL. --enforce is unavailable for loopback targets.",
+                and prints the URL. --detach starts it in the background, prints one \
+                response and returns; the demo keeps running until `teapot proxy stop \
+                --project PROJECT` (the response names the project and the command). \
+                --enforce is unavailable for loopback targets.",
         )
         .mutating()
         .offline()
         .examples(&[
             Example::new("Open the demo", "teapot demo"),
             Example::new("Start headlessly", "teapot demo --print-url --json"),
+            Example::new("Start in the background and return", "teapot demo --detach --json"),
         ])
         .workflow(&[
             Example::new("Start and read the local addresses", "teapot demo --print-url --json")

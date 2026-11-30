@@ -8,6 +8,11 @@ expression: pretty(schema)
       "DemoArgs": {
         "description": "Arguments for the demo launcher.",
         "properties": {
+          "detach": {
+            "default": false,
+            "description": "Start the demo in the background: print one JSON response and return\nwhile the demo keeps running. Stop it with `proxy stop`.",
+            "type": "boolean"
+          },
           "enforce": {
             "default": null,
             "description": "Enforcement is refused for the loopback demo.",

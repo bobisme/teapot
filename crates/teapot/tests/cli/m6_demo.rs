@@ -247,3 +247,81 @@ fn print_url_answers_through_the_proxy_has_exact_scope_and_stops_cleanly() {
     );
     assert!(TcpStream::connect(proxy).is_err(), "proxy still listening");
 }
+
+/// Stops a detached demo when the test ends, pass or fail.
+struct DetachedDemo<'a> {
+    home: &'a std::path::Path,
+    project: String,
+}
+
+impl Drop for DetachedDemo<'_> {
+    fn drop(&mut self) {
+        let _ = run(self.home, &["proxy", "stop", "--project", &self.project]);
+    }
+}
+
+#[test]
+fn detach_prints_one_response_returns_and_stops_with_proxy_stop() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // A headless caller: no terminal, stdout read to EOF, bounded by a timeout.
+    let child = command(tmp.path())
+        .args(["demo", "--detach", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start demo");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let output = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("--detach returned (a caller reading to EOF did not hang)")
+        .expect("output");
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert_eq!(
+        text.trim().lines().count(),
+        1,
+        "exactly one response: {text}"
+    );
+    let started: Value = serde_json::from_str(text.trim()).expect("envelope");
+    let demo = &started["demo"];
+    let url = demo["url"].as_str().expect("url");
+    let project = demo["project"].as_str().expect("project").to_owned();
+    let proxy = demo["proxy"].as_str().expect("proxy").to_owned();
+    let guard = DetachedDemo {
+        home: tmp.path(),
+        project: project.clone(),
+    };
+    let stop = started["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == "demo-stop")
+        .expect("stop advice");
+    assert_eq!(
+        stop["command"],
+        format!("teapot proxy stop --project {project}")
+    );
+
+    // The demo outlived the command that started it.
+    let origin = url
+        .strip_prefix("http://")
+        .and_then(|url| url.split_once('/'))
+        .expect("HTTP URL");
+    let page = request(origin.0, &format!("/{}", origin.1), origin.0);
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains("href=\"/app/home\""), "{page}");
+    let home = request(origin.0, "/app/home", origin.0);
+    assert!(home.starts_with("HTTP/1.1 200"), "{home}");
+
+    let stopped = run(tmp.path(), &["proxy", "stop", "--project", &project]);
+    assert_eq!(code(&stopped), 0, "{}", stderr(&stopped));
+    drop(guard);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(origin.0).is_ok() || TcpStream::connect(&proxy).is_ok() {
+        assert!(Instant::now() < deadline, "the detached demo kept running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

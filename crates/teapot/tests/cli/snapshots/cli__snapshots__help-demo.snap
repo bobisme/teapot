@@ -7,6 +7,8 @@ Start a local practice app
 Usage: teapot demo [OPTIONS]
 
 Options:
+      --detach     Start the demo in the background: print one JSON response and return
+                   while the demo keeps running. Stop it with `proxy stop`.
       --print-url  Print the origin and keep the demo running headlessly.
       --reset      Reset launcher-owned demo-1; unknown directories are retained.
   -h, --help       Print help
@@ -28,7 +30,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Starts the bundled practice app on loopback in a new demo project. The project remains available after the demo exits. --reset reuses only a launcher-owned demo-1 and retains unknown directories. With no terminal, prints a quick start and runs until stopped. --print-url runs headlessly and prints the URL. --enforce is unavailable for loopback targets.
+Starts the bundled practice app on loopback in a new demo project. The project remains available after the demo exits. --reset reuses only a launcher-owned demo-1 and retains unknown directories. With no terminal, prints a quick start and runs until stopped. --print-url runs headlessly and prints the URL. --detach starts it in the background, prints one response and returns; the demo keeps running until `teapot proxy stop --project PROJECT` (the response names the project and the command). --enforce is unavailable for loopback targets.
 
 Examples:
   # Open the demo
@@ -36,6 +38,9 @@ Examples:
 
   # Start headlessly
   teapot demo --print-url --json
+
+  # Start in the background and return
+  teapot demo --detach --json
 
 Agent workflow:
   # Start and read the local addresses
