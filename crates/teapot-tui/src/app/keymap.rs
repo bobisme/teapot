@@ -103,6 +103,9 @@ pub struct FooterKey {
     pub chord: String,
     /// The one-word hint (`"filter"`).
     pub hint: &'static str,
+    /// The action the key runs (a group: its first action), so a view can
+    /// leave out the keys that do nothing in its current panel.
+    pub action: ActionId,
 }
 
 /// One line of help.
@@ -241,11 +244,13 @@ impl Keymap {
                 out.push(FooterKey {
                     chord: group.chord.to_owned(),
                     hint: group.hint,
+                    action: def.id,
                 });
             } else {
                 out.push(FooterKey {
                     chord: info.chord,
                     hint: def.hint,
+                    action: def.id,
                 });
             }
         }

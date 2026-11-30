@@ -45,4 +45,4 @@ Enter: diff #57 and #59 · status 200 · 131 bytes · at 2026-11-21T10:05:00Z ·
 Sp public · So seen only as · S! check · D different · N denied · B blocked · K skipped · R reference · . untested · ! surprising
 
  authz compare started as job 12: 4 flows, 8 requests; the matrix is read again when it ends
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  Enter diff  a compare  s surprising  Ctrl+r reread  1 flows  2 scripts  3 sitemap  5 findings  ? help

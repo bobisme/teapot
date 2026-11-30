@@ -45,4 +45,4 @@ no diff (Enter says why) · seen in: alice
 Sp public · So seen only as · S! check · D different · N denied · B blocked · K skipped · R reference · . untested · ! surprising
 
 
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  Enter diff  a compare  s surprising  Ctrl+r reread  1 flows  2 scripts  3 sitemap  5 findings  ? help

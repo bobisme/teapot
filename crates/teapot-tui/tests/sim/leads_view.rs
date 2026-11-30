@@ -182,7 +182,7 @@ impl Engine {
             detail: json!({"evidence": "the value comes back unescaped"}),
             follow_up: row.follow_up.clone(),
             seen: row.seen,
-            first_seen: "2026-11-21T10:00:00Z".to_owned(),
+            first_seen: "2026-11-21T10:00:00.123456789Z".to_owned(),
             last_seen: row.last_seen.clone(),
             flows: self.flows.get(&row.id).cloned().unwrap_or_default(),
             finding: row.finding,
@@ -322,7 +322,7 @@ fn lead(
         tested: false,
         follow_up: follow_up.map(str::to_owned),
         finding: None,
-        last_seen: "2026-11-22T10:00:00Z".to_owned(),
+        last_seen: "2026-11-22T10:00:00.987654321Z".to_owned(),
     }
 }
 
@@ -502,7 +502,7 @@ fn the_detail_pane_has_the_lead_in_words() {
     assert_eq!(sim.model().leads().selected_id(), Some(1));
     assert!(words.contains("#1 lead.reflection on /search"), "{words}");
     assert!(
-        words.contains("lead.reflection · open · weight 8 · rank 8.0 · untested"),
+        words.contains("lead.reflection · open · weight 8 · rank 8.0 · untested · source lua"),
         "{words}"
     );
     assert!(words.contains("GET shop.test:443/search"), "{words}");
@@ -513,6 +513,13 @@ fn the_detail_pane_has_the_lead_in_words() {
         words.contains("evidence: the value comes back unescaped"),
         "{words}"
     );
+    // bn-34qq: both times are whole seconds, whole at 80x24 too.
+    assert!(words.contains("first 2026-11-21T10:00:00Z"), "{words}");
+    assert!(words.contains("last 2026-11-22T10:00:00Z"), "{words}");
+    assert!(!words.contains("123456789"), "{words}");
+    let small = flat(&sim.screen(SMALL.0, SMALL.1));
+    assert!(small.contains("first 2026-11-21T10:00:00Z"), "{small}");
+    assert!(small.contains("last 2026-11-22T10:00:00Z"), "{small}");
     // A field the view does not know is never drawn.
     assert!(!words.contains(MARKER), "{words}");
     assert_snapshot("leads_detail_80x24", &sim.screen(SMALL.0, SMALL.1));

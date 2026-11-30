@@ -148,9 +148,21 @@ pub struct VirtualList {
     offset: Cell<usize>,
     height: Cell<u16>,
     built: Cell<usize>,
+    /// The scrollbar's track is blank: a divider drawn right of the list is
+    /// the one stroke, the thumb is the scrollbar (bn-3ov1).
+    blank_track: bool,
 }
 
 impl VirtualList {
+    /// The same list for a pane with a divider right beside it: the
+    /// scrollbar draws only its thumb, so the divider is not doubled by the
+    /// track.
+    #[must_use]
+    pub const fn beside_divider(mut self) -> Self {
+        self.blank_track = true;
+        self
+    }
+
     /// An empty list scrolled to the top.
     #[must_use]
     pub fn new() -> Self {
@@ -256,7 +268,12 @@ impl VirtualList {
             let bar = Rect::new(content.right(), area.y, 1, area.height);
             let mut state = ScrollbarState::new(len, offset, usize::from(area.height));
             ftui_widgets::StatefulWidget::render(
-                &Scrollbar::new(ScrollbarOrientation::VerticalRight),
+                &if self.blank_track {
+                    Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                        .symbols(" ", "█", None, None)
+                } else {
+                    Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                },
                 bar.to_ftui(),
                 surface.frame(),
                 &mut state,

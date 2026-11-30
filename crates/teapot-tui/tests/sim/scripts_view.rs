@@ -718,3 +718,53 @@ fn a_trust_command_that_names_a_project_already_gets_no_second_flag() {
     assert!(text.contains("trust probe --project /tmp/p"), "{text}");
     assert!(!text.contains("/tmp/q"), "{text}");
 }
+
+/// The cells of the `hooks` column of the row that starts with `name`.
+fn hooks_cell_of(screen: &teapot_tui::render_backend::Screen, name: &str) -> String {
+    let text = screen.text();
+    let head = text
+        .lines()
+        .find(|l| l.contains("hooks") && l.contains("cmds"))
+        .expect("the header");
+    let at = head.find("hooks").expect("hooks column");
+    let row = text
+        .lines()
+        .find(|l| l.trim_start().starts_with(name))
+        .unwrap_or_else(|| panic!("row {name}: {text}"));
+    row.chars()
+        .skip(at)
+        .take(5)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn the_hooks_column_tells_a_bundled_check_from_a_verified_zero() {
+    // bn-49zf: bundled checks register checks, not hooks: `-`, not `0`.
+    let mut bundled = script("sqli-errors", "bundled", "running");
+    bundled["checks"] = json!([{"id": "check.sqli", "kind": "passive", "severity": "high",
+        "line": 3, "state": "enabled"}]);
+    let mut quiet = script("quiet", "user", "running");
+    quiet["file"] = json!("/home/u/.config/teapot/scripts/quiet.lua");
+    let (mut sim, _) = rig(vec![running(), bundled, quiet, untrusted()], vec![]);
+    sim.key(Key::char('2'));
+    for size in [SMALL, LARGE] {
+        let screen = sim.screen(size.0, size.1);
+        assert_eq!(hooks_cell_of(&screen, "orders"), "1", "{}", screen.text());
+        assert_eq!(
+            hooks_cell_of(&screen, "sqli-errors"),
+            "-",
+            "{}",
+            screen.text()
+        );
+        assert_eq!(hooks_cell_of(&screen, "quiet"), "0", "{}", screen.text());
+        assert_eq!(hooks_cell_of(&screen, "probe"), "-", "{}", screen.text());
+    }
+    sim.key(Key::char('j'));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(
+        text.contains("registers checks or leads, not hooks"),
+        "{text}"
+    );
+}

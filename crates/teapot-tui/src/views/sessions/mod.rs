@@ -1091,6 +1091,40 @@ fn macro_line(run: &MacroRun) -> String {
 
 // ---- actions ----------------------------------------------------------------
 
+/// The footer's keys for `panel` (bn-3s58).
+///
+/// The keys of another panel and the redundant previous-panel key leave, and
+/// the move group names only the directions the panel has (the matrix has
+/// columns, the lists do not).
+pub fn footer_for_panel(panel: Panel, keys: &mut Vec<crate::app::keymap::FooterKey>) {
+    keys.retain(|k| match k.action {
+        "sessions-view.prev-panel" => false,
+        "sessions-view.check" | "sessions-view.use" | "sessions-view.resume" => {
+            panel == Panel::Sessions
+        }
+        "sessions-view.compare" => panel != Panel::Macros,
+        "sessions-view.surprising" => panel == Panel::Matrix,
+        "sessions-view.run-macro" => panel == Panel::Macros,
+        _ => true,
+    });
+    // Enter does one thing in each panel; the hint says which.
+    for key in keys
+        .iter_mut()
+        .filter(|k| k.action == "sessions-view.enter")
+    {
+        key.hint = match panel {
+            Panel::Sessions => "details",
+            Panel::Matrix => "diff",
+            Panel::Macros => "steps",
+        };
+    }
+    if panel != Panel::Matrix {
+        for key in keys.iter_mut().filter(|k| k.hint == "move") {
+            key.chord = key.chord.replace(['←', '→'], "");
+        }
+    }
+}
+
 /// `4`: shows the Sessions view (read at once the first time).
 pub fn show(app: &mut App) -> Cmd<Msg> {
     app.focus_view(View::Sessions);

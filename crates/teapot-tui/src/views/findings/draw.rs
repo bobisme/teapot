@@ -196,14 +196,7 @@ fn summary_lines(d: &FindingDetail) -> Vec<DLine> {
     ];
     lines.push(DLine::plain(point_text(d), Role::Text));
     let jobs: Vec<String> = d.jobs.iter().take(10).map(ToString::to_string).collect();
-    let short_time = |timestamp: &str| {
-        use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-        OffsetDateTime::parse(timestamp, &Rfc3339)
-            .ok()
-            .and_then(|at| at.replace_nanosecond(0).ok())
-            .and_then(|at| at.format(&Rfc3339).ok())
-            .unwrap_or_else(|| timestamp.to_owned())
-    };
+
     lines.push(DLine::plain(
         format!(
             "seen {} · jobs {}",
@@ -217,11 +210,11 @@ fn summary_lines(d: &FindingDetail) -> Vec<DLine> {
         Role::Muted,
     ));
     lines.push(DLine::plain(
-        format!("first {}", short_time(&d.first_seen)),
+        format!("first {}", crate::views::short_time(&d.first_seen)),
         Role::Muted,
     ));
     lines.push(DLine::plain(
-        format!("last {}", short_time(&d.last_seen)),
+        format!("last {}", crate::views::short_time(&d.last_seen)),
         Role::Muted,
     ));
     if let Some(session) = &d.session {

@@ -730,7 +730,11 @@ impl Model for App {
             areas.body.height -= 1;
             Rect::new(areas.body.x, areas.body.bottom(), areas.body.width, 1)
         });
-        let keys = self.keymap.footer(&[self.shell.context()]);
+        let mut keys = self.keymap.footer(&[self.shell.context()]);
+        // bn-3s58: the Sessions view shows the keys of the panel it is on.
+        if self.shell.view() == crate::views::View::Sessions {
+            crate::views::sessions::footer_for_panel(self.sessions.panel(), &mut keys);
+        }
         self.shell.draw_frame(surface, &areas, &keys);
         if self.shell.status().is_none()
             && let Some(loaded) = self.bridge.loading()

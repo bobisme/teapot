@@ -2,7 +2,7 @@
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
  name               source   state       hooks  cmds   last error
  orders             user     running     1      1
- probe              project  untrusted   0      0
+ probe              project  untrusted   -      0
 
   ┌ trust a script ──────────────────────────────────────────────────────────┐
   │ probe is not approved, so none of it runs.                               │

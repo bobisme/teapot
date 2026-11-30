@@ -735,6 +735,18 @@ const SOURCE_W: usize = 8;
 const STATE_W: usize = 11;
 const COUNT_W: usize = 6;
 
+/// The table's hooks cell (bn-49zf). A count is shown when hooks are
+/// reported; `0` only for a running script that registers nothing at all (a
+/// verified zero); `-` when the count says nothing: the script does not run,
+/// or its work is checks and leads (the bundled checks), not hooks.
+fn hooks_cell(row: &ScriptRow) -> String {
+    if !row.hooks.is_empty() {
+        return row.hooks.len().to_string();
+    }
+    let applies = row.state == state::RUNNING && row.checks.is_empty() && row.leads.is_empty();
+    if applies { "0" } else { "-" }.to_owned()
+}
+
 fn draw_table(surface: &mut Surface<'_, '_>, area: Rect, rows: &[ScriptRow], selected: usize) {
     let width = usize::from(area.width);
     let fixed = 1 + 1 + SOURCE_W + 1 + STATE_W + 1 + COUNT_W + 1 + COUNT_W + 1;
@@ -790,7 +802,7 @@ fn draw_table(surface: &mut Surface<'_, '_>, area: Rect, rows: &[ScriptRow], sel
             Span::styled(
                 format!(
                     " {} {} ",
-                    fit(&row.hooks.len().to_string(), COUNT_W),
+                    fit(&hooks_cell(row), COUNT_W),
                     fit(&row.commands.len().to_string(), COUNT_W)
                 ),
                 marker,
@@ -856,6 +868,13 @@ fn draw_detail(surface: &mut Surface<'_, '_>, area: Rect, row: &ScriptRow, proje
     if !row.hooks.is_empty() {
         let hooks: Vec<&str> = row.hooks.iter().map(|h| h.text.as_str()).collect();
         lines.push(plain("hooks", escape(&hooks.join(", "))));
+    } else if row.state == state::RUNNING && hooks_cell(row) == "-" {
+        // bn-49zf: the table's `-` says why. A script that does not run
+        // needs no line: its state says it.
+        lines.push(plain(
+            "hooks",
+            "none (it registers checks or leads, not hooks)".to_owned(),
+        ));
     }
     if !row.commands.is_empty() {
         lines.push(plain("commands", escape(&row.commands.join(", "))));

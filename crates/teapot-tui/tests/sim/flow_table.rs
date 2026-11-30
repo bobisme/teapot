@@ -401,3 +401,35 @@ fn the_cursor_moving_publishes_the_selection_and_origin_shows() {
     assert!(screen.contains("2·script"), "{}", screen.text());
     assert_eq!(sim.model().0.selected_flow(), Some(2));
 }
+
+/// bn-3ov1: one split boundary between the table and the message pane, with
+/// and without a scrollbar, narrow and wide. The divider is the one `│`
+/// column; the scrollbar draws its thumb beside it and no second track.
+#[test]
+fn one_divider_separates_the_table_and_the_pane_with_and_without_a_scrollbar() {
+    for (w, h) in [SMALL, LARGE] {
+        for (count, overflows) in [(3_u64, false), (200, true)] {
+            let (mut sim, feed) = sim(1000);
+            arrive(
+                &mut sim,
+                &feed,
+                (1..=count).map(|id| row(flow(id))).collect(),
+            );
+            let screen = sim.screen(w, h);
+            let text = screen.text();
+            assert!(!text.contains("││"), "{w}x{h} {count}: {text}");
+            assert!(!text.contains("│█│"), "{w}x{h} {count}: {text}");
+            // The divider column draws on every row of the body.
+            let divider_rows = (0..h)
+                .filter(|&y| screen.row(y).chars().filter(|&c| c == '│').count() >= 1)
+                .count();
+            assert!(divider_rows >= usize::from(h) - 2, "{w}x{h}: {text}");
+            let thumbs = (0..h).filter(|&y| screen.row(y).contains("█│")).count();
+            if overflows {
+                assert!(thumbs >= 1, "a thumb beside the divider {w}x{h}: {text}");
+            } else {
+                assert_eq!(thumbs, 0, "no scrollbar without overflow {w}x{h}: {text}");
+            }
+        }
+    }
+}

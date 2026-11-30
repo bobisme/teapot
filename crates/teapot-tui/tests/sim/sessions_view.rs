@@ -556,6 +556,107 @@ fn the_matrix_from_a_fixture_marks_the_surprising_cell_at_both_sizes() {
 }
 
 #[test]
+fn every_matrix_cell_has_one_surprise_marker_across_statuses() {
+    // bn-8j9s: the `S!` mark is the check marker, the grid's `!` is the
+    // marker of the other surprising cells; no cell carries both (`!S! 200`).
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        e.matrix_sessions = vec!["alice".into(), "bob".into(), "carol".into(), "anon".into()];
+        e.matrix_rows = vec![
+            mrow(
+                "s1-a",
+                "GET",
+                "/a",
+                &["alice"],
+                vec![
+                    cell("alice", "reference", "R", None, &[], None, None, None),
+                    cell(
+                        "bob",
+                        "same",
+                        "S!",
+                        Some(200),
+                        &[1, 2],
+                        Some(3),
+                        Some("check"),
+                        None,
+                    ),
+                    cell(
+                        "carol",
+                        "same",
+                        "Sp",
+                        Some(204),
+                        &[1, 2],
+                        Some(4),
+                        Some("public"),
+                        None,
+                    ),
+                    cell(
+                        "anon",
+                        "same",
+                        "So",
+                        Some(301),
+                        &[1, 2],
+                        Some(5),
+                        Some("seen-only-as"),
+                        None,
+                    ),
+                ],
+            ),
+            mrow(
+                "s1-b",
+                "GET",
+                "/b",
+                &["alice"],
+                vec![
+                    cell("alice", "reference", "R", None, &[], None, None, None),
+                    cell(
+                        "bob",
+                        "different",
+                        "D",
+                        Some(200),
+                        &[1, 2],
+                        Some(6),
+                        None,
+                        None,
+                    ),
+                    cell(
+                        "carol",
+                        "denied",
+                        "N",
+                        Some(403),
+                        &[1, 2],
+                        Some(7),
+                        None,
+                        None,
+                    ),
+                    cell("anon", "untested", ".", None, &[], None, None, None),
+                ],
+            ),
+        ];
+    });
+    let (mut sim, _feed) = opened(&fake);
+    to_matrix(&mut sim);
+    for (w, h) in [SMALL, LARGE] {
+        let screen = sim.screen(w, h);
+        let text = screen.text();
+        assert!(!text.contains("!S!"), "{text}");
+        assert!(text.contains("S! 200"), "{text}");
+        assert!(text.contains("!Sp 204"), "{text}");
+        assert!(text.contains("!So 301"), "{text}");
+        assert!(text.contains("D 200"), "{text}");
+        assert!(text.contains("N 403"), "{text}");
+        assert!(!text.contains("!D") && !text.contains("!N"), "{text}");
+        // The `S!` cell is still the warning role.
+        let (x, y) = screen.find("S! 200").expect("the cell");
+        assert_eq!(
+            screen.style_at(x, y).expect("a cell").fg,
+            Role::Warning.style().fg
+        );
+    }
+}
+
+#[test]
 fn a_cell_from_an_older_compare_names_its_own_reference() {
     // bn-2p5n: the row's reference is alice (the newest compare), bob's
     // cell is from a compare against carol.
@@ -1461,4 +1562,55 @@ fn the_view_keys_collide_with_nothing_and_help_lists_them_and_the_cli_only_compa
         "{}",
         enter.help
     );
+}
+
+#[test]
+fn the_footer_follows_the_active_panel_at_both_sizes() {
+    // bn-3s58: Sessions, Matrix and Macros each show their own keys.
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    let footer = |sim: &mut Simulator<App>, size: (u16, u16)| {
+        let screen = sim.screen(size.0, size.1);
+        screen.row(size.1 - 1)
+    };
+    // Sessions panel.
+    let small = footer(&mut sim, SMALL);
+    assert!(small.contains("Enter details"), "{small}");
+    assert!(
+        !small.contains("←→") && !small.contains("BackTab"),
+        "{small}"
+    );
+    let large = footer(&mut sim, LARGE);
+    for key in ["check", "use", "resume"] {
+        assert!(large.contains(key), "{large}");
+    }
+    for key in ["surprising", "run"] {
+        assert!(!large.contains(key), "{large}");
+    }
+    // Matrix.
+    key(&mut sim, KeyCode::Tab);
+    let small = footer(&mut sim, SMALL);
+    assert!(
+        small.contains("Enter diff") && small.contains("↑↓←→ move"),
+        "{small}"
+    );
+    let large = footer(&mut sim, LARGE);
+    for key in ["surprising", "compare", "diff"] {
+        assert!(large.contains(key), "{large}");
+    }
+    for key in ["check", "use", "resume", " run"] {
+        assert!(!large.contains(key), "{large}");
+    }
+    // Macros.
+    key(&mut sim, KeyCode::Tab);
+    let small = footer(&mut sim, SMALL);
+    assert!(small.contains("Enter steps"), "{small}");
+    let large = footer(&mut sim, LARGE);
+    for key in ["run", "steps"] {
+        assert!(large.contains(key), "{large}");
+    }
+    for key in ["surprising", "check", "resume", "compare"] {
+        assert!(!large.contains(key), "{large}");
+    }
 }

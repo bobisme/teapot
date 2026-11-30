@@ -59,6 +59,7 @@ mod tests {
         FooterKey {
             chord: chord.to_owned(),
             hint,
+            action: "test",
         }
     }
 

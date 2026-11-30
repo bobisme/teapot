@@ -11,10 +11,10 @@
 
  Detail
  #1 lead.idor on /api/orders/{id}
- lead.idor · open · weight 8 · rank 9.0 · untested
+ lead.idor · open · weight 8 · rank 9.0 · untested · source lua
  GET shop.test:443/api/orders/{id}
  point: id (scalar)
- seen 2 times · first 2026-11-21T10:00:00Z · last 2026-11-22T10:00:00Z · source…
+ seen 2 times · first 2026-11-21T10:00:00Z · last 2026-11-22T10:00:00Z
 
  Follow-up (Enter puts it on the : line)
    teapot scan start 41

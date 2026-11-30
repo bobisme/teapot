@@ -119,3 +119,16 @@ impl View {
         }
     }
 }
+
+/// An RFC 3339 timestamp cut to whole seconds, for a pane that must fit 80
+/// columns (bn-34qq). Text that does not parse is returned as it came; the
+/// structured value the CLI hands out is never changed.
+#[must_use]
+pub(crate) fn short_time(timestamp: &str) -> String {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    OffsetDateTime::parse(timestamp, &Rfc3339)
+        .ok()
+        .and_then(|at| at.replace_nanosecond(0).ok())
+        .and_then(|at| at.format(&Rfc3339).ok())
+        .unwrap_or_else(|| timestamp.to_owned())
+}

@@ -1299,7 +1299,7 @@ fn the_sitemap_and_sessions_keys_are_in_help_and_in_the_footer() {
             SESSIONS,
             &["Tab panel", "? help"][..],
             &[
-                "Enter open",
+                "Enter details",
                 "c check",
                 "u use",
                 "R resume",

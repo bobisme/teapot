@@ -710,6 +710,20 @@ pub fn send_call_as(flow: u64, text: &str, choice: &SessionChoice) -> Call {
     Call::new("flows.replay", args)
 }
 
+/// How the editor says where a send's session came from (bn-3px6): the
+/// engine's `flag` is the choice made here with Ctrl+t, `default` the
+/// project default the editor started from.
+const fn session_origin_words(
+    source: teapot_api::commands::sessions::SessionSource,
+) -> &'static str {
+    use teapot_api::commands::sessions::SessionSource;
+    match source {
+        SessionSource::Flag => "chosen with Ctrl+t",
+        SessionSource::Default => "project default",
+        SessionSource::None => "no session",
+    }
+}
+
 /// What the editor's send goes as (bn-31vi): the `--session` of the send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionChoice {
@@ -932,9 +946,9 @@ impl Session {
                 self.banner.push((
                     Role::Muted,
                     format!(
-                        "session: {} (source: {})",
+                        "session: {} ({})",
                         replayed.session.name.as_deref().unwrap_or("none"),
-                        replayed.session.source.as_str()
+                        session_origin_words(replayed.session.source)
                     ),
                 ));
                 if let Some(withheld) = &replayed.withheld

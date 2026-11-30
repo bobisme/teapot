@@ -799,7 +799,17 @@ impl SessionsView {
                     .status
                     .map_or_else(|| cell.mark.clone(), |s| format!("{} {s}", cell.mark));
                 let out = GridCell::new(text, state_role(&cell.state));
-                if cell.surprising {
+                // bn-8j9s: one surprise marker per cell. The `S!` mark is
+                // already the marker; the grid's own `!` would double it
+                // (`!S! 200`), so that cell is only drawn in the warning
+                // role.
+                if cell.surprising
+                    && cell
+                        .mark
+                        .contains(crate::render_backend::grid::SURPRISE_MARK)
+                {
+                    GridCell::new(out.text, Role::Warning)
+                } else if cell.surprising {
                     out.surprising()
                 } else {
                     out

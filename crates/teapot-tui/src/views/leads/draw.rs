@@ -127,12 +127,13 @@ fn detail_lines(d: &LeadDetail, width: usize) -> Vec<DLine> {
         DLine::new(format!("#{} {}", d.id, d.title), Role::Header),
         DLine::new(
             format!(
-                "{} · {} · weight {} · rank {:.1} · {}",
+                "{} · {} · weight {} · rank {:.1} · {} · source {}",
                 d.rule,
                 d.state,
                 d.weight,
                 d.rank,
-                if d.tested { "tested" } else { "untested" }
+                if d.tested { "tested" } else { "untested" },
+                d.source
             ),
             weight_role(d.weight),
         ),
@@ -157,17 +158,17 @@ fn detail_lines(d: &LeadDetail, width: usize) -> Vec<DLine> {
         ),
         Role::Text,
     ));
+    // One line: the pane at 80x24 has no room for another (bn-34qq).
     lines.push(DLine::new(
         format!(
-            "seen {} · first {} · last {} · source {}",
+            "seen {} · first {} · last {}",
             plural(
                 usize::try_from(d.seen).unwrap_or(usize::MAX),
                 "time",
                 "times"
             ),
-            d.first_seen,
-            d.last_seen,
-            d.source
+            crate::views::short_time(&d.first_seen),
+            crate::views::short_time(&d.last_seen),
         ),
         Role::Muted,
     ));

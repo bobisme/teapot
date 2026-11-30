@@ -521,7 +521,7 @@ fn the_result_names_the_session_its_source_and_what_was_withheld() {
     sim.key(Key::ctrl('s'));
     let screen = sim.screen(LARGE.0, LARGE.1);
     let text = screen.text();
-    assert!(text.contains("session: alice (source: default)"), "{text}");
+    assert!(text.contains("session: alice (project default)"), "{text}");
     assert!(
         text.contains("kept off (session-origin): Authorization, X-Api-Key"),
         "{text}"
@@ -540,7 +540,11 @@ fn the_result_names_the_session_its_source_and_what_was_withheld() {
     );
     sim.key(Key::ctrl('s'));
     let text = sim.screen(LARGE.0, LARGE.1).text();
-    assert!(text.contains("session: anon (source: flag)"), "{text}");
+    assert!(
+        text.contains("session: anon (chosen with Ctrl+t)"),
+        "{text}"
+    );
+    assert!(!text.contains("source:"), "{text}");
     assert!(!text.contains("kept off"), "{text}");
 }
 

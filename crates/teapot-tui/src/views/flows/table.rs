@@ -369,7 +369,7 @@ impl FlowTable {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            list: VirtualList::new(),
+            list: VirtualList::new().beside_divider(),
             sort: Sort::Arrival,
             order: Vec::new(),
             first: 0,
@@ -424,7 +424,7 @@ impl FlowTable {
     /// A copy of this table synced to `store`, for drawing a stale table.
     fn synced_copy(&self, store: &ViewStore) -> Self {
         let mut copy = Self {
-            list: VirtualList::new(),
+            list: VirtualList::new().beside_divider(),
             sort: self.sort,
             order: self.order.clone(),
             first: self.first,
@@ -536,7 +536,7 @@ impl FlowTable {
             self.order = order;
         }
         // Positions mean nothing any more; the selection is found again.
-        self.list = VirtualList::new();
+        self.list = VirtualList::new().beside_divider();
     }
 
     /// Sorts the new rows `seqs` and merges them into the order, from the
