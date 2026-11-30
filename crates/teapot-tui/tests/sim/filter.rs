@@ -353,6 +353,27 @@ fn both_minus_and_not_negate() {
 }
 
 #[test]
+fn ctrl_u_clears_the_filter_and_other_views_hide_the_filter_line() {
+    let mut r = rig(hosts(), 100);
+    r.sim.key(Key::char('f'));
+    r.sim.type_text("host:other.test");
+    r.sim.key(key(KeyCode::Enter));
+    assert_eq!(ids(&r.sim), [4]);
+    r.sim.key(Key::char('2'));
+    let screen = r.sim.screen(SMALL.0, SMALL.1);
+    assert!(
+        !screen.contains("filter: host:other.test"),
+        "{}",
+        screen.text()
+    );
+    r.sim.key(Key::char('1'));
+    r.sim.key(Key::char('f'));
+    r.sim.key(Key::ctrl('u'));
+    assert_eq!(r.sim.model().filter().text(), "");
+    assert_eq!(ids(&r.sim).len(), 5);
+}
+
+#[test]
 fn escape_puts_back_the_filter_from_before_and_up_recalls_history() {
     let mut r = rig(hosts(), 100);
     r.sim.key(Key::char('f'));

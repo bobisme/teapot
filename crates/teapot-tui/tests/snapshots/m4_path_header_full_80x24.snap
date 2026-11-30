@@ -1,16 +1,16 @@
  teapot shop  proxy :8080  session: alice (paused)  rec: checkout
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Proto Host       Path         St│Request Response Timing Notes
-            50       shop.test  /           200│#64 GET https://shop.test/api/pr
-            51       shop.test  /login      200│GET /api/profile HTTP/1.1
-            57       shop.test  /api/orders 200│Host: shop.test
-            58       shop.test  /api/orders 200│Cookie: (redacted)
-            59       shop.test  /api/orders 200│
-            60       shop.test  /api/orders 401│body: json · 2 bytes · applicati
-            61       shop.test  /api/invoic 200│on/json
-            62       shop.test  /api/invoic 200│
-            63       shop.test  /api/invoic 403│
-            64       shop.test  /api/profil 200│
+     # Proto Host           Path             St│Request Response Timing Notes
+    50       shop.test      /               200│#64 GET https://shop.test/api/pr
+    51       shop.test      /login          200│GET /api/profile HTTP/1.1
+    57       shop.test      /api/orders/100 200│Host: shop.test
+    58       shop.test      /api/orders/100 200│Cookie: (redacted)
+    59       shop.test      /api/orders/100 200│
+    60       shop.test      /api/orders/100 401│body: json · 2 bytes · applicati
+    61       shop.test      /api/invoices/1 200│on/json
+    62       shop.test      /api/invoices/1 200│
+    63       shop.test      /api/invoices/1 403│
+    64       shop.test      /api/profile    200│
                                                │
                                                │
                                                │

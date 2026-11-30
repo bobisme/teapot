@@ -33,7 +33,7 @@ proptest! {
         let bare = bare(&text);
         for c in bare.chars() {
             prop_assert!(
-                !"`*_[]()<>|~&:@$!^".contains(c) && !c.is_control(),
+                !"`*_[]<>|~&@$!^".contains(c) && !c.is_control(),
                 "{c:?} left bare in {text:?} from {raw:?}"
             );
         }
@@ -49,7 +49,7 @@ proptest! {
             let bare = bare(line);
             prop_assert!(!matches!(line.chars().next(), Some('#' | '+' | '-' | '=' | '>')), "{line:?}");
             for c in bare.chars() {
-                prop_assert!(!"`*_[]()<>|~&:@$!^".contains(c), "{c:?} in {line:?}");
+                prop_assert!(!"`*_[]<>|~&@$!^".contains(c), "{c:?} in {line:?}");
             }
         }
         prop_assert!(!block.contains("\n\n\n"));
@@ -128,7 +128,7 @@ fn the_structure_writer_lays_out_one_item_per_line() {
 fn markdown_names_the_hostile_cases() {
     assert_eq!(markdown::text("a\nb\t c"), "a b c");
     assert_eq!(markdown::text("<b>&"), "&lt;b&gt;&amp;");
-    assert_eq!(markdown::text("[x](http://y)"), "\\[x\\]\\(http\\://y\\)");
+    assert_eq!(markdown::text("[x](http://y)"), "\\[x\\](http\\://y)");
     assert_eq!(markdown::text("# h"), "\\# h");
     assert_eq!(markdown::text("1. a"), "1\\. a");
     assert_eq!(markdown::text("12) a"), "12\\) a");
@@ -136,6 +136,14 @@ fn markdown_names_the_hostile_cases() {
     assert_eq!(
         markdown::text("a\u{202e}b\u{200b}c\u{1b}d"),
         "a\u{fffd}b\u{fffd}c\u{fffd}d"
+    );
+    assert_eq!(
+        markdown::text("Header: value (missing)"),
+        "Header: value (missing)"
+    );
+    assert_eq!(
+        markdown::text("https://example.test"),
+        r"https\://example.test"
     );
     assert_eq!(markdown::code("a`b"), "``a`b``");
     assert_eq!(markdown::code("`a`"), "`` `a` ``");

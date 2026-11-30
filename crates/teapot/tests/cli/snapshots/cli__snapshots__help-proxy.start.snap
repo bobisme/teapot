@@ -11,7 +11,7 @@ Options:
   -d, --detach              Start the engine in the background and return once it answers on its
                             control socket.
       --insecure            Let a failed upstream certificate verification through for every
-                            host. The failure is still recorded on the flow.
+                            host. When verification evidence is recorded, flows show reports an override.
       --keep-host           In reverse mode, send the client's `Host` to the target instead of
                             the target's own (virtual-host testing); the name is still checked
                             against the pass. Only with a reverse mode.

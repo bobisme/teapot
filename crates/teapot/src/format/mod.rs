@@ -125,6 +125,72 @@ pub fn write_result(
     }
 }
 
+/// A concise terminal view of status. The ordinary text and JSON renderings
+/// remain available for the full record.
+#[must_use]
+pub fn status_summary(command: &str, env: &Envelope) -> Option<Envelope> {
+    let fields: &[(&str, &str)] = match command {
+        "proxy.status" => &[
+            ("running", "/running"),
+            ("project", "/project"),
+            ("listener", "/engine/listener"),
+            ("pid", "/engine/pid"),
+            ("mode", "/engine/mode"),
+            ("enforced", "/engine/enforced"),
+            ("policy locked", "/engine/policy_locked"),
+            ("capture", "/health/capture/state"),
+            ("pass", "/health/gate/state"),
+            ("flows completed", "/health/counters/flows/completed"),
+            ("paused messages", "/health/paused_ws_messages"),
+            ("active jobs", "/health/pending/active_jobs"),
+            ("capture warning", "/health/capture/warning"),
+            ("health unavailable", "/health/unavailable"),
+        ],
+        "scan.status" => &[
+            ("job", "/job"),
+            ("state", "/state"),
+            ("stage", "/stage"),
+            ("reason", "/reason"),
+            ("requests sent", "/sent"),
+            ("requests refused", "/refused_total"),
+            ("request errors", "/errors"),
+            ("endpoints finished", "/progress/endpoints_done"),
+            ("endpoints planned", "/plan/endpoints"),
+            ("work recorded", "/progress/work_ran"),
+            ("probe requests recorded", "/probe/requests"),
+            ("findings recorded", "/findings/reported"),
+        ],
+        _ => return None,
+    };
+    let value: serde_json::Map<String, Value> = fields
+        .iter()
+        .filter_map(|(label, path)| {
+            env.value
+                .pointer(path)
+                .filter(|value| !value.is_null() && !value.is_array() && !value.is_object())
+                .map(|value| ((*label).to_owned(), value.clone()))
+        })
+        .collect();
+    if value.is_empty() {
+        return None;
+    }
+    let mut summary = Envelope {
+        key: env.key.clone(),
+        value: Value::Object(value),
+        advice: env.advice.clone(),
+        exit: env.exit,
+    };
+    if command == "scan.status" && env.value.get("state").and_then(Value::as_str) == Some("running")
+    {
+        summary.advice.push(teapot_api::registry::Advice::new(
+            teapot_api::registry::AdviceLevel::Info,
+            "endpoint-counters",
+            "Requests sent is a live total. Work and probe counts are recorded as endpoints finish.",
+        ));
+    }
+    Some(summary)
+}
+
 /// Writes the result of a command that makes a document (`flows export`'s
 /// `content`, bn-30v): the document alone on `out`, as a file would hold
 /// it, and the advice on `err`, so `> file` keeps only the document. To a
@@ -292,6 +358,25 @@ mod tests {
             rows_field: None,
             facts: false,
         }
+    }
+
+    #[test]
+    fn status_summary_explains_the_difference_between_live_and_recorded_counts() {
+        let env = Envelope {
+            key: Cow::Borrowed("scan"),
+            value: json!({
+                "job": 4, "state": "running", "sent": 42, "plan": {"endpoints": 2},
+                "progress": {"endpoints_done": 0, "work_ran": 0}, "probe": {"requests": 0},
+            }),
+            advice: Vec::new(),
+            exit: Exit::Success,
+        };
+        let summary = status_summary("scan.status", &env).expect("summary");
+        assert_eq!(summary.value["requests sent"], 42);
+        assert_eq!(summary.value["work recorded"], 0);
+        assert!(summary.value.get("plan").is_none());
+        assert!(summary.advice[0].message.contains("as endpoints finish"));
+        assert!(env.value["plan"].is_object());
     }
 
     #[test]

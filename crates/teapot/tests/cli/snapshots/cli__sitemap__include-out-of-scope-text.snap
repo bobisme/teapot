@@ -21,5 +21,5 @@ https://ads.test      -       -      -         -        -         -        -    
 http://new.test:8080  -       -      -         -        -         -        -        unknown
   /health             GET     1      200=1     proxy    -         0        0        unknown
 https://shop.test     -       -      -         -        -         -        -        in
-Note: 31 more nodes are not shown: `--limit` 6 bounds the rows of the reply, host, directory and fold rows included  teapot sitemap show --include-out-of-scope --limit 34 --project <project>
+Note: 31 more nodes are not shown: `--limit` 6 bounds the rows of the reply, host, directory and fold rows included  Try: teapot sitemap show --include-out-of-scope --limit 34 --project <project>
 Next: teapot flows list shape:s1-00000000000000000000000000000006 --project <project>

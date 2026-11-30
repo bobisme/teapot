@@ -2,8 +2,7 @@
 //!
 //! The palette lists every command of the registry (the catalog the `:`
 //! line parses against, so a command added to the registry appears here with
-//! no TUI change) and every UI action of the action table that is built
-//! (the keys' actions: help, filter, the log view...). Typing ranks them
+//! no TUI change) and user-facing key actions in the current view. Typing ranks them
 //! fuzzily; Enter on:
 //!
 //! - a **command** opens the `:` line with its words typed (`flows list `),
@@ -19,8 +18,7 @@ use std::sync::Arc;
 use teapot_api::registry::argv::Catalog;
 
 use super::command_line::Request;
-use crate::app::actions::{self, ActionDef, ActionId, Target};
-use crate::app::keymap::Keymap;
+use crate::app::actions::{self, ActionId, Target};
 use crate::app::{App, Msg};
 use crate::render_backend::palette::{Palette, PaletteChoice, PaletteItem};
 use crate::render_backend::{Cmd, Event, Handled, Modal, Rect, Surface};
@@ -37,14 +35,9 @@ pub const COMMAND: &str = "cmd:";
 /// The id prefix of a UI action's entry.
 pub const ACTION: &str = "ui:";
 
-/// Actions the palette leaves out: itself.
-const HIDDEN: &[ActionId] = &["palette.open", crate::overlays::tour::progress::REFRESHED];
-
-/// The palette's entries: every command of `catalog`, then the actions of
-/// `keymap`'s table that are built, with their keys (as `keymap` binds them)
-/// in the description.
+/// The palette's entries for the current view and project.
 #[must_use]
-pub fn items(catalog: &Catalog, keymap: &Keymap) -> Vec<PaletteItem> {
+pub fn items(catalog: &Catalog, app: &App) -> Vec<PaletteItem> {
     let mut out: Vec<PaletteItem> = catalog
         .public()
         .map(|c| PaletteItem {
@@ -55,9 +48,10 @@ pub fn items(catalog: &Catalog, keymap: &Keymap) -> Vec<PaletteItem> {
             category: if c.is_dynamic() { "script" } else { "cmd" }.to_owned(),
         })
         .collect();
-    let keys = keymap.help(&every_context(keymap.table()));
+    let keymap = app.keymap();
+    let keys = keymap.help(&[app.shell().context()]);
     for def in keymap.table() {
-        if HIDDEN.contains(&def.id) || matches!(def.target, Target::Pending(_)) {
+        if def.id == "palette.open" || matches!(def.target, Target::Pending(_)) {
             continue;
         }
         let chords: Vec<&str> = keys
@@ -65,6 +59,10 @@ pub fn items(catalog: &Catalog, keymap: &Keymap) -> Vec<PaletteItem> {
             .filter(|k| k.action == def.id)
             .map(|k| k.chord.as_str())
             .collect();
+        let tour = def.id == crate::overlays::tour::OPEN;
+        if (tour && !app.tour().enabled()) || (!tour && chords.is_empty()) {
+            continue;
+        }
         out.push(PaletteItem {
             id: format!("{ACTION}{}", def.id),
             title: def.help.to_owned(),
@@ -75,26 +73,11 @@ pub fn items(catalog: &Catalog, keymap: &Keymap) -> Vec<PaletteItem> {
     out
 }
 
-fn every_context(table: &[ActionDef]) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = table
-        .iter()
-        .flat_map(|d| d.keys.iter().map(|(context, _)| *context))
-        .filter(|c| !c.is_empty())
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
 /// `Ctrl-P`: opens the palette.
 pub fn open(app: &mut App) -> Cmd<Msg> {
     // bn-1904: the built-in commands plus the script commands the engine lists.
     let catalog = app.catalog();
-    let mut entries = items(&catalog, app.keymap());
-    if !app.tour().enabled() {
-        entries.retain(|item| item.id != format!("{ACTION}{}", crate::overlays::tour::OPEN));
-    }
-    let palette = Palette::new("Commands", entries, ROWS);
+    let palette = Palette::new("Commands", items(&catalog, app), ROWS);
     // The overlay needs the table to map ids back; the keymap is the app's.
     let actions: Vec<ActionId> = app.keymap().table().iter().map(|d| d.id).collect();
     app.open(PaletteOverlay {

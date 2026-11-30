@@ -172,6 +172,25 @@ fn step_rows(mac: &Macro, runs: &[MacroOutcome], findings: &[Finding]) -> Vec<Ve
         .collect()
 }
 
+fn verify_load_error(mac: &Macro, error: CommandError) -> CommandError {
+    if error.reason() != "macro-foreign-secret" {
+        return error;
+    }
+    let mut sessions = mac
+        .secret_references()
+        .into_iter()
+        .map(|(session, _)| session);
+    if let Some(session) = sessions.next()
+        && sessions.all(|other| other == session)
+    {
+        return error.with_fix(format!(
+            "teapot macros verify {} --session {session} --dry-run",
+            mac.name
+        ));
+    }
+    error.with_fix(format!("teapot macros show {}", mac.name))
+}
+
 /// `--dry-run`: the load checks, the steps, the two runs' units; nothing
 /// is sent.
 fn dry_run(
@@ -185,7 +204,7 @@ fn dry_run(
         ctx.sessions.sessions(),
         &StoreSecrets(ctx.project.clone()),
     )
-    .map_err(|f| f.error)?;
+    .map_err(|f| verify_load_error(mac, f.error))?;
     let mut out = base(mac, &session.used);
     out.dry_run = true;
     "planned".clone_into(&mut out.outcome);
@@ -312,7 +331,8 @@ async fn verify(
     let session = chosen.reference.clone();
     let secrets = StoreSecrets(ctx.project.clone());
     // The load checks before the job: a refused macro starts no job.
-    check(&mac, session.as_ref(), ctx.sessions.sessions(), &secrets).map_err(|f| f.error)?;
+    check(&mac, session.as_ref(), ctx.sessions.sessions(), &secrets)
+        .map_err(|f| verify_load_error(&mac, f.error))?;
     let cx = Cx::current().ok_or_else(|| {
         CommandError::system(reason::INTERNAL, "macros verify has no runtime context")
     })?;

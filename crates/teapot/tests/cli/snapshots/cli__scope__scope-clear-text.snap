@@ -4,6 +4,6 @@ expression: "text(&root, &[\"scope\", \"clear\"], 0)"
 ---
 entry                          flows  path    status   subdomains
 https://app.example.test:8443  -      /api/*  removed  false
-Note: to put https://app.example.test:8443 path /api/* back  teapot scope add https://app.example.test:8443 --path '/api/*'
+Note: to put https://app.example.test:8443 path /api/* back  Try: teapot scope add https://app.example.test:8443 --path '/api/*'
 Warn: the scope is empty now, so teapot refuses all traffic it originates
 Next: teapot scope add <host>

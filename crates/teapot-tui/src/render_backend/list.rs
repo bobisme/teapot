@@ -193,6 +193,28 @@ impl VirtualList {
         }
     }
 
+    /// Rows visible after keeping the selection on screen.
+    pub(crate) fn visible_rows(
+        &self,
+        area: Rect,
+        len: usize,
+        selected: Option<usize>,
+    ) -> std::ops::Range<usize> {
+        let fits = usize::from(area.height);
+        if fits == 0 {
+            return 0..0;
+        }
+        let mut offset = self.offset.get().min(len.saturating_sub(fits));
+        if let Some(sel) = selected.filter(|&s| s < len) {
+            if sel < offset {
+                offset = sel;
+            } else if sel >= offset + fits {
+                offset = sel + 1 - fits;
+            }
+        }
+        offset..len.min(offset + fits)
+    }
+
     /// Draws rows `offset..` of a `len`-row list in `area`. `row(i, selected)`
     /// builds row `i`; it is called only for the rows that fit. Records the
     /// region `pane` (the whole area, for the wheel) and then `row_target`
@@ -213,18 +235,10 @@ impl VirtualList {
             return;
         }
         surface.record_hit(area, pane, 0);
-        let fits = usize::from(area.height);
-        let mut offset = self.offset.get().min(len.saturating_sub(fits));
-        if let Some(sel) = selected.filter(|&s| s < len) {
-            if sel < offset {
-                offset = sel;
-            } else if sel >= offset + fits {
-                offset = sel + 1 - fits;
-            }
-        }
+        let rows = self.visible_rows(area, len, selected);
+        let offset = rows.start;
         self.offset.set(offset);
-        let end = len.min(offset + fits);
-        let window: Vec<ListRow<'a>> = (offset..end).map(|i| row(i, selected == Some(i))).collect();
+        let window: Vec<ListRow<'a>> = rows.clone().map(|i| row(i, selected == Some(i))).collect();
         self.built.set(window.len());
         let content = Rect::new(area.x, area.y, Self::content_width(area, len), area.height);
         let list = VirtualizedList::new(&window)
@@ -235,12 +249,12 @@ impl VirtualList {
             surface.frame(),
             &mut VirtualizedListState::new(),
         );
-        for (i, y) in (offset..end).zip(content.y..) {
+        for (i, y) in rows.zip(content.y..) {
             surface.record_hit(Rect::new(content.x, y, content.width, 1), row_target, i);
         }
         if content.width < area.width {
             let bar = Rect::new(content.right(), area.y, 1, area.height);
-            let mut state = ScrollbarState::new(len, offset, fits);
+            let mut state = ScrollbarState::new(len, offset, usize::from(area.height));
             ftui_widgets::StatefulWidget::render(
                 &Scrollbar::new(ScrollbarOrientation::VerticalRight),
                 bar.to_ftui(),

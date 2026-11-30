@@ -199,7 +199,7 @@ pub struct CrawlStartArgs {
     #[serde(default)]
     pub max_time: Option<u64>,
     /// Browser mode: most actions (clicks, fills, submits) across all pages
-    /// (default [`DEFAULT_MAX_ACTIONS`]).
+    /// (default 1000).
     #[serde(default)]
     pub max_actions: Option<u64>,
     /// Links followed from a seed (default `[crawl] max-depth`).

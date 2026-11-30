@@ -2,8 +2,8 @@
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
  1 host, 4 endpoints · the map is up to date
 Site map ▸ keys here                                         Method   Flows Blk/Ref Status     │ 1 flow of POST /graphql
-▾ https://evil\x1b[2J\x07\u{202e}.test (4)                                                     │             # Method  Proto Host           Path              St
-  ▾ /a\x1b]0;title\x07\x0a (1)                                                                 │             7 GET           evil�[2J��.tes /graphql�[2J�    200
+▾ https://evil\x1b[2J\x07\u{202e}.test (4)                                                     │     # Method  Proto Host           Path              St    Size
+  ▾ /a\x1b]0;title\x07\x0a (1)                                                                 │     7 GET           evil�[2J��.tes /graphql�[2J�    200   1.2kb
       /a\x1b]0;title\x07\x0a/b\u{202e}gnp.exe                GET          1         200        │
     /graphql (operation Op\x1b[31m\x0arm -rf\u{202e}\u{2066… POST         1         200        │
   ▾ /xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx~       GET          1         200        │

@@ -1,9 +1,9 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Proto Host       Path         St│Request Response Timing Notes
-             1 h1    example.te /page       200│#3 h2 GET https://example.test/h
-             2 ws    example.te /socket     200│started    2026-11-20T10:00:00Z
-             3 h2    example.te /h2/�[2J�en 200│duration   not finished
+     # Proto Host           Path             St│Request Response Timing Notes
+     1 h1    example.test   /page           200│#3 h2 GET https://example.test/h
+     2 ws    example.test   /socket         200│started    2026-11-20T10:00:00Z
+     3 h2    example.test   /h2/�[2J�end    200│duration   not finished
                                                │state      complete
                                                │origin     proxy
                                                │version    HTTP/2

@@ -1320,7 +1320,7 @@ fn x_opens_the_command_line_with_findings_export_and_the_palette_lists_it() {
     assert_eq!(sim.model().overlays().top(), Some("command"));
     assert!(sim.screen(SMALL.0, SMALL.1).contains("findings export"));
     key(&mut sim, KeyCode::Esc);
-    let items = palette::items(command_line::catalog(), sim.model().keymap());
+    let items = palette::items(command_line::catalog(), sim.model());
     assert!(
         items.iter().any(|i| i.id == "cmd:findings.export"),
         "the palette lists findings export"

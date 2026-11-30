@@ -18,7 +18,7 @@ Options:
       --headed                    Show browser windows, including a contained challenge solve during an
                                   HTTP crawl.
       --max-actions <N>           Browser mode: most actions (clicks, fills, submits) across all pages
-                                  (default [`DEFAULT_MAX_ACTIONS`]).
+                                  (default 1000).
       --max-pages <N>             Most requests the crawl queues in all (default `[crawl] max-pages`).
       --max-requests <N>          Most requests the crawl sends (default `[jobs] max-requests`).
       --max-time <SECS>           Most seconds the crawl runs (default `[jobs] max-time-secs`).

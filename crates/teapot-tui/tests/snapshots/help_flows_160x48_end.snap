@@ -1,9 +1,7 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Method  Proto Host              Path                   St    Size Type      Time│ Request   Response   Timing   Notes
+     # Method  Proto Host                 Path                        St    Size Type      Time│ Request   Response   Timing   Notes
                                                                                                │No flow selected
-                                                                                               │
-                                                                                               │
                                                                                                │
                                                                                                │
                                                                                                │
@@ -28,15 +26,17 @@
                                       │ teapot stop               halt every job and send                                │
                                       │ teapot guide              all walkthroughs                                       │
                                       │                                                                                  │
+                                      │ Flow markers                                                                     │
+                                      │ * marked, ● in scope, ◇ suggested scope, ◆ open lead, ‖ paused                   │
+                                      │                                                                                  │
+                                      │ Ctrl+U clears the open flow filter.                                              │
+                                      │                                                                                  │
                                       │ Terminals                                                                        │
                                       │ Under tmux, screen, zellij and the WezTerm mux synchronized output is            │
                                       │ off, so some tearing is expected.                                                │
                                       │                                                                                  │
                                       │ Esc closes                                                                       │
                                       └──────────────────────────────────────────────────────────────────────────────────┘
-                                                                                               │
-                                                                                               │
-                                                                                               │
                                                                                                │
                                                                                                │
                                                                                                │

@@ -37,7 +37,7 @@ use std::sync::Arc;
 use teapot_api::commands::macros_record::{
     MAX_FROM, MAX_RECORD_FLOWS, MacroRecorded, MacrosCreate, MacrosCreateArgs, MacrosRecord,
     MacrosRecordArgs, MacrosStop, MacrosStopArgs, RECORD_TIME_LIMIT_SECS, RecordedStep,
-    RecordingView,
+    RecordingView, ValueNote,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::correlate::MAX_BODY as RESPONSE_BODY_MAX;
@@ -711,13 +711,32 @@ fn result_of(
     }
 }
 
-/// bn-wg0a: whether a value note's written reference is the session's own
-/// (`{{session.cookie.sid}}`): read from what the file has, not re-derived.
-fn from_session(reference: Option<&str>) -> bool {
+/// Passwords stored as secrets and values read from the running session
+/// have a source. Rotating values kept as secrets may still need a rule.
+fn supplied_by_reference(note: &ValueNote) -> bool {
     use teapot_core::macros::template::{Reference, Template};
-    reference
+    use teapot_core::session::login::{Role, leaf_name, role_of};
+    use teapot_core::shape::Location;
+
+    note.reference
+        .as_deref()
         .and_then(|r| Template::parse(r).ok())
-        .is_some_and(|t| t.has_references() && t.references().all(Reference::from_session))
+        .is_some_and(|t| {
+            if !t.has_references() {
+                return false;
+            }
+            if t.references().all(Reference::from_session) {
+                return true;
+            }
+            let name = if note.location == "json" {
+                leaf_name(Location::Json, &note.name)
+            } else {
+                note.name.clone()
+            };
+            role_of(&name) == Role::Password
+                && t.references()
+                    .all(|r| matches!(r, Reference::Secret { .. }))
+        })
 }
 
 /// Builds the macro from `candidates` and, unless a dry run, writes it.
@@ -801,7 +820,7 @@ async fn make(
     let unexplained: Vec<(&str, &str)> = view
         .unexplained
         .iter()
-        .filter(|n| !from_session(n.reference.as_deref()))
+        .filter(|n| !supplied_by_reference(n))
         .map(|n| (n.location.as_str(), n.name.as_str()))
         .collect();
     if let Some(advice) =

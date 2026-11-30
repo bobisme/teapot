@@ -1,10 +1,5 @@
  teapot  proxy ?  intercept -
  ┌Help────────────────────────────────────────────────────────────────────────┐
- │ f       Filter the flow list                                               │
- │                                                                            │
- │ Everywhere                                                                 │
- │ q       Quit teapot                                                        │
- │ Ctrl+x  Stop every job and send teapot started                             │
  │ ?       Show the keys that work here                                       │
  │                                                                            │
  │ The same from a shell or an agent                                          │
@@ -15,6 +10,11 @@
  │ teapot guide inspect      the walkthrough for reading traffic              │
  │ teapot stop               halt every job and send                          │
  │ teapot guide              all walkthroughs                                 │
+ │                                                                            │
+ │ Flow markers                                                               │
+ │ * marked, ● in scope, ◇ suggested scope, ◆ open lead, ‖ paused             │
+ │                                                                            │
+ │ Ctrl+U clears the open flow filter.                                        │
  │                                                                            │
  │ Terminals                                                                  │
  │ Under tmux, screen, zellij and the WezTerm mux synchronized output is      │

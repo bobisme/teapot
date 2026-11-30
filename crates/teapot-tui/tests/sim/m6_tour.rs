@@ -149,6 +149,17 @@ fn tour_at_both_terminal_sizes() {
 }
 
 #[test]
+fn interactive_demo_address_is_visible_in_the_tour() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = "http://127.0.0.1:43210/app/demo";
+    let app = App::new(LogBuffer::default())
+        .with_demo_url(Some(url.into()))
+        .with_tour(dir.path().join("tour.json"));
+    let mut sim = Simulator::new(app);
+    assert!(small(&mut sim).contains(&format!("Practice app: {url}")));
+}
+
+#[test]
 fn tour_is_not_open_in_an_ordinary_project() {
     let mut sim = Simulator::new(App::new(LogBuffer::default()));
     sim.key(Key::char('t'));

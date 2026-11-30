@@ -228,6 +228,10 @@ impl Shell {
         &self.toasts
     }
 
+    pub(crate) fn pause_notices(&mut self, clear: bool, messages: &[String]) {
+        self.toasts.pause_notices(clear, messages);
+    }
+
     /// Shows a toast.
     pub fn toast(&mut self, level: Level, text: &str) {
         self.toasts.push(level, text);

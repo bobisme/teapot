@@ -971,10 +971,17 @@ fn macro_runs_report_the_session_as_every_sender_does() {
             "{value:#}"
         );
         let fix = value["error"]["fix"].as_str().expect("fix");
-        assert!(
-            fix.starts_with("teapot macros run checkout --session alice"),
-            "{value:#}"
-        );
+        let expected = if verb == "verify" {
+            "teapot macros verify checkout --session alice --dry-run"
+        } else {
+            "teapot macros run checkout --session alice"
+        };
+        assert!(fix.starts_with(expected), "{value:#}");
+        if verb == "verify" {
+            let words = split_command_line(fix.split(" --project ").next().unwrap_or(fix));
+            let refs: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
+            assert_eq!(code(&w.run(&refs)), 0, "{fix}");
+        }
         let next = value["advice"][0]["command"].as_str().expect("next");
         assert!(next.starts_with("teapot macros show checkout"), "{value:#}");
         let words = split_command_line(next.split(" --project ").next().unwrap_or(next));
@@ -1190,6 +1197,10 @@ const PRINTED_TEMPLATES: &[(&str, &str)] = &[
     ("teapot macros run {}", "teapot/tests/cli/macros_run.rs"),
     (
         "teapot macros run {} --session {}",
+        "teapot/tests/cli/m4_surface.rs",
+    ),
+    (
+        "teapot macros verify {} --session {} --dry-run",
         "teapot/tests/cli/m4_surface.rs",
     ),
     ("teapot macros show {}", "teapot/tests/cli/m4_surface.rs"),

@@ -112,7 +112,7 @@ pub struct ProxyStartArgs {
     #[serde(default)]
     pub allow_eval: bool,
     /// Let a failed upstream certificate verification through for every
-    /// host. The failure is still recorded on the flow.
+    /// host. When verification evidence is recorded, flows show reports an override.
     #[serde(default)]
     pub insecure: bool,
     /// The listener mode instead of `[proxy] mode`: `regular`,
@@ -353,7 +353,8 @@ impl Command for ProxyStatusCommand {
         "proxy",
     )
     .about(
-        "Shows the engine running for the project (instance, starter, listener, control socket, \
+        "Shows a short summary at a terminal. Use --json or --format text for the full record. \
+         Shows the engine running for the project (instance, starter, listener, control socket, \
          whether it is enforced and its policy locked) and its health. `engine.socks5` \
          is the SOCKS5 URL when the main listener serves it and null otherwise. Health includes connections, flows \
          by outcome, upstream and TLS counters, capture state and the store writer's queue \

@@ -33,7 +33,7 @@ use super::{Approval, EXPORT_VERSION, ExportError, Exported, SCHEMA_NAME, Source
 
 /// Characters that start Markdown or HTML or make a link or an emphasis
 /// anywhere in a line.
-const ESCAPED: &str = "\\`*_[]()<>|~&:@$!^";
+const ESCAPED: &str = "\\`*_[]<>|~&@$!^";
 
 /// Characters that make a line a heading, a list item, a quote or a setext
 /// underline when they start it.
@@ -99,7 +99,10 @@ fn line(raw: &str) -> String {
             out.push_str("&gt;");
         } else if c == '&' {
             out.push_str("&amp;");
-        } else if ESCAPED.contains(c) || (i == 0 && LINE_START.contains(c)) {
+        } else if ESCAPED.contains(c)
+            || (i == 0 && LINE_START.contains(c))
+            || (c == ':' && url_scheme_before(raw.as_bytes(), i))
+        {
             out.push('\\');
             out.push(c);
         } else if c == '.'
@@ -124,6 +127,16 @@ fn line(raw: &str) -> String {
         previous = [previous[1], previous[2], c];
     }
     out
+}
+
+fn url_scheme_before(raw: &[u8], colon: usize) -> bool {
+    [b"http".as_slice(), b"https", b"ftp", b"mailto"]
+        .iter()
+        .any(|scheme| {
+            colon
+                .checked_sub(scheme.len())
+                .is_some_and(|start| raw[start..colon].eq_ignore_ascii_case(scheme))
+        })
 }
 
 /// `raw` as an inline code span: one line, hidden characters as U+FFFD, the

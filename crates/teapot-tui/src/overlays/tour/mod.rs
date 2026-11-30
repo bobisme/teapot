@@ -57,6 +57,9 @@ impl Modal<Msg> for Tour {
             .zip(self.0.completed())
             .map(|(label, done)| format!("[{}] {label}", if done { "x" } else { " " }))
             .collect();
+        if let Some(url) = self.0.demo_url() {
+            rows.insert(0, format!("Practice app: {url}"));
+        }
         rows.push("Esc or t: close; Ctrl-P then tour: reopen".to_owned());
         let lines: Vec<Line<'_>> = rows
             .iter()

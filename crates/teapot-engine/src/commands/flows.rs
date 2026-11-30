@@ -83,7 +83,7 @@ use teapot_core::filter::fields::REFUSED_PREFIX;
 use teapot_core::filter::{Filter, ParseError};
 use teapot_core::flow::{
     Annotations, Body, BodyRef, Completeness, ConnectionFacts, Flow, FlowId, FlowState, Headers,
-    Origin, Provenance, Request, Response, Timing, WireBytes,
+    Origin, Provenance, Request, Response, Timing, Verification, WireBytes,
 };
 use teapot_core::scope::Scope;
 use teapot_core::sniff;
@@ -1419,6 +1419,20 @@ fn same_body(received: Option<&Body>, sent: &Body) -> bool {
 /// again a flow whose outcome is unknown (bn-32pm).
 fn changed_advice(flow: &Flow, detail: &FlowDetail, id: FlowId, advice: &mut Vec<Advice>) {
     advice.extend(not_sent_again(detail));
+    if let Some(tls) = &flow.connection.server_tls
+        && let Verification::Failed {
+            reason,
+            overridden: true,
+        } = &tls.verification
+    {
+        advice.push(Advice::new(
+            AdviceLevel::Warn,
+            "upstream-tls-verification-overridden",
+            format!(
+                "flow {id}: upstream certificate verification failed and was overridden ({reason})"
+            ),
+        ));
+    }
     match detail.response_representation {
         ResponseRepresentation::ParsedRebuilt => advice.push(Advice::new(
             AdviceLevel::Warn,

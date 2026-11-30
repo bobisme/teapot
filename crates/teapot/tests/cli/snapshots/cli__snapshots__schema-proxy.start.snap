@@ -28,7 +28,7 @@ expression: pretty(schema)
           },
           "insecure": {
             "default": false,
-            "description": "Let a failed upstream certificate verification through for every\nhost. The failure is still recorded on the flow.",
+            "description": "Let a failed upstream certificate verification through for every\nhost. When verification evidence is recorded, flows show reports an override.",
             "type": "boolean"
           },
           "keep_host": {

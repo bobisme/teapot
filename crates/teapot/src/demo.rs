@@ -258,6 +258,7 @@ pub fn run(
             pass: None,
             enforce: Some(false),
             tour: true,
+            demo_url: Some(url),
         };
         let code = crate::tui::run(&tui_args, &env.vars, stderr, style);
         if code == Exit::Success.code() {

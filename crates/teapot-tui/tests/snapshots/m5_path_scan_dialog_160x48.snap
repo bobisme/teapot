@@ -1,9 +1,9 @@
  teapot shop  proxy :8080  intercept -  jobs: 1  3 findings
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Method  Proto Host              Path                   St    Size Type      Time│ Request   Response   Timing   Notes
-            40 GET           shop.test         /search               200      2b json       8ms│#42 GET https://shop.test/search → 200 · 8 ms
-            41 GET           shop.test         /search               200      2b json       8ms│Not loaded: flows.show answered something else: missing field `i
-            42 GET           shop.test         /search               200      2b json       8ms│
+     # Method  Proto Host                 Path                        St    Size Type      Time│ Request   Response   Timing   Notes
+    40 GET           shop.test            /search                    200      2b json       8ms│#42 GET https://shop.test/search → 200 · 8 ms
+    41 GET           shop.test            /search                    200      2b json       8ms│Not loaded: flows.show answered something else: missing field `i
+    42 GET           shop.test            /search                    200      2b json       8ms│
                                                                                                │
                                                                                                │
                                                                                                │

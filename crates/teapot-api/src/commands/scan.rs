@@ -762,7 +762,8 @@ impl Command for ScanStatus {
          estimate, the endpoints and how far each got, the probe stage's counts (silent points \
          skipped), requests sent and refused by reason, blocked hosts, units, the points skipped for \
          their method and the command that includes them, and the findings it reported by severity. \
-         While the scan runs the numbers are live; after, they are the job's stored result. It reads \
+         The request total is live. Work and probe counts are recorded as endpoints finish. \
+         At a terminal this shows a summary; use --json or --format text for the full record. It reads \
          the job's row and the scan's counters only, never the flows, so it is cheap to call often. \
          Works with or without a running engine (without one, a scan left running is shown as \
          interrupted).",

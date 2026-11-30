@@ -320,25 +320,21 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<ProjectEntry>>, CommandError>
     if current.exists() {
         entries.push(entry(&current, true));
     }
-    let known = dirs::data_dir(&process_env())
-        .map(|d| d.join("projects"))
-        .ok()
-        .and_then(|d| fs::read_dir(d).ok());
-    if let Some(read) = known {
-        let mut names: Vec<PathBuf> = read
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.symlink_metadata().is_ok_and(|m| m.is_dir())
-                    && p.join(STORE_DIR)
-                        .symlink_metadata()
-                        .is_ok_and(|m| m.is_dir())
-            })
-            .collect();
-        names.sort();
+    if let Ok(data) = dirs::data_dir(&process_env()) {
+        let projects = project_children(&data.join("projects"));
+        let demos = project_children(&data).filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("demo-"))
+                .is_some_and(|suffix| suffix.parse::<u64>().is_ok())
+                && super::demo::is_demo(&ProjectDir::new(path.clone()))
+        });
+        let mut names: Vec<_> = projects.chain(demos).collect();
+        names.sort_unstable();
+        let mut seen = std::collections::HashSet::from([current_path]);
         for path in names.into_iter().take(LIST_MAX) {
             let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if canonical != current_path {
+            if seen.insert(canonical) {
                 entries.push(entry(&ProjectDir::new(path), false));
             }
         }
@@ -350,6 +346,21 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<ProjectEntry>>, CommandError>
     } else {
         reply.next("teapot projects show")
     })
+}
+
+fn project_children(parent: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && path
+                    .join(STORE_DIR)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir())
+        })
 }
 
 // ---- show ---------------------------------------------------------------------

@@ -332,6 +332,11 @@ fn a_paused_flow_is_a_toast_and_the_header_count_and_i_lists_it() {
         text.contains("Paused #2 POST /v1/orders: i opens the queue"),
         "{text}"
     );
+    assert!(fake.take(2).is_some());
+    sim.send(Msg::Action(intercept::POLL));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(text.contains("intercept on, 1 held"), "{text}");
+    assert!(!text.contains("Paused #2 POST"), "{text}");
 }
 
 #[test]

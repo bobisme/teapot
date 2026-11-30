@@ -573,6 +573,7 @@ fn polled(
     websocket: Option<Vec<PausedWsRow>>,
 ) {
     let mut toasts = Vec::new();
+    let mut clear_notices = false;
     let mut paused_flows: Option<BTreeSet<u64>> = None;
     let header = {
         let mut s = app.intercept.borrow_mut();
@@ -596,6 +597,7 @@ fn polled(
             Ok(queue) => {
                 let held = s.queue.get(s.cursor).map(|r| r.id);
                 let ids: BTreeSet<u64> = queue.iter().map(|r| r.id).collect();
+                clear_notices = s.known.as_ref().is_some_and(|known| !known.is_subset(&ids));
                 let fresh: Vec<&PausedRow> = queue
                     .iter()
                     .filter(|r| s.known.as_ref().is_some_and(|k| !k.contains(&r.id)))
@@ -642,9 +644,7 @@ fn polled(
     if let Some(paused) = paused_flows {
         app.bridge.feed().settle_paused(&paused);
     }
-    for text in toasts {
-        app.toast(Level::Info, &text);
-    }
+    app.pause_notices(clear_notices, &toasts);
 }
 
 // ---- the queue overlay ---------------------------------------------------------

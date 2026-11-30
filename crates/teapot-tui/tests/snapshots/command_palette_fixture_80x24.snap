@@ -1,13 +1,13 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Proto Host       Path         St│Request Response Timing Notes
+     # Proto Host           Path             St│Request Response Timing Notes
                                                │No flow selected
                 ╭────────────────── Commands ──────────────────╮
                 │>zebra quokka                                 │
                 │> [key] Zebra quokka: mark the flow  Z        │
                 │  [key] Zebra quokka: sort the flows  z       │
-                │  [key] Zebra quokka: an action with no key   │
                 ╰──────────────────────────────────────────────╯
+                                               │
                                                │
                                                │
                                                │

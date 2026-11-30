@@ -1,11 +1,11 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Method  Proto Host              Path                   St    Size Type      Time│ Request   Response   Timing   Notes
-             1 GET           api.example.test  /items/1              200                       │#5 GET ?://api.example.test/items/5 → 200
-             2 GET           cdn.example.test  /items/2              200                       │Not loaded: this fake answers flows.list only
-             3 GET           example.test      /items/3              200                       │
-             4 GET           other.test        /items/4              200                       │
-             5 GET           api.example.test  /items/5              200                       │
+     # Method  Proto Host                 Path                        St    Size Type      Time│ Request   Response   Timing   Notes
+     1 GET           api.example.test     /items/1                   200                       │#5 GET ?://api.example.test/items/5 → 200
+     2 GET           cdn.example.test     /items/2                   200                       │Not loaded: this fake answers flows.list only
+     3 GET           example.test         /items/3                   200                       │
+     4 GET           other.test           /items/4                   200                       │
+     5 GET           api.example.test     /items/5                   200                       │
                                                                                                │
                                                                                                │
                                                                                                │

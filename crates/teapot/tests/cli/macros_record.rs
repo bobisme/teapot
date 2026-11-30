@@ -803,6 +803,12 @@ fn credentials_of_a_recording_reach_no_file_output_error_or_audit_row() {
     let (dry, out) = world.json(&["macros", "stop", "--session", "alice", "--dry-run"], 0);
     printed.push_str(&out);
     assert_eq!(dry["recorded"]["written"], false, "{dry:#}");
+    assert!(
+        advice_of(&dry, "unexplained-values")
+            .and_then(|a| a["message"].as_str())
+            .is_none_or(|message| !message.contains("password")),
+        "{dry:#}"
+    );
     assert!(!world.project().join(".teapot/macros/login.toml").exists());
 
     let out = world.run(&["macros", "stop", "--session", "alice"]);

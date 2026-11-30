@@ -425,6 +425,7 @@ fn run(
     };
     let mut style = parsed.globals.style(env);
     let info = parsed.info;
+    let summarize_status = style.format == format::Format::Pretty && style.fields.is_empty();
     apply_spec(&mut style, info.spec());
     // bn-1nb: then `--client`, the TUI whose selection `@sel` is.
     if let Err(e) = tui::apply_globals(&mut parsed, &catalog) {
@@ -485,6 +486,14 @@ fn run(
             envelope.exit
         }
         Ok(envelope) => {
+            let envelope = if summarize_status
+                && let Some(summary) = format::status_summary(info.name(), &envelope)
+            {
+                style.fields.clear();
+                summary
+            } else {
+                envelope
+            };
             let document = info
                 .spec()
                 .document

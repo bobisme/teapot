@@ -23,6 +23,7 @@ const POLL_EVERY: Duration = Duration::from_secs(2);
 struct State {
     enabled: bool,
     file: Option<PathBuf>,
+    demo_url: Option<String>,
     done: [bool; 6],
     polling: bool,
     elapsed: Option<Duration>,
@@ -52,6 +53,10 @@ impl TourHandle {
         self.lock().done
     }
 
+    pub(super) fn demo_url(&self) -> Option<String> {
+        self.lock().demo_url.clone()
+    }
+
     /// Sets the refresh period, for simulator tests.
     pub fn set_poll_every(&self, every: Duration) {
         self.lock().every = Some(every);
@@ -59,6 +64,13 @@ impl TourHandle {
 }
 
 impl App {
+    /// Supplies the demo app address to the open tour.
+    #[must_use]
+    pub fn with_demo_url(self, url: Option<String>) -> Self {
+        self.tour.lock().demo_url = url;
+        self
+    }
+
     /// Access the project's tour progress.
     #[must_use]
     pub const fn tour(&self) -> &TourHandle {

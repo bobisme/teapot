@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use teapot_core::flow::{
     Annotations, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
-    Origin, Provenance, Request, RequestLine, Response, ResponseRepresentation, Scheme, StatusLine,
-    Timing, WireBytes,
+    Origin, Provenance, Request, RequestLine, Response, ResponseRepresentation, Scheme, ServerTls,
+    StatusLine, Timing, TlsFacts, Verification, WireBytes,
 };
 use teapot_store::blob::BlobConfig;
 use teapot_store::project::ProjectDir;
@@ -476,6 +476,35 @@ fn show_prints_the_head_as_sent_and_a_note_when_teapot_changed_it() {
             .as_str()
             .is_some_and(|h| h.contains("x-added")),
         "{v}"
+    );
+}
+
+#[test]
+fn show_warns_when_upstream_verification_was_overridden() {
+    let mut flow = full_flow(spec("/hello"));
+    flow.connection.server_tls = Some(ServerTls {
+        facts: TlsFacts {
+            version: "TLSv1_3".into(),
+            cipher: "test cipher".into(),
+            sni: None,
+            alpn: None,
+        },
+        chain: Vec::new(),
+        verification: Verification::Failed {
+            reason: "UnknownIssuer".into(),
+            overridden: true,
+        },
+    });
+    let (_tmp, root) = store_flows(&[flow]);
+    let shown = json(&run(&root, &["flows", "show", "1", "--json"]));
+    assert!(
+        shown["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .any(|item| {
+                item["type"] == "upstream-tls-verification-overridden" && item["level"] == "warn"
+            })
     );
 }
 

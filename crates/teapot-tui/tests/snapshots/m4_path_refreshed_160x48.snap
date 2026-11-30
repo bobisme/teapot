@@ -43,6 +43,6 @@ GET /api/profile                         R       D 200   N 401
 alice on GET /api/orders/{id} https://shop.test: the reference session of this endpoint
 no diff (Enter says why) · seen in: alice
 Sp public · So seen only as · S! check · D different · N denied · B blocked · K skipped · R reference · . untested · ! surprising
- filter: shape:s1-00000000000000000000000000000002                                                                                                      4 shown
+
  authz compare job 12 ended: the matrix is read again
  q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help

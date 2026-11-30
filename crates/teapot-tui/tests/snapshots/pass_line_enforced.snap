@@ -1,7 +1,7 @@
  teapot shop  proxy :8080  intercept -
  pass example-2026-11 (enforced)  7 h left  412 of 500 requests left
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Proto Host       Path         St│Request Response Timing Notes
+     # Proto Host           Path             St│Request Response Timing Notes
                                                │No flow selected
                                                │
                                                │

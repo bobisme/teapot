@@ -129,8 +129,39 @@ fn print_url_answers_through_the_proxy_has_exact_scope_and_stops_cleanly() {
     let direct = request(origin.0, &format!("/{}", origin.1), origin.0);
     assert!(direct.starts_with("HTTP/1.1 200"), "{direct}");
     assert!(direct.contains("teapot practice app"));
+    assert!(!direct.contains("Inspect a planted issue"));
     let proxied = request(proxy, url, origin.0);
     assert!(proxied.starts_with("HTTP/1.1 200"), "{proxied}");
+
+    let regular = tmp.path().join("data/teapot/projects/regular");
+    let regular = regular.to_str().expect("regular path");
+    let init = run_cli(&["projects", "init", regular]);
+    assert_eq!(code(&init), 0, "{}", stderr(&init));
+    let listed = run_cli(&["projects", "list", "--project", project, "--json"]);
+    assert_eq!(code(&listed), 0, "{}", stderr(&listed));
+    let listed: Value = serde_json::from_str(stdout(&listed).trim()).expect("project list");
+    let entries = listed["projects"].as_array().expect("entries");
+    assert_eq!(entries.len(), 2, "{listed}");
+    assert!(
+        entries
+            .iter()
+            .any(|row| row["path"] == project && row["current"] == true)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|row| row["path"] == regular && row["current"] == false)
+    );
+    let outside = run_cli(&["projects", "list", "--json"]);
+    assert_eq!(code(&outside), 0, "{}", stderr(&outside));
+    let outside: Value = serde_json::from_str(stdout(&outside).trim()).expect("project list");
+    assert!(
+        outside["projects"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|row| row["path"] == project && row["current"] == false)
+    );
 
     let scope = run(
         tmp.path(),

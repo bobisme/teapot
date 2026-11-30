@@ -47,7 +47,7 @@ fn the_palette_lists_every_registry_command_and_the_built_actions() {
         .map(|describe| describe().expect("describes itself").name().to_owned())
         .collect();
     let sim = Simulator::new(App::new(LogBuffer::default()));
-    let items = palette::items(command_line::catalog(), sim.model().keymap());
+    let items = palette::items(command_line::catalog(), sim.model());
     let listed: BTreeSet<String> = items
         .iter()
         .filter_map(|i| i.id.strip_prefix(palette::COMMAND).map(str::to_owned))
@@ -72,6 +72,7 @@ fn the_palette_lists_every_registry_command_and_the_built_actions() {
         "{ui:?}"
     );
     assert!(!ui.contains(&"palette.open"), "not itself");
+    assert!(!items.iter().any(|i| i.title.starts_with("Take in the ")));
     assert!(ui.contains(&"intercept.open"), "built by bn-317");
 }
 
@@ -135,7 +136,7 @@ fn snapshot_of_the_palette() {
         Simulator::new(App::new(LogBuffer::default()).with_keymap(Keymap::defaults(FIXTURE)));
     sim.key(Key::ctrl('p'));
     // A query only the fixture's actions match: no registry command has
-    // these words, so the rows are the three this test defines.
+    // these words, so only the two actions with keys appear.
     sim.type_text("zebra quokka");
     let screen = small(&mut sim);
     assert!(!screen.contains("[cmd]"), "{}", screen.text());
@@ -145,7 +146,7 @@ fn snapshot_of_the_palette() {
         screen.text()
     );
     assert!(
-        screen.contains("Zebra quokka: an action with no key"),
+        !screen.contains("Zebra quokka: an action with no key"),
         "{}",
         screen.text()
     );

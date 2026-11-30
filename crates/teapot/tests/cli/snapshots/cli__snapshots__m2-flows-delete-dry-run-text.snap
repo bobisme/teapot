@@ -11,4 +11,4 @@ dry_run        true
 files_removed  0
 flows          1
 truncated      false
-Note: 1 flow(s) would be deleted; nothing was  teapot flows delete 1 --yes --project <root>/p
+Note: 1 flow(s) would be deleted; nothing was  Try: teapot flows delete 1 --yes --project <root>/p

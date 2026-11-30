@@ -2,8 +2,8 @@
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
  1 host, 4 endpoints · the map is up to date
 Site map ▸ keys here     Method   Flows Blk/Ref│ 1 flow of POST /graphql
-▾ https://evil\x1b[2J\x…                       │             # Host Path      St
-  ▾ /a\x1b]0;title\x07\…                       │             7 evil /graphql 200
+▾ https://evil\x1b[2J\x…                       │     # Host     Path          St
+  ▾ /a\x1b]0;title\x07\…                       │     7 evil�[2J /graphql�[2J 200
       /a\x1b]0;title\x0… GET          1        │
     /graphql (operation… POST         1        │
   ▾ /xxxxxxxxxxxxxxxxxx… GET          1        │

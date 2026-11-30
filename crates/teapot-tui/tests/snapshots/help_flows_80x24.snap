@@ -18,7 +18,7 @@
  │ teapot stop               halt every job and send                          │
  │ teapot guide              all walkthroughs                                 │
  │                                                                            │
- │ Terminals                                                                  │
+ │ Flow markers                                                               │
  │ ▼ more below  j/k PgUp/PgDn scroll  Esc closes                             │
  └────────────────────────────────────────────────────────────────────────────┘
  q quit  Ctrl+x stop  ? help  r replay  f filter

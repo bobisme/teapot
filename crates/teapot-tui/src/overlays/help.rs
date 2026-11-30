@@ -211,6 +211,15 @@ impl Help {
             }
         }
         rows.push(HelpRow::Blank);
+        if contexts.contains(&actions::FLOWS) {
+            rows.push(HelpRow::Title("Flow markers".into()));
+            rows.push(HelpRow::Text(
+                "* marked, ● in scope, ◇ suggested scope, ◆ open lead, ‖ paused".into(),
+            ));
+            rows.push(HelpRow::Blank);
+            rows.push(HelpRow::Text("Ctrl+U clears the open flow filter.".into()));
+            rows.push(HelpRow::Blank);
+        }
         rows.push(HelpRow::Title("Terminals".into()));
         rows.extend(wrap(TERMINAL_NOTE, WRAP_AT).into_iter().map(HelpRow::Text));
         Self {

@@ -93,6 +93,8 @@ pub struct TuiArgs {
     pub enforce: Option<bool>,
     /// Explicitly enable the project tour.
     pub tour: bool,
+    /// The local app address supplied by the demo launcher.
+    pub demo_url: Option<String>,
 }
 
 /// The TUI's arguments when `args` names no command: `--project`, `--pass`,
@@ -509,6 +511,7 @@ fn run_inner(
             dir.store()
                 .join(teapot_tui::overlays::tour::progress::FILE_NAME),
         );
+        app = app.with_demo_url(args.demo_url.clone());
     }
     app = if reached.owned {
         // The engine is ours: quitting asks what to do with it (bn-1cq).
@@ -726,6 +729,7 @@ mod tests {
                 pass: Some("x.toml".into()),
                 enforce: Some(true),
                 tour: false,
+                demo_url: None,
             })
         );
         for not in [

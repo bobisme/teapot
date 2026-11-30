@@ -1,5 +1,6 @@
 ---
 source: crates/teapot/tests/cli/findings_export.rs
+assertion_line: 1188
 expression: md
 ---
 <!-- teapot.findings-export 1 -->
@@ -56,7 +57,7 @@ Remediation:
 
 Escape the value before it is written into the page.
 
-### 3. &lt;script&gt;alert\(1\)&lt;/script&gt; &amp; &lt;img src=x onerror=alert\(2\)&gt;
+### 3. &lt;script&gt;alert(1)&lt;/script&gt; &amp; &lt;img src=x onerror=alert(2)&gt;
 
 - Check: `xss.reflected` (fingerprint `f1-02f8c2df9d705b4b8df37e1d79e36e79`)
 - Severity: high, confidence: firm, state: open
@@ -65,13 +66,13 @@ Escape the value before it is written into the page.
 - Seen: 1 time(s), first 2026-11-22T10:02:00Z, last 2026-11-22T10:02:00Z
 - Reproduction: none
 
-&lt;script&gt;alert\(1\)&lt;/script&gt; &amp; &lt;img src=x onerror=alert\(2\)&gt;
+&lt;script&gt;alert(1)&lt;/script&gt; &amp; &lt;img src=x onerror=alert(2)&gt;
 
 Remediation:
 
 Escape the value before it is written into the page.
 
-### 4. \[click\]\(http\://evil.example/steal\) \!\[img\]\(http\://evil.example/p.png\)
+### 4. \[click\](http\://evil.example/steal) \!\[img\](http\://evil.example/p.png)
 
 - Check: `xss.reflected` (fingerprint `f1-7195447c581fce427a3162ef56f3380d`)
 - Severity: high, confidence: firm, state: open
@@ -80,13 +81,13 @@ Escape the value before it is written into the page.
 - Seen: 1 time(s), first 2026-11-22T10:03:00Z, last 2026-11-22T10:03:00Z
 - Reproduction: none
 
-\[click\]\(http\://evil.example/steal\) \!\[img\]\(http\://evil.example/p.png\)
+\[click\](http\://evil.example/steal) \!\[img\](http\://evil.example/p.png)
 
 Remediation:
 
 Escape the value before it is written into the page.
 
-### 5. link \]\(http\://evil.example\) closes the bracket \[
+### 5. link \](http\://evil.example) closes the bracket \[
 
 - Check: `xss.reflected` (fingerprint `f1-34432936ae24ef6bc848774581917502`)
 - Severity: high, confidence: firm, state: open
@@ -95,7 +96,7 @@ Escape the value before it is written into the page.
 - Seen: 1 time(s), first 2026-11-22T10:04:00Z, last 2026-11-22T10:04:00Z
 - Reproduction: none
 
-link \]\(http\://evil.example\) closes the bracket \[
+link \](http\://evil.example) closes the bracket \[
 
 Remediation:
 

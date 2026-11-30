@@ -1095,7 +1095,7 @@ fn offline_the_list_says_no_rule_is_running_and_wait_answers_at_once() {
     assert!(
         text.contains("Next: teapot flows show 1")
             && text.contains(
-                "Warn: no engine is running, so no lead rule is running: the lead rules have not run on 1 flow; they run when an engine starts  teapot proxy start"
+                "Warn: no engine is running, so no lead rule is running: the lead rules have not run on 1 flow; they run when an engine starts  Try: teapot proxy start"
             ),
         "{text}"
     );
@@ -1277,8 +1277,9 @@ fn with_an_engine_wait_returns_once_the_rules_ran_and_says_how_far_behind_they_w
     let text = stdout(&w.run(&["leads", "list", "--format", "text"]));
     assert!(
         text.contains("Next: teapot leads list --wait")
-            && text
-                .contains("Warn: lead rules are still running on 1 flow  teapot leads list --wait"),
+            && text.contains(
+                "Warn: lead rules are still running on 1 flow  Try: teapot leads list --wait"
+            ),
         "{text}"
     );
 

@@ -560,7 +560,7 @@ fn advice_line(out: &mut String, advice: &Advice, style: &Style) {
     let (on, off) = paint(style, color);
     let _ = write!(out, "{on}{label}:{off} {}", text(&advice.message, style));
     if let Some(command) = advice.command.as_deref().filter(|c| *c != advice.message) {
-        let _ = write!(out, "  {}", text(command, style));
+        let _ = write!(out, "  Try: {}", text(command, style));
     }
     out.push('\n');
 }
@@ -802,12 +802,12 @@ mod tests {
         let mut s = style(Format::Text);
         assert_eq!(
             envelope(&e, &s),
-            "Next: teapot a\nWarn: scope was guessed  teapot scope add x\n"
+            "Next: teapot a\nWarn: scope was guessed  Try: teapot scope add x\n"
         );
         s.quiet = true;
         assert_eq!(
             envelope(&e, &s),
-            "Warn: scope was guessed  teapot scope add x\n"
+            "Warn: scope was guessed  Try: teapot scope add x\n"
         );
     }
 

@@ -304,6 +304,10 @@ impl App {
         self.shell.toast(level, text);
     }
 
+    pub(crate) fn pause_notices(&mut self, clear: bool, messages: &[String]) {
+        self.shell.pause_notices(clear, messages);
+    }
+
     /// Shows a toast about a file: the text, then the path last (the path is
     /// the part shortened when the toast does not fit).
     pub fn toast_with_path(
@@ -745,7 +749,9 @@ impl Model for App {
         }
 
         // bn-13v: the filter line (the open bar draws itself as an overlay).
-        self.filter.draw(surface, areas.filter);
+        if self.shell.view() == crate::views::View::Flows {
+            self.filter.draw(surface, areas.filter);
+        }
 
         // M6 (notes/m6-layout.md): drawing in and over the existing views.
         // bn-2tug: Tour overlay and progress.

@@ -110,12 +110,12 @@ pub const TOPICS: &[Topic] = &[
                 "teapot authz matrix --project PROJECT",
             ),
             step(
-                "Capture a form to scan",
-                "teapot requests send GET 'ORIGIN/app/vuln/xss/html?page=1' --project PROJECT",
+                "Capture a request to the practice app home page",
+                "teapot requests send GET ORIGIN/app/demo --project PROJECT",
             ),
             step(
-                "Run a scan against that loopback URL and wait",
-                "teapot scan start 'ORIGIN/app/vuln/xss/html?page=1' --wait --yes --project PROJECT",
+                "Inspect the captured request and response",
+                "teapot flows show @last --project PROJECT",
             ),
             step(
                 "Capture a coupon request with a fresh id; remember it for the race command's example 1. The next step resets the practice app so the captured coupon is unused for the race",

@@ -46,5 +46,5 @@ https://shop.test                                                       -       
     /u18                                                                GET     1      200=1         proxy         -         0        0        in
     /u19                                                                GET     1      200=1         proxy         -         0        0        in
     ... and 5 more (teapot sitemap show shop.test --path /users --all)  -       -      -             -             -         -        -        -
-Note: 1 hosts (2 nodes) are judged out of scope and not shown; `--include-out-of-scope` shows them  teapot sitemap show --include-out-of-scope --project <project>
+Note: 1 hosts (2 nodes) are judged out of scope and not shown; `--include-out-of-scope` shows them  Try: teapot sitemap show --include-out-of-scope --project <project>
 Next: teapot flows list shape:s1-00000000000000000000000000000008 --project <project>

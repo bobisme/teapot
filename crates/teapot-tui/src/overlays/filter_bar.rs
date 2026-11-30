@@ -954,6 +954,12 @@ impl Modal<Msg> for FilterOverlay {
 
 impl FilterOverlay {
     fn key(&mut self, key: Key, event: &Event) -> Handled<Msg> {
+        if key == Key::ctrl('u') {
+            self.state.borrow_mut().input.set_value("");
+            let changed = self.changed();
+            self.popover = false;
+            return changed;
+        }
         let count = self.items().len();
         match key.code {
             KeyCode::Esc if self.popover && count > 0 => {

@@ -29,7 +29,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows one scan (the latest when no job id is given): its state and stage, the plan and its estimate, the endpoints and how far each got, the probe stage's counts (silent points skipped), requests sent and refused by reason, blocked hosts, units, the points skipped for their method and the command that includes them, and the findings it reported by severity. While the scan runs the numbers are live; after, they are the job's stored result. It reads the job's row and the scan's counters only, never the flows, so it is cheap to call often. Works with or without a running engine (without one, a scan left running is shown as interrupted).
+Shows one scan (the latest when no job id is given): its state and stage, the plan and its estimate, the endpoints and how far each got, the probe stage's counts (silent points skipped), requests sent and refused by reason, blocked hosts, units, the points skipped for their method and the command that includes them, and the findings it reported by severity. The request total is live. Work and probe counts are recorded as endpoints finish. At a terminal this shows a summary; use --json or --format text for the full record. It reads the job's row and the scan's counters only, never the flows, so it is cheap to call often. Works with or without a running engine (without one, a scan left running is shown as interrupted).
 
 Examples:
   # The latest scan

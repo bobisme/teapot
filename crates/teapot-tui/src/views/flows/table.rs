@@ -53,7 +53,7 @@ use teapot_api::commands::flows::{FlowRow, Order, SortBy, compare_rows};
 use crate::bridge::store::{Row, ViewStore};
 use crate::render_backend::list::{ListCell, ListRow, VirtualList, draw_row};
 use crate::render_backend::{
-    Constraint, Mouse, MouseButton, MouseKind, Rect, Role, Style, Surface, layout,
+    Constraint, Mouse, MouseButton, MouseKind, Rect, Role, Span, Style, Surface, layout,
 };
 
 /// Hit target of the table's whole area (the wheel works anywhere on it).
@@ -227,18 +227,6 @@ impl Column {
 /// Blank columns between two cells.
 const GAP: u16 = 1;
 
-/// Fixed widths; Host and Path share what is left.
-const FIXED: [(Column, u16); 8] = [
-    (Column::Marks, 3),
-    (Column::Id, 10),
-    (Column::Method, 7),
-    (Column::Proto, 5),
-    (Column::Status, 3),
-    (Column::Size, 7),
-    (Column::Type, 6),
-    (Column::Time, 7),
-];
-
 /// Columns given up, in this order, when Host and Path would get fewer than
 /// this many columns between them.
 const DROP_ORDER: [Column; 4] = [Column::Type, Column::Time, Column::Size, Column::Method];
@@ -247,8 +235,17 @@ const MIN_FLEX: u16 = 24;
 const MIN_PROTO_FLEX: u16 = 20;
 
 /// Column widths for a row `width` columns wide: the columns shown, in order.
-fn columns(width: u16) -> Vec<(Column, u16)> {
-    let mut fixed: Vec<(Column, u16)> = FIXED.to_vec();
+fn columns(width: u16, id_width: u16) -> Vec<(Column, u16)> {
+    let mut fixed = vec![
+        (Column::Marks, 3),
+        (Column::Id, id_width),
+        (Column::Method, 7),
+        (Column::Proto, 5),
+        (Column::Status, 3),
+        (Column::Size, 7),
+        (Column::Type, 6),
+        (Column::Time, 7),
+    ];
     let flex = |fixed: &[(Column, u16)]| {
         let used: u16 = fixed.iter().map(|(_, w)| *w).sum();
         // Every column, Host and Path included, is followed by a gap but the last.
@@ -292,6 +289,14 @@ fn columns(width: u16) -> Vec<(Column, u16)> {
             _ => width_of(c).map(|w| (c, w)),
         })
         .collect()
+}
+
+fn id_label(row: &FlowRow) -> String {
+    match (row.parent, row.origin.as_str()) {
+        (Some(parent), _) => format!("{}↻{parent}", row.id),
+        (None, "" | "proxy") => row.id.to_string(),
+        (None, origin) => format!("{}·{}", row.id, clean(origin)),
+    }
 }
 
 /// `text` with control characters and bidirectional overrides replaced, so
@@ -742,9 +747,18 @@ impl FlowTable {
             return;
         };
         let len = self.len();
-        let cols = columns(VirtualList::content_width(body, len));
-        self.draw_header(surface, head, &cols);
         let selected = self.selected_pos(store);
+        let width = VirtualList::content_width(body, len);
+        let id_width = self
+            .list
+            .visible_rows(body, len, selected)
+            .filter_map(|pos| self.seq_at(pos).and_then(|seq| store.get(seq)))
+            .map(|row| Span::raw(id_label(row)).width())
+            .max()
+            .unwrap_or(2)
+            .clamp(2, usize::from((width / 4).clamp(2, 20)));
+        let cols = columns(width, u16::try_from(id_width).unwrap_or(20));
+        self.draw_header(surface, head, &cols);
         self.list.draw(
             surface,
             body,
@@ -845,11 +859,7 @@ impl FlowTable {
                         (Cow::Owned(marks), Role::Accent)
                     }
                     Column::Id => (
-                        Cow::Owned(match (row.parent, row.origin.as_str()) {
-                            (Some(parent), _) => format!("{}↻{parent}", row.id),
-                            (None, "" | "proxy") => row.id.to_string(),
-                            (None, origin) => format!("{}·{}", row.id, clean(origin)),
-                        }),
+                        Cow::Owned(id_label(row)),
                         if row.parent.is_some() || !matches!(row.origin.as_str(), "" | "proxy") {
                             Role::Accent
                         } else {
@@ -1059,15 +1069,15 @@ mod tests {
     #[test]
     fn columns_fit_the_width_and_drop_the_least_useful_first() {
         for width in [20u16, 40, 46, 60, 80, 100, 160, 320] {
-            let cols = columns(width);
+            let cols = columns(width, 10);
             let used: u16 = cols.iter().map(|(_, w)| *w).sum::<u16>()
                 + GAP * u16::try_from(cols.len() - 1).unwrap_or(0);
             assert!(used <= width, "{width}: {used}");
             assert!(cols.iter().any(|(c, _)| *c == Column::Path));
         }
-        assert_eq!(columns(160).len(), 10);
-        assert!(columns(46).iter().any(|(c, _)| *c == Column::Proto));
-        assert!(!columns(60).iter().any(|(c, _)| *c == Column::Type));
+        assert_eq!(columns(160, 10).len(), 10);
+        assert!(columns(46, 10).iter().any(|(c, _)| *c == Column::Proto));
+        assert!(!columns(60, 10).iter().any(|(c, _)| *c == Column::Type));
     }
 
     #[test]

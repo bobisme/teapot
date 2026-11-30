@@ -1,6 +1,6 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Method  Proto Host              Path                   St    Size Type      Time│ Request   Response   Timing   Notes
+     # Method  Proto Host                 Path                        St    Size Type      Time│ Request   Response   Timing   Notes
                                                                                                │No flow selected
                                                                                                │
                                                                                                │

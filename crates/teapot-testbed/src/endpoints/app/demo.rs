@@ -25,7 +25,6 @@ const BODY: &[u8] = br#"<!doctype html>
 <ul>
 <li><a href="/app/">Browse the application</a></li>
 <li><a href="/app/login">Try the login</a></li>
-<li><a href="/app/vuln/xss/html?page=1">Inspect a planted issue</a></li>
 <li><a href="/app/race/coupon">Exercise the coupon race</a></li>
 </ul>
 </html>

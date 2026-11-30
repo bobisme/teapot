@@ -1,8 +1,8 @@
  teapot  proxy offline  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Method  Proto Host              Path                   St    Size Type      Time│ Request   Response   Timing   Notes
-             1 GET           app.test          /p/1                  200                       │#4 GET ?://app.test/p/4 → 200
-             4 GET           app.test          /p/4                  200                       │Not loaded: flows.list only
+     # Method  Proto Host                 Path                        St    Size Type      Time│ Request   Response   Timing   Notes
+     1 GET           app.test             /p/1                       200                       │#4 GET ?://app.test/p/4 → 200
+     4 GET           app.test             /p/4                       200                       │Not loaded: flows.list only
                                                                                                │
                                                                                                │
                                                                                                │

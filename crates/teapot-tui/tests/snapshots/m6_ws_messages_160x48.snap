@@ -1,7 +1,7 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Method  Proto Host              Path                   St    Size Type      Time│ Request   Response   Timing   Notes   Messages
-            42 GET     ws    echo.test         /ws                   101                       │#42 ws GET http://echo.test/ws → 101
+     # Method  Proto Host                 Path                        St    Size Type      Time│ Request   Response   Timing   Notes   Messages
+    42 GET     ws    echo.test            /ws                        101                       │#42 ws GET http://echo.test/ws → 101
                                                                                                │J/K move · Enter · I inject
                                                                                                │‖ #7 ← text 7 B paused
                                                                                                │#0 → text 20 B relayed hello\x1b[31m

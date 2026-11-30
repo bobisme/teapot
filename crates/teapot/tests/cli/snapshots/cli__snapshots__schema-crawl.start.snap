@@ -65,7 +65,7 @@ expression: pretty(schema)
           },
           "max_actions": {
             "default": null,
-            "description": "Browser mode: most actions (clicks, fills, submits) across all pages\n(default [`DEFAULT_MAX_ACTIONS`]).",
+            "description": "Browser mode: most actions (clicks, fills, submits) across all pages\n(default 1000).",
             "format": "uint64",
             "minimum": 0,
             "type": [

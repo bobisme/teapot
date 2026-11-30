@@ -2,11 +2,11 @@
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
  1 host, 5 endpoints · the map is up to date
 Site map ▸ keys here     Method   Flows Blk/Ref│ 4 flows of GET /api/orders/{id}
-▾ https://shop.test (5)                        │             # Host Path      St
-    /                    GET          1        │            57 shop /api/ord 200
-  ▾ /api (3)                                   │            58 shop /api/ord 200
-    ▸ /invoices (1)                            │            59 shop /api/ord 200
-    ▾ /orders (1)                              │            60 shop /api/ord 401
+▾ https://shop.test (5)                        │     # Host     Path          St
+    /                    GET          1        │    57 shop.tes /api/orders/ 200
+  ▾ /api (3)                                   │    58 shop.tes /api/orders/ 200
+    ▸ /invoices (1)                            │    59 shop.tes /api/orders/ 200
+    ▾ /orders (1)                              │    60 shop.tes /api/orders/ 401
         /api/orders/{id} GET          4        │
       /profile           GET          1        │
     /login               GET          1        │

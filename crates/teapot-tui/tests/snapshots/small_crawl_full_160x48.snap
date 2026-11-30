@@ -1,6 +1,6 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Method  Proto H┌ crawl start ─────────────────────────────────────────────────────────────────────────────────────┐es
+     # Method  Proto Host     ┌ crawl start ─────────────────────────────────────────────────────────────────────────────────────┐es
                               │ ok                                                                                               │
                               │ crawl job 7: running, http, as alice, 12 pages, 1 failed, 2 refused, 137 units                   │
                               │ crawl:                                                                                           │

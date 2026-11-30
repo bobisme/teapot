@@ -4,5 +4,5 @@ expression: "text(&root, &[\"rules\", \"remove\", \"2\"], 0)"
 ---
 change   n  name   kind   filter    status   summary
 removed  2  quiet  block  in:scope  running  answers 403; nothing is sent
-Note: to put the rule back  teapot rules add block - --name quiet
+Note: to put the rule back  Try: teapot rules add block - --name quiet
 Next: teapot rules list

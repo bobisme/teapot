@@ -112,9 +112,9 @@ impl Command for ProjectsList {
         "projects",
     )
     .about(
-        "Lists the project for the current directory (or --project) and every project \
-         under the user data directory (the default scratch project lives there). \
-         Projects elsewhere are found by their directory, not listed.",
+        "Lists the current project (or --project), projects in the user data directory's \
+         projects/ folder, and projects created there by teapot demo. To inspect any other \
+         project, use teapot projects show --project DIR.",
     )
     .examples(&[Example::new("Known projects", "teapot projects list")])
     .workflow(&[

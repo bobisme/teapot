@@ -1213,7 +1213,7 @@ fn hostile_titles_cannot_break_out_of_the_markdown() {
         }
         // What came from a title is a heading or a paragraph line (the
         // bullet lines, the table and the fixed words are the page's own):
-        // in those, Markdown's own characters are only ever escaped.
+        // in those, Markdown delimiters such as link brackets are escaped.
         let title_line = line.starts_with("### ")
             || !(line.is_empty()
                 || line.starts_with(['-', '|', '#', '<'])
@@ -1234,10 +1234,7 @@ fn hostile_titles_cannot_break_out_of_the_markdown() {
                 escaped = true;
             } else {
                 assert!(
-                    !matches!(
-                        c,
-                        '[' | ']' | '(' | ')' | '`' | '*' | '_' | '~' | '|' | ':' | '@'
-                    ),
+                    !matches!(c, '[' | ']' | '`' | '*' | '_' | '~' | '|' | '@'),
                     "unescaped {c:?} in {line}"
                 );
             }
@@ -1248,15 +1245,15 @@ fn hostile_titles_cannot_break_out_of_the_markdown() {
     assert_eq!(rows, 2 + 5, "header, rule and five severities");
     // The literal examples.
     assert!(
-        md.contains("&lt;script&gt;alert\\(1\\)&lt;/script&gt; &amp; "),
+        md.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; "),
         "{md}"
     );
     assert!(
-        md.contains("\\[click\\]\\(http\\://evil.example/steal\\) \\!\\[img\\]"),
+        md.contains("\\[click\\](http\\://evil.example/steal) \\!\\[img\\]"),
         "{md}"
     );
     assert!(
-        md.contains("link \\]\\(http\\://evil.example\\) closes the bracket \\["),
+        md.contains("link \\](http\\://evil.example) closes the bracket \\["),
         "{md}"
     );
     assert!(md.contains("\\# starts with a hash"), "{md}");

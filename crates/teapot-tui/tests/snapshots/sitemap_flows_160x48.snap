@@ -2,19 +2,19 @@
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
  2 hosts, 33 endpoints · 1 host out of scope hidden, 1 endpoint (o shows them) · the map is up to date
 Site map ▸ keys here                                         Method   Flows Blk/Ref Status     │ 12 flows of GET /api/orders/{id}
-▾ http://new.test:8080 (1)                                                                     │             # Method  Proto Host           Path              St
-    /health                                                  GET          1         200        │           101 GET           shop.test      /api/orders/101  200
-▾ https://shop.test (32)                                                                       │           102 GET           shop.test      /api/orders/102  200
-    /                                                        GET          1         200        │           103 GET           shop.test      /api/orders/103  200
-  ▾ /api (4)                                                                                   │           104 GET           shop.test      /api/orders/104  200
-      /cart                                                  GET          1         200        │           105 GET           shop.test      /api/orders/105  200
-    ▾ /orders                                                GET          1         200        │           106 GET           shop.test      /api/orders/106  200
-        /{id}                                                DELETE       1         200        │           107 GET           shop.test      /api/orders/107  200
-        /{id}                                                GET         12 1/2     200 404    │           108 GET           shop.test      /api/orders/108  200
-    /login                                                   GET          1         200        │           109 GET           shop.test      /api/orders/109  200
-    /login                                                   POST         1         200        │           110 GET           shop.test      /api/orders/110  200
-  ▸ /users (25)                                                                                │           111 GET           shop.test      /api/orders/111  200
-                                                                                               │           112 GET           shop.test      /api/orders/112  200
+▾ http://new.test:8080 (1)                                                                     │      # Method  Proto Host           Path             St    Size
+    /health                                                  GET          1         200        │    101 GET           shop.test      /api/orders/101 200   1.2kb
+▾ https://shop.test (32)                                                                       │    102 GET           shop.test      /api/orders/102 200   1.2kb
+    /                                                        GET          1         200        │    103 GET           shop.test      /api/orders/103 200   1.2kb
+  ▾ /api (4)                                                                                   │    104 GET           shop.test      /api/orders/104 200   1.2kb
+      /cart                                                  GET          1         200        │    105 GET           shop.test      /api/orders/105 200   1.2kb
+    ▾ /orders                                                GET          1         200        │    106 GET           shop.test      /api/orders/106 200   1.2kb
+        /{id}                                                DELETE       1         200        │    107 GET           shop.test      /api/orders/107 200   1.2kb
+        /{id}                                                GET         12 1/2     200 404    │    108 GET           shop.test      /api/orders/108 200   1.2kb
+    /login                                                   GET          1         200        │    109 GET           shop.test      /api/orders/109 200   1.2kb
+    /login                                                   POST         1         200        │    110 GET           shop.test      /api/orders/110 200   1.2kb
+  ▸ /users (25)                                                                                │    111 GET           shop.test      /api/orders/111 200   1.2kb
+                                                                                               │    112 GET           shop.test      /api/orders/112 200   1.2kb
                                                                                                │
                                                                                                │
                                                                                                │

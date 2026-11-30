@@ -67,6 +67,7 @@ pub struct Toast {
     pub path: Option<String>,
     /// Time left.
     pub remaining: Duration,
+    pause_notice: bool,
 }
 
 /// The toasts on screen, oldest first.
@@ -231,13 +232,24 @@ impl Toasts {
     /// Shows `text` and, after it, `path`: the reason comes first, and when
     /// the toast does not fit the path alone is shortened.
     pub fn push_with_path(&mut self, level: Level, text: &str, path: Option<&str>) {
+        self.push_entry(level, text, path, false);
+    }
+
+    pub(crate) fn pause_notices(&mut self, clear: bool, messages: &[String]) {
+        if clear {
+            self.items.retain(|toast| !toast.pause_notice);
+        }
+        for text in messages {
+            self.push_entry(Level::Info, text, None, true);
+        }
+    }
+
+    fn push_entry(&mut self, level: Level, text: &str, path: Option<&str>, pause_notice: bool) {
         let text = escape(text);
         let path = path.filter(|p| !p.is_empty()).map(escape);
-        if let Some(same) = self
-            .items
-            .iter_mut()
-            .find(|t| t.level == level && t.text == text && t.path == path)
-        {
+        if let Some(same) = self.items.iter_mut().find(|t| {
+            t.level == level && t.text == text && t.path == path && t.pause_notice == pause_notice
+        }) {
             same.remaining = level.lifetime();
             return;
         }
@@ -249,6 +261,7 @@ impl Toasts {
             text,
             path,
             remaining: level.lifetime(),
+            pause_notice,
         });
     }
 
