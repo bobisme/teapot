@@ -125,4 +125,6 @@ allow-wildcard-paths = true   # path dependencies between workspace crates
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# The owner's frankentui fork, pinned by rev in the root Cargo.toml
+# `[patch.crates-io]` (bn-f2qn): ftui-core 0.7.0 plus the probe fix.
+allow-git = ["https://github.com/bobisme/frankentui"]

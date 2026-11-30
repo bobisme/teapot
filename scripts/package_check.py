@@ -25,6 +25,11 @@ ASUPERSYNC_SUPPORT = {"asupersync-macros", "franken-decision", "franken-evidence
 ASUPERSYNC_RELEASE = (ASUPERSYNC, "0.6.2", "a5d23e8dd2c8d776bd02e2da8e38e6296600e84c")
 ASUPERSYNC_SUPPORT_RELEASE = (ASUPERSYNC, "0.6.0", "f9e5c17e45939818eeb025f7c6ab440ca7f7174e")
 FRANKENTUI_RELEASE = (FRANKENTUI, "0.7.0", "798efa0bb746601cea78b75ad8bc859f738a6456")
+# bn-f2qn: ftui-core comes from the owner's fork, tag v0.7.0 plus the one-function
+# probe fix, pinned by rev in the root Cargo.toml. A git checkout has no
+# .cargo_vcs_info.json, so the source string carries the revision.
+FRANKENTUI_FORK_CORE = ("git+https://github.com/bobisme/frankentui"
+                        "?rev=cd10b2a2983f3e6567b89c182257904a8710f2db#cd10b2a2983f3e6567b89c182257904a8710f2db")
 RIDER_LICENSE_SHA256 = "32a82e0a5754e72e51fae44b65a936c831c07376f21c90f5fb9e76897fcc3509"
 DOCUMENTS = {"LICENSE-MIT", "LICENSE-APACHE", "README.md", "THIRD-PARTY-NOTICES"}
 RULE = b"-" * 80 + b"\n"
@@ -137,10 +142,12 @@ def check_rider_provenance(crate):
         raise CheckError(f"{name} has no reviewed rider provenance")
 
     directory = source_dir(crate)
-    vendored = name == "ftui-core" and crate["source"] is None and directory == REPO / "vendor/ftui-core"
-    require(crate["source"] == CRATES_IO or vendored, f"{name} rider source differs from its reviewed source")
+    fork = name == "ftui-core" and crate["source"] == FRANKENTUI_FORK_CORE
+    require(crate["source"] == CRATES_IO or fork, f"{name} rider source differs from its reviewed source")
     require(crate["repository"] == repository, f"{name} rider repository differs from {repository}")
     require(crate["version"] == version, f"{name} rider version differs from reviewed version {version}")
+    if fork:
+        return
     vcs = json.loads((directory / ".cargo_vcs_info.json").read_bytes())
     require(vcs["git"]["sha1"] == revision, f"{name} rider revision differs from reviewed revision {revision}")
     require(not vcs["git"].get("dirty", False), f"{name} rider package has a dirty upstream revision")

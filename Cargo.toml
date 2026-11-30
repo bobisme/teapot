@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 # The fuzz crate has its own [workspace] and is built on its own; see
 # notes/m1-layout.md ("Fuzzing").
-exclude = ["crates/teapot-core/fuzz", "vendor/ftui-core", "vendor/hallpass"]
+exclude = ["crates/teapot-core/fuzz", "vendor/hallpass"]
 
 [workspace.package]
 version = "0.1.0"
@@ -164,12 +164,16 @@ tempfile = "3.27.0"
 proptest = "1.12.0"
 insta = { version = "1.49.0", features = ["json"] }
 
-# bn-32iq: ftui-core's probe reader wraps `/dev/tty` in a `BufReader`.
+# bn-32iq, bn-f2qn: ftui-core's probe reader wraps `/dev/tty` in a `BufReader`.
 # A terminal reply and a following key in one kernel read leave the key in
-# that reader's private buffer, which is dropped when the probe returns. Keep
-# this patch of the checksum-verified 0.7.0 source until the fix ships upstream.
+# that reader's private buffer, which is dropped when the probe returns. The
+# owner's fork is tag v0.7.0 plus exactly the one-function fix in
+# `caps_probe.rs`. Pinned by rev (branch teapot/v0.7.0-probe-fix). Remove this
+# patch when an upstream release that builds on stable Rust has the fix; the
+# newer releases need nightly features. Every other ftui crate stays the
+# locked crates.io 0.7.0 package.
 [patch.crates-io]
-ftui-core = { path = "vendor/ftui-core" }
+ftui-core = { git = "https://github.com/bobisme/frankentui", rev = "cd10b2a2983f3e6567b89c182257904a8710f2db" }
 
 # bn-qky8 (notes/build-speed.md): line tables only for our crates (file and
 # line in panics and backtraces stay), no debug info for dependencies. Halves

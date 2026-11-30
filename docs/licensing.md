@@ -11,6 +11,15 @@ brings the lockfile count to 18. Teapot depends directly on the `ftui-*` crates
 to avoid the `ftui` facade's crossterm dependency. The rider travels in
 `THIRD-PARTY-NOTICES`, which ships with every release binary.
 
+## ftui-core fork
+
+`ftui-core` 0.7.0 comes from the owner's fork, `https://github.com/bobisme/frankentui`,
+pinned by rev in the root `[patch.crates-io]`: tag v0.7.0 plus one fix to the
+terminal probe (`vendor/README.md`). The licence is the same rider as upstream.
+`deny.toml` lists the fork in `allow-git` and keeps the `ftui-core` rider
+exception, which is keyed on the crate name. `scripts/package_check.py`
+accepts only that exact git source and rev for `ftui-core`.
+
 ## Vendored hallpass
 
 `vendor/hallpass` is a read-only snapshot of the owner's own `hallpass` project

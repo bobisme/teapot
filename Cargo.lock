@@ -1257,6 +1257,7 @@ dependencies = [
 [[package]]
 name = "ftui-core"
 version = "0.7.0"
+source = "git+https://github.com/bobisme/frankentui?rev=cd10b2a2983f3e6567b89c182257904a8710f2db#cd10b2a2983f3e6567b89c182257904a8710f2db"
 dependencies = [
  "ahash",
  "arc-swap",
