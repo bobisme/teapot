@@ -370,10 +370,36 @@ async fn tag(
     for a in advice {
         reply = reply.advise(a);
     }
-    let next = args.tags.first().map_or_else(
-        || "teapot flows list".to_owned(),
-        |t| format!("teapot flows list {}", words(&format!("tag:{t}"))),
-    );
+    // bn-3kbm: the next step follows the state the flows are in now. After an
+    // add, the flows with the tag; after a remove, the tag is gone from them,
+    // so not a list by it: the one flow, or the listing. A change that
+    // changed nothing says so.
+    let tags = args.tags.join(", ");
+    let (unchanged, what) = if args.remove {
+        (
+            report.removed == 0,
+            format!("no flow had {tags}; nothing was removed"),
+        )
+    } else {
+        (
+            report.added == 0,
+            format!("every flow had {tags} already; nothing was added"),
+        )
+    };
+    if unchanged {
+        reply = reply.advise(Advice::new(AdviceLevel::Info, "tag-unchanged", what));
+    }
+    let next = if args.remove {
+        match ids.as_slice() {
+            [only] => format!("teapot flows show {}", only.0),
+            _ => "teapot flows list".to_owned(),
+        }
+    } else {
+        args.tags.first().map_or_else(
+            || "teapot flows list".to_owned(),
+            |t| format!("teapot flows list {}", words(&format!("tag:{t}"))),
+        )
+    };
     Ok(reply.next(next))
 }
 

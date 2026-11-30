@@ -15,7 +15,7 @@ expression: pretty(schema)
           },
           "from": {
             "default": null,
-            "description": "The login flow: an ID, `@last`, `@-N` or `@sel`. `@sel` needs an engine;\nthe other selectors work with no engine.",
+            "description": "The login flow: an ID, `@last`, `@-N` or `@sel`. `@sel` needs an engine;\nthe other selectors work with no engine. Steps before it are taken only\nfrom proxy flows on its listener, same destination, GET or HEAD, with a\nresponse; for other saved flows use `macros create --from`.",
             "type": [
               "string",
               "null"

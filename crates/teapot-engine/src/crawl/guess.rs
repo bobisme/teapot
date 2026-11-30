@@ -137,7 +137,14 @@ pub fn describe(guess: &ModeGuess) -> String {
     // and the override; the facts and the Chromium probe stay in the
     // `mode_guess` block.
     if !guess.decided {
-        let overrides = guess.overrides.join(" or ");
+        // bn-2u26: each command in backticks, so the CLI adds the project
+        // the call named (`crates/teapot/src/printed.rs`), as to a `Next:`.
+        let overrides = guess
+            .overrides
+            .iter()
+            .map(|o| format!("`{o}`"))
+            .collect::<Vec<_>>()
+            .join(" or ");
         return format!("mode: decided at the first fetch; to choose one: {overrides}");
     }
     let mode = guess.mode.as_deref().unwrap_or("http");
@@ -148,7 +155,7 @@ pub fn describe(guess: &ModeGuess) -> String {
         .overrides
         .iter()
         .find(|o| o.ends_with(&suffix))
-        .map_or_else(String::new, |o| format!("; to force {other}: {o}"));
+        .map_or_else(String::new, |o| format!("; to force {other}: `{o}`"));
     format!("mode: {mode} ({reason}){force}")
 }
 

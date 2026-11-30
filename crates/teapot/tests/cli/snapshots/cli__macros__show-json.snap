@@ -6,7 +6,7 @@ expression: steady
   "advice": [
     {
       "level": "warn",
-      "message": "checkout: never verified; `teapot macros verify checkout --project <project>` runs it and marks it",
+      "message": "checkout: never verified; `teapot macros verify checkout --session alice --project <project>` runs it and marks it; the macro names the secrets of session alice, so it runs only as that session",
       "type": "macro-unverified"
     },
     {
@@ -21,7 +21,7 @@ expression: steady
     "last_run": null,
     "last_run_state": null,
     "name": "checkout",
-    "reason": "never verified; `teapot macros verify checkout` runs it and marks it",
+    "reason": "never verified; `teapot macros verify checkout --session alice` runs it and marks it; the macro names the secrets of session alice, so it runs only as that session",
     "references": [
       "{{session.cookie.sid}}",
       "{{secret:alice.password}}",

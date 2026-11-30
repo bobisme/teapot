@@ -166,9 +166,17 @@ fn with_bodies(reader: &FlowReader, flow: teapot_core::flow::Flow) -> Result<Loa
     })
 }
 
-/// The candidates before `login`, oldest first (`capture::is_candidate`).
-fn earlier(reader: &FlowReader, login: &Loaded) -> Result<Vec<Loaded>, CommandError> {
+/// bn-hke6: the flows before a login that were not taken and why a person
+/// may expect them to be: most IDs listed in the advice.
+const NEAR_MISSES_LISTED: usize = 5;
+
+/// The candidates before `login`, oldest first (`capture::is_candidate`),
+/// and the IDs of the flows that match in everything but how they were
+/// captured (`capture::is_near_miss`), newest first, when there is no
+/// candidate.
+fn earlier(reader: &FlowReader, login: &Loaded) -> Result<(Vec<Loaded>, Vec<u64>), CommandError> {
     let mut out = Vec::new();
+    let mut missed = Vec::new();
     let top = login.id().0;
     let floor = top.saturating_sub(MAX_SCAN).max(1);
     let mut id = top;
@@ -179,10 +187,32 @@ fn earlier(reader: &FlowReader, login: &Loaded) -> Result<Vec<Loaded>, CommandEr
         };
         if capture::is_candidate(&login.flow, &flow) {
             out.push(with_bodies(reader, flow)?);
+        } else if capture::is_near_miss(&login.flow, &flow) && missed.len() < NEAR_MISSES_LISTED {
+            missed.push(id);
         }
     }
     out.reverse();
-    Ok(out)
+    if !out.is_empty() {
+        missed.clear();
+    }
+    Ok((out, missed))
+}
+
+/// bn-hke6: what `--from` does and does not take as steps before the login,
+/// and how to name flows by hand. No value in it.
+fn no_candidate_text(flow: FlowId, name: &SessionName, missed: &[u64]) -> String {
+    let skipped = if missed.is_empty() {
+        String::new()
+    } else {
+        let ids: Vec<String> = missed.iter().map(u64::to_string).collect();
+        format!(
+            " Flows {} are GET or HEAD to the same destination but were not captured through the proxy on that listener (for instance `requests send` flows), so they were not considered.",
+            ids.join(", ")
+        )
+    };
+    format!(
+        "no earlier flow was taken as a step before flow {flow}: only flows captured through the proxy on the login's listener, to the same scheme, host and port, with a completed response, by GET or HEAD, are taken.{skipped} To use other saved flows (a headless login), name them yourself: `teapot macros create login-{name} --from ID,ID,{flow} --session {name} --replace` (IDs from `teapot flows list`)"
+    )
 }
 
 fn timeout_of(args: &SessionsCaptureArgs) -> Result<Duration, CommandError> {
@@ -306,7 +336,7 @@ async fn capture_flow(
     let flows = open_reader(ctx)?;
     let login = load(&flows, flow)?
         .ok_or_else(|| selector_error(&SelectorError::NoSuchFlow(flow), "show"))?;
-    let before = earlier(&flows, &login)?;
+    let (before, missed) = earlier(&flows, &login)?;
     let mac_name = macro_name(name);
     let built = capture::build(
         &login,
@@ -656,6 +686,13 @@ async fn capture_flow(
             ),
         };
         reply = reply.advise(Advice::new(level, flag.as_str(), text));
+    }
+    if before.is_empty() && (!missed.is_empty() || !built.gaps.is_empty()) {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "no-earlier-flows",
+            no_candidate_text(flow, name, &missed),
+        ));
     }
     for note in &built.notes {
         reply = reply.advise(Advice::new(AdviceLevel::Info, "check-step", note.clone()));

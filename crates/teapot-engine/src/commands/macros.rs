@@ -271,17 +271,43 @@ fn shown(mac: &Macro, loaded: &Loaded, file: String, last: Option<LastRun>) -> M
         }
     }
     let verified_at = mac.verified.as_ref().and_then(|v| rfc3339(v.at));
+    // bn-15c9: a macro that names a session's secrets verifies only as that
+    // session (`macro-foreign-secret` otherwise). Session names only, never a
+    // value: one session is named in the command, several are asked about.
+    let mut named: Vec<&str> = mac
+        .secret_references()
+        .into_iter()
+        .map(|(session, _)| session)
+        .collect();
+    named.dedup();
+    let (verify, why) = match named.as_slice() {
+        [] => (
+            format!("`teapot macros verify {}`", mac.name),
+            String::new(),
+        ),
+        [one] => (
+            format!("`teapot macros verify {} --session {one}`", mac.name),
+            format!(
+                "; the macro names the secrets of session {one}, so it runs only as that session"
+            ),
+        ),
+        many => (
+            format!("`teapot macros verify {} --session SESSION`", mac.name),
+            format!(
+                "; the macro names the secrets of sessions {}: select the session it was made for",
+                many.join(", ")
+            ),
+        ),
+    };
     let reason = if mac.verified.is_some() {
         None
     } else if loaded.verified_cleared {
         Some(format!(
-            "changed since it was verified; run `teapot macros verify {}` again",
-            mac.name
+            "changed since it was verified; run {verify} again{why}"
         ))
     } else {
         Some(format!(
-            "never verified; `teapot macros verify {}` runs it and marks it",
-            mac.name
+            "never verified; {verify} runs it and marks it{why}"
         ))
     };
     MacroShown {

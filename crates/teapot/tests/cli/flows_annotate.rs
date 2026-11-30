@@ -140,6 +140,64 @@ fn tagged_flows_are_found_by_the_tag_filter() {
     verified(&root);
 }
 
+/// The advice of an envelope: its `Next:` command and the types present.
+fn next_and_types(v: &Value) -> (Option<String>, Vec<String>) {
+    let advice = v["advice"].as_array().cloned().unwrap_or_default();
+    let next = advice
+        .iter()
+        .find(|a| a["type"] == "next")
+        .and_then(|a| a["command"].as_str().map(str::to_owned));
+    let types = advice
+        .iter()
+        .filter_map(|a| a["type"].as_str().map(str::to_owned))
+        .collect();
+    (next, types)
+}
+
+/// bn-3kbm: after a tag is removed the next step is not a list by it; an
+/// add still offers the tag filter; a change that changed nothing says so.
+#[test]
+fn tag_advice_follows_the_resulting_state() {
+    let (_tmp, root) = three();
+    let added = json(&root, &["flows", "tag", "1,3", "todo"], 0);
+    let (next, types) = next_and_types(&added);
+    assert_eq!(
+        next.as_deref(),
+        Some("teapot flows list tag:todo"),
+        "{added}"
+    );
+    assert!(!types.contains(&"tag-unchanged".to_owned()), "{added}");
+
+    // Add again: nothing changed, said so, the filter is still relevant.
+    let again = json(&root, &["flows", "tag", "1", "todo"], 0);
+    let (next, types) = next_and_types(&again);
+    assert!(types.contains(&"tag-unchanged".to_owned()), "{again}");
+    assert_eq!(
+        next.as_deref(),
+        Some("teapot flows list tag:todo"),
+        "{again}"
+    );
+
+    // Remove from one flow: look at that flow, not at the removed tag.
+    let one = json(&root, &["flows", "tag", "1", "todo", "--remove"], 0);
+    assert_eq!(one["tagged"]["removed"], 1, "{one}");
+    let (next, types) = next_and_types(&one);
+    assert_eq!(next.as_deref(), Some("teapot flows show 1"), "{one}");
+    assert!(!types.contains(&"tag-unchanged".to_owned()), "{one}");
+
+    // Remove from several: the plain listing.
+    let many = json(&root, &["flows", "tag", "1,3", "todo", "--remove"], 0);
+    let (next, _) = next_and_types(&many);
+    assert_eq!(next.as_deref(), Some("teapot flows list"), "{many}");
+
+    // Remove a tag no flow has: nothing removed, said so, still no tag filter.
+    let noop = json(&root, &["flows", "tag", "1", "todo", "--remove"], 0);
+    assert_eq!(noop["tagged"]["removed"], 0, "{noop}");
+    let (next, types) = next_and_types(&noop);
+    assert!(types.contains(&"tag-unchanged".to_owned()), "{noop}");
+    assert_eq!(next.as_deref(), Some("teapot flows show 1"), "{noop}");
+}
+
 #[test]
 fn bad_tags_and_missing_flows_change_nothing() {
     let (_tmp, root) = three();

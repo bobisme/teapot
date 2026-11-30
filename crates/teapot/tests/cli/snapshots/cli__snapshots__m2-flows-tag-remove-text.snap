@@ -9,4 +9,4 @@ flows      1
 removed    1
 tags       todo
 truncated  false
-Next: teapot flows list tag:todo --project <root>/p
+Next: teapot flows show 1 --project <root>/p

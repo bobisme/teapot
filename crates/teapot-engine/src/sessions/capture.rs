@@ -11,7 +11,9 @@
 //! The candidates are the flows before the login that [`is_candidate`]
 //! accepts: captured through the proxy on the same listener, to the same
 //! scheme, host and port, `GET` or `HEAD`, with a response; the handler
-//! takes the [`MAX_EARLIER_FLOWS`] latest within [`MAX_SCAN`] IDs.
+//! takes the [`MAX_EARLIER_FLOWS`] latest within [`MAX_SCAN`] IDs. A flow of
+//! another origin (a `requests send`, a replay) is never taken implicitly
+//! ([`is_near_miss`]); the handler says so when no candidate was found.
 //! Correlation (`teapot_core::correlate`) runs over them and the login.
 //! A candidate is kept when it explains a value of the login (a cookie
 //! included: a pre-login session cookie the CSRF token is bound to), or a
@@ -174,6 +176,27 @@ pub fn is_candidate(login: &Flow, other: &Flow) -> bool {
         && safe
         && other.response.is_some()
         && on_listener(other, login.connection.listener_addr)
+}
+
+/// bn-hke6: whether `other` misses being a candidate only by origin.
+///
+/// The same destination, `GET` or `HEAD`, with a response, yet not
+/// through the proxy on the login's listener (a `requests send`, a replay, a
+/// crawl, another listener). Such a flow is never taken implicitly; the
+/// person can name it with `macros create --from`.
+#[must_use]
+pub fn is_near_miss(login: &Flow, other: &Flow) -> bool {
+    let same_place = match (&login.destination, &other.destination) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    let safe = other.request.line.as_ref().is_some_and(|l| {
+        l.method.0.eq_ignore_ascii_case(b"GET") || l.method.0.eq_ignore_ascii_case(b"HEAD")
+    });
+    same_place
+        && safe
+        && other.response.is_some()
+        && !on_listener(other, login.connection.listener_addr)
 }
 
 /// Recognises a login in a loaded flow.

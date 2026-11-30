@@ -496,8 +496,16 @@ fn the_testbed_spa_shell_goes_on_in_browser_mode_when_a_chromium_is_found() {
     assert!(g["browser_unavailable"].is_null(), "{g:#}");
     let overrides = overrides(&status);
     assert_eq!(overrides.len(), 2, "{overrides:?}");
-    assert!(overrides[0].ends_with("--mode http"), "{overrides:?}");
-    assert!(overrides[1].ends_with("--mode browser"), "{overrides:?}");
+    // bn-2u26: each override names the project the call named, after its own
+    // words (the working directory of these runs does not lead to it).
+    assert!(
+        overrides[0].contains("--mode http --project "),
+        "{overrides:?}"
+    );
+    assert!(
+        overrides[1].contains("--mode browser --project "),
+        "{overrides:?}"
+    );
     assert!(overrides.iter().all(|o| o.contains(&url)), "{overrides:?}");
     // The seed was requested once (the testbed's own count): the browser
     // never loaded a page. It was one unit and one page.
@@ -555,7 +563,7 @@ fn the_same_seed_with_no_chromium_goes_on_in_http_and_says_so() {
         .and_then(|a| a["message"].as_str())
         .expect("the mode-guess advice");
     assert!(
-        advice.starts_with("mode: http (mount-element); to force browser: teapot crawl start "),
+        advice.starts_with("mode: http (mount-element); to force browser: `teapot crawl start "),
         "{advice}"
     );
     // The seed went once; the HTTP crawl went on within its three units.

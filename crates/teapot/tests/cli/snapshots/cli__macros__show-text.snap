@@ -6,7 +6,7 @@ file              <project>/.teapot/macros/checkout.toml
 last_run          -
 last_run_state    -
 name              checkout
-reason            never verified; `teapot macros verify checkout` runs it and marks it
+reason            never verified; `teapot macros verify checkout --session alice` runs it and marks it; the macro names the secrets of session alice, so it runs only as that session
 references        {{session.cookie.sid}}; {{secret:alice.password}}; {{csrf}}
 secrets           alice.password
 state_changing    2
@@ -17,5 +17,5 @@ verified_cleared  false
 step  method  url                     state_changing  extracts                               substitutes           references
 1     GET     https://shop.test/cart  -               csrf <- css_selector input[name=csrf]  -                     -
 2     POST    https://shop.test/cart  changes-state   -                                      form:csrf = {{csrf}}  {{session.cookie.sid}}; {{secret:alice.password}}; {{csrf}}
-Warn: checkout: never verified; `teapot macros verify checkout --project <project>` runs it and marks it
+Warn: checkout: never verified; `teapot macros verify checkout --session alice --project <project>` runs it and marks it; the macro names the secrets of session alice, so it runs only as that session
 Next: teapot macros list --project <project>

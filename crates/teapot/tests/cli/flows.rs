@@ -951,6 +951,57 @@ fn show_states_a_missing_body_and_why() {
     assert!(v["flow"].get("response_body_info").is_none(), "{v}");
 }
 
+/// bn-3ior: an ordinary bodyless GET says nothing about a request body; a
+/// request that declares a body (a GET with `Content-Length`, a POST) whose
+/// capture is missing keeps the note.
+#[test]
+fn show_notes_a_missing_request_body_only_when_one_was_expected() {
+    let with_length = |n: &[u8]| vec![(b"content-length".to_vec(), n.to_vec())];
+    let (_tmp, root) = project(vec![
+        spec("/plain"),
+        Spec {
+            request_headers: with_length(b"5"),
+            ..spec("/get-with-body")
+        },
+        Spec {
+            method: b"POST",
+            ..spec("/post-no-framing")
+        },
+        Spec {
+            method: b"POST",
+            request_headers: with_length(b"0"),
+            ..spec("/post-empty")
+        },
+    ]);
+    let note = |id: &str| {
+        let v = json(&run(&root, &["flows", "show", id, "--json"]));
+        let noted = v["advice"].as_array().is_some_and(|a| {
+            a.iter().any(|x| {
+                x["type"] == "no-body"
+                    && x["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("no request body"))
+            })
+        });
+        (noted, v["flow"]["request_body_info"]["omitted"].clone())
+    };
+    let (noted, omitted) = note("1");
+    assert!(!noted, "bodyless GET: no note");
+    assert_eq!(omitted, "the request has no body");
+    assert!(!stdout(&run(&root, &["flows", "show", "1"])).contains("no request body"));
+    let (noted, omitted) = note("2");
+    assert!(noted, "GET declaring a body, none captured: note");
+    assert!(
+        omitted
+            .as_str()
+            .is_some_and(|o| o.contains("no body captured")),
+        "{omitted}"
+    );
+    assert!(stdout(&run(&root, &["flows", "show", "2"])).contains("no request body captured"));
+    assert!(note("3").0, "POST with no framing: note");
+    assert!(!note("4").0, "POST with Content-Length 0: no note");
+}
+
 #[test]
 fn export_all_and_the_redaction_count() {
     let (_tmp, root) = project(vec![

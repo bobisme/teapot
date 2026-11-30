@@ -755,7 +755,10 @@ fn overrides_keep_the_call(w: &World) {
     for mode in ["http", "browser"] {
         let want = format!("/ --max-requests 40 --session alice --wait --mode {mode}");
         assert!(
-            overrides.iter().any(|o| o.ends_with(&want)),
+            // bn-2u26: then the project the call named.
+            overrides
+                .iter()
+                .any(|o| o.contains(&format!("{want} --project "))),
             "{want}: {overrides:?}"
         );
     }
@@ -766,17 +769,21 @@ fn overrides_keep_the_call(w: &World) {
         .unwrap_or_else(|| panic!("no mode-guess advice: {value:#}"));
     let browser = overrides
         .iter()
-        .find(|o| o.ends_with("--mode browser"))
+        .find(|o| o.contains("--mode browser"))
         .expect("the browser override");
-    assert!(advice.ends_with(browser.as_str()), "{advice}");
+    assert!(advice.ends_with(&format!("`{browser}`")), "{advice}");
     let http = overrides
         .iter()
-        .find(|o| o.ends_with("--mode http"))
+        .find(|o| o.contains("--mode http"))
         .expect("the http override");
     let out = run_printed(w, http);
     assert_eq!(code(&out), 0, "{http}: {}{}", stdout(&out), stderr(&out));
     // The same line with --json: the crawl it made is alice's, in 40.
+    // (`run_args` adds the project itself: take the printed one off.)
     let mut words = split_command_line(http);
+    if let Some(at) = words.iter().position(|x| x == "--project") {
+        words.drain(at..=at + 1);
+    }
     words.push("--json".to_owned());
     let out = run_args(w, &words[1..]);
     assert_eq!(code(&out), 0, "{http}: {}{}", stdout(&out), stderr(&out));

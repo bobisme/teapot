@@ -205,6 +205,46 @@ fn a_macro_changed_after_it_was_verified_is_unverified_and_says_why() {
     );
 }
 
+/// bn-15c9: the verification hint of `macros show` names the one session a
+/// macro's secrets belong to, asks to select one when there are several, and
+/// says nothing of a session when there is none; no secret value shows.
+#[test]
+fn show_names_the_session_a_macro_must_be_verified_as() {
+    let fx = Fixture::new();
+    fx.file("checkout", CHECKOUT);
+    fx.file("ping", PING);
+    let two = CHECKOUT.replace(
+        "{{secret:alice.password}}",
+        "{{secret:alice.password}}{{secret:bob.token}}",
+    );
+    fx.file("pair", &two);
+    let reason = |name: &str| {
+        let v = fx.json(&["macros", "show", name], 0);
+        let reason = v["macro"]["reason"].as_str().expect("reason").to_owned();
+        let all = v.to_string();
+        assert!(!all.contains("MARKER"), "{all}");
+        reason
+    };
+    let one = reason("checkout");
+    assert!(
+        one.contains("`teapot macros verify checkout --session alice`"),
+        "{one}"
+    );
+    let many = reason("pair");
+    assert!(many.contains("--session SESSION"), "{many}");
+    assert!(
+        many.contains("alice, bob") && many.contains("select the session"),
+        "{many}"
+    );
+    let none = reason("ping");
+    assert_eq!(
+        none,
+        "never verified; `teapot macros verify ping` runs it and marks it"
+    );
+    let text = fx.text(&["macros", "show", "checkout"], 0);
+    assert!(text.contains("--session alice"), "{text}");
+}
+
 #[test]
 fn an_empty_project_lists_nothing_and_exits_zero() {
     let fx = Fixture::new();

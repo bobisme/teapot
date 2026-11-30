@@ -1089,8 +1089,30 @@ fn body_view(
     })
 }
 
+/// bn-3ior: whether a request is expected to carry a body: its framing
+/// headers say so (`Content-Length` above 0, or `Transfer-Encoding`), or,
+/// with neither, its method is one that sends one (`POST`, `PUT`, `PATCH`).
+/// An ordinary `GET` is not, so the missing body is no finding.
+fn request_body_expected(request: &Request) -> bool {
+    let headers = &request.headers;
+    if let Some(length) = headers.get(b"content-length") {
+        let text = String::from_utf8_lossy(length);
+        return text.trim().parse::<u64>().map_or(true, |n| n > 0);
+    }
+    if headers.get(b"transfer-encoding").is_some() {
+        return true;
+    }
+    request.line.as_ref().is_some_and(|l| {
+        [&b"POST"[..], b"PUT", b"PATCH"]
+            .iter()
+            .any(|m| l.method.as_bytes().eq_ignore_ascii_case(m))
+    })
+}
+
 /// What `flows show` says about a message with no captured body: an info
 /// that says `captured` is 0 and why, so the absence is stated, not silent.
+/// A request that expects no body (bn-3ior) gets the same info with no
+/// advice: an ordinary `GET` has nothing to report.
 fn absent_body(flow: &Flow, id: FlowId, kind: MessageKind) -> BodyView {
     let side = part_word(kind);
     let response = side == "response";
@@ -1126,6 +1148,7 @@ fn absent_body(flow: &Flow, id: FlowId, kind: MessageKind) -> BodyView {
         format!("state {state}: the {side} carried no body bytes")
     };
     let message = format!("flow {id}: no {side} body captured ({why})");
+    let expected = response || request_body_expected(&flow.request);
     BodyView {
         text: None,
         base64: None,
@@ -1139,10 +1162,18 @@ fn absent_body(flow: &Flow, id: FlowId, kind: MessageKind) -> BodyView {
             decoding: "as-stored".to_owned(),
             whole: false,
             binary: false,
-            omitted: Some(format!("no body captured ({why})")),
+            omitted: Some(if expected {
+                format!("no body captured ({why})")
+            } else {
+                "the request has no body".to_owned()
+            }),
             rest: None,
         },
-        advice: vec![Advice::new(AdviceLevel::Info, "no-body", message)],
+        advice: if expected {
+            vec![Advice::new(AdviceLevel::Info, "no-body", message)]
+        } else {
+            Vec::new()
+        },
     }
 }
 

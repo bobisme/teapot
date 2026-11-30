@@ -1144,3 +1144,90 @@ fn a_capture_whose_caller_hangs_up_ends_at_once_and_stores_nothing() {
     world.stop(&engine);
     testbed.shutdown();
 }
+
+/// bn-hke6: the stored login of [`hostile_login`] with a plain query, on the
+/// listener `127.0.0.1:8080`.
+fn plain_login() -> teapot_core::flow::Flow {
+    let mut flow = hostile_login();
+    flow.request.line.as_mut().expect("line").target =
+        teapot_core::flow::WireBytes(b"/login?user=alice&password=pw-plain-7".to_vec());
+    flow.connection.listener_addr = Some("127.0.0.1:8080".parse().expect("addr"));
+    flow
+}
+
+/// bn-hke6: a GET to the login's destination with a response, of `origin`.
+fn page_before(
+    origin: teapot_core::flow::Origin,
+    listener: Option<&str>,
+) -> teapot_core::flow::Flow {
+    let mut flow = plain_login();
+    flow.origin = origin;
+    flow.request.line.as_mut().expect("line").target =
+        teapot_core::flow::WireBytes(b"/login-page".to_vec());
+    flow.connection.listener_addr = listener.map(|l| l.parse().expect("addr"));
+    flow
+}
+
+/// bn-hke6: with no flow the capture may take before the login, the advice
+/// says which saved flows are eligible and how to name others; a `requests
+/// send` flow is listed as skipped, never taken (the implicit boundary is
+/// unchanged), and no value shows.
+#[test]
+fn capture_with_no_candidate_explains_eligibility_and_names_the_skipped_flow() {
+    use teapot_core::flow::Origin;
+    let run = |flows: &[teapot_core::flow::Flow]| {
+        let (_tmp, root) = crate::flows::store_flows(flows);
+        let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+            .args(["sessions", "capture", "h", "--from", "@last", "--dry-run"])
+            .args(["--project"])
+            .arg(&root)
+            .args(["--format", "json"])
+            .env("HOME", &root)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("TEAPOT_FORMAT")
+            .env("NO_COLOR", "1")
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .output()
+            .expect("teapot runs");
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        assert_none_in("out", &stdout(&out), &["pw-plain-7", "sess-hostile-1"]);
+        serde_json::from_str::<Value>(stdout(&out).trim()).expect("json")
+    };
+    let advice_text = |v: &Value| -> Option<String> {
+        v["advice"].as_array()?.iter().find_map(|a| {
+            (a["type"] == "no-earlier-flows")
+                .then(|| a["message"].as_str().unwrap_or("").to_owned())
+        })
+    };
+
+    // A `requests send` flow (origin script) before the login: not taken,
+    // named in the advice.
+    let v = run(&[page_before(Origin::Script, None), plain_login()]);
+    assert_eq!(
+        v["capture"]["steps"].as_array().map(Vec::len),
+        Some(1),
+        "{v}"
+    );
+    let text = advice_text(&v).expect("no-earlier-flows advice");
+    for want in [
+        "same scheme, host and port",
+        "completed response",
+        "GET or HEAD",
+        "Flows 1 ",
+        "macros create login-h --from",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+
+    // A proxy flow on the same listener is taken: a step, and no advice.
+    let v = run(&[
+        page_before(Origin::Proxy, Some("127.0.0.1:8080")),
+        plain_login(),
+    ]);
+    assert!(advice_text(&v).is_none(), "{v}");
+
+    // Nothing before the login and nothing skipped: no advice either.
+    let v = run(&[plain_login()]);
+    assert!(advice_text(&v).is_none(), "{v}");
+}

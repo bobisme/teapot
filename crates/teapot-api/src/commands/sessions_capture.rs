@@ -73,7 +73,9 @@ pub struct SessionsCaptureArgs {
     /// reserved).
     pub name: String,
     /// The login flow: an ID, `@last`, `@-N` or `@sel`. `@sel` needs an engine;
-    /// the other selectors work with no engine.
+    /// the other selectors work with no engine. Steps before it are taken only
+    /// from proxy flows on its listener, same destination, GET or HEAD, with a
+    /// response; for other saved flows use `macros create --from`.
     #[serde(default)]
     pub from: Option<String>,
     /// Wait for the next login seen on the main listener (after this
@@ -241,9 +243,12 @@ impl Command for SessionsCapture {
          stored as session secrets in project.db, and the login macro \
          `.teapot/macros/login-<name>.toml` refers to them as \
          `{{secret:<name>.<field>}}`: no credential value is written to the macro, \
-         config.toml, the output or the audit log. The flows before the login (up to 20, \
-         same origin, GET and HEAD) that hand out a value it needs, such as a single-use \
-         CSRF token, become earlier steps that read it. A session with no origin gets the \
+         config.toml, the output or the audit log. The flows before the login (up to 20) that \
+         hand out a value it needs, such as a single-use CSRF token, become earlier steps \
+         that read it; only flows captured through the proxy on the login's listener, to \
+         the same scheme, host and port, with a completed response, by GET or HEAD, are \
+         taken (a flow saved by `requests send` is not: name such flows yourself with \
+         `macros create NAME --from ID,ID --session NAME`). A session with no origin gets the \
          login's origin, and the output says so; an existing session whose origins do not \
          cover the login is refused rather than widened. An existing session or macro is \
          refused unless --replace. When the login needs a value nothing explains, the \

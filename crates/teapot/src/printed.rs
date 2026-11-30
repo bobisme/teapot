@@ -173,6 +173,10 @@ const COMMAND_FIELDS: &[&str] = &[
     "change_with",
 ];
 
+/// Result fields that hold a list of commands (`mode_guess.overrides`,
+/// bn-2u26).
+const COMMAND_LISTS: &[&str] = &["overrides"];
+
 /// Adds `flag` to the commands in a result's value: string fields named in
 /// [`COMMAND_FIELDS`], at any depth, including commands quoted in a `fix`.
 fn value(value: &mut Value, flag: &str) {
@@ -186,6 +190,15 @@ fn value(value: &mut Value, flag: &str) {
                             *s = message(&printed, flag);
                         } else if let Cow::Owned(new) = printed {
                             *s = new;
+                        }
+                    }
+                    Value::Array(items) if COMMAND_LISTS.contains(&key.as_str()) => {
+                        for item in items {
+                            if let Value::String(s) = item
+                                && let Cow::Owned(new) = command(s, flag)
+                            {
+                                *s = new;
+                            }
                         }
                     }
                     other => self::value(other, flag),
@@ -305,6 +318,51 @@ mod tests {
         let err = error(&err, FLAG);
         assert_eq!(err.fix(), Some("teapot proxy start --project /p"));
         assert_eq!(err.message(), "see `teapot doctor --project /p`");
+    }
+
+    /// bn-2u26: the crawl's mode override carries the project, in the advice
+    /// text and in JSON, for a path with spaces too (no crawl runs).
+    #[test]
+    fn the_crawl_mode_override_keeps_the_project_path() {
+        let flag = project_flag_for("/work dir/p q");
+        let overrides: Vec<String> = ["http", "browser"]
+            .iter()
+            .map(|m| format!("teapot crawl start 'http://x.test/a b' --session alice --mode {m}"))
+            .collect();
+        let guess = teapot_api::commands::crawl::ModeGuess {
+            decided: true,
+            mode: Some("http".to_owned()),
+            reason: Some("static-html".to_owned()),
+            overrides: overrides.clone(),
+            ..Default::default()
+        };
+        let mut env = Envelope {
+            key: Cow::Borrowed("crawl"),
+            value: json!({"mode_guess": {"overrides": overrides}}),
+            advice: vec![Advice::new(
+                AdviceLevel::Info,
+                "mode-guess",
+                teapot_engine::crawl::guess::describe(&guess),
+            )],
+            exit: Exit::Success,
+        };
+        envelope(&mut env, &flag);
+        let want = "teapot crawl start 'http://x.test/a b' --session alice --mode browser --project '/work dir/p q'";
+        assert!(
+            env.advice[0].message.contains(&format!("`{want}`")),
+            "{}",
+            env.advice[0].message
+        );
+        assert_eq!(env.value["mode_guess"]["overrides"][1], want);
+        assert!(
+            env.value["mode_guess"]["overrides"][0]
+                .as_str()
+                .is_some_and(|o| o.ends_with("--mode http --project '/work dir/p q'"))
+        );
+    }
+
+    fn project_flag_for(path: &str) -> String {
+        format!(" --project {}", shell_quote(path))
     }
 
     #[test]
