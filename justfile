@@ -193,6 +193,16 @@ package-release name version target staging:
 fmt:
     cargo fmt --all
 
-# Install the same feature set shipped by `just release`.
+# Install the same feature set shipped by `just release`. Like the release build
+# (scripts/release.sh), it records HEAD in TEAPOT_GIT_COMMIT, so `teapot version`
+# shows the commit; outside a git checkout the variable stays unset.
 install:
-    cargo install --path crates/teapot --locked --features impersonate
+    #!/usr/bin/env bash
+    set -euo pipefail
+    commit=$(git rev-parse --verify -q HEAD 2>/dev/null || true)
+    if [ -n "$commit" ]; then
+        export TEAPOT_GIT_COMMIT=$commit
+    else
+        unset TEAPOT_GIT_COMMIT
+    fi
+    exec cargo install --path crates/teapot --locked --features impersonate
