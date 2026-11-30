@@ -89,6 +89,11 @@ pub const DEFAULT_TIMES: u32 = 20;
 /// The id of the finding `--once` records.
 pub const CHECK_ID: &str = "race.condition";
 
+/// The reproduction state of that finding: its reproduction is the race,
+/// and the stored note's `command` is the `flows race` line that runs it
+/// again.
+pub const REPRO_STATE: &str = "race";
+
 /// Reason words of this command (kebab-case, stable).
 pub mod reasons {
     /// The race has fewer than 2 or more than 100 requests.

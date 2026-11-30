@@ -242,6 +242,7 @@ impl Engine {
             complete: true,
             teapot: String::new(),
             curl: String::new(),
+            race: None,
             notes: Vec::new(),
             path: None,
             mode: None,

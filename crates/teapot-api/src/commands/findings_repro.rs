@@ -182,6 +182,11 @@ pub struct FindingReproduced {
     /// The `curl` command, with the comment lines `flows export --as curl`
     /// writes above it. Empty with `--output`.
     pub curl: String,
+    /// For a race finding: the `teapot flows race` command that runs the
+    /// race again (the same flow, count and session). `teapot` and `curl`
+    /// then show one request of it. Empty with `--output`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub race: Option<String>,
     /// What the commands do not reproduce, one line each.
     pub notes: Vec<String>,
     /// The file written, with `--output`.

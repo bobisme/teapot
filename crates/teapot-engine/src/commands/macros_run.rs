@@ -314,6 +314,18 @@ fn finished(mut run: MacroRun, mac: &Macro, outcome: &MacroOutcome, last: usize)
     run
 }
 
+/// bn-2vhz: a load check's fix that reruns this macro keeps `--until`.
+fn keep_until(error: CommandError, mac: &Macro, until: Option<u32>) -> CommandError {
+    let (Some(until), Some(fix)) = (until, error.fix().map(ToOwned::to_owned)) else {
+        return error;
+    };
+    let head = format!("teapot macros run {}", mac.name);
+    if fix.starts_with(&format!("{head} ")) && !fix.contains(" --until ") {
+        return error.with_fix(format!("{fix} --until {until}"));
+    }
+    error
+}
+
 async fn run(ctx: &EngineCtx, args: MacrosRunArgs) -> Result<Reply<MacroRun>, CommandError> {
     let name = args.name.as_str();
     let mac = MacroDir::of(&ctx.project)
@@ -328,7 +340,8 @@ async fn run(ctx: &EngineCtx, args: MacrosRunArgs) -> Result<Reply<MacroRun>, Co
     let session = chosen.reference.clone();
     let secrets = StoreSecrets(ctx.project.clone());
     // The load checks before the job: a refused macro starts no job.
-    check(&mac, session.as_ref(), ctx.sessions.sessions(), &secrets).map_err(|f| f.error)?;
+    check(&mac, session.as_ref(), ctx.sessions.sessions(), &secrets)
+        .map_err(|f| keep_until(f.error, &mac, args.until))?;
     let cx = Cx::current().ok_or_else(|| {
         CommandError::system(reason::INTERNAL, "macros run has no runtime context")
     })?;
@@ -426,5 +439,20 @@ impl Handler<EngineCtx> for MacrosRun {
             .mac;
         let last = last_step(&mac, args.until).ok()?;
         Some(run_words(&mac, last))
+    }
+
+    // bn-2vhz: the confirmation's fix carries `--session` too when the
+    // macro names another session's secrets, so one rerun gets past both.
+    fn confirm_requires(ctx: &EngineCtx, args: &MacrosRunArgs) -> Vec<String> {
+        let Ok(mac) = MacroDir::of(&ctx.project).load(&args.name, &Redactor::standard()) else {
+            return Vec::new();
+        };
+        let Ok(chosen) = session_of(ctx, args.session.as_deref()) else {
+            return Vec::new();
+        };
+        crate::macros::run::required_session(&mac.mac, chosen.reference.as_ref())
+            .map(|only| format!("--session {only}"))
+            .into_iter()
+            .collect()
     }
 }

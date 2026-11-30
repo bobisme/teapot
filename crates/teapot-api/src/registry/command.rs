@@ -145,6 +145,16 @@ pub trait Handler<C>: Command {
         None
     }
 
+    /// bn-2vhz: the flags this call still needs besides `--yes`, each as
+    /// written on the command line (`--session alice`), so the
+    /// confirmation error's fix is the whole call and one rerun gets past
+    /// every known requirement. Reads, never changes anything; leave out a
+    /// flag the arguments already carry.
+    fn confirm_requires(ctx: &C, args: &Self::Args) -> Vec<String> {
+        let _ = (ctx, args);
+        Vec::new()
+    }
+
     /// bn-29js: lowers the destructive level `declared` (from
     /// [`Command::destructive`]) by what only the context knows. `findings
     /// repro --verify` asks for `--yes` only when the stored request is not a

@@ -268,6 +268,15 @@ fn finding_section(out: &mut dyn Write, f: &Exported) -> Result<(), ExportError>
         writeln!(out, "- Dismissed: {}", text(reason))?;
     }
     writeln!(out, "- Reproduction: {}", text(&row.repro_state))?;
+    // bn-26qq: a race finding's reproduction is the command that re-runs it.
+    if let Some(command) = row
+        .repro_note
+        .as_ref()
+        .and_then(|n| n.get("command"))
+        .and_then(serde_json::Value::as_str)
+    {
+        writeln!(out, "- Reproduction command: {}", text(command))?;
+    }
     if let Some(note) = &row.note {
         writeln!(out, "- Note: {}", text(note))?;
     }

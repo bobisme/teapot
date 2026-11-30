@@ -364,11 +364,19 @@ fn lines(l: &Loaded, session: &str) -> Result<Lines, CommandError> {
 
 /// The page: a comment that says what it is, the teapot line, the curl
 /// command.
-fn page(l: &Loaded, lines: &Lines) -> Vec<u8> {
+fn page(l: &Loaded, lines: &Lines, race: Option<&str>) -> Vec<u8> {
     let mut out = comment(&format!(
         "finding {} {}: the {} (flow {}), one stored request with any credentials from the recording left intact",
         l.row.id, l.row.check_id, l.source.kind, l.source.flow
     ));
+    if let Some(race) = race {
+        // bn-26qq: the race first; the request lines are one of its sends.
+        out.extend_from_slice(&comment(
+            "the race itself (the lines below are one of its requests):",
+        ));
+        out.extend_from_slice(race.as_bytes());
+        out.push(b'\n');
+    }
     out.extend_from_slice(&lines.teapot);
     out.push(b'\n');
     out.extend_from_slice(&lines.curl);
@@ -395,6 +403,20 @@ fn output_path(ctx: &impl ProjectCtx, arg: &str) -> Result<std::path::PathBuf, C
     Ok(cwd.join(path))
 }
 
+/// bn-26qq: a race finding's recorded `flows race` command, when it has one
+/// (a finding recorded before it was stored has none: one request only).
+fn race_line(l: &Loaded) -> Option<String> {
+    if l.row.check_id != teapot_api::commands::flows_race::CHECK_ID {
+        return None;
+    }
+    l.row
+        .repro_note
+        .as_ref()?
+        .get("command")?
+        .as_str()
+        .map(ToOwned::to_owned)
+}
+
 /// The output without a verdict: the lines, the file if asked, the notice.
 fn printed(
     ctx: &impl ProjectCtx,
@@ -408,7 +430,8 @@ fn printed(
         .map(|p| output_path(ctx, p))
         .transpose()?;
     let made = lines(l, &session)?;
-    let bytes = page(l, &made);
+    let race = race_line(l);
+    let bytes = page(l, &made, race.as_deref());
     let mut notes = made.notes.clone();
     let mut out = FindingReproduced {
         id: l.row.id,
@@ -421,6 +444,7 @@ fn printed(
         method: shown(&made.method),
         session,
         complete: true,
+        race: race.clone(),
         teapot: text_of(&made.teapot, &mut notes, "teapot line"),
         curl: text_of(&made.curl, &mut notes, "curl command"),
         notes,
@@ -441,6 +465,7 @@ fn printed(
         // The credentials go to the file and nowhere else: not into this
         // reply, a log of it or a terminal.
         out.teapot.clear();
+        out.race = None;
         out.curl.clear();
         out.text = String::from_utf8_lossy(&comment(&format!(
             "finding {}: the {} (flow {}) was written to {}, mode 0600, complete (not redacted)",
@@ -464,7 +489,11 @@ fn printed(
             Advice::new(
                 AdviceLevel::Info,
                 "recorded-race-evidence",
-                "This artifact shows one request. See the finding for the recorded race evidence.",
+                if race.is_some() {
+                    "The teapot and curl lines show one request of the race; the race line runs the race again."
+                } else {
+                    "This artifact shows one request. See the finding for the recorded race evidence."
+                },
             )
             .with_command(format!("teapot findings show {}", l.row.id)),
         );

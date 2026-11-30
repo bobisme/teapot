@@ -453,6 +453,32 @@ fn foreign_secret(mac: &Macro, others: &BTreeSet<&str>, runs_as: &str) -> Comman
     }
 }
 
+/// bn-2vhz: the one session `--session` must name for `mac` to run.
+///
+/// Its steps name the secrets of exactly one session and the run is not as
+/// that session; `None` when no single name fixes it. Reads the file's
+/// references only.
+#[must_use]
+pub fn required_session(mac: &Macro, session: Option<&SessionRef>) -> Option<String> {
+    let named = match session {
+        Some(SessionRef::Named(name)) => Some(name.as_str()),
+        _ => None,
+    };
+    let mut foreign: BTreeSet<&str> = BTreeSet::new();
+    for (_, reference) in mac.references() {
+        if let Reference::Secret { session: s, .. } = reference
+            && named != Some(s.as_str())
+        {
+            foreign.insert(s.as_str());
+        }
+    }
+    let mut it = foreign.into_iter();
+    match (it.next(), it.next()) {
+        (Some(only), None) => Some(only.to_owned()),
+        _ => None,
+    }
+}
+
 /// The load checks (module docs): the session the macro may name, the
 /// session references, and every secret, read once. Nothing is sent.
 ///

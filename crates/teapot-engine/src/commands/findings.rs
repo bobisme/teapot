@@ -44,7 +44,9 @@ use teapot_api::commands::findings::{
     FindingsReopen, FindingsShow, FindingsShowArgs, FindingsStateArgs, MAX_EVIDENCE, MAX_LIMIT,
     MAX_REASON, MAX_STATE_REASON, RaceFindingEvidence, SeverityCounts, release_span_text,
 };
-use teapot_api::commands::flows_race::{CHECK_ID as RACE_CHECK_ID, JOB_KIND as RACE_JOB_KIND};
+use teapot_api::commands::flows_race::{
+    CHECK_ID as RACE_CHECK_ID, JOB_KIND as RACE_JOB_KIND, REPRO_STATE,
+};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::filter::error::nearest;
 use teapot_core::findings::{FindingSource, FindingState, Fingerprint, Severity, UnknownName};
@@ -942,6 +944,12 @@ fn page(d: &FindingDetail) -> String {
     } else if d.detail.as_object().is_some_and(|m| !m.is_empty()) {
         section(&mut page, "Detail", &compact(&d.detail));
     }
+    reproduction_section(&mut page, d);
+    evidence_section(&mut page, d);
+    page
+}
+
+fn reproduction_section(page: &mut String, d: &FindingDetail) {
     let r = &d.reproduction;
     let mut repro = r.state.clone();
     if let Some(flow) = r.flow {
@@ -950,8 +958,16 @@ fn page(d: &FindingDetail) -> String {
     if let Some(verify) = &r.verify {
         let _ = write!(repro, ", verify {verify}");
     }
-    section(&mut page, "Reproduction", &repro);
-    if let Some(note) = &r.note {
+    section(page, "Reproduction", &repro);
+    // bn-26qq: a race finding's reproduction is the race itself.
+    let race_line = (r.state == REPRO_STATE)
+        .then(|| r.note.as_ref()?.get("command")?.as_str())
+        .flatten();
+    if let Some(line) = race_line {
+        for line in wrap(line, WIDTH - 4) {
+            let _ = writeln!(page, "    {line}");
+        }
+    } else if let Some(note) = &r.note {
         let text = compact(note);
         if text != "-" {
             for line in wrap(&text, WIDTH - 4) {
@@ -959,8 +975,6 @@ fn page(d: &FindingDetail) -> String {
             }
         }
     }
-    evidence_section(&mut page, d);
-    page
 }
 
 fn race_section(page: &mut String, race: &RaceFindingEvidence) {

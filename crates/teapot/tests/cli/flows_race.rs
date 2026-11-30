@@ -347,6 +347,47 @@ fn the_racy_coupon_race_records_a_finding() {
     let (exit, shown) = w.json(&words);
     assert_eq!(exit, 0, "{shown:#}");
     assert!(shown.to_string().contains("race.condition"), "{shown:#}");
+
+    // bn-26qq: the finding's reproduction is the race itself.
+    let fid = finding["id"].as_u64().expect("finding id").to_string();
+    let want = format!("teapot flows race {id} --times 20 --once --yes");
+    let reproduction = &shown["finding"]["reproduction"];
+    assert_eq!(reproduction["state"], "race", "{shown:#}");
+    // The CLI adds `--project DIR` to a printed command in a project that is
+    // not the working directory's; the harness adds its own.
+    let bare_command = |v: &Value| {
+        let text = v.as_str().expect("a command").to_owned();
+        text.split(" --project ").next().unwrap_or(&text).to_owned()
+    };
+    assert_eq!(
+        bare_command(&reproduction["note"]["command"]),
+        want,
+        "{shown:#}"
+    );
+    let page = shown["finding"]["text"].as_str().expect("page");
+    assert!(page.contains("teapot flows race"), "{page}");
+    let (exit, repro) = w.json(&["findings", "repro", &fid]);
+    assert_eq!(exit, 0, "{repro:#}");
+    assert_eq!(bare_command(&repro["repro"]["race"]), want, "{repro:#}");
+    assert!(
+        repro["repro"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains(&want)),
+        "{repro:#}"
+    );
+    // The report prints it too.
+    let report = w.run(&["findings", "export", "--as", "markdown", "--state", "all"]);
+    let report = String::from_utf8_lossy(&report.stdout).into_owned();
+    assert!(
+        report.contains(&format!("- Reproduction command: {want}")),
+        "{report}"
+    );
+    // It runs as printed and races again.
+    let rerun = split_command_line(&want);
+    let words: Vec<&str> = rerun.iter().skip(1).map(String::as_str).collect();
+    let (exit, again) = w.json(&words);
+    assert_eq!(exit, 0, "{again:#}");
+    assert_eq!(again["raced"]["released"], 20, "{again:#}");
 }
 
 /// Acceptance (a), the control: the safe coupon gives one success and no

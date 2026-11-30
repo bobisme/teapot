@@ -168,12 +168,16 @@ type DetailFn<C> = fn(&C, &Parsed) -> Option<String>;
 /// bn-29js: the level the context lowers a call to (`Handler::confirm_level`).
 type LevelFn<C> = fn(&C, &Parsed, Destructive) -> Destructive;
 
+/// The flags a call still needs besides `--yes` (`Handler::confirm_requires`).
+type RequiresFn<C> = fn(&C, &Parsed) -> Vec<String>;
+
 struct Entry<C> {
     info: CommandInfo,
     parse: ParseFn,
     run: RunFn<C>,
     detail: DetailFn<C>,
     level: LevelFn<C>,
+    requires: RequiresFn<C>,
 }
 
 /// The future a [`Dynamic`] command's run returns.
@@ -254,6 +258,7 @@ impl<C: Sync + 'static> Registry<C> {
             run: run::<C, K>,
             detail: detail::<C, K>,
             level: level::<C, K>,
+            requires: requires::<C, K>,
         })
     }
 
@@ -270,6 +275,7 @@ impl<C: Sync + 'static> Registry<C> {
             run: run_streaming::<C, K>,
             detail: |_, _| None,
             level: |_, _, declared| declared,
+            requires: |_, _| Vec::new(),
         })
     }
 
@@ -398,11 +404,15 @@ impl<C: Sync + 'static> Registry<C> {
         let mut unfinished = Unfinished::new(&self.middleware, invocation);
         let result = match before.and_then(|()| confirm(&entry.info, destructive, request)) {
             Ok(()) => (entry.run)(ctx, parsed, request, items).await,
-            Err(e) if e.reason() == reason::CONFIRMATION_REQUIRED => {
-                Err(explain(e, (entry.detail)(ctx, &parsed)))
-            }
+            Err(e) if e.reason() == reason::CONFIRMATION_REQUIRED => Err(explain(
+                with_requirements(e, &(entry.requires)(ctx, &parsed)),
+                (entry.detail)(ctx, &parsed),
+            )),
             Err(e) => Err(e),
         };
+        // bn-2vhz: a failure's fix that reruns this command keeps what the
+        // call already gave, `--yes` included.
+        let result = result.map_err(|e| complete_fix(e, &entry.info, destructive, request));
         unfinished.finished(&result);
         result
     }
@@ -687,6 +697,58 @@ fn confirm(info: &CommandInfo, level: Destructive, request: &Request) -> Result<
     })
 }
 
+/// bn-2vhz: the confirmation error's fix with the flags the command is known
+/// to need besides `--yes` (a macro that names another session's secrets
+/// needs `--session`), so one rerun gets past both.
+fn with_requirements(error: CommandError, needs: &[String]) -> CommandError {
+    if needs.is_empty() {
+        return error;
+    }
+    let Some(mut line) = error.fix().map(ToOwned::to_owned) else {
+        return error;
+    };
+    for need in needs {
+        let flag = need.split(' ').next().unwrap_or(need);
+        if !line.split(' ').any(|w| w == flag) {
+            line.push(' ');
+            line.push_str(need);
+        }
+    }
+    rewrite_fix(error, line)
+}
+
+/// `error` with its fix replaced (everything else kept).
+fn rewrite_fix(error: CommandError, fix: String) -> CommandError {
+    error.with_fix(fix)
+}
+
+/// bn-2vhz: a failed call's fix that reruns this same command, on a call
+/// that was confirmed with `--yes`, keeps the `--yes`: the rerun needs it
+/// as much as the call did. A fix for another command, a look (`--dry-run`)
+/// or help is left alone.
+fn complete_fix(
+    error: CommandError,
+    info: &CommandInfo,
+    level: Destructive,
+    request: &Request,
+) -> CommandError {
+    let Some(fix) = error.fix().map(ToOwned::to_owned) else {
+        return error;
+    };
+    let head = format!("teapot {}", info.spec().words());
+    let same = fix == head || fix.starts_with(&format!("{head} "));
+    let words: Vec<&str> = fix.split(' ').collect();
+    let skip = ["--yes", "--dry-run", "--help", "-h"];
+    if !same
+        || !matches!(level, Destructive::Confirm)
+        || request.confirmation != Confirmation::Yes
+        || words.iter().any(|w| skip.contains(w))
+    {
+        return error;
+    }
+    rewrite_fix(error, format!("{fix} --yes"))
+}
+
 /// bn-1ocx: the command's own words in a missing-confirmation error: in its
 /// message (an agent reads it) and as a `will-do` advice (a prompt shows it
 /// before it asks).
@@ -711,6 +773,12 @@ fn detail<C: Sync + 'static, K: Handler<C>>(ctx: &C, parsed: &Parsed) -> Option<
     parsed
         .downcast_ref::<K::Args>()
         .and_then(|args| K::confirm_detail(ctx, args))
+}
+
+fn requires<C: Sync + 'static, K: Handler<C>>(ctx: &C, parsed: &Parsed) -> Vec<String> {
+    parsed
+        .downcast_ref::<K::Args>()
+        .map_or_else(Vec::new, |args| K::confirm_requires(ctx, args))
 }
 
 fn level<C: Sync + 'static, K: Handler<C>>(

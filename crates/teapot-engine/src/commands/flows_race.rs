@@ -27,8 +27,8 @@ use std::future::Future;
 use asupersync::Cx;
 use serde_json::{Value, json};
 use teapot_api::commands::flows_race::{
-    CHECK_ID, DEFAULT_TIMES, FlowRaced, FlowsRace, FlowsRaceArgs, JOB_KIND, RaceFinding, RaceGroup,
-    reasons,
+    CHECK_ID, DEFAULT_TIMES, FlowRaced, FlowsRace, FlowsRaceArgs, JOB_KIND, REPRO_STATE,
+    RaceFinding, RaceGroup, reasons,
 };
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
@@ -46,6 +46,7 @@ use teapot_store::macros::MacroDir;
 use teapot_store::query::BodyRead;
 use teapot_store::record::MessageKind;
 
+use super::findings::FindingsHost;
 use super::flows::{open_reader, shell_word, written};
 use super::flows_minimise::request_body;
 use super::flows_replay::{destination, origin_text, resolve};
@@ -65,6 +66,7 @@ use crate::race::{
 };
 use crate::replay::{Message, Send};
 use crate::sessions::{SendOptions, SessionRequest};
+use teapot_store::findings::Repro;
 
 /// The tag on every flow a race sends.
 const TAG: &str = "race";
@@ -668,7 +670,7 @@ fn stored(out: &FlowRaced) -> Value {
 async fn record_finding(
     ctx: &EngineCtx,
     cx: &Cx,
-    p: &Planned,
+    (p, args): (&Planned, &FlowsRaceArgs),
     endpoint: Endpoint,
     out: &FlowRaced,
     result: &RaceResult,
@@ -736,6 +738,25 @@ async fn record_finding(
             ),
         )
     })?;
+    // bn-26qq: the reproduction is the race itself: the same flows, count and
+    // session, so `findings repro` and the report can re-run it.
+    let line = once_line(p, args);
+    let at = done.recorded.id;
+    let stored = FindingsHost::write(ctx, move |conn| {
+        let note = json!({"command": line});
+        let repro = Repro {
+            flow: None,
+            state: REPRO_STATE,
+            note: Some(&note),
+        };
+        teapot_store::findings::set_repro(conn, at, &repro)
+            .map(|found| (found, false))
+            .map_err(|e| CommandError::system(reason::INTERNAL, e.to_string()))
+    })
+    .await;
+    if !matches!(stored, Ok(true)) {
+        tracing::warn!("the race finding's reproduction was not stored");
+    }
     Ok(RaceFinding {
         id: u64::try_from(done.recorded.id).unwrap_or_default(),
         new: done.recorded.new,
@@ -744,7 +765,7 @@ async fn record_finding(
 }
 
 /// `teapot flows race ... --once --yes`: the call again with `--once`.
-fn once_line(p: &Planned) -> String {
+fn once_line(p: &Planned, args: &FlowsRaceArgs) -> String {
     let mut words: Vec<String> = Vec::new();
     if let Some(m) = &p.mac {
         words.push(format!(
@@ -759,6 +780,13 @@ fn once_line(p: &Planned) -> String {
     words.push(format!("--times {}", p.times));
     if let Some(name) = &p.chosen.used.name {
         words.push(format!("--session {}", shell_word(name)));
+    }
+    // bn-26qq: what makes the race the same race.
+    if args.http2 {
+        words.push("--http2".to_owned());
+    }
+    if let Some(rule) = &args.success {
+        words.push(format!("--success {}", shell_word(rule)));
     }
     format!("teapot flows race {} --once --yes", words.join(" "))
 }
@@ -1109,7 +1137,7 @@ async fn race_flows(
                     out.requested
                 ),
             )),
-            _ => match record_finding(ctx, &cx, &planned, endpoint, &out, &result, &flags).await {
+            _ => match record_finding(ctx, &cx, (&planned, &args), endpoint, &out, &result, &flags).await {
                 Ok(finding) => {
                     next = Some(format!("teapot findings show {}", finding.id));
                     advice.push(Advice::new(
@@ -1126,7 +1154,7 @@ async fn race_flows(
             },
         }
     } else if out.successes > 1 {
-        next = Some(once_line(&planned));
+        next = Some(once_line(&planned, &args));
         advice.push(Advice::new(
             AdviceLevel::Info,
             "race-once",

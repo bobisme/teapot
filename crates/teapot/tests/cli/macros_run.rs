@@ -1321,6 +1321,60 @@ body = { text = "password={{secret:bob.password}}" }
     );
 }
 
+/// bn-2vhz: every Fix line of a failing `macros run` is the call as given
+/// plus every requirement known at that point (`--yes`, `--session`), so
+/// running each one as printed gets further and the last one succeeds.
+#[test]
+fn each_fix_of_a_macros_run_runs_as_printed_and_the_chain_ends_in_success() {
+    let world = World::new(&[]);
+    world.macro_file("checkout", CHECKOUT);
+    for start in [
+        &["macros", "run", "checkout", "--until", "2"][..],
+        &["macros", "run", "checkout", "--until", "2", "--yes"][..],
+        &[
+            "macros",
+            "run",
+            "checkout",
+            "--until",
+            "2",
+            "--session",
+            "alice",
+        ][..],
+    ] {
+        let mut args: Vec<String> = start.iter().map(|a| (*a).to_owned()).collect();
+        let mut fixes = Vec::new();
+        let value = loop {
+            let words: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (exit, value) = world.checked(&words);
+            if exit == 0 {
+                break value;
+            }
+            let fix = value["error"]["fix"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no fix for {args:?}: {value:#}"))
+                .to_owned();
+            fixes.push(fix.clone());
+            assert!(fixes.len() <= 2, "{start:?}: still failing: {fixes:?}");
+            let rest = fix.strip_prefix("teapot ").expect("a teapot command");
+            // The CLI adds `--project DIR`; the harness adds its own.
+            let rest = rest.split(" --project ").next().unwrap_or(rest);
+            args = rest.split(' ').map(ToOwned::to_owned).collect();
+        };
+        assert_eq!(
+            find(&value, "outcome"),
+            Some(&Value::from("until")),
+            "{start:?}: {value:#}"
+        );
+        // The first fix already carries all of it: one rerun succeeds.
+        assert!(fixes.len() <= 1, "{start:?}: {fixes:?}");
+        for fix in &fixes {
+            for part in ["--until 2", "--session alice", "--yes"] {
+                assert!(fix.contains(part), "{start:?}: {fix}");
+            }
+        }
+    }
+}
+
 /// The two-origin macro: step 1 sends alice's secret to her origin (A),
 /// which answers a 307 to B with a value the macro extracts; step 2 would
 /// send the secret to B, which is not one of alice's origins.

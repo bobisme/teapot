@@ -260,6 +260,13 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "race": {
+            "description": "For a race finding: the `teapot flows race` command that runs the\nrace again (the same flow, count and session). `teapot` and `curl`\nthen show one request of it. Empty with `--output`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "repro_state": {
             "description": "The reproduction state as stored (`minimised`, `not-minimised`,\n`none`, ...).",
             "type": "string"
