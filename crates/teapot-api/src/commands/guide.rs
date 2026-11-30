@@ -1022,6 +1022,10 @@ pub const TOPICS: &[Topic] = &[
                 "Read the finding it made (the id is in the result)",
                 "teapot findings show 1",
             ),
+            step(
+                "Read the race job's stored outcome groups and timing, finding or not (the job id is in the result)",
+                "teapot jobs show 1",
+            ),
         ],
     },
     Topic {

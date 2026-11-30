@@ -604,17 +604,37 @@ fn groups_of(result: &RaceResult, success: &[bool]) -> Vec<RaceGroup> {
     groups
 }
 
-/// `20 requests: 19 x 409, 1 x 200; 1 success`.
+/// `20 requests: 19 x 409, 1 x 200; 1 success`. Groups that would print the
+/// same label (`11 x 200, 9 x 200`) say their body length, and their success
+/// when even that is alike (`11 x 200 (31 bytes), 9 x 200 (40 bytes)`).
 fn summary(requested: u64, groups: &[RaceGroup], successes: u64) -> String {
+    let label = |g: &RaceGroup| g.status.map_or_else(|| g.state.clone(), |s| s.to_string());
     let parts: Vec<String> = groups
         .iter()
         .rev()
         .map(|g| {
-            format!(
-                "{} x {}",
-                g.count,
-                g.status.map_or_else(|| g.state.clone(), |s| s.to_string())
-            )
+            let same = |o: &&RaceGroup| label(o) == label(g);
+            let twins = groups.iter().filter(same).count() > 1;
+            let mut text = format!("{} x {}", g.count, label(g));
+            if twins {
+                let mut notes = Vec::new();
+                match g.length {
+                    Some(n) => notes.push(format!("{n} bytes")),
+                    None => notes.push("no body length".to_owned()),
+                }
+                let alike = groups
+                    .iter()
+                    .filter(same)
+                    .filter(|o| o.length == g.length)
+                    .count()
+                    > 1;
+                if alike {
+                    notes.push(if g.success { "success" } else { "not success" }.to_owned());
+                }
+                let _ =
+                    std::fmt::Write::write_fmt(&mut text, format_args!(" ({})", notes.join(", ")));
+            }
+            text
         })
         .collect();
     format!(
@@ -637,6 +657,7 @@ fn stored(out: &FlowRaced) -> Value {
         "release_bytes_attempted": out.release_bytes_attempted,
         "units": out.units,
         "successes": out.successes,
+        "release_spread_ns": out.release_spread_ns,
         "groups": out.groups,
         "finding": out.finding,
     })
@@ -1275,6 +1296,42 @@ mod tests {
         assert_eq!(
             summary(20, &groups, 1),
             "20 requests: 19 x 409, 1 x 200; 1 success"
+        );
+    }
+
+    fn group(status: u16, length: Option<u64>, success: bool, count: u64) -> RaceGroup {
+        RaceGroup {
+            state: "answered".to_owned(),
+            status: Some(status),
+            length,
+            success,
+            count,
+            flows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn summary_tells_equal_status_groups_apart() {
+        let groups = vec![
+            group(200, Some(40), true, 9),
+            group(200, Some(31), true, 11),
+        ];
+        assert_eq!(
+            summary(20, &groups, 20),
+            "20 requests: 11 x 200 (31 bytes), 9 x 200 (40 bytes); 20 successes"
+        );
+        let same_length = vec![
+            group(200, Some(31), false, 9),
+            group(200, Some(31), true, 11),
+        ];
+        assert_eq!(
+            summary(20, &same_length, 11),
+            "20 requests: 11 x 200 (31 bytes, success), 9 x 200 (31 bytes, not success); 11 successes"
+        );
+        let mixed = vec![group(200, None, true, 1), group(409, Some(5), false, 3)];
+        assert_eq!(
+            summary(4, &mixed, 1),
+            "4 requests: 3 x 409, 1 x 200; 1 success"
         );
     }
 }

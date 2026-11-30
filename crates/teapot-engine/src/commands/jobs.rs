@@ -42,9 +42,9 @@ use asupersync::Cx;
 use asupersync::time::sleep;
 use hallpass::stamp;
 use teapot_api::commands::jobs::{
-    DEFAULT_LIST_LIMIT, ENDING, INTERRUPTED, JobListed, JobLookup, JobStopped, JobsList,
-    JobsListArgs, JobsLookup, JobsLookupArgs, JobsStop, JobsStopArgs, JobsStopped, MAX_LIST_LIMIT,
-    RUNNING, STOP_WAIT_SECS, StateFilter,
+    DEFAULT_LIST_LIMIT, ENDING, INTERRUPTED, JobListed, JobLookup, JobShown, JobStopped, JobsList,
+    JobsListArgs, JobsLookup, JobsLookupArgs, JobsShow, JobsShowArgs, JobsStop, JobsStopArgs,
+    JobsStopped, MAX_LIST_LIMIT, RUNNING, STOP_WAIT_SECS, StateFilter, StoredRace,
 };
 use teapot_api::commands::requests::{LookupAccounting, LookupCharge, LookupPass, LookupUnits};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
@@ -1337,6 +1337,45 @@ fn lookup_job(
     Ok(reply)
 }
 
+/// A stored race result as read; a field the record lacks stays `None`.
+#[must_use]
+pub fn stored_race(result: &serde_json::Value) -> StoredRace {
+    let count = |name: &str| result.get(name).and_then(serde_json::Value::as_u64);
+    StoredRace {
+        requested: count("requested"),
+        released: count("released"),
+        successes: count("successes"),
+        release_spread_ns: count("release_spread_ns"),
+        groups: result
+            .get("groups")
+            .and_then(|g| serde_json::from_value(g.clone()).ok()),
+        finding: result
+            .get("finding")
+            .and_then(|f| serde_json::from_value(f.clone()).ok()),
+    }
+}
+
+fn show_job(ctx: &impl JobsCtx, args: &JobsShowArgs) -> Result<Reply<JobShown>, CommandError> {
+    let conn = open_store(ctx)?;
+    let Some(row) = stored(&conn, args.id)? else {
+        return Err(no_such_job(&conn, args.id));
+    };
+    let live = ctx.live();
+    let active = active_of(live.as_ref());
+    let shown = listed(&row, live.as_ref(), &active);
+    let race = (row.kind == "race" && shown.state != RUNNING && shown.state != ENDING)
+        .then(|| row.result.as_ref().map(stored_race))
+        .flatten();
+    let mut reply = Reply::new(JobShown {
+        id: row.id,
+        kind: row.kind,
+        state: shown.state,
+        race,
+    });
+    reply = reply.next("teapot jobs list");
+    Ok(reply)
+}
+
 macro_rules! handlers {
     ($ctx:ty) => {
         impl Handler<$ctx> for JobsList {
@@ -1345,6 +1384,15 @@ macro_rules! handlers {
                 args: JobsListArgs,
             ) -> impl Future<Output = Result<Reply<Vec<JobListed>>, CommandError>> + Send {
                 std::future::ready(list(ctx, &args))
+            }
+        }
+
+        impl Handler<$ctx> for JobsShow {
+            fn run(
+                ctx: &$ctx,
+                args: JobsShowArgs,
+            ) -> impl Future<Output = Result<Reply<JobShown>, CommandError>> + Send {
+                std::future::ready(show_job(ctx, &args))
             }
         }
 
@@ -1361,6 +1409,42 @@ macro_rules! handlers {
 
 handlers!(Offline);
 handlers!(EngineCtx);
+
+#[cfg(test)]
+mod stored_race_tests {
+    use serde_json::json;
+
+    use super::stored_race;
+
+    #[test]
+    fn a_current_record_reads_back_its_groups_and_timing() {
+        let race = stored_race(&json!({
+            "requested": 20, "released": 20, "successes": 11, "release_spread_ns": 900,
+            "groups": [
+                {"state": "answered", "status": 200, "length": 31, "success": true,
+                 "count": 11, "flows": [1, 2]},
+                {"state": "answered", "status": 200, "length": 40, "success": false,
+                 "count": 9, "flows": []},
+            ],
+            "finding": null,
+        }));
+        assert_eq!(race.release_spread_ns, Some(900));
+        assert_eq!(race.successes, Some(11));
+        let groups = race.groups.expect("groups");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1].length, Some(40));
+        assert!(race.finding.is_none());
+    }
+
+    #[test]
+    fn an_older_record_shows_missing_fields_as_none_not_zero() {
+        let race = stored_race(&json!({"requested": 5, "released": 5}));
+        assert_eq!(race.requested, Some(5));
+        assert_eq!(race.successes, None);
+        assert_eq!(race.release_spread_ns, None);
+        assert_eq!(race.groups, None);
+    }
+}
 
 #[cfg(test)]
 mod challenge_tests {

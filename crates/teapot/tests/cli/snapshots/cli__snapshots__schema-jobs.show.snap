@@ -1,0 +1,378 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "JobsShowArgs": {
+        "description": "Arguments of `teapot jobs show ID`.",
+        "properties": {
+          "id": {
+            "description": "The job to read, from `jobs list`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/JobsShowArgs"
+  },
+  "command": "jobs show",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "jobs.show",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "JobShown": {
+        "description": "One job, with what its stored result holds.",
+        "properties": {
+          "id": {
+            "description": "The job's id.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "description": "Its kind. Text from the store: escaped before it reaches a terminal.",
+            "type": "string"
+          },
+          "race": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/StoredRace"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The stored result of a `race` job; null for another kind and for a\nrace job that has not ended or kept no result."
+          },
+          "state": {
+            "description": "Its state, as `jobs list` shows it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "state"
+        ],
+        "type": "object"
+      },
+      "RaceEvidenceGroup": {
+        "description": "One group of outcomes from a recorded race observation.",
+        "properties": {
+          "count": {
+            "description": "The number of requests in the group.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "length": {
+            "description": "Their response body length in bytes, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "How the requests ended.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Their HTTP status, when a response was recorded.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "success": {
+            "description": "Whether this group counted toward the observation's successes.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "state",
+          "success",
+          "count"
+        ],
+        "type": "object"
+      },
+      "RaceFinding": {
+        "description": "The finding `--once` recorded.",
+        "properties": {
+          "check": {
+            "description": "The check: [`CHECK_ID`].",
+            "type": "string"
+          },
+          "id": {
+            "description": "The finding's id (`teapot findings show ID`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "new": {
+            "description": "False when the same finding existed already (this report merged).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "new",
+          "check"
+        ],
+        "type": "object"
+      },
+      "StoredRace": {
+        "description": "What a race job's stored result holds. A field an older record did not\nkeep is null, never zero.",
+        "properties": {
+          "finding": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RaceFinding"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The finding the race recorded, if any."
+          },
+          "groups": {
+            "description": "Outcomes grouped by state, status, length and success; null when the\nrecord kept none.",
+            "items": {
+              "$ref": "#/$defs/RaceEvidenceGroup"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "release_spread_ns": {
+            "description": "Time between the first and last release in nanoseconds; null when not\nmeasured or not recorded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "released": {
+            "description": "Requests released, when recorded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "requested": {
+            "description": "Requests the race sent, when recorded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "successes": {
+            "description": "Outcomes that counted as successes, when recorded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "job": {
+        "$ref": "#/$defs/JobShown"
+      }
+    },
+    "required": [
+      "job",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Read what a finished job stored (a race's outcome groups and timing)"
+}

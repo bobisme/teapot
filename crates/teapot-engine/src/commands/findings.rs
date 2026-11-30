@@ -42,7 +42,7 @@ use teapot_api::commands::findings::{
     FindingPoint, FindingRepro, FindingStateChanged, FindingsActivity, FindingsDismiss,
     FindingsDismissArgs, FindingsFix, FindingsList, FindingsListArgs, FindingsListed,
     FindingsReopen, FindingsShow, FindingsShowArgs, FindingsStateArgs, MAX_EVIDENCE, MAX_LIMIT,
-    MAX_REASON, MAX_STATE_REASON, RaceFindingEvidence, SeverityCounts,
+    MAX_REASON, MAX_STATE_REASON, RaceFindingEvidence, SeverityCounts, release_span_text,
 };
 use teapot_api::commands::flows_race::{CHECK_ID as RACE_CHECK_ID, JOB_KIND as RACE_JOB_KIND};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
@@ -971,22 +971,13 @@ fn race_section(page: &mut String, race: &RaceFindingEvidence) {
     fact(page, "race job", &job);
     fact(page, "released", &race.released.to_string());
     fact(page, "successes", &race.successes.to_string());
-    let spread = race
-        .release_spread_ns
-        .map_or_else(|| "not recorded".to_owned(), |ns| format!("{ns} ns"));
-    fact(page, "release span", &spread);
+    fact(
+        page,
+        "release span",
+        &release_span_text(race.release_spread_ns),
+    );
     for group in &race.groups {
-        let mut outcome = format!("{} x {}", group.count, group.state);
-        if let Some(status) = group.status {
-            let _ = write!(outcome, ", HTTP {status}");
-        }
-        if let Some(length) = group.length {
-            let _ = write!(outcome, ", {length} bytes");
-        }
-        if group.success {
-            outcome.push_str(", counted as success");
-        }
-        fact(page, "outcome", &outcome);
+        fact(page, "outcome", &group.text());
     }
 }
 

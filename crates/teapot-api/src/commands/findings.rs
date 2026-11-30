@@ -393,6 +393,32 @@ pub struct RaceEvidenceGroup {
     pub count: u64,
 }
 
+impl RaceEvidenceGroup {
+    /// The group in words: `9 x answered, HTTP 200, 31 bytes, counted as
+    /// success`. Findings and the Jobs view print it alike.
+    #[must_use]
+    pub fn text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut outcome = format!("{} x {}", self.count, self.state);
+        if let Some(status) = self.status {
+            let _ = write!(outcome, ", HTTP {status}");
+        }
+        if let Some(length) = self.length {
+            let _ = write!(outcome, ", {length} bytes");
+        }
+        if self.success {
+            outcome.push_str(", counted as success");
+        }
+        outcome
+    }
+}
+
+/// The release span in words, or `not recorded` when it was not measured.
+#[must_use]
+pub fn release_span_text(ns: Option<u64>) -> String {
+    ns.map_or_else(|| "not recorded".to_owned(), |ns| format!("{ns} ns"))
+}
+
 /// The first observation's recorded evidence for a race finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RaceFindingEvidence {

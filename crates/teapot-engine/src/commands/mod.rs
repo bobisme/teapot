@@ -232,6 +232,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-19mi: jobs list (offline from the store), jobs stop (`.offline()`: with no engine no job runs).
     Registry::register::<teapot_api::commands::jobs::JobsList>,
     Registry::register::<teapot_api::commands::jobs::JobsLookup>,
+    Registry::register::<teapot_api::commands::jobs::JobsShow>,
     Registry::register::<teapot_api::commands::jobs::JobsStop>,
     // bn-ybs6: sitemap show.
     Registry::register::<teapot_api::commands::sitemap::SitemapShow>,
@@ -439,6 +440,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-19mi: jobs list|stop.
     Registry::register::<teapot_api::commands::jobs::JobsList>,
     Registry::register::<teapot_api::commands::jobs::JobsLookup>,
+    Registry::register::<teapot_api::commands::jobs::JobsShow>,
     Registry::register::<teapot_api::commands::jobs::JobsStop>,
     // bn-ybs6: sitemap show.
     Registry::register::<teapot_api::commands::sitemap::SitemapShow>,

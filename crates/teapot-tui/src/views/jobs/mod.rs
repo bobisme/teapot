@@ -43,9 +43,11 @@
 //!   status, length and success), with a row per flow so each can be opened.
 //!   A group without a flow still gets a row. At most [`MAX_RACE_ROWS`] rows
 //!   are drawn. The summary scrolls with `[` and `]` or the mouse wheel,
-//!   independently of the grid. No command reads a finished race's stored result, so this is
-//!   the reply of a `flows race` this session ran (the last [`MAX_RACES`]);
-//!   any other race job shows its row and explains the missing results.
+//!   independently of the grid. This is the reply of a `flows race` this
+//!   session ran (the last [`MAX_RACES`]). Any other race job reads its
+//!   stored result with `jobs show` and draws it as text (counts, release
+//!   span, outcome groups), also when it has no finding; a field an older
+//!   record lacks reads "not recorded", never zero.
 //! - anything else (authz compare, macro runs): the row's numbers.
 //!
 //! # Calls

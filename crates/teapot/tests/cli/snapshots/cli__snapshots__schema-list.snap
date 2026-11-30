@@ -718,6 +718,14 @@ expression: pretty(&listing)
       "summary": "Look up a referenced job and verify what Hallpass charged it"
     },
     {
+      "command": "jobs show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "jobs.show",
+      "streaming": false,
+      "summary": "Read what a finished job stored (a race's outcome groups and timing)"
+    },
+    {
       "command": "jobs stop",
       "destructive": 1,
       "effect": "mutating",

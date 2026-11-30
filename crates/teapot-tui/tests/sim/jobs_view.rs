@@ -24,13 +24,14 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use teapot_api::commands::crawl::{CrawlAuth, CrawlCut, CrawlReport, CrawlSettings, ReasonCount};
+use teapot_api::commands::findings::RaceEvidenceGroup;
 use teapot_api::commands::findings::SeverityCounts;
 use teapot_api::commands::flows::FlowRow;
 use teapot_api::commands::flows_race::{FlowRaced, RaceFinding, RaceGroup};
 use teapot_api::commands::fuzz::{
     FuzzPosition, FuzzReport, FuzzResults, FuzzRow, FuzzSort, StatusCount,
 };
-use teapot_api::commands::jobs::{JobListed, JobStopped, JobsStopped};
+use teapot_api::commands::jobs::{JobListed, JobShown, JobStopped, JobsStopped, StoredRace};
 use teapot_api::commands::scan::{
     MethodSkips, ScanCheckError, ScanEndpoint, ScanFindings, ScanPlanned, ScanProbe, ScanProgress,
     ScanReport, ScanRepros, ScanSelection, ScanSettings,
@@ -74,6 +75,8 @@ struct Engine {
     scans: BTreeMap<u64, ScanReport>,
     crawls: BTreeMap<u64, CrawlReport>,
     races: BTreeMap<u64, FlowRaced>,
+    /// What `jobs show` answers for a race job.
+    stored_races: BTreeMap<u64, StoredRace>,
     active_jobs: u64,
     refuse: BTreeMap<String, CommandError>,
 }
@@ -114,6 +117,7 @@ impl Fake {
                         | "scan.status"
                         | "fuzz.status"
                         | "fuzz.results"
+                        | "jobs.show"
                 )
             })
             .count()
@@ -274,6 +278,16 @@ impl Engine {
             }))),
             "jobs.list" => Ok(self.list(&call.args)),
             "jobs.stop" => self.stop(&call.args),
+            "jobs.show" => {
+                let id = call.args["id"].as_u64().unwrap_or(0);
+                let row = self.jobs.iter().find(|j| j.id == id).ok_or_else(missing)?;
+                Ok(envelope(to_value!(&JobShown {
+                    id,
+                    kind: row.kind.clone(),
+                    state: row.state.clone(),
+                    race: self.stored_races.get(&id).cloned(),
+                })))
+            }
             "fuzz.status" => self
                 .fuzz
                 .get(&job)
@@ -1338,7 +1352,7 @@ fn a_race_shows_the_grouped_table_of_the_reply_this_session_ran() {
     key(&mut sim, KeyCode::Enter);
     assert_eq!(sim.model().shell().view(), View::Flows);
     sim.key(Key::char('7'));
-    // A race this session did not run shows its row and says why.
+    // A race this session did not run, with no stored result, says so.
     fake.with(|e| {
         e.jobs
             .push(job(10, "race", "completed", 20, None, 0, 0, None));
@@ -1347,10 +1361,93 @@ fn a_race_shows_the_grouped_table_of_the_reply_this_session_ran() {
     select(&mut sim, 10);
     let words = flat(&sim.screen(LARGE.0, LARGE.1));
     assert!(
-        words.contains("grouped answers of this race are not held"),
+        words.contains("No result is stored for this job"),
         "{words}"
     );
     assert_snapshot("jobs_race_80x24", &small);
+}
+
+fn stored_group(status: u16, length: Option<u64>, success: bool, count: u64) -> RaceEvidenceGroup {
+    RaceEvidenceGroup {
+        state: "answered".to_owned(),
+        status: Some(status),
+        length,
+        success,
+        count,
+    }
+}
+
+#[test]
+fn a_stored_race_job_without_a_finding_shows_its_groups_and_timing() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        e.jobs
+            .push(job(10, "race", "completed", 20, None, 0, 0, None));
+        e.stored_races.insert(
+            10,
+            StoredRace {
+                requested: Some(20),
+                released: Some(20),
+                successes: Some(11),
+                release_spread_ns: Some(1500),
+                groups: Some(vec![
+                    stored_group(200, Some(31), true, 11),
+                    stored_group(200, Some(40), false, 9),
+                ]),
+                finding: None,
+            },
+        );
+    });
+    let (mut sim, _feed) = opened(&fake);
+    select(&mut sim, 10);
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    for needle in [
+        "requested 20 · released 20 · successes 11",
+        "release span 1500 ns",
+        "outcome: 11 x answered, HTTP 200, 31 bytes, counted as success",
+        "outcome: 9 x answered, HTTP 200, 40 bytes",
+    ] {
+        assert!(words.contains(needle), "{needle}: {words}");
+    }
+    assert!(!words.contains("finding #"), "{words}");
+    // One read for the selected job; nothing was sent.
+    assert_eq!(
+        fake.calls("jobs.show").last().expect("a call").args["id"],
+        json!(10)
+    );
+}
+
+#[test]
+fn an_older_stored_race_record_shows_missing_data_as_not_recorded() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        e.jobs
+            .push(job(10, "race", "completed", 20, None, 0, 0, None));
+        e.stored_races.insert(
+            10,
+            StoredRace {
+                requested: None,
+                released: Some(20),
+                successes: None,
+                release_spread_ns: None,
+                groups: None,
+                finding: None,
+            },
+        );
+    });
+    let (mut sim, _feed) = opened(&fake);
+    select(&mut sim, 10);
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    for needle in [
+        "requested not recorded · released 20 · successes not recorded",
+        "release span not recorded",
+        "outcome groups: not recorded by this older record",
+    ] {
+        assert!(words.contains(needle), "{needle}: {words}");
+    }
+    assert!(!words.contains("successes 0"), "{words}");
 }
 
 #[test]

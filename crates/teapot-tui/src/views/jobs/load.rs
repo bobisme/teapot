@@ -8,7 +8,9 @@
 use serde_json::{Value, json};
 use teapot_api::commands::crawl::CrawlReport;
 use teapot_api::commands::fuzz::{FuzzReport, FuzzResults, FuzzResultsArgs, FuzzRow, FuzzSort};
-use teapot_api::commands::jobs::{JobListed, JobsListArgs, JobsStopArgs, JobsStopped, StateFilter};
+use teapot_api::commands::jobs::{
+    JobListed, JobShown, JobsListArgs, JobsStopArgs, JobsStopped, StateFilter,
+};
 use teapot_api::commands::scan::ScanReport;
 use teapot_api::registry::{CommandError, Envelope};
 
@@ -39,6 +41,9 @@ pub(super) enum Detail {
     Crawl(Box<CrawlReport>),
     Scan(Box<ScanReport>),
     Fuzz(Box<FuzzReport>),
+    /// A race job's stored result (`jobs show`), read for a race this
+    /// session did not run.
+    Race(Box<JobShown>),
     /// A kind with no status command of its own (race, authz-compare,
     /// macro-run, ...): the row's numbers are all there is.
     Plain,
@@ -153,6 +158,7 @@ pub(super) fn status_command(kind: &str) -> Option<&'static str> {
         "crawl" => Some("crawl.status"),
         "scan" => Some("scan.status"),
         "fuzz" => Some("fuzz.status"),
+        "race" => Some("jobs.show"),
         _ => None,
     }
 }
@@ -164,7 +170,12 @@ pub(super) fn read_detail(client: &SharedClient, id: u64, kind: &str) -> Result<
     let Some(command) = status_command(kind) else {
         return Ok(Detail::Plain);
     };
-    let envelope = ask(client, command, json!({ "job": id }))?;
+    let args = if kind == "race" {
+        json!({ "id": id })
+    } else {
+        json!({ "job": id })
+    };
+    let envelope = ask(client, command, args)?;
     let bad = |e: &serde_json::Error| odd(command, e);
     match kind {
         "crawl" => serde_json::from_value(envelope.value)
@@ -172,6 +183,9 @@ pub(super) fn read_detail(client: &SharedClient, id: u64, kind: &str) -> Result<
             .map_err(|e| bad(&e)),
         "scan" => serde_json::from_value(envelope.value)
             .map(|r| Detail::Scan(Box::new(r)))
+            .map_err(|e| bad(&e)),
+        "race" => serde_json::from_value(envelope.value)
+            .map(|r| Detail::Race(Box::new(r)))
             .map_err(|e| bad(&e)),
         _ => serde_json::from_value(envelope.value)
             .map(|r| Detail::Fuzz(Box::new(r)))

@@ -692,7 +692,7 @@ impl JobsView {
                 Ok(Detail::Scan(r)) => scan_lines(r, &mut lines),
                 Ok(Detail::Crawl(r)) => crawl_lines(r, &mut lines),
                 Ok(Detail::Fuzz(r)) => fuzz_lines(r, &mut lines),
-                Ok(Detail::Plain) => {}
+                Ok(Detail::Race(_) | Detail::Plain) => {}
                 Err(why) => {
                     section(&mut lines, "Status");
                     lines.push(DLine::new(
@@ -711,14 +711,7 @@ impl JobsView {
             if let Some(race) = self.races.iter().find(|r| r.job == Some(job.id)) {
                 race_lines(race, &mut lines);
             } else {
-                section(&mut lines, "Race");
-                lines.push(DLine::new(
-                    "The grouped answers of this race are not held: no command reads a \
-                     finished race's result back. The reply of a `flows race` run in this \
-                     session is kept here; the race's flows carry the tag `race` \
-                     (teapot flows list tag:race).",
-                    Role::Muted,
-                ));
+                self.stored_race_lines(job, &mut lines);
             }
         } else if status_less(&job.kind) {
             section(&mut lines, "Detail");
@@ -729,6 +722,87 @@ impl JobsView {
             ));
         }
         lines
+    }
+
+    /// The stored result of a race job this session did not run, read with
+    /// `jobs show`: read-only, and a field the record lacks says so.
+    fn stored_race_lines(&self, job: &JobListed, lines: &mut Vec<DLine>) {
+        section(lines, "Race (stored result)");
+        let held = self.detail.as_ref().filter(|d| d.id == job.id);
+        let Some(held) = held else {
+            lines.push(DLine::new("reading the stored result…", Role::Muted));
+            return;
+        };
+        let shown = match &held.result {
+            Ok(Detail::Race(shown)) => shown,
+            Ok(_) => return,
+            Err(why) => {
+                lines.push(DLine::new(
+                    format!("could not be read: {}", short(why)),
+                    Role::Error,
+                ));
+                return;
+            }
+        };
+        let Some(race) = &shown.race else {
+            lines.push(DLine::new(
+                "No result is stored for this job (it has not ended, or it kept none).",
+                Role::Muted,
+            ));
+            return;
+        };
+        let count = |n: Option<u64>| n.map_or_else(|| "not recorded".to_owned(), |n| n.to_string());
+        lines.push(DLine::new(
+            format!(
+                "requested {} · released {} · successes {}",
+                count(race.requested),
+                count(race.released),
+                count(race.successes)
+            ),
+            Role::Text,
+        ));
+        lines.push(DLine::new(
+            format!(
+                "release span {}",
+                teapot_api::commands::findings::release_span_text(race.release_spread_ns)
+            ),
+            Role::Text,
+        ));
+        match &race.groups {
+            None => lines.push(DLine::new(
+                "outcome groups: not recorded by this older record",
+                Role::Muted,
+            )),
+            Some(groups) if groups.is_empty() => lines.push(DLine::new(
+                "outcome groups: none (no request got an outcome)",
+                Role::Muted,
+            )),
+            Some(groups) => {
+                for group in groups.iter().take(MAX_STORED_GROUPS) {
+                    lines.push(DLine::new(
+                        format!("outcome: {}", words(&group.text(), 100)),
+                        Role::Text,
+                    ));
+                }
+                if groups.len() > MAX_STORED_GROUPS {
+                    lines.push(DLine::new(
+                        format!("… {} more groups", groups.len() - MAX_STORED_GROUPS),
+                        Role::Muted,
+                    ));
+                }
+            }
+        }
+        if let Some(f) = &race.finding {
+            lines.push(DLine::new(
+                format!(
+                    "finding #{} ({}): teapot findings show {}",
+                    f.id,
+                    words(&f.check, 30),
+                    f.id
+                ),
+                Role::Error,
+            ));
+        }
     }
 
     fn draw_detail(&self, surface: &mut Surface<'_, '_>, area: Rect) {
@@ -1068,6 +1142,9 @@ fn draw_lines(surface: &mut Surface<'_, '_>, body: Rect, lines: &[DLine], width:
         );
     }
 }
+
+/// Stored outcome groups drawn.
+const MAX_STORED_GROUPS: usize = 50;
 
 /// Kinds that have no status command and no detail of their own.
 fn status_less(kind: &str) -> bool {

@@ -2,13 +2,14 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-list, lookup, stop
+list, lookup, show, stop
 
 Usage: teapot jobs [OPTIONS] <COMMAND>
 
 Commands:
   list    List jobs: what is running, what ended and how
   lookup  Look up a referenced job and verify what Hallpass charged it
+  show    Read what a finished job stored (a race's outcome groups and timing)
   stop    Stop one job, or every job, and wait for it to end
   help    Print this message or the help of the given subcommand(s)
 

@@ -813,6 +813,7 @@ const RACE_WALK: &[Row] = &[
         "flows.race",
     ),
     ("teapot findings show 1", 0, ""),
+    ("teapot jobs show 1", 0, ""),
 ];
 
 fn race_recipe(mode: Mode) {
@@ -821,7 +822,11 @@ fn race_recipe(mode: Mode) {
     let coupon = format!("/app/race/coupon/guide-{}/redeem", mode.name());
     let flow = import(&w, "POST", &coupon, "coupon");
     let ran = walk(&w, mode, "race", RACE_WALK, |w, line| {
-        if line.contains("findings show") {
+        if line.contains("jobs show") {
+            let jobs = read(w, &["jobs", "list", "--kind", "race"]);
+            let id = jobs["jobs"][0]["id"].to_string();
+            vec![("1", id)]
+        } else if line.contains("findings show") {
             let found = read(w, &["findings", "list", "--ungrouped"]);
             let id = found["findings"]["rows"][0]["id"].to_string();
             vec![("1", id)]

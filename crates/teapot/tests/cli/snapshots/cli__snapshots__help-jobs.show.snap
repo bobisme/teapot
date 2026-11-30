@@ -1,0 +1,46 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Read what a finished job stored (a race's outcome groups and timing)
+
+Usage: teapot jobs show [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The job to read, from `jobs list`.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Reads one job from the store without sending anything. For a `race` job that has ended, `race` holds the recorded release counts, the release span and the outcome groups (state, status, body length, success, count), also when the race recorded no finding. A record that did not keep a field shows null for it, not zero. Other kinds have `race` null: use their own status command. An id that no job has exits 1 and names the nearest ids. Works with or without a running engine.
+
+Examples:
+  # Read a race job
+  teapot jobs show 9 --json
+
+Agent workflow:
+  # Find the race job
+  teapot jobs list --kind race
+
+  # Read its stored outcome groups
+  teapot jobs show 9
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

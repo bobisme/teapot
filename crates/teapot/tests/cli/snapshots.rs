@@ -491,6 +491,11 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "jobs.lookup",
         "succeeds only for a reference a job recorded, and the scratch project has none; jobs.rs checks its real output and stable unknown/invalid-ref errors, while this module snapshots the complete schema",
     ),
+    // bn-2co8: jobs show.
+    (
+        "jobs.show",
+        "succeeds only for a job the store holds, and the scratch project has none; jobs.rs checks its real output for a race with and without groups and an unknown id, while this module snapshots the complete schema",
+    ),
     // bn-u4h5: current accounting snapshots of caller-grouped work.
     (
         "runs.show",
@@ -1477,6 +1482,8 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     // M4 (notes/m4-layout.md): one slot per bone.
     // bn-19mi: jobs stop (the scratch project has no job 3).
     ("teapot jobs stop 3", 1),
+    // bn-2co8: jobs show (the scratch project has no job 9).
+    ("teapot jobs show 9 --json", 1),
     ("teapot jobs stop 3 --json", 1),
     // bn-2mm2: macros list|show|remove (the scratch project has no macro `checkout`).
     ("teapot macros show checkout", 1),
@@ -1834,6 +1841,10 @@ const SHOWS_CAPTURED: &[&str] = &[
 /// Every other command, and why it prints no captured bytes. A new command is
 /// in neither list until someone decides, and the test fails until then.
 const NO_CAPTURED: &[(&str, &str)] = &[
+    (
+        "jobs.show",
+        "fixed job kind/state words and counts, outcome states and statuses the engine recorded; no peer payload bytes",
+    ),
     (
         "jobs.lookup",
         "a caller reference, fixed job kind/state/reason words, destination addresses, and Hallpass receipt facts; no peer payload bytes",

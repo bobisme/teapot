@@ -30,7 +30,7 @@ Commands:
   guide       Walk through a task, command by command
   hosts       add, list, remove, suggest
   intercept   off, on, queue, rules, status, ws
-  jobs        list, lookup, stop
+  jobs        list, lookup, show, stop
   leads       dismiss, list, promote, show, status
   lua         eval
   macros      check, create, list, record, remove, run, show, stop, verify

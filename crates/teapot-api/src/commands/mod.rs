@@ -207,6 +207,7 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<jobs::JobsList>,
     // bn-186x: referenced job Hallpass accounting.
     CommandInfo::of::<jobs::JobsLookup>,
+    CommandInfo::of::<jobs::JobsShow>,
     CommandInfo::of::<jobs::JobsStop>,
     // bn-ybs6: sitemap show.
     CommandInfo::of::<sitemap::SitemapShow>,

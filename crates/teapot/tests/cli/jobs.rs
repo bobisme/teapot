@@ -67,6 +67,19 @@ impl Fixture {
     /// requests, and its end if it has one (a row with none is left
     /// `running`, as a crash leaves it).
     fn job(&self, id: u64, kind: &str, session: Option<&str>, sent: u64, ended: Option<Ended>) {
+        self.job_with(id, kind, session, sent, ended, json!({}));
+    }
+
+    /// [`Fixture::job`] with the stored result of a job that ended.
+    fn job_with(
+        &self,
+        id: u64,
+        kind: &str,
+        session: Option<&str>,
+        sent: u64,
+        ended: Option<Ended>,
+        result: Value,
+    ) {
         let dir = ProjectDir::new(&self.root);
         let acquired = dir.acquire("test").expect("acquire");
         let conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
@@ -111,7 +124,7 @@ impl Fixture {
                         state: end.state,
                         ended_at: started + time::Duration::seconds(end.after_secs),
                         reason: end.reason.map(str::to_owned),
-                        result: json!({}),
+                        result,
                         counters,
                     },
                 )
@@ -493,6 +506,56 @@ fn list_is_bounded_and_says_the_command_for_the_rest() {
 }
 
 // ---- stop: no engine, finished, unknown ------------------------------------------------
+
+#[test]
+fn show_reads_a_stored_race_result_with_or_without_a_finding_and_old_records() {
+    let fx = Fixture::new();
+    let end = || {
+        Some(Ended {
+            state: JobState::Completed,
+            reason: None,
+            after_secs: 3,
+        })
+    };
+    let group = |status: u16, length: u64, success: bool, count: u64| {
+        json!({"state": "answered", "status": status, "length": length,
+               "success": success, "count": count, "flows": [1, 2]})
+    };
+    fx.job_with(
+        1,
+        "race",
+        None,
+        20,
+        end(),
+        json!({"requested": 20, "released": 20, "successes": 11, "release_spread_ns": 1200,
+               "groups": [group(200, 31, true, 11), group(200, 40, false, 9)],
+               "finding": null}),
+    );
+    // An older record: no timing, no groups.
+    fx.job_with(
+        2,
+        "race",
+        None,
+        5,
+        end(),
+        json!({"requested": 5, "released": 5}),
+    );
+    fx.job(3, "crawl", None, 5, end());
+    let v = fx.json(&["jobs", "show", "1"], 0);
+    let race = &v["job"]["race"];
+    assert_eq!(race["successes"], 11);
+    assert_eq!(race["release_spread_ns"], 1200);
+    assert_eq!(race["groups"][0]["length"], 31);
+    assert_eq!(race["groups"][1]["length"], 40);
+    assert!(race["finding"].is_null(), "{v:#}");
+    let old = &fx.json(&["jobs", "show", "2"], 0)["job"]["race"];
+    assert_eq!(old["released"], 5);
+    assert!(old["successes"].is_null(), "{old:#}");
+    assert!(old["release_spread_ns"].is_null(), "{old:#}");
+    assert!(old["groups"].is_null(), "{old:#}");
+    assert!(fx.json(&["jobs", "show", "3"], 0)["job"]["race"].is_null());
+    fx.json(&["jobs", "show", "99"], 1);
+}
 
 #[test]
 fn stop_of_a_finished_job_is_a_no_op_with_advice() {

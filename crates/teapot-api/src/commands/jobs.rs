@@ -26,6 +26,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::commands::findings::RaceEvidenceGroup;
+use crate::commands::flows_race::RaceFinding;
 use crate::commands::requests::LookupAccounting;
 use crate::registry::{ArgHint, Command, CommandSpec, Example, Redaction};
 
@@ -281,6 +283,78 @@ impl Command for JobsLookup {
         "Verify a referenced job after it ends",
         "teapot jobs lookup nightly-scan --json",
     )]);
+}
+
+/// Arguments of `teapot jobs show ID`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct JobsShowArgs {
+    /// The job to read, from `jobs list`.
+    pub id: u64,
+}
+
+/// What a race job's stored result holds. A field an older record did not
+/// keep is null, never zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoredRace {
+    /// Requests the race sent, when recorded.
+    pub requested: Option<u64>,
+    /// Requests released, when recorded.
+    pub released: Option<u64>,
+    /// Outcomes that counted as successes, when recorded.
+    pub successes: Option<u64>,
+    /// Time between the first and last release in nanoseconds; null when not
+    /// measured or not recorded.
+    pub release_spread_ns: Option<u64>,
+    /// Outcomes grouped by state, status, length and success; null when the
+    /// record kept none.
+    pub groups: Option<Vec<RaceEvidenceGroup>>,
+    /// The finding the race recorded, if any.
+    pub finding: Option<RaceFinding>,
+}
+
+/// One job, with what its stored result holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct JobShown {
+    /// The job's id.
+    pub id: u64,
+    /// Its kind. Text from the store: escaped before it reaches a terminal.
+    pub kind: String,
+    /// Its state, as `jobs list` shows it.
+    pub state: String,
+    /// The stored result of a `race` job; null for another kind and for a
+    /// race job that has not ended or kept no result.
+    pub race: Option<StoredRace>,
+}
+
+/// `teapot jobs show`.
+#[derive(Debug)]
+pub struct JobsShow;
+
+impl Command for JobsShow {
+    type Args = JobsShowArgs;
+    type Output = JobShown;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "jobs.show",
+        "Read what a finished job stored (a race's outcome groups and timing)",
+        "job",
+    )
+    .about(
+        "Reads one job from the store without sending anything. For a `race` job that has \
+         ended, `race` holds the recorded release counts, the release span and the outcome \
+         groups (state, status, body length, success, count), also when the race recorded no \
+         finding. A record that did not keep a field shows null for it, not zero. Other kinds \
+         have `race` null: use their own status command. An id that no job has exits 1 and \
+         names the nearest ids. Works with or without a running engine.",
+    )
+    .offline()
+    .facts_as_lines()
+    .ascii_text()
+    .args(&[ArgHint::positional("id").value_name("ID")])
+    .examples(&[Example::new("Read a race job", "teapot jobs show 9 --json")])
+    .workflow(&[
+        Example::new("Find the race job", "teapot jobs list --kind race"),
+        Example::new("Read its stored outcome groups", "teapot jobs show 9"),
+    ]);
 }
 
 /// Arguments of `teapot jobs stop`.
