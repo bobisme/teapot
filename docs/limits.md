@@ -85,9 +85,9 @@ upstream-proxy mode. See
   Under enforcement, Playpen's host broker verifies the ledger and writes
   the ledger and witness. The
   [manual Playpen spend test](../crates/teapot/tests/cli/enforce_spend.rs)
-  exercises this path (`bn-qfk4`). The vendor dependency remains
-  until a reviewed pinned remote revision is available (`bn-2pp`). See
-  [Hallpass integration](../notes/hallpass-api.md) and [Vendor pins](../vendor/README.md).
+  exercises this path (`bn-qfk4`). hallpass comes from crates.io at
+  exactly 0.2.0 (`bn-2pp`). See
+  [Hallpass integration](../notes/hallpass-api.md).
 
 ## Browser crawl, sessions and challenges
 
@@ -240,9 +240,9 @@ upstream-proxy mode. See
   [Plan §12](../notes/plan.md#12-risks) and the [lab driver](../crates/teapot-lab/src/driver.rs).
 - The HTTP/1 parser and output escaping have fuzz and regression coverage.
   Pinned asupersync and frankentui are pre-1.0 dependencies. The pinned stable
-  Rust toolchain and vendored frankentui fix avoid relying on upstream
+  Rust toolchain and the pinned frankentui fork avoid relying on upstream
   release compatibility. See [Build speed](../notes/build-speed.md),
-  [Vendor pins](../vendor/README.md) and [Plan §12](../notes/plan.md#12-risks).
+  [Licensing](licensing.md#ftui-core-fork) and [Plan §12](../notes/plan.md#12-risks).
   Redistribution is subject to the shipped third-party notices and riders.
   See [Licensing](licensing.md).
 

@@ -3128,7 +3128,7 @@ impl GCase {
 }
 
 /// hallpass's `Pass::permits_named` for these passes, written from
-/// `vendor/hallpass/src/decision.rs` (df90119), not from teapot: the window
+/// hallpass `src/decision.rs` (df90119), not from teapot: the window
 /// is open; an IPv6 form carrying IPv4 is refused (none is generated: the
 /// mapped form is unmapped first, plan 9.5 step 2); no network ranges are
 /// generated, so no network-or-broadcast rule; then the first destination
