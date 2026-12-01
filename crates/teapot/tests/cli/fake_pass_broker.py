@@ -7,7 +7,7 @@ import socket
 import sys
 import tomllib
 
-REVISION = "7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"
+REVISION = "c49daca22181193d5b0299a6767336c96d3707f8"
 CAPABILITIES = [
     "hello", "pass", "watch", "block-spend", "referenced-spend", "spend-batch",
     "receipt", "verified-ledger",

@@ -278,7 +278,7 @@ impl World {
             r#"#!/bin/sh
 case "$1" in
 --version) echo "playpen 0.1.0"; exit 0 ;;
-version) echo '{{"capabilities":["pass-broker-v1"],"hallpass_revision":"7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"}}'; exit 0 ;;
+version) echo '{{"capabilities":["pass-broker-v1"],"hallpass_revision":"c49daca22181193d5b0299a6767336c96d3707f8"}}'; exit 0 ;;
 doctor) echo '{doctor}'; [ "{ok}" = yes ]; exit $? ;;
 run)
   if [ "$2" = "--help" ]; then
@@ -343,7 +343,7 @@ exit 1
             r#"#!/bin/sh
 case "$1" in
 --version) echo "playpen 0.1.0"; exit 0 ;;
-version) echo '{{"capabilities":["pass-broker-v1"],"hallpass_revision":"7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"}}'; exit 0 ;;
+version) echo '{{"capabilities":["pass-broker-v1"],"hallpass_revision":"c49daca22181193d5b0299a6767336c96d3707f8"}}'; exit 0 ;;
 doctor) echo '{{"ok":true,"checks":[{{"name":"namespaces","ok":true,"detail":"fine"}}]}}'; exit 0 ;;
 run)
   if [ "$2" = "--help" ]; then echo "Usage: playpen run --pass P --host H --expose D --report R --display -- CMD"; exit 0; fi

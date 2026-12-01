@@ -14,7 +14,11 @@ use serde_json::{Value, json};
 use teapot_core::dirs::Env;
 
 pub const PROTOCOL: &str = "pass-broker-v1";
-pub const HALLPASS_REVISION: &str = "7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff";
+/// The git commit of the hallpass crate teapot is built with; playpen's
+/// `version --json` must report the same one. The test
+/// `hallpass_revision_is_the_built_crates_commit` keeps it in step with
+/// `Cargo.lock`.
+pub const HALLPASS_REVISION: &str = "c49daca22181193d5b0299a6767336c96d3707f8";
 const SOCKET_ENV: &str = "PLAYPEN_PASS_BROKER";
 const MAX_REQUEST: usize = 1024 * 1024;
 const MAX_REPLY: u64 = 64 * 1024 * 1024;
@@ -226,10 +230,23 @@ struct FoundReceipt {
     time: String,
     digest: String,
     charges: Vec<hallpass::DebitCharge>,
-    targets: Vec<hallpass::RecordedTarget>,
-    /// Absent from a broker that predates hallpass's test-clock marks.
-    #[serde(default)]
+    /// hallpass 0.2.0's `ReceiptView`: the reference and every recorded
+    /// target, every key present.
+    receipt: FoundReceiptView,
     test_clock: bool,
+}
+
+#[derive(Deserialize)]
+struct FoundReceiptView {
+    caller_ref: Option<String>,
+    targets: Vec<FoundTarget>,
+}
+
+#[derive(Deserialize)]
+struct FoundTarget {
+    target: String,
+    name: Option<String>,
+    label: String,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +264,15 @@ struct ReceiptReply {
 }
 
 impl ReceiptReply {
+    /// The reply, and every match in it, is for `reference`.
+    fn is_for(&self, reference: &str) -> bool {
+        self.caller_ref == reference
+            && self
+                .matches
+                .iter()
+                .all(|found| found.receipt.caller_ref.as_deref() == Some(reference))
+    }
+
     fn verified_result(&self) -> Result<&'static str, String> {
         // The receipt operation sees the available chain. After an adoption,
         // a visible match (or its absence) cannot by itself establish what
@@ -320,7 +346,7 @@ impl Broker {
         let reply = self.read_evidence(OP, &json!({"op": OP, "caller_ref": reference}), pass)?;
         let value: ReceiptReply =
             serde_json::from_value(reply).map_err(|error| self.error(error))?;
-        if value.caller_ref != reference {
+        if !value.is_for(reference) {
             return Err(self.error("Playpen broker returned evidence for a different reference"));
         }
         let witness = checked_witness(&value.witness)
@@ -343,6 +369,7 @@ impl Broker {
                     receipt: hallpass::evidence::ReceiptView {
                         caller_ref: Some(caller_ref.clone()),
                         targets: found
+                            .receipt
                             .targets
                             .into_iter()
                             .map(|target| hallpass::evidence::TargetView {
@@ -438,6 +465,36 @@ impl Broker {
 mod tests {
     use super::*;
 
+    /// `HALLPASS_REVISION` is the commit in the `.cargo_vcs_info.json` of
+    /// the hallpass crate this workspace resolves, so a hallpass upgrade
+    /// cannot leave teapot refusing every playpen built from the same crate.
+    #[test]
+    fn hallpass_revision_is_the_built_crates_commit() {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let out = std::process::Command::new(cargo)
+            .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("cargo metadata");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let meta: Value = serde_json::from_slice(&out.stdout).expect("metadata JSON");
+        let manifest = meta["packages"]
+            .as_array()
+            .expect("packages")
+            .iter()
+            .find(|p| p["name"] == "hallpass")
+            .and_then(|p| p["manifest_path"].as_str())
+            .expect("hallpass in the resolved graph");
+        let info = std::path::Path::new(manifest).with_file_name(".cargo_vcs_info.json");
+        let info: Value = serde_json::from_str(&std::fs::read_to_string(&info).expect("vcs info"))
+            .expect("vcs info JSON");
+        assert_eq!(info["git"]["sha1"], HALLPASS_REVISION);
+    }
+
     fn found() -> ReceiptReply {
         serde_json::from_value(json!({
             "pass_id": "test-pass",
@@ -446,7 +503,11 @@ mod tests {
             "match_count": 1,
             "matches": [{
                 "seq": 7, "time": "2026-11-27T00:00:00Z", "digest": Digest::of(b"pass").to_string(),
-                "charges": [{"counter": "requests", "n": 1}], "targets": [],
+                "charges": [{"counter": "requests", "n": 1}],
+                "receipt": {"caller_ref": "test-reference", "targets": [
+                    {"target": "10.99.1.1:8080/tcp", "name": null, "label": "lab"},
+                ]},
+                "test_clock": false,
             }],
             "truncated": false,
             "adoption_count": 0,
@@ -455,6 +516,17 @@ mod tests {
             "warnings": [],
         }))
         .expect("receipt fixture")
+    }
+
+    #[test]
+    fn a_match_recorded_under_another_reference_is_refused() {
+        assert!(found().is_for("test-reference"));
+        assert!(!found().is_for("other-reference"));
+        let mut stray = found();
+        stray.matches[0].receipt.caller_ref = Some("other-reference".to_owned());
+        assert!(!stray.is_for("test-reference"));
+        stray.matches[0].receipt.caller_ref = None;
+        assert!(!stray.is_for("test-reference"));
     }
 
     #[test]

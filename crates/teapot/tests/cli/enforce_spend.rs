@@ -551,8 +551,9 @@ fn a_real_spend_inside_playpen_writes_the_ledger_and_the_witness() {
         2,
         "{batch:#}"
     );
-    let witness = state.join("hallpass").join(format!("{PASS_ID}.witness"));
-    assert!(witness.is_file(), "no witness at {}", witness.display());
+    // hallpass 0.2.0 keeps the witness in one `<pass id>.state`.
+    let witness = state.join("hallpass").join(format!("{PASS_ID}.state"));
+    assert!(witness.is_file(), "no state file at {}", witness.display());
     let began = Instant::now();
     while !processes_mentioning(&dir).is_empty() {
         assert!(began.elapsed() < GUARD, "{:?}", processes_mentioning(&dir));

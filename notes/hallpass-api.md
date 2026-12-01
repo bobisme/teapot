@@ -99,11 +99,10 @@ What reaches teapot between the vendored `7c06ea8` and crates.io 0.2.0
   line: `hallpass ledger adopt --pass PASS --preview` (unwitnessed, changed or
   missing ledger) or `hallpass doctor --pass PASS` (damaged ledger or witness,
   a ledger elsewhere). `tests/lab/hallpass_disk.rs` covers both.
-- **The same ledger from two hallpass versions:** playpen's pass broker
-  (`--enforce`) still builds hallpass `7c06ea8` (playpen `Cargo.toml`), so an
-  enforced run writes `.witness` and version 1 batch lines that this teapot
-  then refuses. Until playpen moves to 0.2.0, do not mix enforced and
-  unenforced runs on one pass.
+- **The same ledger from two hallpass versions:** resolved 2026-12-01
+  (bn-22rg). playpen builds hallpass 0.2.0 too, and `HALLPASS_REVISION`
+  (`enforce/broker.rs`) is the crate's commit `c49daca`, which playpen's
+  `version --json` reports; a test keeps it equal to the resolved crate.
 - **A refused spend leaves no files:** no ledger, state or notes (except a
   revoked pass's note). The lock file is created.
 - **Ledger readers before 0.2.0** cannot read a `debit-batch` version 2 line.

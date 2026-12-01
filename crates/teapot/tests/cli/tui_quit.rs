@@ -257,7 +257,7 @@ version)
   if [ -e "${0%/*}/incompatible-broker" ]; then
     echo '{"capabilities":[],"hallpass_revision":"unknown"}'; exit 0
   fi
-  echo '{"capabilities":["pass-broker-v1"],"hallpass_revision":"7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"}'; exit 0 ;;
+  echo '{"capabilities":["pass-broker-v1"],"hallpass_revision":"c49daca22181193d5b0299a6767336c96d3707f8"}'; exit 0 ;;
 doctor) echo '{"ok":true,"checks":[]}'; exit 0 ;;
 run)
   if [ "$2" = "--help" ]; then
@@ -541,6 +541,29 @@ impl Tui {
         self.stdin.flush().expect("flush");
     }
 
+    /// Sends `q` and, when the quit dialog opens (a session that started
+    /// its own engine), confirms it with `y`; returns the exit code.
+    fn quit(&mut self) -> Option<i32> {
+        let before = self.seen().len();
+        self.send(b"q");
+        let began = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait") {
+                return status.code();
+            }
+            if self.seen()[before..].contains("Quit and stop") {
+                self.send(b"y");
+                return self.exit_code();
+            }
+            assert!(
+                began.elapsed() < GUARD,
+                "neither quit nor the quit dialog; the screen:\n{}",
+                compact_terminal_text(&self.seen())
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     /// The exit code once the process is gone.
     fn exit_code(&mut self) -> Option<i32> {
         let began = Instant::now();
@@ -548,7 +571,11 @@ impl Tui {
             if let Some(status) = self.child.try_wait().expect("wait") {
                 return status.code();
             }
-            assert!(began.elapsed() < GUARD, "the process is still running");
+            assert!(
+                began.elapsed() < GUARD,
+                "the process is still running; the screen:\n{}",
+                compact_terminal_text(&self.seen())
+            );
             std::thread::sleep(Duration::from_millis(25));
         }
     }
@@ -1482,6 +1509,7 @@ fn real_playpen_tui_role() {
     });
 
     for action in ["quit", "revoke", "narrow"] {
+        eprintln!("real playpen TUI: {action}");
         let world = World::new();
         attach_launch_pass(&world, "10.99.1.1");
         let pass = world.root().join("passes/tui.pass.toml");
@@ -1503,7 +1531,8 @@ fn real_playpen_tui_role() {
         let ledger =
             fs::read_to_string(pass.with_file_name("tui.pass.toml.ledger")).expect("host ledger");
         assert_eq!(ledger.lines().count(), 5, "{ledger}");
-        let witness = world.root().join("state/hallpass/tui-launch.witness");
+        // hallpass 0.2.0 keeps the witness in one `<pass id>.state`.
+        let witness = world.root().join("state/hallpass/tui-launch.state");
         assert!(
             witness.is_file(),
             "missing host witness {}",
@@ -1579,8 +1608,7 @@ fn check_broker_tui_receipts(world: &World, references: &[String]) {
 #[cfg(target_os = "linux")]
 fn finish_broker_tui(world: &World, tui: &mut Tui, pass: &Path, text: &str, action: &str) {
     if action == "quit" {
-        tui.send(b"q");
-        assert_eq!(tui.exit_code(), Some(0), "{}", tui.seen());
+        assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
         return;
     }
 
@@ -1603,6 +1631,5 @@ fn finish_broker_tui(world: &World, tui: &mut Tui, pass: &Path, text: &str, acti
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    tui.send(b"q");
-    let _ = tui.exit_code();
+    let _ = tui.quit();
 }
