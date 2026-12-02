@@ -87,8 +87,8 @@ pub struct MacrosCheckArgs {
     /// The macro: its file name without `.toml`.
     pub name: String,
     /// The flows the macro's steps were recorded from, one per step in step
-    /// order: IDs or `@sel`, repeatable or separated by
-    /// commas (the IDs `macros create --from` takes). Without them the
+    /// order: IDs, `@last`, `@-n` or `@sel`, repeatable or separated by
+    /// commas (the flows `macros create --from` takes). Without them the
     /// recorded responses are not checked.
     #[serde(default)]
     pub flows: Vec<String>,
@@ -106,7 +106,7 @@ pub struct MacrosCheckArgs {
     #[serde(default)]
     pub no_responses: bool,
     /// A second recording of the same steps, one flow per step in step
-    /// order (needs `--flows`); accepts the same IDs and `@sel`. A value a response issued that the file
+    /// order (needs `--flows`); accepts the same IDs and selectors. A value a response issued that the file
     /// writes literally is `stale-literal`; with a second recording, a value
     /// that is the same in both (a constant the server echoes) is not.
     #[serde(default)]
@@ -206,7 +206,7 @@ impl Command for MacrosCheck {
          - and the steps that change state.\n\n\
          --again takes a second recording of the same steps (one flow per step, with --flows): a value that is the same in both is a constant and is not reported. \
          A macro file does not record which flows it came from: name them with --flows, one per step in step order \
-         (IDs or `@sel`, as `macros create --from` takes). Without --flows the check looked at no response, so it fails (exit 3, `incomplete`, `responses-not-checked`). \
+         (IDs, `@last`, `@-n` or `@sel`, as `macros create --from` takes). Without --flows the check looked at no response, so it fails (exit 3, `incomplete`, `responses-not-checked`). \
          --no-responses says you want only what the file alone can tell (sessions, secrets, origins, state-changing steps): exit 0 when those are clean, `responses_checked` false, and an advice says what was not checked. \
          A recorded flow that is gone from the store is reported for its step: the check cannot vouch for it. \
          The check holds at most 32 MiB of bodies in all (1 MiB each); once that is spent, later bodies count as cut and the result has an `incomplete` finding (exit 3) saying how many bytes were read and at which step the budget ended. \
@@ -219,11 +219,11 @@ impl Command for MacrosCheck {
     .ascii_text()
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
-        ArgHint::flag("flows").value_name("ID|@sel,..."),
-        ArgHint::flag("from").value_name("ID|@sel,..."),
+        ArgHint::flag("flows").value_name("ID|@-n|@sel,..."),
+        ArgHint::flag("from").value_name("ID|@-n|@sel,..."),
         ArgHint::flag("session").value_name("NAME"),
         ArgHint::flag("no_responses"),
-        ArgHint::flag("again").value_name("ID|@sel,..."),
+        ArgHint::flag("again").value_name("ID|@-n|@sel,..."),
     ])
     .examples(&[
         Example::new(

@@ -41,7 +41,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::future::{Future, ready};
 
 use teapot_api::commands::macros_check::{
     BODY_BUDGET, CheckFinding, MAX_FLOWS, MacroChecked, MacrosCheck, MacrosCheckArgs,
@@ -61,7 +60,7 @@ use teapot_store::selector::{Selector, SelectorError};
 use teapot_store::sessions;
 
 use super::Offline;
-use super::flows::{open_reader, query_error};
+use super::flows::{Settle, Written, open_reader, query_error, written};
 use super::macros::{esc, load_macro};
 use super::projects::{ProjectCtx, existing};
 use crate::engine::EngineCtx;
@@ -97,25 +96,29 @@ fn to_do(f: &mut CheckFinding, what: &str) {
 
 // ---- flows ----------------------------------------------------------------------
 
-/// The ids of `--flows`: numbers, separated by commas or repeated.
-fn parse_flows(items: &[String]) -> Result<Vec<FlowId>, CommandError> {
-    let mut ids = Vec::new();
+/// The selectors of `--flows`, `--from` and `--again`: flow IDs, `@last` or
+/// `@-n`, separated by commas or repeated, in the order given (bn-aaw1).
+fn parse_flows(items: &[String]) -> Result<Vec<Selector>, CommandError> {
+    let mut selectors = Vec::new();
     for item in items {
         for word in item.split(',').map(str::trim).filter(|w| !w.is_empty()) {
-            if matches!(word.parse::<Selector>(), Ok(Selector::Selection)) {
+            let selector = word.parse::<Selector>().map_err(|_| {
+                CommandError::usage(
+                    reasons::BAD_FLOW_ID,
+                    format!(
+                        "`{}` is not a flow id (a number from 1, `@last` or `@-n`)",
+                        esc(word)
+                    ),
+                )
+                .with_fix("teapot flows list")
+            })?;
+            if matches!(selector, Selector::Selection) {
                 return Err(super::flows::selector_error(
                     &SelectorError::NeedsTui,
                     "list",
                 ));
             }
-            let id = word.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| {
-                CommandError::usage(
-                    reasons::BAD_FLOW_ID,
-                    format!("`{}` is not a flow id (a number from 1)", esc(word)),
-                )
-                .with_fix("teapot flows list")
-            })?;
-            if ids.len() >= MAX_FLOWS {
+            if selectors.len() >= MAX_FLOWS {
                 return Err(CommandError::usage(
                     reasons::FLOWS_MISMATCH,
                     format!("more than {MAX_FLOWS} flows: a macro has at most {MAX_FLOWS} steps"),
@@ -124,8 +127,36 @@ fn parse_flows(items: &[String]) -> Result<Vec<FlowId>, CommandError> {
                 // macro's steps.
                 .with_fix("teapot macros list"));
             }
-            ids.push(FlowId(id));
+            selectors.push(selector);
         }
+    }
+    Ok(selectors)
+}
+
+/// The flows the selectors name, in the order given. `@last` and `@-n`
+/// resolve as `flows show` resolves them, behind its write barrier; a plain
+/// ID is kept as given, and the check reports one that is not stored.
+fn resolve_flows(
+    ctx: &impl ProjectCtx,
+    written: &Written,
+    selectors: &[Selector],
+) -> Result<Vec<FlowId>, CommandError> {
+    let mut reader = None;
+    let mut ids = Vec::with_capacity(selectors.len());
+    for &selector in selectors {
+        if let Selector::Id(id) = selector {
+            ids.push(id);
+            continue;
+        }
+        if reader.is_none() {
+            reader = Some(open_reader(ctx)?);
+        }
+        let reader = reader.as_ref().expect("opened above");
+        ids.push(
+            written
+                .resolve(reader, selector)
+                .map_err(|e| super::flows::selector_error(&e, "list"))?,
+        );
     }
     Ok(ids)
 }
@@ -1051,8 +1082,8 @@ fn stale_finding(e: &Explained, compared: bool, fix: &str) -> CheckFinding {
     clippy::too_many_lines,
     reason = "the command: checks, then the reply's advice"
 )]
-fn check(
-    ctx: &impl ProjectCtx,
+async fn check(
+    ctx: &(impl ProjectCtx + Settle),
     args: &MacrosCheckArgs,
 ) -> Result<Reply<MacroChecked>, CommandError> {
     let name = args.name.as_str();
@@ -1070,6 +1101,10 @@ fn check(
         &args.from
     })?;
     let again = parse_flows(&args.again)?;
+    // bn-y9m6: the barrier `flows show` waits on, so `@last` names the newest flow.
+    let written = written(ctx).await?;
+    let ids = resolve_flows(ctx, &written, &ids)?;
+    let again = resolve_flows(ctx, &written, &again)?;
     if !again.is_empty() && (ids.is_empty() || again.len() != mac.steps.len()) {
         return Err(CommandError::usage(
             reasons::FLOWS_MISMATCH,
@@ -1243,20 +1278,20 @@ fn check(
 }
 
 impl Handler<Offline> for MacrosCheck {
-    fn run(
+    async fn run(
         ctx: &Offline,
         args: MacrosCheckArgs,
-    ) -> impl Future<Output = Result<Reply<MacroChecked>, CommandError>> + Send {
-        ready(check(ctx, &args))
+    ) -> Result<Reply<MacroChecked>, CommandError> {
+        check(ctx, &args).await
     }
 }
 
 impl Handler<EngineCtx> for MacrosCheck {
-    fn run(
+    async fn run(
         ctx: &EngineCtx,
         args: MacrosCheckArgs,
-    ) -> impl Future<Output = Result<Reply<MacroChecked>, CommandError>> + Send {
-        ready(check(ctx, &args))
+    ) -> Result<Reply<MacroChecked>, CommandError> {
+        check(ctx, &args).await
     }
 }
 

@@ -10,27 +10,29 @@ Arguments:
   <NAME>  The macro: its file name without `.toml`.
 
 Options:
-      --again <ID|@sel,...>  A second recording of the same steps, one flow per
-                             step in step order (needs `--flows`); accepts the
-                             same IDs and `@sel`. A value a response issued that
-                             the file writes literally is `stale-literal`; with
-                             a second recording, a value that is the same in
-                             both (a constant the server echoes) is not.
-      --flows <ID|@sel,...>  The flows the macro's steps were recorded from, one
-                             per step in step order: IDs or `@sel`, repeatable
-                             or separated by commas (the IDs
-                             `macros create --from` takes). Without them the
-                             recorded responses are not checked.
-      --from <ID|@sel,...>   Alias for --flows, matching macros create --from.
-      --no-responses         Check only what the file alone can tell (sessions,
-                             secrets, origins, state-changing steps). Without
-                             this and without `--flows`, the check fails: it
-                             looked at no response.
-      --session <NAME>       The session the macro runs in:
-                             `{{session.header.<name>}}` references are checked
-                             against its headers and origins. A stored session's
-                             name (`anon` and `none` are not taken).
-  -h, --help                 Print help
+      --again <ID|@-n|@sel,...>
+          A second recording of the same steps, one flow per step in step order
+          (needs `--flows`); accepts the same IDs and selectors. A value a
+          response issued that the file writes literally is `stale-literal`;
+          with a second recording, a value that is the same in both (a constant
+          the server echoes) is not.
+      --flows <ID|@-n|@sel,...>
+          The flows the macro's steps were recorded from, one per step in step
+          order: IDs, `@last`, `@-n` or `@sel`, repeatable or separated by
+          commas (the flows `macros create --from` takes). Without them the
+          recorded responses are not checked.
+      --from <ID|@-n|@sel,...>
+          Alias for --flows, matching macros create --from.
+      --no-responses
+          Check only what the file alone can tell (sessions, secrets, origins,
+          state-changing steps). Without this and without `--flows`, the check
+          fails: it looked at no response.
+      --session <NAME>
+          The session the macro runs in: `{{session.header.<name>}}`
+          references are checked against its headers and origins. A stored
+          session's name (`anon` and `none` are not taken).
+  -h, --help
+          Print help
 
 Global options:
       --project <DIR>       Project directory [default: nearest .teapot/ upward
@@ -76,12 +78,12 @@ by step and location and never by value:
 - and the steps that change state.
 
 --again takes a second recording of the same steps (one flow per step, with
---flows): a value that is the same in both is a constant and is not reported. A
-macro file does not record which flows it came from: name them with --flows, one
-per step in step order (IDs or `@sel`, as `macros create --from` takes).
+--flows): a value that is the same in both is a constant and is not reported.
 
-Without --flows the check looked at no response, so it fails (exit 3,
-`incomplete`, `responses-not-checked`).
+A macro file does not record which flows it came from: name them with --flows,
+one per step in step order (IDs, `@last`, `@-n` or `@sel`, as
+`macros create --from` takes). Without --flows the check looked at no response,
+so it fails (exit 3, `incomplete`, `responses-not-checked`).
 
 --no-responses says you want only what the file alone can tell (sessions,
 secrets, origins, state-changing steps): exit 0 when those are clean,

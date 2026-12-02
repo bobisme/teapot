@@ -56,7 +56,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::Offline;
-use super::flows::open_reader;
+use super::flows::{Settle, Written, open_reader, selector_error, written};
 use super::projects::located;
 use super::sessions::{SessionFill, SessionHost};
 use crate::clock::Clock as _;
@@ -347,42 +347,66 @@ fn window(reader: &FlowReader, recording: &Recording) -> Result<Window, CommandE
     })
 }
 
-/// The flow IDs of `--from`: comma-separated, each once, in ID order.
-fn parse_from(text: &str) -> Result<Vec<u64>, CommandError> {
-    let bad =
-        |why: String| CommandError::usage("bad-from", why).with_fix("teapot macros create --help");
-    let mut ids = Vec::new();
+fn bad_from(why: String) -> CommandError {
+    CommandError::usage("bad-from", why).with_fix("teapot macros create --help")
+}
+
+/// The selectors of `--from`: comma-separated flow IDs, `@last` or `@-n`,
+/// each spelling once, in the order given (bn-aaw1).
+fn parse_from(text: &str) -> Result<Vec<Selector>, CommandError> {
+    let mut selectors: Vec<Selector> = Vec::new();
     for part in text.split(',') {
         let part = part.trim();
         if part.is_empty() {
             continue;
         }
-        if matches!(part.parse::<Selector>(), Ok(Selector::Selection)) {
-            return Err(super::flows::selector_error(
-                &SelectorError::NeedsTui,
-                "list",
-            ));
-        }
-        let id: u64 = part
+        let selector: Selector = part
             .parse()
-            .ok()
-            .filter(|&id| id > 0)
-            .ok_or_else(|| bad(format!("`{}` in --from is not a flow ID", esc(part))))?;
-        ids.push(id);
-        if ids.len() > MAX_FROM * 4 {
+            .map_err(|_| bad_from(format!("`{}` in --from is not a flow ID", esc(part))))?;
+        if matches!(selector, Selector::Selection) {
+            return Err(selector_error(&SelectorError::NeedsTui, "list"));
+        }
+        if !selectors.contains(&selector) {
+            selectors.push(selector);
+        }
+        if selectors.len() > MAX_FROM * 4 {
             break;
         }
     }
-    ids.sort_unstable();
-    ids.dedup();
-    if ids.is_empty() {
-        return Err(bad(
+    if selectors.is_empty() {
+        return Err(bad_from(
             "--from names no flow: give comma-separated flow IDs, such as --from 401,405,412"
                 .to_owned(),
         ));
     }
+    Ok(selectors)
+}
+
+/// The flow IDs the selectors name, in the order given, each once. `@last`
+/// and `@-n` resolve as `flows show` resolves them; a plain ID goes to
+/// [`named`], which reports the ones that do not exist.
+fn resolve_from(
+    selectors: &[Selector],
+    written: &Written,
+    reader: &FlowReader,
+) -> Result<Vec<u64>, CommandError> {
+    let mut ids: Vec<u64> = Vec::with_capacity(selectors.len());
+    for &selector in selectors {
+        let id = match selector {
+            Selector::Id(id) => id.0,
+            _ => {
+                written
+                    .resolve(reader, selector)
+                    .map_err(|e| selector_error(&e, "create"))?
+                    .0
+            }
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
     if ids.len() > MAX_FROM {
-        return Err(bad(format!(
+        return Err(bad_from(format!(
             "--from names {} flows or more; a macro is made from at most {MAX_FROM}",
             ids.len()
         )));
@@ -1072,12 +1096,17 @@ async fn stop(
 // ---- create ---------------------------------------------------------------------
 
 async fn create(
-    ctx: &impl SessionHost,
+    ctx: &(impl SessionHost + Settle),
     args: &MacrosCreateArgs,
 ) -> Result<Reply<MacroRecorded>, CommandError> {
     macro_name(&args.name)?;
-    let ids = parse_from(&args.from)?;
+    let selectors = parse_from(&args.from)?;
+    // bn-y9m6: the barrier `flows show` waits on, so `@last` names the newest flow.
+    let written = written(ctx).await?;
     let reader = open_reader(ctx)?;
+    let given = resolve_from(&selectors, &written, &reader)?;
+    let mut ids = given.clone();
+    ids.sort_unstable();
     let candidates = named(&reader, &ids)?;
     let from = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
     let mut again = format!("teapot macros create {} --from {from}", args.name);
@@ -1109,7 +1138,6 @@ async fn create(
     .await?;
     // bn-32pm: the steps are in flow order (later steps use values from
     // earlier answers); say so when the order given was another.
-    let given = given_order(&args.from);
     Ok(if given == ids {
         reply
     } else {
@@ -1126,22 +1154,6 @@ async fn create(
             ),
         ))
     })
-}
-
-/// The `--from` IDs in the order given, each once (bn-32pm); only for
-/// comparing with the order used, after [`parse_from`] accepted the text.
-fn given_order(text: &str) -> Vec<u64> {
-    let mut out: Vec<u64> = Vec::new();
-    for id in text
-        .split(',')
-        .filter_map(|p| p.trim().parse::<u64>().ok())
-        .take(MAX_FROM * 4)
-    {
-        if !out.contains(&id) {
-            out.push(id);
-        }
-    }
-    out
 }
 
 // ---- Handlers -------------------------------------------------------------------
@@ -1189,16 +1201,20 @@ mod tests {
 
     #[test]
     fn from_is_parsed_folded_and_bounded() {
-        assert_eq!(parse_from("5, 3,5,,9").expect("ids"), [3, 5, 9]);
+        let id = |n| Selector::Id(FlowId(n));
+        assert_eq!(parse_from("5, 3,5,,9").expect("ids"), [id(5), id(3), id(9)]);
+        assert_eq!(
+            parse_from("@-3,@-2,@last,@-1").expect("selectors"),
+            [Selector::Back(3), Selector::Back(2), Selector::Back(1)]
+        );
         let unavailable = parse_from("3,@sel").expect_err("selection needs the engine");
         assert_eq!(unavailable.reason(), "needs-tui");
         assert_eq!(unavailable.fix(), Some("teapot flows list"));
         assert!(parse_from("").is_err());
         assert!(parse_from("1,x").is_err());
         assert!(parse_from("0").is_err());
-        let many: Vec<String> = (1..=300).map(|i| i.to_string()).collect();
-        assert!(parse_from(&many.join(",")).is_err());
+        assert!(parse_from("@-0").is_err());
         let hostile = "1,".repeat(100_000);
-        assert_eq!(parse_from(&hostile).expect("one id"), [1]);
+        assert_eq!(parse_from(&hostile).expect("one id"), [id(1)]);
     }
 }

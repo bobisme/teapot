@@ -1752,6 +1752,70 @@ fn bad_names_bad_ids_and_bounds_are_usage_errors() {
 }
 
 #[test]
+fn create_from_selectors_makes_the_macro_of_the_flows_they_name() {
+    // Flows 1..5 of the stored checkout: page, font, cart, beacon, confirm.
+    let (_tmp, root) = offline(&stored_checkout());
+    let made = |name: &str, from: &str| -> Value {
+        let out = run_offline(
+            &root,
+            &[
+                "macros",
+                "create",
+                name,
+                "--from",
+                from,
+                "--dry-run",
+                "--json",
+            ],
+        );
+        assert_eq!(code(&out), 0, "{from}: {}", stderr(&out));
+        serde_json::from_str(stdout(&out).trim()).expect("json")
+    };
+    let refused = |from: &str| -> String {
+        let out = run_offline(
+            &root,
+            &["macros", "create", "far", "--from", from, "--json"],
+        );
+        assert_eq!(code(&out), 1, "{from}: {}", stdout(&out));
+        let err: Value = serde_json::from_str(stderr(&out).trim()).expect("json");
+        err["error"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    // `@last` is flow 5, the confirm. Alone it carries a cart value that only
+    // flow 3 gives, so it is refused for want of a session, as its ID is.
+    assert_eq!(refused("@last"), "credentials-need-session");
+    assert_eq!(refused("@last"), refused("5"));
+    // `@-n` counts back from the newest: `@-5` is flow 1, `@-2` flow 4. The
+    // cart and confirm need the page's nonce, so all five flows make the macro.
+    let back = made("back", "@-5,@-4,@-3,@-2,@last");
+    let steps = &back["recorded"]["steps"];
+    assert!(
+        steps
+            .as_array()
+            .and_then(|s| s.last())
+            .and_then(|s| s["url"].as_str())
+            .is_some_and(|u| u.ends_with("/confirm")),
+        "{back:#}"
+    );
+    assert_eq!(steps, &made("ids", "1,2,3,4,5")["recorded"]["steps"]);
+    assert_eq!(
+        steps,
+        &made("mixed", "5,@-4,1,@-2,3")["recorded"]["steps"],
+        "IDs and selectors mix, and the steps are in flow order"
+    );
+    // `@-5` is the oldest flow, the page.
+    assert_eq!(
+        made("oldest", "@-5")["recorded"]["steps"],
+        made("one", "1")["recorded"]["steps"]
+    );
+    // A selector past the oldest flow names no flow.
+    assert_eq!(refused("@-9"), "no-such-flow");
+    assert!(!root.join(".teapot/macros/far.toml").exists());
+}
+
+#[test]
 fn a_ten_megabyte_request_body_is_refused_with_its_flow_and_nothing_is_written() {
     let mut big = stored("POST", "/upload");
     big.headers

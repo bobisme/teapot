@@ -369,7 +369,7 @@ impl Command for MacrosStop {
 pub struct MacrosCreateArgs {
     /// The macro: its file name without `.toml`.
     pub name: String,
-    /// The flows, as comma-separated IDs or `@sel` entries (`401,405,@sel`). A
+    /// The flows, as comma-separated IDs or `@last`, `@-n`, `@sel` entries (`401,405,@last`). A
     /// repeated flow is taken once. The steps are in flow order whatever the
     /// order given (later steps use values from earlier answers).
     pub from: String,
@@ -402,14 +402,14 @@ impl Command for MacrosCreate {
     )
     .about(
         "Writes the macro NAME from the flows --from names (comma-separated \
-         IDs or `@sel` entries, at most 256 unique flows), as `macros stop` does for a recording: the flows \
+         IDs, `@last`, `@-n` or `@sel` entries, at most 256 unique flows), as `macros stop` does for a recording: the flows \
          are taken in ID order (the order they were captured), noise and \
          assets are left out and counted, values are correlated, and no \
          credential value is written (see `macros stop`: --session, \
          --keep-literals, --replace). Every ID must be a flow; a flow that \
          would be a step must have a response; the error lists the IDs that \
          do not. The same flows give the same file, byte for byte. Works with \
-         or without a running engine when numeric IDs are given; `@sel` needs an attached TUI.",
+         or without a running engine; `@sel` needs an attached TUI.",
     )
     .mutating()
     .offline()
@@ -428,7 +428,7 @@ impl Command for MacrosCreate {
     .bool_words(&[("state_changing", "changes-state", "-")])
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
-        ArgHint::flag("from").value_name("ID|@sel,..."),
+        ArgHint::flag("from").value_name("ID|@-n|@sel,..."),
         ArgHint::flag("session").value_name("NAME"),
     ])
     .examples(&[

@@ -10,7 +10,7 @@ expression: pretty(schema)
         "properties": {
           "again": {
             "default": [],
-            "description": "A second recording of the same steps, one flow per step in step\norder (needs `--flows`); accepts the same IDs and `@sel`. A value a response issued that the file\nwrites literally is `stale-literal`; with a second recording, a value\nthat is the same in both (a constant the server echoes) is not.",
+            "description": "A second recording of the same steps, one flow per step in step\norder (needs `--flows`); accepts the same IDs and selectors. A value a response issued that the file\nwrites literally is `stale-literal`; with a second recording, a value\nthat is the same in both (a constant the server echoes) is not.",
             "items": {
               "type": "string"
             },
@@ -18,7 +18,7 @@ expression: pretty(schema)
           },
           "flows": {
             "default": [],
-            "description": "The flows the macro's steps were recorded from, one per step in step\norder: IDs or `@sel`, repeatable or separated by\ncommas (the IDs `macros create --from` takes). Without them the\nrecorded responses are not checked.",
+            "description": "The flows the macro's steps were recorded from, one per step in step\norder: IDs, `@last`, `@-n` or `@sel`, repeatable or separated by\ncommas (the flows `macros create --from` takes). Without them the\nrecorded responses are not checked.",
             "items": {
               "type": "string"
             },
