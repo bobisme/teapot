@@ -1077,3 +1077,62 @@ fn a_candidate_expired_before_the_compare_is_logged_in_once_and_its_cell_is_its_
     w.assert_no_value("the comparison", &value.to_string());
     assert!(!value.to_string().contains(&sid), "alicia's cookie shown");
 }
+
+/// bn-3a33 (third-party validation, bug 6): teapot's own active flows
+/// (origin scan, fuzz, race, minimise) carry payloads, not the
+/// application's requests. The default selection leaves them out, before
+/// its bound counts them; `--all-origins` takes them too.
+#[test]
+fn active_flows_are_not_selected_unless_all_origins() {
+    let _reads = order_reads();
+    let w = World::new();
+    let order = w.record("bob", "/app/api/orders/1003");
+    let out = w.run(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    // One flow of each active origin on its own endpoint shape, newer than
+    // bob's, as a scan, a fuzz run, a race and a minimisation leave them.
+    let port = w.testbed.http_addr().port();
+    let active: Vec<_> = teapot_core::flow::Origin::ACTIVE
+        .iter()
+        .map(|origin| {
+            let path = format!("/app/api/{}/1", origin.as_str());
+            let mut flow = crate::flows::flow(crate::flows::spec(&path));
+            flow.origin = *origin;
+            flow.destination = Some(teapot_core::flow::Destination {
+                scheme: teapot_core::flow::Scheme::Http,
+                host: "127.0.0.1".to_owned(),
+                port,
+            });
+            flow
+        })
+        .collect();
+    assert_eq!(active.len(), 4);
+    crate::flows::write_flows(&w.project(), &active);
+    w.start();
+    let args = ["path:/app/api/", "--sessions", "alice", "--dry-run"];
+    let (exit, dry) = w.compare(&args);
+    assert_eq!(exit, 0, "{dry:#}");
+    let c = &dry["comparison"];
+    assert_eq!(c["matched"], 1, "only bob's flow: {dry:#}");
+    assert_eq!(c["flows"], 1, "{dry:#}");
+    assert_eq!(c["skipped_no_reference"], 0, "{dry:#}");
+    let (exit, all) = w.compare(&[
+        "path:/app/api/",
+        "--sessions",
+        "alice",
+        "--all-origins",
+        "--dry-run",
+    ]);
+    assert_eq!(exit, 0, "{all:#}");
+    let c = &all["comparison"];
+    assert_eq!(c["matched"], 5, "{all:#}");
+    assert_eq!(c["flows"], 5, "{all:#}");
+    // The active flows were recorded with no session: no reference.
+    assert_eq!(c["skipped_no_reference"], 4, "{all:#}");
+    // The run itself compares only bob's flow.
+    let (exit, ran) = w.compare(&["path:/app/api/", "--sessions", "alice", "--wait"]);
+    assert_eq!(exit, 0, "{ran:#}");
+    let got = rows(&ran);
+    assert_eq!(got.len(), 1, "{ran:#}");
+    assert_eq!(got[0]["flow"], order, "{ran:#}");
+}

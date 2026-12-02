@@ -15,6 +15,11 @@
 //! | `blocked` | not judged: a challenge or a refused send (`challenge`, `reference-challenge`, `egress-blocked`, or the refusal's own reason) |
 //! | `skipped` | nothing sent for this cell, with the reason ([`reasons`]) |
 //!
+//! teapot's own active flows (origin `scan`, `fuzz`, `race`, `minimise`:
+//! `Origin::ACTIVE`) are left out of the selection before its bound counts
+//! them, unless `--all-origins` (bn-3a33): they carry payloads, not the
+//! application's own requests.
+//!
 //! The reference is the session the flow was recorded with, or
 //! `--reference`. A reference whose two answers are not both 2xx of one
 //! status class is `reference-not-ok` and no candidate is sent for it. Only
@@ -123,6 +128,10 @@ pub enum Methods {
 
 /// Arguments of `teapot authz compare`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent command-line switches, each a flag of the CLI"
+)]
 pub struct AuthzCompareArgs {
     /// A caller reference for this comparison job. Each originated request
     /// is its own Hallpass debit, verified with `jobs lookup`.
@@ -134,7 +143,8 @@ pub struct AuthzCompareArgs {
     pub run: Option<String>,
     /// Filter terms selecting the flows (`host:app.example.test`,
     /// `shape:s1-...`); every term must match. The flows this command sent
-    /// itself are never selected.
+    /// itself are never selected, nor teapot's active flows unless
+    /// `--all-origins`.
     #[serde(default)]
     pub filter: Vec<String>,
     /// The sessions to send as, comma-separated (`alice,bob,anon`); `anon`
@@ -151,6 +161,11 @@ pub struct AuthzCompareArgs {
     /// Every selected flow, not one per endpoint shape.
     #[serde(default)]
     pub all: bool,
+    /// Also select teapot's own active flows (origin scan, fuzz, race or
+    /// minimise). Without it they are left out: they carry payloads, not
+    /// the application's own requests.
+    #[serde(default)]
+    pub all_origins: bool,
     /// The job's request budget; default `[jobs] max-requests`.
     #[serde(default)]
     pub max_requests: Option<u64>,
@@ -290,8 +305,9 @@ impl Command for AuthzCompare {
         "comparison",
     )
     .about(
-        "Selects the flows FILTER matches (one per endpoint shape, the newest, unless --all) and runs a job (`jobs list`; kind `authz-compare`): \
-         each flow's request is sent TWICE as its reference session (the session it was recorded with, or --reference), \
+        "Selects the flows FILTER matches (one per endpoint shape, the newest, unless --all) and runs a job (`jobs list`; kind `authz-compare`). \
+         teapot's own active flows (origin scan, fuzz, race, minimise: payloads, not the application's requests) are left out unless --all-origins. \
+         Each flow's request is sent TWICE as its reference session (the session it was recorded with, or --reference), \
          then once as each session of --sessions (`anon`: no credentials) through the session sender, which removes the recorded \
          Cookie and Authorization and applies the session's own (its CSRF tokens too), under each session's origins. \
          Each answer is classified against the two references: same (the candidate got what the reference got: an IDOR when it should not), \

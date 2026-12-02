@@ -141,6 +141,7 @@ fn plan(ctx: &EngineCtx, args: &AuthzCompareArgs) -> Result<Planned, CommandErro
             methods: args.methods,
             all: args.all,
             reference: reference.as_ref(),
+            all_origins: args.all_origins,
         },
     )
     .map_err(|e| CommandError::system(reason::INTERNAL, e))?;
@@ -230,6 +231,7 @@ fn spec(ctx: &EngineCtx, args: &AuthzCompareArgs, p: &Planned) -> JobSpec {
             "reference": p.reference.as_ref().map(SessionRef::as_str),
             "methods": args.methods,
             "all": args.all,
+            "all_origins": args.all_origins,
             "flows": p.selection.targets.len(),
             "units": p.units,
         }),

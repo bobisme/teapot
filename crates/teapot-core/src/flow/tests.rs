@@ -228,3 +228,18 @@ fn flow_schema_describes_the_json() {
         assert!(text.contains(needle), "schema lacks {needle}");
     }
 }
+
+/// bn-3a33: `Origin::ACTIVE` and `Origin::is_active` name the same origins:
+/// teapot's own payload traffic, never the application's.
+#[test]
+fn active_origins_are_teapots_payload_traffic() {
+    for origin in Origin::ALL {
+        assert_eq!(
+            origin.is_active(),
+            Origin::ACTIVE.contains(origin),
+            "{origin:?}"
+        );
+    }
+    let names: Vec<&str> = Origin::ACTIVE.iter().map(|o| o.as_str()).collect();
+    assert_eq!(names, ["scan", "fuzz", "race", "minimise"]);
+}

@@ -9,10 +9,15 @@ Usage: teapot authz compare [OPTIONS] --sessions <SESSIONS> [FILTER]...
 Arguments:
   [FILTER]...  Filter terms selecting the flows (`host:app.example.test`,
                `shape:s1-...`); every term must match. The flows this command
-               sent itself are never selected.
+               sent itself are never selected, nor teapot's active flows unless
+               `--all-origins`.
 
 Options:
       --all                  Every selected flow, not one per endpoint shape.
+      --all-origins          Also select teapot's own active flows (origin scan,
+                             fuzz, race or minimise). Without it they are left
+                             out: they carry payloads, not the application's own
+                             requests.
       --max-requests <N>     The job's request budget; default
                              `[jobs] max-requests`.
       --methods <METHODS>    `get` (default): only GET and HEAD are sent. `all`:
@@ -59,12 +64,15 @@ Global options:
                             several are (teapot clients list)
 
 Selects the flows FILTER matches (one per endpoint shape, the newest, unless
---all) and runs a job (`jobs list`; kind `authz-compare`): each flow's request
-is sent TWICE as its reference session (the session it was recorded with, or
---reference), then once as each session of --sessions (`anon`: no credentials)
-through the session sender, which removes the recorded Cookie and Authorization
-and applies the session's own (its CSRF tokens too), under each session's
-origins.
+--all) and runs a job (`jobs list`; kind `authz-compare`). teapot's own active
+flows (origin scan, fuzz, race, minimise: payloads, not the application's
+requests) are left out unless --all-origins.
+
+Each flow's request is sent TWICE as its reference session (the session it was
+recorded with, or --reference), then once as each session of --sessions (`anon`:
+no credentials) through the session sender, which removes the recorded Cookie
+and Authorization and applies the session's own (its CSRF tokens too), under
+each session's origins.
 
 Each answer is classified against the two references: same (the candidate got
 what the reference got: an IDOR when it should not), different, denied (401,

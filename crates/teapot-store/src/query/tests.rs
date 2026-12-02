@@ -2966,6 +2966,7 @@ fn common_list_queries_read_rows_in_order_without_sorting_them() {
                 reader.connection(),
                 &compiled,
                 Access::planned(&ListOptions::default()),
+                &[],
                 99
             )
             .expect("candidates")
@@ -3257,5 +3258,79 @@ fn the_list_query_plan_does_not_touch_the_lead_tables() {
             !text.contains("lead"),
             "{src:?}: the list plan reads a lead table:\n{text}"
         );
+    }
+}
+
+/// bn-3a33: `skip_origins` leaves rows out in SQL, before the limit counts
+/// them. Every page, both orders, exact and residual filters, the walked
+/// window and the planned statement: the pages together are the
+/// evaluator's matches without the skipped origins, and the first page is
+/// their first `limit`, however many skipped rows come before them.
+#[test]
+fn skipped_origins_are_left_out_before_the_limit() {
+    let world = world(0x5eed_3a33, 60, 20);
+    let reader = world.reader();
+    let active = world
+        .flows
+        .iter()
+        .filter(|(_, f)| f.origin.is_active())
+        .count();
+    assert!(active > 0, "the world has active flows to skip");
+    for src in [
+        "",
+        "host:api.example.com",
+        "status:>=400",
+        "login or status:5xx",
+        "login",
+    ] {
+        let filter = parse(src);
+        let matched: HashSet<FlowId> = world.want(&filter).into_iter().collect();
+        let mut want: Vec<FlowId> = world
+            .flows
+            .iter()
+            .filter(|(id, f)| !f.origin.is_active() && matched.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        for order in [Order::OldestFirst, Order::NewestFirst] {
+            if order == Order::NewestFirst {
+                want.reverse();
+            }
+            for limit in [1, 3, MAX_LIMIT] {
+                let mut opts = ListOptions {
+                    order,
+                    limit,
+                    skip_origins: Origin::ACTIVE,
+                    ..ListOptions::default()
+                };
+                let mut got = Vec::new();
+                let mut first = true;
+                loop {
+                    let page = reader.list(&filter, &opts).expect("list");
+                    assert!(page.scan.stopped.is_none(), "{src}: {:?}", page.scan);
+                    if first {
+                        let head: Vec<FlowId> = page.flows.iter().map(|s| s.id).collect();
+                        assert_eq!(
+                            head,
+                            want[..want.len().min(limit)],
+                            "{src:?} {order:?} limit {limit}: the first page"
+                        );
+                        first = false;
+                    }
+                    for s in &page.flows {
+                        let origin: Origin = s.origin.parse().expect("an origin");
+                        assert!(!origin.is_active(), "{src:?}: {s:?}");
+                    }
+                    got.extend(page.flows.iter().map(|s| s.id));
+                    match page.next {
+                        Some(next) => opts.after = Some(next),
+                        None => break,
+                    }
+                }
+                assert_eq!(got, want, "{src:?} {order:?} limit {limit}: every page");
+            }
+            if order == Order::NewestFirst {
+                want.reverse();
+            }
+        }
     }
 }

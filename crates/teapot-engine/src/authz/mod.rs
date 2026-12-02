@@ -13,7 +13,9 @@
 //!   `teapot_core::shape` gives, the one the site map stores) and builds
 //!   each request exactly as `flows replay` does with no edit
 //!   (`commands::flows_replay::build`). Flows this command sent itself
-//!   (tag `authz-compare`) are never selected.
+//!   (tag `authz-compare`) are never selected; teapot's active flows
+//!   (`Origin::ACTIVE`) are left out in SQL, before the bound counts them,
+//!   unless `--all-origins` (bn-3a33).
 //! - [`compare_flow`] is the comparison of ONE flow (lead, bn-22b: M5 runs
 //!   it inside a scan with the scan's job): the reference sent twice, then
 //!   each candidate session once, every send admitted by the job first
@@ -172,6 +174,10 @@ pub struct SelectOptions<'a> {
     pub all: bool,
     /// `--reference`.
     pub reference: Option<&'a SessionRef>,
+    /// `--all-origins`: teapot's own active flows (`Origin::ACTIVE`: scan,
+    /// fuzz, race, minimise) may be selected too. Off, they are left out
+    /// in SQL before `MAX_SCANNED` counts a row (bn-3a33).
+    pub all_origins: bool,
 }
 
 /// True for a method `--methods get` sends.
@@ -221,6 +227,11 @@ pub fn select(
             after,
             limit: (MAX_SCANNED - scanned).min(1_000),
             scan: teapot_store::query::ScanLimits::default(),
+            skip_origins: if options.all_origins {
+                &[]
+            } else {
+                Origin::ACTIVE
+            },
         };
         let page = reader
             .list(&filter, &opts)

@@ -1135,3 +1135,49 @@ fn an_all_methods_scan_as_a_session_over_its_login_post_runs_to_its_end() {
     assert_eq!(w.requests() - before, sent, "{value:#}");
     assert!(scan.get("waiting").is_none(), "{value:#}");
 }
+
+/// bn-3a33 (third-party validation, bug 6): a scan with a filter reads the
+/// newest matching flows from history, at most `MAX_FLOWS * 2` of them.
+/// teapot's own scan flows match the same filter. When they were dropped
+/// after that read, a history a large scan had filled held only scan flows,
+/// and the second scan with the same filter planned 0 endpoints
+/// (`nothing-to-scan`). Now they are left out before the limit: the second
+/// scan plans the endpoint the first one did.
+#[test]
+fn a_second_scan_with_the_same_filter_plans_the_same_endpoints_after_a_large_scan() {
+    let w = World::new(1_000);
+    let seed = w.import("/app/vuln/xss/html?page=1");
+    let filter = "host:127.0.0.1";
+    let (exit, first) = w.scan(&["start", filter, "--checks", "lab.gated", "--wait", "--yes"]);
+    assert_eq!(exit, 0, "{first:#}");
+    assert_eq!(first["scan"]["plan"]["endpoints"], 1, "{first:#}");
+    assert_eq!(first["scan"]["endpoints"][0]["flow"], seed, "{first:#}");
+    // The rest of a large scan: more scan flows on the same endpoint, newer
+    // than the seed, than the selection reads.
+    let out = w.run(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let many = teapot_engine::commands::scan::MAX_FLOWS * 2 + 1;
+    let port = w.port();
+    let flows: Vec<_> = (0..many)
+        .map(|i| {
+            let mut flow =
+                crate::flows::flow(crate::flows::spec(&format!("/app/vuln/xss/html?page=g{i}")));
+            flow.origin = teapot_core::flow::Origin::Scan;
+            flow.destination = Some(teapot_core::flow::Destination {
+                scheme: teapot_core::flow::Scheme::Http,
+                host: "127.0.0.1".to_owned(),
+                port,
+            });
+            flow
+        })
+        .collect();
+    crate::flows::write_flows(&w.project(), &flows);
+    w.start();
+    let (exit, listed) = w.json(&["flows", "list", filter, "--limit", "1"]);
+    assert_eq!(exit, 0, "{listed:#}");
+    assert_eq!(listed["flows"][0]["origin"], "scan", "{listed:#}");
+    let (exit, second) = w.scan(&["start", filter, "--checks", "lab.gated", "--dry-run"]);
+    assert_eq!(exit, 0, "the second scan found its seed: {second:#}");
+    assert_eq!(second["scan"]["plan"]["endpoints"], 1, "{second:#}");
+    assert_eq!(second["scan"]["endpoints"][0]["flow"], seed, "{second:#}");
+}

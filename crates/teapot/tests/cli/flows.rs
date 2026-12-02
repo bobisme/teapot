@@ -221,7 +221,9 @@ pub fn add_flows(root: &Path, specs: Vec<Spec>) {
     write_flows(root, &specs.into_iter().map(flow).collect::<Vec<_>>());
 }
 
-fn write_flows(root: &Path, flows: &[Flow]) {
+/// Writes `flows` as built into the project at `root` (no engine running
+/// on it; bn-3a33: a scan's own flows, as a large scan leaves them).
+pub fn write_flows(root: &Path, flows: &[Flow]) {
     let dir = ProjectDir::new(root);
     let acquired = dir.acquire("test").expect("acquire");
     let writer = Writer::start(

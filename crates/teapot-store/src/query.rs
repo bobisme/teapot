@@ -333,6 +333,11 @@ pub struct ListOptions {
     pub limit: usize,
     /// In-memory checking bounds.
     pub scan: ScanLimits,
+    /// Origins left out in SQL, before the limit counts a row (bn-3a33):
+    /// a caller that never wants teapot's own active traffic passes
+    /// [`Origin::ACTIVE`], so a history full of it cannot fill the page.
+    /// Empty: every origin.
+    pub skip_origins: &'static [Origin],
 }
 
 impl Default for ListOptions {
@@ -343,6 +348,7 @@ impl Default for ListOptions {
             after: None,
             limit: DEFAULT_LIMIT,
             scan: ScanLimits::default(),
+            skip_origins: &[],
         }
     }
 }
@@ -1500,7 +1506,7 @@ fn list_plan(
         return Ok(vec![planned]);
     };
     let window = walk_window(opts.limit, newest);
-    if candidates(conn, compiled, planned, window)? < window {
+    if candidates(conn, compiled, planned, opts.skip_origins, window)? < window {
         return Ok(vec![planned]);
     }
     let walk = |above, below| Access {
@@ -1548,10 +1554,12 @@ fn candidates(
     conn: &Connection,
     compiled: &CompiledFilter,
     access: Access,
+    skip_origins: &[Origin],
     most: i64,
 ) -> Result<i64, QueryError> {
     let mut params = compiled.params().to_vec();
     let mut wheres = vec![format!("({})", compiled.maybe())];
+    wheres.extend(skip_origins_sql(&mut params, skip_origins));
     for (bound, op) in [(access.above, ">"), (access.below, "<")] {
         if let Some(id) = bound {
             params.push(Value::Integer(id));
@@ -1601,9 +1609,25 @@ fn sorts_everything(conn: &Connection, sql: &str, params: &[Value]) -> Result<bo
     Ok(false)
 }
 
+/// `flows.origin NOT IN (...)` for [`ListOptions::skip_origins`], its
+/// names bound after `params`; none when the list is empty. The column is
+/// `NOT NULL`, so the condition is two-valued.
+fn skip_origins_sql(params: &mut Vec<Value>, skip: &[Origin]) -> Option<String> {
+    if skip.is_empty() {
+        return None;
+    }
+    let mut names = Vec::with_capacity(skip.len());
+    for origin in skip {
+        params.push(Value::Text(origin.as_str().to_owned()));
+        names.push(format!("?{}", params.len()));
+    }
+    Some(format!("flows.origin NOT IN ({})", names.join(", ")))
+}
+
 /// The list statement and its parameters.
 fn list_sql(compiled: &CompiledFilter, opts: &ListOptions, access: Access) -> (String, Vec<Value>) {
     let mut params: Vec<Value> = compiled.params().to_vec();
+    let skip = skip_origins_sql(&mut params, opts.skip_origins);
     let mut bind = |v: Value| {
         params.push(v);
         format!("?{}", params.len())
@@ -1614,6 +1638,7 @@ fn list_sql(compiled: &CompiledFilter, opts: &ListOptions, access: Access) -> (S
         Order::OldestFirst => (">", "ASC"),
     };
     let mut wheres = vec![format!("({})", compiled.maybe())];
+    wheres.extend(skip);
     if opts.sort == SortKey::Id {
         if let Some(above) = access.above {
             let p = bind(Value::Integer(above));

@@ -550,12 +550,7 @@ fn ready(state: &str, has_status: bool, request_done: bool) -> bool {
 /// traffic, where a passive finding would be about teapot's payload.
 #[must_use]
 pub fn skipped_origin(origin: &str) -> bool {
-    origin.parse::<Origin>().is_ok_and(|o| {
-        matches!(
-            o,
-            Origin::Scan | Origin::Fuzz | Origin::Race | Origin::Minimise
-        )
-    })
+    origin.parse::<Origin>().is_ok_and(Origin::is_active)
 }
 
 // ---- Snapshots -----------------------------------------------------------------------

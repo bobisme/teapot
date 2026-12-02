@@ -13,6 +13,11 @@ expression: pretty(schema)
             "description": "Every selected flow, not one per endpoint shape.",
             "type": "boolean"
           },
+          "all_origins": {
+            "default": false,
+            "description": "Also select teapot's own active flows (origin scan, fuzz, race or\nminimise). Without it they are left out: they carry payloads, not\nthe application's own requests.",
+            "type": "boolean"
+          },
           "dry_run": {
             "default": false,
             "description": "Count the flows, the requests and the units left; send nothing.",
@@ -20,7 +25,7 @@ expression: pretty(schema)
           },
           "filter": {
             "default": [],
-            "description": "Filter terms selecting the flows (`host:app.example.test`,\n`shape:s1-...`); every term must match. The flows this command sent\nitself are never selected.",
+            "description": "Filter terms selecting the flows (`host:app.example.test`,\n`shape:s1-...`); every term must match. The flows this command sent\nitself are never selected, nor teapot's active flows unless\n`--all-origins`.",
             "items": {
               "type": "string"
             },

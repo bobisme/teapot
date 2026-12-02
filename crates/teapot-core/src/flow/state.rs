@@ -76,6 +76,20 @@ name_enum! {
     }
 }
 
+impl Origin {
+    /// teapot's own active traffic: requests that carry a payload or repeat
+    /// one, not the application's own requests. The passive runner skips
+    /// them by default, and a scan or `authz compare` never selects them as
+    /// a seed (bn-3a33).
+    pub const ACTIVE: &'static [Self] = &[Self::Scan, Self::Fuzz, Self::Race, Self::Minimise];
+
+    /// True for an origin in [`Self::ACTIVE`].
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Scan | Self::Fuzz | Self::Race | Self::Minimise)
+    }
+}
+
 name_enum! {
     /// Which policy a request falls under (plan 6.5).
     ///

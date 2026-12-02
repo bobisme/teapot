@@ -107,6 +107,7 @@ pub fn list(
         // One more than asked, to know whether there is a next page.
         limit: limit + 1,
         scan: ScanLimits::default(),
+        skip_origins: &[],
     };
     let mut page = reader.list(&parsed, &options).map_err(query_error)?;
     let more = page.flows.len() > limit;

@@ -5,7 +5,8 @@
 //! # Before a job exists
 //!
 //! `scan start` checks every flag, reads the selection from history (at
-//! most [`MAX_FLOWS`] flows, newest first; teapot's own flows never seeds),
+//! most [`MAX_FLOWS`] flows, newest first; teapot's own active flows,
+//! `Origin::ACTIVE`, never seed and are left out before that limit),
 //! loads each endpoint's representative with its body, reads its insertion
 //! points with `[scan] headers`, takes the active checks of the profile
 //! from the registry (`--checks` narrows them), and builds the plan
@@ -59,7 +60,7 @@ use teapot_api::registry::{
 };
 use teapot_core::filter::Filter;
 use teapot_core::findings::{FindingState, Severity};
-use teapot_core::flow::{FlowId, FlowState};
+use teapot_core::flow::{FlowId, FlowState, Origin};
 use teapot_core::html::Url;
 use teapot_core::points::{self, Parts, PointClass};
 use teapot_core::scan::{
@@ -85,7 +86,6 @@ use super::jobs::{
 };
 use super::projects::existing;
 use super::sessions::SessionHost;
-use crate::checks::passive::skipped_origin;
 use crate::clock::Clock as _;
 use crate::engine::EngineCtx;
 use crate::jobs::JobSpec;
@@ -512,15 +512,15 @@ fn select(
                     &filter,
                     &ListOptions {
                         limit: MAX_FLOWS * 2,
+                        // bn-3a33: left out in SQL, before the limit, so a
+                        // history a scan filled still yields its seeds.
+                        skip_origins: Origin::ACTIVE,
                         ..ListOptions::default()
                     },
                 )
                 .map_err(query_error)?;
             cut = page.next.is_some() || page.scan.stopped.is_some();
             for s in &page.flows {
-                if skipped_origin(&s.origin) {
-                    continue;
-                }
                 if let Asked::Url(url) = other
                     && !under(url, s)
                 {
