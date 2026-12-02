@@ -11,12 +11,11 @@
 //!
 //! # A real spend inside playpen
 //!
-//! [`a_real_spend_inside_playpen_writes_the_ledger_and_the_witness`] is
-//! `#[ignore]`d: automated tests never start a real playpen. It needs Linux,
-//! unprivileged user and network namespaces (`unshare -Urn`), `ip`, and
-//! playpen (`TEAPOT_PLAYPEN` or `PATH`). Run it by hand with
-//! `scripts/enforce-spend.sh` (which sets `TEAPOT_PLAYPEN` from its first
-//! argument when given):
+//! [`real_playpen_spend_writes_the_ledger_and_the_witness`] is `#[ignore]`d,
+//! so an ordinary run reports it as skipped. It needs Linux, unprivileged
+//! user and network namespaces (`unshare -Urn`), `ip`, and playpen
+//! (`TEAPOT_PLAYPEN` or `PATH`), and fails when any is missing.
+//! `just enforce-tests` runs it against the pinned playpen (bn-2g72):
 //!
 //! ```text
 //! host (this test)
@@ -467,11 +466,10 @@ fn logs(dir: &Path) -> String {
 
 /// A real `hallpass::spend` inside playpen, in the lab namespace of bn-wzw:
 /// the ledger beside the pass records the block and the witness under
-/// `$XDG_STATE_HOME/hallpass` is written. Run by hand:
-/// `scripts/enforce-spend.sh [path/to/playpen]`.
+/// `$XDG_STATE_HOME/hallpass` is written. `just enforce-tests` runs it.
 #[test]
-#[ignore = "starts a real playpen; run by hand with scripts/enforce-spend.sh"]
-fn a_real_spend_inside_playpen_writes_the_ledger_and_the_witness() {
+#[ignore = "needs a real playpen and user namespaces; run by just enforce-tests"]
+fn real_playpen_spend_writes_the_ledger_and_the_witness() {
     let tmp = tempfile::Builder::new()
         .prefix("teapot-spend-")
         .tempdir()

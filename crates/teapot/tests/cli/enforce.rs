@@ -1,5 +1,5 @@
-//! `--enforce` integration in an unprivileged lab namespace (bn-wzw); skipped
-//! where `unshare` or playpen is missing.
+//! `--enforce` integration in an unprivileged lab namespace (bn-wzw), against
+//! a real playpen. `#[ignore]`d; `just enforce-tests` runs them (bn-2g72).
 //!
 //! Each test runs one enforced engine for real, as spike 5 did
 //! (`spikes/s5/lab.sh`, `lab-inner.sh`), and reaches nothing outside the
@@ -33,10 +33,13 @@
 //! test's connect is one teapot's gate would allow and the sandbox refuses:
 //! the case `egress-blocked` exists for.
 //!
-//! Skips (printed, not failed) when: not Linux, no `XDG_RUNTIME_DIR`, no
-//! `unshare` or `ip`, unprivileged user namespaces refused, playpen not found
-//! (`TEAPOT_PLAYPEN` or `PATH`), too old, or `playpen doctor` failing. Hosted
-//! CI runners normally skip.
+//! The tests are named `real_playpen_*` and ignored, so an ordinary run
+//! (`just check`, CI) reports them as skipped, never as passed. Run on
+//! purpose, a test FAILS when the lab cannot run here: not Linux, no
+//! `XDG_RUNTIME_DIR`, no `unshare` or `ip`, unprivileged user namespaces
+//! refused, playpen not found (`TEAPOT_PLAYPEN` or `PATH`), too old, or
+//! `playpen doctor` failing. bn-2g72: they used to print a skip and pass, so a
+//! machine without playpen reported green having tested nothing.
 //!
 //! Every wait has a hang guard of at least 30 s; no test asserts a wall-clock
 //! duration. Each test ends by checking that no process it started is left.
@@ -348,13 +351,16 @@ fn unavailable() -> Option<&'static str> {
     .as_deref()
 }
 
-macro_rules! lab_or_skip {
-    () => {
-        if let Some(why) = unavailable() {
-            eprintln!("SKIP {}: {why}", module_path!());
-            return;
-        }
-    };
+/// Fails the test when the lab cannot run here (bn-2g72): these tests are
+/// ignored, so reaching one means it was asked for, and a run that tested
+/// nothing must not pass.
+fn require_lab() {
+    if let Some(why) = unavailable() {
+        panic!(
+            "the enforce lab cannot run here: {why}. `just enforce-tests` builds the pinned \
+             playpen and checks the machine first (docs/limits.md)"
+        );
+    }
 }
 
 /// One lab run's scratch directory and processes.
@@ -670,8 +676,9 @@ fn wait_for_a_flow(lab: &mut Lab, view: &mut teapot_tui::bridge::Bridge) {
 }
 
 #[test]
-fn clean_run_outside_client_socket_modes_and_sigterm() {
-    lab_or_skip!();
+#[ignore = "needs a real playpen and user namespaces; run by just enforce-tests"]
+fn real_playpen_clean_run_outside_client_socket_modes_and_sigterm() {
+    require_lab();
     let mut lab = Lab::start("clean", "clean", hour());
     let ready: Value = serde_json::from_str(&lab.wait_for("engine.ready")).expect("ready");
     let socket = PathBuf::from(ready["socket"].as_str().expect("socket"));
@@ -772,8 +779,9 @@ fn clean_run_outside_client_socket_modes_and_sigterm() {
 /// refuses (`--only origin`): teapot classifies it `egress-blocked`, and the
 /// drop list names it.
 #[test]
-fn stray_connect_is_egress_blocked_and_in_the_drop_list() {
-    lab_or_skip!();
+#[ignore = "needs a real playpen and user namespaces; run by just enforce-tests"]
+fn real_playpen_stray_connect_is_egress_blocked_and_in_the_drop_list() {
+    require_lab();
     let mut lab = Lab::start("stray", "stray", hour());
     let project = lab.project();
     let probe = lab.wait_for("probe.txt");
@@ -798,8 +806,9 @@ fn stray_connect_is_egress_blocked_and_in_the_drop_list() {
 /// stops the engine cleanly (no SIGKILL), the reason is printed, teapot
 /// exits 4, and the project passes verify.
 #[test]
-fn revocation_stops_the_engine_with_the_reason() {
-    lab_or_skip!();
+#[ignore = "needs a real playpen and user namespaces; run by just enforce-tests"]
+fn real_playpen_revocation_stops_the_engine_with_the_reason() {
+    require_lab();
     let mut lab = Lab::start("revoke", "wait", hour());
     lab.wait_for("engine.ready");
     write_pass(&lab.dir, hour(), true);
@@ -823,8 +832,9 @@ fn revocation_stops_the_engine_with_the_reason() {
 /// before playpen's SIGTERM, says why, exits 4 with `pass-window-ended`, and
 /// the project passes verify.
 #[test]
-fn window_end_teapot_stops_itself_first() {
-    lab_or_skip!();
+#[ignore = "needs a real playpen and user namespaces; run by just enforce-tests"]
+fn real_playpen_window_end_teapot_stops_itself_first() {
+    require_lab();
     // Enough for start-up on a slow machine; the self-stop is at -2 s.
     let until = OffsetDateTime::now_utc() + time::Duration::seconds(12);
     let mut lab = Lab::start("window", "wait", until);
@@ -861,8 +871,9 @@ fn window_end_teapot_stops_itself_first() {
 /// The engine crashes: playpen reports the signal, teapot exits 2 and
 /// removes the socket the dead engine left, and the project passes verify.
 #[test]
-fn a_crashed_engine_leaves_no_socket_and_no_lock() {
-    lab_or_skip!();
+#[ignore = "needs a real playpen and user namespaces; run by just enforce-tests"]
+fn real_playpen_a_crashed_engine_leaves_no_socket_and_no_lock() {
+    require_lab();
     let lab = Lab::start("crash", "crash", hour());
     let result = lab.finish();
     assert_eq!(result["exit"], 2, "{result}");

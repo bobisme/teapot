@@ -172,6 +172,16 @@ lua-faults-slow:
 browser-tests:
     scripts/browser-tests.sh
 
+# bn-2g72 (docs/limits.md): the `#[ignore]`d enforcement tests, found by the
+# name rule `real_playpen_` (a guard test in `just check` keeps the rule
+# whole), against a real playpen: the pinned build (scripts/enforce-tests.sh,
+# built once into target/playpen/) or PLAYPEN, a program to test instead.
+# Fails, naming the reason, on a machine that cannot run them: no playpen, no
+# user namespaces, a failing `playpen doctor`. Run it before a release and
+# after a change to enforcement code. Not part of `check`.
+enforce-tests playpen="":
+    scripts/enforce-tests.sh {{ if playpen == "" { "" } else { quote(playpen) } }}
+
 # Build every fuzz target (stable toolchain, no sanitizer) so they cannot rot. Needs cargo-fuzz.
 fuzz-build:
     cd crates/teapot-core && cargo fuzz build -s none --target "$(rustc -vV | sed -n 's/^host: //p')"

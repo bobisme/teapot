@@ -1465,7 +1465,7 @@ fn forwarding_shutdown_reports_a_drain_timeout() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires real Playpen and Linux user/network namespaces"]
+#[ignore = "needs a real playpen and user namespaces; run by just enforce-tests"]
 fn real_playpen_tui_accounting_and_host_withdrawal() {
     const LAB: &str = r#"
 set -eu
@@ -1477,7 +1477,7 @@ ip link add d1 type dummy
 ip addr add 10.99.1.1/32 dev d1
 ip link set d1 up
 ip route add default via 10.99.0.254 dev d0 onlink
-exec unshare -U --map-user="$1" --map-group="$2" "$3" --exact tui_quit::real_playpen_tui_role --ignored --nocapture
+exec unshare -U --map-user="$1" --map-group="$2" "$3" --exact tui_quit::enforced_tui_role --ignored --nocapture
 "#;
     let id = |flag| {
         let out = Command::new("id").arg(flag).output().expect("id");
@@ -1504,8 +1504,8 @@ exec unshare -U --map-user="$1" --map-group="$2" "$3" --exact tui_quit::real_pla
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "role of real_playpen_tui_accounting_and_host_withdrawal"]
-fn real_playpen_tui_role() {
+#[ignore = "a role of real_playpen_tui_accounting_and_host_withdrawal, run by it"]
+fn enforced_tui_role() {
     if std::env::var_os("TEAPOT_ENFORCED_TUI_ROLE").is_none() {
         return;
     }

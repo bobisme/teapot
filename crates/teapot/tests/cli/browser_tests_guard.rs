@@ -19,14 +19,14 @@ const RULE: &str = "real_chromium_";
 /// Words in an ignore reason that make a test a real-browser test.
 const BROWSER_WORDS: &[&str] = &["chrom", "playwright", "browser"];
 
-struct Ignored {
-    file: PathBuf,
-    line: usize,
-    reason: Option<String>,
-    name: String,
+pub struct Ignored {
+    pub file: PathBuf,
+    pub line: usize,
+    pub reason: Option<String>,
+    pub name: String,
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("read_dir").flatten() {
         let path = entry.path();
         let name = entry.file_name();
@@ -74,7 +74,7 @@ fn ignored_tests(source: &str, file: &Path) -> Vec<Ignored> {
     found
 }
 
-fn all_ignored() -> Vec<Ignored> {
+pub fn all_ignored() -> Vec<Ignored> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
     rust_files(&crates, &mut files);

@@ -1183,13 +1183,13 @@ fn raw_wire_bytes_are_ndjson() {
 
 // ---- Under playpen ------------------------------------------------------
 
-/// Set by `under_playpen_a_host_client_completes_the_handshake` for its child.
+/// Set by `real_playpen_a_host_client_completes_the_handshake` for its child.
 const PLAYPEN_CHILD_ENV: &str = "TEAPOT_TEST_SOCKET_RUNTIME";
 
 /// The engine side of the playpen test, run inside the sandbox: binds in the
 /// exposed directory and serves for at most 30 s.
 #[test]
-#[ignore = "helper process for under_playpen_a_host_client_completes_the_handshake"]
+#[ignore = "a role of real_playpen_a_host_client_completes_the_handshake, run by it"]
 fn playpen_child_engine() {
     let Some(runtime) = std::env::var_os(PLAYPEN_CHILD_ENV) else {
         return;
@@ -1204,12 +1204,12 @@ fn playpen_child_engine() {
 /// Plan 13 and spike 5: the engine runs inside `playpen run --expose DIR`,
 /// binds its socket in DIR, and a host client completes the handshake.
 ///
-/// Needs playpen; run with
-/// `TEAPOT_PLAYPEN=/path/to/playpen cargo test -p teapot-api -- --ignored under_playpen`.
-/// bn-wzw owns the launcher and its own integration test.
+/// Needs playpen (`TEAPOT_PLAYPEN`) and an `XDG_RUNTIME_DIR`, and fails
+/// without them; `just enforce-tests` runs it (bn-2g72). bn-wzw owns the
+/// launcher and its own integration test.
 #[test]
-#[ignore = "needs playpen (TEAPOT_PLAYPEN) and an XDG_RUNTIME_DIR"]
-fn under_playpen_a_host_client_completes_the_handshake() {
+#[ignore = "needs a real playpen and an XDG_RUNTIME_DIR; run by just enforce-tests"]
+fn real_playpen_a_host_client_completes_the_handshake() {
     let playpen = std::env::var_os("TEAPOT_PLAYPEN").expect("TEAPOT_PLAYPEN");
     let xdg = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
     let runtime = Path::new(&xdg).join(format!("teapot-bn2rt-test-{}", std::process::id()));
@@ -1257,6 +1257,17 @@ fn under_playpen_a_host_client_completes_the_handshake() {
         Ok(other @ Discovered::NotRunning { .. }) => Err(format!("{other:?}")),
         Err(e) => Err(e.to_string()),
     };
+    // bn-2g72: the process that answers on the socket, as the kernel names it
+    // to the host (SO_PEERCRED), is in another network namespace. A playpen
+    // that ran the child with no sandbox passed every other check here.
+    let peer_netns = UnixStream::connect(paths.socket())
+        .and_then(asupersync::net::unix::UnixStream::from_std)
+        .and_then(|s| s.peer_cred())
+        .map_err(|e| e.to_string())
+        .and_then(|cred| cred.pid.ok_or_else(|| "no peer pid".to_owned()))
+        .and_then(|pid| {
+            std::fs::read_link(format!("/proc/{pid}/ns/net")).map_err(|e| e.to_string())
+        });
     let mode = std::fs::symlink_metadata(paths.socket())
         .map(|m| m.permissions().mode() & 0o7777)
         .ok();
@@ -1272,6 +1283,12 @@ fn under_playpen_a_host_client_completes_the_handshake() {
     );
     assert_eq!(echo.expect("echo").value, json!("through the sandbox"));
     assert_eq!(mode, Some(0o600));
+    let host_netns = std::fs::read_link("/proc/self/ns/net").expect("own network namespace");
+    assert_ne!(
+        peer_netns.expect("the serving process's network namespace"),
+        host_netns,
+        "the engine answering on the socket shares the host's network: it is not sandboxed"
+    );
 }
 
 #[test]

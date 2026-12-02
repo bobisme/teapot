@@ -21,6 +21,7 @@ mod doc_examples;
 mod doctor;
 mod enforce;
 mod enforce_spend;
+mod enforce_tests_guard;
 mod exit_codes;
 mod findings;
 mod findings_export;

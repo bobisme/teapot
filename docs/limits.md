@@ -55,11 +55,43 @@ first challenge prints the command that does. See
   pass, the TUI starts a detached engine under Playpen when an engine is absent.
   The TUI connects from the host. The change was exercised on Linux with
   Playpen 0.2.0 at `46dd53c` (`bn-qfk4`). The M0 and M5 runs used their
-  own test setups. The hosted nightly skips the real Playpen test.
+  own test setups.
   See [M0 spikes](../notes/m0-spikes.md),
   [M5 browser results](../notes/m5-exit.md#8-browser-tests),
   [Browser tests](../notes/browser-tests.md) and
   [Plan §9.5](../notes/plan.md#95-engagement-rules-hallpass).
+- Enforcement under a real Playpen is not tested by `just check` or by CI
+  (`bn-2g72`). Hosted runners have no Playpen. The tests that need one are
+  named `real_playpen_*` and are ignored, so an ordinary run reports them as
+  skipped, never as passed. `just enforce-tests` runs them, one at a time,
+  against the pinned Playpen build in `scripts/enforce-tests.sh` (0.2.0,
+  `998eefb`). It builds the pin once into `target/playpen/`. It fails, and
+  names the reason, when the machine has no user namespaces or Playpen's
+  `doctor` fails. Each test also fails when it runs without Playpen. A guard test in
+  `just check` keeps every ignored Playpen test under the name rule. The
+  lead runs `just enforce-tests` before a release and after a change to
+  enforcement code. These behaviours are tested only there:
+  - a clean enforced run: the exposed control socket (0700 directory, 0600
+    socket) serves a CLI and a TUI from outside, traffic reaches the listed
+    origin, SIGTERM stops the engine cleanly, and Playpen reports no drops;
+  - a connect the pass allows and `--only` does not is `egress-blocked`
+    and is in the drop list;
+  - a revoked pass stops the engine (exit 4, `pass-stopped-run`);
+  - at the end of the window, Teapot stops itself 2 s before Playpen's timer
+    (exit 4, `pass-window-ended`);
+  - a crashed engine is reported (exit 2) and leaves no socket or lock;
+  - a real Hallpass spend through Playpen's broker writes the host ledger
+    and witness;
+  - a TUI-started enforced engine spends through the broker, and quitting
+    the TUI, revoking the pass or narrowing it each stop the engine;
+  - a host client completes the socket handshake with an engine inside
+    `playpen run --expose`.
+- The real Chromium under Playpen (`real_chromium_under_playpen`) runs only
+  in `just browser-tests` on a machine with Playpen. The hosted nightly has
+  no Playpen and reports that test as "cannot run here". `just check` tests
+  `teapot proxy start --enforce` against a fake Playpen, the launcher's
+  version and doctor checks, and Teapot's own gate. It does not test the
+  sandbox itself.
 - Playpen cannot enforce a pass containing a loopback destination. Use
   `teapot demo` for local practice, or `--no-enforce` for an explicitly
   unenforced local run. Use a separately hosted, authorized target when
@@ -93,8 +125,8 @@ first challenge prints the command that does. See
   witness verification and explicit handling of embedded IPv4 forms.
   Under enforcement, Playpen's host broker verifies the ledger and writes
   the ledger and witness. The
-  [manual Playpen spend test](../crates/teapot/tests/cli/enforce_spend.rs)
-  exercises this path (`bn-qfk4`). hallpass comes from crates.io at
+  [Playpen spend test](../crates/teapot/tests/cli/enforce_spend.rs)
+  exercises this path (`bn-qfk4`); `just enforce-tests` runs it. hallpass comes from crates.io at
   exactly 0.2.0 (`bn-2pp`). See
   [Hallpass integration](../notes/hallpass-api.md).
 
