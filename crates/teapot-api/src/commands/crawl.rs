@@ -172,7 +172,8 @@ pub struct CrawlStartArgs {
     #[serde(default)]
     pub url: Option<String>,
     /// Start from the URLs of the captured flows this filter matches (the
-    /// filter language of `flows list`), instead of one URL.
+    /// filter language of `flows list`), instead of one URL. teapot's own
+    /// scan, fuzz, race and minimise flows are never seeds.
     #[serde(default)]
     pub from: Option<String>,
     /// `http` or `browser`. Without it the crawl guesses from the seed page

@@ -52,7 +52,7 @@ expression: pretty(schema)
           },
           "from": {
             "default": null,
-            "description": "Start from the URLs of the captured flows this filter matches (the\nfilter language of `flows list`), instead of one URL.",
+            "description": "Start from the URLs of the captured flows this filter matches (the\nfilter language of `flows list`), instead of one URL. teapot's own\nscan, fuzz, race and minimise flows are never seeds.",
             "type": [
               "string",
               "null"

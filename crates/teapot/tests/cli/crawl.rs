@@ -1152,3 +1152,52 @@ fn a_session_whose_answers_turn_into_a_login_redirect_is_reported_and_marked_log
         .unwrap_or_default();
     assert_eq!(carol["state"], "active", "{list:#}");
 }
+
+/// bn-1tfk: `crawl start --from` reads the newest `MAX_FROM_SEEDS * 4`
+/// matching flows. teapot's own scan flows match the same filter; when they
+/// were dropped after that read, a history a large scan had filled gave no
+/// seed (`no-seed`). Now they are left out before the limit: the crawl
+/// still starts from the application's own flow.
+#[test]
+fn a_crawl_from_a_filter_still_finds_its_seed_after_a_large_scan() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let w = World::new(testbed.http_addr(), hostile_origin());
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let port = testbed.http_addr().port();
+    let make = |path: &str, origin: teapot_core::flow::Origin| {
+        let mut flow = crate::flows::flow(crate::flows::spec(path));
+        flow.origin = origin;
+        flow.destination = Some(teapot_core::flow::Destination {
+            scheme: teapot_core::flow::Scheme::Http,
+            host: "127.0.0.1".to_owned(),
+            port,
+        });
+        flow
+    };
+    let mut flows = vec![make("/app/account", teapot_core::flow::Origin::Proxy)];
+    let many = teapot_engine::commands::crawl::MAX_FROM_SEEDS * 4 + 1;
+    flows.extend((0..many).map(|i| make(&format!("/app/g{i}"), teapot_core::flow::Origin::Scan)));
+    let out = w.run(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    crate::flows::write_flows(&w.project(), &flows);
+    let (exit, value) = w.json(&[
+        "proxy",
+        "start",
+        "--detach",
+        "--listen",
+        "127.0.0.1:0",
+        "--pass",
+        &w.pass_path().to_string_lossy(),
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    let dry = w.crawl(
+        "start",
+        &["--from", "host:127.0.0.1", "--mode", "http", "--dry-run"],
+        0,
+    );
+    assert_eq!(
+        dry["crawl"]["seeds"],
+        serde_json::json!([format!("http://127.0.0.1:{port}/app/account")]),
+        "{dry:#}"
+    );
+}

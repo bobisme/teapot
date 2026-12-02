@@ -50,6 +50,7 @@ use teapot_api::registry::{
 };
 use teapot_core::crawl::{FormsMode, Options, RobotsMode};
 use teapot_core::filter::Filter;
+use teapot_core::flow::Origin;
 use teapot_core::html::Url;
 use teapot_store::config::Config;
 use teapot_store::config::crawl::Crawl as CrawlConfig;
@@ -223,6 +224,9 @@ fn from_filter(ctx: &EngineCtx, source: &str) -> Result<(Seeds, bool), CommandEr
             &filter,
             &ListOptions {
                 limit: MAX_FROM_SEEDS * 4,
+                // bn-1tfk: teapot's own payload traffic never seeds a crawl,
+                // and is left out in SQL, before the limit counts it.
+                skip_origins: Origin::ACTIVE,
                 ..ListOptions::default()
             },
         )

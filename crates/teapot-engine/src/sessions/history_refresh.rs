@@ -37,7 +37,7 @@ use teapot_api::commands::sessions::{CsrfEditUsed, CsrfUsed};
 use teapot_core::edit::json_path::Segment;
 use teapot_core::edit::{Edit, EditList};
 use teapot_core::filter::Filter;
-use teapot_core::flow::{Destination, FlowId, Request};
+use teapot_core::flow::{Destination, FlowId, Origin, Request};
 use teapot_core::html::Url;
 use teapot_core::session::csrf::history::{self, PageField, RequestField};
 use teapot_core::session::csrf::{MAX_SCAN_BYTES, Replaced};
@@ -267,6 +267,9 @@ pub fn find(
         sort: SortKey::Id,
         order: Order::NewestFirst,
         limit: MAX_PAGES,
+        // bn-1tfk: a page teapot's own scan or fuzz fetched is not where the
+        // application's tokens came from; left out before the limit.
+        skip_origins: Origin::ACTIVE,
         ..ListOptions::default()
     };
     let page = reader.list(&filter, &options).ok()?;

@@ -348,6 +348,53 @@ fn a_replay_without_a_session_refreshes_the_tokens_of_its_history() {
     assert!(sent.ends_with("&item=teapot&qty=1"), "{sent}");
 }
 
+/// bn-1tfk: the refresh looks through the newest 200 recorded `GET` pages
+/// of the destination. teapot's own scan and fuzz flows are `GET` pages of
+/// the same destination; when they were dropped after that read, a history
+/// a large scan had filled hid the page the tokens came from. Now they are
+/// left out before the limit: the replay still refreshes from its page.
+#[test]
+fn a_refresh_still_finds_its_page_after_a_large_scan() {
+    let w = World::new();
+    let (source, post, _) = record_checkout(&w);
+    let out = w.run(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let listener = w.addr().port();
+    // More HTML pages from the same destination than the refresh reads,
+    // all newer than the recorded page.
+    let flows: Vec<_> = (0..201)
+        .map(|i| {
+            let mut s = crate::flows::spec(&format!("/app/g{i}"));
+            s.host = "127.0.0.1";
+            s.content_type = b"text/html";
+            s.body = b"<html><body>no form</body></html>".to_vec();
+            let mut flow = crate::flows::flow(s);
+            flow.origin = teapot_core::flow::Origin::Scan;
+            flow.destination = Some(teapot_core::flow::Destination {
+                scheme: teapot_core::flow::Scheme::Http,
+                host: "127.0.0.1".to_owned(),
+                port: listener,
+            });
+            flow
+        })
+        .collect();
+    crate::flows::write_flows(&w.project(), &flows);
+    let (exit, value) = w.json(&[
+        "proxy",
+        "start",
+        "--detach",
+        "--listen",
+        "127.0.0.1:0",
+        "--pass",
+        &w.pass_path().to_string_lossy(),
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    let (exit, value) = w.json(&["flows", "replay", &post.to_string(), "--session", "none"]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(value["flow"]["status"], 200, "{value:#}");
+    assert_eq!(value["flow"]["csrf"]["source_flow"], source, "{value:#}");
+}
+
 /// Acceptance: `--no-refresh` sends the recorded tokens, which the site
 /// has used up, and fetches nothing.
 #[test]

@@ -17,7 +17,8 @@ Options:
           POST forms too, which change state. [possible values: get, all]
       --from <FILTER>
           Start from the URLs of the captured flows this filter matches (the
-          filter language of `flows list`), instead of one URL.
+          filter language of `flows list`), instead of one URL. teapot's own
+          scan, fuzz, race and minimise flows are never seeds.
       --headed
           Show browser windows, including a contained challenge solve during an
           HTTP crawl.
