@@ -43,12 +43,13 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use teapot_api::commands::doctor::{CheckStatus, Doctor, DoctorArgs, DoctorCheck};
 use teapot_api::registry::ClientKind;
-use teapot_api::registry::{CommandError, Handler, Reply};
+use teapot_api::registry::{CommandError, Handler, Reply, reason};
 use teapot_api::socket::dir::{ProjectKey, SocketDirError, SocketPaths};
 use teapot_api::socket::discovery::{Discovered, DiscoveryConfig, LockHolder, discover};
 use teapot_core::dirs::{self, Env};
@@ -87,6 +88,12 @@ const FDS_HEADROOM: u64 = 128;
 
 /// How long `playpen --version` may take.
 const PLAYPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The most `--version` output kept.
+const VERSION_CAP: usize = 4096;
+
+/// How often `--version` looks at its child and the cancel flag.
+const VERSION_POLL: Duration = Duration::from_millis(20);
 
 /// How long the engine check waits for a lock holder's socket to appear.
 const ENGINE_GRACE: Duration = Duration::from_millis(500);
@@ -192,10 +199,16 @@ pub trait System: Sync {
 
     /// The first line `exe --version` prints.
     ///
+    /// The call returns within its bound (5 s) or at a cancel, whatever the
+    /// program does, and it kills the program's process group first. A
+    /// descendant that leaves the group (`setsid`) is not contained. Doctor
+    /// runs only the browser and playpen binaries the operator configured or
+    /// that discovery found, so that is the trust it relies on.
+    ///
     /// # Errors
     ///
     /// Why it could not be read.
-    fn version_of(&self, exe: &Path) -> Result<String, String>;
+    fn version_of(&self, exe: &Path, limits: &ProbeLimits) -> Result<String, String>;
 
     /// bn-1a5: starts `exe` headless with a throwaway profile and reports
     /// its renderers' seccomp mode (`browser-sandbox` check).
@@ -207,8 +220,9 @@ pub trait System: Sync {
         &self,
         exe: &Path,
         env: &Env,
+        limits: &ProbeLimits,
     ) -> Result<teapot_api::commands::browser::SandboxReport, String> {
-        super::browser::probe_sandbox(exe, env)
+        super::browser::probe_sandbox(exe, env, limits)
     }
 }
 
@@ -237,43 +251,152 @@ impl System for RealSystem {
             .unwrap_or(u64::MAX)
     }
 
-    fn version_of(&self, exe: &Path) -> Result<String, String> {
+    fn version_of(&self, exe: &Path, limits: &ProbeLimits) -> Result<String, String> {
+        use std::os::unix::process::CommandExt as _;
+        if limits.cancel.load(Ordering::SeqCst) {
+            return Err("`--version` was cancelled before it started".to_owned());
+        }
+        // Its own process group, so a timeout or a cancel kills the program
+        // and anything it started (bn-9lrq).
         let mut child = crate::spawn_retry::spawn(crate::plain_text::colour_off(
             Command::new(exe)
                 .arg("--version")
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
-                .stdout(Stdio::piped()),
+                .stdout(Stdio::piped())
+                .process_group(0),
         ))
         .map_err(|e| e.to_string())?;
-        let stdout = child.stdout.take();
-        let (tx, rx) = mpsc::channel();
-        // The reader and the wait are on their own thread so a program that
-        // hangs costs the timeout, not the command.
-        let handle = std::thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(mut out) = stdout {
-                let mut limited = io::Read::take(&mut out, 4096);
-                let _ = io::Read::read_to_string(&mut limited, &mut text);
+        // Read in this loop, never on a thread of its own: EOF, the size cap,
+        // the deadline and cancel are all decided here, so returning never
+        // waits for a pipe a descendant may hold open.
+        let mut stdout = child.stdout.take();
+        if let Some(out) = &stdout {
+            let _ = rustix::fs::fcntl_setfl(out, rustix::fs::OFlags::NONBLOCK);
+        }
+        let mut bytes = Vec::<u8>::new();
+        let mut end = ReadEnd::Open;
+        let polls = PLAYPEN_TIMEOUT.as_millis() / VERSION_POLL.as_millis();
+        let mut waited = 0_u128;
+        let mut exited = false;
+        let stopped = loop {
+            if !exited {
+                // Look at the leader without reaping it: while it is a
+                // zombie its PID, and so its group ID, cannot be reused.
+                match leader_exited(&child) {
+                    Ok(found) => exited = found,
+                    Err(e) => break Some(e),
+                }
             }
-            let status = child.wait();
-            let _ = tx.send((status, text));
-        });
-        let result = match rx.recv_timeout(PLAYPEN_TIMEOUT) {
-            Ok((Ok(status), text)) if status.success() => crate::plain_text::strip_escapes(&text)
-                .lines()
-                .next()
-                .map(|l| l.trim().to_owned())
-                .filter(|l| !l.is_empty())
-                .ok_or_else(|| "it printed no version".to_owned()),
-            Ok((Ok(status), _)) => Err(format!("`--version` exited with {status}")),
-            Ok((Err(e), _)) => Err(e.to_string()),
-            // The child is left to the thread; it ends when the program does.
-            Err(_) => return Err("`--version` did not answer in time".to_owned()),
+            if end == ReadEnd::Open {
+                end = drain(stdout.as_mut(), &mut bytes);
+            }
+            if exited && end != ReadEnd::Open {
+                break None;
+            }
+            if limits.cancel.load(Ordering::SeqCst) {
+                break Some("`--version` was cancelled".to_owned());
+            }
+            if waited >= polls {
+                break Some("`--version` did not finish in time".to_owned());
+            }
+            std::thread::sleep(VERSION_POLL);
+            waited += 1;
         };
-        let _ = handle.join();
-        result
+        // Every path ends here: the leader's group is killed while the
+        // leader is still unreaped (a no-op when the group is empty), and
+        // only then reaped. A descendant that left the group (`setsid`) is
+        // not contained, but it cannot hold this call: nothing waits on the
+        // pipe.
+        kill_group(&child);
+        let status = child.wait().ok();
+        drop(stdout);
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        match (status, end) {
+            (Some(status), ReadEnd::Eof | ReadEnd::Open) if status.success() => {
+                parse_version(&text)
+            }
+            (Some(status), ReadEnd::Eof) if stopped.is_none() => {
+                Err(format!("`--version` exited with {status}"))
+            }
+            (_, ReadEnd::Capped | ReadEnd::Error) if stopped.is_none() => {
+                Err("the version output was not usable".to_owned())
+            }
+            _ => Err(stopped.unwrap_or_else(|| "the version output was not usable".to_owned())),
+        }
     }
+}
+
+/// Whether `child` has exited, without reaping it (`waitid` with `WNOWAIT`).
+fn leader_exited(child: &std::process::Child) -> Result<bool, String> {
+    let pid = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| "the `--version` process has no usable pid".to_owned())?;
+    rustix::process::waitid(
+        rustix::process::WaitId::Pid(pid),
+        rustix::process::WaitIdOptions::EXITED
+            | rustix::process::WaitIdOptions::NOHANG
+            | rustix::process::WaitIdOptions::NOWAIT,
+    )
+    .map(|found| found.is_some())
+    .map_err(|e| e.to_string())
+}
+
+/// SIGKILL to `child`'s process group. Call it only while `child` is not
+/// reaped, so the group ID still belongs to it.
+fn kill_group(child: &std::process::Child) {
+    if let Some(pid) = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+}
+
+/// How far the `--version` read got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadEnd {
+    /// Not at the end yet.
+    Open,
+    /// The pipe closed.
+    Eof,
+    /// It stopped at the size cap with the pipe still open.
+    Capped,
+    /// A read failed.
+    Error,
+}
+
+/// Reads what is ready on the non-blocking `stdout`, up to the cap.
+fn drain(stdout: Option<&mut std::process::ChildStdout>, bytes: &mut Vec<u8>) -> ReadEnd {
+    let Some(out) = stdout else {
+        return ReadEnd::Eof;
+    };
+    let mut chunk = [0_u8; 512];
+    loop {
+        match io::Read::read(out, &mut chunk) {
+            Ok(0) => return ReadEnd::Eof,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                if bytes.len() >= VERSION_CAP {
+                    return ReadEnd::Capped;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return ReadEnd::Open,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return ReadEnd::Error,
+        }
+    }
+}
+
+/// The first line of what `--version` printed.
+fn parse_version(text: &str) -> Result<String, String> {
+    crate::plain_text::strip_escapes(text)
+        .lines()
+        .next()
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| "it printed no version".to_owned())
 }
 
 // ---- The context --------------------------------------------------------------
@@ -329,6 +452,31 @@ pub struct DoctorCx {
     pub ca_store: Option<CaStore>,
     /// The machine.
     pub system: Box<dyn System + Send>,
+    /// The bound and the cancel flag of the browser probe (bn-9lrq).
+    pub probe: ProbeLimits,
+}
+
+/// How long the browser-sandbox probe may run: the whole probe, not one step.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The bound and the cancellation of the blocking browser probe (bn-9lrq).
+/// The probe polls `cancel` and gives up at `timeout`; either way it kills
+/// the browser and reaps it before it returns.
+#[derive(Debug, Clone)]
+pub struct ProbeLimits {
+    /// The most time the whole probe may take.
+    pub timeout: Duration,
+    /// Set to stop the probe now.
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Default for ProbeLimits {
+    fn default() -> Self {
+        Self {
+            timeout: PROBE_TIMEOUT,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl std::fmt::Debug for DoctorCx {
@@ -423,6 +571,8 @@ pub const CHECKS: &[&dyn Check] = &[
 pub fn run_checks(cx: &DoctorCx, checks: &[&dyn Check]) -> Vec<DoctorCheck> {
     checks
         .iter()
+        // A cancelled run starts no more checks (bn-9lrq).
+        .take_while(|_| !cx.probe.cancel.load(Ordering::SeqCst))
         .map(|check| {
             let outcome = check.run(cx);
             DoctorCheck {
@@ -435,6 +585,58 @@ pub fn run_checks(cx: &DoctorCx, checks: &[&dyn Check]) -> Vec<DoctorCheck> {
             }
         })
         .collect()
+}
+
+/// [`run_checks`] on a thread of its own (bn-9lrq).
+///
+/// A slow check (the browser sandbox probe, up to [`PROBE_TIMEOUT`]) then
+/// never holds an async runtime worker. Dropping the future, or the runtime cancelling it, sets
+/// the probe's cancel flag: the probe kills its browser and the thread ends.
+///
+/// # Errors
+///
+/// A system error when the thread cannot start or ends without a result.
+pub async fn run_checks_off_runtime(
+    cx: DoctorCx,
+    checks: &'static [&'static dyn Check],
+) -> Result<Vec<DoctorCheck>, CommandError> {
+    /// Sets the cancel flag and hands the worker to a joiner thread. The
+    /// worker stops at its next check, or kills and reaps the child it
+    /// waits on.
+    struct CancelOnDrop(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            // Never join here: this runs on a runtime thread. The worker
+            // ends within the probe bound; a small thread reaps it.
+            if let Some(worker) = self.1.take() {
+                let _ = std::thread::Builder::new()
+                    .name("teapot-doctor-join".to_owned())
+                    .spawn(move || {
+                        let _ = worker.join();
+                    });
+            }
+        }
+    }
+    let internal = |why: &str| CommandError::system(reason::INTERNAL, why.to_owned());
+    // No runtime task (the offline command line): nothing to keep free, so
+    // the checks run here; the probe still has its own bound.
+    let Some(task) = asupersync::Cx::current() else {
+        return Ok(run_checks(&cx, checks));
+    };
+    let mut guard = CancelOnDrop(Arc::clone(&cx.probe.cancel), None);
+    let (tx, mut rx) = asupersync::channel::oneshot::channel();
+    guard.1 = Some(
+        std::thread::Builder::new()
+            .name("teapot-doctor-checks".to_owned())
+            .spawn(move || {
+                let _ = tx.send_blocking(run_checks(&cx, checks));
+            })
+            .map_err(|e| internal(&format!("cannot start the doctor checks thread: {e}")))?,
+    );
+    rx.recv(&task)
+        .await
+        .map_err(|_| internal("the doctor checks ended without a result"))
 }
 
 /// The reply for a list of results: exit 3 when any check failed.
@@ -1212,7 +1414,7 @@ impl Check for Playpen {
                 "install playpen and put it on PATH",
             );
         };
-        match cx.system.version_of(&exe) {
+        match cx.system.version_of(&exe, &cx.probe) {
             Ok(version) => Outcome::ok(format!("{version} at {}", shown(&exe))),
             Err(why) => Outcome::warn(
                 format!("playpen at {} gave no version: {why}", shown(&exe)),
@@ -1279,6 +1481,52 @@ pub trait DoctorHost: Sync {
     ///
     /// A system error when the working directory cannot be read.
     fn doctor_cx(&self) -> Result<DoctorCx, CommandError>;
+
+    /// bn-9lrq: a host with no engine around it (the offline command line)
+    /// turns SIGINT and SIGTERM into `cancel`, so the helper programs doctor
+    /// starts are stopped and reaped before the process ends. The helper runs
+    /// in a group of its own, so the terminal's signal does not reach it.
+    fn watch_signals(&self, _cancel: &Arc<AtomicBool>) -> Option<SignalWatch> {
+        None
+    }
+}
+
+/// Signal flags for the offline doctor. [`SignalWatch::finish`] ends it the
+/// way the signal would have.
+#[derive(Debug)]
+pub struct SignalWatch {
+    ids: Vec<signal_hook::SigId>,
+    fired: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SignalWatch {
+    fn new(cancel: &Arc<AtomicBool>) -> Option<Self> {
+        use signal_hook::consts::{SIGINT, SIGTERM};
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut ids = Vec::new();
+        for signal in [SIGINT, SIGTERM] {
+            let cancel_id = signal_hook::flag::register(signal, Arc::clone(cancel)).ok()?;
+            let which = usize::try_from(signal).ok()?;
+            let fired_id =
+                signal_hook::flag::register_usize(signal, Arc::clone(&fired), which).ok()?;
+            ids.extend([cancel_id, fired_id]);
+        }
+        Some(Self { ids, fired })
+    }
+
+    /// Removes the handlers. When a signal arrived, the process ends as the
+    /// signal's default action would end it (the shell sees 130 for SIGINT).
+    fn finish(self) {
+        for id in &self.ids {
+            signal_hook::low_level::unregister(*id);
+        }
+        let signal = self.fired.load(Ordering::SeqCst);
+        if let Ok(signal) = i32::try_from(signal)
+            && signal != 0
+        {
+            let _ = signal_hook::low_level::emulate_default_handler(signal);
+        }
+    }
 }
 
 fn process_env() -> Env {
@@ -1296,6 +1544,10 @@ fn cwd() -> Result<PathBuf, CommandError> {
 }
 
 impl DoctorHost for Offline {
+    fn watch_signals(&self, cancel: &Arc<AtomicBool>) -> Option<SignalWatch> {
+        SignalWatch::new(cancel)
+    }
+
     fn doctor_cx(&self) -> Result<DoctorCx, CommandError> {
         Ok(DoctorCx {
             env: process_env(),
@@ -1309,6 +1561,7 @@ impl DoctorHost for Offline {
             engine: None,
             ca_store: None,
             system: Box::new(RealSystem),
+            probe: ProbeLimits::default(),
         })
     }
 }
@@ -1332,6 +1585,7 @@ impl DoctorHost for EngineCtx {
             }),
             ca_store: Some(self.ca_store.clone()),
             system: Box::new(RealSystem),
+            probe: ProbeLimits::default(),
         })
     }
 }
@@ -1349,9 +1603,14 @@ fn target_needs_engine() -> CommandError {
 /// # Errors
 ///
 /// As [`DoctorHost::doctor_cx`].
-pub fn doctor(host: &impl DoctorHost) -> Result<Reply<Vec<DoctorCheck>>, CommandError> {
+pub async fn doctor(host: &impl DoctorHost) -> Result<Reply<Vec<DoctorCheck>>, CommandError> {
     let cx = host.doctor_cx()?;
-    Ok(reply(run_checks(&cx, CHECKS)))
+    let watch = host.watch_signals(&cx.probe.cancel);
+    let checks = run_checks_off_runtime(cx, CHECKS).await;
+    if let Some(watch) = watch {
+        watch.finish();
+    }
+    Ok(reply(checks?))
 }
 
 /// Stamps out the `Handler` impl for a context type (the orphan rule allows
@@ -1374,7 +1633,7 @@ macro_rules! doctor_handlers {
                     }
                     match args.target {
                         Some(url) => target(ctx, &url, args.fingerprint_trial, args.dry_run).await,
-                        None => doctor(ctx),
+                        None => doctor(ctx).await,
                     }
                 }
             }

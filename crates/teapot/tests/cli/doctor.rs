@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -343,5 +344,75 @@ fn a_long_runtime_directory_fails_the_socket_path_check_and_text_fits_100_column
                 "{id}"
             );
         }
+    }
+}
+
+/// bn-9lrq: the `--version` helper runs in a group of its own, so the
+/// terminal's SIGINT does not reach it. Offline doctor must stop and reap it.
+#[test]
+fn sigint_stops_a_hung_version_helper_and_its_children() {
+    let world = World::new();
+    world.init();
+    let ids = world.home().join("ids");
+    let script = format!(
+        "#!/bin/sh\n/bin/sleep 600 &\necho \"$$ $!\" > '{}'\nwait\n",
+        ids.display()
+    );
+    let exe = world.home().join("bin/chromium");
+    fs::write(&exe, script).expect("script");
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let project = world.project();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_teapot"))
+        .args(["doctor", "--project", project.to_str().expect("utf-8")])
+        .env("HOME", world.home())
+        .env("PATH", world.home().join("bin"))
+        .env("TMPDIR", world.home().join("tmp"))
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("TEAPOT_PASS")
+        .env("TERM", "xterm")
+        .current_dir(world.home())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("teapot runs");
+    let started = std::time::Instant::now();
+    while !fs::read_to_string(&ids).is_ok_and(|text| text.split_whitespace().count() == 2) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "no helper started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let pids = fs::read_to_string(&ids).expect("pids");
+    let kill = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(kill.success());
+    let sent = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(
+            sent.elapsed() < std::time::Duration::from_secs(5),
+            "teapot did not stop on SIGINT"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(status.signal(), Some(2), "ends as SIGINT does: {status:?}");
+    for pid in pids.split_whitespace() {
+        let gone = (0..250).any(|_| {
+            let alive = Path::new("/proc").join(pid).exists();
+            if alive {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            !alive
+        });
+        assert!(gone, "pid {pid} outlived the interrupted doctor");
     }
 }

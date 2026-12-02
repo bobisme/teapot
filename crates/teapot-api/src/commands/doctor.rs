@@ -176,7 +176,9 @@ impl Command for Doctor {
          comparison needs a loopback hostname. Any mixed or non-loopback answer is refused before \
          target traffic, as is an incomplete bounded resolver answer or configured upstream proxy. \
          Target mode has one absolute wall deadline across resolution and every backend and closes a \
-         response when its body crosses 64 KiB. A later backend failure remains a structured failing \
+         response when its body crosses 64 KiB. The installation checks run after the target, on a \
+         thread of their own, so they do not count against that deadline and never block the engine; \
+         the browser-sandbox check may take up to 30 s more when a Chromium is found. A later backend failure remains a structured failing \
          row beside evidence from earlier requests. The command never solves a \
          challenge, follows a redirect, or sends a method other than GET. `--dry-run` prints the \
          exact request count, sends nothing and spends nothing. Exits 0 when no check failed and \

@@ -19,7 +19,7 @@ use teapot_api::registry::{CommandError, Reply, reason};
 use teapot_core::flow::Origin;
 use teapot_core::flow::connection::UpstreamBackend;
 
-use super::doctor::{CHECKS, DoctorHost, reply, run_checks};
+use super::doctor::{CHECKS, DoctorHost, reply, run_checks_off_runtime};
 use super::requests::{Url, base_request, parse_url};
 use crate::challenge::Blocked;
 use crate::engine::EngineCtx;
@@ -524,7 +524,7 @@ pub async fn run(
         backends,
     };
     let doctor_cx = ctx.doctor_cx()?;
-    let mut checks = run_checks(&doctor_cx, CHECKS);
+    let mut checks = run_checks_off_runtime(doctor_cx, CHECKS).await?;
     checks.push(target_check(report));
     Ok(reply(checks))
 }

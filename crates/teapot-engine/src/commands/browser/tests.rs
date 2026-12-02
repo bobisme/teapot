@@ -620,10 +620,15 @@ impl System for Machine {
     fn nofile_soft(&self) -> u64 {
         u64::MAX
     }
-    fn version_of(&self, _exe: &Path) -> Result<String, String> {
+    fn version_of(&self, _exe: &Path, _limits: &ProbeLimits) -> Result<String, String> {
         Ok("Chromium 147.0.7727.15".to_owned())
     }
-    fn browser_sandbox(&self, _exe: &Path, _env: &Env) -> Result<SandboxReport, String> {
+    fn browser_sandbox(
+        &self,
+        _exe: &Path,
+        _env: &Env,
+        _limits: &ProbeLimits,
+    ) -> Result<SandboxReport, String> {
         self.sandbox.clone()
     }
 }
@@ -643,6 +648,7 @@ fn cx(fx: &Fixture, sandbox: Result<SandboxReport, String>) -> DoctorCx {
         engine: None,
         ca_store: None,
         system: Box::new(Machine { sandbox }),
+        probe: ProbeLimits::default(),
     }
 }
 
@@ -680,7 +686,7 @@ fn the_real_probe_leaves_nothing_on_disk() {
     // fake records nothing without FAKE_BROWSER_LOG.
     let env = Env::new().with("HOME", fx.tmp.path().join("home"));
     fs::create_dir(fx.tmp.path().join("home")).expect("home");
-    let report = probe_sandbox(&exe, &env);
+    let report = probe_sandbox(&exe, &env, &ProbeLimits::default());
     // The fake has no renderers: a report, not verified.
     assert!(report.is_ok_and(|r| !r.verified));
     // Nothing made under HOME is left (no .cache/teapot/browser-profiles).
@@ -690,4 +696,473 @@ fn the_real_probe_leaves_nothing_on_disk() {
         .map(|e| e.path())
         .collect();
     assert_eq!(left, Vec::<PathBuf>::new());
+}
+
+// ---- a hung probe (bn-9lrq) -------------------------------------------------
+
+/// A browser that hangs: it records its pid, then sleeps and never speaks
+/// `DevTools`. `--version` answers, so only the sandbox probe hangs.
+fn hung_browser(pid_file: &Path) -> String {
+    format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'Chromium 147.0.0.0'; exit 0; }}\necho $$ > '{}'\nexec sleep 600\n",
+        pid_file.display()
+    )
+}
+
+fn pid_alive(pid: &str) -> bool {
+    Path::new("/proc").join(pid.trim()).exists()
+}
+
+#[test]
+fn a_hung_probe_is_killed_at_its_timeout() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("browser.pid");
+    let exe = fx.exe("chromium", &hung_browser(&pid_file));
+    let env = Env::new().with("HOME", fx.tmp.path().join("home"));
+    fs::create_dir(fx.tmp.path().join("home")).expect("home");
+    let limits = ProbeLimits {
+        timeout: Duration::from_secs(2),
+        ..ProbeLimits::default()
+    };
+    let clock = SystemClock::shared();
+    let started = clock.monotonic();
+    let error = probe_sandbox(&exe, &env, &limits).expect_err("a hung browser is no sandbox");
+    assert!(error.contains("did not finish"), "{error}");
+    assert!(
+        clock.monotonic().saturating_sub(started) < Duration::from_secs(20),
+        "the probe is bounded by its own timeout, not by DevTools steps: {:?}",
+        clock.monotonic().saturating_sub(started)
+    );
+    let pid = fs::read_to_string(&pid_file).expect("the fake browser ran");
+    assert!(
+        !pid_alive(&pid),
+        "the hung browser (pid {pid}) must be killed and reaped when the probe times out"
+    );
+}
+
+#[test]
+fn cancelling_a_probe_kills_its_browser() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("browser.pid");
+    let exe = fx.exe("chromium", &hung_browser(&pid_file));
+    let env = Env::new().with("HOME", fx.tmp.path().join("home"));
+    fs::create_dir(fx.tmp.path().join("home")).expect("home");
+    let limits = ProbeLimits::default();
+    let cancel = std::sync::Arc::clone(&limits.cancel);
+    let waiter = std::thread::spawn(move || probe_sandbox(&exe, &env, &limits));
+    while !pid_file.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = waiter.join().expect("probe thread").expect_err("cancelled");
+    assert!(error.contains("cancelled"), "{error}");
+    let pid = fs::read_to_string(&pid_file).expect("pid");
+    assert!(!pid_alive(&pid), "pid {pid} outlived the cancelled probe");
+}
+
+static SANDBOX_ONLY: &[&dyn Check] = &[&BrowserSandboxCheck];
+
+/// With one runtime worker, a probe that hangs for seconds must not stop
+/// another request: it runs on a thread of its own.
+#[test]
+fn a_hung_probe_leaves_the_runtime_responsive() {
+    use crate::commands::doctor::run_checks_off_runtime;
+    use asupersync::runtime::RuntimeBuilder;
+    let clock = SystemClock::shared();
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("browser.pid");
+    fx.exe("chromium", &hung_browser(&pid_file));
+    let mut doctor_cx = cx(&fx, Err(String::new()));
+    doctor_cx.system = Box::new(crate::commands::doctor::RealSystem);
+    doctor_cx.probe.timeout = Duration::from_secs(3);
+    let runtime = RuntimeBuilder::multi_thread()
+        .worker_threads(1)
+        .build()
+        .expect("runtime");
+    let (ping_took, doctor_took, checks) = runtime.block_on(async move {
+        let cx = asupersync::Cx::current().expect("cx");
+        let (c1, c2) = (clock.clone(), clock.clone());
+        let started = clock.monotonic();
+        let mut doctor = cx
+            .spawn(move |_| async move {
+                let checks = run_checks_off_runtime(doctor_cx, SANDBOX_ONLY).await;
+                (c1.monotonic().saturating_sub(started), checks)
+            })
+            .expect("spawn");
+        // Another engine request, once the probe is under way.
+        while !pid_file.exists() {
+            sleep(cx.now(), Duration::from_millis(10)).await;
+        }
+        let asked = clock.monotonic();
+        let mut ping = cx
+            .spawn(move |tcx| async move {
+                sleep(tcx.now(), Duration::from_millis(50)).await;
+                c2.monotonic().saturating_sub(asked)
+            })
+            .expect("spawn");
+        let ping_took = ping.join(&cx).await.expect("ping");
+        let (doctor_took, checks) = doctor.join(&cx).await.expect("doctor");
+        (ping_took, doctor_took, checks)
+    });
+    let checks = checks.expect("checks");
+    assert_eq!(checks[0].status, CheckStatus::Warn, "{checks:?}");
+    assert!(checks[0].detail.contains("did not finish"), "{checks:?}");
+    assert!(
+        doctor_took >= Duration::from_secs(3),
+        "the probe ran to its timeout: {doctor_took:?}"
+    );
+    assert!(
+        ping_took < Duration::from_secs(2),
+        "another request waited {ping_took:?} behind the probe"
+    );
+}
+
+// ---- cancellation covers the whole check loop (bn-9lrq) -----------------------
+
+/// A browser whose `--version` hangs too: every start records its pid and
+/// sleeps.
+fn hung_everything(pid_file: &Path) -> String {
+    format!(
+        "#!/bin/sh\necho $$ >> '{}'\nexec sleep 600\n",
+        pid_file.display()
+    )
+}
+
+static BOTH: &[&dyn Check] = &[&BrowserCheck, &BrowserSandboxCheck];
+
+fn real_cx(fx: &Fixture) -> DoctorCx {
+    let mut doctor_cx = cx(fx, Err(String::new()));
+    doctor_cx.system = Box::new(crate::commands::doctor::RealSystem);
+    doctor_cx
+}
+
+/// Polls `fut` once with a waker that does nothing, then drops it: the
+/// request goes away mid-flight.
+fn poll_once_then_drop<F: std::future::Future>(fut: F) {
+    let mut fut = Box::pin(fut);
+    let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+    // Ready is possible too: the worker may already have finished.
+    let _ = fut.as_mut().poll(&mut task);
+    drop(fut);
+}
+
+/// Whether `pid` is gone within a few seconds (the drop's joiner thread and
+/// the worker's kill and reap are bounded, not instant).
+fn gone_soon(pid: &str) -> bool {
+    for _ in 0..500 {
+        if !pid_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// A leader that prints its version, starts a `sleep` that keeps its stdout
+/// open, records the sleep's pid, and exits.
+fn leaves_a_holder(pid_file: &Path) -> String {
+    format!(
+        "#!/bin/sh\nsleep 600 &\necho $! > '{}'\necho 'Chromium 147.0.0.0'\nexit 0\n",
+        pid_file.display()
+    )
+}
+
+fn on_runtime(work: impl FnOnce() + Send + 'static) {
+    asupersync::runtime::RuntimeBuilder::multi_thread()
+        .worker_threads(1)
+        .build()
+        .expect("runtime")
+        .block_on(async move { work() });
+}
+
+#[test]
+fn dropping_the_checks_during_a_hung_version_kills_the_child_and_joins_the_worker() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("browser.pid");
+    fx.exe("chromium", &hung_everything(&pid_file));
+    let doctor_cx = real_cx(&fx);
+    let waiting = pid_file.clone();
+    on_runtime(move || {
+        let mut fut = Box::pin(crate::commands::doctor::run_checks_off_runtime(
+            doctor_cx, BOTH,
+        ));
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(fut.as_mut().poll(&mut task).is_pending());
+        while !waiting.exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // BrowserCheck's `--version` is the child that hangs.
+        drop(fut);
+    });
+    let pids = fs::read_to_string(&pid_file).expect("pids");
+    assert_eq!(pids.lines().count(), 1, "only `--version` ran: {pids}");
+    // The worker kills and reaps the child within the bound after the drop.
+    assert!(gone_soon(pids.trim()), "pid {pids} outlived the request");
+}
+
+#[test]
+fn dropping_the_checks_before_any_browser_work_spawns_nothing() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("browser.pid");
+    fx.exe("chromium", &hung_everything(&pid_file));
+    let doctor_cx = real_cx(&fx);
+    doctor_cx
+        .probe
+        .cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    on_runtime(move || {
+        poll_once_then_drop(crate::commands::doctor::run_checks_off_runtime(
+            doctor_cx, BOTH,
+        ));
+    });
+    assert!(!pid_file.exists(), "a cancelled run started a browser");
+}
+
+#[test]
+fn a_cancelled_run_starts_no_check() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("browser.pid");
+    fx.exe("chromium", &hung_everything(&pid_file));
+    let doctor_cx = real_cx(&fx);
+    doctor_cx
+        .probe
+        .cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ran = crate::commands::doctor::run_checks(&doctor_cx, BOTH);
+    assert_eq!(ran.len(), 0, "{ran:?}");
+    assert!(!pid_file.exists());
+}
+
+#[test]
+fn a_descendant_holding_stdout_is_killed_at_the_version_timeout() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("holder.pid");
+    let exe = fx.exe("chromium", &leaves_a_holder(&pid_file));
+    let clock = SystemClock::shared();
+    let started = clock.monotonic();
+    let version = crate::commands::doctor::RealSystem
+        .version_of(&exe, &ProbeLimits::default())
+        .expect("the leader exited 0 and printed its version");
+    assert!(version.contains("Chromium 147"), "{version}");
+    assert!(
+        clock.monotonic().saturating_sub(started) < Duration::from_secs(20),
+        "bounded by the version timeout"
+    );
+    let pid = fs::read_to_string(&pid_file).expect("pid");
+    assert!(
+        gone_soon(pid.trim()),
+        "the descendant {pid} outlived the call"
+    );
+}
+
+#[test]
+fn cancelling_a_version_check_kills_a_descendant_holding_stdout() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("holder.pid");
+    let exe = fx.exe("chromium", &leaves_a_holder(&pid_file));
+    let limits = ProbeLimits::default();
+    let cancel = std::sync::Arc::clone(&limits.cancel);
+    let clock = SystemClock::shared();
+    let started = clock.monotonic();
+    let waiter =
+        std::thread::spawn(move || crate::commands::doctor::RealSystem.version_of(&exe, &limits));
+    while !pid_file.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = waiter.join().expect("version thread");
+    assert!(
+        clock.monotonic().saturating_sub(started) < Duration::from_secs(4),
+        "cancel returned before the timeout"
+    );
+    let pid = fs::read_to_string(&pid_file).expect("pid");
+    assert!(
+        gone_soon(pid.trim()),
+        "the descendant {pid} outlived the cancel"
+    );
+}
+
+#[test]
+fn dropping_the_checks_never_blocks_the_runtime_and_ends_the_descendant() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("holder.pid");
+    fx.exe("chromium", &leaves_a_holder(&pid_file));
+    let doctor_cx = real_cx(&fx);
+    let waiting = pid_file.clone();
+    let clock = SystemClock::shared();
+    let dropped_in = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("runtime")
+        .block_on(async move {
+            let mut fut = Box::pin(crate::commands::doctor::run_checks_off_runtime(
+                doctor_cx, BOTH,
+            ));
+            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(fut.as_mut().poll(&mut task).is_pending());
+            while !waiting.exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let at = clock.monotonic();
+            drop(fut);
+            clock.monotonic().saturating_sub(at)
+        });
+    assert!(
+        dropped_in < Duration::from_millis(500),
+        "the drop blocked for {dropped_in:?}"
+    );
+    let pid = fs::read_to_string(&pid_file).expect("pid");
+    assert!(
+        gone_soon(pid.lines().next().unwrap_or("").trim()),
+        "descendant outlived the drop"
+    );
+}
+
+#[test]
+fn a_capped_version_output_still_kills_a_stdout_holding_descendant() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("holder.pid");
+    let script = format!(
+        "#!/bin/sh\nsleep 600 &\necho $! > '{}'\nhead -c 6000 /dev/zero | tr '\\0' x\nexit 0\n",
+        pid_file.display()
+    );
+    let exe = fx.exe("chromium", &script);
+    let clock = SystemClock::shared();
+    let started = clock.monotonic();
+    let error = crate::commands::doctor::RealSystem
+        .version_of(&exe, &ProbeLimits::default())
+        .expect_err("output over the cap is not a version");
+    assert!(error.contains("not usable"), "{error}");
+    assert!(
+        clock.monotonic().saturating_sub(started) < Duration::from_secs(20),
+        "bounded"
+    );
+    let pid = fs::read_to_string(&pid_file).expect("pid");
+    assert!(
+        gone_soon(pid.trim()),
+        "the descendant {pid} outlived the call"
+    );
+}
+
+#[test]
+fn a_descendant_that_closed_stdout_is_killed_when_the_leader_exits() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("quiet.pid");
+    let script = format!(
+        "#!/bin/sh\nsleep 600 >/dev/null 2>&1 &\necho $! > '{}'\necho 'Chromium 147.0.0.0'\nexit 0\n",
+        pid_file.display()
+    );
+    let exe = fx.exe("chromium", &script);
+    let version = crate::commands::doctor::RealSystem
+        .version_of(&exe, &ProbeLimits::default())
+        .expect("version");
+    assert!(version.contains("Chromium 147"), "{version}");
+    let pid = fs::read_to_string(&pid_file).expect("pid");
+    assert!(
+        gone_soon(pid.trim()),
+        "the descendant {pid} outlived the call"
+    );
+}
+
+/// A leader that prints its version, starts a `setsid` `sleep` that keeps
+/// stdout open (outside the leader's group), records its pid, and exits.
+fn leaves_an_escaped_holder(pid_file: &Path) -> String {
+    format!(
+        "#!/bin/sh\nsetsid sleep 600 &\necho $! > '{}'\necho $$ > '{}.leader'\necho 'Chromium 147.0.0.0'\nexit 0\n",
+        pid_file.display(),
+        pid_file.display()
+    )
+}
+
+/// The test's own cleanup of the holder no group kill reaches.
+fn kill_holder(pid_file: &Path) {
+    if let Ok(pid) = fs::read_to_string(pid_file) {
+        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+    }
+}
+
+#[test]
+fn an_escaped_stdout_holder_cannot_hold_the_version_call_past_its_bound() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("escaped.pid");
+    let exe = fx.exe("chromium", &leaves_an_escaped_holder(&pid_file));
+    let clock = SystemClock::shared();
+    let started = clock.monotonic();
+    let result = crate::commands::doctor::RealSystem.version_of(&exe, &ProbeLimits::default());
+    let took = clock.monotonic().saturating_sub(started);
+    kill_holder(&pid_file);
+    assert!(took < Duration::from_secs(15), "took {took:?}");
+    assert!(
+        result.is_ok_and(|v| v.contains("Chromium 147")),
+        "the leader exited 0 with a version"
+    );
+}
+
+#[test]
+fn dropping_the_checks_with_an_escaped_holder_returns_at_once_and_the_worker_ends() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("escaped.pid");
+    fx.exe("chromium", &leaves_an_escaped_holder(&pid_file));
+    let doctor_cx = real_cx(&fx);
+    let clock = SystemClock::shared();
+    let waiting = pid_file.clone();
+    let dropped_in = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("runtime")
+        .block_on(async move {
+            let mut fut = Box::pin(crate::commands::doctor::run_checks_off_runtime(
+                doctor_cx, BOTH,
+            ));
+            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+            let _ = fut.as_mut().poll(&mut task);
+            while !waiting.exists()
+                || fs::read_to_string(&waiting).is_ok_and(|p| p.trim().is_empty())
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let at = clock.monotonic();
+            drop(fut);
+            clock.monotonic().saturating_sub(at)
+        });
+    assert!(
+        dropped_in < Duration::from_millis(500),
+        "blocked {dropped_in:?}"
+    );
+    // The worker saw the cancel and returned; the only process left is the
+    // escaped holder, which the test removes.
+    std::thread::sleep(Duration::from_millis(300));
+    kill_holder(&pid_file);
+}
+
+/// The state letter of `pid` in `/proc/<pid>/stat`, when it exists.
+fn proc_state(pid: &str) -> Option<char> {
+    let stat = fs::read_to_string(Path::new("/proc").join(pid.trim()).join("stat")).ok()?;
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
+/// While the leader has exited but the pipe is held, the leader stays a
+/// zombie: its PID (and so its group ID) is not free for reuse until the
+/// group has been killed (bn-9lrq).
+#[test]
+fn the_leader_stays_unreaped_until_its_group_is_killed() {
+    let fx = Fixture::new();
+    let pid_file = fx.tmp.path().join("escaped.pid");
+    let leader_file = fx.tmp.path().join("escaped.pid.leader");
+    let exe = fx.exe("chromium", &leaves_an_escaped_holder(&pid_file));
+    let worker = std::thread::spawn(move || {
+        crate::commands::doctor::RealSystem.version_of(&exe, &ProbeLimits::default())
+    });
+    while !fs::read_to_string(&leader_file).is_ok_and(|p| !p.trim().is_empty()) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let leader = fs::read_to_string(&leader_file).expect("leader pid");
+    assert_eq!(
+        proc_state(&leader),
+        Some('Z'),
+        "the exited leader must stay a zombie while the loop still runs"
+    );
+    let result = worker.join().expect("version thread");
+    kill_holder(&pid_file);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(proc_state(&leader), None, "the leader was reaped on return");
 }

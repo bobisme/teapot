@@ -38,6 +38,8 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "proc
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+# bn-9lrq: offline doctor stops its `--version` child on SIGINT and SIGTERM.
+signal-hook = "=0.3.18"
 teapot-api.workspace = true
 teapot-core.workspace = true
 # bn-3pqx (M3): the two Lua states (notes/m3-layout.md); `engine/lua/` hosts them.

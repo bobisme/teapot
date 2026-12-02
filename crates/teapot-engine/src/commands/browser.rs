@@ -37,7 +37,7 @@ use teapot_core::session::Secret;
 use teapot_store::config::Config;
 use teapot_store::config::browser::Browser as BrowserConfig;
 
-use super::doctor::{Check, DoctorCx, Outcome};
+use super::doctor::{Check, DoctorCx, Outcome, ProbeLimits};
 use crate::browser::approval;
 use crate::browser::discover::{self, Found, NOT_FOUND_FIX};
 use crate::browser::launch::{
@@ -51,9 +51,6 @@ use crate::engine::EngineCtx;
 
 /// How often the handler looks at its session.
 const POLL: Duration = Duration::from_millis(50);
-
-/// How long doctor's sandbox probe may take.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The fix for a refused `browser.path`/`browser.args`.
 pub const APPROVE_FIX: &str =
@@ -584,7 +581,7 @@ impl Check for BrowserCheck {
             return outcome(CheckStatus::Warn, NO_BROWSER, Some(NOT_FOUND_FIX));
         };
         let exe = found.executable.display();
-        match cx.system.version_of(&found.executable) {
+        match cx.system.version_of(&found.executable, &cx.probe) {
             Ok(version) => outcome(
                 CheckStatus::Ok,
                 format!("{version} at {exe} (found by {})", found.found_by.as_str()),
@@ -610,6 +607,9 @@ fn sandbox_detail(message: &str) -> String {
     summary
 }
 
+/// How often the probe looks at its session and cancel flag.
+const PROBE_POLL: Duration = Duration::from_millis(20);
+
 /// Doctor's `browser-sandbox`: the found browser starts its sandbox. A
 /// headless start on `about:blank`; every renderer must run seccomp mode 2.
 #[derive(Debug, Clone, Copy)]
@@ -628,7 +628,10 @@ impl Check for BrowserSandboxCheck {
                 Some(NOT_FOUND_FIX),
             );
         };
-        match cx.system.browser_sandbox(&found.executable, &cx.env) {
+        match cx
+            .system
+            .browser_sandbox(&found.executable, &cx.env, &cx.probe)
+        {
             Ok(report) if report.verified => outcome(
                 CheckStatus::Ok,
                 format!("{}: {}", found.executable.display(), report.detail),
@@ -672,17 +675,29 @@ fn missing_dirs(leaf: &Path) -> Vec<PathBuf> {
 /// # Errors
 ///
 /// Why the browser did not run with its sandbox.
-pub fn probe_sandbox(executable: &Path, env: &Env) -> Result<SandboxReport, String> {
+pub fn probe_sandbox(
+    executable: &Path,
+    env: &Env,
+    limits: &ProbeLimits,
+) -> Result<SandboxReport, String> {
+    if limits.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("the probe was cancelled before it started".to_owned());
+    }
     let cache = dirs::cache_dir(env).map_err(|e| e.to_string())?;
     let made = missing_dirs(&profile::profiles_dir(&cache));
-    let result = probe_in(executable, &cache, SystemClock::shared());
+    let result = probe_in(executable, &cache, &SystemClock::shared(), limits);
     for dir in made {
         let _ = std::fs::remove_dir(dir);
     }
     result
 }
 
-fn probe_in(executable: &Path, cache: &Path, clock: SharedClock) -> Result<SandboxReport, String> {
+fn probe_in(
+    executable: &Path,
+    cache: &Path,
+    clock: &SharedClock,
+    limits: &ProbeLimits,
+) -> Result<SandboxReport, String> {
     let profile = Profile::create(cache).map_err(|e| e.to_string())?;
     // Nothing is fetched: about:blank, and a proxy port nothing listens on
     // (9, discard), so a background request goes nowhere.
@@ -700,20 +715,41 @@ fn probe_in(executable: &Path, cache: &Path, clock: SharedClock) -> Result<Sandb
             start_url: None,
             purpose: Purpose::Browse,
             extra_env: Vec::new(),
-            clock,
+            clock: clock.clone(),
         },
         url: Some("data:text/html,<title>teapot</title>".to_owned()),
-        timeout: PROBE_TIMEOUT,
+        timeout: limits.timeout,
         capture_capability: None,
         keep_open: false,
     });
-    for event in session.wait() {
-        if let SessionEvent::Done(result) = event {
-            return match *result {
-                Ok(closed) => Ok(closed.sandbox),
-                Err((e, _)) => Err(e.to_string()),
-            };
+    // The browser runs on its own thread; this one polls so the whole probe
+    // has one bound (the session's timeout is per DevTools step) and a cancel
+    // flag. Leaving this function drops the session, which kills the
+    // browser's process group and reaps it (bn-9lrq).
+    let mut session = session;
+    let deadline = clock.monotonic() + limits.timeout;
+    loop {
+        while let Some(event) = session.try_next() {
+            if let SessionEvent::Done(result) = event {
+                return match *result {
+                    Ok(closed) => Ok(closed.sandbox),
+                    Err((e, _)) => Err(e.to_string()),
+                };
+            }
         }
+        if limits.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the probe was cancelled".to_owned());
+        }
+        if session.vanished() {
+            break;
+        }
+        if clock.monotonic() >= deadline {
+            return Err(format!(
+                "the browser did not finish its sandbox probe in {} s and was stopped",
+                limits.timeout.as_secs_f64().ceil()
+            ));
+        }
+        std::thread::sleep(PROBE_POLL);
     }
     Err("the probe ended without a result".to_owned())
 }

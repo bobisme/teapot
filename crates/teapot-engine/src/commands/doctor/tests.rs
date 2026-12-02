@@ -77,8 +77,8 @@ impl System for Fake {
     fn nofile_soft(&self) -> u64 {
         self.nofile
     }
-    fn version_of(&self, exe: &Path) -> Result<String, String> {
-        RealSystem.version_of(exe)
+    fn version_of(&self, exe: &Path, limits: &ProbeLimits) -> Result<String, String> {
+        RealSystem.version_of(exe, limits)
     }
 }
 
@@ -131,6 +131,7 @@ impl World {
             engine: None,
             ca_store: None,
             system: Box::new(Fake::default()),
+            probe: ProbeLimits::default(),
         }
     }
 

@@ -34,8 +34,20 @@ fn status(world: &World) -> Value {
     checked(&world.run(&["proxy", "status", "--json"]))["proxy"]["engine"].clone()
 }
 
+/// The `PATH` of a doctor run: only the world's empty `bin`, so the
+/// browser-sandbox check finds no Chromium on the host (a CI runner has one)
+/// and the test does not depend on what is installed (bn-9lrq).
+fn bin(world: &World) -> std::path::PathBuf {
+    world.root().join("bin")
+}
+
 fn doctor(world: &World) -> Value {
-    let result = checked(&world.run(&["doctor", "--json"]));
+    let out = world
+        .command(&["doctor", "--json"])
+        .env("PATH", bin(world))
+        .output()
+        .expect("teapot doctor");
+    let result = checked(&out);
     result["checks"]
         .as_array()
         .expect("checks")
@@ -93,7 +105,7 @@ fn run_env(world: &World, flags: &[&str]) -> (String, Value) {
 #[test]
 fn regular_run_uses_the_live_socks_address_and_no_socks_only_affects_one_child() {
     let world = World::new();
-    let engine = world.start_engine(&[], &[]);
+    let engine = world.start_engine(&[("PATH", &bin(&world))], &[]);
     let listener = engine["listener"].as_str().expect("listener");
     let socks = format!("socks5h://{listener}");
     assert_eq!(status(&world)["socks5"], socks);
@@ -127,7 +139,7 @@ fn regular_run_uses_the_live_socks_address_and_no_socks_only_affects_one_child()
 #[test]
 fn config_disables_regular_detection_and_explicit_socks_mode_uses_only_socks() {
     let world = World::new();
-    let engine = world.start_engine(&[], &[]);
+    let engine = world.start_engine(&[("PATH", &bin(&world))], &[]);
     let setting = world.run(&["config", "set", "proxy.socks", "false"]);
     assert_eq!(code(&setting), 0, "{}", stderr(&setting));
     assert_eq!(status(&world)["socks5"], engine["socks5"]);
