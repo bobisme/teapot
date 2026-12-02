@@ -189,6 +189,8 @@ fn summary_fields(command: &str) -> Option<&'static [&'static str]> {
             "progress.work_ran",
             "probe.requests",
             "findings.reported",
+            "waiting.idle_secs",
+            "waiting.on",
         ],
         _ => return None,
     })

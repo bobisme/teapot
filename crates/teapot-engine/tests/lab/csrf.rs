@@ -27,6 +27,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -45,7 +46,7 @@ use teapot_engine::dispatch::ConnSettings;
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
-use teapot_engine::jobs::{JobSpec, Jobs, JobsParts, MemoryRecords};
+use teapot_engine::jobs::{JobSpec, Jobs, JobsParts, MemoryRecords, RequestTarget};
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::loop_guard::OwnListeners;
@@ -841,6 +842,179 @@ fn in_a_job_the_source_fetch_is_admitted_and_counted() {
         .find(|f| Some(f.id) == sent.csrf.fetched)
         .expect("source flow");
     assert!(tags(source).contains(&SOURCE_TAG));
+}
+
+/// bn-29t8: every sender in a job holds its admission (a turn and a slot of
+/// the per-host limiter) while it sends, so the source fetch inside the
+/// send must not wait for a second turn. The scan's shape: a timing hold
+/// queued on the host waits for the POST's slot to drain and stops every
+/// new turn meanwhile; a fetch that asked the limiter again waited for the
+/// hold, the hold for the POST, until the job's time budget (`scan start
+/// --methods all --session` stopped sending after a login POST).
+#[test]
+fn a_source_fetch_inside_an_admitted_send_takes_no_second_turn() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(9, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        ctl.sessions
+            .update(&alice_name(), |s| s.csrf = CsrfState::new())
+            .expect("alice");
+        let handle = ctl
+            .jobs
+            .start(
+                &cx,
+                JobSpec::new("csrf-test", json!({})).max_time(Duration::from_secs(120)),
+            )
+            .await
+            .expect("job");
+        let job = handle.job_ref();
+        let target = RequestTarget::new("http", APP, 80);
+        // The POST's own admission, as every sender in a job takes it.
+        let admission = job.admit(&cx, "POST", &target).await.expect("admitted");
+        // A timing check of another pipeline asks for the host: its hold
+        // drains, holding every new turn, until the POST's slot is free.
+        let (holder, at) = (job.clone(), target.clone());
+        let mut hold = cx
+            .spawn(move |tcx| async move {
+                holder
+                    .timing_lane(&tcx, "timing", &at, Duration::from_secs(1))
+                    .await
+                    .map(drop)
+                    .is_ok()
+            })
+            .expect("spawn");
+        asupersync::time::sleep(cx.now(), Duration::from_millis(10)).await;
+        let mut post = recorded_post(APP, true);
+        post.job = Some(job.id());
+        let options = SendOptions::default().in_job(job.clone());
+        let sent = ctl
+            .sender
+            .send(
+                &cx,
+                SessionRequest::new(post, as_alice()).with_options(options),
+            )
+            .await
+            .expect("sent");
+        admission.sent();
+        let granted = hold.join(&cx).await.expect("join");
+        let ending = job.ending();
+        let counters = job.counters();
+        let _ = handle.finish(json!({}));
+        (sent, granted, ending, counters)
+    });
+    let (sent, granted, ending, counters) = &ran.out;
+    assert_eq!(ending, &None, "the job did not run out its time");
+    assert_eq!(status(sent), Some(303), "{sent:?}");
+    assert!(sent.csrf.fetched.is_some(), "{sent:?}");
+    assert_eq!(sent.csrf.note, None);
+    assert!(
+        *granted,
+        "the timing hold was granted once the POST settled"
+    );
+    // The fetch and the POST, both counted in the job.
+    assert_eq!(counters.sent, 2, "{counters:?}");
+}
+
+/// bn-29t8 (review cr-1cix62): only a fetch to the caller's own host borrows
+/// the slot the caller holds. A source page on another host of a
+/// multi-origin session takes its ordinary turn there: it waits behind a
+/// timing hold on that host and goes when the hold ends, and the hold, which
+/// drains only its own host, is not held up by the POST's slot on the app.
+#[test]
+fn a_cross_host_source_fetch_waits_for_its_own_hosts_turn() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(10, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        let source = format!("http://{OTHER}/app/profile");
+        ctl.sessions
+            .update(&alice_name(), |s| {
+                s.set_origins(vec![
+                    OriginPattern::parse(&format!("http://{APP}")).expect("origin"),
+                    OriginPattern::parse(&format!("http://{OTHER}")).expect("origin"),
+                ])
+                .expect("origins");
+                let mut token = s.csrf.get("csrftoken").expect("token").clone();
+                token.spent = true;
+                token.url.clone_from(&source);
+                s.csrf.set("csrftoken", token).expect("set");
+            })
+            .expect("alice");
+        let handle = ctl
+            .jobs
+            .start(
+                &cx,
+                JobSpec::new("csrf-test", json!({})).max_time(Duration::from_secs(120)),
+            )
+            .await
+            .expect("job");
+        let job = handle.job_ref();
+        let id = job.id();
+        // The POST's own admission on the app.
+        let app = RequestTarget::new("http", APP, 80);
+        let admission = job.admit(&cx, "POST", &app).await.expect("admitted");
+        // A timing hold on the source host, granted at once (nothing is in
+        // flight there), let go after 5 s.
+        let other = RequestTarget::new("http", OTHER, 80);
+        let lane = job
+            .timing_lane(&cx, "timing", &other, Duration::from_secs(60))
+            .await
+            .expect("the hold on the source host");
+        let released = Arc::new(AtomicBool::new(false));
+        let (jobs, flag) = (ctl.jobs.clone(), Arc::clone(&released));
+        let mut holder = cx
+            .spawn(move |tcx| async move {
+                asupersync::time::sleep(tcx.now(), Duration::from_secs(2)).await;
+                let stall = jobs.stall_of(id, Duration::from_secs(1));
+                asupersync::time::sleep(tcx.now(), Duration::from_secs(3)).await;
+                flag.store(true, Ordering::SeqCst);
+                drop(lane);
+                stall
+            })
+            .expect("spawn");
+        let mut post = recorded_post(APP, true);
+        post.job = Some(id);
+        let options = SendOptions::default().in_job(job.clone());
+        let sent = ctl
+            .sender
+            .send(
+                &cx,
+                SessionRequest::new(post, as_alice()).with_options(options),
+            )
+            .await
+            .expect("sent");
+        let after_hold = released.load(Ordering::SeqCst);
+        admission.sent();
+        let stall = holder.join(&cx).await.expect("join");
+        let ending = job.ending();
+        let counters = job.counters();
+        let _ = handle.finish(json!({}));
+        (sent, after_hold, stall, ending, counters)
+    });
+    let (sent, after_hold, stall, ending, counters) = &ran.out;
+    assert_eq!(ending, &None, "the job did not run out its time");
+    assert!(
+        *after_hold,
+        "the source GET waited for the hold on its own host"
+    );
+    let stall = stall.as_ref().expect("the fetch waited at 2 s");
+    assert_eq!(stall.waits.len(), 1, "{stall:?}");
+    assert!(
+        stall.waits[0].starts_with(&format!("1 request waits for a turn on http://{OTHER}:80")),
+        "{stall:?}"
+    );
+    let fetched = sent.csrf.fetched.expect("the source page was fetched");
+    let flow = ran
+        .flows
+        .iter()
+        .find(|f| f.id == fetched)
+        .expect("source flow");
+    assert!(tags(flow).contains(&SOURCE_TAG));
+    assert_eq!(
+        flow.destination.as_ref().map(|d| d.host.as_str()),
+        Some(OTHER)
+    );
+    // The fetch and the POST, both counted in the job.
+    assert_eq!(counters.sent, 2, "{counters:?}");
 }
 
 #[test]

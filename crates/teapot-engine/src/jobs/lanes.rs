@@ -534,6 +534,49 @@ impl State {
         }
     }
 
+    /// bn-29t8: why a request of `job` (its lane `lane`) waits on `host`
+    /// now, in words.
+    fn wait_cause(
+        &self,
+        host: &Host,
+        job: JobId,
+        lane: JobLane,
+        limits: LaneLimits,
+        now: Duration,
+    ) -> String {
+        if let Some(id) = self.active_hold(host, now) {
+            return self.holds.get(&id).and_then(|h| h.until).map_or_else(
+                || {
+                    let s = if host.in_flight == 1 { "" } else { "s" };
+                    format!(
+                        "a timing hold waits for {} request{s} in flight to it to end and holds every new turn until then",
+                        host.in_flight
+                    )
+                },
+                |until| {
+                    format!(
+                        "a timing hold has the host for {} s more",
+                        until.saturating_sub(now).as_secs()
+                    )
+                },
+            );
+        }
+        if host.probes > 0 {
+            return "a timing probe is still in flight to it".to_owned();
+        }
+        let own = host.jobs.get(&job).map_or(0, |pj| pj.in_flight);
+        if own >= lane.concurrency || host.in_flight >= limits.concurrency {
+            return format!("its slots are all in use ({} in flight)", host.in_flight);
+        }
+        if self.in_flight >= limits.max_concurrency {
+            return format!(
+                "[jobs] max-concurrency is reached ({} in flight in all)",
+                self.in_flight
+            );
+        }
+        "its rate".to_owned()
+    }
+
     /// bn-2umc: why probe `hold` may not go any more, if it may not.
     fn probe_lapsed(&self, key: &HostKey, hold: u64, now: Duration) -> Option<LaneLapsed> {
         let Some(h) = self.holds.get(&hold) else {
@@ -1196,6 +1239,37 @@ impl Lanes {
             waiting,
             hosts: hosts.into_iter().collect(),
         }
+    }
+
+    /// bn-29t8: why `job`'s requests wait, one line per host they wait on
+    /// (at most [`WAITING_LISTED`] hosts), in words: a timing hold that
+    /// drains or holds the host, a timing probe still in flight, the slots
+    /// all in use, the total cap, or the rate.
+    #[must_use]
+    pub fn waits_of(&self, job: JobId) -> Vec<String> {
+        let now = self.inner.clock.monotonic();
+        let limits = self.inner.limits;
+        let state = self.state();
+        let mut by_host: BTreeMap<&HostKey, (u64, JobLane)> = BTreeMap::new();
+        for w in state.waiters.values().filter(|w| w.job == job) {
+            if by_host.len() >= WAITING_LISTED && !by_host.contains_key(&w.key) {
+                continue;
+            }
+            by_host.entry(&w.key).or_insert((0, w.lane)).0 += 1;
+        }
+        let waits = by_host
+            .into_iter()
+            .map(|(key, (n, lane))| {
+                let cause = state.hosts.get(key).map_or_else(
+                    || "its turn".to_owned(),
+                    |host| state.wait_cause(host, job, lane, limits, now),
+                );
+                let (s, verb) = if n == 1 { ("", "waits") } else { ("s", "wait") };
+                format!("{n} request{s} {verb} for a turn on {key}: {cause}")
+            })
+            .collect();
+        drop(state);
+        waits
     }
 
     /// The limiter for `proxy status`.

@@ -149,6 +149,12 @@ impl World {
     }
 
     fn with_script(ceiling: u64, script: &str) -> Self {
+        Self::with_config(ceiling, script, "")
+    }
+
+    /// `config` is appended to the project's `config.toml` before the
+    /// engine starts.
+    fn with_config(ceiling: u64, script: &str, config: &str) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run", "config/teapot/scripts"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
@@ -160,6 +166,12 @@ impl World {
         let w = Self { tmp, testbed };
         let out = w.run(&["projects", "init"]);
         assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        if !config.is_empty() {
+            let file = w.project().join(".teapot/config.toml");
+            let mut text = fs::read_to_string(&file).unwrap_or_default();
+            text.push_str(config);
+            fs::write(&file, text).expect("config");
+        }
         w.write_pass(ceiling);
         w.start();
         let (exit, value) = w.json(&["scope", "add", "127.0.0.1"]);
@@ -1017,4 +1029,109 @@ fn a_waited_scan_in_json_is_one_envelope_and_says_which_endpoints_it_skipped() {
         "{}",
         stdout(&out)
     );
+}
+
+/// bn-29t8: one check at each body point of a POST.
+const BODY_CHECK: &str = r#"local t = require("teapot")
+t.check.active{
+  id = "lab.body", title = "Sends once at a body point", severity = "info", payloads = 1,
+  points = { "body" },
+  run = function(ctx)
+    ctx:send(ctx.point:with("b1"))
+    return {}
+  end,
+}
+"#;
+
+/// bn-29t8: one request to the testbed through the proxy at `listener`;
+/// the whole answer.
+fn through_proxy(listener: &str, port: u16, request: &str) -> String {
+    use std::io::{Read as _, Write as _};
+    let mut stream = std::net::TcpStream::connect(listener).expect("connect");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .expect("hang guard");
+    let request = request.replace("ORIGIN", &format!("127.0.0.1:{port}"));
+    stream.write_all(request.as_bytes()).expect("write");
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).expect("read");
+    String::from_utf8_lossy(&reply).into_owned()
+}
+
+/// bn-29t8: `scan start --methods all --session bob` over a history that
+/// holds bob's login POST. Every send of the POST carries `csrf_token`, so
+/// it takes the session's turn and fetches a fresh token from the login
+/// page while it holds its own turn of the per-host limiter. That fetch
+/// asked the limiter for a second turn: with one slot per host (the same
+/// wait a timing hold made at the default four) it waited for the slot its
+/// own send held, nothing more was sent, and the scan idled to its time
+/// budget (`budget-time`). Now it runs to its end.
+#[test]
+fn an_all_methods_scan_as_a_session_over_its_login_post_runs_to_its_end() {
+    let w = World::with_config(
+        1_000,
+        BODY_CHECK,
+        "\n[jobs]\nrate = 1000\nconcurrency = 1\n",
+    );
+    let (exit, status) = w.json(&["proxy", "status"]);
+    assert_eq!(exit, 0, "{status:#}");
+    let listener = status["proxy"]["engine"]["listener"]
+        .as_str()
+        .expect("listener")
+        .to_owned();
+    let port = w.port();
+    // bob logs in through the proxy, as a browser does: the form, then the
+    // POST with its token and the page it was posted from.
+    let page = through_proxy(
+        &listener,
+        port,
+        "GET http://ORIGIN/app/login HTTP/1.1\r\nhost: ORIGIN\r\nconnection: close\r\n\r\n",
+    );
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    let needle = "name=\"csrf_token\" value=\"";
+    let at = page.find(needle).expect("a token") + needle.len();
+    let token = &page[at..at + page[at..].find('"').expect("end")];
+    let form = format!("username=bob&password=bob-pass-1&csrf_token={token}&next=%2Fapp%2Faccount");
+    let login_post = format!(
+        "POST http://ORIGIN/app/login HTTP/1.1\r\nhost: ORIGIN\r\nreferer: http://ORIGIN/app/login\r\n\
+         content-type: application/x-www-form-urlencoded\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{form}",
+        form.len()
+    );
+    let answer = through_proxy(&listener, port, &login_post);
+    assert!(answer.starts_with("HTTP/1.1 302"), "{answer}");
+    let (exit, value) = w.json(&["sessions", "capture", "bob", "--from", "@last"]);
+    assert_eq!(exit, 0, "{value:#}");
+
+    let before = w.requests();
+    let (exit, value) = w.scan(&[
+        "start",
+        "--checks",
+        "lab.body",
+        "--session",
+        "bob",
+        "--methods",
+        "all",
+        "--max-time",
+        "20",
+        "--wait",
+        "--yes",
+    ]);
+    let scan = &value["scan"];
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(scan["state"], "completed", "{value:#}");
+    assert_eq!(scan["complete"], true, "{value:#}");
+    let login = scan["endpoints"]
+        .as_array()
+        .expect("endpoints")
+        .iter()
+        .find(|e| e["method"] == "POST" && e["template"] == "/app/login")
+        .unwrap_or_else(|| panic!("the login POST is planned: {value:#}"));
+    assert_eq!(login["state"], "done", "{value:#}");
+    assert!(login["ran"].as_u64() > Some(0), "{value:#}");
+    // Every send is the scan's, and the peer read each one: the token
+    // fetches included, none left waiting.
+    let sent = scan["sent"].as_u64().expect("sent");
+    assert!(sent > login["work"].as_u64().expect("work"), "{value:#}");
+    assert_eq!(w.requests() - before, sent, "{value:#}");
+    assert!(scan.get("waiting").is_none(), "{value:#}");
 }

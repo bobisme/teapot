@@ -489,6 +489,26 @@ impl ScanPassiveHistory {
     }
 }
 
+/// A running scan that has sent nothing for 30 seconds or more: how long,
+/// and what its requests wait on (bn-29t8).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanWaiting {
+    /// Seconds since the scan's last request was sent (or since it
+    /// started).
+    pub idle_secs: u64,
+    /// Its requests admitted and not yet answered: in flight, or waiting
+    /// for a turn of the per-host limiter.
+    pub admitted: u64,
+    /// What they wait on, one line per host, in words (a timing hold, the
+    /// slots, the rate); or, when none waits for a turn, what is left.
+    #[schemars(length(max = 16))]
+    pub on: Vec<String>,
+}
+
+/// bn-29t8: a running scan that has sent nothing for this many seconds
+/// says what it waits on (`waiting` in `scan status`).
+pub const STALL_AFTER_SECS: u64 = 30;
+
 /// A scan: what `scan start`, `scan status` and `scan stop` answer, and the
 /// job's stored result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -548,6 +568,10 @@ pub struct ScanReport {
     pub refused_total: u64,
     /// Hosts the job stopped work on after blocked answers in a row.
     pub blocked_hosts: Vec<String>,
+    /// While it runs and has sent nothing for 30 seconds or more: what it
+    /// waits on. Absent otherwise, and never in a stored result (bn-29t8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<ScanWaiting>,
     /// Units: the sends that count against a pass `requests` ceiling
     /// (with `--dry-run`: the most the scan may spend).
     pub units: u64,
@@ -767,7 +791,9 @@ impl Command for ScanStatus {
          estimate, the endpoints and how far each got, the probe stage's counts (silent points \
          skipped), requests sent and refused by reason, blocked hosts, units, the points skipped for \
          their method and the command that includes them, and the findings it reported by severity. \
-         The request total is live. Work and probe counts are recorded as endpoints finish. \
+         The request total is live. Work and probe counts are recorded as endpoints finish. A \
+         running scan that has sent nothing for 30 seconds says what its requests wait on \
+         (waiting). \
          At a terminal this shows a summary; use --json or --format text for the full record. It reads \
          the job's row and the scan's counters only, never the flows, so it is cheap to call often. \
          Works with or without a running engine (without one, a scan left running is shown as \
@@ -791,6 +817,7 @@ impl Command for ScanStatus {
         "blocked",
         "refused_by_reason",
         "blocked_hosts",
+        "waiting",
         "units",
         "methods",
         "findings",

@@ -722,6 +722,72 @@ fn ten_thousand_admissions_dropped_unsettled_leak_no_slot() {
     );
 }
 
+/// bn-29t8: a job that has sent nothing for a while says what its requests
+/// wait on (`scan status` shows it as `waiting`): here a timing hold that
+/// drains the host for a request in flight, and holds the next turn.
+#[test]
+fn a_job_that_sends_nothing_says_what_its_requests_wait_on() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let run = Lab::new("lanes stall")
+        .max_steps(MAX_STEPS)
+        .trace_capacity(TRACE)
+        .run(31, move |cx| async move {
+            let w = world(&path, &pass_text(OPEN, None), JobLimits::default(), false);
+            let job = w
+                .jobs
+                .start(&cx, JobSpec::new("scan", json!({})))
+                .await
+                .expect("start");
+            let id = job.id();
+            let after = 30 * SECOND;
+            let in_flight = job.admit(&cx, "in flight", &target()).await.expect("admit");
+            let r = job.job_ref();
+            let mut hold = cx
+                .spawn(move |tcx| async move {
+                    r.timing_lane(&tcx, "timing", &target(), SECOND)
+                        .await
+                        .map(drop)
+                        .is_ok()
+                })
+                .expect("spawn");
+            let r = job.job_ref();
+            let mut next = cx
+                .spawn(move |tcx| async move {
+                    r.admit(&tcx, "next", &target()).await.map(drop).is_ok()
+                })
+                .expect("spawn");
+            sleep(cx.now(), 10 * SECOND).await;
+            let early = w.jobs.stall_of(id, after);
+            sleep(cx.now(), 21 * SECOND).await;
+            let stalled = w.jobs.stall_of(id, after);
+            in_flight.sent();
+            let granted = hold.join(&cx).await.unwrap_or(false);
+            let went = next.join(&cx).await.unwrap_or(false);
+            let moving = w.jobs.stall_of(id, after);
+            let _ = job.finish(json!({}));
+            (early, stalled, granted, went, moving)
+        });
+    let (early, stalled, granted, went, moving) = run.output;
+    assert_eq!(early, None, "10 s with nothing sent is not a stall yet");
+    let stalled = stalled.expect("31 s with nothing sent");
+    assert_eq!(stalled.idle.as_secs(), 31, "{stalled:?}");
+    assert_eq!(stalled.admitted, 2, "the one in flight and the next");
+    assert_eq!(
+        stalled.waits,
+        vec![format!(
+            "1 request waits for a turn on {}: a timing hold waits for 1 request in flight to it to end and holds every new turn until then",
+            teapot_engine::jobs::HostKey::new("http", "app.example", 80)
+        )],
+        "{stalled:?}"
+    );
+    assert!(
+        granted && went,
+        "the hold, then the next request, once it was sent"
+    );
+    assert_eq!(moving, None, "a request was just sent");
+}
+
 #[test]
 fn ten_thousand_distinct_hosts_leave_bounded_memory() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -141,6 +141,9 @@ pub struct Account {
     refused_listed: Vec<RefusedRequest>,
     /// Refusals by reason (bn-11yf), at most [`REFUSED_REASONS`] reasons.
     refused_by_reason: BTreeMap<String, u64>,
+    /// bn-29t8: the monotonic reading when a request of the job was last
+    /// counted sent (the start until one is): how long it has sent nothing.
+    last_sent: Duration,
 }
 
 /// Most distinct refusal reasons an account counts by name; later ones
@@ -166,7 +169,21 @@ impl Account {
             in_flight: 0,
             refused_listed: Vec::new(),
             refused_by_reason: BTreeMap::new(),
+            last_sent: started,
         }
+    }
+
+    /// bn-29t8: a request of the job was counted sent at `now`
+    /// (monotonic).
+    pub fn note_sent(&mut self, now: Duration) {
+        self.last_sent = self.last_sent.max(now);
+    }
+
+    /// bn-29t8: when a request of the job was last counted sent, on the
+    /// monotonic clock; the start until one was.
+    #[must_use]
+    pub const fn last_sent(&self) -> Duration {
+        self.last_sent
     }
 
     /// Every refusal so far, counted by reason (bn-11yf).

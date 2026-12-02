@@ -1300,6 +1300,32 @@ impl Jobs {
         running.len()
     }
 
+    /// bn-29t8: running job `id` when it has sent no request for at least
+    /// `after` (since its last one, or since it started), with what its
+    /// requests wait on; `None` when it sent one more recently, is ending,
+    /// or is not running here.
+    #[must_use]
+    pub fn stall_of(&self, id: JobId, after: Duration) -> Option<JobStall> {
+        let shared = locked(&self.inner.active).get(&id.0).cloned()?;
+        if shared.end().is_some() {
+            return None;
+        }
+        let now = self.inner.parts.clock.monotonic();
+        let (last, admitted) = {
+            let account = shared.account();
+            (account.last_sent(), account.in_flight())
+        };
+        let idle = now.saturating_sub(last);
+        if idle < after {
+            return None;
+        }
+        Some(JobStall {
+            idle,
+            admitted,
+            waits: self.inner.lanes.waits_of(id),
+        })
+    }
+
     /// The jobs for `proxy status`.
     #[must_use]
     pub fn status(&self) -> JobsStatus {
@@ -2248,6 +2274,20 @@ impl JobRef {
     }
 }
 
+/// bn-29t8: a running job that has sent nothing for a while
+/// ([`Jobs::stall_of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobStall {
+    /// How long since its last request was sent (or since it started).
+    pub idle: Duration,
+    /// Its requests admitted and not yet settled: in flight, or waiting
+    /// for a turn of the per-host limiter.
+    pub admitted: u64,
+    /// Why its waiting requests wait, one line per host
+    /// ([`Lanes::waits_of`]); empty when none waits for a turn.
+    pub waits: Vec<String>,
+}
+
 /// One admitted request of a job (module docs). Settle it with
 /// [`sent`](Self::sent) or [`refused`](Self::refused); dropping it frees
 /// its slots and counts nothing.
@@ -2279,7 +2319,17 @@ impl Admission {
         if let Some(scope) = &mut self.scope {
             scope.sent();
         }
-        self.shared.account().sent(UNITS_PER_SEND);
+        self.count_sent();
+    }
+
+    /// Counts the request sent: the request budget, its units, and the time
+    /// (bn-29t8: how long the job has sent nothing).
+    fn count_sent(&self) {
+        let now = self.jobs.inner.parts.clock.monotonic();
+        let mut account = self.shared.account();
+        account.sent(UNITS_PER_SEND);
+        account.note_sent(now);
+        drop(account);
         self.jobs.counted(&self.shared);
     }
 
@@ -2302,8 +2352,7 @@ impl Admission {
             if let Some(scope) = &mut self.scope {
                 scope.sent();
             }
-            self.shared.account().sent(UNITS_PER_SEND);
-            self.jobs.counted(&self.shared);
+            self.count_sent();
         }
     }
 

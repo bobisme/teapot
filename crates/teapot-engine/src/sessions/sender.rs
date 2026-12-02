@@ -64,7 +64,7 @@ use super::logged_out::LoggedOut;
 use super::login::{Handled, Seen};
 use super::{SessionBatch, SessionRequest, SessionSend, SessionSent, registry};
 use crate::challenge::HostVerdict;
-use crate::jobs::{AdmitError, JobRef, RequestTarget};
+use crate::jobs::{AdmitError, HostKey, JobRef, RequestTarget};
 use crate::replay::{Message, Outcome, Send};
 use crate::stop::{Work, WorkKind};
 use crate::upstream::dial::Dial;
@@ -608,7 +608,19 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     /// A retry: in the caller's job (admitted first, settled after), or as
     /// a plain send. `Err` is the reason word it was not sent.
     async fn retry(&self, cx: &Cx, request: SessionRequest) -> Result<SessionSent, String> {
-        let Some(job) = request.options.job.as_ref().map(|j| j.0.nested()) else {
+        // A retry is the caller's own request again: it borrows the slot the
+        // caller holds on that host, and only that host (bn-29t8).
+        let host = HostKey::new(
+            registry::scheme_word(request.send.destination.scheme),
+            &request.send.destination.host,
+            request.send.destination.port,
+        );
+        let Some(job) = request
+            .options
+            .job
+            .as_ref()
+            .map(|j| j.0.nested_for_host(&host))
+        else {
             return Box::pin(self.send_direct(cx, request))
                 .await
                 .map_err(|e| CommandError::from(&e).reason().to_owned());

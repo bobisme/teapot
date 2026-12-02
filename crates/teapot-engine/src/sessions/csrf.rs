@@ -99,7 +99,7 @@ use teapot_core::session::{Secret, SessionName, SessionRef};
 
 use super::registry::{self, Sessions};
 use super::{SessionRequest, SessionSend};
-use crate::jobs::RequestTarget;
+use crate::jobs::{HostKey, RequestTarget};
 use crate::replay::{Message, Send};
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
@@ -557,7 +557,19 @@ async fn fetch<R: Resolve + 'static, D: Dial>(
     // must retain `send-ref:REF` for lookup's used-unit accounting.
     send.tags.clone_from(&original.send.tags);
     send.tags.push(SOURCE_TAG.to_owned());
-    let job = original.options.job.as_ref().map(|j| &j.0);
+    // bn-29t8: the caller holds its admission's limiter slot on its own host
+    // for the whole send; a second turn there could wait forever (a timing
+    // hold queued on the host drains that slot and holds every new turn
+    // meanwhile). Only a fetch to that same host borrows it; a source page
+    // on another host takes its ordinary turn there.
+    let outer = &original.send.destination;
+    let outer = HostKey::new(registry::scheme_word(outer.scheme), &outer.host, outer.port);
+    let nested = original
+        .options
+        .job
+        .as_ref()
+        .map(|j| j.0.nested_for_host(&outer));
+    let job = nested.as_ref();
     let admission = match job {
         Some(job) => {
             let target = RequestTarget::new(

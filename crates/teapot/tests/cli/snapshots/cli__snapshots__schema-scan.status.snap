@@ -920,6 +920,17 @@ expression: pretty(schema)
               "integer",
               "null"
             ]
+          },
+          "waiting": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanWaiting"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "While it runs and has sent nothing for 30 seconds or more: what it\nwaits on. Absent otherwise, and never in a stored result (bn-29t8)."
           }
         },
         "required": [
@@ -1135,6 +1146,37 @@ expression: pretty(schema)
           "max_requests",
           "max_time_secs",
           "sessions"
+        ],
+        "type": "object"
+      },
+      "ScanWaiting": {
+        "description": "A running scan that has sent nothing for 30 seconds or more: how long,\nand what its requests wait on (bn-29t8).",
+        "properties": {
+          "admitted": {
+            "description": "Its requests admitted and not yet answered: in flight, or waiting\nfor a turn of the per-host limiter.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "idle_secs": {
+            "description": "Seconds since the scan's last request was sent (or since it\nstarted).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "on": {
+            "description": "What they wait on, one line per host, in words (a timing hold, the\nslots, the rate); or, when none waits for a turn, what is left.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "required": [
+          "idle_secs",
+          "admitted",
+          "on"
         ],
         "type": "object"
       },

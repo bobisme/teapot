@@ -258,6 +258,7 @@ fn scan_report(job: Option<u64>, methods_all: bool) -> ScanReport {
         refused_by_reason: Vec::new(),
         refused_total: 0,
         blocked_hosts: Vec::new(),
+        waiting: None,
         units: at_most,
         units_left: Some(5000),
         methods: MethodSkips {

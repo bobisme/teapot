@@ -459,6 +459,10 @@ fn fuzz_report(job: u64, state: &str, rows: u64, matched: u64) -> FuzzReport {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one ScanReport literal, every field spelled out"
+)]
 fn scan_report(job: u64) -> ScanReport {
     let check_error = |check: &str, reason: &str, runs| ScanCheckError {
         check: check.to_owned(),
@@ -537,6 +541,7 @@ fn scan_report(job: u64) -> ScanReport {
         }],
         refused_total: 3,
         blocked_hosts: vec!["cdn.shop.test".to_owned()],
+        waiting: None,
         units: 143,
         units_left: None,
         methods: MethodSkips {

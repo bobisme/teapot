@@ -241,8 +241,13 @@ pub struct SendOptions {
     pub set_by_caller: BTreeSet<String>,
     /// bn-1143: the job the send belongs to, for the requests the send
     /// makes on its own (the CSRF source fetch): each is admitted through
-    /// `JobRef::admit` first and settled as sent or refused. `None` outside
-    /// a job (and for a job that admits only its own requests).
+    /// `JobRef::admit` first and settled as sent or refused. The caller must
+    /// hold its own admission in this job, on the send's destination, for
+    /// the whole send: a request the send makes to that same host borrows
+    /// the caller's slot (`JobRef::nested_for_host`, no second turn of the
+    /// per-host limiter; bn-29t8); one to another host takes its ordinary
+    /// turn there. `None` outside a job (and for a job that admits only its
+    /// own requests).
     pub job: Option<JobAdmit>,
     /// Exact clearance record a contained solve emitted. Only its bounded
     /// retry may set this; replacement makes that retry refuse instead of

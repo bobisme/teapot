@@ -49,9 +49,9 @@ use asupersync::time::sleep;
 use serde_json::json;
 use teapot_api::commands::crawl::ReasonCount;
 use teapot_api::commands::scan::{
-    LISTED, MethodSkips, ScanFindings, ScanPlanned, ScanProgress, ScanReport, ScanSelection,
-    ScanSettings, ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs, ScanStop, ScanStopArgs,
-    reasons,
+    LISTED, MethodSkips, STALL_AFTER_SECS, ScanFindings, ScanPlanned, ScanProgress, ScanReport,
+    ScanSelection, ScanSettings, ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs, ScanStop,
+    ScanStopArgs, ScanWaiting, reasons,
 };
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 use teapot_api::registry::{
@@ -1018,6 +1018,7 @@ fn finish(
         refused_by_reason: Vec::new(),
         refused_total: 0,
         blocked_hosts: Vec::new(),
+        waiting: None,
         units: 0,
         units_left: left,
         methods,
@@ -1582,15 +1583,42 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> ScanReport {
             conclude(&mut report, "ending");
         } else {
             conclude(&mut report, "running");
+            report.waiting = live_jobs.and_then(|live| waiting(live.jobs, row.id));
         }
         report.ended = None;
     } else {
+        report.waiting = None;
         let state = row.state.clone();
         conclude(&mut report, &state);
         report.reason.clone_from(&row.end_reason);
         report.ended = row.ended_at_ns.map(|ns| stamp(at(ns)));
     }
     report
+}
+
+/// bn-29t8: what running scan `id` waits on, once it has sent nothing for
+/// [`STALL_AFTER_SECS`]: the limiter's reasons per host, or what is left
+/// when no request waits for a turn.
+fn waiting(jobs: &crate::jobs::Jobs, id: u64) -> Option<ScanWaiting> {
+    let stall = jobs.stall_of(
+        crate::stop::JobId(id),
+        Duration::from_secs(STALL_AFTER_SECS),
+    )?;
+    let mut on = stall.waits;
+    if on.is_empty() {
+        on.push(if stall.admitted == 0 {
+            "no request is in flight or waits for a turn: the scan's checks are sending nothing"
+                .to_owned()
+        } else {
+            let s = if stall.admitted == 1 { "" } else { "s" };
+            format!("{} request{s} in flight with no answer yet", stall.admitted)
+        });
+    }
+    Some(ScanWaiting {
+        idle_secs: stall.idle.as_secs(),
+        admitted: stall.admitted,
+        on,
+    })
 }
 
 /// A scan whose row holds nothing readable (a row written by another
@@ -1625,6 +1653,7 @@ fn empty(row: &JobRow) -> ScanReport {
         refused_by_reason: Vec::new(),
         refused_total: row.counters.refused,
         blocked_hosts: Vec::new(),
+        waiting: None,
         units: row.counters.units,
         units_left: None,
         methods: MethodSkips::default(),

@@ -75,6 +75,9 @@ pub struct Progress {
     pub endpoints: u64,
     /// Findings reported.
     pub findings: u64,
+    /// bn-29t8: seconds it has sent nothing, once `scan status` says it
+    /// waits (`waiting`); 0 otherwise.
+    pub idle: u64,
 }
 
 impl Progress {
@@ -96,6 +99,7 @@ impl Progress {
             done: number("/progress/endpoints_done"),
             endpoints: number("/plan/endpoints"),
             findings: number("/findings/reported"),
+            idle: number("/waiting/idle_secs"),
         })
     }
 
@@ -112,8 +116,15 @@ impl Progress {
                 "?".to_owned()
             }
         };
+        // bn-29t8: a scan that sends nothing says so; `scan status` says
+        // what it waits on.
+        let idle = if self.idle > 0 {
+            format!(", nothing sent for {} s", self.idle)
+        } else {
+            String::new()
+        };
         format!(
-            "scan {} {}, {}: {} requests sent, {} of {} endpoints done, {} finding{} ({}:{:02})",
+            "scan {} {}, {}: {} requests sent, {} of {} endpoints done, {} finding{}{idle} ({}:{:02})",
             self.job,
             shown(&self.state),
             shown(&self.stage),
@@ -303,6 +314,14 @@ mod tests {
         );
         progress.findings = 2;
         assert!(progress.line(Duration::ZERO).ends_with("2 findings (0:00)"));
+        // bn-29t8: a scan that waits says how long it has sent nothing.
+        progress.idle = 45;
+        assert!(
+            progress
+                .line(Duration::ZERO)
+                .ends_with("2 findings, nothing sent for 45 s (0:00)")
+        );
+        progress.idle = 0;
         // No job: nothing to show. Text from the engine is never written raw.
         assert_eq!(Progress::of(&json!({"state": "running"})), None);
         progress.stage = "\x1b[2J".to_owned();
