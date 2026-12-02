@@ -458,7 +458,14 @@ fn ready<F: std::future::Future>(future: F) -> F::Output {
 #[test]
 fn automatic_switch_is_scoped_once_and_audited_before_mutation() {
     let audit = Arc::new(MemorySink::new());
-    let (switch, backends) = switcher(ChallengeConfig::default(), true, immediate(audit.clone()));
+    let (switch, backends) = switcher(
+        ChallengeConfig {
+            auto_impersonate: true,
+            ..ChallengeConfig::default()
+        },
+        true,
+        immediate(audit.clone()),
+    );
     let notice = ready(switch.consider(
         "app.example.test",
         "cloudflare",
@@ -504,6 +511,43 @@ fn automatic_switch_is_scoped_once_and_audited_before_mutation() {
         ))
         .is_none(),
         "one action per host per engine"
+    );
+}
+
+#[test]
+fn the_default_config_stays_native_and_advises_the_exact_switch_command() {
+    assert!(!ChallengeConfig::default().auto_impersonate);
+    let audit = Arc::new(MemorySink::new());
+    let (switch, backends) = switcher(ChallengeConfig::default(), true, immediate(audit.clone()));
+    let notice = ready(switch.consider(
+        "app.example.test",
+        "cloudflare",
+        Some(teapot_core::flow::connection::UpstreamBackend::Native),
+        None,
+    ))
+    .expect("first challenge notice");
+    assert_eq!(notice.outcome, SwitchOutcome::Disabled);
+    assert!(!notice.switched());
+    assert_eq!(audit.records().len(), 0);
+    let host = canonicalize_server_name(b"app.example.test").expect("host");
+    assert_eq!(
+        backends.for_host(&host),
+        teapot_core::flow::connection::UpstreamBackend::Native
+    );
+    let command = r#"teapot config set upstream.backend '{ "app.example.test" = "impersonate" }'"#;
+    let advice = switch_advice(&notice);
+    assert_eq!(advice.command.as_deref(), Some(command));
+    assert!(advice.message.contains(command), "{}", advice.message);
+    assert!(advice.message.contains(IMPERSONATE_LIMITS));
+    assert!(
+        ready(switch.consider(
+            "app.example.test",
+            "cloudflare",
+            Some(teapot_core::flow::connection::UpstreamBackend::Native),
+            None,
+        ))
+        .is_none(),
+        "the advice is given once per host"
     );
 }
 
@@ -581,7 +625,10 @@ impl AuditSink for FailingAudit {
 #[test]
 fn an_audit_failure_refuses_the_switch() {
     let (switch, backends) = switcher(
-        ChallengeConfig::default(),
+        ChallengeConfig {
+            auto_impersonate: true,
+            ..ChallengeConfig::default()
+        },
         true,
         immediate(Arc::new(FailingAudit)),
     );
@@ -653,7 +700,10 @@ fn scope_removed_while_audit_waits_refuses_the_override_and_retry_authority() {
     let backends = Arc::new(crate::upstream::backend::BackendChoice::default());
     let audit = Arc::new(DelayedAudit::default());
     let switch = ChallengeSwitcher::new(
-        ChallengeConfig::default(),
+        ChallengeConfig {
+            auto_impersonate: true,
+            ..ChallengeConfig::default()
+        },
         Arc::clone(&backends),
         scope.clone(),
         audit.clone(),

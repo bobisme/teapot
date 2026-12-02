@@ -111,6 +111,18 @@ const MAX_ADVISED_HOSTS: usize = 4096;
 /// completes the undo instead of implying the live override disappeared.
 pub const AUTO_IMPERSONATE_OFF: &str = "teapot config set challenge.auto-impersonate false";
 
+/// What the impersonate backend can and cannot do, for the first-challenge
+/// advice on a host that stayed native.
+pub const IMPERSONATE_LIMITS: &str = "The impersonate backend is a reachability aid: GET and HEAD only, no request bodies, HTTP/1 only, one request at a time per engine";
+
+/// The exact command that switches one host to the impersonate backend. It
+/// sets the whole `upstream.backend` map, so it replaces entries already
+/// there; the engine reads it at start.
+#[must_use]
+pub fn impersonate_command(host: &str) -> String {
+    format!("teapot config set upstream.backend '{{ \"{host}\" = \"impersonate\" }}'")
+}
+
 /// What the first challenged native response did about its host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -157,8 +169,11 @@ impl SwitchNotice {
                 self.host, self.vendor
             ),
             SwitchOutcome::Disabled => format!(
-                "{} is behind {} bot protection; the host stayed on native because `challenge.auto-impersonate` is false",
-                self.host, self.vendor
+                "{} is behind {} bot protection; the host stayed on native because `challenge.auto-impersonate` is off (the default). To present a browser fingerprint for this host, run `{}` (it replaces any existing `upstream.backend` entries) and restart the engine. {}",
+                self.host,
+                self.vendor,
+                impersonate_command(&self.host),
+                IMPERSONATE_LIMITS
             ),
             SwitchOutcome::Unavailable => format!(
                 "{} is behind {} bot protection; the host stayed on native because this build lacks the impersonate backend",
@@ -182,6 +197,8 @@ pub fn switch_advice(notice: &SwitchNotice) -> Advice {
     let mut advice = Advice::new(AdviceLevel::Warn, "challenge-backend", notice.message());
     if let Some(undo) = &notice.undo {
         advice = advice.with_command(undo);
+    } else if notice.outcome == SwitchOutcome::Disabled {
+        advice = advice.with_command(impersonate_command(&notice.host));
     }
     advice
 }

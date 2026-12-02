@@ -22,6 +22,15 @@ isolated hostname that resolves exclusively to loopback and is unavailable in
 upstream-proxy mode. See
 [Packaging](packaging.md) and [Protocols and bot protection](protocols.md).
 
+The impersonate backend is a reachability aid with narrow limits: GET and HEAD
+only, no request bodies, HTTP/1 only (so it does not present the profile's
+HTTP/2 fingerprint and cannot reach HTTP/2-only targets), one request at a time
+per engine, and 10 seconds for a whole exchange. It refuses `Content-Length`,
+`Transfer-Encoding`, duplicate header names and upgrades. `[challenge]
+auto-impersonate` is off by default, so a challenge does not switch a host. The
+first challenge prints the command that does. See
+[Bot protection](bot-protection.md).
+
 ## Input and protocol support
 
 | Limit | What to use and where it is tracked |

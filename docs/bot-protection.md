@@ -20,10 +20,26 @@ any result as an observation of that exchange. Manual clearance is scoped to
 its exact host and recorded identity. The target owner can allowlist an
 authorized test source.
 
-Automatic impersonation switches an exact host for the engine's lifetime,
-across its ports. That backend accepts only bodyless GET and HEAD requests and
-rejects `Content-Length` or `Transfer-Encoding`. A later edited POST or replay
-to the same host is refused before sending, even on a different port. The
-switch notice includes the recovery command
-`teapot config set challenge.auto-impersonate false`. Run it in the project,
-then restart the engine to use native transport for that host.
+The impersonate backend is a reachability aid. It sends GET and HEAD only, with
+no request bodies, over HTTP/1, one request at a time per engine. It rejects
+`Content-Length`, `Transfer-Encoding`, duplicate header names and upgrades, and
+limits one exchange to 10 seconds. Its TLS handshake follows the browser
+profile, but it does not speak HTTP/2.
+
+Teapot does not switch a host on its own. `[challenge] auto-impersonate`
+defaults to `false`. On the first challenge from a host on the native backend,
+teapot reports that the host is behind bot protection. The CLI shows this as
+advice in the JSON envelope and the text output, and the TUI shows the same
+notice. It includes the exact command that switches that host, for example
+`teapot config set upstream.backend '{ "app.example.test" = "impersonate" }'`.
+The command replaces the whole `upstream.backend` map, so include any entries
+already set. Restart the engine to apply it. A switched host serves only GET and
+HEAD, on every port, until you remove the entry and restart.
+
+To get the old behaviour, set `teapot config set challenge.auto-impersonate true`
+and restart. The first challenge then switches the exact host for the engine's
+lifetime, across its ports, and audits the change. A later edited POST or
+replay to that host is refused before sending. The switch notice includes the
+recovery command `teapot config set challenge.auto-impersonate false`. Run it
+in the project, then restart the engine to use native transport again. Configs
+that already set this key keep their value.

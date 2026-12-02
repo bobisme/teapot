@@ -105,6 +105,11 @@ the runtime directory under `/tmp/tm6rel` used 4 KiB.
   `m6-final-tui`. After engine stop/start (events 28–30), native TUI flow 23
   passed. [Bot protection](../docs/bot-protection.md) documents disabling
   auto-impersonation and restarting to recover native transport.
+  *Note 2026-12-02 (bn-2s4b):* this refusal came from the auto-switch
+  being on by default. `[challenge] auto-impersonate` now defaults to `false`:
+  a challenge no longer switches the host, and the first-challenge notice
+  prints the command to switch it by hand, with the backend's limits (GET and
+  HEAD only, no bodies, HTTP/1, one request at a time).
 - The extracted `teapot demo` used a separate bundled loopback project and
   completed all six tour checkboxes: edited login intercept; edited order
   replay; Bob versus anonymous authorization comparison (job 1: one same,

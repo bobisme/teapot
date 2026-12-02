@@ -7,9 +7,10 @@
 //!
 //! ```toml
 //! [challenge]
-//! # Switch an in-scope host from native to impersonate after its first
-//! # challenge. Set false when an engagement forbids fingerprint changes.
-//! auto-impersonate = true
+//! # Off by default. true switches an in-scope host from native to
+//! # impersonate after its first challenge; that backend sends GET and HEAD
+//! # only, no bodies, over HTTP/1.
+//! auto-impersonate = false
 //! # Let jobs pause for one contained browser clearance solve and one retry.
 //! solve = true
 //! # A job stops work on a host after this many blocked responses in a row
@@ -147,9 +148,9 @@ impl Section for Challenge {
         KeyInfo::new(
             "challenge.auto-impersonate",
             "boolean",
-            Some("true"),
+            Some("false"),
             AtStart,
-            "Switch an in-scope host from native to impersonate after its first challenge; restart the engine after changing it",
+            "Switch an in-scope host from native to impersonate after its first challenge (GET and HEAD only, no bodies, HTTP/1); off by default, the first challenge prints the command for one host; restart the engine after changing it",
         ),
         KeyInfo::new(
             "challenge.solve",
@@ -287,7 +288,7 @@ pub struct ChallengeConfig {
 impl Default for ChallengeConfig {
     fn default() -> Self {
         Self {
-            auto_impersonate: true,
+            auto_impersonate: false,
             solve: true,
             host_limit: 3,
             prefix_wait: Duration::from_millis(200),
@@ -421,7 +422,7 @@ impl Challenge {
         let host_limit = check("host-limit", self.host_limit, 3, HOST_LIMIT)?;
         let wait = check("prefix-wait-ms", self.prefix_wait_ms, 200, PREFIX_WAIT_MS)?;
         Ok(ChallengeConfig {
-            auto_impersonate: self.auto_impersonate.unwrap_or(true),
+            auto_impersonate: self.auto_impersonate.unwrap_or(false),
             solve: self.solve.unwrap_or(true),
             host_limit: u32::try_from(host_limit).unwrap_or(u32::MAX),
             prefix_wait: Duration::from_millis(wait),

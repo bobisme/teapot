@@ -79,6 +79,14 @@ use teapot_store::record::MessageKind;
 use teapot_store::writer::WriterConfig;
 use time::OffsetDateTime;
 
+/// The switch is off by default (bn-2s4b); these tests exercise it enabled.
+fn auto_on() -> ChallengeConfig {
+    ChallengeConfig {
+        auto_impersonate: true,
+        ..ChallengeConfig::default()
+    }
+}
+
 pub(super) const HOST: &str = "profile.example.test";
 const FIREFOX_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0";
 const REPLAY_TIME: RequestTime = RequestTime {
@@ -499,6 +507,21 @@ fn run_challenged_job_request(
     Vec<Event>,
     teapot_store::jobs::JobCounters,
 ) {
+    run_challenged_job_request_with(address, method, follow, auto_on())
+}
+
+fn run_challenged_job_request_with(
+    address: SocketAddr,
+    method: &str,
+    follow: u8,
+    config: ChallengeConfig,
+) -> (
+    teapot_engine::sessions::SessionSent,
+    Vec<teapot_engine::challenge::SwitchNotice>,
+    UpstreamBackend,
+    Vec<Event>,
+    teapot_store::jobs::JobCounters,
+) {
     let clock = LabClock::default().shared();
     let gate = unbound(clock.clone());
     let backends = Arc::new(BackendChoice::default());
@@ -511,7 +534,7 @@ fn run_challenged_job_request(
     );
     let audit = AuditStore::start();
     let switcher = ChallengeSwitcher::new(
-        ChallengeConfig::default(),
+        config,
         Arc::clone(&backends),
         gate.scope().clone(),
         Arc::new(EngineAudit::new(audit.handle())),
@@ -731,7 +754,7 @@ fn first_native_challenge_switches_and_retries_one_job_request_on_loopback() {
     );
     let audit = AuditStore::start();
     let switcher = ChallengeSwitcher::new(
-        ChallengeConfig::default(),
+        auto_on(),
         Arc::clone(&backends),
         gate.scope().clone(),
         Arc::new(EngineAudit::new(audit.handle())),
@@ -818,6 +841,55 @@ fn first_native_challenge_switches_and_retries_one_job_request_on_loopback() {
     assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|request| request.starts_with(b"GET ")));
     peer.join().expect("peer");
+}
+
+#[test]
+fn default_config_challenge_keeps_the_host_native_and_advises_the_switch_command() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let (requests_rx, peer) = serve_responses_and_count(listener, vec![challenge]);
+
+    let (sent, notices, backend, audits, _) =
+        run_challenged_job_request_with(address, "GET", 0, ChallengeConfig::default());
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("counted requests");
+    peer.join().expect("peer");
+
+    assert_eq!(requests.len(), 1, "no switch, so no impersonate retry");
+    assert_eq!(
+        sent.replayed.hops.first().and_then(|hop| hop.status),
+        Some(403)
+    );
+    assert_eq!(backend, UpstreamBackend::Native);
+    assert!(
+        audits.is_empty(),
+        "no backend change is audited: {audits:?}"
+    );
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].outcome,
+        teapot_engine::challenge::SwitchOutcome::Disabled
+    );
+    let advice = teapot_engine::challenge::switch_advice(&notices[0]);
+    assert_eq!(advice.kind, "challenge-backend");
+    let command =
+        format!("teapot config set upstream.backend '{{ \"{HOST}\" = \"impersonate\" }}'");
+    assert_eq!(advice.command.as_deref(), Some(command.as_str()));
+    assert!(advice.message.contains(&command), "{}", advice.message);
+    for limit in [
+        "GET and HEAD only",
+        "no request bodies",
+        "HTTP/1 only",
+        "one request at a time",
+    ] {
+        assert!(
+            advice.message.contains(limit),
+            "{limit}: {}",
+            advice.message
+        );
+    }
 }
 
 #[test]
@@ -975,7 +1047,7 @@ fn a_non_job_origin_challenge_neither_audits_nor_switches() {
     );
     let audit = AuditStore::start();
     let switcher = ChallengeSwitcher::new(
-        ChallengeConfig::default(),
+        auto_on(),
         Arc::clone(&backends),
         gate.scope().clone(),
         Arc::new(EngineAudit::new(audit.handle())),
