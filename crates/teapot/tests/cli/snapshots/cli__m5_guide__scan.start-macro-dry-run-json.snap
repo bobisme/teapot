@@ -11,17 +11,27 @@ expression: body
     },
     {
       "level": "info",
-      "message": "nothing was sent; the scan sends at most 10296 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1560 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
+      "message": "nothing was sent; the scan sends at most 9768 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 520 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
       "type": "dry-run"
     },
     {
       "level": "warn",
-      "message": "with --methods all, 390 request(s) go to endpoints that are not GET or HEAD if nothing reacts, at most 2574: each repeats a state-changing request",
+      "message": "with --methods all, 130 request(s) go to endpoints that are not GET or HEAD if nothing reacts, at most 2442: each repeats a state-changing request",
       "type": "state-changing"
     },
     {
       "level": "info",
-      "message": "macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 1170 request(s) of them if nothing reacts, at most 7722",
+      "message": "at 1000 request(s) a second per host the plan takes about 1 s if nothing reacts and at most 10 s (the busiest host's requests divided by the rate; timing delays and slow answers add to it)",
+      "type": "wall-time"
+    },
+    {
+      "level": "info",
+      "message": "33 work item(s) wait for a reaction: their payloads go only to points where the probe stage sees the point reflect, error or change the answer, so they count in the upper bound only; `teapot scan start --macro checkout --macro-each request --methods all --profile thorough --session alice --step 4 --yes --project <root>/p` sends them to every point",
+      "type": "reaction-gated"
+    },
+    {
+      "level": "info",
+      "message": "macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 390 request(s) of them if nothing reacts, at most 7326",
       "type": "macro-steps"
     }
   ],
@@ -39,7 +49,7 @@ expression: body
         "ran": 0,
         "state": "planned",
         "template": "/app/api/basket",
-        "work": 60
+        "work": 58
       }
     ],
     "errors": 0,
@@ -85,8 +95,8 @@ expression: body
       "notes": [],
       "points": 9,
       "requests": {
-        "at_most": 10296,
-        "exact_if_silent": 1560
+        "at_most": 9768,
+        "exact_if_silent": 520
       },
       "skipped": [
         {
@@ -104,19 +114,19 @@ expression: body
           "exact_if_silent": 3
         },
         "macro_steps": {
-          "at_most": 7722,
-          "exact_if_silent": 1170
+          "at_most": 7326,
+          "exact_if_silent": 390
         },
         "payloads": {
-          "at_most": 378,
-          "exact_if_silent": 360
+          "at_most": 310,
+          "exact_if_silent": 100
         },
         "probes": {
           "at_most": 27,
           "exact_if_silent": 27
         },
         "reproductions": {
-          "at_most": 1920,
+          "at_most": 1856,
           "exact_if_silent": 0
         },
         "timing": {
@@ -125,15 +135,21 @@ expression: body
         }
       },
       "state_changing": {
-        "at_most": 2574,
-        "exact_if_silent": 390
+        "at_most": 2442,
+        "exact_if_silent": 130
       },
-      "units": 10000,
+      "units": 9768,
       "units_left": null,
-      "work": 60
+      "wall": {
+        "rate": 1000,
+        "secs_at_most": 10,
+        "secs_if_silent": 1
+      },
+      "work": 58
     },
     "probe": {
       "blocked": 0,
+      "command": "teapot scan start --macro checkout --macro-each request --methods all --profile thorough --session alice --step 4 --yes --project <root>/p",
       "incomplete": 0,
       "points": 0,
       "reacted": 0,

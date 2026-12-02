@@ -1181,3 +1181,38 @@ fn a_second_scan_with_the_same_filter_plans_the_same_endpoints_after_a_large_sca
     assert_eq!(second["scan"]["plan"]["endpoints"], 1, "{second:#}");
     assert_eq!(second["scan"]["endpoints"][0]["flow"], seed, "{second:#}");
 }
+
+/// bn-36jp: the demo history (an HTTP crawl of the practice app's landing
+/// page) planned with the bundled checks. Most of its points are silent:
+/// in `standard` the checks whose class the probe stage can show send their
+/// payloads only where it saw a reaction, and the timing checks screen with
+/// one delay before the lane, so a silent scan sends at most half of what
+/// `thorough` (every payload everywhere) sends.
+#[test]
+fn the_demo_history_at_standard_sends_at_most_half_of_thorough_when_silent() {
+    let w = World::with_script(100_000, "local t = require(\"teapot\")\n");
+    let seed = format!("http://127.0.0.1:{}/app/demo", w.port());
+    let (exit, crawl) = w.json(&["crawl", "start", &seed, "--mode", "http", "--wait", "--yes"]);
+    assert_eq!(exit, 0, "{crawl:#}");
+    let exact = |profile: &str| {
+        let (exit, dry) = w.scan(&["start", "--profile", profile, "--dry-run"]);
+        assert_eq!(exit, 0, "{dry:#}");
+        let plan = &dry["scan"]["plan"];
+        let n = plan["requests"]["exact_if_silent"].as_u64().expect("exact");
+        eprintln!(
+            "demo history, {profile}: {} endpoints, {} points, exact_if_silent {n}, at_most {}",
+            plan["endpoints"], plan["points"], plan["requests"]["at_most"]
+        );
+        (n, plan["endpoints"].as_u64().expect("endpoints"))
+    };
+    let (standard, endpoints) = exact("standard");
+    let (thorough, _) = exact("thorough");
+    assert!(
+        endpoints >= 5,
+        "the crawl reached the demo's pages: {crawl:#}"
+    );
+    assert!(
+        standard * 2 <= thorough,
+        "standard {standard} against thorough {thorough}"
+    );
+}

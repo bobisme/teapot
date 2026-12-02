@@ -281,6 +281,8 @@ pub const fn probe_of(counts: &StageCounts) -> ScanProbe {
         incomplete: counts.incomplete,
         skipped_silent: counts.skipped_silent,
         requests: counts.requests,
+        command: None,
+        command_redacted: false,
     }
 }
 
@@ -367,7 +369,14 @@ impl Progress {
             .into_iter()
             .map(|(reason, count)| ReasonCount { reason, count })
             .collect();
-        self.report.probe = probe_of(&self.counts);
+        // bn-36jp: the thorough command was set when the scan was planned.
+        let command = self.report.probe.command.take();
+        let command_redacted = self.report.probe.command_redacted;
+        self.report.probe = ScanProbe {
+            command,
+            command_redacted,
+            ..probe_of(&self.counts)
+        };
         self.report.blocked_hosts = self.blocked_hosts.iter().take(LISTED).cloned().collect();
         // bn-3m6r: every target the job ever found down, with or without an
         // endpoint that recorded it (the failure that reaches the limit may

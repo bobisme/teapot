@@ -105,6 +105,11 @@ t.check.active{
   points = { "query", "body", "path", "cookie" },
   payloads = { quick = 4, standard = 8, thorough = 8 },
   baselines = 2,
+  -- bn-36jp: a product shows only where the value is printed, and a value
+  -- printed by a template engine prints the probe stage's marker too (plain
+  -- letters and digits are template text): a point that does not reflect,
+  -- error or change has nothing to evaluate in sight.
+  needs_reaction = true,
 
   run = function(ctx)
     local base = ctx:baseline()

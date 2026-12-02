@@ -56,6 +56,9 @@
 //! naming the endpoint that covers them. In `thorough` they run at every
 //! endpoint.
 //!
+//! A check with [`CheckSpec::last_segment`] (bn-36jp) is planned only at
+//! the endpoint's last path segment, the one point where it acts.
+//!
 //! A check with [`CheckSpec::foreign_host`] is skipped
 //! [`SkipReason::ForeignHost`] on a flow whose destination the pass names by
 //! host name ([`FlowMeta::name_restricted`]): the gate would refuse the
@@ -320,6 +323,12 @@ pub struct CheckSpec {
     /// checks): refused by a pass that names the destination by host name.
     #[serde(default)]
     pub foreign_host: bool,
+    /// bn-36jp: a path check that acts only at the endpoint's last path
+    /// segment (`exposed.files` writes its file names there): it is planned
+    /// at that point alone, so the estimate does not count it at the
+    /// segments where it would send nothing.
+    #[serde(default)]
+    pub last_segment: bool,
 }
 
 impl CheckSpec {
@@ -335,16 +344,28 @@ impl CheckSpec {
             needs_reaction: false,
             timing: 0,
             foreign_host: false,
+            last_segment: false,
         }
     }
 
     fn takes(&self, class: PointClass) -> bool {
         self.classes.is_empty() || self.classes.contains(&class)
     }
+
+    /// It runs at `point`, `last` being the endpoint's last path segment.
+    fn takes_point(&self, point: &crate::points::Point, last: Option<&PointId>) -> bool {
+        self.target == Target::Point
+            && self.takes(point.class)
+            && (!self.last_segment || last == Some(&point.id))
+    }
 }
 
 /// What the planner needs of one selected flow, without its points.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "plain data: one independent fact per flag about a recorded flow"
+)]
 pub struct FlowMeta {
     /// The flow id; a higher id is newer.
     pub id: u64,
@@ -359,6 +380,11 @@ pub struct FlowMeta {
     /// The pass names its destination by host name, so a request with a
     /// foreign `Host` is refused.
     pub name_restricted: bool,
+    /// bn-36jp: its response was an error answer (4xx or 5xx). A probe
+    /// marker that gets the same error answer shows nothing (a file name
+    /// that was already missing, a query that already failed), so at its
+    /// endpoint no check waits for a reaction ([`PlannedEndpoint::error_answer`]).
+    pub error_answer: bool,
 }
 
 /// One selected flow: its metadata and, for a representative, its points.
@@ -610,6 +636,11 @@ pub struct PlannedEndpoint {
     pub session: Option<String>,
     /// What limits left out of the representative's points.
     pub notes: Vec<Note>,
+    /// bn-36jp: the representative's response was an error answer (4xx or
+    /// 5xx). Silence against an error answer proves nothing, so here the
+    /// checks that need a reaction are not gated: their payloads go to
+    /// every point and count in `exact_if_silent`.
+    pub error_answer: bool,
     /// The planned points, in the request's point order.
     pub points: Vec<PlannedPoint>,
     /// The [`Target::Endpoint`] checks that run here, in id order.
@@ -913,7 +944,7 @@ impl ScanPlan {
             point,
             check,
             payloads: check.payloads.of(self.profile),
-            gated: gated(check, self.profile),
+            gated: gated(check, self.profile, endpoint),
         })
     }
 
@@ -934,18 +965,21 @@ fn sorted_checks(checks: &[CheckSpec]) -> Vec<CheckSpec> {
     out
 }
 
-fn gated(check: &CheckSpec, profile: Profile) -> bool {
-    check.target == Target::Point && check.needs_reaction && profile.gates_on_probe()
+fn gated(check: &CheckSpec, profile: Profile, endpoint: &PlannedEndpoint) -> bool {
+    check.target == Target::Point
+        && check.needs_reaction
+        && profile.gates_on_probe()
+        && !endpoint.error_answer
 }
 
-/// The requests of one run of `check`.
-fn run_cost(check: &CheckSpec, options: &Options) -> Stages {
+/// The requests of one run of `check` at `endpoint`.
+fn run_cost(check: &CheckSpec, options: &Options, endpoint: &PlannedEndpoint) -> Stages {
     let payloads = u64::from(check.payloads.of(options.profile));
     // bn-8gw9: a check's own baselines are sent only when the scan has no
     // baseline to give it (the probe stage gives every planned endpoint
     // one), so they are an upper bound only.
     let baselines = Bound::upper(u64::from(check.baselines));
-    let payloads = if gated(check, options.profile) {
+    let payloads = if gated(check, options.profile, endpoint) {
         Bound::upper(payloads)
     } else {
         Bound::exact(payloads)
@@ -1097,14 +1131,16 @@ impl<'a> Builder<'a> {
             flows,
             session: meta.session.clone(),
             notes: flow.extraction.notes.clone(),
+            error_answer: meta.error_answer,
             points: Vec::new(),
             checks: Vec::new(),
             requests: Stages::default(),
         };
+        let last = last_segment(&flow.extraction.points);
         let mut seen: BTreeSet<&PointId> = BTreeSet::new();
         for point in &flow.extraction.points {
             if seen.insert(&point.id)
-                && let Some(planned) = self.point(meta, point)
+                && let Some(planned) = self.point(meta, point, last)
             {
                 endpoint.points.push(planned);
             }
@@ -1123,7 +1159,12 @@ impl<'a> Builder<'a> {
     }
 
     /// Plans one point of `meta`'s endpoint; `None` when it is skipped.
-    fn point(&mut self, meta: &FlowMeta, point: &crate::points::Point) -> Option<PlannedPoint> {
+    fn point(
+        &mut self,
+        meta: &FlowMeta,
+        point: &crate::points::Point,
+        last: Option<&PointId>,
+    ) -> Option<PlannedPoint> {
         let shape = &meta.shape;
         let point_skip = |reason| {
             let mut skip = skip_of(shape, reason);
@@ -1152,10 +1193,7 @@ impl<'a> Builder<'a> {
             return None;
         }
         let mut checks = Vec::new();
-        let point_checks = self
-            .checks
-            .iter()
-            .filter(|c| c.target == Target::Point && c.takes(point.class));
+        let point_checks = self.checks.iter().filter(|c| c.takes_point(point, last));
         for check in point_checks {
             if check.foreign_host && meta.name_restricted {
                 let mut skip = point_skip(SkipReason::ForeignHost);
@@ -1202,7 +1240,7 @@ impl<'a> Builder<'a> {
             if let Ok(i) = self.checks.binary_search_by(|c| c.id.as_str().cmp(id))
                 && let Some(check) = self.checks.get(i)
             {
-                stages = stages.add(run_cost(check, self.options));
+                stages = stages.add(run_cost(check, self.options, endpoint));
                 any = true;
             }
         }
@@ -1215,6 +1253,21 @@ impl<'a> Builder<'a> {
         stages.probes = Bound::exact(points.saturating_mul(u64::from(self.options.probe_requests)));
         stages
     }
+}
+
+/// bn-36jp: the id of the last path segment's point (the highest segment
+/// number), if the request has a path point.
+fn last_segment(points: &[crate::points::Point]) -> Option<&PointId> {
+    points
+        .iter()
+        .filter_map(|p| match p.address {
+            crate::points::Address::Segment { number } if p.location == Location::Path => {
+                Some((number, &p.id))
+            }
+            _ => None,
+        })
+        .max_by_key(|(number, _)| *number)
+        .map(|(_, id)| id)
 }
 
 fn skip_of(shape: &Shape, reason: SkipReason) -> Skip {

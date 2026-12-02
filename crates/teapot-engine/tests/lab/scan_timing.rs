@@ -241,29 +241,35 @@ pub struct Peer {
 
 impl Peer {
     fn start() -> Self {
-        Self::start_with(Duration::ZERO, false, None)
+        Self::start_with(Duration::ZERO, false, None, 1.0)
+    }
+
+    /// bn-36jp: a peer that sleeps `scale` times the `SLEEP(n)` a request
+    /// holds (a screen of `SLEEP(2)` at 0.1 answers in 200 ms: fast).
+    pub fn start_scaled(scale: f64) -> Self {
+        Self::start_with(Duration::ZERO, false, None, scale)
     }
 
     /// A peer that answers every request after `delay` (bn-1b46: the scan's
     /// endpoints take long enough to overlap, read in accept order).
     pub fn start_with_delay(delay: Duration) -> Self {
-        Self::start_with(delay, false, None)
+        Self::start_with(delay, false, None, 1.0)
     }
 
     /// bn-3m6r: a peer that stops listening for good once it has accepted
     /// `after` connections (its process died): later connects are refused.
     pub fn start_dying(after: usize) -> Self {
-        Self::start_with(Duration::ZERO, false, Some(after))
+        Self::start_with(Duration::ZERO, false, Some(after), 1.0)
     }
 
     /// A peer that answers every request after `delay` with the
     /// bot-protection challenge (bn-1b46: a host that challenges from the
     /// first request, so the scan's three blocked answers in a row stop it).
     pub fn start_challenging(delay: Duration) -> Self {
-        Self::start_with(delay, true, None)
+        Self::start_with(delay, true, None, 1.0)
     }
 
-    fn start_with(delay: Duration, challenge: bool, die_after: Option<usize>) -> Self {
+    fn start_with(delay: Duration, challenge: bool, die_after: Option<usize>, scale: f64) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let log = Arc::new(Mutex::new(Log::default()));
@@ -290,7 +296,7 @@ impl Peer {
                     (log.conns.len() - 1, during)
                 };
                 let l = Arc::clone(&l);
-                std::thread::spawn(move || serve(stream, &l, conn, delay, challenge));
+                std::thread::spawn(move || serve(stream, &l, conn, delay, challenge, scale));
                 accepted += 1;
                 if die_after.is_some_and(|n| accepted >= n) {
                     // The listener is dropped here: the port refuses.
@@ -390,6 +396,7 @@ fn serve(
     (conn, during): (usize, Vec<usize>),
     delay: Duration,
     challenge: bool,
+    scale: f64,
 ) {
     let _finished = Finished(log, conn);
     let _ = stream.set_read_timeout(Some(GUARD));
@@ -457,7 +464,7 @@ fn serve(
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc");
         return;
     }
-    std::thread::sleep(delay.max(sleep_of(&q)));
+    std::thread::sleep(delay.max(sleep_of(&q).mul_f64(scale)));
     answered();
     over();
     if challenge {
@@ -497,7 +504,7 @@ pub fn overlapped(a: &Visit, b: &Visit) -> bool {
 /// No visit that `timed` picks overlaps any other visit, at the peer: none
 /// was accepted while a timed one was in flight (not answered and not
 /// closed by the client), and no timed one while another was.
-fn assert_alone(visits: &[Visit], timed: impl Fn(&Visit) -> bool) {
+pub fn assert_alone(visits: &[Visit], timed: impl Fn(&Visit) -> bool) {
     for t in visits.iter().filter(|v| timed(v)) {
         for o in visits {
             assert!(
@@ -861,6 +868,13 @@ t.check.active{
   end,
 }
 t.check.active{
+  id = "lab.screened", title = "Screened time-based", severity = "high", timing = true, payloads = 1,
+  run = function(ctx)
+    return result(ctx:timing{ control = "x", screen = true,
+      delays = { { "x SLEEP(0.5)", 0.5 }, { "x SLEEP(1)", 1 } } })
+  end,
+}
+t.check.active{
   id = "lab.hostile", title = "Hostile peer", severity = "high", timing = true,
   run = function(ctx)
     local mode = "!" .. ctx.point.value
@@ -968,6 +982,7 @@ fn the_testbed_sleeper_confirms_alone_the_jitter_does_not_and_every_probe_is_a_c
             in_scope: true,
             session: None,
             name_restricted: false,
+            error_answer: false,
         },
         extraction: extract(&Parts::of(request, b""), &points::Options::default()),
     };
@@ -1007,6 +1022,72 @@ fn with_eight_concurrent_scan_requests_a_confirmation_sees_one_request_at_a_time
     // go when the measurement ended.
     assert_alone(&visits, is_timed);
     assert_released(&visits, is_timed, hold_for(DELAYS, CAP));
+    drop(peer);
+    lab.stop();
+}
+
+// ---- bn-36jp: the screen runs on the lane ---------------------------------------------
+
+/// A slow screen goes on into the measurement without letting the lane go:
+/// with eight busy runs at the host, the screen and every probe after it are
+/// alone at the peer and no other request comes between them.
+#[test]
+fn a_slow_screen_goes_on_into_the_measurement_on_the_same_held_lane() {
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let peer = Peer::start();
+    let flow = lab.base(peer.addr, "/peer?q=1");
+    let mut asks: Vec<Ask> = (0..8).map(|_| Ask::q(flow, "lab.busy")).collect();
+    asks.insert(2, Ask::q(flow, "lab.screened"));
+    let run = lab.run(asks);
+    let out = value(run.outcomes[2].as_ref());
+    assert_eq!(out["verdict"], "confirmed", "{out}");
+    // The screen is a payload send, the measurement's probes timing ones.
+    assert_eq!(
+        run.outcomes[2].as_ref().map(|o| o.sent),
+        Some(BASE_PROBES + 1),
+        "{out}"
+    );
+    let visits = peer.visits();
+    let timed: Vec<&Visit> = visits.iter().filter(|v| is_timed(v)).collect();
+    assert_eq!(timed.len(), BASE_PROBES as usize + 1, "{timed:?}");
+    assert_alone(&visits, is_timed);
+    // Held from the screen to the last probe: nothing else began between.
+    let first = timed.iter().map(|v| v.start).min().expect("a timed visit");
+    let last = timed
+        .iter()
+        .map(|v| v.answered.unwrap_or(v.start))
+        .max()
+        .expect("a timed visit");
+    for v in visits.iter().filter(|v| !is_timed(v)) {
+        assert!(
+            v.start < first || v.start > last,
+            "visit {} ({:?}) began while the lane was held",
+            v.n,
+            v.q
+        );
+    }
+    drop(peer);
+    lab.stop();
+}
+
+/// A fast screen lets the lane go at once: one request at the peer, a
+/// payload unit, verdict `not-suspected`, nothing measured.
+#[test]
+fn a_fast_screen_sends_one_request_and_lets_the_lane_go() {
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let peer = Peer::start_scaled(0.1);
+    let flow = lab.base(peer.addr, "/peer?q=1");
+    let mark = peer.visits().len();
+    let run = lab.run(vec![Ask::q(flow, "lab.screened")]);
+    let out = value(run.outcomes[0].as_ref());
+    assert_eq!(out["verdict"], "not-suspected", "{out}");
+    assert_eq!(out["reason"], "screen-fast", "{out}");
+    assert_eq!(out["confirmed"], false, "{out}");
+    let visits = &peer.visits()[mark..];
+    assert_eq!(visits.len(), 1, "{visits:?}");
+    assert_eq!(visits[0].q, "x SLEEP(0.5)");
+    assert_eq!(run.counters.units, 1);
+    assert_eq!(run.outcomes[0].as_ref().map(|o| o.sent), Some(1));
     drop(peer);
     lab.stop();
 }

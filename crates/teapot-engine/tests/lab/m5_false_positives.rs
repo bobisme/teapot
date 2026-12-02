@@ -1077,6 +1077,19 @@ fn subdir(path: &str) -> String {
 
 #[test]
 fn the_vulnerable_section_reports_exactly_the_catalogue() {
+    section_reports_exactly_the_catalogue("thorough");
+}
+
+/// bn-36jp: in `standard` the checks that wait for a probe reaction, and
+/// the timing checks behind their screen, still find every planted issue:
+/// each planted point reacts to the probe stage (or, for a timing case, is
+/// slow on the screen).
+#[test]
+fn the_vulnerable_section_at_standard_reports_exactly_the_catalogue() {
+    section_reports_exactly_the_catalogue("standard");
+}
+
+fn section_reports_exactly_the_catalogue(profile: &str) {
     let lab = Lab::start();
     // One listener per sub-directory, scanned side by side: one scan of the
     // section on one host is about 90 s of real waits here (the timing
@@ -1091,7 +1104,11 @@ fn the_vulnerable_section_reports_exactly_the_catalogue() {
     seed_section(&lab, |path| hosts[&subdir(path)].http_addr());
     let passive = lab.settle();
 
-    let reports = scan_side_by_side(&lab, hosts.values());
+    let args: Vec<Value> = hosts
+        .values()
+        .map(|h| json!({ "target": prefix(h.http_addr()), "profile": profile }))
+        .collect();
+    let reports = scans_side_by_side(&lab, &args);
     for (dir, report) in hosts.keys().zip(&reports) {
         assert_eq!(report["state"], "completed", "{dir}: {report:#}");
         assert_eq!(report["complete"], true, "{dir}: {report:#}");
@@ -1111,7 +1128,7 @@ fn the_vulnerable_section_reports_exactly_the_catalogue() {
     let missing: Vec<&Key> = want.iter().filter(|k| !got.contains(k)).collect();
     assert!(
         extra.is_empty() && missing.is_empty(),
-        "not the catalogue:\nextra {extra:#?}\nmissing {missing:#?}\nall {:#?}",
+        "{profile}: not the catalogue:\nextra {extra:#?}\nmissing {missing:#?}\nall {:#?}",
         lab.findings()
     );
     assert_eq!(got, want, "each row exactly once");

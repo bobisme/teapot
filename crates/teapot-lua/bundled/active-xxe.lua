@@ -70,6 +70,10 @@ t.check.active{
   points = { "body" },
   payloads = { quick = 4, standard = 4, thorough = 4 },
   baselines = 2,
+  -- bn-36jp: NOT gated on the probe stage. The probe writes plain text into
+  -- one escaped leaf and never reaches the parser's DTD handling, and an
+  -- answer may print text the original document does not have where this
+  -- check's document puts it. It runs only at XML points, which are rare.
 
   run = function(ctx)
     if ctx.point.location ~= "xml" then return end

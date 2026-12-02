@@ -1229,6 +1229,7 @@ mod health_tests {
                 baselines: 0,
                 needs_reaction: false,
                 foreign_host: false,
+                last_segment: false,
                 line: Some(12),
             }],
             ..Registrations::default()

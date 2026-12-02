@@ -693,21 +693,21 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         {
           "id": "sqli.error",
           "kind": "active",
-          "line": 81,
+          "line": 97,
           "severity": "high",
           "state": "enabled"
         },
         {
           "id": "sqli.boolean",
           "kind": "active",
-          "line": 142,
+          "line": 162,
           "severity": "high",
           "state": "enabled"
         },
         {
           "id": "sqli.time",
           "kind": "active",
-          "line": 200,
+          "line": 224,
           "severity": "high",
           "state": "enabled"
         }
@@ -744,7 +744,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         {
           "id": "cmdi.time",
           "kind": "active",
-          "line": 17,
+          "line": 29,
           "severity": "high",
           "state": "enabled"
         }
@@ -899,7 +899,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         {
           "id": "crlf.header",
           "kind": "active",
-          "line": 257,
+          "line": 262,
           "severity": "medium",
           "state": "enabled"
         }
@@ -980,7 +980,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         {
           "id": "exposed.files",
           "kind": "active",
-          "line": 589,
+          "line": 590,
           "severity": "high",
           "state": "enabled"
         }

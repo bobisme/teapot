@@ -964,6 +964,20 @@ fn timing_ready(
             ),
         ));
     }
+    // bn-36jp: the screen is a payload send: it needs one of the check's
+    // declared payloads.
+    let ceiling = run.check.payloads.of(run.profile);
+    if request.screen && state(call).attempts >= ceiling {
+        return Err(timing_refused(
+            call,
+            PAYLOAD_CEILING,
+            format!(
+                "check {}: a screened measurement sends its screen as a payload, and the run has sent the {ceiling} it declares in the {} profile (raise `payloads` in t.check.active)",
+                run.check.id,
+                profile_word(run.profile)
+            ),
+        ));
+    }
     // Every payload is written before the lane is taken: a point that
     // cannot take one refuses with nothing held and nothing sent.
     let mut messages = Vec::with_capacity(3);
@@ -1023,7 +1037,6 @@ async fn timing(
     call: &Active,
     request: &TimingRequest,
 ) -> OpResult {
-    let run = &call.run;
     let target = match Box::pin(timing_target(cx, engine, call)).await {
         Ok(target) => target,
         Err(refused) => return refused,
@@ -1039,24 +1052,31 @@ async fn timing(
     };
     let delays = [request.delays[0].1, request.delays[1].1];
     let cap = engine.sessions.replay().settings().time.head;
-    let destination = &target.destination;
-    let at = RequestTarget::new(
-        destination.scheme.as_str(),
-        destination.host.clone(),
-        destination.port,
-    );
-    let hold = timing::hold_for(delays, cap);
-    let lane = match run.job.timing_lane(cx, label.clone(), &at, hold).await {
-        Ok(lane) => lane,
-        Err(AdmitError::Ended(ended)) => {
-            let error = ended_error(&ended);
-            state(call).ended = Some(ended);
-            return Err(error);
-        }
-        Err(AdmitError::Skipped(skipped)) => {
-            return timing_refused(call, skipped.reason, skipped.message);
-        }
+    // bn-36jp: a screen is one more probe on the same hold.
+    let hold = if request.screen {
+        timing::screened_hold(delays, cap)
+    } else {
+        timing::hold_for(delays, cap)
     };
+    let lane = match take_lane(cx, call, &target, &label, hold).await {
+        Ok(lane) => lane,
+        Err(ended_or_refused) => return ended_or_refused,
+    };
+    // bn-36jp: the screen, on the held lane. A fast answer lets the lane go
+    // at once; a slow one goes on into the measurement with the lane still
+    // held (never let go and taken again).
+    if request.screen {
+        let screen = Screen {
+            lane: &lane,
+            message: messages[1].clone(),
+            delay: delays[0],
+            cap,
+        };
+        if let Some(result) = Box::pin(screen.send(cx, engine, call, &target, &label)).await? {
+            lane.release();
+            return Ok(OpValue::Check(CheckValue::Timing(Box::new(result))));
+        }
+    }
     let mut measurement = Measurement::new(delays, timing::seed_of(job.0, before), left);
     let mut evidence: Vec<(CheckResponse, EvidenceRole)> = Vec::new();
     while let Some(probe) = measurement.next_probe() {
@@ -1120,6 +1140,79 @@ async fn timing(
         detail: verdict.detail,
         evidence,
     }))))
+}
+
+/// The host's exclusive timing lane for `target`, held for `hold`: the
+/// job's end as the error, a refusal as data.
+async fn take_lane(
+    cx: &Cx,
+    call: &Active,
+    target: &ActiveTarget,
+    label: &str,
+    hold: std::time::Duration,
+) -> Result<TimingLane, OpResult> {
+    let destination = &target.destination;
+    let at = RequestTarget::new(
+        destination.scheme.as_str(),
+        destination.host.clone(),
+        destination.port,
+    );
+    match call
+        .run
+        .job
+        .timing_lane(cx, label.to_owned(), &at, hold)
+        .await
+    {
+        Ok(lane) => Ok(lane),
+        Err(AdmitError::Ended(ended)) => {
+            let error = ended_error(&ended);
+            state(call).ended = Some(ended);
+            Err(Err(error))
+        }
+        Err(AdmitError::Skipped(skipped)) => {
+            Err(timing_refused(call, skipped.reason, skipped.message))
+        }
+    }
+}
+
+/// bn-36jp: a `ctx:timing` screen: the first delay, once, on the held lane.
+struct Screen<'a> {
+    lane: &'a TimingLane,
+    message: Message,
+    delay: std::time::Duration,
+    cap: std::time::Duration,
+}
+
+impl Screen<'_> {
+    /// Sends the screen as a payload send (counted against the check's
+    /// `payloads`): `None` when the point is a suspect and the measurement
+    /// goes on, else the result the check gets. The job's end is the error.
+    async fn send(
+        self,
+        cx: &Cx,
+        engine: &EngineCtx,
+        call: &Active,
+        target: &ActiveTarget,
+        label: &str,
+    ) -> Result<Option<TimingResult>, OpError> {
+        state(call).attempts += 1;
+        let on = OnLane {
+            lane: self.lane,
+            wait: timing::wait_for(self.delay, self.cap),
+        };
+        let r = Box::pin(send_message(
+            cx,
+            engine,
+            call,
+            target,
+            self.message,
+            label.to_owned(),
+            Kind::Payload,
+            Some(on),
+        ))
+        .await?;
+        Ok(timing::screen_passes(&r, self.delay))
+    }
 }
 
 const fn profile_word(profile: Profile) -> &'static str {

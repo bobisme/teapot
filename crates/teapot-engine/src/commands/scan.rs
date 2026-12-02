@@ -50,11 +50,12 @@ use asupersync::time::sleep;
 use serde_json::json;
 use teapot_api::commands::crawl::ReasonCount;
 use teapot_api::commands::scan::{
-    LISTED, MethodSkips, STALL_AFTER_SECS, ScanFindings, ScanPlanned, ScanProgress, ScanReport,
-    ScanSelection, ScanSettings, ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs, ScanStop,
-    ScanStopArgs, ScanWaiting, reasons,
+    LISTED, MethodSkips, STALL_AFTER_SECS, ScanFindings, ScanPlanned, ScanProbe, ScanProgress,
+    ScanReport, ScanSelection, ScanSettings, ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs,
+    ScanStop, ScanStopArgs, ScanWaiting, ScanWall, reasons,
 };
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
+use teapot_api::registry::url_for_record;
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
 };
@@ -309,7 +310,7 @@ fn macro_endpoint(
                 clip(name)
             ),
         );
-        if let Some(line) = methods_command(args) {
+        if let Some((line, _)) = methods_command(args) {
             error = error.with_fix(line);
         }
         return Err(error);
@@ -359,6 +360,8 @@ fn macro_endpoint(
             in_scope,
             session: None,
             name_restricted: ctx.gate.host_names_restricted(&dest.host, dest.port),
+            // bn-36jp: a macro step has no recorded answer to judge.
+            error_answer: false,
         },
         extraction,
     };
@@ -396,10 +399,17 @@ fn asked(target: Option<&str>) -> Result<Asked, CommandError> {
     }
     let lower = text.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        let url = Url::parse(text)
-            .map_err(|e| usage("bad-url", format!("`{}` is not a URL: {e}", clip(text))))?;
+        let url = Url::parse(text).map_err(|e| {
+            usage(
+                "bad-url",
+                format!("`{}` is not a URL: {e}", clip(&url_for_record(text))),
+            )
+        })?;
         if url.host_str().is_none() {
-            return Err(usage("bad-url", format!("`{}` has no host", clip(text))));
+            return Err(usage(
+                "bad-url",
+                format!("`{}` has no host", clip(&url_for_record(text))),
+            ));
         }
         return Ok(Asked::Url(url));
     }
@@ -560,6 +570,11 @@ fn select(
                 session,
                 // bn-3vn4: the gate's own answer, with no name lookup.
                 name_restricted: ctx.gate.host_names_restricted(&dest.host, dest.port),
+                error_answer: flow
+                    .response
+                    .as_ref()
+                    .and_then(|r| r.line.as_ref())
+                    .is_some_and(|l| l.status >= 400),
             },
         });
     }
@@ -717,16 +732,76 @@ struct Prepared {
 }
 
 /// The same scan with every method (the lead's rule: always said, with
-/// the command that includes them).
-fn methods_command(args: &ScanStartArgs) -> Option<String> {
-    teapot_api::registry::call_line::<ScanStart>(&ScanStartArgs {
+/// the command that includes them). bn-36jp: in its recorded form, and
+/// whether that changed it ([`teapot_api::registry::call_line_redacted`]).
+fn methods_command(args: &ScanStartArgs) -> Option<(String, bool)> {
+    teapot_api::registry::call_line_redacted::<ScanStart>(&ScanStartArgs {
         methods: Some("all".to_owned()),
         dry_run: false,
         wait: false,
         fail_on: None,
         ..args.clone()
     })
-    .map(|line| format!("{line} --yes"))
+    .map(|(line, redacted)| (format!("{line} --yes"), redacted))
+}
+
+/// bn-36jp: the same scan in the thorough profile, which sends the checks
+/// that wait for a probe reaction to every point; `None` when no planned
+/// work item waits for one. In its recorded form (never a credential of
+/// the target), and whether that changed it.
+fn thorough_command(args: &ScanStartArgs, plan: &ScanPlan) -> Option<(String, bool)> {
+    if !plan.work().any(|w| w.gated) {
+        return None;
+    }
+    teapot_api::registry::call_line_redacted::<ScanStart>(&ScanStartArgs {
+        profile: Some(Profile::Thorough.as_str().to_owned()),
+        dry_run: false,
+        wait: false,
+        fail_on: None,
+        ..args.clone()
+    })
+    .map(|(line, redacted)| (format!("{line} --yes"), redacted))
+}
+
+/// bn-36jp: what advice says after a derived command whose target lost
+/// its credentials or secret values to the record.
+const REDACTED_COMMAND: &str = " (credentials and secret values of the target are redacted in \
+     that command; give the target as you gave it to this scan)";
+
+const fn redacted_note(redacted: bool) -> &'static str {
+    if redacted { REDACTED_COMMAND } else { "" }
+}
+
+/// bn-36jp: the plan's wall time at `rate` requests a second per host: the
+/// busiest host's requests (hosts are paced side by side), under the
+/// request budget, divided by the rate.
+fn wall_of(plan: &ScanPlan, rate: u32, max_requests: u64) -> ScanWall {
+    let mut by_host: BTreeMap<(&str, &str, u16), (u64, u64)> = BTreeMap::new();
+    for e in &plan.endpoints {
+        let total = e.requests.total();
+        let host = by_host
+            .entry((e.scheme.as_str(), e.host.as_str(), e.port))
+            .or_default();
+        host.0 = host.0.saturating_add(total.exact_if_silent);
+        host.1 = host.1.saturating_add(total.at_most);
+    }
+    let rate = rate.max(1);
+    let secs = |n: u64| n.min(max_requests).div_ceil(u64::from(rate));
+    ScanWall {
+        rate,
+        secs_if_silent: secs(by_host.values().map(|h| h.0).max().unwrap_or(0)),
+        secs_at_most: secs(by_host.values().map(|h| h.1).max().unwrap_or(0)),
+    }
+}
+
+/// bn-36jp: seconds as a person reads them (`45 s`, `4 min 20 s`,
+/// `2 h 05 min`).
+fn duration_words(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min {} s", secs / 60, secs % 60),
+        _ => format!("{} h {:02} min", secs / 3600, secs % 3600 / 60),
+    }
 }
 
 fn planned_of(plan: &ScanPlan, max_requests: u64, left: Option<u64>) -> ScanPlanned {
@@ -765,6 +840,7 @@ fn planned_of(plan: &ScanPlan, max_requests: u64, left: Option<u64>) -> ScanPlan
         methods_all_adds: e.methods_all_adds,
         skipped,
         notes,
+        wall: None,
     }
 }
 
@@ -802,15 +878,18 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
     if let Asked::Url(url) = &asked
         && selection.flows.is_empty()
     {
+        // bn-36jp: the URL as the audit log records it, never its
+        // credentials.
+        let recorded = url_for_record(url.as_str());
         return Err(CommandError::usage(
             reasons::NO_HISTORY,
             format!(
                 "no flow of history is under {}: a scan tests what was captured and never \
                  crawls on its own; crawl it (or browse it through the proxy) first",
-                clip(url.as_str())
+                clip(&recorded)
             ),
         )
-        .with_fix(format!("teapot crawl start {}", shell_word(url.as_str()))));
+        .with_fix(format!("teapot crawl start {}", shell_word(&recorded))));
     }
     if !selection.flows.is_empty() && selection.flows.iter().all(|f| !f.meta.in_scope) {
         let host = selection
@@ -944,12 +1023,15 @@ fn finish(
     );
     let skipped_method = plan.skipped_for_method();
     let method_endpoints = plan.skipped_method_endpoints;
+    let (method_command, method_redacted) = (skipped_method > 0 || method_endpoints > 0)
+        .then(|| methods_command(args))
+        .flatten()
+        .map_or((None, false), |(line, redacted)| (Some(line), redacted));
     let methods = MethodSkips {
         points: skipped_method,
         endpoints: method_endpoints,
-        command: (skipped_method > 0 || method_endpoints > 0)
-            .then(|| methods_command(args))
-            .flatten(),
+        command: method_command,
+        command_redacted: method_redacted,
     };
     let passive_filter = if flags.passive {
         Some(
@@ -968,7 +1050,12 @@ fn finish(
         complete: false,
         incomplete: None,
         session: chosen.used.clone(),
-        selection: shown,
+        // bn-36jp: the selection as the audit log records a URL, in the
+        // reply as in the job row and the stored result.
+        selection: ScanSelection {
+            asked: teapot_api::registry::url_for_record(&shown.asked),
+            ..shown
+        },
         settings: ScanSettings {
             profile: flags.profile.as_str().to_owned(),
             active: flags.active,
@@ -993,10 +1080,18 @@ fn finish(
                     .collect()
             }),
         },
-        plan: crate::checks::authz::with_skip(
-            planned_of(&plan, budget.max_requests, left),
-            authz_skip.as_ref(),
-        ),
+        plan: ScanPlanned {
+            // bn-36jp: the wall time at the rate this job is paced by.
+            wall: Some(wall_of(
+                &plan,
+                args.rate.unwrap_or_else(|| ctx.jobs.lanes().limits().rate),
+                budget.max_requests,
+            )),
+            ..crate::checks::authz::with_skip(
+                planned_of(&plan, budget.max_requests, left),
+                authz_skip.as_ref(),
+            )
+        },
         endpoints: plan
             .endpoints
             .iter()
@@ -1011,7 +1106,14 @@ fn finish(
         progress: ScanProgress::default(),
         check_error_details: Vec::new(),
         check_errors_omitted: 0,
-        probe: teapot_api::commands::scan::ScanProbe::default(),
+        probe: {
+            let thorough = thorough_command(args, &plan);
+            ScanProbe {
+                command_redacted: thorough.as_ref().is_some_and(|t| t.1),
+                command: thorough.map(|t| t.0),
+                ..ScanProbe::default()
+            }
+        },
         sent: 0,
         errors: 0,
         blocked: 0,
@@ -1039,14 +1141,13 @@ fn finish(
         .requests
         .exact_if_silent
         .min(budget.max_requests);
-    // bn-37b2: the job row keeps the selection as the audit log records a
-    // URL (`scan start <url>`: no user information, no secret parameter
-    // value); the result of this command still shows what was typed.
-    let mut recorded = report.clone();
-    recorded.selection.asked = teapot_api::registry::url_for_record(&recorded.selection.asked);
+    // bn-37b2, bn-36jp: the report already holds the selection and every
+    // derived command as the audit log records a URL (`scan start <url>`:
+    // no user information, no secret parameter value), so the job row
+    // stores it as it is.
     let mut spec = JobSpec::new(
         JOB_KIND,
-        serde_json::to_value(&recorded).unwrap_or_else(|_| json!({})),
+        serde_json::to_value(&report).unwrap_or_else(|_| json!({})),
     )
     .max_requests(budget.max_requests)
     .max_time(budget.max_time)
@@ -1118,17 +1219,77 @@ fn method_advice(report: &ScanReport) -> Option<Advice> {
                 format!(
                     "{} endpoint(s) were skipped because their method is not GET or HEAD ({} \
                      point(s) not tested); `{command}` includes them (state-changing requests \
-                     are repeated)",
-                    report.methods.endpoints, report.methods.points
+                     are repeated){}",
+                    report.methods.endpoints,
+                    report.methods.points,
+                    redacted_note(report.methods.command_redacted)
                 )
             } else {
                 // A report stored before endpoints were counted.
                 format!(
                     "{} point(s) of endpoints that are not GET or HEAD were not tested; \
-                     `{command}` includes them (state-changing requests are repeated)",
-                    report.methods.points
+                     `{command}` includes them (state-changing requests are repeated){}",
+                    report.methods.points,
+                    redacted_note(report.methods.command_redacted)
                 )
             },
+        )
+    })
+}
+
+/// bn-36jp: the plan's wall time at the rate in force, and whether the
+/// time budget ends it first.
+fn wall_advice(report: &ScanReport) -> Option<Advice> {
+    let wall = report.plan.wall?;
+    let mut text = format!(
+        "at {} request(s) a second per host the plan takes about {} if nothing reacts and at \
+         most {} (the busiest host's requests divided by the rate; timing delays and slow \
+         answers add to it)",
+        wall.rate,
+        duration_words(wall.secs_if_silent),
+        duration_words(wall.secs_at_most)
+    );
+    let budget = report.settings.max_time_secs;
+    if budget > 0 && wall.secs_if_silent > budget {
+        text = format!(
+            "{text}; its time budget of {} ends it first: raise --max-time, or --rate up to \
+             [jobs] rate",
+            duration_words(budget)
+        );
+    }
+    Some(Advice::new(AdviceLevel::Info, "wall-time", text))
+}
+
+/// bn-36jp: the dry run's word on the work that waits for a reaction.
+fn gated_advice(report: &ScanReport, plan: &ScanPlan) -> Option<Advice> {
+    let command = report.probe.command.as_ref()?;
+    let gated = plan.work().filter(|w| w.gated).count();
+    Some(Advice::new(
+        AdviceLevel::Info,
+        "reaction-gated",
+        format!(
+            "{gated} work item(s) wait for a reaction: their payloads go only to points where \
+             the probe stage sees the point reflect, error or change the answer, so they count \
+             in the upper bound only; `{command}` sends them to every point{}",
+            redacted_note(report.probe.command_redacted)
+        ),
+    ))
+}
+
+/// bn-36jp: the silent points a check that waits for a reaction skipped,
+/// and the command that sends to them.
+fn silent_advice(report: &ScanReport) -> Option<Advice> {
+    let command = report.probe.command.as_ref()?;
+    (report.probe.skipped_silent > 0).then(|| {
+        Advice::new(
+            AdviceLevel::Info,
+            "skipped-silent",
+            format!(
+                "{} silent point(s) were not sent the payloads of the checks that wait for a \
+                 probe reaction; `{command}` sends them{}",
+                report.probe.skipped_silent,
+                redacted_note(report.probe.command_redacted)
+            ),
         )
     })
 }
@@ -1240,6 +1401,12 @@ fn dry_run(prepared: &Prepared) -> Reply<ScanReport> {
         ));
     }
     if let Some(note) = method_advice(&report) {
+        reply = reply.advise(note);
+    }
+    for note in [wall_advice(&report), gated_advice(&report, plan)]
+        .into_iter()
+        .flatten()
+    {
         reply = reply.advise(note);
     }
     if let Some(m) = &report.macro_run {
@@ -1502,6 +1669,14 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
     if let Some(note) = method_advice(&report) {
         notes.push(note);
     }
+    if let Some(note) = silent_advice(&report) {
+        notes.push(note);
+    }
+    if !args.wait
+        && let Some(note) = wall_advice(&report)
+    {
+        notes.push(note);
+    }
     if let Some(note) = passive_advice(&report) {
         notes.push(note);
     }
@@ -1655,7 +1830,7 @@ fn empty(row: &JobRow) -> ScanReport {
         progress: ScanProgress::default(),
         check_error_details: Vec::new(),
         check_errors_omitted: 0,
-        probe: teapot_api::commands::scan::ScanProbe::default(),
+        probe: ScanProbe::default(),
         sent: row.counters.sent,
         errors: row.counters.errors,
         blocked: row.counters.blocked,
@@ -1743,6 +1918,14 @@ fn status(
         ));
     }
     if let Some(note) = method_advice(&report) {
+        reply = reply.advise(note);
+    }
+    if let Some(note) = silent_advice(&report) {
+        reply = reply.advise(note);
+    }
+    if report.state == JobState::Running.as_str()
+        && let Some(note) = wall_advice(&report)
+    {
         reply = reply.advise(note);
     }
     if let Some(note) = passive_advice(&report) {

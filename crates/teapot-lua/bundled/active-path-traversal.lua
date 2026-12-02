@@ -101,6 +101,16 @@ t.check.active{
   -- Worst case: one control, all eleven probes, then one confirmation.
   payloads = { quick = 13, standard = 13, thorough = 13 },
   baselines = 2,
+  -- bn-36jp: a value that names a file shows that file, so the probe
+  -- stage's marker in its place (a file that does not exist) changes the
+  -- answer, errors or comes back in a "not found" message. A point that
+  -- does none of that is not read as a file name. When the original value
+  -- was itself a missing file (the same "not found" answer for every
+  -- name), the endpoint's recorded answer is an error and the planner does
+  -- not gate there. The one shape it misses, a missing file that falls back
+  -- to the very page the original value gave, is left to the thorough
+  -- profile.
+  needs_reaction = true,
 
   run = function(ctx)
     local base = ctx:baseline()

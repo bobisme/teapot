@@ -403,6 +403,75 @@ fn a_silent_endpoint_gets_exactly_the_estimate_and_skips_the_gated_check() {
 
 // ---- The request budget ---------------------------------------------------------------
 
+/// The bundled active checks, by family.
+const BUNDLED: &str = "xss,sqli,cmdi,traversal,ssti,xxe,redirect,crlf,exposed,host,cors";
+
+/// bn-36jp: the bundled checks at one silent query point. In `standard`
+/// the checks that wait for a reaction send nothing there, the two timing
+/// checks send their one screen each and never take the timing lane (a
+/// measurement is at least 6 requests), and `redirect.open`, which does not
+/// wait, sends its three shapes. `thorough` sends every check's set: more
+/// than twice as much. Before bn-36jp `standard` sent what `thorough`
+/// sends here, every point's timing measurement included.
+#[test]
+fn a_silent_point_at_standard_gets_the_probes_the_timing_screens_and_the_ungated_checks() {
+    let lab = Lab::start_with(&[], "\n[jobs]\nrate = 1000\n");
+    let flow = lab.base("/app/vuln/xss/html?page=1");
+    let scan = |profile: &str| {
+        let before = lab.requests();
+        let args = json!({"target": flow.0.to_string(), "checks": BUNDLED,
+                          "points": "query", "profile": profile});
+        let mut dry = args.clone();
+        dry["dry_run"] = json!(true);
+        let plan = lab.call("scan.start", &dry).expect("the dry run");
+        let mut run = args;
+        run["wait"] = json!(true);
+        let envelope = lab.call("scan.start", &run).expect("the scan ran");
+        (plan, envelope, lab.requests() - before)
+    };
+
+    let (plan, standard, sent) = scan("standard");
+    let report = &standard.value;
+    assert_eq!(report["state"], "completed", "{report}");
+    assert_eq!(report["findings"]["reported"], 0, "{report}");
+    assert_eq!(report["probe"]["silent"], 1, "{report}");
+    assert_eq!(report["probe"]["skipped_silent"], 1, "{report}");
+    // Baselines, probes, two timing screens, redirect's three shapes.
+    assert_eq!(sent, 3 + 3 + 1 + 1 + 3, "{report}");
+    // The estimate counts redirect's declared ceiling (8), not the three a
+    // value that is not a URL takes.
+    let exact = plan.value["plan"]["requests"]["exact_if_silent"]
+        .as_u64()
+        .expect("exact");
+    assert_eq!(exact, 3 + 3 + 1 + 1 + 8, "{}", plan.value);
+    // The dry run says how long the plan takes at the rate, and what waits.
+    assert_eq!(plan.value["plan"]["wall"]["rate"], 1000, "{}", plan.value);
+    let kinds =
+        |e: &Envelope| -> Vec<String> { e.advice.iter().map(|a| a.kind.to_string()).collect() };
+    for kind in ["wall-time", "reaction-gated"] {
+        assert!(kinds(&plan).contains(&kind.to_owned()), "{:?}", plan.advice);
+    }
+    // The skipped point is named with the command that sends to it.
+    let command = report["probe"]["command"].as_str().expect("a command");
+    assert!(command.contains("--profile thorough"), "{command}");
+    let silent = standard
+        .advice
+        .iter()
+        .find(|a| a.kind == "skipped-silent")
+        .unwrap_or_else(|| panic!("{:?}", standard.advice));
+    assert!(silent.message.contains(command), "{}", silent.message);
+
+    let (_, thorough, all) = scan("thorough");
+    assert_eq!(thorough.value["state"], "completed", "{}", thorough.value);
+    assert!(
+        thorough.value["probe"]["command"].is_null(),
+        "{}",
+        thorough.value
+    );
+    assert!(all >= 2 * sent, "thorough {all}, standard {sent}");
+    lab.stop();
+}
+
 #[test]
 fn a_budget_of_100_stops_at_100_at_the_peer_and_waits_to_exit_3() {
     // bn-2358: the job rate is lifted from the default 10 requests a second
@@ -2632,5 +2701,49 @@ fn the_report_lists_finding_ids_in_plan_order_when_the_later_endpoint_finishes_f
         json!([slow, fast]),
         "the report's ids are the plan's, not the commit's: {report}"
     );
+    lab.stop();
+}
+
+/// bn-36jp: a request that asks for a delay: a SQL `SLEEP(` or a shell
+/// `sleep ` (the bundled timing checks' screens and probes).
+fn asks_for_delay(v: &crate::scan_timing::Visit) -> bool {
+    let q = v.q.to_ascii_lowercase();
+    q.contains("sleep(") || q.contains("sleep ")
+}
+
+/// bn-36jp: every bundled check over six endpoints of one host, `[jobs]
+/// concurrency = 8`, thorough (every check's whole set): the scan's
+/// requests overlap, but every request that asks for a delay (the timing
+/// checks' screens) is alone at the peer. The screens go through the
+/// host's exclusive timing lane, never as ordinary sends. The peer sleeps a
+/// tenth of what `SLEEP(n)` asks, so each screen is fast and nothing is
+/// measured: two screens per endpoint, one per timing check.
+#[test]
+fn with_concurrency_8_no_two_delay_requests_are_ever_in_flight_at_one_host() {
+    let lab = Lab::start_with(&[], "\n[jobs]\nrate = 1000\nconcurrency = 8\n");
+    let peer = Peer::start_scaled(0.1);
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let mark = peer_flows(&lab, &peer, &names);
+    let report = scan_peer(
+        &lab,
+        &peer,
+        BUNDLED,
+        &json!({"profile": "thorough", "points": "query"}),
+    );
+    assert_eq!(report["state"], "completed", "{report}");
+    assert_eq!(report["plan"]["endpoints"], names.len(), "{report}");
+    let visits = since(&peer, mark);
+    let delays: Vec<_> = visits.iter().filter(|v| asks_for_delay(v)).collect();
+    assert_eq!(delays.len(), 2 * names.len(), "{delays:?}");
+    // The scan's other requests did run at once.
+    assert!(
+        visits
+            .iter()
+            .any(|a| visits.iter().any(|b| overlapped(a, b))),
+        "the scan's requests never overlapped"
+    );
+    // At most one request that asks for a delay in flight at the host, and
+    // nothing else with it.
+    crate::scan_timing::assert_alone(&visits, asks_for_delay);
     lab.stop();
 }

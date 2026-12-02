@@ -164,6 +164,7 @@ pub fn registration() -> CheckReg {
         baselines: CONFIRMING,
         needs_reaction: false,
         foreign_host: false,
+        last_segment: false,
         line: None,
     }
 }
@@ -191,6 +192,7 @@ pub fn spec(sessions: u32) -> CheckSpec {
         needs_reaction: false,
         timing: 0,
         foreign_host: false,
+        last_segment: false,
     }
 }
 

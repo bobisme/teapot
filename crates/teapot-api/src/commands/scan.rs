@@ -274,6 +274,26 @@ pub struct ScanPlanned {
     /// Extraction notes (`body-too-large`, ...) by note, counted in
     /// endpoints.
     pub notes: Vec<ReasonCount>,
+    /// bn-36jp: how long the plan takes at the rate in force; absent from
+    /// a report stored before it was counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall: Option<ScanWall>,
+}
+
+/// bn-36jp: the plan's wall time at the rate in force.
+///
+/// The requests to the busiest host (hosts are paced side by side) divided
+/// by the requests a second one host is sent. Timing delays and slow
+/// answers come on top.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanWall {
+    /// Requests a second per host: `--rate`, else `[jobs] rate`.
+    pub rate: u32,
+    /// Seconds when nothing reacts (`requests.exact_if_silent`, under the
+    /// request budget).
+    pub secs_if_silent: u64,
+    /// Seconds at most (the upper bound, under the request budget).
+    pub secs_at_most: u64,
 }
 
 /// One planned endpoint and how far the scan got with it (the first
@@ -335,7 +355,7 @@ pub struct ScanProgress {
 }
 
 /// The probe stage's counts (`teapot_engine::scan::probe::StageCounts`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ScanProbe {
     /// Points given to the stage.
     pub points: u64,
@@ -353,6 +373,17 @@ pub struct ScanProbe {
     pub skipped_silent: u64,
     /// Requests the stage wrote, baselines included.
     pub requests: u64,
+    /// bn-36jp: the same scan in the thorough profile, which sends the
+    /// checks that need a reaction to silent points too; absent when no
+    /// planned check waits for one. Built from the arguments as they are
+    /// recorded (a URL target without user information, secret values
+    /// masked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// bn-36jp: the recorded form of the arguments changed `command`: it is
+    /// not the call as typed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_redacted: bool,
 }
 
 /// The findings this scan reported.
@@ -420,8 +451,13 @@ pub struct MethodSkips {
     #[serde(default)]
     pub endpoints: u64,
     /// The same scan with `--methods all --yes`; null when none were
-    /// skipped.
+    /// skipped. bn-36jp: built from the arguments as they are recorded (a
+    /// URL target without user information, secret values masked).
     pub command: Option<String>,
+    /// bn-36jp: the recorded form of the arguments changed `command` (user
+    /// information removed or a value masked): it is not the call as typed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_redacted: bool,
 }
 
 /// `--macro NAME --step N` (bn-3w0b): what the steps before step N did.
@@ -710,7 +746,12 @@ impl Command for ScanStart {
          baseline, then three harmless requests per point (a marker, a marker with quotes and angle \
          brackets, a value of another type) that tell whether the point reflects, errors or changes \
          the answer. In quick and standard a check that needs a reaction sends its payloads only \
-         where the probe saw one; the result counts the silent points skipped (probe.skipped_silent). \
+         where the probe saw one, and everywhere at an endpoint whose recorded answer was an error \
+         (4xx or 5xx), where silence proves nothing; the result counts the silent points skipped \
+         (probe.skipped_silent) and gives the --profile thorough command that sends to them \
+         (probe.command). The timing \
+         checks send one request with a short delay first, alone on the host's exclusive timing \
+         lane, let the lane go at once where it was fast and measure where it was slow. \
          Then each check runs once per endpoint and point, its findings recorded. Only GET and HEAD \
          endpoints are tested unless --methods all, which repeats state-changing requests; the \
          result always says how many points were skipped for their method and the command that \
@@ -725,7 +766,8 @@ impl Command for ScanStart {
          (`anon`: no credentials, `none`: as recorded); without it the project default applies. \
          Budgets: --max-requests, --max-time (seconds), --rate (requests a second per host). \
          --dry-run prints the plan and the estimate (exact when nothing reacts, and an upper bound) \
-         beside the pass's units left and sends nothing. A scan that cannot finish inside the units \
+         beside the pass's units left, and how long the plan takes at the rate in force \
+         (plan.wall; also in the status of a running scan), and sends nothing. A scan that cannot finish inside the units \
          left even when nothing reacts is refused whole (ceiling-reached). With --wait the exit is 3 \
          when the scan is incomplete (stopped, a pass stop, the budget before the plan finished, \
          more than half the endpoints blocked, or passive replay could not check all selected \

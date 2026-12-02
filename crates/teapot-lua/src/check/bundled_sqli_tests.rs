@@ -308,6 +308,22 @@ fn json_count(count: u64, token: Option<u64>) -> CheckResponse {
     answer(200, format!(r#"{{"count":{count}{csrf}}}"#), 1)
 }
 
+/// bn-36jp: a site whose `SLEEP(n)` answers take `n` seconds (the
+/// screen's request is the only ordinary send that carries one).
+fn sleeping_site() -> Site {
+    Box::new(|payload: &str| {
+        let mut r = json_count(1, None);
+        if let Some(n) = payload
+            .split_once("SLEEP(")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .and_then(|(n, _)| n.parse::<u64>().ok())
+        {
+            r.elapsed = Duration::from_millis(n * 1000 + 5);
+        }
+        r
+    })
+}
+
 fn boolean_site(mode: &'static str) -> Site {
     let serial = AtomicU64::new(0);
     Box::new(move |payload| {
@@ -530,14 +546,12 @@ fn parameterised_varying_and_one_off_boolean_pages_are_silent() {
 
 #[test]
 fn time_based_detection_uses_only_timing_with_a_control_and_two_delays() {
-    let outcome = run(
-        "sqli.time",
-        "1",
-        Box::new(|_| json_count(1, None)),
-        Some(timing("confirmed")),
-    );
-    assert_eq!(outcome.sent.len(), 0, "ordinary ctx:send was not used");
+    let outcome = run("sqli.time", "1", sleeping_site(), Some(timing("confirmed")));
+    // bn-36jp: no ordinary send: the screen (the shorter delay) is sent by
+    // ctx:timing on the lane.
+    assert!(outcome.sent.is_empty(), "{:?}", outcome.sent);
     let request = outcome.timing.expect("timing request");
+    assert!(request.screen);
     assert_eq!(String::from_utf8_lossy(&request.control.payload), "1");
     assert_eq!(
         String::from_utf8_lossy(&request.delays[0].0.payload),
@@ -554,9 +568,24 @@ fn time_based_detection_uses_only_timing_with_a_control_and_two_delays() {
     assert!(outcome.reports[0].detail.get("verify").is_none());
 }
 
+/// bn-36jp: a screen the engine judged no suspect reports nothing, and
+/// the check sends nothing else.
+#[test]
+fn a_not_suspected_screen_reports_nothing() {
+    let outcome = run(
+        "sqli.time",
+        "1",
+        sleeping_site(),
+        Some(timing(TimingResult::NOT_SUSPECTED)),
+    );
+    assert!(outcome.sent.is_empty(), "{:?}", outcome.sent);
+    assert!(outcome.timing.is_some_and(|r| r.screen));
+    assert_eq!(outcome.reports.len(), 0);
+}
+
 #[test]
 fn unconfirmed_refused_and_preexisting_sql_text_never_report() {
-    let site = || Box::new(|_: &str| json_count(1, None)) as Site;
+    let site = sleeping_site;
     assert_eq!(
         run("sqli.time", "1", site(), Some(timing("not-confirmed")))
             .reports

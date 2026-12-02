@@ -422,6 +422,7 @@ fn plan_of(request: &Request, profile: Profile) -> ScanPlan {
             in_scope: true,
             session: None,
             name_restricted: false,
+            error_answer: false,
         },
         extraction: extract(&Parts::of(request, b""), &PointOptions::default()),
     };

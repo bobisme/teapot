@@ -185,8 +185,8 @@ fn planted_sleep_is_found_and_clean_and_jitter_controls_are_silent() {
     assert!(!stored.contains("127.0.0.1"), "{stored}");
     assert_eq!(
         timing_sends(&planted),
-        9,
-        "three latency controls and two rounds"
+        10,
+        "the screen (bn-36jp), three latency controls and two rounds"
     );
 
     for path in [
@@ -198,10 +198,15 @@ fn planted_sleep_is_found_and_clean_and_jitter_controls_are_silent() {
         assert_eq!(report["state"], "completed", "{path}: {report}");
         assert_eq!(report["findings"]["reported"], 0, "{path}: {report}");
         assert_eq!(lab.query("SELECT count(*) FROM findings"), before, "{path}");
+        // bn-36jp: the clean lookup answers the screen fast, so it sends
+        // the screen alone and never takes the timing lane.
         assert!(
-            timing_sends(&report) <= u64::from(TIMING_PROBES),
+            timing_sends(&report) <= 1 + u64::from(TIMING_PROBES),
             "{path}: {report}"
         );
+        if path.contains("lookup") {
+            assert_eq!(timing_sends(&report), 1, "{path}: {report}");
+        }
     }
     lab.stop();
 }

@@ -71,6 +71,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use teapot_lua::api::check_ctx::{CheckResponse, ResponseClass, TimingResult};
+
 use crate::jobs::lanes::MAX_HOLD;
 
 /// The longest delay a check may ask for.
@@ -669,6 +671,61 @@ pub fn wait_for(asked: Duration, cap: Duration) -> Duration {
 pub fn hold_for(delays: [Duration; 2], cap: Duration) -> Duration {
     let longest = wait_for(delays[0].max(delays[1]), cap) + GRACE;
     longest.saturating_mul(PROBES).min(MAX_HOLD)
+}
+
+/// bn-36jp: the hold of a screened measurement: [`hold_for`] and the
+/// screen's own wait plus [`GRACE`], at most [`MAX_HOLD`].
+#[must_use]
+pub fn screened_hold(delays: [Duration; 2], cap: Duration) -> Duration {
+    (hold_for(delays, cap) + wait_for(delays[0], cap) + GRACE).min(MAX_HOLD)
+}
+
+/// bn-36jp: the verdict of a screen that asked for `delay`.
+///
+/// `None` when the point is a suspect (an answer that took at least half
+/// the delay) and the measurement goes on; otherwise the result the check
+/// gets, with the lane let go. The measurement never accepts less than half
+/// the shorter delay (a larger tolerance is inconclusive), so a point it
+/// could confirm is never screened out.
+#[must_use]
+pub fn screen_passes(r: &CheckResponse, delay: Duration) -> Option<TimingResult> {
+    let threshold = delay / 2;
+    let (reason, message) = match r.class {
+        ResponseClass::Answered if r.elapsed >= threshold => return None,
+        ResponseClass::Answered => (
+            "screen-fast",
+            format!(
+                "the screen answered in {} ms, under half its {} ms delay: not a suspect, nothing measured",
+                ms(r.elapsed),
+                ms(delay)
+            ),
+        ),
+        ResponseClass::Blocked => (
+            "screen-blocked",
+            "the screen was challenged: nothing measured".to_owned(),
+        ),
+        ResponseClass::Unknown => (
+            "screen-no-answer",
+            "the screen got no answer: nothing measured".to_owned(),
+        ),
+        ResponseClass::Refused => (
+            "screen-refused",
+            "the screen was not sent: nothing measured".to_owned(),
+        ),
+    };
+    Some(TimingResult {
+        verdict: TimingResult::NOT_SUSPECTED.to_owned(),
+        detail: json!({
+            "verdict": TimingResult::NOT_SUSPECTED,
+            "reason": reason,
+            "screen_ms": ms(r.elapsed),
+            "threshold_ms": ms(threshold),
+        }),
+        reason: Some(reason.to_owned()),
+        message,
+        confidence: None,
+        evidence: Vec::new(),
+    })
 }
 
 #[cfg(test)]

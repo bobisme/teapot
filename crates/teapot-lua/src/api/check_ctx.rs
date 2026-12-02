@@ -100,12 +100,22 @@
 //! | Field | What |
 //! |---|---|
 //! | `confirmed` | true only for verdict `confirmed` |
-//! | `verdict` | `confirmed`, `not-confirmed`, `inconclusive` or `refused` |
+//! | `verdict` | `confirmed`, `not-confirmed`, `inconclusive`, `refused`, or `not-suspected` (a fast screen) |
 //! | `reason` | why not confirmed (a word), or nil |
 //! | `message` | the verdict in words, with the numbers |
 //! | `confidence` | `firm`, or `tentative` when relayed traffic shared the host; nil unless confirmed |
 //! | `detail` | the numbers the verdict used (latency median and spread, tolerance, every round): a plain table for `ctx:report`'s `detail` |
 //! | `evidence` | the measured responses, controls as `{r, role = "control"}`: for `ctx:report`'s `evidence` |
+//!
+//! bn-36jp: with `screen = true`, the engine first sends the first delay
+//! once on the held lane. An answer in less than half that delay is not a
+//! suspect: the lane is let go at once and the verdict is `not-suspected`
+//! (nothing measured, no timing allowance spent). A slower answer goes
+//! straight on into the measurement, the lane still held. The screen is a
+//! payload send (it counts against the check's `payloads`, the planner's
+//! payload stage), so a check can screen every point without sending a
+//! delay outside the lane: no request that asks for a delay overlaps
+//! another to the host.
 //!
 //! Every probe is admitted in the scan job and sent through the session
 //! sender as `ctx:send` is, never retried, and counted against the run's
@@ -188,7 +198,7 @@ pub const MAX_TIMING_DELAY: Duration = Duration::from_secs(10);
 pub const TIMING_PROBES: u32 = 12;
 
 /// bn-bgg0: the keys of `ctx:timing{...}`.
-pub const TIMING_KEYS: &[&str] = &["control", "delays"];
+pub const TIMING_KEYS: &[&str] = &["control", "delays", "screen"];
 
 /// The named registry slot of the shared methods table.
 const METHODS: &str = "teapot.check_ctx.methods";
@@ -246,8 +256,8 @@ pub const REFERENCE: [ApiEntry; 9] = [
     ApiEntry {
         name: "ctx:timing",
         availability: Availability::CheckOnly,
-        signature: "local t = ctx:timing{ control = \"1\", delays = { {\"1 AND SLEEP(3)\", 3}, {\"1 AND SLEEP(6)\", 6} } }",
-        summary: "Confirm a suspected delay alone (the check declares timing = true). Payloads are strings or ctx.point:with edits; the two delays are different numbers of seconds above 0 and at most 10. The engine takes the host's exclusive timing lane (every job's other requests to the host wait), measures the host's latency with the control, sends the control and both delays in a random order, repeats the round, and confirms only when each delay exceeds the controls' median by its delay minus a tolerance scaled to the host's spread (at least a quarter of the shorter delay) and the two order correctly; a round that shared the host with relayed traffic is repeated once. Probes are never retried and count against the run's timing allowance (12 requests, the scan estimate's timing stage). Returns {confirmed, verdict (confirmed, not-confirmed, inconclusive, refused), reason, message, confidence (firm, or tentative when relayed traffic was seen), detail (the numbers: latency median and spread, tolerance, rounds), evidence (for ctx:report)}. Refusals are data (verdict refused: no-point, timing-not-declared, payload-ceiling, out-of-scope and the gate's words, host-blocked, a write the point cannot take); a job that ended raises as ctx:send does.",
+        signature: "local t = ctx:timing{ control = \"1\", delays = { {\"1 AND SLEEP(3)\", 3}, {\"1 AND SLEEP(6)\", 6} }, screen = true }",
+        summary: "Confirm a suspected delay alone (the check declares timing = true). Payloads are strings or ctx.point:with edits; the two delays are different numbers of seconds above 0 and at most 10. The engine takes the host's exclusive timing lane (every job's other requests to the host wait), measures the host's latency with the control, sends the control and both delays in a random order, repeats the round, and confirms only when each delay exceeds the controls' median by its delay minus a tolerance scaled to the host's spread (at least a quarter of the shorter delay) and the two order correctly; a round that shared the host with relayed traffic is repeated once. Probes are never retried and count against the run's timing allowance (12 requests, the scan estimate's timing stage). screen = true sends the first delay once first, on the held lane, as a payload send (counted against payloads): an answer in less than half its delay lets the lane go at once with verdict not-suspected, a slower one goes on into the measurement with the lane still held; a check sends no delay outside the lane this way. Returns {confirmed, verdict (confirmed, not-confirmed, inconclusive, refused, not-suspected), reason, message, confidence (firm, or tentative when relayed traffic was seen), detail (the numbers: latency median and spread, tolerance, rounds), evidence (for ctx:report)}. Refusals are data (verdict refused: no-point, timing-not-declared, payload-ceiling, out-of-scope and the gate's words, host-blocked, a write the point cannot take); a job that ended raises as ctx:send does.",
     },
 ];
 
@@ -305,6 +315,12 @@ pub struct TimingRequest {
     /// for (above 0, at most [`MAX_TIMING_DELAY`], the two different), in
     /// the order given.
     pub delays: [(PointEdit, Duration); 2],
+    /// bn-36jp: `screen = true`: on the held lane, the first delay is sent
+    /// once first (a payload send, counted against the check's `payloads`);
+    /// an answer in less than half its delay lets the lane go at once
+    /// (verdict [`TimingResult::NOT_SUSPECTED`]), a slower one goes on into
+    /// the measurement without letting the lane go.
+    pub screen: bool,
 }
 
 /// bn-bgg0: what `ctx:timing` gives back (module doc).
@@ -328,6 +344,10 @@ pub struct TimingResult {
 impl TimingResult {
     /// The verdict word of a confirmation.
     pub const CONFIRMED: &'static str = "confirmed";
+
+    /// bn-36jp: the verdict word of a screen answered in less than half its
+    /// delay: nothing was measured.
+    pub const NOT_SUSPECTED: &'static str = "not-suspected";
 
     /// A measurement that was not made: `reason` is the refusal's word.
     #[must_use]
@@ -918,7 +938,7 @@ fn timing_request(_: &Lua, args: MultiValue) -> mlua::Result<OpRequest> {
         if n >= TIMING_KEYS.len() || !known {
             return Err(bad(
                 API,
-                format!("the keys are {}; {USAGE}", TIMING_KEYS.join(" and ")),
+                format!("the keys are {}; {USAGE}", TIMING_KEYS.join(", ")),
             ));
         }
     }
@@ -943,9 +963,21 @@ fn timing_request(_: &Lua, args: MultiValue) -> mlua::Result<OpRequest> {
             "the two delays ask for different numbers of seconds".to_owned(),
         ));
     }
+    // bn-36jp: the optional screen.
+    let screen = match opts.get::<Value>("screen")? {
+        Value::Nil => false,
+        Value::Boolean(b) => b,
+        other => {
+            return Err(bad(
+                API,
+                format!("`screen` is true or false, not {}", other.type_name()),
+            ));
+        }
+    };
     Ok(OpRequest::Check(CheckOp::Timing(Box::new(TimingRequest {
         control,
         delays: [first, second],
+        screen,
     }))))
 }
 

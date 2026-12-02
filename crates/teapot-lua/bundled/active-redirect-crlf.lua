@@ -160,6 +160,11 @@ t.check.active{
   -- an absolute URL stays at 3 + 1 as before bn-35jk.
   payloads = { quick = 2, standard = 8, thorough = 8 },
   baselines = 2,
+  -- bn-36jp: NOT gated on the probe stage. Redirect filters commonly honour
+  -- only a value that looks like a URL or a path and fall back to the same
+  -- target for anything else, so the probe's marker can leave the answer
+  -- unchanged at a parameter that redirects to example.invalid. It costs 3
+  -- sends at a parameter whose value is not a URL.
   run = function(ctx)
     local point = ctx.point
     if not point then return end
@@ -263,6 +268,10 @@ t.check.active{
   points = { "query", "body", "path" },
   payloads = { quick = 2, standard = 3, thorough = 4 },
   baselines = 2,
+  -- bn-36jp: a value written into a response header carries the probe
+  -- stage's marker there too (a reflection in a header): a point that does
+  -- not reflect, error or change writes no header.
+  needs_reaction = true,
   run = function(ctx)
     local point = ctx.point
     if not point then return end

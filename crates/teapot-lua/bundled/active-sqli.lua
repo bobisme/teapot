@@ -6,7 +6,12 @@
 --   * boolean: true, false, true, false are each judged against a three-sample
 --     baseline, so a rotating token is masked but a repeated row-set change is
 --     not;
---   * time: only ctx:timing may confirm, with a control and two delays.
+--   * time: only ctx:timing may confirm, with a control and two delays,
+--     after its own screen of the shorter delay on the lane (bn-36jp).
+--
+-- In quick and standard, error and boolean run only where the scan's probe
+-- stage saw the point reflect, error or change the answer (needs_reaction);
+-- thorough runs them everywhere.
 --
 -- Captured values are accepted only from a small positive grammar before a
 -- probe is constructed. Existing SQL metacharacters are never replayed.
@@ -72,6 +77,17 @@ local function signature(r)
   return signature_text(r.body)
 end
 
+-- bn-36jp: the timing screen. A blind delay shows nothing to the probe
+-- stage (no reflection, no error, no change), so ctx:timing screens
+-- itself (screen = true): on the host's exclusive timing lane it sends the
+-- shorter delay once and lets the lane go at once when that answer took
+-- less than half the delay (verdict not-suspected); a slower answer goes
+-- straight on into the measurement with the lane still held. No delay is
+-- ever sent outside the lane, so no two delays overlap at a host. The
+-- measurement never accepts less than half the shorter delay (a larger
+-- tolerance is inconclusive), so a point it could confirm is never
+-- screened out.
+
 local function captured_signature(ctx)
   local response = ctx.flow and ctx.flow.response
   if response == nil then return nil end
@@ -89,6 +105,10 @@ t.check.active{
   points = { "query", "body", "path", "cookie" },
   payloads = { quick = 4, standard = 4, thorough = 4 },
   baselines = 3,
+  -- bn-36jp: the probe stage's quote probe is the cheap version of this
+  -- check: a value whose unbalanced quote reaches SQL errors there (a new
+  -- error text or 5xx) or changes the answer.
+  needs_reaction = true,
 
   run = function(ctx)
     local base_value = safe_base(ctx.point.value)
@@ -150,6 +170,10 @@ t.check.active{
   points = { "query", "body", "path", "cookie" },
   payloads = { quick = 4, standard = 4, thorough = 4 },
   baselines = 3,
+  -- bn-36jp: a false condition changes the rows, and so does the probe
+  -- stage's marker in place of the value (no row matches it), or its quote
+  -- breaks the query: a point with no reaction there has no differential.
+  needs_reaction = true,
 
   run = function(ctx)
     local base_value = safe_base(ctx.point.value)
@@ -206,7 +230,8 @@ t.check.active{
   remediation = "Use parameterised queries, least-privilege database accounts, and query timeouts. Do not expose dynamic SQL to request data.",
   profile = "standard",
   points = { "query", "body", "path", "cookie" },
-  payloads = { quick = 0, standard = 0, thorough = 0 },
+  -- bn-36jp: the screen, sent by ctx:timing on the lane, is one payload.
+  payloads = { quick = 1, standard = 1, thorough = 1 },
   baselines = 0,
   timing = true,
 
@@ -219,6 +244,7 @@ t.check.active{
         { ctx.point:with(base_value .. " AND SLEEP(2)"), 2 },
         { ctx.point:with(base_value .. " AND SLEEP(4)"), 4 },
       },
+      screen = true,
     }
     if not result.confirmed then return end
     ctx:report{

@@ -29,6 +29,9 @@ const ORIGINAL: &str = "x;curl attacker.invalid";
 const BENIGN: &str = "127.0.0.1";
 
 struct Fake {
+    /// bn-36jp: ordinary sends (the check must make none: its delays go
+    /// only through ctx:timing, on the lane).
+    sent: Mutex<Vec<String>>,
     result: Mutex<Option<TimingResult>>,
     request: Mutex<Option<TimingRequest>>,
     reports: Mutex<Vec<ReportRequest>>,
@@ -93,7 +96,14 @@ impl OpRunner for Fake {
                     new: true,
                 }
             }
-            CheckOp::Send(_) => unreachable!("the command check uses ctx:timing only"),
+            // bn-36jp: recorded, so a test can show there is none.
+            CheckOp::Send(edit) => {
+                self.sent
+                    .lock()
+                    .expect("lock")
+                    .push(String::from_utf8_lossy(&edit.payload).into_owned());
+                CheckValue::Response(Box::new(answer(b"pong", 40)))
+            }
             CheckOp::Baseline => unreachable!("the command check needs no baseline"),
         };
         done(Ok(OpValue::Check(value)));
@@ -197,8 +207,21 @@ struct Outcome {
     reports: Vec<ReportRequest>,
 }
 
+/// A run whose ctx:timing gives `result`.
 fn run_with(result: TimingResult) -> Outcome {
+    let (request, reports, sent) = run_timed(result);
+    assert!(sent.is_empty(), "an ordinary send: {sent:?}");
+    Outcome {
+        request: request.expect("timing"),
+        reports,
+    }
+}
+
+/// A run whose ctx:timing gives `result`: the timing request, the reports
+/// and the ordinary sends.
+fn run_timed(result: TimingResult) -> (Option<TimingRequest>, Vec<ReportRequest>, Vec<String>) {
     let fake = Arc::new(Fake {
+        sent: Mutex::new(Vec::new()),
         result: Mutex::new(Some(result)),
         request: Mutex::new(None),
         reports: Mutex::new(Vec::new()),
@@ -232,9 +255,10 @@ fn run_with(result: TimingResult) -> Outcome {
     let (_, result) = rx.recv_timeout(HANG).expect("done");
     result.unwrap_or_else(|e| panic!("the run failed: {e:?}"));
     host.stop();
-    let request = fake.request.lock().expect("lock").clone().expect("timing");
+    let request = fake.request.lock().expect("lock").clone();
     let reports = fake.reports.lock().expect("lock").clone();
-    Outcome { request, reports }
+    let sent = fake.sent.lock().expect("lock").clone();
+    (request, reports, sent)
 }
 
 fn text(bytes: &[u8]) -> &str {
@@ -291,4 +315,23 @@ fn the_finding_records_categories_and_numbers_not_payloads() {
     assert!(!detail.contains(";sleep"), "{detail}");
     assert!(!detail.contains("file:///"), "{detail}");
     assert!(outcome.reports[0].detail.get("verify").is_none());
+}
+
+/// bn-36jp: the check never sends a delay as an ordinary request: its one
+/// ctx:timing asks for the screen (the shorter delay, sent on the lane
+/// first), and a screen that was not a suspect reports nothing.
+#[test]
+fn the_screen_goes_through_the_lane_and_a_not_suspected_screen_reports_nothing() {
+    let (request, reports, sent) = run_timed(timing("confirmed"));
+    assert!(sent.is_empty(), "{sent:?}");
+    let request = request.expect("timing");
+    assert!(request.screen);
+    assert_eq!(
+        text(&request.delays[0].0.payload),
+        format!("{BENIGN};sleep 2|sleep 0&&sleep 0`sleep 0`$(sleep 0)")
+    );
+    assert_eq!(reports.len(), 1);
+    let (request, reports, sent) = run_timed(timing(TimingResult::NOT_SUSPECTED));
+    assert!(sent.is_empty() && request.is_some(), "{sent:?}");
+    assert_eq!(reports.len(), 0);
 }

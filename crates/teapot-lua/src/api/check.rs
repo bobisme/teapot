@@ -128,9 +128,11 @@ pub const PASSIVE_KEYS: &[&str] = &[
     "run",
 ];
 
-/// The keys of `t.check.active{...}`: the passive keys, `points` and
-/// `timing`, and (bn-2hj1) what the scan planner needs to bound its
-/// estimate: `payloads`, `baselines`, `needs_reaction`, `foreign_host`.
+/// The keys of `t.check.active{...}`.
+///
+/// The passive keys, `points` and `timing`, and (bn-2hj1) what the scan
+/// planner needs to bound its estimate: `payloads`, `baselines`,
+/// `needs_reaction`, `foreign_host`, and (bn-36jp) `last_segment`.
 pub const ACTIVE_KEYS: &[&str] = &[
     "id",
     "title",
@@ -146,6 +148,7 @@ pub const ACTIVE_KEYS: &[&str] = &[
     "baselines",
     "needs_reaction",
     "foreign_host",
+    "last_segment",
     "run",
 ];
 
@@ -158,6 +161,7 @@ const ACTIVE_ONLY: &[&str] = &[
     "baselines",
     "needs_reaction",
     "foreign_host",
+    "last_segment",
 ];
 
 /// bn-2hj1: an active check's payload sends per run, when undeclared.
@@ -195,8 +199,8 @@ pub const REFERENCE: [ApiEntry; 2] = [
     ApiEntry {
         name: "t.check.active",
         availability: Availability::Both,
-        signature: "t.check.active{ id = \"xss.reflected\", title = \"...\", severity = \"high\", points = {\"query\", \"body\"}, timing = false, payloads = {quick = 4, standard = 12, thorough = 40}, baselines = 0, needs_reaction = false, foreign_host = false, run = function(ctx) ... end }",
-        summary: "Register an active check at a script's top level: the passive keys plus points (the point classes it tests: query, body, path, cookie, header, ambient; default every class) and timing (true when run uses ctx:timing). payloads is the most ctx:send calls one run makes, one number or {quick, standard, thorough} (default 8, 16, 32; at most 1000): the scan's estimate counts it and ctx:send refuses past it (refused = \"payload-ceiling\"). baselines is how many times ctx:baseline may send the unmodified request when the scan gave the run no baseline (default 0, at most 8). needs_reaction = true: in the quick and standard profiles the scan runs it only where its probe saw a reaction. foreign_host = true: it writes a Host that is not the destination's, so the scan skips it where the pass names the host. run(ctx) is called by a scan once per selected endpoint and insertion point; it sends only through ctx:send, within the scan's budget, scope and pass. The same id rules as t.check.passive.",
+        signature: "t.check.active{ id = \"xss.reflected\", title = \"...\", severity = \"high\", points = {\"query\", \"body\"}, timing = false, payloads = {quick = 4, standard = 12, thorough = 40}, baselines = 0, needs_reaction = false, foreign_host = false, last_segment = false, run = function(ctx) ... end }",
+        summary: "Register an active check at a script's top level: the passive keys plus points (the point classes it tests: query, body, path, cookie, header, ambient; default every class) and timing (true when run uses ctx:timing). payloads is the most ctx:send calls one run makes, one number or {quick, standard, thorough} (default 8, 16, 32; at most 1000): the scan's estimate counts it and ctx:send refuses past it (refused = \"payload-ceiling\"). baselines is how many times ctx:baseline may send the unmodified request when the scan gave the run no baseline (default 0, at most 8). needs_reaction = true: in the quick and standard profiles the scan runs it only where its probe saw the point reflect, error or change the answer (the probe's marker must be able to show what the check looks for). foreign_host = true: it writes a Host that is not the destination's, so the scan skips it where the pass names the host. last_segment = true: a path check that acts only at the last path segment; the scan plans it there alone. run(ctx) is called by a scan once per selected endpoint and insertion point; it sends only through ctx:send, within the scan's budget, scope and pass. The same id rules as t.check.passive.",
     },
 ];
 
@@ -286,6 +290,10 @@ impl Profile {
 
 /// One `t.check.passive{...}` or `t.check.active{...}`, checked at the call.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "plain data: one flag per boolean key of the registration"
+)]
 pub struct CheckReg {
     /// `<family>.<name>` ([`bad_id`]).
     pub id: String,
@@ -324,6 +332,9 @@ pub struct CheckReg {
     pub needs_reaction: bool,
     /// bn-2hj1: it writes a `Host` that is not the destination's.
     pub foreign_host: bool,
+    /// bn-36jp: it acts only at the endpoint's last path segment, so the
+    /// scan plans it there alone.
+    pub last_segment: bool,
     /// The line of the call.
     pub line: Option<u32>,
 }
@@ -350,6 +361,7 @@ impl CheckReg {
                 0
             },
             foreign_host: self.foreign_host,
+            last_segment: self.last_segment,
         })
     }
 }
@@ -803,6 +815,9 @@ fn read_key(
         "foreign_host" if kind == CheckKind::Active => {
             reg.foreign_host = flag(api, "foreign_host", &value)?;
         }
+        "last_segment" if kind == CheckKind::Active => {
+            reg.last_segment = flag(api, "last_segment", &value)?;
+        }
         "run" => {
             let Value::Function(f) = value else {
                 return Err(format!(
@@ -845,6 +860,7 @@ fn read(
         baselines: 0,
         needs_reaction: false,
         foreign_host: false,
+        last_segment: false,
         line,
     };
     let mut required = Required::default();

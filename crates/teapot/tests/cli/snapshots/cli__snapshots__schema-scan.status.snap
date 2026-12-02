@@ -220,11 +220,15 @@ expression: pretty(schema)
         "description": "Points skipped for their method (lead decision: always said, with the\ncommand that includes them).",
         "properties": {
           "command": {
-            "description": "The same scan with `--methods all --yes`; null when none were\nskipped.",
+            "description": "The same scan with `--methods all --yes`; null when none were\nskipped. bn-36jp: built from the arguments as they are recorded (a\nURL target without user information, secret values masked).",
             "type": [
               "string",
               "null"
             ]
+          },
+          "command_redacted": {
+            "description": "bn-36jp: the recorded form of the arguments changed `command` (user\ninformation removed or a value masked): it is not the call as typed.",
+            "type": "boolean"
           },
           "endpoints": {
             "default": 0,
@@ -602,6 +606,17 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "wall": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanWall"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "bn-36jp: how long the plan takes at the rate in force; absent from\na report stored before it was counted."
+          },
           "work": {
             "description": "Work items: (point, check) pairs and endpoint checks.",
             "format": "uint64",
@@ -632,6 +647,17 @@ expression: pretty(schema)
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "command": {
+            "description": "bn-36jp: the same scan in the thorough profile, which sends the\nchecks that need a reaction to silent points too; absent when no\nplanned check waits for one. Built from the arguments as they are\nrecorded (a URL target without user information, secret values\nmasked).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "command_redacted": {
+            "description": "bn-36jp: the recorded form of the arguments changed `command`: it is\nnot the call as typed.",
+            "type": "boolean"
           },
           "incomplete": {
             "description": "Points whose probes stopped early without a reaction.",
@@ -1275,6 +1301,35 @@ expression: pretty(schema)
           "idle_secs",
           "admitted",
           "on"
+        ],
+        "type": "object"
+      },
+      "ScanWall": {
+        "description": "bn-36jp: the plan's wall time at the rate in force.\n\nThe requests to the busiest host (hosts are paced side by side) divided\nby the requests a second one host is sent. Timing delays and slow\nanswers come on top.",
+        "properties": {
+          "rate": {
+            "description": "Requests a second per host: `--rate`, else `[jobs] rate`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "secs_at_most": {
+            "description": "Seconds at most (the upper bound, under the request budget).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "secs_if_silent": {
+            "description": "Seconds when nothing reacts (`requests.exact_if_silent`, under the\nrequest budget).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rate",
+          "secs_if_silent",
+          "secs_at_most"
         ],
         "type": "object"
       },

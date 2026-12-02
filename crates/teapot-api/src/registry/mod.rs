@@ -589,7 +589,8 @@ fn person_command(info: &CommandInfo, args: &Value) -> String {
     command_line(info, args, true)
 }
 
-/// The command line of a call of `K` with `args`, as the CLI takes it.
+/// The command line of a call of `K` with `args`, as the CLI takes it, in
+/// its recorded form ([`call_line_redacted`]).
 ///
 /// bn-2u5h: secret arguments are left out and defaults not written; for a
 /// line a command prints that repeats the call with one thing changed
@@ -597,9 +598,27 @@ fn person_command(info: &CommandInfo, args: &Value) -> String {
 /// or the arguments do not describe (never for a registered command).
 #[must_use]
 pub fn call_line<K: Command>(args: &K::Args) -> Option<String> {
+    call_line_redacted::<K>(args).map(|(line, _)| line)
+}
+
+/// [`call_line`], and whether recording changed it.
+///
+/// bn-36jp: a derived command is printed, stored in job rows and results
+/// and repeated in advice, so it is built from the arguments as the audit
+/// log records them ([`CommandInfo::redact`]): a URL argument (`target`,
+/// `url`, ...) without user information and with sensitive or
+/// secret-formatted parameter values masked (`[REDACTED]`); an argument
+/// whose recorded form is a reference (a header, a cookie, a body) is left
+/// out. `true` when any argument lost something, so the caller can say the
+/// line is not the call as typed.
+#[must_use]
+pub fn call_line_redacted<K: Command>(args: &K::Args) -> Option<(String, bool)> {
     let info = CommandInfo::of::<K>().ok()?;
     let value = serde_json::to_value(args).ok()?;
-    Some(command_line(&info, &value, false))
+    let recorded = info.redact(&value);
+    let line = command_line(&info, &recorded, false);
+    let redacted = line != command_line(&info, &value, false);
+    Some((line, redacted))
 }
 
 /// The call's own words and arguments as the CLI takes them (secret

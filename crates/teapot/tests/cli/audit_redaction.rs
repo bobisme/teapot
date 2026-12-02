@@ -461,3 +461,136 @@ fn a_script_commands_declared_secret_and_class_keep_typed_values_out_of_the_log(
         assert!(!jobs.contains(marker), "{marker} in the jobs table: {jobs}");
     }
 }
+
+/// bn-36jp: the password of a scan target's user information.
+const S1: &str = "S1user-4d8b2f6a9c";
+/// A value of the target's `api_key` (a sensitive name).
+const S2: &str = "S2key-7e3a9c1d5b";
+/// An AWS access key id under the neutral name `ref` (a secret format).
+const S3: &str = "AKIAK6MARKQ7Z3X9W2V4";
+
+/// Every marker the scan target test plants.
+const SCAN_MARKERS: [&str; 3] = [S1, S2, S3];
+
+fn holds_scan_marker(text: &str) -> Vec<&'static str> {
+    SCAN_MARKERS
+        .into_iter()
+        .filter(|m| text.contains(m))
+        .collect()
+}
+
+/// Every file under `dir`, recursively.
+fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() && !path.is_symlink() {
+            out.extend(files_under(&path));
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// bn-36jp: a scan's derived rerun commands (`probe.command`, the thorough
+/// profile; `methods.command`) and its selection are built from the target
+/// as the audit log records it. A target with user information, a
+/// sensitive parameter and a secret-formatted value under a neutral name
+/// leaves none of them in the dry run, the start result, `scan status`,
+/// `jobs list`, the job row (initial settings and the stored result), the
+/// audit log or the engine's log; the command is still given, redacted, and
+/// the advice says so.
+#[test]
+fn a_scan_targets_credentials_never_reach_its_derived_commands_rows_or_logs() {
+    let world = World::with_log(&[], Some("trace"));
+    let tb = world.tb_origin();
+    let host = tb.trim_start_matches("http://").to_owned();
+    // History under the target: a page whose `page` is silent, so the
+    // checks that wait for a reaction skip it and the advice names the
+    // thorough command.
+    let (exit, sent) = world.json(&[
+        "requests",
+        "send",
+        "GET",
+        &format!("{tb}/app/vuln/xss/html?page=1"),
+        "--session",
+        "none",
+    ]);
+    assert!(matches!(exit, 0 | 2), "{sent:#}");
+    let target = format!("http://bob:{S1}@{host}/app/vuln/xss/html?api_key={S2}&ref={S3}");
+    let clean = |what: &str, text: &str| {
+        let found = holds_scan_marker(text);
+        assert!(found.is_empty(), "{what} holds {found:?}: {text}");
+    };
+
+    // The dry run: the plan, the selection and the commands.
+    let (exit, dry) = world.json(&["scan", "start", &target, "--checks", "xss", "--dry-run"]);
+    assert_eq!(exit, 0, "{dry:#}");
+    clean("the dry run", &dry.to_string());
+    let command = dry["scan"]["probe"]["command"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a thorough command: {dry:#}"));
+    assert!(
+        command.contains(&format!("http://{host}/app/vuln/xss/html?api_key="))
+            && command.contains("--profile thorough"),
+        "{command}"
+    );
+    assert_eq!(dry["scan"]["probe"]["command_redacted"], true, "{dry:#}");
+    let gated = dry["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == "reaction-gated")
+        .unwrap_or_else(|| panic!("{dry:#}"));
+    assert!(
+        gated["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("redacted in that command")),
+        "{gated:#}"
+    );
+
+    // The scan itself, its status and the job list.
+    let (exit, started) = world.json(&[
+        "scan", "start", &target, "--checks", "xss", "--wait", "--yes",
+    ]);
+    assert!(matches!(exit, 0 | 3), "{started:#}");
+    clean("the start result", &started.to_string());
+    assert_eq!(started["scan"]["state"], "completed", "{started:#}");
+    assert!(
+        started["scan"]["probe"]["skipped_silent"].as_u64() > Some(0),
+        "{started:#}"
+    );
+    assert!(
+        started["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .any(|a| a["type"] == "skipped-silent"),
+        "{started:#}"
+    );
+    let job = started["scan"]["job"].as_u64().expect("a job").to_string();
+    let (exit, status) = world.json(&["scan", "status", &job]);
+    assert_eq!(exit, 0, "{status:#}");
+    clean("scan status", &status.to_string());
+    assert_eq!(status["scan"]["probe"]["command"], command, "{status:#}");
+    let (exit, jobs) = world.json(&["jobs", "list"]);
+    assert_eq!(exit, 0, "{jobs:#}");
+    clean("jobs list", &jobs.to_string());
+
+    // The job row (settings and result), the audit log and the logs.
+    clean("the jobs table", &job_table(&world));
+    clean(
+        "the audit log",
+        &format!(
+            "{:?}",
+            teapot_store::audit::recent(&world.store(), 1000).expect("rows")
+        ),
+    );
+    let logs = files_under(&world.root().join("state/teapot/logs"));
+    assert!(!logs.is_empty(), "no engine log");
+    for path in logs {
+        let text = String::from_utf8_lossy(&std::fs::read(&path).expect("read")).into_owned();
+        clean(&path.display().to_string(), &text);
+    }
+}

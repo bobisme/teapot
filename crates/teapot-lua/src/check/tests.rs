@@ -634,3 +634,62 @@ fn the_check_state_refuses_gc_and_has_no_debug_library() {
     );
     host.stop();
 }
+
+/// bn-36jp: which bundled active checks wait for the probe stage's
+/// reaction, which screen their own timing, and which plan at the last path
+/// segment only (plan 9.2 says why for each; a change here changes what a
+/// standard scan sends).
+#[test]
+fn the_bundled_active_checks_declare_their_probe_gating() {
+    use crate::loader::bundled::ALL;
+    use crate::loader::{ScriptFile, check_setup, prepare};
+    use crate::script::{Generation, ScriptId, Source};
+
+    let lua = Lua::new();
+    (check_setup(&[]))(&lua).expect("setup");
+    let files: Vec<ScriptFile> = ALL
+        .iter()
+        .filter(|b| b.name.starts_with("active-"))
+        .map(|b| {
+            ScriptFile::new(
+                ScriptId::new(b.name, Source::Bundled, None),
+                b.text.as_bytes().to_vec(),
+            )
+        })
+        .collect();
+    let mut got: Vec<(String, bool, bool, bool, u32)> =
+        prepare(&lua, Generation(1), &files, &|| {})
+            .into_iter()
+            .flat_map(|r| r.expect("loads").checks)
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    c.needs_reaction,
+                    c.timing,
+                    c.last_segment,
+                    c.payloads.standard,
+                )
+            })
+            .collect();
+    got.sort();
+    let want: Vec<(String, bool, bool, bool, u32)> = [
+        // (id, waits for a reaction, timing, last segment only, standard sends)
+        ("cmdi.time", false, true, false, 1),
+        ("cors.reflect", false, false, false, 2),
+        ("crlf.header", true, false, false, 3),
+        ("exposed.files", false, false, true, 40),
+        ("host.header", false, false, false, 2),
+        ("redirect.open", false, false, false, 8),
+        ("sqli.boolean", true, false, false, 4),
+        ("sqli.error", true, false, false, 4),
+        ("sqli.time", false, true, false, 1),
+        ("ssti.arith", true, false, false, 8),
+        ("traversal.file", true, false, false, 13),
+        ("xss.reflected", true, false, false, 6),
+        ("xxe.inband", false, false, false, 4),
+    ]
+    .into_iter()
+    .map(|(id, r, t, l, n)| (id.to_owned(), r, t, l, n))
+    .collect();
+    assert_eq!(got, want);
+}

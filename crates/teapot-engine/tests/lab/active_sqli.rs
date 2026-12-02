@@ -179,7 +179,8 @@ fn all_three_planted_sql_injections_are_found_and_name_their_technique() {
             "boolean-differential",
             4,
         ),
-        ("/app/vuln/sqli/time?id=1", "sqli.time", "time", 9),
+        // bn-36jp: the screen, three latency controls and two rounds.
+        ("/app/vuln/sqli/time?id=1", "sqli.time", "time", 10),
     ];
     for (path, check, technique, sends) in cases {
         let report = lab.scan(path, check);

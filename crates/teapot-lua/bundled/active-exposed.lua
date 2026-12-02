@@ -12,8 +12,9 @@
 -- WHERE IT RUNS. It is registered at the `path` point class and acts only at
 -- the LAST path segment of a GET endpoint that is a file path (not one that
 -- ends in "/"): the list is written there, so `/shop/cart` is asked for
--- `/shop/.git/HEAD`, `/shop/.env`, and so on. At every other segment it
--- returns at once and sends nothing. The planner has no "once per directory"
+-- `/shop/.git/HEAD`, `/shop/.env`, and so on. It declares `last_segment`, so
+-- the planner gives it that segment alone (bn-36jp); at any other segment
+-- it would return at once and send nothing. The planner has no "once per directory"
 -- target, so two endpoints in one directory each run it (see the report of
 -- bn-1455).
 --
@@ -596,6 +597,14 @@ t.check.active{
   profile = "quick",
   points = { "path" },
   payloads = { quick = 10, standard = 40, thorough = 120 },
+  -- bn-36jp: NOT gated on the probe stage: whether a file is served in the
+  -- directory has nothing to do with how the page's own last segment
+  -- reacts (a single-page app answers every path alike and still serves a
+  -- forgotten .git).
+  -- bn-36jp: it acts only at the last path segment (directory() below), so
+  -- the scan plans it there alone and the estimate counts it once per
+  -- endpoint, not once per segment.
+  last_segment = true,
 
   run = function(ctx)
     local dir = directory(ctx)

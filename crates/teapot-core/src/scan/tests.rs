@@ -47,6 +47,7 @@ fn flow_on(
             in_scope: true,
             session: session.map(str::to_owned),
             name_restricted: false,
+            error_answer: false,
         },
         extraction,
     }
@@ -499,6 +500,71 @@ fn scan_points_no_check_takes_are_skipped() {
     let empty = ScanPlan::build(&[flow(1, "GET", "/a?x=1")], &[], &standard());
     assert_eq!(empty.endpoints.len(), 1);
     assert_eq!(empty.estimate.requests, Bound::default());
+}
+
+/// bn-36jp: a `last_segment` check is planned (and counted) at the last
+/// path segment alone; another path check keeps every segment.
+#[test]
+fn scan_last_segment_check_is_planned_at_the_last_path_segment_only() {
+    let files = CheckSpec {
+        classes: vec![PointClass::Path],
+        last_segment: true,
+        ..CheckSpec::new("exposed.files", Payloads::flat(40))
+    };
+    let plan = ScanPlan::build(
+        &[flow(1, "GET", "/shop/items/cart?x=1")],
+        &[files, traversal()],
+        &standard(),
+    );
+    let at = |check: &str| -> Vec<String> {
+        plan.endpoints[0]
+            .points
+            .iter()
+            .filter(|p| p.checks.iter().any(|c| c == check))
+            .map(|p| p.name.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    assert_eq!(at("exposed.files"), ["cart@3"]);
+    assert_eq!(at("path.traversal"), ["cart@3", "items@2", "shop@1", "x"]);
+    // 40 once, and traversal's 5 at each of its four points.
+    assert_eq!(plan.estimate.stages.payloads.exact_if_silent, 40 + 4 * 5);
+}
+
+/// bn-36jp: at an endpoint whose recorded answer was an error (a file name
+/// that was already missing: 404 for the canary too), silence proves
+/// nothing, so the check that waits for a reaction is not gated there: its
+/// payloads count in `exact_if_silent`. An ordinary endpoint keeps the gate.
+#[test]
+fn scan_an_error_answer_endpoint_does_not_gate_on_the_probe() {
+    let mut missing = flow(1, "GET", "/files/read?name=notes.txt");
+    missing.meta.error_answer = true;
+    let plan = ScanPlan::build(
+        &[missing, flow(2, "GET", "/search?q=tea")],
+        &[xss()],
+        &standard(),
+    );
+    let gated: BTreeSet<(String, bool)> = plan
+        .work()
+        .map(|w| (w.endpoint.template.clone(), w.gated))
+        .collect();
+    assert_eq!(
+        gated.into_iter().collect::<Vec<_>>(),
+        [
+            ("/files/read".to_owned(), false),
+            ("/search".to_owned(), true)
+        ]
+    );
+    assert!(plan.endpoints[0].error_answer && !plan.endpoints[1].error_answer);
+    let missing = plan.endpoints[0].requests.payloads;
+    assert!(missing.exact_if_silent > 0, "{missing:?}");
+    assert_eq!(missing.exact_if_silent, missing.at_most);
+    let search = plan.endpoints[1].requests.payloads;
+    assert!(
+        search.exact_if_silent == 0 && search.at_most > 0,
+        "{search:?}"
+    );
 }
 
 #[test]
