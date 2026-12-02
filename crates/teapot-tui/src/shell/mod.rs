@@ -40,6 +40,8 @@ pub mod pass_line;
 pub mod passthrough_notice;
 // bn-11e7 (M3, notes/m3-layout.md): the scope offer.
 pub mod scope_offer;
+// bn-oy72: the session offer, on the scope offer's row.
+pub mod session_offer;
 // bn-31vi: the default session for the header and the editor's selector.
 pub mod session_state;
 pub mod toasts;

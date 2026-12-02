@@ -53,7 +53,8 @@
 //! Each judged answer that is a 2xx to a `GET` with no query string, not
 //! blocked and not logged-out, is remembered as the session's last good URL
 //! (in memory; an allocation only when the URL changes): the probe URL a
-//! check uses when none is given.
+//! check uses when none is given and the session declares no probe page
+//! (`[sessions.<name>] probe`, which `sessions capture` proposes, bn-oy72).
 //!
 //! Job-listener traffic (the stage in `stage.rs`, the crawl browser's
 //! learn-only listener) is no send of `SessionSend` and has no result to
@@ -410,7 +411,8 @@ pub fn last_good_url(sessions: &Sessions, name: &SessionName) -> Option<ProbeUrl
 pub struct Probe {
     /// The session name (not `anon`).
     pub session: String,
-    /// The probe URL; `None`: the session's last good URL.
+    /// The probe URL; `None`: the session's declared probe page
+    /// (`[sessions.<name>] probe`, bn-oy72), else its last good URL.
     pub url: Option<String>,
     /// Propose a rule even when the session has a usable one.
     pub infer: bool,
@@ -470,17 +472,21 @@ fn resolve(sessions: &Sessions, probe: &Probe) -> Result<Planned, CommandError> 
         )
         .with_fix("teapot sessions list"));
     }
-    let (url_text, url_from) = match &probe.url {
-        Some(url) => (url.clone(), "url"),
-        None => (
+    // bn-oy72: the declared probe page (`sessions capture` proposes it)
+    // before the last good URL.
+    let declared = sessions.with(&name, |s| s.probe.clone()).flatten();
+    let (url_text, url_from) = match (&probe.url, declared) {
+        (Some(url), _) => (url.clone(), "url"),
+        (None, Some(declared)) => (declared, "probe"),
+        (None, None) => (
             last_good_url(sessions, &name)
                 .ok_or_else(|| {
                     CommandError::usage(
                         "probe-url-needed",
                         format!(
                             "session {name} has no probe URL: name a page only a logged-in \
-                             session may see with --url (this engine has seen no 2xx GET as \
-                             {name} to use instead)"
+                             session may see with --url (it declares no probe page, and this \
+                             engine has seen no 2xx GET as {name} to use instead)"
                         ),
                     )
                     // bn-slr6: a fix runs as printed: the map lists the

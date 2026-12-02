@@ -179,14 +179,18 @@
 //! | `login.rs` | one login at a time per session (generation counter) through the macro runner | bn-k64x |
 //! | `csrf.rs` | track tokens per session; substitute the latest; fetch the source page once | bn-1143 |
 //! | `capture.rs` | `sessions capture`: wait for the next login on the main listener | bn-17hn |
+//! | `expiry.rs` | the probe page and logged-out rule `sessions capture` proposes | bn-oy72 |
+//! | `offer.rs` | a login or bearer token no session holds, offered as a session | bn-oy72 |
 //!
 //! M4, notes/m4-layout.md.
 
 pub mod capture;
 pub mod csrf;
+pub mod expiry;
 pub mod history_refresh;
 pub mod logged_out;
 pub mod login;
+pub mod offer;
 mod registry;
 pub mod sender;
 pub mod stage;

@@ -95,6 +95,8 @@ mod scripts_check;
 mod scripts_new;
 mod scripts_trust;
 mod session_flag;
+mod session_offer;
+mod session_origin;
 mod sessions;
 mod sessions_capture;
 mod sessions_check;

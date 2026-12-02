@@ -50,12 +50,14 @@ With no rule, or with --infer, the two answers are diffed and a rule is PROPOSED
 (a 401, a redirect's location, or a sign-in phrase, never a value that looks
 generated) with why; --save writes it to config.toml, nothing else does.
 
-The probe URL is --url, else the last page the session fetched with a 2xx GET
-while this engine runs. A state report is exit 0 whatever the state: read
-`state`. Exit 1 for an unknown session or no probe URL, exit 4 when scope, the
-pass or a stop refuses the probe. No cookie or header value is printed.
+The probe URL is --url, else the session's probe page
+(`[sessions.<name>] probe`, which `sessions capture` proposes), else the last
+page the session fetched with a 2xx GET while this engine runs. A state report
+is exit 0 whatever the state: read `state`.
 
-Needs a running engine; recorded in the audit log.
+Exit 1 for an unknown session or no probe URL, exit 4 when scope, the pass or a
+stop refuses the probe. No cookie or header value is printed. Needs a running
+engine; recorded in the audit log.
 
 Examples:
   # Is alice still logged in?

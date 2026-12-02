@@ -139,6 +139,8 @@ pub struct App {
     pub(crate) waits: crate::overlays::result::waiting::Waits,
     // bn-zt85: the CLI's text output for the `:` line's results.
     result_text: Option<crate::overlays::result::TextRenderer>,
+    // bn-oy72: the session offer (an in-scope login or token no session holds).
+    pub(crate) session_offer: crate::shell::session_offer::SessionOfferHandle,
 }
 
 impl App {
@@ -220,6 +222,8 @@ impl App {
             websocket_editor: crate::overlays::websocket_intercept::Handle::default(),
             waits: crate::overlays::result::waiting::Waits::default(),
             result_text: None,
+            // bn-oy72.
+            session_offer: crate::shell::session_offer::SessionOfferHandle::default(),
         }
     }
 
@@ -651,6 +655,8 @@ impl App {
                 batch.push(crate::views::flows::websocket::on_tick(self, dt));
                 // bn-f6h6: the answers of commands that waited.
                 batch.push(crate::overlays::result::waiting::on_tick(self));
+                // bn-oy72: read the session offers on attach and now and then.
+                batch.push(crate::shell::session_offer::on_tick(self, dt));
 
                 return Cmd::Batch(batch);
             }
@@ -780,10 +786,15 @@ impl Model for App {
         let mut areas = crate::shell::Areas::of(surface.area(), self.shell.pass().has_row());
         // bn-11e7: the scope offer has its own row, the last of the body, so
         // the status line and the noise count stay readable.
-        let offer_row = (self.offer.current().is_some() && areas.body.height > 3).then(|| {
-            areas.body.height -= 1;
-            Rect::new(areas.body.x, areas.body.bottom(), areas.body.width, 1)
-        });
+        // bn-oy72: the session offer shares the row; the scope offer wins.
+        let session_offer =
+            self.offer.current().is_none() && self.session_offer.current().is_some();
+        let offer_row = ((self.offer.current().is_some() || session_offer)
+            && areas.body.height > 3)
+            .then(|| {
+                areas.body.height -= 1;
+                Rect::new(areas.body.x, areas.body.bottom(), areas.body.width, 1)
+            });
         // bn-3ax5: the docked tour takes the bottom rows of the view; it
         // takes no keys.
         let tour_dock = crate::overlays::tour::dock_area(&self.tour, &mut areas.body);
@@ -802,7 +813,11 @@ impl Model for App {
         // bn-2dne: "N hidden (noise)" and its key, right of the status line.
         crate::views::flows::noise::draw(self, surface, areas.status);
         if let Some(row) = offer_row {
-            crate::shell::scope_offer::draw(&self.offer, surface, row);
+            if session_offer {
+                crate::shell::session_offer::draw(&self.session_offer, surface, row);
+            } else {
+                crate::shell::scope_offer::draw(&self.offer, surface, row);
+            }
         }
 
         // bn-13v: the filter line (the open bar draws itself as an overlay).

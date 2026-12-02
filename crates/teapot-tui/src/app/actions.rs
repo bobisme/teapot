@@ -683,7 +683,7 @@ pub const ACTIONS: &[ActionDef] = &[
     )
     .keys(&[(FLOWS, "X")])
     .hint("dismiss offer")
-    .help("Dismiss the scope offer for its host (S opens it)"),
+    .help("Dismiss the offer on the status row: scope (S opens it) or session (c saves it)"),
     ActionDef::ui(
         crate::shell::scope_offer::REFRESHED,
         crate::shell::scope_offer::refreshed,
@@ -1416,6 +1416,21 @@ pub const ACTIONS: &[ActionDef] = &[
         .keys(&[(FLOWS, "Enter")])
         .hint("edit paused")
         .help("Open the selected WebSocket message or edit the paused HTTP flow"),
+    // bn-oy72: the session offer (save it with `c`, dismiss it with `X`).
+    // Last, so a narrow footer drops it first.
+    ActionDef::ui(
+        crate::shell::session_offer::ACCEPT,
+        crate::shell::session_offer::accept,
+    )
+    .keys(&[(FLOWS, "c")])
+    .hint("save session")
+    .help("Open the command that saves the offered login or token as a session (sessions capture)"),
+    ActionDef::ui(
+        crate::shell::session_offer::REFRESHED,
+        crate::shell::session_offer::refreshed,
+    )
+    .hint("offer")
+    .help("Take in the session offers a worker read"),
 ];
 
 /// Registry commands the table names before their bone has merged.

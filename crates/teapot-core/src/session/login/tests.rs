@@ -494,6 +494,41 @@ fn deep_and_wide_json_responses_are_searched_within_their_bounds() {
     assert_eq!(case.run(), None, "past the node budget");
 }
 
+#[test]
+fn a_bearer_header_is_found_by_scheme_and_shape_and_named_by_fingerprint() {
+    let with = |value: &str| {
+        let mut h = Headers::new();
+        h.push(b"Authorization".to_vec(), value.as_bytes().to_vec());
+        h
+    };
+    let h = with("Bearer eyJhbGciOi.abc-def_123");
+    assert_eq!(bearer_token(&h), Some(&b"eyJhbGciOi.abc-def_123"[..]));
+    let h = with("bearer   testbed-bearer-alice-1  ");
+    assert_eq!(bearer_token(&h), Some(&b"testbed-bearer-alice-1"[..]));
+    for refused in [
+        "Basic YWxpY2U6cGFzcw==",
+        "Bearer",
+        "Bearer ",
+        "Bearer short",
+        "Bearer undefined",
+        "Bearer two words-here",
+        "Bearertoken-without-space",
+        "Bearer tok\u{7f}en-123456",
+    ] {
+        assert_eq!(bearer_token(&with(refused)), None, "{refused}");
+    }
+    let long = format!("Bearer {}", "a".repeat(MAX_BEARER_TOKEN + 1));
+    assert_eq!(bearer_token(&with(&long)), None);
+    assert_eq!(bearer_token(&Headers::new()), None);
+
+    // Short, stable, hex, and not the token.
+    let print = fingerprint(b"testbed-bearer-alice-1");
+    assert_eq!(print.len(), FINGERPRINT_LEN);
+    assert!(print.bytes().all(|b| b.is_ascii_hexdigit()), "{print}");
+    assert_eq!(print, fingerprint(b"testbed-bearer-alice-1"));
+    assert_ne!(print, fingerprint(b"testbed-bearer-alice-2"));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 

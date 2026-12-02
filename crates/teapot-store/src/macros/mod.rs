@@ -50,7 +50,10 @@ use std::io::{self, Read as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
-pub use literal::{MIN_SECRET_LEN, SecretValue, contains_secret, find_literal, sanitize};
+pub use literal::{
+    MIN_SECRET_LEN, SecretValue, contains_secret, decoded_forms, disclosure_safe, find_literal,
+    forms_hold, literal_forms, literal_holds, overlaps, sanitize,
+};
 pub use teapot_core::macros::{DIGEST_PREFIX, MAX_FILE_BYTES, check_name};
 use teapot_core::macros::{Macro, Problem, Site, Verified};
 use time::OffsetDateTime;
@@ -472,7 +475,8 @@ impl MacroDir {
     /// checked as a load would check it (a literal that is left is refused
     /// with [`MacroError::LiteralSecret`]); `[verified]` is dropped when it
     /// does not match the macro written; and the text is refused if any of
-    /// `secrets` is still in it. Creates the directory (0700) when missing.
+    /// `secrets` is still in it, or in what the macro sends
+    /// ([`literal_holds`]: a short one as a whole word). Creates the directory (0700) when missing.
     ///
     /// Returns the macro as written.
     ///
@@ -495,7 +499,9 @@ impl MacroDir {
             clean.verified = None;
         }
         let text = to_file_text(&clean)?;
-        if contains_secret(text.as_bytes(), secrets) {
+        let values: Vec<&[u8]> = secrets.iter().map(|s| s.value.as_slice()).collect();
+        // bn-oy72: a short value too, as a whole word of what is sent.
+        if contains_secret(text.as_bytes(), secrets) || literal_holds(&clean, &values) {
             return Err(MacroError::LiteralSecret {
                 path,
                 site: Site {

@@ -39,6 +39,8 @@ mod request_editor;
 mod scope;
 mod scope_offer;
 mod scripts_view;
+// bn-oy72: the session offer.
+mod session_offer;
 mod sessions_view;
 mod shell;
 mod sitemap_view;

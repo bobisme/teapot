@@ -187,23 +187,77 @@ fn write_file(path: &Path, hide: bool) -> Result<(), String> {
 }
 
 /// Writes `value` to `path` atomically, mode 0600 (shared with the scope
-/// offer's file, bn-11e7).
+/// offer's file, bn-11e7, and the session offer's, bn-oy72).
+///
+/// The new text goes to a temporary file beside `path` with a name no one
+/// can guess, made with `create_new` and `O_NOFOLLOW`: a file, symlink or
+/// hard link already at any name is never opened, so a planted link cannot
+/// make this write to another file. It is written, synced, renamed over
+/// `path`, and the directory is synced. On an error the temporary file
+/// made here, and only that one, is removed.
 pub(crate) fn write_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let text = value.to_string();
-    let tmp = path.with_extension("json.tmp");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    file.write_all(text.as_bytes())
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{}: not a file name", path.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let nofollow = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
+    let mut made = None;
+    for _ in 0..8 {
+        let tmp = dir.join(format!(".{name}.{:016x}.tmp", unguessable()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nofollow)
+            .open(&tmp)
+        {
+            Ok(file) => {
+                made = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        }
+    }
+    let Some((tmp, mut file)) = made else {
+        return Err(format!("{}: no free temporary name", dir.display()));
+    };
+    let written = file
+        .write_all(value.to_string().as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", tmp.display()))
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display())));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+/// 64 bits no other process can predict: the standard library's random
+/// hash keys, mixed with the process, a counter and the time.
+fn unguessable() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u64(NEXT.fetch_add(1, Ordering::Relaxed));
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    h.finish()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -474,6 +528,46 @@ pub fn draw(app: &App, surface: &mut Surface<'_, '_>, area: crate::render_backen
 
 #[cfg(test)]
 mod tests {
+    // bn-oy72 review: a link planted at the old temporary name, or at any
+    // name, is never written through.
+    #[test]
+    fn a_link_planted_beside_the_file_is_never_written_through() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sentinel = dir.path().join("victim");
+        std::fs::write(&sentinel, "keep me").expect("sentinel");
+        let path = dir.path().join("tui-session-offer.json");
+        let old_tmp = dir.path().join("tui-session-offer.json.tmp");
+        std::os::unix::fs::symlink(&sentinel, &old_tmp).expect("symlink");
+        super::write_json(&path, &serde_json::json!({"dismissed": ["a"]})).expect("written");
+        assert_eq!(std::fs::read_to_string(&sentinel).expect("read"), "keep me");
+        std::fs::remove_file(&old_tmp).expect("unlink");
+        std::fs::hard_link(&sentinel, &old_tmp).expect("hard link");
+        super::write_json(&path, &serde_json::json!({"dismissed": ["b"]})).expect("written");
+        assert_eq!(std::fs::read_to_string(&sentinel).expect("read"), "keep me");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            r#"{"dismissed":["b"]}"#
+        );
+        // Nothing of ours is left beside it.
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "tui-session-offer.json",
+                "tui-session-offer.json.tmp",
+                "victim"
+            ]
+        );
+        // A temporary file made with `create_new` is a new file: mode 0600.
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
     use super::*;
 
     #[test]

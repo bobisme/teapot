@@ -236,7 +236,7 @@ expression: pretty(schema)
         "description": "A secret the capture stored, by name.",
         "properties": {
           "field": {
-            "description": "The field or header name it is sent as.",
+            "description": "The field or header name it is sent as; `a field` when the name\noverlaps a value the capture saw (bn-oy72).",
             "type": "string"
           },
           "location": {
@@ -283,11 +283,11 @@ expression: pretty(schema)
             "type": "integer"
           },
           "method": {
-            "description": "The method.",
+            "description": "The method; `other` when it is not a standard method or overlaps a\nvalue the capture saw (bn-oy72).",
             "type": "string"
           },
           "path": {
-            "description": "The path as an endpoint shape (`/app/login`, `/item/{id}`): no\nquery, no values.",
+            "description": "The path as an endpoint shape (`/app/login`, `/item/{id}`): no\nquery, no values; a sentence saying it is not shown when it overlaps\na value the capture saw (bn-oy72).",
             "type": "string"
           },
           "state_changing": {
@@ -344,7 +344,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "name": {
-            "description": "The parameter's name.",
+            "description": "The parameter's name; `a field` when the name overlaps a value the\ncapture saw (bn-oy72).",
             "type": "string"
           },
           "size": {
@@ -384,7 +384,7 @@ expression: pretty(schema)
             "type": "array"
           },
           "file": {
-            "description": "The login macro's file.",
+            "description": "The login macro's file; empty for a header session.",
             "type": "string"
           },
           "flags": {
@@ -414,8 +414,24 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "logged_out": {
+            "default": null,
+            "description": "bn-oy72: the session's logged-out rule after the capture (the one it\nhad, or the one proposed); null when it has none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "logged_out_from": {
+            "default": null,
+            "description": "Where `logged_out` came from when this capture set it:\n`anon-answer` (the probe page's answers with and without the\nsession compared), `login-page` (a 401, or a redirect to the login\npage), `status-401`; null when the session kept its own rule or has\nnone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "login": {
-            "description": "The login macro's name.",
+            "description": "The login macro's name; empty for a header session (bn-oy72: the\nflow sends a bearer token and is no login, so there is no macro).",
             "type": "string"
           },
           "login_identity": {
@@ -448,6 +464,22 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "probe": {
+            "default": null,
+            "description": "bn-oy72: the page `sessions check` asks when given no `--url` (the\none the session had, or the one chosen); null when none was found.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probe_from": {
+            "default": null,
+            "description": "Where `probe` came from when this capture set it: `login-redirect`\n(the login's redirect target) or `first-authenticated-get` (the\nfirst later GET that sent the session's cookie or token and was\nanswered 2xx); null when the session kept its own or none was found.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "recognised": {
             "description": "Why the flow is a login: `password-field`, `user-and-password`,\n`session-cookie`, `bearer-token`.",
             "items": {
@@ -460,7 +492,7 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "replays": {
-            "description": "`likely`, or `unlikely` when `gaps` is not empty.",
+            "description": "`likely`, or `unlikely` when `gaps` is not empty; `no-login` for a\nheader session.",
             "type": "string"
           },
           "saved": {

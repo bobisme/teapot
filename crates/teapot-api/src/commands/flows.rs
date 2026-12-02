@@ -887,8 +887,8 @@ pub struct FlowsTailArgs {
 pub const MAX_CHANGE_BATCH: usize = 256;
 
 /// One streamed item of `flows tail`. The tag is `item` (`flow`, `gap`,
-/// `lead`, or with `--intercept` also `intercept`), not `type`, because a flow row has a
-/// `type` column.
+/// `lead`, `advice`, or with `--intercept` also `intercept`), not `type`, because a flow
+/// row has a `type` column.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "item", rename_all = "kebab-case")]
 pub enum TailItem {
@@ -906,6 +906,12 @@ pub enum TailItem {
     /// the one field, for a reader that holds the row; `flows tail` prints
     /// nothing for it in text.
     Lead(TailLead),
+    /// bn-oy72: advice about a flow just sent, as a command's advice entry
+    /// (`level`, `type`, `message`, `command`). Today only
+    /// `session-offer`: an in-scope login or bearer token no session holds,
+    /// with the command that saves it; each once per tail. Text prints it
+    /// as an advice line.
+    Advice(crate::registry::Advice),
     /// The subscriber is registered; snapshot pages may now begin.
     Ready { watermark: u64 },
     /// A committed change; re-read the flow to obtain its current row.

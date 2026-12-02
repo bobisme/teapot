@@ -84,7 +84,13 @@ existing session whose origins do not cover the login is refused rather than
 widened. An existing session or macro is refused unless --replace.
 
 When the login needs a value nothing explains, the capture still succeeds and
-says the macro will probably not replay, with the step and field.
+says the macro will probably not replay, with the step and field. A flow that is
+no login but sends `Authorization: Bearer <token>` becomes a header session:
+that header, no login macro.
+
+A session with no logged-out rule gets one proposed, and one with no probe page
+gets the login's redirect target or the first authenticated 2xx GET after it, so
+`sessions check NAME` works with no --url; the output says which was chosen.
 
 Examples:
   # See what a stored login flow would give, storing nothing

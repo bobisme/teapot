@@ -711,6 +711,50 @@ pub enum SessionError {
         /// What is wrong.
         why: &'static str,
     },
+    /// bn-oy72: a probe URL is not one `sessions check` can send.
+    #[error("probe URL {url:?} is not valid: {why}")]
+    BadProbe {
+        /// The URL, cut to 64 characters.
+        url: String,
+        /// What is wrong.
+        why: &'static str,
+    },
+}
+
+/// Longest probe URL ([`Session::probe`]), in bytes.
+pub const MAX_PROBE_LEN: usize = 2048;
+
+/// bn-oy72: checks a probe URL ([`Session::probe`]).
+///
+/// It is `http://` or `https://`, has a host and is at most [`MAX_PROBE_LEN`] bytes of visible ASCII,
+/// no query and no fragment (a query can carry a value, and the probe is
+/// declared in `config.toml`, which holds none).
+///
+/// # Errors
+///
+/// [`SessionError::BadProbe`] with what is wrong.
+pub fn check_probe(url: &str) -> Result<(), SessionError> {
+    let bad = |why| SessionError::BadProbe { url: cut(url), why };
+    if url.len() > MAX_PROBE_LEN {
+        return Err(bad("it is too long"));
+    }
+    if !url.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(bad("it holds a space, a control character or non-ASCII"));
+    }
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return Err(bad("it must start with http:// or https://"));
+    };
+    if url.contains(['?', '#']) {
+        return Err(bad("it must have no query and no fragment"));
+    }
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.is_empty() || host.contains('@') {
+        return Err(bad("it must name a host and no user"));
+    }
+    Ok(())
 }
 
 fn cut(name: &str) -> String {
@@ -1144,8 +1188,8 @@ impl SessionState {
 /// A named identity (plan 9.3).
 ///
 /// The live fields (`jar`, `headers` values, `origins`, `csrf`, `state`,
-/// `login_generation`, times) are kept in `project.db`; `login` and
-/// `logged_out` are declared in config.toml and filled in by the caller
+/// `login_generation`, times) are kept in `project.db`; `login`,
+/// `logged_out` and `probe` are declared in config.toml and filled in by the caller
 /// that loads both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -1159,6 +1203,10 @@ pub struct Session {
     pub login: Option<MacroName>,
     /// The logged-out rule (declared).
     pub logged_out: Option<LoggedOutRule>,
+    /// bn-oy72: the page `sessions check` probes when given no URL
+    /// (declared; `sessions capture` proposes it): an `http` or `https` URL
+    /// with no query, checked by `teapot_store::config::sessions`.
+    pub probe: Option<String>,
     /// CSRF tokens.
     pub csrf: CsrfState,
     /// Active or paused.
@@ -1185,6 +1233,7 @@ impl Session {
             origins: Vec::new(),
             login: None,
             logged_out: None,
+            probe: None,
             csrf: CsrfState::new(),
             state: SessionState::Active,
             login_generation: 0,

@@ -408,6 +408,16 @@ impl ItemSink for PrintItems<'_> {
         {
             return Ok(());
         }
+        // bn-oy72: an `advice` item (a session offer) prints as an advice
+        // line, and is no first record for the header.
+        if self.style.format != Format::Json
+            && let Some(line) = text::advice_item(&item, self.style)
+        {
+            return self
+                .out
+                .write_all(line.as_bytes())
+                .map_err(|_| StreamClosed);
+        }
         if !self.started {
             self.started = true;
             if self.style.format != Format::Json

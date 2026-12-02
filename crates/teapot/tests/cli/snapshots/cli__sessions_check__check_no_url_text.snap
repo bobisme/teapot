@@ -2,5 +2,5 @@
 source: crates/teapot/tests/cli/sessions_check.rs
 expression: w.steady(&no_url)
 ---
-Error: session alice has no probe URL: name a page only a logged-in session may see with --url (this engine has seen no 2xx GET as alice to use instead) (probe-url-needed)
+Error: session alice has no probe URL: name a page only a logged-in session may see with --url (it declares no probe page, and this engine has seen no 2xx GET as alice to use instead) (probe-url-needed)
 Fix: teapot sitemap show --project <root>/p

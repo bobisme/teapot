@@ -10,6 +10,7 @@
 //! [sessions.alice]
 //! login = "login-alice"            # a macro under .teapot/macros/
 //! logged-out = "status:401 or res.header:location=*/login*"
+//! probe = "https://app.example.test/account"  # the page `sessions check` asks
 //! headers = ["Authorization", "X-Api-Key"]   # names only; values in project.db
 //! ```
 //!
@@ -41,7 +42,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use teapot_core::session::{
     LoggedOutRule, MAX_EXTRA_HEADERS, MAX_SESSIONS, MacroName, Session, SessionError, SessionName,
-    check_header_name,
+    check_header_name, check_probe,
 };
 
 use super::Applies::AtStart;
@@ -57,6 +58,9 @@ pub struct Declared {
     /// The logged-out rule, in the filter language.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logged_out: Option<String>,
+    /// bn-oy72: the page `sessions check` probes when given no URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<String>,
     /// Names of the extra headers the session sends (values in project.db).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<String>,
@@ -69,6 +73,8 @@ pub struct Resolved {
     pub login: Option<MacroName>,
     /// The logged-out rule.
     pub logged_out: Option<LoggedOutRule>,
+    /// The probe URL (bn-oy72).
+    pub probe: Option<String>,
     /// Extra header names.
     pub headers: Vec<String>,
 }
@@ -87,6 +93,9 @@ impl Declared {
             .as_deref()
             .map(LoggedOutRule::new)
             .transpose()?;
+        if let Some(probe) = &self.probe {
+            check_probe(probe)?;
+        }
         if self.headers.len() > MAX_EXTRA_HEADERS {
             return Err(SessionError::TooMany {
                 what: "extra header names per session",
@@ -108,6 +117,7 @@ impl Declared {
         Ok(Resolved {
             login,
             logged_out,
+            probe: self.probe.clone(),
             headers: self.headers.clone(),
         })
     }
@@ -152,6 +162,13 @@ impl Section for Sessions {
             None,
             AtStart,
             "A filter expression over the response that means the session is logged out",
+        ),
+        KeyInfo::new(
+            "sessions.<name>.probe",
+            "string",
+            None,
+            AtStart,
+            "The page `sessions check` asks when given no --url (an http or https URL, no query); `sessions capture` proposes it",
         ),
         KeyInfo::new(
             "sessions.<name>.headers",
@@ -209,7 +226,7 @@ impl Sessions {
         self.named.get(name.as_str())
     }
 
-    /// Fills the declared fields of `session` (login, logged-out rule) from
+    /// Fills the declared fields of `session` (login, logged-out rule, probe) from
     /// its `[sessions.<name>]` table, or clears them when there is none.
     /// Returns the declared extra header names.
     ///
@@ -224,6 +241,7 @@ impl Sessions {
             .unwrap_or_default();
         session.login = resolved.login;
         session.logged_out = resolved.logged_out;
+        session.probe = resolved.probe;
         Ok(resolved.headers)
     }
 
@@ -234,6 +252,7 @@ impl Sessions {
         let declared = Declared {
             login: session.login.as_ref().map(|m| m.as_str().to_owned()),
             logged_out: session.logged_out.as_ref().map(|r| r.as_str().to_owned()),
+            probe: session.probe.clone(),
             headers: session
                 .headers()
                 .iter()

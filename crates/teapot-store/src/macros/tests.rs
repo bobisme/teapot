@@ -652,3 +652,106 @@ proptest! {
         }
     }
 }
+
+/// bn-oy72: what a macro would store or send is read with each reference
+/// as a boundary, raw and decoded up to three times, `+` as a space too. A
+/// short value is a hit only as a whole word; one with a byte that is not
+/// a letter or digit is always a hit; a long one is a hit anywhere.
+#[test]
+fn literal_holds_reads_every_literal_byte_a_macro_sends() {
+    let one = |url: &str, header: &str, body: &str| {
+        Macro::new(
+            "m",
+            vec![Step {
+                state_changing: true,
+                compute: None,
+                request: StepRequest {
+                    http_version: None,
+                    method: "POST".into(),
+                    url: Template::parse(url).expect("url"),
+                    headers: vec![HeaderLine(
+                        "X-Note".into(),
+                        Template::parse(header).expect("header"),
+                    )],
+                    body: Some(Body::Text(Template::parse(body).expect("body"))),
+                },
+                extract: vec![],
+                substitute: vec![],
+            }],
+        )
+    };
+    let hit = |mac: &Macro, v: &str| literal_holds(mac, &[v.as_bytes()]);
+    for (url, header, body) in [
+        ("https://a.test/login/Zq", "x", "a=b"),
+        ("https://a.test/login/%2FZq", "x", "a=b"),
+        ("https://a.test/login/x%252FZq", "x", "a=b"),
+        ("https://a.test/login?n=a+Zq", "x", "a=b"),
+        ("https://a.test/login", "note Zq", "a=b"),
+        (
+            "https://a.test/login",
+            "x",
+            "password={{secret:s.pw}}&note=Zq",
+        ),
+        (
+            "https://a.test/login",
+            "x",
+            r#"{"pw":"{{secret:s.pw}}","note":"Zq"}"#,
+        ),
+        ("https://a.test/login", "x", "a={{secret:s.pw}}Zq"),
+    ] {
+        assert!(hit(&one(url, header, body), "Zq"), "{url} {header} {body}");
+    }
+    for (url, header, body) in [
+        ("https://a.test/login/Zqx", "x", "a=b"),
+        ("https://a.test/xZq/en", "x", "password={{secret:s.pw}}"),
+        ("https://a.test/login", "{{secret:s.Zq}}", "a=b"),
+    ] {
+        assert!(!hit(&one(url, header, body), "Zq"), "{url} {header} {body}");
+    }
+    // A literal `{{` is read as sent, not as `{{open}}`.
+    let braces = one("https://a.test/login/a{{open}}b", "x", "a=b");
+    assert!(hit(&braces, "a{{b"));
+    // Long: anywhere, raw or decoded.
+    let long = one("https://a.test/p/xs3cret%2Dpwy", "x", "a=b");
+    assert!(hit(&long, "s3cret-pw"));
+    // A short value that holds a separator cannot be told apart.
+    assert!(hit(&one("https://a.test/", "x", "a=b"), "a-"));
+    assert!(!literal_holds(&one("https://a.test/", "x", "a=b"), &[b""]));
+}
+
+/// bn-oy72: the disclosure gate reads every decoded form, whole and by
+/// piece, both ways.
+#[test]
+fn disclosure_safe_reads_every_form_and_piece_both_ways() {
+    use super::disclosure_safe;
+    let secrets: [&[u8]; 2] = [b"hunter2", b"testbed-bearer-alice-1"];
+    for clean in [
+        "/app/account",
+        "GET",
+        "POST",
+        "https://app.example.com",
+        "flow-4",
+    ] {
+        assert!(disclosure_safe(clean.as_bytes(), &secrets), "{clean}");
+    }
+    for leak in [
+        "/account/hunter2",
+        "/account/%68unter2",
+        "/account/%2568unter2",
+        "/account/%252568unter2",
+        "/account/x%252F%2568unter2",
+        "/a?x=hunter2&y=1",
+        "hunter2",
+        "hunter2x",
+        // The other way: a piece a secret holds.
+        "/app/api/bearer/me",
+        "alice",
+        "unter",
+        "/x;bearer",
+        "/x,alice",
+    ] {
+        assert!(!disclosure_safe(leak.as_bytes(), &secrets), "{leak}");
+    }
+    // A piece with no letter or digit discloses nothing.
+    assert!(disclosure_safe(b"/-/", &[b"a-b-c-d".as_slice()]));
+}

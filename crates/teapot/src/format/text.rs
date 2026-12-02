@@ -143,6 +143,19 @@ pub fn item(value: &Value, style: &Style) -> String {
     line
 }
 
+/// bn-oy72: an `advice` item of a stream (`flows tail`) as the advice line
+/// a command's result ends with; `None` for any other item.
+#[must_use]
+pub fn advice_item(value: &Value, style: &Style) -> Option<String> {
+    if value.get("item").and_then(Value::as_str) != Some("advice") {
+        return None;
+    }
+    let advice: Advice = serde_json::from_value(value.clone()).ok()?;
+    let mut out = String::new();
+    advice_line(&mut out, &advice, style);
+    Some(out)
+}
+
 /// bn-20av: the header row a stream of records starts with: the columns of
 /// its first record, unpadded as [`item`] prints the records. `None` for an
 /// item that is not a record, or with `--no-header`.

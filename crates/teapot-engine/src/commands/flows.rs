@@ -110,6 +110,7 @@ use crate::capture::bus::{
 };
 use crate::engine::EngineCtx;
 use crate::intercept::queue::InterceptQueue;
+use crate::sessions::offer;
 
 /// Most finished flows `tail --since` sends from the store before the live
 /// ones.
@@ -549,9 +550,9 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
     mark_leads(&reader, &mut rows)?;
     mark_graphql(&reader, &mut rows);
     let first = rows.first().map(|r| r.id);
-    let noise = noise_advice(args, &rows);
+    let advised = rows_advice(&reader, args, &rows);
     let mut reply = Reply::new(FlowsListed::Rows(rows));
-    for advice in noise.into_iter().chain(switched_advice(ctx)) {
+    for advice in advised.into_iter().chain(switched_advice(ctx)) {
         reply = reply.advise(advice);
     }
     if let Some(stop) = page.scan.stopped {
@@ -608,6 +609,38 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
 fn switched_advice(ctx: &impl ProjectCtx) -> Vec<Advice> {
     ctx.passthrough()
         .map_or_else(Vec::new, |p| p.advice(&[crate::passthrough::SWITCHED_CODE]))
+}
+
+/// The advice a page of rows raises: hidden noise, then (bn-oy72) an
+/// in-scope login or bearer token no session holds.
+fn rows_advice(reader: &FlowReader, args: &FlowsListArgs, rows: &[FlowRow]) -> Vec<Advice> {
+    noise_advice(args, rows)
+        .into_iter()
+        .chain(session_offers(reader, rows))
+        .collect()
+}
+
+/// bn-oy72: the session offers (`crate::sessions::offer`) among the
+/// in-scope rows of a page, newest subject first as the page orders them,
+/// at most `offer::MAX_OFFERS`.
+fn session_offers(reader: &FlowReader, rows: &[FlowRow]) -> Vec<Advice> {
+    let mut scanner = offer::Scanner::new();
+    let mut out = Vec::new();
+    for row in rows
+        .iter()
+        .filter(|r| r.in_scope == Some(true))
+        .take(offer::MAX_ROWS)
+    {
+        if out.len() >= offer::MAX_OFFERS {
+            break;
+        }
+        if let Ok(Some(flow)) = reader.get(FlowId(row.id))
+            && let Some(found) = scanner.check(reader, &flow)
+        {
+            out.push(found.advice());
+        }
+    }
+    out
 }
 
 fn list_ids(
@@ -2169,6 +2202,9 @@ struct Tail<'a> {
     gaps: u64,
     last: Option<u64>,
     max: Option<u64>,
+    /// bn-oy72: session offers, for a tail a person or agent reads (not the
+    /// TUI's own change feed).
+    offers: Option<offer::Scanner>,
 }
 
 /// Where `tail` sends its items: the registry's [`Items`], or a test's.
@@ -2217,6 +2253,7 @@ impl<'a> Tail<'a> {
             gaps: 0,
             last: None,
             max,
+            offers: None,
         }
     }
 
@@ -2280,7 +2317,17 @@ impl<'a> Tail<'a> {
         let Some(r) = self.matching_row(id)? else {
             return Ok(Sent::Ok);
         };
+        let in_scope = r.in_scope == Some(true);
         if !items.put(&TailItem::Flow(Box::new(r))) {
+            return Ok(Sent::Gone);
+        }
+        // bn-oy72: after the row, the offer it raises, once per subject.
+        if in_scope
+            && let Some(scanner) = self.offers.as_mut()
+            && let Ok(Some(flow)) = self.reader.get(id)
+            && let Some(found) = scanner.check(&self.reader, &flow)
+            && !items.put(&TailItem::Advice(found.advice()))
+        {
             return Ok(Sent::Gone);
         }
         self.remember(id.0);
@@ -2621,6 +2668,9 @@ pub(crate) async fn run_tail<S: TailSource>(
     mut items: impl TailOut,
 ) -> Result<Reply<TailEnd>, CommandError> {
     let mut tail = Tail::new(reader, &args.filter, filter, args.max);
+    if !args.watch_changes {
+        tail.offers = Some(offer::Scanner::new());
+    }
     if let Some(since) = since {
         match tail.catch_up(
             since.saturating_add(1),

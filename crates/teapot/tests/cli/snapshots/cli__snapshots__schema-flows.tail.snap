@@ -177,6 +177,56 @@ expression: pretty(schema)
   },
   "item": {
     "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
       "FlowProtocol": {
         "enum": [
           "h1",
@@ -497,7 +547,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "TailItem": {
-        "description": "One streamed item of `flows tail`. The tag is `item` (`flow`, `gap`,\n`lead`, or with `--intercept` also `intercept`), not `type`, because a flow row has a\n`type` column.",
+        "description": "One streamed item of `flows tail`. The tag is `item` (`flow`, `gap`,\n`lead`, `advice`, or with `--intercept` also `intercept`), not `type`, because a flow\nrow has a `type` column.",
         "oneOf": [
           {
             "$ref": "#/$defs/FlowRow",
@@ -547,6 +597,20 @@ expression: pretty(schema)
             "properties": {
               "item": {
                 "const": "lead",
+                "type": "string"
+              }
+            },
+            "required": [
+              "item"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/$defs/Advice",
+            "description": "bn-oy72: advice about a flow just sent, as a command's advice entry\n(`level`, `type`, `message`, `command`). Today only\n`session-offer`: an in-scope login or bearer token no session holds,\nwith the command that saves it; each once per tail. Text prints it\nas an advice line.",
+            "properties": {
+              "item": {
+                "const": "advice",
                 "type": "string"
               }
             },

@@ -60,6 +60,13 @@
 //! first value once), parameters cut by a bound, a refused or missing
 //! response. They are reported, never used to drop the login.
 //!
+//! # A bearer token on a request
+//!
+//! bn-oy72: [`bearer_token`] finds the token a request sends in
+//! `Authorization: Bearer <token>`, so a token an app already holds (no
+//! login seen) can be offered as a header session. It is shown only as its
+//! [`fingerprint`].
+//!
 //! # No values
 //!
 //! [`Login`] names fields by location, name and occurrence and never holds
@@ -358,6 +365,59 @@ pub fn recognise(request: &Input<'_>, response: Option<&Answer<'_>>) -> Option<L
         bearer,
         flags,
     })
+}
+
+/// Longest bearer token [`bearer_token`] accepts, in bytes.
+pub const MAX_BEARER_TOKEN: usize = 8192;
+
+/// Shortest bearer token [`bearer_token`] accepts, in bytes.
+pub const MIN_BEARER_TOKEN: usize = 8;
+
+/// Hex digits in a token [`fingerprint`].
+pub const FINGERPRINT_LEN: usize = 8;
+
+/// bn-oy72: the token of a request's first `Authorization: Bearer` header.
+///
+/// The scheme is compared without case. The token is at least
+/// [`MIN_BEARER_TOKEN`] and at most [`MAX_BEARER_TOKEN`] bytes of visible
+/// ASCII with no space, and not a placeholder a page sends before it has
+/// a token (`null`, `undefined`). `None` otherwise. The token is a
+/// credential: show it only as its [`fingerprint`].
+#[must_use]
+pub fn bearer_token(headers: &Headers) -> Option<&[u8]> {
+    bearer_value(headers.get(b"authorization")?)
+}
+
+/// The token of one `Authorization` value `Bearer <token>`, as
+/// [`bearer_token`] reads it.
+#[must_use]
+pub fn bearer_value(value: &[u8]) -> Option<&[u8]> {
+    let value = value.trim_ascii();
+    let (scheme, rest) = value.split_at_checked(6)?;
+    if !scheme.eq_ignore_ascii_case(b"bearer") || rest.first().is_none_or(|b| *b != b' ') {
+        return None;
+    }
+    let token = rest.trim_ascii();
+    let placeholder = [&b"undefined"[..], b"null", b"nullnull", b"[object Object]"]
+        .iter()
+        .any(|p| token.eq_ignore_ascii_case(p));
+    let shaped = (MIN_BEARER_TOKEN..=MAX_BEARER_TOKEN).contains(&token.len())
+        && token.iter().all(u8::is_ascii_graphic);
+    (shaped && !placeholder).then_some(token)
+}
+
+/// bn-oy72: a short, stable name for a credential value that does not
+/// reveal it: the first [`FINGERPRINT_LEN`] hex digits of its SHA-256.
+#[must_use]
+pub fn fingerprint(value: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(value);
+    let mut out = String::with_capacity(FINGERPRINT_LEN);
+    for byte in digest.iter().take(FINGERPRINT_LEN / 2) {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// A cookie name that looks like a session's.

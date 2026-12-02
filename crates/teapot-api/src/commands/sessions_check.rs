@@ -9,10 +9,12 @@
 //! and PROPOSES a rule (printed with why); `--save` writes the proposal to
 //! `[sessions.<name>] logged-out`, nothing else does.
 //!
-//! The probe URL is `--url`, else the last URL the session fetched with a
-//! `GET` that answered 2xx, was not blocked and not logged-out, and had no
-//! query string (remembered by a running engine, not stored); with neither
-//! the command is refused with the fix.
+//! The probe URL is `--url`, else the session's declared probe page
+//! (`[sessions.<name>] probe`, which `sessions capture` proposes, bn-oy72),
+//! else the last URL the session fetched with a `GET` that answered 2xx,
+//! was not blocked and not logged-out, and had no query string (remembered
+//! by a running engine, not stored); with none of them the command is
+//! refused with the fix.
 //!
 //! Exit codes (a state report is exit 0 whatever the state; there is no
 //! gate form: read `state`): 0 with a state; 1 for a bad name, an unknown
@@ -52,7 +54,8 @@ pub struct SessionCheck {
     pub dry_run: bool,
     /// The probe URL.
     pub url: String,
-    /// Where the probe URL came from: `url` (`--url`) or `last-used`.
+    /// Where the probe URL came from: `url` (`--url`), `probe` (the
+    /// session's declared probe page) or `last-used`.
     pub url_from: String,
     /// `logged-in`, `logged-out` or `unknown`; null for a dry run.
     pub state: Option<String>,
@@ -138,8 +141,9 @@ impl Command for SessionsCheck {
          With no rule, or with --infer, the two answers are diffed and a rule is PROPOSED \
          (a 401, a redirect's location, or a sign-in phrase, never a value that looks \
          generated) with why; --save writes it to config.toml, nothing else does. The probe \
-         URL is --url, else the last page the session fetched with a 2xx GET while this \
-         engine runs. A state report is exit 0 whatever the state: read `state`. Exit 1 \
+         URL is --url, else the session's probe page (`[sessions.<name>] probe`, which \
+         `sessions capture` proposes), else the last page the session fetched with a 2xx GET \
+         while this engine runs. A state report is exit 0 whatever the state: read `state`. Exit 1 \
          for an unknown session or no probe URL, exit 4 when scope, the pass or a stop \
          refuses the probe. No cookie or header value is printed. Needs a running engine; \
          recorded in the audit log.",

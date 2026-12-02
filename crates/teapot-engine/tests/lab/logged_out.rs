@@ -14,6 +14,11 @@
 //!   challenged says `unknown` (`blocked`).
 //! - A check spends 2 units; a refused one (off scope) spends none; the
 //!   dry run spends none; the refusals before sending.
+//! - bn-oy72: a login captured from the flows the person made (the form,
+//!   the POST, the page its redirect leads to) gets a probe page and a
+//!   logged-out rule with nothing written by hand; a check with no URL asks
+//!   that page and says logged-in, then logged-out once the server ends the
+//!   session.
 //!
 //! The sends go through `SessionSend` over the replay client as the engine
 //! builds it (the gate from a real pass file with a ceiling, so units are
@@ -35,7 +40,8 @@ use hallpass::StateDir;
 use teapot_api::commands::sessions_check::SessionCheck;
 use teapot_api::registry::Exit;
 use teapot_core::flow::{
-    Destination, Headers, HttpVersion, Request, RequestLine, Scheme, Timing, WireBytes,
+    Annotations, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
+    Origin, Provenance, Request, RequestLine, Scheme, Timing, WireBytes,
 };
 use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_core::session::{LoggedOutRule, Session, SessionName, SessionRef};
@@ -52,6 +58,7 @@ use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::replay::{Message, ReplayClient, ReplayParts, ReplaySettings, Send as Replay};
 use teapot_engine::sessions::logged_out::{self, Probe};
 use teapot_engine::sessions::{SessionRequest, SessionSend, SessionSent, Sessions};
+use teapot_engine::sessions::{capture, expiry};
 use teapot_engine::stop::StopController;
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, name_task};
@@ -539,4 +546,183 @@ fn a_check_spends_two_units_and_a_refused_or_dry_run_check_spends_none() {
     assert_eq!(went.state.as_deref(), Some("unknown"));
     // Only the check that went spent: 2 units.
     assert_eq!(ran.units, 2);
+}
+
+// ---- bn-oy72: what a capture proposes ---------------------------------------------------
+
+/// `replay` sent with no session: as the browser sent it (its own
+/// `Cookie`), the way the proxy saw the person's traffic.
+async fn plain(cx: &Cx, sender: &Sender, replay: Replay) -> SessionSent {
+    Box::pin(sender.send(cx, SessionRequest::new(replay, None)))
+        .await
+        .expect("sent")
+}
+
+/// A stored flow of `request` (with `body`) and the first hop's answer, as
+/// the capture loads it.
+fn stored(id: u64, request: Request, body: &[u8], sent: &SessionSent) -> capture::Loaded {
+    let answer = sent.replayed.hops[0].answer.as_ref().expect("an answer");
+    capture::Loaded {
+        flow: Flow {
+            http_version: None,
+            h2_stream: None,
+            id: FlowId(id),
+            state: FlowState::Complete,
+            origin: Origin::Proxy,
+            parent: None,
+            provenance: Provenance::Originated,
+            destination: Some(Destination {
+                scheme: Scheme::Http,
+                host: APP.to_owned(),
+                port: 80,
+            }),
+            connection: ConnectionFacts {
+                listener_addr: Some(sock("127.0.0.1", 8080)),
+                ..ConnectionFacts::default()
+            },
+            request,
+            request_sent: None,
+            response: answer.response.clone(),
+            response_sent: None,
+            tunnel: None,
+            websocket: None,
+            error: None,
+            annotations: Annotations::default(),
+        },
+        request_body: body.to_vec(),
+        request_decoded: false,
+        response_body: answer.response_body.clone().unwrap_or_default(),
+    }
+}
+
+/// The criterion of bn-oy72: a login captured with no rule written by hand
+/// gets a probe page (its redirect target) and a logged-out rule; a check
+/// with no URL asks that page and says logged-in, and once the server ends
+/// the session, logged-out by that rule.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the person's login as the proxy saw it, the capture on it, then two checks"
+)]
+fn a_captured_login_tells_when_it_expires_with_no_rule_written_by_hand() {
+    let ran = run(5, |cx, sender| async move {
+        // The person's login, as the proxy saw it: the form, the POST, and
+        // the page the redirect leads to (with the new cookie).
+        let form = plain(&cx, &sender, send("GET", "/app/login", None)).await;
+        let page = String::from_utf8_lossy(
+            form.replayed.hops[0]
+                .answer
+                .as_ref()
+                .and_then(|a| a.response_body.as_deref())
+                .expect("the form"),
+        )
+        .into_owned();
+        let marker = "name=\"csrf_token\" value=\"";
+        let start = page.find(marker).expect("a token") + marker.len();
+        let token = page[start..start + page[start..].find('"').expect("quote")].to_owned();
+        let fields = format!(
+            "username=alice&password=alice-pass-1&csrf_token={token}&next=%2Fapp%2Faccount"
+        );
+        let posted = plain(
+            &cx,
+            &sender,
+            send("POST", "/app/login", Some(fields.clone().into_bytes())),
+        )
+        .await;
+        let set = posted.replayed.hops[0]
+            .answer
+            .as_ref()
+            .and_then(|a| a.response.as_ref())
+            .and_then(|r| r.headers.get(b"set-cookie"))
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .expect("a cookie");
+        let sid = set.split(';').next().expect("pair").to_owned();
+        let mut account = request("GET", "/app/account", false);
+        account.headers.push("Cookie", sid.as_str());
+        let mut follow = send("GET", "/app/account", None);
+        follow.message = Message::Request {
+            request: Box::new(account.clone()),
+            body: None,
+        };
+        let landed = plain(&cx, &sender, follow).await;
+        assert_eq!(status(&landed), Some(200), "the account page");
+
+        // The capture, on those flows.
+        let earlier = vec![stored(1, request("GET", "/app/login", false), b"", &form)];
+        let login = stored(
+            2,
+            request("POST", "/app/login", true),
+            fields.as_bytes(),
+            &posted,
+        );
+        let later = vec![stored(3, account, b"", &landed).flow];
+        let built = capture::build(
+            &login,
+            &earlier,
+            capture::Options {
+                session: "alice",
+                macro_name: "login-alice",
+                secret_fields: &[],
+            },
+        )
+        .expect("a login");
+        let marks = expiry::Marks::of(
+            login.flow.response.as_ref(),
+            &built.login.session_cookies,
+            built.bearer.clone(),
+        );
+        let proposal = expiry::propose(
+            expiry::Input {
+                flow: &login,
+                marks: &marks,
+                login_page: Some("/app/login"),
+                earlier: &earlier,
+                later: &later,
+                known: built.seen(),
+            },
+            |_| None,
+        );
+        let now = at();
+        let (rule, probe_url) = (proposal.rule.clone(), proposal.probe.clone());
+        sender
+            .sessions()
+            .update(&name("alice"), |s| {
+                built.learn_into(&mut s.jar, now);
+                s.logged_out = rule
+                    .as_deref()
+                    .map(|r| LoggedOutRule::new(r).expect("rule"));
+                s.probe = probe_url.as_ref().map(|p| p.url.clone());
+            })
+            .expect("alice");
+
+        let before = check(&cx, &sender, probe(None)).await;
+        let expired = as_(
+            &cx,
+            &sender,
+            "alice",
+            send("POST", "/app/_expire", Some(Vec::new())),
+        )
+        .await;
+        assert_eq!(status(&expired), Some(200));
+        let after = check(&cx, &sender, probe(None)).await;
+        (proposal, before, after)
+    });
+    let (proposal, before, after) = ran.out;
+    let probe = proposal.probe.expect("a probe page");
+    assert_eq!(probe.url, url("/app/account"));
+    assert_eq!(probe.from, expiry::ProbeFrom::LoginRedirect);
+    assert_eq!(probe.flow, Some(FlowId(3)));
+    assert_eq!(proposal.rule_from, Some(expiry::RuleFrom::LoginPage));
+    let rule = proposal.rule.expect("a rule");
+
+    // No URL named: the probe page, logged in, and the rule does not
+    // match the logged-in answer but does match anon's.
+    assert_eq!(before.url_from, "probe", "{before:?}");
+    assert_eq!(before.url, url("/app/account"));
+    assert_eq!(before.state.as_deref(), Some("logged-in"), "{before:?}");
+    assert_eq!(before.rule.as_deref(), Some(rule.as_str()));
+    assert_eq!(before.rule_matches_anon, Some(true), "{before:?}");
+    // Ended on the server: logged out, by the proposed rule.
+    assert_eq!(after.state.as_deref(), Some("logged-out"), "{after:?}");
+    assert_eq!(after.matched.as_deref(), Some(rule.as_str()));
 }

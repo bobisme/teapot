@@ -34,10 +34,11 @@ use teapot_api::commands::sessions_capture::{
     SessionsCaptureArgs, TIMED_OUT, WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
+use teapot_core::flow::Flow;
 use teapot_core::flow::FlowId;
-use teapot_core::session::login::Flag;
+use teapot_core::session::login::{Flag, bearer_token, fingerprint};
 use teapot_core::session::{
-    ExtraHeader, MacroName, OriginPattern, SecretName, Session, SessionName,
+    ExtraHeader, LoggedOutRule, MacroName, OriginPattern, Secret, SecretName, Session, SessionName,
 };
 use teapot_store::export::redact::Redactor;
 use teapot_store::macros::{MacroDir, MacroError, SecretValue, WriteMode, canonical_toml};
@@ -57,6 +58,7 @@ use crate::engine::EngineCtx;
 use crate::sessions::capture::{
     self, CaptureError, Loaded, MAX_BODY, MAX_SCAN, Options, StoredSecret,
 };
+use crate::sessions::expiry::{self, Marks, Proposal};
 
 /// How often `--wait` looks for new flows.
 pub const WAIT_TICK: Duration = Duration::from_millis(200);
@@ -198,6 +200,141 @@ fn earlier(reader: &FlowReader, login: &Loaded) -> Result<(Vec<Loaded>, Vec<u64>
     Ok((out, missed))
 }
 
+/// bn-oy72: most flow IDs after the login read for the probe page.
+const MAX_LATER_SCAN: u64 = 200;
+
+/// bn-oy72: most later flows kept for the probe page.
+const MAX_LATER: usize = 50;
+
+/// bn-oy72: the flows after `login` captured the way its earlier steps
+/// are (`capture::on_listener`, same destination), oldest first, heads
+/// only: where the first authenticated GET is looked for.
+fn later(reader: &FlowReader, login: &Loaded) -> Result<Vec<Flow>, CommandError> {
+    let mut out = Vec::new();
+    let from = login.id().0;
+    for id in from + 1..=from.saturating_add(MAX_LATER_SCAN) {
+        if out.len() >= MAX_LATER {
+            break;
+        }
+        let Some(flow) = reader.get(FlowId(id)).map_err(query_error)? else {
+            continue;
+        };
+        if flow.destination == login.flow.destination
+            && flow.response.is_some()
+            && capture::on_listener(&flow, login.flow.connection.listener_addr)
+        {
+            out.push(flow);
+        }
+    }
+    Ok(out)
+}
+
+/// bn-oy72: the probe page and logged-out rule for the session, set on it
+/// when it has none (module `crate::sessions::expiry`). Returns what was
+/// set: `(rule from, probe from)`. The probe URL is checked once more
+/// against `values` (what the capture saw) before it is set, printed or
+/// written.
+fn propose_expiry(
+    session: &mut Session,
+    proposal: &Proposal,
+    values: &[Vec<u8>],
+) -> (Option<&'static str>, Option<&'static str>) {
+    // The one check before a rule or URL is set, printed or written: one
+    // that fails it gives the path-free `status:401`, and no probe.
+    let (text, from) = match (&proposal.rule, proposal.rule_from) {
+        (Some(text), Some(from)) if expiry::rule_is_safe(text, values) => {
+            (text.as_str(), from.as_str())
+        }
+        (Some(_), Some(_)) => ("status:401", expiry::RuleFrom::Status401.as_str()),
+        _ => ("", ""),
+    };
+    let rule_from = if session.logged_out.is_none()
+        && !text.is_empty()
+        && let Ok(rule) = LoggedOutRule::new(text)
+    {
+        session.logged_out = Some(rule);
+        Some(from)
+    } else {
+        None
+    };
+    let probe_from = if session.probe.is_none()
+        && let Some(probe) = &proposal.probe
+        && teapot_core::session::check_probe(&probe.url).is_ok()
+        && expiry::url_is_safe(&probe.url, values)
+    {
+        session.probe = Some(probe.url.clone());
+        Some(probe.from.as_str())
+    } else {
+        None
+    };
+    (rule_from, probe_from)
+}
+
+/// bn-oy72: what the capture chose for telling the session has stopped
+/// holding, in words; `None` when it set nothing.
+fn expiry_advice(
+    name: &SessionName,
+    session: &Session,
+    proposal: &Proposal,
+    set: (Option<&'static str>, Option<&'static str>),
+    dry_run: bool,
+) -> Option<Advice> {
+    let (rule_from, probe_from) = set;
+    let withheld = proposal.probe_withheld && session.probe.is_none();
+    if rule_from.is_none() && probe_from.is_none() && !withheld {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let (Some(from), Some(rule)) = (rule_from, &session.logged_out) {
+        let why = match from {
+            "anon-answer" => format!(
+                "the probe page's answers with and without the session compared (flow {})",
+                proposal
+                    .anon_flow
+                    .map_or_else(String::new, |f| f.to_string())
+            ),
+            "login-page" => "a 401, or a redirect to the login page".to_owned(),
+            _ => "a 401".to_owned(),
+        };
+        parts.push(format!("the logged-out rule `{}` ({why})", rule.as_str()));
+    }
+    if let (Some(_), Some(url), Some(probe)) = (probe_from, &session.probe, &proposal.probe) {
+        let flow = probe
+            .flow
+            .map_or_else(String::new, |f| format!(", flow {f}"));
+        parts.push(format!(
+            "the probe page {url} ({}{flow})",
+            probe.from.words()
+        ));
+    }
+    let verb = if dry_run { "would set" } else { "set" };
+    let mut message = if parts.is_empty() {
+        "set no logged-out rule".to_owned()
+    } else {
+        format!("{verb} {}", parts.join(" and "))
+    };
+    if session.probe.is_some() {
+        message.push_str("; `sessions check ");
+        message.push_str(name.as_str());
+        message.push_str("` asks that page with no --url");
+    } else if withheld {
+        // No path: it is the reason it was not used.
+        message.push_str(
+            "; no probe page was set: the candidate page path may carry a credential, so give `sessions check --url`",
+        );
+    } else {
+        message.push_str(
+            "; no probe page was found (no redirect after the login and no later authenticated GET stored), so name one with `sessions check --url`",
+        );
+    }
+    let advice = Advice::new(AdviceLevel::Info, "expiry-proposed", message);
+    Some(if dry_run || session.probe.is_none() {
+        advice
+    } else {
+        advice.with_command(format!("teapot sessions check {name}"))
+    })
+}
+
 /// bn-hke6: what `--from` does and does not take as steps before the login,
 /// and how to name flows by hand. No value in it.
 fn no_candidate_text(flow: FlowId, name: &SessionName, missed: &[u64]) -> String {
@@ -306,7 +443,7 @@ fn not_a_login(
         candidate.request.line.as_ref()?;
         let loaded = with_bodies(flows, candidate).ok()?;
         capture::recognise_flow(&loaded)?;
-        Some((id, loaded.method_path()?))
+        Some((id, login_label(&loaded)?))
     });
     let refused = CommandError::usage("not-a-login", error.to_string());
     match found {
@@ -316,6 +453,304 @@ fn not_a_login(
         )
         .with_fix(format!("teapot sessions capture {name} --from {id}")),
         None => refused.with_fix("teapot flows list method:POST --limit 20"),
+    }
+}
+
+/// bn-oy72: a login's method and path as a hint names them. The method
+/// goes through the offer's label (a standard method that passes the
+/// disclosure gate, else `other`); the path is shown only when it passes
+/// the gate (whole and each segment) against the login's values, else it is
+/// left out.
+fn login_label(loaded: &Loaded) -> Option<String> {
+    let what = loaded.method_path()?;
+    let (method, path) = what.split_once(' ')?;
+    let values = capture::login_values(loaded);
+    let method = crate::sessions::offer::method_label(method, &values);
+    Some(if expiry::disclosed_safely(path, &values) {
+        format!("{method} {path}")
+    } else {
+        format!("{method} {}", capture::HIDDEN_PATH)
+    })
+}
+
+/// bn-oy72: refuses a capture whose target origin fails the disclosure gate
+/// against `values` (what the session would hold or send): the origin is
+/// what the session is bound to send its secrets to, so it cannot be
+/// replaced by a label. The refusal names no origin and no value.
+fn refuse_unsafe_origin(
+    origin: &str,
+    values: &[Vec<u8>],
+    flow: FlowId,
+) -> Result<(), CommandError> {
+    if expiry::disclosed_safely(origin, values) {
+        return Ok(());
+    }
+    Err(CommandError::system(
+        "capture-leak",
+        "the target's origin holds a value the session sends (a credential, a cookie or a token); nothing was written",
+    )
+    .with_fix(format!("teapot flows show {flow}")))
+}
+
+/// The origin rule of a capture: the login's origin set when the session
+/// has none (true), never widened (a refusal when its origins do not cover
+/// the login).
+fn settle_origin(
+    session: &mut Session,
+    name: &SessionName,
+    scheme: &str,
+    host: &str,
+    port: u16,
+) -> Result<bool, CommandError> {
+    let origin = capture::origin_text(scheme, host, port);
+    if session.origins().is_empty() {
+        let pattern = OriginPattern::parse(&origin).map_err(|e| {
+            CommandError::usage("invalid-session", format!("the login's origin: {e}"))
+        })?;
+        session
+            .set_origins(vec![pattern])
+            .map_err(|e| session_error(&e))?;
+        return Ok(true);
+    }
+    if !session
+        .origins()
+        .iter()
+        .any(|o| o.matches(scheme, host, port))
+    {
+        return Err(CommandError::usage(
+            "session-origin-mismatch",
+            format!(
+                "session {name} sends its headers and secrets only to {}, and the login is to {origin}; capture does not widen a session's origins",
+                origin_texts(session).join(", ")
+            ),
+        )
+        .with_fix(format!("teapot sessions set {name} --add-origin {origin}")));
+    }
+    Ok(false)
+}
+
+/// A stored flow's decoded response body, at most [`MAX_BODY`] bytes.
+fn response_body(reader: &FlowReader, flow: &Flow) -> Option<Vec<u8>> {
+    let read = BodyRead {
+        decode: true,
+        max_bytes: MAX_BODY,
+    };
+    reader
+        .read_body(flow.id, MessageKind::Response, read)
+        .ok()?
+        .map(|b| b.bytes)
+}
+
+/// bn-oy72: the probe page and rule of a header session made from
+/// `loaded` (its `Authorization` value is what the session sends).
+/// Also the values no proposed path may hold (the token and the cookies
+/// the flow sends).
+fn header_proposal(
+    flows: &FlowReader,
+    loaded: &Loaded,
+    before: &[Loaded],
+    after: &[Flow],
+) -> (Proposal, Vec<Vec<u8>>) {
+    let marks = Marks {
+        cookies: Vec::new(),
+        authorization: loaded
+            .flow
+            .request
+            .headers
+            .get(b"authorization")
+            .map(|v| Secret::new(String::from_utf8_lossy(v.trim_ascii()).as_ref())),
+    };
+    let known: Vec<Secret> = loaded
+        .flow
+        .request
+        .headers
+        .get_all(b"cookie")
+        .flat_map(|line| line.split(|&b| b == b';'))
+        .filter_map(|pair| {
+            let (_, value) = std::str::from_utf8(pair).ok()?.split_once('=')?;
+            Some(Secret::new(value.trim()))
+        })
+        .collect();
+    let values = expiry::known_values(&known, &marks);
+    let proposal = expiry::propose(
+        expiry::Input {
+            flow: loaded,
+            marks: &marks,
+            login_page: None,
+            earlier: before,
+            later: after,
+            known: &known,
+        },
+        |f| response_body(flows, f),
+    );
+    (proposal, values)
+}
+
+/// bn-oy72: a flow that is no login but sends `Authorization: Bearer
+/// <token>`, captured as a header session: that header (its value in
+/// project.db, its name in config.toml), the flow's origin, no login macro,
+/// and the probe page and rule [`propose_expiry`] sets. The token is shown
+/// only as its fingerprint.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the checks, the one write and the output of one header session"
+)]
+async fn capture_header(
+    ctx: &impl SessionHost,
+    args: &SessionsCaptureArgs,
+    name: &SessionName,
+    loaded: &Loaded,
+    proposal: Proposal,
+    values: &[Vec<u8>],
+) -> Result<Reply<SessionCaptured>, CommandError> {
+    let flow = loaded.id();
+    let destination = loaded
+        .flow
+        .destination
+        .clone()
+        .ok_or_else(|| capture_error(&CaptureError::Unparsed(flow), flow))?;
+    let scheme = destination.scheme.to_string();
+    let origin = capture::origin_text(&scheme, &destination.host, destination.port);
+    // bn-oy72: before anything is read, set, written or shown.
+    refuse_unsafe_origin(&origin, values, flow)?;
+    let value = loaded
+        .flow
+        .request
+        .headers
+        .get(b"authorization")
+        .map_or_default(|v| String::from_utf8_lossy(v.trim_ascii()).into_owned());
+    let print = bearer_token(&loaded.flow.request.headers).map_or_else(String::new, fingerprint);
+
+    let config = load_config(ctx)?;
+    let mut sessions = declared(&config)?;
+    let conn = reader(ctx)?;
+    let found = store::exists(&conn, name).map_err(|e| store_error(&e))?;
+    if found && !args.replace {
+        return Err(CommandError::usage(
+            "session-exists",
+            format!("session {name} exists already; --replace updates it"),
+        )
+        .with_fix(replace_fix(name, flow)));
+    }
+    let now = ctx.clock().now_utc();
+    let mut session = if found {
+        load_session(&conn, name, &sessions)?
+    } else {
+        Session::new(name.clone(), now)
+    };
+    drop(conn);
+    let previous_origins = session.origins().to_vec();
+    let origin_set = settle_origin(
+        &mut session,
+        name,
+        &scheme,
+        &destination.host,
+        destination.port,
+    )?;
+    let header = ExtraHeader::new("Authorization", Secret::new(value.as_str()))
+        .map_err(|e| session_error(&e))?;
+    session.set_header(header).map_err(|e| session_error(&e))?;
+    session.state = teapot_core::session::SessionState::Active;
+    let expiry_set = propose_expiry(&mut session, &proposal, values);
+    sessions.declare(&session);
+    sessions.resolve().map_err(|e| session_error(&e))?;
+
+    if !args.dry_run {
+        let stored = session.clone();
+        let declaration = session.clone();
+        let changed = name.clone();
+        ctx.mutate(move |ctx| {
+            ctx.write(move |conn| {
+                if found {
+                    let current = store::load(conn, &stored.name)
+                        .map_err(|e| store_error(&e))?
+                        .ok_or_else(|| super::sessions::no_such_session(stored.name.as_str()))?;
+                    if current.origins() != previous_origins {
+                        return Err(origins_changed(&stored.name));
+                    }
+                    store::save(conn, &stored).map_err(|e| store_error(&e))
+                } else {
+                    store::create(conn, &stored).map_err(|e| store_error(&e))
+                }
+            })??;
+            if let Err(e) = edit_declarations(ctx, |sessions| {
+                sessions.declare(&declaration);
+                ((), true)
+            }) {
+                if !found {
+                    let gone = changed.clone();
+                    let _ = ctx.write(move |conn| store::remove(conn, &gone));
+                }
+                ctx.changed(Some(&changed));
+                return Err(e);
+            }
+            ctx.changed(Some(&changed));
+            Ok(())
+        })
+        .await?;
+    }
+
+    let result = SessionCaptured {
+        name: name.to_string(),
+        saved: !args.dry_run,
+        replaced: found,
+        flow: flow.0,
+        waited: false,
+        recognised: vec!["bearer-header".to_owned()],
+        flags: Vec::new(),
+        origin: origin.clone(),
+        origin_set,
+        sends: sends(&session).to_owned(),
+        origins: origin_texts(&session),
+        cookies: session.jar.iter().map(|c| c.name.clone()).collect(),
+        headers: session
+            .headers()
+            .iter()
+            .map(|h| h.name().to_owned())
+            .collect(),
+        secrets: Vec::new(),
+        login: session
+            .login
+            .as_ref()
+            .map_or_else(String::new, ToString::to_string),
+        file: String::new(),
+        replays: "no-login".to_owned(),
+        gaps: Vec::new(),
+        steps: Vec::new(),
+        login_identity: None,
+        logged_out: session.logged_out.as_ref().map(|r| r.as_str().to_owned()),
+        logged_out_from: expiry_set.0.map(str::to_owned),
+        probe: session.probe.clone(),
+        probe_from: expiry_set.1.map(str::to_owned),
+    };
+    let mut reply = Reply::new(result).advise(Advice::new(
+        AdviceLevel::Info,
+        "header-session",
+        format!(
+            "flow {flow} is no login but sends a bearer token (fingerprint {print}): session {name} {} it as its Authorization header to {origin}; there is no login macro, so when the token stops working capture a fresh one",
+            if args.dry_run { "would send" } else { "sends" }
+        ),
+    ));
+    if origin_set {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "origin-set",
+            format!(
+                "session {name} had no origin: it now sends its headers and secrets to {origin}, the flow's origin"
+            ),
+        ));
+    }
+    if let Some(advice) = expiry_advice(name, &session, &proposal, expiry_set, args.dry_run) {
+        reply = reply.advise(advice);
+    }
+    if args.dry_run {
+        let mut command = format!("teapot sessions capture {name} --from {flow}");
+        if args.replace {
+            command.push_str(" --replace");
+        }
+        Ok(reply.next(command))
+    } else {
+        Ok(reply.next(format!("teapot sessions show {name}")))
     }
 }
 
@@ -337,8 +772,9 @@ async fn capture_flow(
     let login = load(&flows, flow)?
         .ok_or_else(|| selector_error(&SelectorError::NoSuchFlow(flow), "show"))?;
     let (before, missed) = earlier(&flows, &login)?;
+    let after = later(&flows, &login)?;
     let mac_name = macro_name(name);
-    let built = capture::build(
+    let built = match capture::build(
         &login,
         &before,
         Options {
@@ -346,12 +782,31 @@ async fn capture_flow(
             macro_name: &mac_name,
             secret_fields: &args.hide_field,
         },
-    )
-    .map_err(|e| match e {
-        CaptureError::NotALogin(_) => not_a_login(&e, &flows, written, name, flow),
-        _ => capture_error(&e, flow),
-    })?;
+    ) {
+        Ok(built) => built,
+        // bn-oy72: no login, but a bearer token: a header session.
+        Err(CaptureError::NotALogin(_))
+            if bearer_token(&login.flow.request.headers).is_some() && !waited =>
+        {
+            let (proposal, values) = header_proposal(&flows, &login, &before, &after);
+            return capture_header(ctx, args, name, &login, proposal, &values).await;
+        }
+        Err(e @ CaptureError::NotALogin(_)) => {
+            return Err(not_a_login(&e, &flows, written, name, flow));
+        }
+        Err(e) => return Err(capture_error(&e, flow)),
+    };
     let origin = built.origin();
+    // bn-oy72: the values the session would hold or send, and the gate on
+    // the origin it would be bound to, before anything is read, set,
+    // written or shown.
+    let marks = Marks::of(
+        login.flow.response.as_ref(),
+        &built.login.session_cookies,
+        built.bearer.clone(),
+    );
+    let values = expiry::known_values(built.seen(), &marks);
+    refuse_unsafe_origin(&origin, &values, flow)?;
 
     // What exists.
     let dir = existing(ctx)?;
@@ -393,28 +848,7 @@ async fn capture_flow(
 
     // The origin rule: set when there is none, never widened.
     let previous_origins = session.origins().to_vec();
-    let origin_set = previous_origins.is_empty();
-    if origin_set {
-        let pattern = OriginPattern::parse(&origin).map_err(|e| {
-            CommandError::usage("invalid-session", format!("the login's origin: {e}"))
-        })?;
-        session
-            .set_origins(vec![pattern])
-            .map_err(|e| session_error(&e))?;
-    } else if !session
-        .origins()
-        .iter()
-        .any(|o| o.matches(&built.scheme, &built.host, built.port))
-    {
-        return Err(CommandError::usage(
-            "session-origin-mismatch",
-            format!(
-                "session {name} sends its headers and secrets only to {}, and the login is to {origin}; capture does not widen a session's origins",
-                origin_texts(&session).join(", ")
-            ),
-        )
-        .with_fix(format!("teapot sessions set {name} --add-origin {origin}")));
-    }
+    let origin_set = settle_origin(&mut session, name, &built.scheme, &built.host, built.port)?;
 
     // bn-ptz7: the count of cookies the login's responses stored (a cookie
     // that replaces one the session held counts), not the jar's size: a
@@ -430,6 +864,23 @@ async fn capture_flow(
     }
     let login_name = MacroName::new(&mac_name).map_err(|e| session_error(&e))?;
     session.login = Some(login_name);
+    // bn-oy72: how the session will tell it stopped holding.
+    let proposal = expiry::propose(
+        expiry::Input {
+            flow: &login,
+            marks: &marks,
+            login_page: login
+                .method_path()
+                .as_deref()
+                .and_then(|mp| mp.split_once(' '))
+                .map(|(_, p)| p),
+            earlier: &before,
+            later: &after,
+            known: built.seen(),
+        },
+        |f| response_body(&flows, f),
+    );
+    let expiry_set = propose_expiry(&mut session, &proposal, &values);
     sessions.declare(&session);
     sessions.resolve().map_err(|e| session_error(&e))?;
 
@@ -455,10 +906,17 @@ async fn capture_flow(
         mac.verified = old.mac.verified;
     }
     let text = canonical_toml(&mac).map_err(|e| macro_error(&e))?;
-    if built.leaks(text.as_bytes()) {
+    if built.short_credential() {
         return Err(CommandError::system(
             "capture-leak",
-            "the login macro would hold a value the capture saw (a credential, a cookie or a token); nothing was written",
+            "a captured credential (a password, a hidden field, a token or an Authorization value) is shorter than 4 bytes, so teapot cannot prove it is absent from the macro; nothing was written",
+        )
+        .with_fix(format!("teapot flows show {flow}")));
+    }
+    if built.leaks(&mac, text.as_bytes()) {
+        return Err(CommandError::system(
+            "capture-leak",
+            "the login macro would hold a value the capture saw (a credential, a cookie or a token, in a path, a query, a header or a body); nothing was written. Capture the login again against an endpoint that holds no such value",
         )
         .with_fix(format!("teapot flows show {flow}")));
     }
@@ -586,6 +1044,10 @@ async fn capture_flow(
         gaps: built.gaps.clone(),
         steps: built.steps.clone(),
         login_identity: built.identity.clone(),
+        logged_out: session.logged_out.as_ref().map(|r| r.as_str().to_owned()),
+        logged_out_from: expiry_set.0.map(str::to_owned),
+        probe: session.probe.clone(),
+        probe_from: expiry_set.1.map(str::to_owned),
     };
 
     let mut reply = Reply::new(result);
@@ -624,6 +1086,9 @@ async fn capture_flow(
             ),
         ));
     }
+    if let Some(advice) = expiry_advice(name, &session, &proposal, expiry_set, args.dry_run) {
+        reply = reply.advise(advice);
+    }
     if cookies_stored == 0 && built.bearer.is_none() {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
@@ -634,14 +1099,18 @@ async fn capture_flow(
         ));
     }
     for gap in &built.gaps {
+        // bn-oy72: a name that failed the disclosure gate is not quoted.
+        let field = if gap.name == capture::HIDDEN_FIELD {
+            format!("a {} value whose name is not shown", gap.location)
+        } else {
+            format!("the {} value `{}`", gap.location, gap.name)
+        };
         let advice = Advice::new(
             AdviceLevel::Warn,
             "will-not-replay",
             format!(
-                "the login macro will probably not replay: step {} sends the {} value `{}` ({} bytes) that no earlier response explains ({}); record the page that hands it out before the login and capture again, or edit the step in {} by hand",
+                "the login macro will probably not replay: step {} sends {field} ({} bytes) that no earlier response explains ({}); record the page that hands it out before the login and capture again, or edit the step in {} by hand",
                 gap.step,
-                gap.location,
-                gap.name,
                 gap.size,
                 gap.why,
                 file.display()

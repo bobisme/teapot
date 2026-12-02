@@ -3580,6 +3580,7 @@ dependencies = [
  "ftui-style",
  "ftui-text",
  "ftui-widgets",
+ "rustix",
  "serde_json",
  "teapot-api",
  "teapot-core",

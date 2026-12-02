@@ -510,6 +510,11 @@ fn run_inner(
         .with_noise_file(noise_file)
         // bn-11e7: the dismissed scope offers are kept per project too.
         .with_scope_offer_file(dir.store().join(teapot_tui::shell::scope_offer::FILE_NAME))
+        // bn-oy72: and the dismissed session offers.
+        .with_session_offer_file(
+            dir.store()
+                .join(teapot_tui::shell::session_offer::FILE_NAME),
+        )
         .with_tail_filter(attachment.tail_filter());
     if args.tour || teapot_engine::commands::demo::is_demo(&dir) {
         app = app.with_tour(

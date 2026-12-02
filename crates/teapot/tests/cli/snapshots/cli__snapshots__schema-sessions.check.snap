@@ -355,7 +355,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "url_from": {
-            "description": "Where the probe URL came from: `url` (`--url`) or `last-used`.",
+            "description": "Where the probe URL came from: `url` (`--url`), `probe` (the\nsession's declared probe page) or `last-used`.",
             "type": "string"
           },
           "why": {

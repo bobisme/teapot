@@ -17,6 +17,7 @@
 //! | a bearer token from the login's JSON response | an `Authorization: Bearer` session header; its value in `project.db`, its name in `config.toml` |
 //! | the login macro (`login-<name>`) | `.teapot/macros/login-<name>.toml`: references, never values |
 //! | the macro's name and the header names | `[sessions.<name>]` in `config.toml` |
+//! | the proposed logged-out rule and probe page (bn-oy72), when the session has none | `[sessions.<name>]` in `config.toml` |
 //!
 //! The user name is not a secret unless its field name looks like a
 //! credential's (`auth_user`) or `--hide-field` names it; then it is
@@ -107,10 +108,12 @@ pub struct CapturedStep {
     pub step: u32,
     /// The flow it was made from.
     pub flow: u64,
-    /// The method.
+    /// The method; `other` when it is not a standard method or overlaps a
+    /// value the capture saw (bn-oy72).
     pub method: String,
     /// The path as an endpoint shape (`/app/login`, `/item/{id}`): no
-    /// query, no values.
+    /// query, no values; a sentence saying it is not shown when it overlaps
+    /// a value the capture saw (bn-oy72).
     pub path: String,
     /// True for the login itself.
     pub state_changing: bool,
@@ -129,7 +132,8 @@ pub struct CapturedSecret {
     pub step: u32,
     /// Where it is sent: `form`, `json`, `query`, `multipart` or `header`.
     pub location: String,
-    /// The field or header name it is sent as.
+    /// The field or header name it is sent as; `a field` when the name
+    /// overlaps a value the capture saw (bn-oy72).
     pub field: String,
     /// Why it is a secret: `password`, `credential`, `user`
     /// (`--hide-field`), `header` (a credential header) or `unexplained`
@@ -145,7 +149,8 @@ pub struct ReplayGap {
     /// Where: `form`, `json`, `query`, `multipart`, `cookie`, `header`,
     /// `path`.
     pub location: String,
-    /// The parameter's name.
+    /// The parameter's name; `a field` when the name overlaps a value the
+    /// capture saw (bn-oy72).
     pub name: String,
     /// Bytes in the value.
     pub size: u64,
@@ -193,11 +198,13 @@ pub struct SessionCaptured {
     pub headers: Vec<String>,
     /// The secrets stored, by name and where they are sent.
     pub secrets: Vec<CapturedSecret>,
-    /// The login macro's name.
+    /// The login macro's name; empty for a header session (bn-oy72: the
+    /// flow sends a bearer token and is no login, so there is no macro).
     pub login: String,
-    /// The login macro's file.
+    /// The login macro's file; empty for a header session.
     pub file: String,
-    /// `likely`, or `unlikely` when `gaps` is not empty.
+    /// `likely`, or `unlikely` when `gaps` is not empty; `no-login` for a
+    /// header session.
     pub replays: String,
     /// Values the login needs that nothing explains (no values).
     pub gaps: Vec<ReplayGap>,
@@ -208,6 +215,27 @@ pub struct SessionCaptured {
     /// (ignoring case) and its value; null when there is none, or it is
     /// stored as a secret. No other field is shown.
     pub login_identity: Option<LoginIdentity>,
+    /// bn-oy72: the session's logged-out rule after the capture (the one it
+    /// had, or the one proposed); null when it has none.
+    #[serde(default)]
+    pub logged_out: Option<String>,
+    /// Where `logged_out` came from when this capture set it:
+    /// `anon-answer` (the probe page's answers with and without the
+    /// session compared), `login-page` (a 401, or a redirect to the login
+    /// page), `status-401`; null when the session kept its own rule or has
+    /// none.
+    #[serde(default)]
+    pub logged_out_from: Option<String>,
+    /// bn-oy72: the page `sessions check` asks when given no `--url` (the
+    /// one the session had, or the one chosen); null when none was found.
+    #[serde(default)]
+    pub probe: Option<String>,
+    /// Where `probe` came from when this capture set it: `login-redirect`
+    /// (the login's redirect target) or `first-authenticated-get` (the
+    /// first later GET that sent the session's cookie or token and was
+    /// answered 2xx); null when the session kept its own or none was found.
+    #[serde(default)]
+    pub probe_from: Option<String>,
 }
 
 /// The user name a login sent (bn-y9m6).
@@ -253,7 +281,11 @@ impl Command for SessionsCapture {
          cover the login is refused rather than widened. An existing session or macro is \
          refused unless --replace. When the login needs a value nothing explains, the \
          capture still succeeds and says the macro will probably not replay, with the step \
-         and field.",
+         and field. A flow that is no login but sends `Authorization: Bearer <token>` becomes \
+         a header session: that header, no login macro. A session with no logged-out rule \
+         gets one proposed, and one with no probe page gets the login's redirect target or \
+         the first authenticated 2xx GET after it, so `sessions check NAME` works with no \
+         --url; the output says which was chosen.",
     )
     .mutating()
     .offline()

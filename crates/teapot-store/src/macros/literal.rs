@@ -433,3 +433,179 @@ pub fn contains_secret(text: &[u8], secrets: &[SecretValue]) -> bool {
         s.value.len() >= MIN_SECRET_LEN && text.windows(s.value.len()).any(|w| w == s.value)
     })
 }
+
+/// What stands for a reference in [`literal_forms`]: a byte no token holds
+/// and no value spans.
+const REFERENCE_MARK: &str = "\0";
+
+/// Most rounds of percent-decoding [`literal_forms`] applies.
+const DECODE_ROUNDS: usize = 3;
+
+/// Every literal byte `mac` would store and send, in each form a check
+/// reads (bn-oy72).
+///
+/// The texts are the method, each URL, header name and value, text body
+/// (a base64 body as stored and decoded), substitution value and extract
+/// expression, every reference written as a NUL; then each of those
+/// percent-decoded again and again until it no longer changes (at most
+/// [`DECODE_ROUNDS`] rounds), once with `+` kept and once with `+` as a
+/// space.
+#[must_use]
+pub fn literal_forms(mac: &Macro) -> Vec<Vec<u8>> {
+    let mut texts: Vec<Vec<u8>> = Vec::new();
+    for step in &mac.steps {
+        let r = &step.request;
+        texts.push(r.method.as_bytes().to_vec());
+        texts.push(r.url.masked(REFERENCE_MARK).into_bytes());
+        for HeaderLine(name, value) in &r.headers {
+            texts.push(name.as_bytes().to_vec());
+            texts.push(value.masked(REFERENCE_MARK).into_bytes());
+        }
+        match &r.body {
+            Some(Body::Text(t)) => texts.push(t.masked(REFERENCE_MARK).into_bytes()),
+            Some(Body::Base64(b)) => {
+                texts.push(b.as_bytes().to_vec());
+                if let Ok(bytes) = decode_base64(b) {
+                    texts.push(bytes);
+                }
+            }
+            None => {}
+        }
+        for sub in &step.substitute {
+            texts.push(sub.value.masked(REFERENCE_MARK).into_bytes());
+        }
+        for extract in &step.extract {
+            texts.push(extract.expr.as_bytes().to_vec());
+        }
+    }
+    texts.iter().flat_map(|t| decoded_forms(t)).collect()
+}
+
+/// `text` as is, then percent-decoded again and again until it no longer
+/// changes (at most [`DECODE_ROUNDS`] rounds), once with `+` kept and once
+/// with `+` as a space (bn-oy72).
+#[must_use]
+pub fn decoded_forms(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut forms = vec![text.to_vec()];
+    for plus in [false, true] {
+        let mut now = text.to_vec();
+        for _ in 0..DECODE_ROUNDS {
+            let next = teapot_core::redact::percent_decode(&now, plus);
+            if next == now {
+                break;
+            }
+            forms.push(next.clone());
+            now = next;
+        }
+    }
+    forms
+}
+
+/// True when one of `forms` holds `value` (bn-oy72).
+///
+/// A value of [`MIN_SECRET_LEN`] bytes or more is held anywhere; a shorter one as a whole
+/// word (a piece between bytes that are not ASCII letters or digits); a
+/// short one that holds such a byte cannot be told apart that way, and is
+/// always held. An empty value is never held.
+#[must_use]
+pub fn forms_hold(forms: &[Vec<u8>], value: &[u8]) -> bool {
+    if value.is_empty() {
+        false
+    } else if value.len() >= MIN_SECRET_LEN {
+        forms
+            .iter()
+            .any(|f| f.windows(value.len()).any(|w| w == value))
+    } else if !value.iter().all(u8::is_ascii_alphanumeric) {
+        true
+    } else {
+        forms.iter().any(|f| {
+            f.split(|b| !b.is_ascii_alphanumeric())
+                .any(|token| token == value)
+        })
+    }
+}
+
+/// True when `text` and a secret value overlap either way (bn-oy72).
+///
+/// The text holds the value ([`forms_hold`]), or the value holds the text,
+/// each read raw and percent-decoded ([`decoded_forms`]). For a name made
+/// from a captured field, so it never carries or is carried by a secret.
+#[must_use]
+pub fn overlaps(text: &[u8], values: &[&[u8]]) -> bool {
+    let texts = decoded_forms(text);
+    values.iter().filter(|v| !v.is_empty()).any(|v| {
+        decoded_forms(v).iter().any(|form| {
+            forms_hold(&texts, form)
+                || texts
+                    .iter()
+                    .any(|t| !t.is_empty() && form.windows(t.len()).any(|w| w == t.as_slice()))
+        })
+    })
+}
+
+/// True when `mac` would store or send one of `values` (bn-oy72), read in
+/// every form of [`literal_forms`].
+///
+/// A value of [`MIN_SECRET_LEN`] bytes or more is looked for anywhere. A
+/// shorter one would match ordinary text as a substring, so each form is
+/// split at every byte that is not an ASCII letter or digit, and a piece
+/// equal to the value is a hit; a short value that holds such a byte cannot
+/// be told apart that way, and is always a hit.
+#[must_use]
+pub fn literal_holds(mac: &Macro, values: &[&[u8]]) -> bool {
+    if values.iter().all(|v| v.is_empty()) {
+        return false;
+    }
+    let forms = literal_forms(mac);
+    values.iter().any(|v| forms_hold(&forms, v))
+}
+
+/// True when a piece of text a feature derives from a captured flow may be
+/// shown, printed, stored or kept (bn-oy72): neither it nor any piece of it
+/// overlaps a secret, either way.
+///
+/// The text is read in every form of [`decoded_forms`], whole and split
+/// at `/`, `?`, `&`, `=`, `;`, `,` and whitespace. It fails when a form
+/// holds a secret ([`forms_hold`]: 4+ bytes anywhere, a shorter one as a
+/// whole word or always when it holds a byte that is not a letter or
+/// digit), or a secret (in any of its own decoded forms) holds the text or
+/// a piece of it: a piece of 4+ bytes anywhere, a shorter one as a whole
+/// word. A piece with no letter or digit discloses nothing.
+#[must_use]
+pub fn disclosure_safe(text: &[u8], secrets: &[&[u8]]) -> bool {
+    let forms = decoded_forms(text);
+    let mut pieces: Vec<&[u8]> = Vec::new();
+    for form in &forms {
+        pieces.push(form);
+        pieces.extend(
+            form.split(|&b| {
+                matches!(b, b'/' | b'?' | b'&' | b'=' | b';' | b',') || b.is_ascii_whitespace()
+            })
+            .filter(|p| p.iter().any(u8::is_ascii_alphanumeric)),
+        );
+    }
+    secrets.iter().filter(|s| !s.is_empty()).all(|secret| {
+        let held = decoded_forms(secret);
+        !held.iter().any(|s| forms_hold(&forms, s))
+            && !pieces.iter().any(|piece| secret_holds(&held, piece))
+    })
+}
+
+/// True when one of `held` (a secret's forms) holds `piece`: 4+ bytes
+/// anywhere; a shorter piece by each of its words, as a whole word.
+fn secret_holds(held: &[Vec<u8>], piece: &[u8]) -> bool {
+    if piece.len() >= MIN_SECRET_LEN {
+        return held
+            .iter()
+            .any(|s| s.windows(piece.len()).any(|w| w == piece));
+    }
+    piece
+        .split(|b| !b.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            held.iter().any(|s| {
+                s.split(|b| !b.is_ascii_alphanumeric())
+                    .any(|token| token == word)
+            })
+        })
+}

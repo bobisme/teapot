@@ -31,6 +31,9 @@ serde_json.workspace = true
 
 # bn-1vd: command arguments and replies are JSON; requests carry a time.
 time.workspace = true
+# bn-oy72: `O_NOFOLLOW` for the small files the TUI writes beside the
+# project (`views::flows::noise::write_json`).
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
 ftui-harness.workspace = true

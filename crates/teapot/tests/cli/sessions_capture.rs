@@ -31,12 +31,12 @@ const GUARD: Duration = Duration::from_secs(45);
 
 const PASSWORD: &str = "alice-pass-1";
 
-struct World {
+pub struct World {
     tmp: tempfile::TempDir,
 }
 
 impl World {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run", "p"] {
             fs::create_dir(tmp.path().join(dir)).expect("dir");
@@ -50,11 +50,11 @@ impl World {
         Self { tmp }
     }
 
-    fn project(&self) -> PathBuf {
+    pub fn project(&self) -> PathBuf {
         self.tmp.path().join("p")
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[&str]) -> Command {
         let root = self.tmp.path();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
         cmd.args(args)
@@ -79,12 +79,12 @@ impl World {
         cmd
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    pub fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().expect("teapot runs")
     }
 
     /// `args --json` with exit `want`: the envelope (on stdout or stderr).
-    fn json(&self, args: &[&str], want: i32) -> (Value, String) {
+    pub fn json(&self, args: &[&str], want: i32) -> (Value, String) {
         let mut all = args.to_vec();
         all.push("--json");
         let out = self.run(&all);
@@ -113,7 +113,7 @@ impl World {
     }
 
     /// `args` as text with exit `want`: everything printed.
-    fn text(&self, args: &[&str], want: i32) -> String {
+    pub fn text(&self, args: &[&str], want: i32) -> String {
         let out = self.run(args);
         assert_eq!(
             code(&out),
@@ -125,7 +125,7 @@ impl World {
         format!("{}{}", stdout(&out), stderr(&out))
     }
 
-    fn start(&self) -> Value {
+    pub fn start(&self) -> Value {
         let (v, _) = self.json(
             &["proxy", "start", "--detach", "--listen", "127.0.0.1:0"],
             0,
@@ -134,7 +134,7 @@ impl World {
         v["proxy"]["engine"].clone()
     }
 
-    fn stop(&self, engine: &Value) {
+    pub fn stop(&self, engine: &Value) {
         self.json(&["proxy", "stop"], 0);
         let pid = engine["pid"].as_u64().expect("pid");
         wait_for("the engine to exit", || {
@@ -142,7 +142,7 @@ impl World {
         });
     }
 
-    fn flow_count(&self) -> usize {
+    pub fn flow_count(&self) -> usize {
         let (v, _) = self.json(&["flows", "list"], 0);
         let rows = v["flows"].as_array().expect("rows");
         if rows.iter().any(|r| r["state"] == "live") {
@@ -179,12 +179,12 @@ fn check_schema(exit: i32, value: &Value) {
 }
 
 /// A printed command without the `--project <dir>` the CLI adds to it.
-fn bare(value: &Value) -> String {
+pub fn bare(value: &Value) -> String {
     let text = value.as_str().unwrap_or_default();
     text.split(" --project ").next().unwrap_or(text).to_owned()
 }
 
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+pub fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let began = Instant::now();
     while !done() {
         assert!(began.elapsed() < GUARD, "timed out waiting for {what}");
@@ -194,7 +194,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 
 /// One request to `to` (through the proxy when `proxy` is given); the
 /// whole answer.
-fn send(
+pub fn send(
     proxy: Option<&str>,
     to: SocketAddr,
     method: &str,
@@ -235,7 +235,7 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
 
 /// The testbed's login through the proxy: the page, then the POST. The
 /// CSRF token and the session cookie's value.
-fn log_in(listener: &str, testbed: SocketAddr, user: &str, password: &str) -> (String, String) {
+pub fn log_in(listener: &str, testbed: SocketAddr, user: &str, password: &str) -> (String, String) {
     let page = send(
         Some(listener),
         testbed,
@@ -904,7 +904,8 @@ fn advice_types(value: &Value) -> Vec<String> {
 
 /// bn-y9m6: a login through the proxy, then `capture --from @last` at once,
 /// 20 times, alice and bob in turn: every capture takes the login just made
-/// (its flow, its user name, its cookie), never the one before.
+/// (its flow and its cookie; no user name is shown, as each password holds
+/// it, bn-oy72), never the one before.
 #[test]
 fn capture_from_at_last_right_after_a_login_takes_that_login_every_time() {
     let world = World::new();
@@ -943,9 +944,10 @@ fn capture_from_at_last_right_after_a_login_takes_that_login_every_time() {
         let jar = (code(&all) == 0)
             .then(|| jar_cookie(&root, user, origin, "/app/account"))
             .flatten();
+        // bn-oy72: no user name is shown (each testbed password holds it).
         if code(&all) != 0
             || c["flow"] != want
-            || c["login_identity"]["value"] != user
+            || !c["login_identity"].is_null()
             || jar.as_deref().is_none_or(|j| !j.contains(&sid))
         {
             wrong.push(format!(
@@ -957,9 +959,8 @@ fn capture_from_at_last_right_after_a_login_takes_that_login_every_time() {
             continue;
         }
         check_schema(0, &value);
-        assert_eq!(c["login_identity"]["field"], "username", "{value}");
         let types = advice_types(&value);
-        assert!(types.iter().any(|t| t == "login-identity"), "{value}");
+        assert!(!types.iter().any(|t| t == "login-identity"), "{value}");
         assert!(!types.iter().any(|t| t == "identity-differs"), "{value}");
         assert_none_in(&format!("round {round}"), &text, &[PASSWORD, "bob-pass-1"]);
     }
@@ -1023,39 +1024,33 @@ fn capture_names_the_login_identity_and_points_a_wrong_flow_at_the_login() {
     let message = refused["error"]["message"].as_str().expect("message");
     assert!(
         message.contains("flow 4 is not a login")
-            && message.contains("flow 3 looks like the login: POST /app/login"),
+            // bn-oy72: the login's `next=/app/account` holds the segment
+            // `app`, so the gate leaves the path out; the fix still names
+            // the flow.
+            && message.contains("flow 3 looks like the login: POST (its path is not shown"),
         "{message}"
     );
     let fix = bare(&refused["error"]["fix"]);
     assert_eq!(fix, "teapot sessions capture carol --from 3");
     assert_none_in("the refusal", &all, &[PASSWORD]);
 
-    // The fix runs as printed: the login logged in alice, not carol.
+    // The fix runs as printed. The user name is not named (bn-oy72): the
+    // testbed's password `alice-pass-1` holds it, so naming it would show
+    // part of the password (the unit tests show a name that overlaps no
+    // value).
     let (made, all) = world.json(&fix.split(' ').skip(1).collect::<Vec<_>>(), 0);
     assert_eq!(made["capture"]["flow"], 3, "{made}");
-    assert_eq!(
-        made["capture"]["login_identity"],
-        serde_json::json!({"field": "username", "value": "alice"})
-    );
-    let differs = made["advice"]
-        .as_array()
-        .expect("advice")
-        .iter()
-        .find(|a| a["type"] == "identity-differs")
-        .unwrap_or_else(|| panic!("identity-differs: {made}"));
-    assert_eq!(differs["level"], "info", "{differs}");
-    assert_eq!(
-        differs["message"],
-        "the login logged in as alice; this session is named carol"
-    );
+    assert_eq!(made["capture"]["login_identity"], Value::Null, "{made}");
+    let types = advice_types(&made);
+    assert!(!types.iter().any(|t| t == "login-identity"), "{made}");
+    assert!(!types.iter().any(|t| t == "identity-differs"), "{made}");
     assert_none_in("the capture", &all, &[PASSWORD]);
 
-    // The text line, and no note for a name that matches.
     let text = world.text(
         &["sessions", "capture", "alice", "--from", "3", "--dry-run"],
         0,
     );
-    assert!(text.contains("login sent username: alice"), "{text}");
+    assert!(!text.contains("login sent username"), "{text}");
     assert!(!text.contains("this session is named"), "{text}");
     assert_none_in("the text", &text, &[PASSWORD]);
     world.stop(&engine);

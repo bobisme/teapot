@@ -687,9 +687,12 @@ impl ItemSink for Feed {
             Ok(TailItem::Intercept(notice)) => self.intercept(notice),
             // bn-2nmj: a row's lead mark changed after it was sent.
             Ok(TailItem::Lead(lead)) => self.lead(lead.flow, lead.has_lead),
-            // The attach follower owns these protocol frames.
+            // The attach follower owns these protocol frames. bn-oy72:
+            // advice is for a reader of the stream; the TUI reads session
+            // offers on its own (`shell::session_offer`).
             Ok(
-                TailItem::Ready { .. }
+                TailItem::Advice(_)
+                | TailItem::Ready { .. }
                 | TailItem::Change { .. }
                 | TailItem::Changes { .. }
                 | TailItem::Fence { .. },

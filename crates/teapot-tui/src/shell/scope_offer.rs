@@ -167,6 +167,13 @@ impl OfferHandle {
         self.lock().suggestions.clone()
     }
 
+    /// bn-oy72: true once scope was read and has an entry (the session
+    /// offer is only for in-scope hosts, so it reads nothing before).
+    #[must_use]
+    pub fn scope_has_entries(&self) -> bool {
+        self.lock().scope_empty == Some(false)
+    }
+
     /// Sets the period of the slow read (default [`POLL_EVERY`]); for tests.
     pub fn set_poll_every(&self, every: Duration) {
         self.lock().every = Some(every);
@@ -289,8 +296,12 @@ pub fn note_added(app: &App) -> Cmd<Msg> {
     Cmd::None
 }
 
-/// `X`: dismisses the offer for its host, for good in this project.
+/// `X`: dismisses the offer for its host, for good in this project. With
+/// no scope offer, the session offer that shares its row (bn-oy72).
 pub fn dismiss(app: &mut App) -> Cmd<Msg> {
+    if app.offer.current().is_none() && crate::shell::session_offer::dismiss(app) {
+        return Cmd::None;
+    }
     let host = {
         let s = app.offer.lock();
         let open = |x: &&Suggestion| !s.dismissed.contains(&x.host);

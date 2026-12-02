@@ -185,7 +185,7 @@ fn the_testbed_login_becomes_two_steps_with_the_token_read_and_the_password_refe
     for value in ["alice-pass-1", "csrf-0001-7f3a9c", "sess-0001-9b8c7d6e"] {
         assert!(!text.contains(value), "{value} in\n{text}");
     }
-    assert!(!c.leaks(text.as_bytes()));
+    assert!(!c.leaks(&c.mac, text.as_bytes()));
     // The user name is not a secret by default.
     assert!(text.contains("username=alice"), "{text}");
     // The jar learns the login's cookie through the jar's rules.
@@ -258,7 +258,13 @@ fn a_user_name_is_a_secret_when_its_name_is_credential_like_or_named() {
 #[test]
 fn the_login_identity_is_the_first_user_name_field_and_nothing_else() {
     let identity = |c: &Capture| c.identity.clone().map(|i| (i.field, i.value));
-    let (earlier, login) = testbed();
+    // bn-oy72: the testbed's password `alice-pass-1` holds the user name,
+    // so the name is not shown.
+    let (earlier, mut login) = testbed();
+    let c = build(&login, &earlier, options(&[])).expect("built");
+    assert_eq!(identity(&c), None);
+    login.request_body =
+        b"csrf_token=csrf-0001-7f3a9c&username=alice&password=s3cret-pw-9".to_vec();
     let c = build(&login, &earlier, options(&[])).expect("built");
     assert_eq!(
         identity(&c),

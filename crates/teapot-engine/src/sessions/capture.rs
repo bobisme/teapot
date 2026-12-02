@@ -73,6 +73,7 @@ use teapot_core::session::Secret;
 use teapot_core::session::login::{Answer, Field, Login, Role, is_session_cookie_name, recognise};
 use teapot_core::shape::{self, Input, Location, Param, Part};
 use teapot_store::export::redact::Redactor;
+use teapot_store::macros::{MIN_SECRET_LEN, literal_holds};
 use time::OffsetDateTime;
 
 pub use teapot_api::commands::sessions_capture::MAX_EARLIER_FLOWS;
@@ -82,6 +83,14 @@ pub const MAX_SCAN: u64 = 500;
 
 /// Most bytes of a request or response body read for a capture.
 pub const MAX_BODY: usize = 1024 * 1024;
+
+/// What a replay gap names instead of a field whose name fails the
+/// disclosure gate (bn-oy72).
+pub const HIDDEN_FIELD: &str = "a field";
+
+/// What a captured step shows instead of a path that fails the disclosure
+/// gate (bn-oy72).
+pub const HIDDEN_PATH: &str = "(its path is not shown: part of it matches a value the login sends)";
 
 /// The variable the bearer-token rule sets.
 pub const BEARER_VARIABLE: &str = "bearer_token";
@@ -290,6 +299,15 @@ pub struct Capture {
     pub identity: Option<LoginIdentity>,
     learn: Vec<(Headers, CookieRequest)>,
     forbidden: Vec<Secret>,
+    /// bn-oy72: every value the capture parsed or learned that is not
+    /// empty, with no filter by length or correlation strength: each
+    /// request and response cookie of every kept step, passwords, hidden
+    /// fields, tokens, `Authorization` values.
+    seen: Vec<Secret>,
+    /// bn-oy72: the credentials among them (passwords, hidden fields,
+    /// tokens, `Authorization` values, explained values): none may be
+    /// shorter than four bytes ([`Capture::short_credential`]).
+    credentials: Vec<Secret>,
 }
 
 impl Capture {
@@ -309,14 +327,41 @@ impl Capture {
             .sum()
     }
 
-    /// True when `text` holds a value the capture saw that must not be
-    /// written (module doc).
+    /// Every value the capture parsed or learned that is not empty, however
+    /// short or weak (the secrecy set): no proposed probe page or rule may
+    /// hold one (bn-oy72; `crate::sessions::expiry` fails closed on a short
+    /// one), nor a step's path or query ([`Capture::leaks`]).
     #[must_use]
-    pub fn leaks(&self, text: &[u8]) -> bool {
+    pub fn seen(&self) -> &[Secret] {
+        &self.seen
+    }
+
+    /// True when a credential the capture saw is shorter than four bytes
+    /// (bn-oy72): no check can prove so short a value is absent from the
+    /// macro, so the capture is refused.
+    #[must_use]
+    pub fn short_credential(&self) -> bool {
+        self.credentials
+            .iter()
+            .any(|v| (1..MIN_SECRET_LEN).contains(&v.len()))
+    }
+
+    /// True when `text` (the macro file's text) holds a value the capture
+    /// saw that must not be written (module doc), or `mac` would store or
+    /// send one of the secrecy set ([`Capture::seen`];
+    /// [`teapot_store::macros::literal_holds`], bn-oy72): the macro and
+    /// the capture's output would carry it.
+    #[must_use]
+    pub fn leaks(&self, mac: &Macro, text: &[u8]) -> bool {
+        let values: Vec<&[u8]> = self
+            .seen
+            .iter()
+            .map(|v| v.expose_secret().as_bytes())
+            .collect();
         self.forbidden.iter().any(|v| {
             let v = v.expose_secret().as_bytes();
             !v.is_empty() && text.windows(v.len()).any(|w| w == v)
-        })
+        }) || literal_holds(mac, &values)
     }
 }
 
@@ -544,7 +589,13 @@ pub fn build(
 
     let mut plans: BTreeMap<usize, Plan> = order.iter().map(|&s| (s, Plan::default())).collect();
     let mut forbidden: Vec<Secret> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
+    // bn-oy72: the credentials (none may be short) and every other value
+    // seen (cookies, a user name), unfiltered.
+    let mut credentials: Vec<Secret> = Vec::new();
+    let mut seen: Vec<Secret> = Vec::new();
+    // JSON fields whose value the macro writes as is: noted at the end,
+    // once every value is known (the name passes the disclosure gate).
+    let mut quoted_json: Vec<String> = Vec::new();
     let mut secrets = Secrets {
         session: options.session,
         list: Vec::new(),
@@ -572,6 +623,7 @@ pub fn build(
             .find(|p| p.location == e.location && p.name == e.name && p.occurrence == e.occurrence)
         {
             forbidden.push(Secret::new(p.value.as_str()));
+            credentials.push(Secret::new(p.value.as_str()));
         }
         rules_used.insert((e.source_step, e.rule));
         let plan = plans.entry(e.step).or_default();
@@ -632,6 +684,12 @@ pub fn build(
             .filter(|p| p.location == *location && &p.name == name)
         {
             forbidden.push(Secret::new(p.value.as_str()));
+            // A user name is no credential; it is checked as a cookie is.
+            if field.is_some_and(|f| f.role == Role::User) {
+                seen.push(Secret::new(p.value.as_str()));
+            } else {
+                credentials.push(Secret::new(p.value.as_str()));
+            }
         }
         let reference = secrets.get(
             number(last),
@@ -662,9 +720,7 @@ pub fn build(
                     .chars()
                     .any(|c| c == '"' || c == '\\' || c.is_control()) =>
             {
-                notes.push(format!(
-                    "the JSON field `{name}` holds a quote, backslash or control character: the macro writes its secret inside a JSON string as it is, so check the step before relying on it"
-                ));
+                quoted_json.push(name.clone());
             }
             _ => {}
         }
@@ -695,6 +751,11 @@ pub fn build(
             why: why_word(u.why).to_owned(),
         });
         forbidden.push(u.value().clone());
+        if u.location == Location::Cookie {
+            seen.push(u.value().clone());
+        } else {
+            credentials.push(u.value().clone());
+        }
         if sensitive
             && matches!(
                 u.location,
@@ -728,6 +789,7 @@ pub fn build(
             })
     {
         forbidden.push(Secret::new(token.as_str()));
+        credentials.push(Secret::new(token.as_str()));
         bearer = Some(Secret::new(format!("Bearer {token}")));
         // bn-k64x: a fresh login puts this variable into the session's
         // `Authorization` header.
@@ -754,7 +816,7 @@ pub fn build(
             number(step),
             &rules,
             &mut secrets,
-            &mut forbidden,
+            &mut credentials,
         )?;
         if let Some(response) = &flow.flow.response {
             if let Ok(cookie_request) = CookieRequest::new(
@@ -765,22 +827,34 @@ pub fn build(
                 learn.push((response.headers.clone(), cookie_request));
             }
             for line in response.headers.get_all(b"set-cookie") {
-                if let Ok(c) = parse_set_cookie(line)
-                    && c.value.len() >= 4
-                {
-                    forbidden.push(c.value);
+                if let Ok(c) = parse_set_cookie(line) {
+                    // bn-oy72: secrecy is not length.
+                    seen.push(c.value.clone());
+                    if c.value.len() >= 4 {
+                        forbidden.push(c.value);
+                    }
                 }
             }
         }
         if let Some(cookies) = input.headers.map(|h| h.get_all(b"cookie")) {
             for line in cookies {
                 for pair in String::from_utf8_lossy(line).split(';') {
-                    if let Some((_, v)) = pair.split_once('=')
-                        && strength(v.trim()) != Strength::Weak
-                    {
-                        forbidden.push(Secret::new(v.trim()));
+                    if let Some((_, v)) = pair.split_once('=') {
+                        // bn-oy72: secrecy is not correlation strength.
+                        seen.push(Secret::new(v.trim()));
+                        if strength(v.trim()) != Strength::Weak {
+                            forbidden.push(Secret::new(v.trim()));
+                        }
                     }
                 }
+            }
+        }
+        if let Some(auth) = input.headers.and_then(|h| h.get(b"authorization")) {
+            let auth = String::from_utf8_lossy(auth);
+            let auth = auth.trim();
+            credentials.push(Secret::new(auth));
+            if let Some((_, credential)) = auth.split_once(' ') {
+                credentials.push(Secret::new(credential.trim()));
             }
         }
         shown.push(CapturedStep {
@@ -800,8 +874,51 @@ pub fn build(
             substitute: plan.substitute,
         });
     }
+    forbidden.extend(credentials.iter().cloned());
     forbidden.extend(secrets.list.iter().map(|s| s.value.clone()));
+    seen.extend(forbidden.iter().cloned());
+    seen.retain(|v| !v.is_empty());
     forbidden.retain(|v| v.len() >= 4);
+    // bn-oy72: a field name shown only when it passes the disclosure gate
+    // against every value the capture saw.
+    let values: Vec<Vec<u8>> = seen
+        .iter()
+        .map(|v| v.expose_secret().as_bytes().to_vec())
+        .collect();
+    let gated = |name: &str| {
+        if super::expiry::disclosed_safely(name, &values) {
+            name.to_owned()
+        } else {
+            HIDDEN_FIELD.to_owned()
+        }
+    };
+    for gap in &mut gaps {
+        gap.name = gated(&gap.name);
+    }
+    for secret in &mut secrets.list {
+        secret.info.field = gated(&secret.info.field);
+    }
+    let notes: Vec<String> = quoted_json
+        .iter()
+        .map(|name| {
+            let field = if super::expiry::disclosed_safely(name, &values) {
+                format!("the JSON field `{name}`")
+            } else {
+                "a JSON field (its name is not shown)".to_owned()
+            };
+            format!(
+                "{field} holds a quote, backslash or control character: the macro writes its secret inside a JSON string as it is, so check the step before relying on it"
+            )
+        })
+        .collect();
+    // The steps shown: a method by the offer's label, a path only when it
+    // passes the gate.
+    for step in &mut shown {
+        step.method = super::offer::method_label(&step.method, &values);
+        if !super::expiry::disclosed_safely(&step.path, &values) {
+            HIDDEN_PATH.clone_into(&mut step.path);
+        }
+    }
 
     let mac = Macro::new(options.macro_name, steps);
     mac.validate()
@@ -817,9 +934,17 @@ pub fn build(
         gaps,
         steps: shown,
         notes,
-        identity,
+        // bn-oy72: a name shown only when it overlaps no value the
+        // capture saw.
+        identity: identity.and_then(|i| {
+            let mut values = identity_values(&params[last], &i, &flows[last].flow);
+            values.extend(seen.iter().map(|v| v.expose_secret().as_bytes().to_vec()));
+            clear_identity(i, &values)
+        }),
         learn,
         forbidden,
+        seen,
+        credentials,
     })
 }
 
@@ -828,6 +953,82 @@ pub const IDENTITY_FIELDS: [&str; 4] = ["username", "user", "login", "email"];
 
 /// The longest identity value shown; a longer one is not shown.
 pub const MAX_IDENTITY: usize = 256;
+
+/// bn-oy72: who `flow` logs in as, for the name a session offer suggests.
+///
+/// It is the name [`build`] would show, when the field is not
+/// credential-like and the value overlaps (either way, raw or percent-decoded) none of the
+/// login's other values: its other fields, its request's cookie and
+/// `Authorization` values, the cookies its answer sets, and `extra` (a
+/// token its answer gives).
+#[must_use]
+pub fn identity(flow: &Loaded, extra: &[Vec<u8>]) -> Option<LoginIdentity> {
+    let input = flow.input()?;
+    let params = shape::params(&input);
+    let found = identity_of(&params, |p| is_credential_name(&p.name))?;
+    let mut values = identity_values(&params, &found, &flow.flow);
+    values.extend(extra.iter().cloned());
+    clear_identity(found, &values)
+}
+
+/// The values of a login a name made from its identity field must not
+/// overlap (bn-oy72): every other parameter's value, the request's cookie
+/// and `Authorization` values, and the values of the `Set-Cookie`s of its
+/// answer.
+fn identity_values(params: &[Param], identity: &LoginIdentity, flow: &Flow) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = params
+        .iter()
+        .filter(|p| {
+            !(matches!(p.location, Location::Form | Location::Json)
+                && p.name.trim_start_matches("$.") == identity.field)
+        })
+        .map(|p| p.value.as_bytes().to_vec())
+        .collect();
+    out.extend(super::expiry::request_values(&flow.request.headers));
+    if let Some(response) = &flow.response {
+        out.extend(
+            response
+                .headers
+                .get_all(b"set-cookie")
+                .filter_map(|line| parse_set_cookie(line).ok())
+                .map(|c| c.value.expose_secret().as_bytes().to_vec()),
+        );
+    }
+    out
+}
+
+/// `identity`, unless its value overlaps one of `values`
+/// ([`teapot_store::macros::overlaps`]).
+fn clear_identity(identity: LoginIdentity, values: &[Vec<u8>]) -> Option<LoginIdentity> {
+    let gate: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+    (!teapot_store::macros::overlaps(identity.value.as_bytes(), &gate)
+        && super::expiry::disclosed_safely(&identity.value, values)
+        && super::expiry::disclosed_safely(&identity.field, values))
+    .then_some(identity)
+}
+
+/// Every value of a login (bn-oy72): its request's parameters, cookie and
+/// `Authorization` values, and the cookies its answer sets.
+#[must_use]
+pub fn login_values(flow: &Loaded) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = flow.input().map_or_default(|input| {
+        shape::params(&input)
+            .iter()
+            .map(|p| p.value.as_bytes().to_vec())
+            .collect()
+    });
+    out.extend(super::expiry::request_values(&flow.flow.request.headers));
+    if let Some(response) = &flow.flow.response {
+        out.extend(
+            response
+                .headers
+                .get_all(b"set-cookie")
+                .filter_map(|line| parse_set_cookie(line).ok())
+                .map(|c| c.value.expose_secret().as_bytes().to_vec()),
+        );
+    }
+    out
+}
 
 /// bn-y9m6: the first form or JSON field of the login request named one of
 /// [`IDENTITY_FIELDS`], with its value, unless it is stored as a secret
@@ -904,7 +1105,7 @@ fn write_request(
     step: u32,
     rules: &Redactor,
     secrets: &mut Secrets<'_>,
-    forbidden: &mut Vec<Secret>,
+    credentials: &mut Vec<Secret>,
 ) -> Result<StepRequest, CaptureError> {
     let id = flow.id();
     let unwritable = |part: &str, why: &str| CaptureError::Unwritable {
@@ -988,9 +1189,9 @@ fn write_request(
             || rules.is_sensitive_name(lower.as_bytes())
             || is_credential_name(&lower);
         if credential {
-            forbidden.push(Secret::new(value));
+            credentials.push(Secret::new(value));
             if let Some((_, token)) = value.split_once(' ') {
-                forbidden.push(Secret::new(token.trim()));
+                credentials.push(Secret::new(token.trim()));
             }
             let reference = secrets.get(step, "header", &name, value, "header");
             headers.push(HeaderLine(name, ref_template(reference)));
