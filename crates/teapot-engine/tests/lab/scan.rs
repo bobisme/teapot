@@ -2721,7 +2721,9 @@ fn asks_for_delay(v: &crate::scan_timing::Visit) -> bool {
 #[test]
 fn with_concurrency_8_no_two_delay_requests_are_ever_in_flight_at_one_host() {
     let lab = Lab::start_with(&[], "\n[jobs]\nrate = 1000\nconcurrency = 8\n");
-    let peer = Peer::start_scaled(0.1);
+    // Every request takes at least 30 ms, so the scan's ordinary requests
+    // overlap at once under `concurrency = 8` whatever the machine's load.
+    let peer = Peer::start_scaled_holding(0.1, Duration::from_millis(30));
     let names = ["a", "b", "c", "d", "e", "f"];
     let mark = peer_flows(&lab, &peer, &names);
     let report = scan_peer(
@@ -2735,15 +2737,15 @@ fn with_concurrency_8_no_two_delay_requests_are_ever_in_flight_at_one_host() {
     let visits = since(&peer, mark);
     let delays: Vec<_> = visits.iter().filter(|v| asks_for_delay(v)).collect();
     assert_eq!(delays.len(), 2 * names.len(), "{delays:?}");
-    // The scan's other requests did run at once.
+    // At most one request that asks for a delay in flight at the host, and
+    // nothing else with it. Checked first: the property under test.
+    crate::scan_timing::assert_alone(&visits, asks_for_delay);
+    // The scan's other requests did run at once (the peer holds each one).
     assert!(
         visits
             .iter()
             .any(|a| visits.iter().any(|b| overlapped(a, b))),
         "the scan's requests never overlapped"
     );
-    // At most one request that asks for a delay in flight at the host, and
-    // nothing else with it.
-    crate::scan_timing::assert_alone(&visits, asks_for_delay);
     lab.stop();
 }

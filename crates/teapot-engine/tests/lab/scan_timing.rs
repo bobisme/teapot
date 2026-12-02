@@ -250,6 +250,13 @@ impl Peer {
         Self::start_with(Duration::ZERO, false, None, scale)
     }
 
+    /// bn-1ii1: like `start_scaled`, and every request also takes at least
+    /// `hold`, so ordinary requests of a concurrent scan overlap for sure
+    /// instead of by luck of scheduling.
+    pub fn start_scaled_holding(scale: f64, hold: Duration) -> Self {
+        Self::start_with(hold, false, None, scale)
+    }
+
     /// A peer that answers every request after `delay` (bn-1b46: the scan's
     /// endpoints take long enough to overlap, read in accept order).
     pub fn start_with_delay(delay: Duration) -> Self {
