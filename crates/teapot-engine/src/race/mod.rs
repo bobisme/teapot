@@ -222,6 +222,9 @@ impl RaceError {
             Self::UnsupportedTransport { .. } => "race-unsupported-transport",
             Self::Refused { error, .. } => reason_of(error),
             Self::Units { error, .. } => error.reason(),
+            // bn-30ze: skipped (the host stopped, a timing hold's drain that
+            // lapsed): its own word, not the job's end.
+            Self::Job(AdmitError::Skipped(skipped)) => skipped.reason,
             Self::Job(_) | Self::Group(GroupError::Probe(_)) => "job-ended",
             Self::Group(GroupError::Budget { .. }) => "race-over-budget",
             Self::Group(GroupError::Concurrency { .. }) => "race-over-concurrency",
@@ -266,6 +269,9 @@ impl From<&RaceError> for CommandError {
                     out = out.with_fix(fix);
                 }
                 out
+            }
+            RaceError::Job(AdmitError::Skipped(skipped)) => {
+                Self::new(ErrorClass::Refused, skipped.reason, error.to_string())
             }
             RaceError::Job(_) | RaceError::Group(GroupError::Probe(_)) => {
                 Self::new(ErrorClass::Refused, "job-ended", error.to_string())

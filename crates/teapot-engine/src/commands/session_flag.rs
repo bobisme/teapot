@@ -171,6 +171,8 @@ pub fn csrf_used(report: &crate::sessions::csrf::CsrfReport) -> Option<CsrfUsed>
             .collect(),
         fetched: report.fetched.map(|f| f.0),
         note: report.note.map(str::to_owned),
+        reason: report.reason.map(str::to_owned),
+        relogin: report.relogin.map(str::to_owned),
         learned: report.learned as u64,
         source_origin: None,
         source_flow: None,

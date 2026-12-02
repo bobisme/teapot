@@ -41,7 +41,9 @@ use teapot_engine::engine::NoResolver;
 use teapot_engine::gate::load::{PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy, load};
-use teapot_engine::jobs::lanes::{LANE_EXPIRED, LANE_STOPPED, MAX_HOLD, MAX_HOSTS};
+use teapot_engine::jobs::lanes::{
+    LANE_DRAIN_EXPIRED, LANE_EXPIRED, LANE_STOPPED, MAX_DRAIN, MAX_HOLD, MAX_HOSTS,
+};
 use teapot_engine::jobs::{
     AdmitError, JobRecords, JobRef, JobSpec, JobState, Jobs, JobsParts, MemoryRecords, ProbeError,
     RequestTarget, TimingLane,
@@ -725,6 +727,7 @@ fn ten_thousand_admissions_dropped_unsettled_leak_no_slot() {
 /// bn-29t8: a job that has sent nothing for a while says what its requests
 /// wait on (`scan status` shows it as `waiting`): here a timing hold that
 /// drains the host for a request in flight, and holds the next turn.
+/// bn-30ze: the line says how long the drain may still hold the host.
 #[test]
 fn a_job_that_sends_nothing_says_what_its_requests_wait_on() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -740,7 +743,7 @@ fn a_job_that_sends_nothing_says_what_its_requests_wait_on() {
                 .await
                 .expect("start");
             let id = job.id();
-            let after = 30 * SECOND;
+            let after = 20 * SECOND;
             let in_flight = job.admit(&cx, "in flight", &target()).await.expect("admit");
             let r = job.job_ref();
             let mut hold = cx
@@ -759,7 +762,7 @@ fn a_job_that_sends_nothing_says_what_its_requests_wait_on() {
                 .expect("spawn");
             sleep(cx.now(), 10 * SECOND).await;
             let early = w.jobs.stall_of(id, after);
-            sleep(cx.now(), 21 * SECOND).await;
+            sleep(cx.now(), 11 * SECOND).await;
             let stalled = w.jobs.stall_of(id, after);
             in_flight.sent();
             let granted = hold.join(&cx).await.unwrap_or(false);
@@ -770,13 +773,13 @@ fn a_job_that_sends_nothing_says_what_its_requests_wait_on() {
         });
     let (early, stalled, granted, went, moving) = run.output;
     assert_eq!(early, None, "10 s with nothing sent is not a stall yet");
-    let stalled = stalled.expect("31 s with nothing sent");
-    assert_eq!(stalled.idle.as_secs(), 31, "{stalled:?}");
+    let stalled = stalled.expect("21 s with nothing sent");
+    assert_eq!(stalled.idle.as_secs(), 21, "{stalled:?}");
     assert_eq!(stalled.admitted, 2, "the one in flight and the next");
     assert_eq!(
         stalled.waits,
         vec![format!(
-            "1 request waits for a turn on {}: a timing hold waits for 1 request in flight to it to end and holds every new turn until then",
+            "1 request waits for a turn on {}: a timing hold waits for 1 request in flight to it to end and holds every new turn until then, for at most 9 s more (then the hold lapses and its timing check is skipped)",
             teapot_engine::jobs::HostKey::new("http", "app.example", 80)
         )],
         "{stalled:?}"
@@ -786,6 +789,98 @@ fn a_job_that_sends_nothing_says_what_its_requests_wait_on() {
         "the hold, then the next request, once it was sent"
     );
     assert_eq!(moving, None, "a request was just sent");
+}
+
+/// bn-30ze: a timing hold's drain is bounded. A request in flight that never
+/// ends (it waits on something else while it holds its slot) used to keep
+/// the hold draining, and every new turn of the host held behind it, until
+/// the job's time budget. Now the hold lapses `MAX_DRAIN` after it began to
+/// hold the host: the next request goes, and the timing lane answers
+/// skipped (`lane-drain-expired`, nothing sent) so its check reports the
+/// measurement refused, never a verdict.
+#[test]
+fn a_slot_holder_that_never_ends_stalls_the_host_no_longer_than_the_drain_bound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let run = Lab::new("lanes drain bound")
+        .max_steps(MAX_STEPS)
+        .trace_capacity(TRACE)
+        .run(32, move |cx| async move {
+            let w = world(&path, &pass_text(OPEN, None), JobLimits::default(), false);
+            let job = w
+                .jobs
+                .start(
+                    &cx,
+                    JobSpec::new("scan", json!({})).max_time(Duration::from_secs(600)),
+                )
+                .await
+                .expect("start");
+            let start = cx.now().as_nanos();
+            // Held to the end: never settled while the test looks.
+            let stuck = job.admit(&cx, "stuck", &target()).await.expect("admit");
+            let r = job.job_ref();
+            let mut hold = cx
+                .spawn(move |tcx| async move {
+                    let got = r.timing_lane(&tcx, "timing", &target(), SECOND).await;
+                    let at = tcx.now();
+                    (got.map(drop), at.as_nanos())
+                })
+                .expect("spawn");
+            sleep(cx.now(), SECOND).await;
+            let r = job.job_ref();
+            let mut next = cx
+                .spawn(move |tcx| async move {
+                    let got = r.admit(&tcx, "next", &target()).await;
+                    let at = tcx.now();
+                    (got.map(drop).is_ok(), at.as_nanos())
+                })
+                .expect("spawn");
+            sleep(cx.now(), 19 * SECOND).await;
+            let waiting = w.jobs.lanes().waits_of(job.id());
+            let (lapsed, lapsed_at) = hold.join(&cx).await.expect("join");
+            let (went, went_at) = next.join(&cx).await.expect("join");
+            let ending = job.job_ref().ending();
+            drop(stuck);
+            let _ = job.finish(json!({}));
+            (
+                waiting,
+                lapsed,
+                lapsed_at.saturating_sub(start),
+                went,
+                went_at.saturating_sub(start),
+                ending,
+            )
+        });
+    let (waiting, lapsed, lapsed_at, went, went_at, ending) = run.output;
+    assert_eq!(ending, None, "the job did not run out its time");
+    assert_eq!(
+        waiting,
+        vec![format!(
+            "1 request waits for a turn on {}: a timing hold waits for 1 request in flight to it to end and holds every new turn until then, for at most 10 s more (then the hold lapses and its timing check is skipped)",
+            teapot_engine::jobs::HostKey::new("http", "app.example", 80)
+        )],
+    );
+    match lapsed {
+        Err(AdmitError::Skipped(skipped)) => {
+            assert_eq!(skipped.reason, LANE_DRAIN_EXPIRED, "{skipped:?}");
+            assert!(
+                skipped.message.contains("did not end within 30 s"),
+                "{skipped:?}"
+            );
+        }
+        other => panic!("the hold lapses, skipped: {other:?}"),
+    }
+    let bound = u64::try_from(MAX_DRAIN.as_nanos()).expect("nanos");
+    let second = u64::try_from(SECOND.as_nanos()).expect("nanos");
+    assert!(
+        (bound..bound + second).contains(&lapsed_at),
+        "the hold lapsed at its bound: {lapsed_at} ns"
+    );
+    assert!(went, "the next request got its turn");
+    assert!(
+        went_at <= bound + second,
+        "the next request waited no longer than the drain bound: {went_at} ns"
+    );
 }
 
 #[test]

@@ -63,8 +63,8 @@
 //!
 //! The retry rules of the session sender (`crate::sessions::sender`) run
 //! inside the send, and every request they make is admitted in the crawl's
-//! job (`JobRef::nested`): it spends a unit there and counts against the
-//! crawl's budgets.
+//! job (`JobRef::nested_for_host`): it spends a unit there and counts
+//! against the crawl's budgets.
 //!
 //! - A `GET` is sent with `SendOptions::retry_unknown_once`: an unknown
 //!   outcome is sent once more, as a new flow whose parent is the first and

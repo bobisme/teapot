@@ -123,7 +123,9 @@
 //! logged-out answer, and a job's one retry of an unknown-outcome `GET` or
 //! `HEAD` ([`SendOptions::retry_unknown_once`]). Nothing else with an
 //! unknown outcome is ever sent again. A `sessions check` probe
-//! ([`SendOptions::probe`]) and a login's own steps get no rules.
+//! ([`SendOptions::probe`]), a CSRF source fetch (a probe too; its
+//! logged-out answer is handled by the CSRF step, `csrf.rs`) and a login's
+//! own steps get no rules.
 //!
 //! # A send for a job
 //!
@@ -1176,8 +1178,10 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         cx: &Cx,
         request: SessionRequest,
     ) -> Result<PreparedSend, SessionSendError> {
-        // `plain` means no recursive CSRF preparation. A source-page GET is
-        // still an ordinary session request for logged-out/relogin purposes.
+        // `plain` means no recursive CSRF preparation. The source-page GET
+        // is sent as a probe (bn-30ze, `csrf.rs` "Lock order"): its
+        // logged-out answer is reported, and the CSRF step runs the relogin
+        // with the session's turn let go.
         let again = self.again_for(&request);
         let Attached {
             send,
@@ -1197,7 +1201,8 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     }
 
     /// bn-1143: one send with no CSRF step before it (the source fetch, so
-    /// it never fetches again). Normal logged-out handling still applies.
+    /// it never fetches again). The retry rules follow the request's
+    /// options: the source fetch is a probe (bn-30ze), so none runs.
     pub(crate) async fn send_plain(
         &self,
         cx: &Cx,

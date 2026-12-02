@@ -15,7 +15,8 @@
 //!
 //! - a `GET` or `HEAD` is sent ONCE more, as a new flow tagged
 //!   [`RELOGIN_RETRY_TAG`] with the same parent as the first; in a job it
-//!   is admitted there first (`JobRef::nested`: one unit, the budgets) and
+//!   is admitted there first (`JobRef::nested_for_host`: one unit, the
+//!   budgets, the caller's slot borrowed) and
 //!   settled like any request. If its answer is logged-out again, the
 //!   session is paused with both flows as evidence and nothing more is
 //!   sent.
@@ -307,7 +308,17 @@ fn solve_url(send: &Send) -> String {
 }
 
 /// The wait for the session's turn, as work on the stop path.
-fn work_of(send: &Send, name: &SessionName) -> Work {
+/// The limiter's key of the host `send` goes to: in a job the caller holds
+/// its slot there for the whole send.
+pub(super) fn host_of(send: &Send) -> HostKey {
+    HostKey::new(
+        registry::scheme_word(send.destination.scheme),
+        &send.destination.host,
+        send.destination.port,
+    )
+}
+
+pub(super) fn work_of(send: &Send, name: &SessionName) -> Work {
     let work = Work::new(send.kind, format!("login of session {name}"));
     match send.job {
         Some(job) => work.in_job(job),
@@ -601,7 +612,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     }
 
     /// The login generation of `name` now.
-    fn generation_now(&self, name: Option<&SessionName>) -> u64 {
+    pub(super) fn generation_now(&self, name: Option<&SessionName>) -> u64 {
         name.map_or(0, |n| self.logins.generation(&self.sessions, n))
     }
 
@@ -610,11 +621,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     async fn retry(&self, cx: &Cx, request: SessionRequest) -> Result<SessionSent, String> {
         // A retry is the caller's own request again: it borrows the slot the
         // caller holds on that host, and only that host (bn-29t8).
-        let host = HostKey::new(
-            registry::scheme_word(request.send.destination.scheme),
-            &request.send.destination.host,
-            request.send.destination.port,
-        );
+        let host = host_of(&request.send);
         let Some(job) = request
             .options
             .job
@@ -743,6 +750,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             name: &name,
             sent: sent_generation,
             job,
+            host: host_of(&again.request.send),
             run: again.request.send.run.as_ref(),
             work: work_of(&again.request.send, &name),
             evidence: logged_out.flow.into_iter().collect(),
@@ -791,6 +799,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
                 name: &name,
                 sent: generation,
                 job,
+                host: host_of(&again.request.send),
                 run: again.request.send.run.as_ref(),
                 work: work_of(&again.request.send, &name),
                 evidence: logged_out.flow.into_iter().chain(again_out.flow).collect(),
@@ -836,6 +845,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             name: &name,
             sent: again.generation,
             job: again.request.options.job.as_ref().map(|j| &j.0),
+            host: host_of(&again.request.send),
             run: again.request.send.run.as_ref(),
             work: work_of(&again.request.send, &name),
             evidence: logged_out.flow.into_iter().collect(),

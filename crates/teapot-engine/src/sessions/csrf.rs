@@ -72,6 +72,48 @@
 //! the result says `csrf: not-refreshed` (lead default: refusing would
 //! break replays of requests that need no token).
 //!
+//! # Lock order (bn-30ze)
+//!
+//! In a job the caller holds its limiter slot on the send's own host for
+//! the whole send, and every sender of the session that carries a token
+//! waits for the session's turn while holding its slot. So the turn must
+//! never be held while waiting for a limiter turn: a holder waiting for a
+//! turn on host B, while the senders holding B's slots wait for the turn,
+//! would wait for ever. The order is: limiter slots first, the session's
+//! turn after.
+//!
+//! - A source page on the send's own host borrows the caller's slot (no
+//!   turn, no wait; `JobRef::nested_for_host`).
+//! - A source page on another host takes its ordinary turn there (never a
+//!   bypass), but only a turn free at once while the session's turn is held
+//!   (`JobRef::admit_within` with no wait). When none is free, the send lets
+//!   the session's turn go, waits for the source host's turn without it
+//!   (at most `NESTED_WAIT`: it still holds its own slot), takes the
+//!   session's turn again, and looks again: a value may have come
+//!   meanwhile, so the fetch may not be needed any more (the turn taken for
+//!   it is given back). It lets the turn go at most once per send; if the
+//!   source host changed meanwhile and its turn is not free, or the wait
+//!   ran out, the request goes as it is (`not-refreshed`,
+//!   `turn-wait-expired`).
+//! - The source fetch runs no follow-up while the turn is held: it is sent
+//!   as a probe (`SendOptions::probe`), so a logged-out answer starts no
+//!   login, no retry and no challenge action there. A login waits for the
+//!   login turn and for limiter turns, and its own steps may carry a CSRF
+//!   token and so take this turn: under the turn it could wait for ever.
+//!   A logged-out source answer (`source-logged-out`) makes the send let
+//!   the turn go (the fetch's admission is settled already), run the
+//!   relogin outside the turn under the same rules as any relogin (in the
+//!   caller's job, its steps through `JobRef::nested_for_host`, so a step
+//!   on another host waits at most `NESTED_WAIT`), then take the turn again
+//!   and look again (the source page, the tokens) before one more fetch. It
+//!   does so at most once per send: when the login did not allow a retry,
+//!   or the second answer is logged out too, the request goes as it is
+//!   (`not-refreshed`, with the reason).
+//! - The turn is not re-entrant. The registry records which task holds it,
+//!   and a task that asks for a turn it holds is a bug: a debug build
+//!   panics, a release build sends without the turn and without a fetch
+//!   (`not-refreshed`, `csrf-turn-held`) rather than wait for itself.
+//!
 //! # Persistence
 //!
 //! Tokens are session state: they are written to the session row
@@ -83,6 +125,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::sync::OwnedMutexGuard;
@@ -97,9 +140,13 @@ use teapot_core::html::Url;
 use teapot_core::session::csrf::{self as core, Carried, MAX_SCAN_BYTES, MAX_URL_LEN, Replaced};
 use teapot_core::session::{Secret, SessionName, SessionRef};
 
+use super::logged_out::LoggedOut;
+use super::login::{Handled, Seen};
 use super::registry::{self, Sessions};
+use super::sender::{host_of, work_of};
 use super::{SessionRequest, SessionSend};
-use crate::jobs::{HostKey, RequestTarget};
+use crate::jobs::lanes::TURN_WAIT_EXPIRED;
+use crate::jobs::{Admission, AdmitError, HostKey, JobRef, RequestTarget};
 use crate::replay::{Message, Send};
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
@@ -112,6 +159,13 @@ pub const UNKNOWN_SOURCE: &str = "unknown-source";
 pub const NOT_REFRESHED: &str = "not-refreshed";
 /// The tag on the flow of a source fetch.
 pub const SOURCE_TAG: &str = "csrf-source";
+/// bn-30ze: why a token was not refreshed: the source page's answer was
+/// logged out (the session's logged-out rule), and the relogin did not
+/// allow a retry, or the page was logged out again after it.
+pub const SOURCE_LOGGED_OUT: &str = "source-logged-out";
+/// bn-30ze: why a token was not refreshed: the send's own task held the
+/// session's turn already (a bug; module docs, "Lock order").
+pub const TURN_HELD: &str = "csrf-turn-held";
 
 /// Longest label of a source fetch on the stop path.
 const MAX_LABEL: usize = 200;
@@ -136,6 +190,13 @@ pub struct CsrfReport {
     /// [`UNKNOWN_SOURCE`] or [`NOT_REFRESHED`] when a token could not be
     /// refreshed; `None` otherwise.
     pub note: Option<&'static str>,
+    /// bn-30ze: with [`NOT_REFRESHED`], why, when it is known:
+    /// [`SOURCE_LOGGED_OUT`], `turn-wait-expired` or [`TURN_HELD`].
+    pub reason: Option<&'static str>,
+    /// bn-30ze: what the relogin after a logged-out source answer did (the
+    /// login's action word: `re-logged-in`, `login-shared`, `login-failed`,
+    /// `login-stopped`, `paused`), when there was one.
+    pub relogin: Option<&'static str>,
     /// Tokens learned from the send's responses.
     pub learned: usize,
 }
@@ -339,9 +400,59 @@ pub(crate) fn learn(
 }
 
 /// A session's turn, held by a send that carries a token (module docs).
-/// Held, never read: dropping it ends the turn.
+/// Held, never read: dropping it ends the turn (and its holder's record).
 pub(super) struct Turn {
+    sessions: Sessions,
+    name: SessionName,
     _guard: OwnedMutexGuard<()>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // Before the guard (a field) lets the turn go.
+        self.sessions.csrf_turn_held_by(&self.name, None);
+    }
+}
+
+/// bn-30ze: true when the task of `cx` holds `name`'s turn already: taking
+/// it again would wait for itself (module docs, "Lock order").
+///
+/// It assumes one send per task: no task drives two sends that take a
+/// session's CSRF turn at once (joined or polled side by side), else the
+/// second would be taken for a re-entry. The race polls many sends in one
+/// task, but they are `single_request` and never take the turn.
+fn turn_reentered(sessions: &Sessions, name: &SessionName, cx: &Cx) -> bool {
+    let held = sessions.csrf_turn_holder(name) == Some(cx.task_id());
+    debug_assert!(
+        !held,
+        "bn-30ze: a task asked for the CSRF turn of session {name} that it holds"
+    );
+    held
+}
+
+/// Takes `name`'s turn and records the task that holds it: `Some(None)`
+/// when the wait was cancelled (the send goes on; its stop comes on the
+/// send path). bn-tte3: a sender with a deadline waits until it at most:
+/// `None` then, and the send is refused before a dial (its ticket is past
+/// the deadline). Every taking of the turn goes through here, the first and
+/// the one after a back-off or a relogin.
+async fn take_turn<R: Resolve + 'static, D: Dial>(
+    sender: &SessionSend<R, D>,
+    name: &SessionName,
+    cx: &Cx,
+) -> Option<Option<Turn>> {
+    let sessions = sender.sessions();
+    let locked = sender
+        .by_deadline(OwnedMutexGuard::lock(sessions.csrf_turn(name), cx))
+        .await?;
+    Some(locked.ok().map(|guard| {
+        sessions.csrf_turn_held_by(name, Some(cx.task_id()));
+        Turn {
+            sessions: sessions.clone(),
+            name: name.clone(),
+            _guard: guard,
+        }
+    }))
 }
 
 impl std::fmt::Debug for Turn {
@@ -358,6 +469,8 @@ pub(super) struct Before {
     pub(super) _turn: Option<Turn>,
     pub(super) fetched: Option<FlowId>,
     pub(super) note: Option<&'static str>,
+    pub(super) reason: Option<&'static str>,
+    pub(super) relogin: Option<&'static str>,
 }
 
 impl Before {
@@ -366,6 +479,8 @@ impl Before {
         let mut report = per.map_or_default(PerSend::report);
         report.fetched = self.fetched;
         report.note = self.note;
+        report.reason = self.reason;
+        report.relogin = self.relogin;
         report
     }
 }
@@ -448,37 +563,156 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     request: &SessionRequest,
 ) -> Before {
-    if !allows_source_fetch(&request.options) {
-        return Before::default();
-    }
-    let Some(SessionRef::Named(name)) = &request.session else {
+    let sessions = sender.sessions();
+    let Some((name, req, keys)) = tracked(sessions, request) else {
         return Before::default();
     };
+    let destination = &request.send.destination;
+    // bn-30ze: the lock order (module docs): a turn of the limiter is never
+    // waited for, and no login is run, while the session's turn is held.
+    let mut early: Option<(HostKey, Admission)> = None;
+    let mut backed_off = false;
+    let mut gave_up = false;
+    let mut fetched = None;
+    let mut reason = None;
+    let mut relogin = None;
+    loop {
+        if turn_reentered(sessions, name, cx) {
+            return Before {
+                note: Some(NOT_REFRESHED),
+                reason: Some(TURN_HELD),
+                ..Before::default()
+            };
+        }
+        let Some(turn) = take_turn(sender, name, cx).await else {
+            // bn-tte3: the deadline came first: nothing (more) is fetched.
+            return Before {
+                fetched,
+                relogin,
+                ..Before::default()
+            };
+        };
+        let (missing, page) = missing_and_page(sessions, name, &keys);
+        if missing.is_empty() {
+            // A turn taken early for a fetch not needed now is given back
+            // when `early` drops.
+            return Before {
+                _turn: turn,
+                fetched,
+                relogin,
+                ..Before::default()
+            };
+        }
+        let source = page
+            .and_then(|p| Url::parse(&p).ok())
+            .or_else(|| referer(req, destination));
+        let Some(source) = source else {
+            return Before {
+                _turn: turn,
+                fetched,
+                note: Some(UNKNOWN_SOURCE),
+                relogin,
+                ..Before::default()
+            };
+        };
+        let step = if gave_up {
+            SourceTurn::No
+        } else {
+            source_turn(sender, cx, request, &source, &mut early).await
+        };
+        match step {
+            SourceTurn::Go(admission) => {
+                let generation = sender.generation_now(Some(name));
+                let got = fetch(sender, cx, request, req, &source, admission).await;
+                fetched = got.flow.or(fetched);
+                if let Some(out) = got.logged_out {
+                    reason = Some(SOURCE_LOGGED_OUT);
+                    // bn-tte3: a sender with a deadline runs no login (its
+                    // turn could wait past the deadline); the logged-out
+                    // answer is recorded, and the next ordinary send logs in.
+                    if relogin.is_none() && !sender.has_deadline() {
+                        // Let the session's turn go, run the relogin outside
+                        // it, then take the turn again and look again: one
+                        // more fetch at most.
+                        drop(turn);
+                        let handled =
+                            relogin_outside(sender, cx, request, name, generation, &out).await;
+                        relogin = Some(handled.action);
+                        if handled.allows_retry() {
+                            backed_off = false;
+                        } else {
+                            gave_up = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            SourceTurn::Later(key, target) if !backed_off => {
+                // Let the session's turn go, wait for the source host's turn
+                // without it (bounded: `nested_for_host`), then take the
+                // session's turn again and look again.
+                drop(turn);
+                backed_off = true;
+                match source_host_turn(sender, cx, request, &target).await {
+                    Ok(admission) => early = Some((key, admission)),
+                    Err(why) => {
+                        reason = why.or(reason);
+                        gave_up = true;
+                    }
+                }
+                continue;
+            }
+            // Not admitted; or its host changed since the send let the turn
+            // go and has no turn free now: never wait while holding the turn.
+            SourceTurn::No | SourceTurn::Later(..) => {}
+        }
+        let still = sessions
+            .with(name, |s| missing.iter().any(|k| s.csrf.fresh(k).is_none()))
+            .unwrap_or(true);
+        return Before {
+            _turn: turn,
+            fetched,
+            note: still.then_some(NOT_REFRESHED),
+            reason: reason.filter(|_| still),
+            relogin,
+        };
+    }
+}
+
+/// The session, the request and the keys of the tokens it carries, when
+/// the send takes the session's turn (module docs, "Single use").
+fn tracked<'a>(
+    sessions: &Sessions,
+    request: &'a SessionRequest,
+) -> Option<(&'a SessionName, &'a Request, Vec<String>)> {
+    if !allows_source_fetch(&request.options) {
+        return None;
+    }
+    let Some(SessionRef::Named(name)) = &request.session else {
+        return None;
+    };
     let Message::Request { request: req, body } = &request.send.message else {
-        return Before::default();
+        return None;
     };
     let per = PerSend::new(&request.options.set_by_caller);
     let carried: Vec<Carried> = core::carried(req, body.as_deref())
         .into_iter()
         .filter(|c| !per.skips(c))
         .collect();
-    let sessions = sender.sessions();
-    let destination = &request.send.destination;
-    if carried.is_empty() || !allowed(sessions, name, destination) {
-        return Before::default();
+    if carried.is_empty() || !allowed(sessions, name, &request.send.destination) {
+        return None;
     }
-    // bn-tte3: a sender with a deadline waits for the turn until it at
-    // most; then nothing is fetched, and the send is refused before a dial
-    // (its ticket is past the deadline).
-    let Some(locked) = sender
-        .by_deadline(OwnedMutexGuard::lock(sessions.csrf_turn(name), cx))
-        .await
-    else {
-        return Before::default();
-    };
-    let turn = locked.ok().map(|guard| Turn { _guard: guard });
-    let keys = core::keys(&carried);
-    let (missing, page) = sessions
+    Some((name, req.as_ref(), core::keys(&carried)))
+}
+
+/// The keys of `keys` with no fresh value in `name`, and the first one's
+/// source page.
+fn missing_and_page(
+    sessions: &Sessions,
+    name: &SessionName,
+    keys: &[String],
+) -> (Vec<String>, Option<String>) {
+    sessions
         .with(name, |s| {
             let missing: Vec<String> = keys
                 .iter()
@@ -491,31 +725,148 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
                 .map(str::to_owned);
             (missing, page)
         })
-        .unwrap_or_default();
-    if missing.is_empty() {
-        return Before {
-            _turn: turn,
-            ..Before::default()
-        };
-    }
-    let source = page
-        .and_then(|p| Url::parse(&p).ok())
-        .or_else(|| referer(req, destination));
-    let Some(source) = source else {
-        return Before {
-            _turn: turn,
-            note: Some(UNKNOWN_SOURCE),
-            ..Before::default()
-        };
+        .unwrap_or_default()
+}
+
+/// bn-30ze: the source host's turn, waited for with the session's turn let
+/// go (bounded: `nested_for_host`, at most `NESTED_WAIT`; bn-tte3: and by
+/// the sender's deadline). `Err` when none came, with `turn-wait-expired`
+/// when the bound ran out.
+async fn source_host_turn<R: Resolve + 'static, D: Dial>(
+    sender: &SessionSend<R, D>,
+    cx: &Cx,
+    original: &SessionRequest,
+    target: &RequestTarget,
+) -> Result<Admission, Option<&'static str>> {
+    let Some(job) = nested_job(original) else {
+        return Err(None);
     };
-    let fetched = fetch(sender, cx, request, req, &source).await;
-    let still = sessions
-        .with(name, |s| missing.iter().any(|k| s.csrf.fresh(k).is_none()))
-        .unwrap_or(true);
-    Before {
-        _turn: turn,
-        fetched,
-        note: still.then_some(NOT_REFRESHED),
+    let Some(admitted) = sender
+        .by_deadline(job.admit(cx, source_label(original), target))
+        .await
+    else {
+        tracing::info!("csrf: the sender's deadline came before the source page's turn");
+        return Err(None);
+    };
+    admitted.map_err(|not| {
+        tracing::info!(
+            ended = not.ended().is_some(),
+            "csrf: the source page's host gave no turn in time; the request goes as it is"
+        );
+        match &not {
+            AdmitError::Skipped(skipped) if skipped.reason == TURN_WAIT_EXPIRED => {
+                Some(TURN_WAIT_EXPIRED)
+            }
+            _ => None,
+        }
+    })
+}
+
+/// bn-30ze: the relogin after a logged-out source answer, run with the
+/// session's turn let go (module docs, "Lock order"), as the sender runs
+/// one after a logged-out answer: in the caller's job, by the caller's
+/// host, one login at a time.
+async fn relogin_outside<R: Resolve + 'static, D: Dial>(
+    sender: &SessionSend<R, D>,
+    cx: &Cx,
+    original: &SessionRequest,
+    name: &SessionName,
+    sent: u64,
+    out: &LoggedOut,
+) -> Handled {
+    let seen = Seen {
+        name,
+        sent,
+        job: original.options.job.as_ref().map(|j| &j.0),
+        host: host_of(&original.send),
+        run: original.send.run.as_ref(),
+        work: work_of(&original.send, name),
+        evidence: out.flow.into_iter().collect(),
+    };
+    Box::pin(sender.on_logged_out(cx, seen)).await
+}
+
+/// bn-30ze: whether the source fetch may go now, while the session's turn
+/// is held (module docs, "Lock order").
+enum SourceTurn {
+    /// Fetch now, admitted so in the job (`None`: outside a job).
+    Go(Option<Admission>),
+    /// Not admitted (the job ended, or stopped work on the host): no fetch.
+    No,
+    /// The source host has no turn free now: wait for it without the
+    /// session's turn.
+    Later(HostKey, RequestTarget),
+}
+
+/// The caller's job, nested in the caller's admission on the send's own
+/// host (bn-29t8): a request to that host borrows the caller's slot; one to
+/// another host takes its turn there, waiting at most `NESTED_WAIT`.
+fn nested_job(original: &SessionRequest) -> Option<JobRef> {
+    let outer = &original.send.destination;
+    let outer = HostKey::new(registry::scheme_word(outer.scheme), &outer.host, outer.port);
+    original
+        .options
+        .job
+        .as_ref()
+        .map(|j| j.0.nested_for_host(&outer))
+}
+
+/// The source fetch's label on the stop path.
+fn source_label(original: &SessionRequest) -> String {
+    let label = format!("CSRF source page for {}", original.send.label);
+    label.chars().take(MAX_LABEL).collect()
+}
+
+/// bn-30ze: the source fetch's admission, taken without waiting: to the
+/// send's own host the caller's slot is borrowed; to another host only a
+/// turn free now (or the one `early` took while the turn was let go).
+/// bn-tte3: bounded by the sender's deadline too.
+async fn source_turn<R: Resolve + 'static, D: Dial>(
+    sender: &SessionSend<R, D>,
+    cx: &Cx,
+    original: &SessionRequest,
+    source: &Url,
+    early: &mut Option<(HostKey, Admission)>,
+) -> SourceTurn {
+    let Some(destination) = destination_of(source) else {
+        return SourceTurn::No;
+    };
+    let Some(job) = nested_job(original) else {
+        return SourceTurn::Go(None);
+    };
+    let target = RequestTarget::new(
+        registry::scheme_word(destination.scheme),
+        destination.host.clone(),
+        destination.port,
+    );
+    let key = HostKey::new(&target.scheme, &target.host, target.port);
+    // A turn taken for another host is given back when it drops.
+    if let Some((taken, admission)) = early.take()
+        && taken == key
+    {
+        return SourceTurn::Go(Some(admission));
+    }
+    let Some(admitted) = sender
+        .by_deadline(job.admit_within(cx, source_label(original), &target, Duration::ZERO))
+        .await
+    else {
+        // The deadline came first: no fetch.
+        return SourceTurn::No;
+    };
+    match admitted {
+        Ok(admission) => SourceTurn::Go(Some(admission)),
+        Err(AdmitError::Skipped(skipped)) if skipped.reason == TURN_WAIT_EXPIRED => {
+            SourceTurn::Later(key, target)
+        }
+        Err(not) => {
+            // The job ended, or stopped work on this host: no fetch, the
+            // request goes as it is (not-refreshed).
+            tracing::info!(
+                ended = not.ended().is_some(),
+                "csrf: the source page fetch was not admitted in the job"
+            );
+            SourceTurn::No
+        }
     }
 }
 
@@ -523,23 +874,37 @@ const fn allows_source_fetch(options: &super::SendOptions) -> bool {
     !options.single_request
 }
 
+/// What a source fetch got.
+#[derive(Default)]
+struct Fetched {
+    /// Its flow, when one was recorded.
+    flow: Option<FlowId>,
+    /// Its answer was logged out (the session's rule).
+    logged_out: Option<LoggedOut>,
+}
+
 /// One `GET` of `source` as the original send's session, admitted in its
-/// job when it has one. The flow, when one was recorded.
+/// job when it has one (`admission`, taken by [`source_turn`]). It is sent
+/// as a probe (bn-30ze): with the session's turn held, a logged-out answer
+/// is only reported, and no follow-up (login, retry, challenge action) runs.
 async fn fetch<R: Resolve + 'static, D: Dial>(
     sender: &SessionSend<R, D>,
     cx: &Cx,
     original: &SessionRequest,
     req: &Request,
     source: &Url,
-) -> Option<FlowId> {
-    let destination = destination_of(source)?;
+    admission: Option<Admission>,
+) -> Fetched {
+    let Some(destination) = destination_of(source) else {
+        return Fetched::default();
+    };
     let request = source_request(source, req, sender.sessions().now());
     let mut send = Send::replay(
         Message::Request {
             request: Box::new(request),
             body: None,
         },
-        destination.clone(),
+        destination,
         original.send.parent,
     );
     send.origin = original.send.origin;
@@ -550,8 +915,7 @@ async fn fetch<R: Resolve + 'static, D: Dial>(
     ) {
         send.units.clone_from(&original.send.units);
     }
-    let label = format!("CSRF source page for {}", original.send.label);
-    send.label = label.chars().take(MAX_LABEL).collect();
+    send.label = source_label(original);
     send.job = original.send.job;
     send.units = original.send.units.clone();
     // A standalone referenced send's source fetch is still work of that
@@ -563,54 +927,17 @@ async fn fetch<R: Resolve + 'static, D: Dial>(
     // must retain `send-ref:REF` for lookup's used-unit accounting.
     send.tags.clone_from(&original.send.tags);
     send.tags.push(SOURCE_TAG.to_owned());
-    // bn-29t8: the caller holds its admission's limiter slot on its own host
-    // for the whole send; a second turn there could wait forever (a timing
-    // hold queued on the host drains that slot and holds every new turn
-    // meanwhile). Only a fetch to that same host borrows it; a source page
-    // on another host takes its ordinary turn there.
-    let outer = &original.send.destination;
-    let outer = HostKey::new(registry::scheme_word(outer.scheme), &outer.host, outer.port);
-    let nested = original
-        .options
-        .job
-        .as_ref()
-        .map(|j| j.0.nested_for_host(&outer));
-    let job = nested.as_ref();
-    let admission = match job {
-        Some(job) => {
-            let target = RequestTarget::new(
-                registry::scheme_word(destination.scheme),
-                destination.host.clone(),
-                destination.port,
-            );
-            // bn-tte3: bounded by the sender's deadline, as the turn is.
-            let admitted = sender
-                .by_deadline(job.admit(cx, send.label.clone(), &target))
-                .await?;
-            match admitted {
-                Ok(admission) => Some(admission),
-                Err(not) => {
-                    // The job ended, or stopped work on this host: no
-                    // fetch, the request goes as it is (not-refreshed).
-                    tracing::info!(
-                        ended = not.ended().is_some(),
-                        "csrf: the source page fetch was not admitted in the job"
-                    );
-                    return None;
-                }
-            }
-        }
-        None => None,
-    };
-    match sender
-        .send_plain(cx, SessionRequest::new(send, original.session.clone()))
-        .await
-    {
+    let probe = SessionRequest::new(send, original.session.clone())
+        .with_options(super::SendOptions::default().probe());
+    match sender.send_plain(cx, probe).await {
         Ok(answer) => {
             if let Some(admission) = admission {
                 admission.sent();
             }
-            answer.replayed.hops.first().and_then(|h| h.flow)
+            Fetched {
+                flow: answer.replayed.hops.first().and_then(|h| h.flow),
+                logged_out: answer.logged_out,
+            }
         }
         Err(error) => {
             let command = CommandError::from(&error);
@@ -619,13 +946,13 @@ async fn fetch<R: Resolve + 'static, D: Dial>(
                     admission.refused(command.reason(), source.as_str());
                 } else {
                     drop(admission);
-                    if let Some(job) = job {
-                        job.error();
+                    if let Some(job) = &original.options.job {
+                        job.0.error();
                     }
                 }
             }
             tracing::info!(reason = %command.reason(), "csrf: the source page was not fetched; the request goes as it is");
-            None
+            Fetched::default()
         }
     }
 }

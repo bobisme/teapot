@@ -39,6 +39,9 @@ fn wait(state: &mut State, job: u64, lane: JobLane, k: &HostKey) -> u64 {
             queued: false,
             probe: None,
             weight: 1,
+            deadline: None,
+            tag: None,
+            since: Duration::ZERO,
         },
     );
     id
@@ -75,6 +78,7 @@ fn ask_hold(state: &mut State, k: &HostKey, span: Duration) -> u64 {
             span: span.min(MAX_HOLD),
             queued: false,
             until: None,
+            drain_from: None,
             lapsed: None,
             relayed: 0,
         },
@@ -82,8 +86,42 @@ fn ask_hold(state: &mut State, k: &HostKey, span: Duration) -> u64 {
     id
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "every caller hands it the step just taken"
+)]
 fn hold_granted(step: HoldStep) -> bool {
     matches!(step, HoldStep::Granted(_))
+}
+
+/// bn-30ze: a drain that does not end within `MAX_DRAIN` of the hold holding
+/// its host lapses: the waiters go, and the hold says why.
+#[test]
+fn a_drain_past_its_bound_lapses_and_opens_the_host() {
+    let mut s = State::default();
+    let k = key("app.example");
+    let mut now = Duration::ZERO;
+    let stuck = wait(&mut s, 2, FULL, &k);
+    let _g = granted(s.try_take(stuck, LIMITS, now)).expect("in flight");
+    let h = ask_hold(&mut s, &k, Duration::from_secs(10));
+    now += 5 * MS;
+    // Draining: it looks again at its bound at the latest.
+    assert_eq!(s.try_hold(h, now), HoldStep::Wait(Some(MAX_DRAIN)));
+    let next = wait(&mut s, 3, FULL, &k);
+    now += MAX_DRAIN - MS;
+    match s.try_take(next, LIMITS, now) {
+        Step::Wait(Some(d)) => assert_eq!(d, MS, "held until the drain's bound"),
+        step => panic!("held while it drains: {step:?}"),
+    }
+    now += MS;
+    assert!(
+        granted(s.try_take(next, LIMITS, now)).is_some(),
+        "the host opens at the bound"
+    );
+    match s.try_hold(h, now) {
+        HoldStep::Lapsed(l) => assert_eq!(l.reason, LANE_DRAIN_EXPIRED),
+        step => panic!("lapsed: {step:?}"),
+    }
 }
 
 #[test]

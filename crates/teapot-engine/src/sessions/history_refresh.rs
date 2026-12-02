@@ -104,6 +104,8 @@ impl Found {
             refreshed: Vec::new(),
             fetched,
             note: note.map(str::to_owned),
+            reason: None,
+            relogin: None,
             learned: 0,
             source_origin: (!self.mismatch).then(|| self.origin()),
             source_flow: Some(self.flow.0),

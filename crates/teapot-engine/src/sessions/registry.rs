@@ -531,6 +531,10 @@ struct Inner {
     /// bn-1143: one turn per session for the sends that carry a CSRF token
     /// (`csrf.rs`, "One send at a time").
     csrf_turns: Mutex<BTreeMap<SessionName, Arc<asupersync::sync::Mutex<()>>>>,
+    /// bn-30ze: the task that holds each session's CSRF turn now (`csrf.rs`,
+    /// "Lock order"): the turn is not re-entrant, so a task that asks for a
+    /// turn it holds would wait for itself.
+    csrf_holders: Mutex<BTreeMap<SessionName, asupersync::types::TaskId>>,
     /// bn-2pcb: compiled logged-out rules and logged-out events, per
     /// session (`super::logged_out`).
     logged_out: super::logged_out::Tracker,
@@ -580,6 +584,7 @@ impl Sessions {
                 flusher: Mutex::new(None),
                 bound: AtomicUsize::new(0),
                 csrf_turns: Mutex::new(BTreeMap::new()),
+                csrf_holders: Mutex::new(BTreeMap::new()),
                 logged_out: super::logged_out::Tracker::default(),
             }),
         }
@@ -1190,6 +1195,38 @@ impl Sessions {
                 .entry(name.clone())
                 .or_insert_with(|| Arc::new(asupersync::sync::Mutex::new(()))),
         )
+    }
+
+    /// bn-30ze: the task that holds `name`'s CSRF turn, if one does.
+    pub(crate) fn csrf_turn_holder(&self, name: &SessionName) -> Option<asupersync::types::TaskId> {
+        self.inner
+            .csrf_holders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .copied()
+    }
+
+    /// bn-30ze: records that `holder` took `name`'s CSRF turn, or (`None`)
+    /// that its holder let it go.
+    pub(crate) fn csrf_turn_held_by(
+        &self,
+        name: &SessionName,
+        holder: Option<asupersync::types::TaskId>,
+    ) {
+        let mut holders = self
+            .inner
+            .csrf_holders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match holder {
+            Some(task) => {
+                holders.insert(name.clone(), task);
+            }
+            None => {
+                holders.remove(name);
+            }
+        }
     }
 
     /// Writes every change made so far, on this thread.

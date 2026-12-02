@@ -359,12 +359,26 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "reason": {
+            "description": "With `not-refreshed`, why, when it is known: `source-logged-out`\n(the source page's answer was logged out), `turn-wait-expired` (no\nturn on the source page's host in time) or `csrf-turn-held`. Absent\notherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "refreshed": {
             "description": "Tokens replaced, in order.",
             "items": {
               "$ref": "#/$defs/CsrfEditUsed"
             },
             "type": "array"
+          },
+          "relogin": {
+            "description": "What the relogin after a logged-out source answer did (the login's\naction word, as `relogin.action`). Absent when there was none.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "source_flow": {
             "default": null,

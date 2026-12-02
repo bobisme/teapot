@@ -173,8 +173,8 @@ use time::OffsetDateTime;
 
 pub use budget::{Account, Budget, Exhausted, JobPlan, RefusedRequest};
 pub use lanes::{
-    GroupError, HostHold, HostKey, JobLane, JobWaiting, LaneError, LaneLapsed, LaneLimits,
-    LaneSlot, Lanes, LanesStatus, ProbeError, TimingLane,
+    Exclusive, GroupError, HostHold, HostKey, JobLane, JobWaiting, LaneError, LaneLapsed,
+    LaneLimits, LaneSlot, Lanes, LanesStatus, ProbeError, TimingLane, WaitTag,
 };
 pub use record::{JobRecords, MemoryRecords, RecordOp, RowAck, WriterRecords};
 pub use region::{JobRegion, RegionError};
@@ -1137,8 +1137,8 @@ impl Jobs {
             job: JobRef {
                 jobs: self.clone(),
                 shared,
-                nested: false,
                 nested_host: None,
+                tag: None,
                 scope: None,
             },
             life: Some(life),
@@ -1628,12 +1628,15 @@ impl RequestTarget {
 pub struct JobRef {
     jobs: Jobs,
     shared: Arc<Shared>,
-    /// bn-k64x: admits without a turn of the per-host limiter
-    /// ([`JobRef::nested`]).
-    nested: bool,
+    /// bn-k64x: inside a held admission to this host
+    /// ([`JobRef::nested_for_host`]): a request to it borrows the caller's
+    /// slot (no turn of the per-host limiter); one to any other host takes
+    /// its turn there and waits at most [`lanes::NESTED_WAIT`] (bn-30ze).
     /// A solve borrows the already-held lane only for its challenged host;
     /// subresources to every other host use the ordinary shared lanes.
     nested_host: Option<HostKey>,
+    /// bn-30ze: the mark its waits for a turn carry ([`JobRef::tagged`]).
+    tag: Option<WaitTag>,
     scope: Option<Arc<RequestScope>>,
 }
 
@@ -1811,36 +1814,40 @@ impl JobRef {
     }
 
     /// bn-k64x: the same job, for requests made INSIDE one of its admitted
-    /// requests while that request's admission is still held: a session's
-    /// re-login and its one retry, a job's one retry of an unknown-outcome
-    /// `GET` (`crate::sessions::sender`). Its [`JobRef::admit`] checks the
-    /// same things (the job not ended, the host not stopped, the budgets,
-    /// the stop, the window) and counts the same way, but takes no turn of
+    /// requests to `host` while that request's admission is still held: a
+    /// session's re-login and its one retry, a job's one retry of an
+    /// unknown-outcome `GET` (`crate::sessions::sender`), the CSRF source
+    /// fetch, a solve. Its [`JobRef::admit`] checks the same things (the job
+    /// not ended, the host not stopped, the budgets, the stop, the window)
+    /// and counts the same way. A request to `host` itself takes no turn of
     /// the per-host limiter: the caller already holds the host's slot, and
     /// waiting for a second one while every slot is held by senders that
-    /// wait on this one would never end.
-    #[must_use]
-    pub fn nested(&self) -> Self {
-        Self {
-            jobs: self.jobs.clone(),
-            shared: Arc::clone(&self.shared),
-            nested: true,
-            nested_host: None,
-            scope: self.scope.clone(),
-        }
-    }
-
-    /// Nested work that may borrow the caller's held lane only for one exact
-    /// scheme/host/port key. Every other destination retains normal
-    /// rate/concurrency isolation.
+    /// wait on this one would never end. A request to any other host takes
+    /// its ordinary turn there (its rate, its slots, its timing holds: never
+    /// a bypass), and (bn-30ze) waits for it at most [`lanes::NESTED_WAIT`]:
+    /// the caller holds a slot meanwhile, and slots of different hosts are
+    /// taken in no fixed order, so an unbounded wait here could close a
+    /// cycle (`lanes` module docs, "Waits made while holding a slot"). Past
+    /// the bound it is skipped ([`lanes::TURN_WAIT_EXPIRED`]): nothing sent,
+    /// nothing spent.
     #[must_use]
     pub fn nested_for_host(&self, host: &HostKey) -> Self {
         Self {
             jobs: self.jobs.clone(),
             shared: Arc::clone(&self.shared),
-            nested: true,
             nested_host: Some(host.clone()),
+            tag: self.tag,
             scope: self.scope.clone(),
+        }
+    }
+
+    /// bn-30ze: the same job, its waits for a turn marked `tag`, so another
+    /// task can see what this work waits for ([`Lanes::waits_tagged`]).
+    #[must_use]
+    pub fn tagged(&self, tag: WaitTag) -> Self {
+        Self {
+            tag: Some(tag),
+            ..self.clone()
         }
     }
 
@@ -2022,7 +2029,7 @@ impl JobRef {
         label: impl Into<String>,
         target: &RequestTarget,
     ) -> Result<Admission, AdmitError> {
-        match self.admit_as(cx, label.into(), target, None).await {
+        match self.admit_as(cx, label.into(), target, None, None).await {
             Ok(admission) => Ok(admission),
             Err(ProbeError::Admit(e)) => Err(e),
             // Only a probe's turn lapses with its lane (bn-2umc).
@@ -2030,14 +2037,44 @@ impl JobRef {
         }
     }
 
+    /// bn-30ze: [`JobRef::admit`] that waits at most `within` for the
+    /// host's turn (`Duration::ZERO`: only a turn free now). Past it the
+    /// request is skipped ([`lanes::TURN_WAIT_EXPIRED`]): nothing sent,
+    /// nothing spent. A request that borrows the caller's slot
+    /// ([`JobRef::nested_for_host`]) never waits; a nested request to
+    /// another host waits at most the shorter of `within` and
+    /// [`lanes::NESTED_WAIT`].
+    ///
+    /// # Errors
+    ///
+    /// As [`JobRef::admit`].
+    pub async fn admit_within(
+        &self,
+        cx: &Cx,
+        label: impl Into<String>,
+        target: &RequestTarget,
+        within: Duration,
+    ) -> Result<Admission, AdmitError> {
+        match self
+            .admit_as(cx, label.into(), target, None, Some(within))
+            .await
+        {
+            Ok(admission) => Ok(admission),
+            Err(ProbeError::Admit(e)) => Err(e),
+            Err(ProbeError::Lapsed(_)) => Err(self.ended().into()),
+        }
+    }
+
     /// [`JobRef::admit`], or with `probe` a timing probe's turn on that
-    /// held lane (bn-2umc, [`lanes::TimingLane::admit`]).
+    /// held lane (bn-2umc, [`lanes::TimingLane::admit`]); waiting at most
+    /// `within` for the turn (bn-30ze).
     async fn admit_as(
         &self,
         cx: &Cx,
         label: String,
         target: &RequestTarget,
         probe: Option<u64>,
+        within: Option<Duration>,
     ) -> Result<Admission, ProbeError> {
         let key = HostKey::new(&target.scheme, &target.host, target.port);
         self.host_check(&key)?;
@@ -2054,15 +2091,30 @@ impl JobRef {
         let mut admission = self.admit_now(label).map_err(AdmitError::from)?;
         admission.target = Some(unreachable::target_key(&target.host, target.port));
         admission.scope = scope;
-        // bn-k64x: inside a held admission, no second turn (`nested`).
-        if self.nested && self.nested_host.as_ref().is_none_or(|host| host == &key) {
+        // bn-k64x: inside a held admission to this host, no second turn.
+        if self.nested_host.as_ref() == Some(&key) {
             return Ok(admission);
         }
-        let turn =
-            self.jobs
-                .inner
-                .lanes
-                .acquire_as(cx, key, self.shared.id, self.shared.lane, probe, 1);
+        // bn-30ze: inside a held admission to another host, a bounded wait
+        // (`nested_for_host`): the caller holds its slot meanwhile.
+        let within = match (&self.nested_host, within) {
+            (Some(_), Some(w)) => Some(w.min(lanes::NESTED_WAIT)),
+            (Some(_), None) => Some(lanes::NESTED_WAIT),
+            (None, within) => within,
+        };
+        let ask = lanes::Ask {
+            probe,
+            within,
+            tag: self.tag,
+            ..lanes::Ask::one()
+        };
+        let turn = self.jobs.inner.lanes.acquire_as(
+            cx,
+            key.clone(),
+            self.shared.id,
+            self.shared.lane,
+            ask,
+        );
         match admission.ticket.cut(cx, turn).await {
             Ok(lanes::Turn::Slot(slot)) => {
                 admission.slot = Some(slot);
@@ -2071,6 +2123,26 @@ impl JobRef {
             Ok(lanes::Turn::Lapsed(lapsed)) => {
                 drop(admission);
                 Err(lapsed.into())
+            }
+            Ok(lanes::Turn::Expired) => {
+                drop(admission);
+                let waited = within.unwrap_or_default();
+                let when = if waited.is_zero() {
+                    "was free".to_owned()
+                } else {
+                    format!("came within {} s", waited.as_secs())
+                };
+                let why = if self.nested_host.is_some() {
+                    "it was made inside another request, which holds a slot meanwhile, so it does not wait longer"
+                } else {
+                    "it does not wait longer"
+                };
+                Err(AdmitError::Skipped(Skipped {
+                    message: format!("no turn on {key} {when}; {why}, and nothing was sent"),
+                    host: key.host,
+                    reason: lanes::TURN_WAIT_EXPIRED,
+                })
+                .into())
             }
             Ok(lanes::Turn::Cancelled) => {
                 drop(admission);

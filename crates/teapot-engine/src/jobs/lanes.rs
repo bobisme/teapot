@@ -65,7 +65,15 @@
 //!    first served, across jobs.
 //! 2. Once it is first, no new request of any job (its own job too) gets a
 //!    turn on the host, and it waits until the host's requests in flight
-//!    have ended (the drain).
+//!    have ended (the drain). **The drain is bounded** (bn-30ze): when the
+//!    requests in flight have not all ended [`MAX_DRAIN`] (30 s) after it
+//!    started holding new turns, the hold lapses ([`LANE_DRAIN_EXPIRED`]):
+//!    it leaves the queue, the host opens, and [`JobRef::timing_lane`]
+//!    answers `Skipped` with that reason, so the timing check reports a
+//!    refused measurement (never a verdict). A request in flight may wait
+//!    on something else while it holds its slot (a session's CSRF turn,
+//!    its login, a turn on another host); without the bound one such wait
+//!    held every new turn of the host for as long as it lasted.
 //! 3. Then it holds the host for at most its `hold` (never more than
 //!    [`MAX_HOLD`], 60 s, from the grant). Its probes go through
 //!    [`TimingLane::admit`] one at a time: a probe's turn comes only while
@@ -89,15 +97,46 @@
 //!    the peer reads that close is the peer's business.
 //!
 //! **Fairness, stated.** A request held by a lane waits for at most one
-//! hold (at most [`MAX_HOLD`]) plus the drain: when a hold ends, every
+//! hold (at most [`MAX_HOLD`]) plus its drain (at most [`MAX_DRAIN`]):
+//! when a hold ends or lapses, every
 //! request that was waiting on the host then is served before the next
 //! hold of the host may start draining. A job that asks for the lane again
 //! queues behind every hold already asked for. So a job asking for the
 //! lane in a loop gets at most one hold in turn, and between two of its
 //! holds the other jobs' waiting requests all go.
 //!
-//! Requests made inside a probe's held admission ([`JobRef::nested`]: a
-//! session's re-login) take no turn, as everywhere.
+//! A request made inside a probe's held admission to the same host
+//! ([`JobRef::nested_for_host`]: a session's retry) takes no turn, as
+//! everywhere.
+//!
+//! # Waits made while holding a slot (bn-30ze)
+//!
+//! A request holds its slot on its host for the whole send, and a send may
+//! wait for more while it holds it: the session's CSRF turn, its login
+//! turn, a turn on another host for a request it makes (the CSRF source
+//! page, a login step). The slots of different hosts are taken in no fixed
+//! order (each sender's own host first, whatever it is), so no lock order
+//! over hosts exists, and a wait for a second host's turn while holding a
+//! first's can close a cycle (sender X holds B and waits for A, Y holds A
+//! and waits for B; or Y waits for B while the senders holding B's slots
+//! wait for a turn of the session that Y holds). So:
+//!
+//! - **A request made inside a held admission never waits unbounded.** To
+//!   the caller's own host it borrows the caller's slot (no turn, no wait:
+//!   [`JobRef::nested_for_host`]); to any other host it takes its ordinary
+//!   turn there (rate, slots, timing holds: never a bypass) and waits at
+//!   most [`NESTED_WAIT`] for it; then it is skipped
+//!   ([`TURN_WAIT_EXPIRED`], nothing sent, nothing spent) and the outer
+//!   send goes on without it. That bound breaks every cycle through the
+//!   limiter.
+//! - **A timing hold's drain is bounded** ([`MAX_DRAIN`], above): a hold
+//!   never stalls its host behind a slot holder that waits on something.
+//! - **The session's turns come after the limiter's** (`sessions/csrf.rs`,
+//!   `sessions/login.rs`): the CSRF turn is never held while waiting for a
+//!   limiter turn, and a sender waiting for the login turn stops waiting
+//!   when the login waits for a turn on the host whose slot it holds. These
+//!   keep the bound above for the rare cycle that is left, instead of the
+//!   common one.
 //!
 //! **Relayed traffic is never held** (the proxy cannot hold a browser).
 //! The relay reports each request it lets through ([`Lanes::relayed`],
@@ -138,7 +177,7 @@ use serde::Serialize;
 use teapot_core::names::canonical::{WireHost, canonicalize_server_name};
 use teapot_store::config::jobs::JobLimits;
 
-use super::{Admission, AdmitError, JobRef, RequestTarget};
+use super::{Admission, AdmitError, JobRef, RequestTarget, Skipped};
 use crate::clock::SharedClock;
 use crate::stop::{JobId, Ticket};
 
@@ -146,6 +185,25 @@ use crate::stop::{JobId, Ticket};
 pub const MAX_HOSTS: usize = 4_096;
 /// The longest one exclusive hold of a host lasts, from its grant.
 pub const MAX_HOLD: Duration = Duration::from_secs(60);
+/// bn-30ze: the longest a hold drains its host.
+///
+/// It holds every new turn of the host while it waits for the requests in
+/// flight there to end, counted from when it started holding them. Then it
+/// lapses ([`LANE_DRAIN_EXPIRED`]).
+pub const MAX_DRAIN: Duration = Duration::from_secs(30);
+/// bn-30ze: the longest a nested request waits for a turn on another host.
+///
+/// A nested request is made inside another request's held admission
+/// (module docs, "Waits made while holding a slot"). The bound is long
+/// enough for one timing hold there to drain and run out, the longest an
+/// unbusy host keeps a turn back.
+pub const NESTED_WAIT: Duration = Duration::from_secs(MAX_DRAIN.as_secs() + MAX_HOLD.as_secs());
+/// [`LaneLapsed::reason`], and the timing lane's `Skipped` reason: the hold
+/// was not granted within [`MAX_DRAIN`] of holding its host.
+pub const LANE_DRAIN_EXPIRED: &str = "lane-drain-expired";
+/// The `Skipped` reason of a request made inside a held admission that did
+/// not get its turn on another host within [`NESTED_WAIT`].
+pub const TURN_WAIT_EXPIRED: &str = "turn-wait-expired";
 /// [`LaneLapsed::reason`]: the hold reached its end.
 pub const LANE_EXPIRED: &str = "lane-expired";
 /// [`LaneLapsed::reason`]: a stop reached the job (or the lane was released).
@@ -317,6 +375,27 @@ pub struct JobWaiting {
     pub hosts: Vec<String>,
 }
 
+/// bn-30ze: a mark on the turns some work waits for (a session's login
+/// run, `JobRef::tagged`), so another task can ask whether that work waits
+/// for a turn on a host ([`Lanes::waits_tagged`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WaitTag(u64);
+
+impl WaitTag {
+    /// A tag no other has.
+    #[must_use]
+    pub fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Default for WaitTag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Default)]
 struct PerJob {
     /// Earliest time of this job's next turn on the host.
@@ -379,6 +458,38 @@ struct Waiter {
     /// bn-ubh3: the slots the turn takes at once: 1, or a race's N on its
     /// own held host ([`TimingLane::admit_group`]).
     weight: u32,
+    /// bn-30ze: when it gives up (a request made inside a held admission,
+    /// [`NESTED_WAIT`]); `None`: it waits until it is cancelled.
+    deadline: Option<Duration>,
+    /// bn-30ze: the work it waits for ([`WaitTag`]).
+    tag: Option<WaitTag>,
+    /// bn-30ze: when it began to wait.
+    since: Duration,
+}
+
+/// What one wait for a turn asks for ([`Lanes::acquire_as`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Ask {
+    /// bn-2umc: a probe of this hold.
+    pub(super) probe: Option<u64>,
+    /// bn-ubh3: the slots it takes at once.
+    pub(super) weight: u32,
+    /// bn-30ze: the longest it waits ([`Turn::Expired`] after).
+    pub(super) within: Option<Duration>,
+    /// bn-30ze: the work it waits for.
+    pub(super) tag: Option<WaitTag>,
+}
+
+impl Ask {
+    /// One ordinary turn.
+    pub(super) const fn one() -> Self {
+        Self {
+            probe: None,
+            weight: 1,
+            within: None,
+            tag: None,
+        }
+    }
 }
 
 /// bn-2umc: one exclusive hold of a host, asked for or granted.
@@ -391,11 +502,24 @@ struct Hold {
     queued: bool,
     /// When it ends, once granted.
     until: Option<Duration>,
+    /// bn-30ze: when it began to hold its host's new turns while it waits
+    /// for the drain; it lapses [`MAX_DRAIN`] later if not granted.
+    drain_from: Option<Duration>,
     /// Why it ended before its holder let go; it is out of its host's queue
     /// then and stays here only for the holder to read.
     lapsed: Option<LaneLapsed>,
     /// Relayed requests to the host seen while it was held.
     relayed: u64,
+}
+
+impl Hold {
+    /// bn-30ze: when it stops holding its host at the latest: the end of
+    /// its hold once granted, else [`MAX_DRAIN`] after its drain began;
+    /// `None` before either.
+    fn end(&self) -> Option<Duration> {
+        self.until
+            .or_else(|| self.drain_from.map(|from| from.saturating_add(MAX_DRAIN)))
+    }
 }
 
 /// A probe asked for a turn on a lane that has ended: nothing was sent.
@@ -418,6 +542,19 @@ impl LaneLapsed {
             message: format!(
                 "the timing lane of {key} reached the end of its hold (at most {} s); the probe was not sent",
                 MAX_HOLD.as_secs()
+            ),
+        }
+    }
+
+    /// bn-30ze: the drain ran past [`MAX_DRAIN`].
+    fn drain_expired(key: &HostKey, in_flight: u32) -> Self {
+        let s = if in_flight == 1 { "" } else { "s" };
+        Self {
+            host: key.to_string(),
+            reason: LANE_DRAIN_EXPIRED,
+            message: format!(
+                "the timing lane of {key} was not granted: {in_flight} request{s} in flight to it did not end within {} s while it held the host, so it let the host go; the timing check was skipped and nothing was sent",
+                MAX_DRAIN.as_secs()
             ),
         }
     }
@@ -495,16 +632,23 @@ enum Step {
 }
 
 /// bn-2umc: what asking for a hold gave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum HoldStep {
     /// Held until then.
     Granted(Duration),
     /// Look again after this long, or when the limiter changes (`None`).
     Wait(Option<Duration>),
+    /// bn-30ze: its drain ran past [`MAX_DRAIN`]; it left the queue.
+    Lapsed(LaneLapsed),
 }
 
 fn period(rate: u32) -> Duration {
     Duration::from_secs(1) / rate.max(1)
+}
+
+/// Whole seconds, rounded up (so a wait still running never reads 0 s).
+fn secs_up(d: Duration) -> u64 {
+    d.as_secs() + u64::from(d.subsec_nanos() > 0)
 }
 
 #[derive(Debug, Default)]
@@ -528,10 +672,17 @@ impl State {
         }
         let id = *host.holds.front()?;
         let hold = self.holds.get(&id)?;
-        match hold.until {
-            Some(until) if until <= now => None,
+        match hold.end() {
+            // bn-30ze: past its hold, or past its drain's bound.
+            Some(end) if end <= now => None,
             _ => Some(id),
         }
+    }
+
+    /// bn-30ze: when hold `id` stops holding its host at the latest: the
+    /// end of its hold once granted, else of its drain once that began.
+    fn hold_end(&self, id: u64) -> Option<Duration> {
+        self.holds.get(&id).and_then(Hold::end)
     }
 
     /// bn-29t8: why a request of `job` (its lane `lane`) waits on `host`
@@ -545,12 +696,18 @@ impl State {
         now: Duration,
     ) -> String {
         if let Some(id) = self.active_hold(host, now) {
-            return self.holds.get(&id).and_then(|h| h.until).map_or_else(
+            let hold = self.holds.get(&id);
+            return hold.and_then(|h| h.until).map_or_else(
                 || {
                     let s = if host.in_flight == 1 { "" } else { "s" };
+                    // bn-30ze: the drain is bounded; say when it lapses.
+                    let left = hold
+                        .and_then(Hold::end)
+                        .map_or(MAX_DRAIN, |end| end.saturating_sub(now));
                     format!(
-                        "a timing hold waits for {} request{s} in flight to it to end and holds every new turn until then",
-                        host.in_flight
+                        "a timing hold waits for {} request{s} in flight to it to end and holds every new turn until then, for at most {} s more (then the hold lapses and its timing check is skipped)",
+                        host.in_flight,
+                        secs_up(left)
                     )
                 },
                 |until| {
@@ -592,17 +749,37 @@ impl State {
         }
     }
 
-    /// bn-2umc: ends the host's first hold when its time is up.
+    /// bn-2umc: ends the host's first hold when its time is up. bn-30ze:
+    /// notes when it began to drain (to hold the host's new turns), and
+    /// ends it, not granted, [`MAX_DRAIN`] later.
     fn tidy(&mut self, key: &HostKey, now: Duration) {
-        let Some(id) = self.hosts.get(key).and_then(|h| h.holds.front().copied()) else {
+        let Some(host) = self.hosts.get(key) else {
             return;
         };
-        if self
-            .holds
-            .get(&id)
-            .is_some_and(|h| h.lapsed.is_none() && h.until.is_some_and(|u| u <= now))
-        {
-            self.end_hold(id, Some(LaneLapsed::expired(key)));
+        let Some(id) = host.holds.front().copied() else {
+            return;
+        };
+        let in_flight = host.in_flight;
+        let draining = self.active_hold(host, now) == Some(id);
+        let Some(hold) = self.holds.get_mut(&id) else {
+            return;
+        };
+        if hold.lapsed.is_some() {
+            return;
+        }
+        let lapsed = match (hold.until, hold.drain_from) {
+            (Some(until), _) => (until <= now).then(|| LaneLapsed::expired(key)),
+            (None, Some(from)) => (from.saturating_add(MAX_DRAIN) <= now)
+                .then(|| LaneLapsed::drain_expired(key, in_flight)),
+            (None, None) => {
+                if draining {
+                    hold.drain_from = Some(now);
+                }
+                None
+            }
+        };
+        if let Some(lapsed) = lapsed {
+            self.end_hold(id, Some(lapsed));
         }
     }
 
@@ -678,6 +855,10 @@ impl State {
             }
         }
         self.tidy(&key, now);
+        // bn-30ze: its drain ran past its bound; the host is open again.
+        if let Some(lapsed) = self.holds.get(&id).and_then(|h| h.lapsed.clone()) {
+            return HoldStep::Lapsed(lapsed);
+        }
         let Some(host) = self.hosts.get(&key) else {
             return HoldStep::Wait(None);
         };
@@ -691,7 +872,8 @@ impl State {
             return HoldStep::Wait(ahead.map(|u| u.saturating_sub(now)));
         }
         if self.active_hold(host, now) != Some(id) || host.in_flight > 0 {
-            return HoldStep::Wait(None);
+            // Draining: look again at its bound at the latest (bn-30ze).
+            return HoldStep::Wait(self.hold_end(id).map(|end| end.saturating_sub(now)));
         }
         let until = now + span;
         if let Some(host) = self.hosts.get_mut(&key) {
@@ -774,10 +956,10 @@ impl State {
             // turns it away).
             (Some(_), _) => return Err(None),
             // bn-2umc: the host is held (or draining for a hold): every
-            // other request waits, until the hold's end at the latest.
+            // other request waits, until the hold's end at the latest (or
+            // its drain's bound, bn-30ze).
             (None, Some(h)) => {
-                let until = self.holds.get(&h).and_then(|h| h.until);
-                return Err(until.map(|u| u.saturating_sub(now)));
+                return Err(self.hold_end(h).map(|u| u.saturating_sub(now)));
             }
             // bn-3h1n: a probe is still in flight to the host after its
             // hold ended: its connection may still be open, so nothing
@@ -1022,24 +1204,27 @@ impl Lanes {
         job: JobId,
         lane: JobLane,
     ) -> Option<LaneSlot> {
-        match self.acquire_as(cx, key, job, lane, None, 1).await {
+        match self.acquire_as(cx, key, job, lane, Ask::one()).await {
             Turn::Slot(slot) => Some(slot),
-            Turn::Cancelled | Turn::Lapsed(_) => None,
+            Turn::Cancelled | Turn::Lapsed(_) | Turn::Expired => None,
         }
     }
 
-    /// [`Lanes::acquire`], or with `probe` the turn of a probe of that hold
-    /// (bn-2umc): it goes alone on the held host, and ends
-    /// [`Turn::Lapsed`] once the hold has ended.
+    /// [`Lanes::acquire`] as `ask` says: with a probe, the turn of a probe
+    /// of that hold (bn-2umc: it goes alone on the held host, and ends
+    /// [`Turn::Lapsed`] once the hold has ended); with `within` (bn-30ze),
+    /// it gives up after that long ([`Turn::Expired`]), its place in the
+    /// queue left.
     pub(super) async fn acquire_as(
         &self,
         cx: &Cx,
         key: HostKey,
         job: JobId,
         lane: JobLane,
-        probe: Option<u64>,
-        weight: u32,
+        ask: Ask,
     ) -> Turn {
+        let start = self.inner.clock.monotonic();
+        let deadline = ask.within.map(|within| start.saturating_add(within));
         let id = {
             let mut state = self.state();
             state.next_waiter += 1;
@@ -1051,8 +1236,11 @@ impl Lanes {
                     lane,
                     key: key.clone(),
                     queued: false,
-                    probe,
-                    weight: weight.max(1),
+                    probe: ask.probe,
+                    weight: ask.weight.max(1),
+                    deadline,
+                    tag: ask.tag,
+                    since: start,
                 },
             );
             id
@@ -1068,7 +1256,7 @@ impl Lanes {
             notified.as_mut().enable();
             let now = self.inner.clock.monotonic();
             let step = self.state().try_take(id, self.inner.limits, now);
-            let wait = match step {
+            let mut wait = match step {
                 Step::Granted(grant) => {
                     guard.done = true;
                     self.inner.notify.notify_waiters();
@@ -1088,6 +1276,14 @@ impl Lanes {
                 Step::Wait(Some(d)) => d.min(RECHECK),
                 Step::Wait(None) => RECHECK,
             };
+            // bn-30ze: a bounded wait ends at its bound; the guard leaves
+            // the queue.
+            if let Some(deadline) = deadline {
+                if now >= deadline {
+                    return Turn::Expired;
+                }
+                wait = wait.min(deadline.saturating_sub(now));
+            }
             // A sleep ends early when the task is cancelled.
             let _ = asupersync::time::timeout(cx.now(), wait, notified).await;
             if cx.is_cancel_requested() {
@@ -1100,14 +1296,16 @@ impl Lanes {
     /// docs, "The timing lane"): first come first served among holds, then
     /// until nothing is in flight to the host while every other request to
     /// it waits; then held for `hold` (at most [`MAX_HOLD`]) or until the
-    /// [`HostHold`] is dropped. `None` when the task was cancelled while it
-    /// waited (dropping the future leaves the queue).
+    /// [`HostHold`] is dropped. [`Exclusive::Cancelled`] when the task was
+    /// cancelled while it waited (dropping the future leaves the queue);
+    /// [`Exclusive::Lapsed`] (bn-30ze) when the drain did not end within
+    /// [`MAX_DRAIN`] of holding the host: it let the host go.
     ///
     /// The building block of [`JobRef::timing_lane`], which a job uses: it
     /// ties the hold to the job's stop path and admits its probes. Do not
     /// wait for it while holding an admission to the same host: the drain
-    /// would wait for that admission until the hold ahead (if any) ends.
-    pub async fn exclusive(&self, cx: &Cx, key: HostKey, hold: Duration) -> Option<HostHold> {
+    /// would wait for that admission until it lapses.
+    pub async fn exclusive(&self, cx: &Cx, key: HostKey, hold: Duration) -> Exclusive {
         let id = {
             let mut state = self.state();
             state.next_waiter += 1;
@@ -1119,6 +1317,7 @@ impl Lanes {
                     span: hold.min(MAX_HOLD),
                     queued: false,
                     until: None,
+                    drain_from: None,
                     lapsed: None,
                     relayed: 0,
                 },
@@ -1141,19 +1340,26 @@ impl Lanes {
                     guard.done = true;
                     // The requests it held see it now holds the host.
                     self.inner.notify.notify_waiters();
-                    return Some(HostHold {
+                    return Exclusive::Held(HostHold {
                         lanes: self.clone(),
                         id,
                         key,
                         until,
                     });
                 }
+                HoldStep::Lapsed(lapsed) => {
+                    // The guard forgets the hold; the requests it held see
+                    // the host open.
+                    drop(guard);
+                    self.inner.notify.notify_waiters();
+                    return Exclusive::Lapsed(lapsed);
+                }
                 HoldStep::Wait(Some(d)) => d.min(RECHECK),
                 HoldStep::Wait(None) => RECHECK,
             };
             let _ = asupersync::time::timeout(cx.now(), wait, notified).await;
             if cx.is_cancel_requested() {
-                return None;
+                return Exclusive::Cancelled;
             }
         }
     }
@@ -1250,26 +1456,60 @@ impl Lanes {
         let now = self.inner.clock.monotonic();
         let limits = self.inner.limits;
         let state = self.state();
-        let mut by_host: BTreeMap<&HostKey, (u64, JobLane)> = BTreeMap::new();
+        // Per host: the waiters, the lane, and (bn-30ze) the bounded ones
+        // with the soonest bound.
+        let mut by_host: BTreeMap<&HostKey, (u64, JobLane, u64, Option<Duration>)> =
+            BTreeMap::new();
         for w in state.waiters.values().filter(|w| w.job == job) {
             if by_host.len() >= WAITING_LISTED && !by_host.contains_key(&w.key) {
                 continue;
             }
-            by_host.entry(&w.key).or_insert((0, w.lane)).0 += 1;
+            let entry = by_host.entry(&w.key).or_insert((0, w.lane, 0, None));
+            entry.0 += 1;
+            if let Some(deadline) = w.deadline {
+                entry.2 += 1;
+                entry.3 = Some(entry.3.map_or(deadline, |d| d.min(deadline)));
+            }
         }
         let waits = by_host
             .into_iter()
-            .map(|(key, (n, lane))| {
+            .map(|(key, (n, lane, bounded, soonest))| {
                 let cause = state.hosts.get(key).map_or_else(
                     || "its turn".to_owned(),
                     |host| state.wait_cause(host, job, lane, limits, now),
                 );
                 let (s, verb) = if n == 1 { ("", "waits") } else { ("s", "wait") };
-                format!("{n} request{s} {verb} for a turn on {key}: {cause}")
+                let bound = soonest.map_or_else(String::new, |deadline| {
+                    let left = secs_up(deadline.saturating_sub(now));
+                    if bounded == n && n == 1 {
+                        format!(
+                            " (made inside another request: it gives up in at most {left} s)"
+                        )
+                    } else if bounded == n {
+                        format!(
+                            " (made inside other requests: they give up in at most {left} s)"
+                        )
+                    } else {
+                        format!(
+                            " ({bounded} of them made inside other requests give up in at most {left} s)"
+                        )
+                    }
+                });
+                format!("{n} request{s} {verb} for a turn on {key}: {cause}{bound}")
             })
             .collect();
         drop(state);
         waits
+    }
+
+    /// bn-30ze: true when work tagged `tag` (`JobRef::tagged`) has waited at
+    /// least `for_at_least` for a turn on `key`.
+    #[must_use]
+    pub fn waits_tagged(&self, tag: WaitTag, key: &HostKey, for_at_least: Duration) -> bool {
+        let now = self.inner.clock.monotonic();
+        self.state().waiters.values().any(|w| {
+            w.tag == Some(tag) && &w.key == key && now.saturating_sub(w.since) >= for_at_least
+        })
     }
 
     /// The limiter for `proxy status`.
@@ -1337,6 +1577,20 @@ pub(super) enum Turn {
     /// The task was cancelled while it waited.
     Cancelled,
     /// bn-2umc: the probe's lane ended.
+    Lapsed(LaneLapsed),
+    /// bn-30ze: a bounded wait ([`Ask::within`]) ran out; it left the queue.
+    Expired,
+}
+
+/// What [`Lanes::exclusive`] gave.
+#[derive(Debug)]
+pub enum Exclusive {
+    /// The host, held.
+    Held(HostHold),
+    /// The task was cancelled while it waited.
+    Cancelled,
+    /// bn-30ze: the drain did not end within [`MAX_DRAIN`]; it let the host
+    /// go ([`LANE_DRAIN_EXPIRED`]).
     Lapsed(LaneLapsed),
 }
 
@@ -1440,7 +1694,10 @@ impl JobRef {
     ///
     /// As [`JobRef::admit`]: [`AdmitError::Ended`] (the job is over, or a
     /// stop reached it while it waited), [`AdmitError::Skipped`] (the job
-    /// stopped work on this host).
+    /// stopped work on this host; or, bn-30ze, [`LANE_DRAIN_EXPIRED`]: the
+    /// requests in flight to the host did not end within [`MAX_DRAIN`] of
+    /// the hold holding it, so it let the host go. Nothing was sent: the
+    /// timing check reports the measurement refused, never a verdict).
     pub async fn timing_lane(
         &self,
         cx: &Cx,
@@ -1452,8 +1709,9 @@ impl JobRef {
         self.host_check(&key)?;
         let ticket = self.window_ticket(label)?;
         let lanes = &self.jobs.inner.lanes;
+        let host = key.host.clone();
         match ticket.cut(cx, lanes.exclusive(cx, key, hold)).await {
-            Ok(Some(hold)) => {
+            Ok(Exclusive::Held(hold)) => {
                 // Any stop of the job from now on ends the lane at once (the
                 // callback runs after the stop's own locks are released).
                 let on_stop = lanes.clone();
@@ -1463,7 +1721,7 @@ impl JobRef {
                 }));
                 Ok(TimingLane {
                     job: Self {
-                        nested: false,
+                        nested_host: None,
                         ..self.clone()
                     },
                     target: target.clone(),
@@ -1471,7 +1729,14 @@ impl JobRef {
                     ticket,
                 })
             }
-            Ok(None) => Err(self.ended().into()),
+            Ok(Exclusive::Cancelled) => Err(self.ended().into()),
+            // bn-30ze: skipped, as data; the job goes on.
+            Ok(Exclusive::Lapsed(lapsed)) => Err(Skipped {
+                host,
+                reason: lapsed.reason,
+                message: lapsed.message,
+            }
+            .into()),
             Err(interruption) => {
                 let (state, reason) = super::end_of_stop(interruption.reason);
                 self.shared.end_with(state, reason, &interruption.message);
@@ -1507,7 +1772,7 @@ impl TimingLane {
             return Err(lapsed.into());
         }
         self.job
-            .admit_as(cx, label.into(), &self.target, Some(self.hold.id))
+            .admit_as(cx, label.into(), &self.target, Some(self.hold.id), None)
             .await
     }
 
@@ -1573,8 +1838,11 @@ impl TimingLane {
             key,
             job.shared.id,
             job.shared.lane,
-            Some(self.hold.id),
-            n,
+            Ask {
+                probe: Some(self.hold.id),
+                weight: n,
+                ..Ask::one()
+            },
         );
         let ticket = admissions.first().map(Admission::ticket);
         let turn = match ticket {
@@ -1587,7 +1855,8 @@ impl TimingLane {
                 drop(admissions);
                 Err(ProbeError::from(lapsed).into())
             }
-            Ok(Turn::Cancelled) => {
+            // No bound on a probe's turn: `Expired` cannot come.
+            Ok(Turn::Cancelled | Turn::Expired) => {
                 drop(admissions);
                 Err(ProbeError::from(AdmitError::from(job.ended())).into())
             }

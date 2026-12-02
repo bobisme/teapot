@@ -17,6 +17,14 @@
 //! The testbed's state is one per process: these tests take the same turn
 //! as `testbed_spa.rs` (which resets it) and read counter differences.
 //!
+//! bn-30ze adds the lock order between the limiter and the session's turns:
+//! a cross-host source fetch never waits for a turn while holding the
+//! session's CSRF turn, its wait is bounded, and a relogin's step to another
+//! host takes its turn there (never a bypass) without a deadlock against
+//! senders that wait for the login while holding that host's slots. The
+//! login hook is `MacroLogin` with an SSO-shaped macro whose first step is
+//! on the other host.
+//!
 //! bn-2ife: `--session` on the command line is not merged yet; these tests
 //! name the session through `SessionRequest` as `flows replay --session`
 //! will (`// bn-2ife: --session` marks each place).
@@ -37,8 +45,12 @@ use teapot_core::flow::{
     Destination, Flow, FlowId, Headers, HttpVersion, Request, RequestLine, Scheme, Timing,
     WireBytes,
 };
+use teapot_core::macros::Macro;
 use teapot_core::scope::{Scope, ScopeEntry};
-use teapot_core::session::{CsrfState, OriginPattern, Session, SessionName, SessionRef};
+use teapot_core::session::{
+    CsrfState, LoggedOutRule, MacroName, OriginPattern, Secret, SecretName, Session, SessionName,
+    SessionRef,
+};
 use teapot_engine::allocator::{Allocator, COUNTER, SpendOn, StateDirSpender};
 use teapot_engine::capture::bus::{BusConfig, EventBus};
 use teapot_engine::clock::SharedClock;
@@ -46,16 +58,19 @@ use teapot_engine::dispatch::ConnSettings;
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
+use teapot_engine::jobs::lanes::{NESTED_WAIT, TURN_WAIT_EXPIRED};
 use teapot_engine::jobs::{JobSpec, Jobs, JobsParts, MemoryRecords, RequestTarget};
+use teapot_engine::macros::run::SecretSource;
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::loop_guard::OwnListeners;
 use teapot_engine::replay::{Message, ReplayClient, ReplayParts, ReplaySettings, Send as Replay};
-use teapot_engine::sessions::csrf::{NOT_REFRESHED, SOURCE_TAG, UNKNOWN_SOURCE};
+use teapot_engine::sessions::csrf::{NOT_REFRESHED, SOURCE_LOGGED_OUT, SOURCE_TAG, UNKNOWN_SOURCE};
+use teapot_engine::sessions::login::{self, MacroLogin};
 use teapot_engine::sessions::{
     CsrfEdit, SendOptions, SessionRequest, SessionSend, SessionSent, Sessions, WriterPersist,
 };
-use teapot_engine::stop::StopController;
+use teapot_engine::stop::{StopController, WorkKind};
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, name_task};
 use teapot_lab::resolver::{ScriptedResolver, Step};
@@ -65,6 +80,7 @@ use teapot_store::blob::BlobConfig;
 use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
 use teapot_store::config::budget::BudgetConfig;
 use teapot_store::config::jobs::JobLimits;
+use teapot_store::export::redact::Redactor;
 use teapot_store::open::open_read;
 use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::query::FlowReader;
@@ -78,6 +94,9 @@ const APP_IP: &str = "192.0.2.10";
 /// In scope, served by the same testbed, but not one of alice's origins.
 const OTHER: &str = "other.example.test";
 const OTHER_IP: &str = "192.0.2.20";
+/// bn-30ze: in scope, served by the app's address, never one of alice's
+/// origins: a sign-in page that leaves her no token.
+const SSO: &str = "sso.example.test";
 const UNTIL: &str = "2030-01-01T01:00:00Z";
 const CEILING: u64 = 500;
 const MAX_STEPS: u64 = 20_000_000;
@@ -101,7 +120,7 @@ fn sock(ip: &str, port: u16) -> SocketAddr {
 
 fn scope() -> Scope {
     let mut s = Scope::default();
-    for text in [APP, OTHER] {
+    for text in [APP, OTHER, SSO] {
         assert_eq!(s.add(ScopeEntry::parse(text).expect("entry")), Ok(true));
     }
     s
@@ -112,6 +131,7 @@ fn resolver() -> ScriptedResolver {
     ScriptedResolver::new()
         .script(APP, [Step::answer(ip(APP_IP))])
         .script(OTHER, [Step::answer(ip(OTHER_IP))])
+        .script(SSO, [Step::answer(ip(APP_IP))])
 }
 
 fn pass_text() -> String {
@@ -357,11 +377,13 @@ where
                 allocator,
                 capture: Some(capture),
                 bus: EventBus::new(BusConfig::default(), Counters::shared()),
-                clock,
+                clock: clock.clone(),
                 settings: ReplaySettings::new(TIME),
             });
+            let sender = SessionSend::new(client, sessions.clone());
+            attach_sso(&sender, &jobs, clock);
             let ctl = Ctl {
-                sender: SessionSend::new(client, sessions.clone()),
+                sender,
                 sessions: sessions.clone(),
                 jobs,
             };
@@ -386,6 +408,300 @@ where
         sessions,
         units,
     }
+}
+
+// ---- the login (bn-30ze) -----------------------------------------------------------
+
+/// alice's login macro: a sign-in page on the other host first (an SSO
+/// hop), then the app's login form and its POST, then a signed-in page (its
+/// token is the one the app takes after the sign-in).
+const SSO_LOGIN: &str = "login-sso";
+
+fn sso_login() -> Macro {
+    let text = format!(
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://{OTHER}/app/login"
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://{APP}/app/login"
+
+[[steps.extract]]
+name = "login_csrf"
+from = "css_selector"
+expr = "input[name=csrf_token]"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://{APP}/app/login"
+headers = [
+    ["Content-Type", "application/x-www-form-urlencoded"],
+]
+body = {{ text = "username=alice&password={{{{secret:alice.password}}}}&csrf_token={{{{login_csrf}}}}&next=/app/account" }}
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://{APP}/app/profile"
+"#
+    );
+    teapot_store::macros::parse(
+        SSO_LOGIN,
+        Path::new("lab.toml"),
+        &text,
+        &Redactor::standard(),
+    )
+    .expect("macro")
+    .mac
+}
+
+/// alice's other login macro: the app's login form, then its POST. The POST
+/// also carries an `X-CSRF` header the recorded macro had, a literal (not a
+/// macro variable, and a name the redaction rules do not mask), so CSRF
+/// tracking takes it for a token of the session's: the step takes the
+/// session's CSRF turn.
+const CSRF_LOGIN: &str = "login-csrf";
+
+fn csrf_login() -> Macro {
+    let text = format!(
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://{APP}/app/login"
+
+[[steps.extract]]
+name = "login_csrf"
+from = "css_selector"
+expr = "input[name=csrf_token]"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://{APP}/app/login"
+headers = [
+    ["Content-Type", "application/x-www-form-urlencoded"],
+    ["X-CSRF", "stale"],
+]
+body = {{ text = "username=alice&password={{{{secret:alice.password}}}}&csrf_token={{{{login_csrf}}}}&next=/app/account" }}
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://{APP}/app/profile"
+"#
+    );
+    teapot_store::macros::parse(
+        CSRF_LOGIN,
+        Path::new("lab.toml"),
+        &text,
+        &Redactor::standard(),
+    )
+    .expect("macro")
+    .mac
+}
+
+/// alice's form logins (bn-30ze): the app's sign-in form from `form`,
+/// then the sign-in POST on the app with the form's token (a macro
+/// variable), and no signed-in page after it. The app takes a form token
+/// from either host. When neither host of the macro but the POST's is one of
+/// alice's origins, the login leaves no token of hers behind: the source
+/// page recorded before it is still the one to fetch.
+const FORM_ON_OTHER: &str = "login-form-other";
+/// As [`FORM_ON_OTHER`], with the form on [`SSO`].
+const FORM_ON_SSO: &str = "login-form-sso";
+
+fn form_login(name: &str, form: &str) -> Macro {
+    let text = format!(
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://{form}/app/login"
+
+[[steps.extract]]
+name = "login_csrf"
+from = "css_selector"
+expr = "input[name=csrf_token]"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://{APP}/app/login"
+headers = [
+    ["Content-Type", "application/x-www-form-urlencoded"],
+]
+body = {{ text = "username=alice&password={{{{secret:alice.password}}}}&csrf_token={{{{login_csrf}}}}&next=/app/account" }}
+"#
+    );
+    teapot_store::macros::parse(name, Path::new("lab.toml"), &text, &Redactor::standard())
+        .expect("macro")
+        .mac
+}
+
+/// bn-30ze: alice's login macros, used only by the tests that give her the
+/// logged-out rule and name one of them.
+fn attach_sso(sender: &SessionSend<ScriptedResolver, VirtualNet>, jobs: &Jobs, clock: SharedClock) {
+    sender.attach_login(Arc::new(MacroLogin::new(
+        [
+            sso_login(),
+            csrf_login(),
+            form_login(FORM_ON_OTHER, OTHER),
+            form_login(FORM_ON_SSO, SSO),
+        ],
+        Password,
+        jobs.clone(),
+        clock,
+    )));
+}
+
+/// alice's one secret, `password`.
+struct Password;
+
+impl SecretSource for Password {
+    fn secret(&self, session: &SessionName, name: &SecretName) -> Result<Option<Secret>, String> {
+        Ok((session.as_str() == "alice" && name.as_str() == "password")
+            .then(|| Secret::new("alice-pass-1")))
+    }
+}
+
+/// alice on both hosts, logged out on a `401`, with the SSO login.
+fn with_sso_login(ctl: &Ctl) {
+    ctl.sessions
+        .update(&alice_name(), |s| {
+            s.set_origins(vec![
+                OriginPattern::parse(&format!("http://{APP}")).expect("origin"),
+                OriginPattern::parse(&format!("http://{OTHER}")).expect("origin"),
+            ])
+            .expect("origins");
+            s.logged_out = Some(LoggedOutRule::new("status:401").expect("rule"));
+            s.login = Some(MacroName::new(SSO_LOGIN).expect("macro name"));
+        })
+        .expect("alice");
+}
+
+/// alice on both hosts, never logged in (no cookie, no token seen), logged
+/// out on a `302` (the app sends a page that needs a sign-in to its login
+/// form), with the login macro `login`.
+fn logged_out_with(ctl: &Ctl, login: &str) {
+    ctl.sessions
+        .update(&alice_name(), |s| {
+            s.set_origins(vec![
+                OriginPattern::parse(&format!("http://{APP}")).expect("origin"),
+                OriginPattern::parse(&format!("http://{OTHER}")).expect("origin"),
+            ])
+            .expect("origins");
+            s.logged_out = Some(LoggedOutRule::new("status:302").expect("rule"));
+            s.login = Some(MacroName::new(login).expect("macro name"));
+        })
+        .expect("alice");
+}
+
+/// As [`logged_out_with`], with only `host` as alice's origin.
+fn logged_out_only_on(ctl: &Ctl, login: &str, host: &str) {
+    logged_out_with(ctl, login);
+    ctl.sessions
+        .update(&alice_name(), |s| {
+            s.set_origins(vec![
+                OriginPattern::parse(&format!("http://{host}")).expect("origin"),
+            ])
+            .expect("origins");
+        })
+        .expect("alice");
+}
+
+/// `GET /app/api/me` on `host` as alice in `job`, as a scan sends it: the
+/// caller holds `admission` (its slot on `host`) for the whole send.
+async fn me_in_job(
+    cx: &Cx,
+    sender: &SessionSend<ScriptedResolver, VirtualNet>,
+    job: &teapot_engine::jobs::JobRef,
+    host: &str,
+    admission: teapot_engine::jobs::Admission,
+) -> Result<SessionSent, String> {
+    let mut get = send(host, "GET", "/app/api/me", &[], None);
+    get.kind = WorkKind::Job;
+    get.job = Some(job.id());
+    "lab scan".clone_into(&mut get.label);
+    get.keep_answer = true;
+    let options = SendOptions::default().in_job(job.clone());
+    let sent = sender
+        .send(
+            cx,
+            SessionRequest::new(get, as_alice()).with_options(options),
+        )
+        .await
+        .map_err(|e| format!("{e:?}"));
+    admission.sent();
+    sent
+}
+
+/// alice on both hosts, her token's source page on the other host and the
+/// token used up: a POST that carries it must fetch from the other host.
+fn source_on_other(ctl: &Ctl) {
+    let source = format!("http://{OTHER}/app/profile");
+    ctl.sessions
+        .update(&alice_name(), |s| {
+            s.set_origins(vec![
+                OriginPattern::parse(&format!("http://{APP}")).expect("origin"),
+                OriginPattern::parse(&format!("http://{OTHER}")).expect("origin"),
+            ])
+            .expect("origins");
+            let mut token = s.csrf.get("csrftoken").expect("token").clone();
+            token.spent = true;
+            token.url.clone_from(&source);
+            s.csrf.set("csrftoken", token).expect("set");
+        })
+        .expect("alice");
+}
+
+/// A POST that carries alice's token to `host` in `job`, the caller holding
+/// `admission` (its slot on `host`) for the whole send.
+async fn post_in_job(
+    cx: &Cx,
+    sender: &SessionSend<ScriptedResolver, VirtualNet>,
+    job: &teapot_engine::jobs::JobRef,
+    host: &str,
+    admission: teapot_engine::jobs::Admission,
+) -> Result<SessionSent, String> {
+    let mut post = recorded_post(host, true);
+    post.job = Some(job.id());
+    let options = SendOptions::default().in_job(job.clone());
+    let sent = sender
+        .send(
+            cx,
+            SessionRequest::new(post, as_alice()).with_options(options),
+        )
+        .await
+        .map_err(|e| format!("{e:?}"));
+    admission.sent();
+    sent
 }
 
 // ---- requests ----------------------------------------------------------------------
@@ -1050,4 +1366,605 @@ fn a_refused_source_fetch_still_sends_and_says_not_refreshed() {
     // made no flow and spent no unit.
     assert_eq!(ran.flows.len(), 4);
     assert_eq!(ran.units, 4);
+}
+
+// ---- bn-30ze: the lock order between the limiter and the session's turns ------------
+
+/// The virtual time from `start` to `now` (nanoseconds of `Cx::now`).
+const fn since(start: u64, now: u64) -> Duration {
+    Duration::from_nanos(now.saturating_sub(start))
+}
+
+/// bn-30ze (the cycle bn-29t8 left): sender Y (the app) holds the session's
+/// CSRF turn and needs its source page from the other host; sender X holds
+/// the other host's last slot and waits for that turn. Y waited for X's
+/// slot holding the turn X waits for, until the job's time budget. Now Y
+/// never waits for a turn while holding the session's: the other host has
+/// no turn free, so Y lets the session's turn go, waits for the other
+/// host's turn without it, and takes the session's turn again. X goes
+/// first; Y follows as soon as X's slot frees. Nothing bypasses a limit:
+/// Y's fetch waited for a slot of the other host.
+#[test]
+fn a_cross_host_source_fetch_never_waits_for_a_turn_holding_the_sessions_turn() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(11, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        source_on_other(&ctl);
+        let handle = ctl
+            .jobs
+            .start(
+                &cx,
+                JobSpec::new("csrf-test", json!({})).max_time(Duration::from_secs(300)),
+            )
+            .await
+            .expect("job");
+        let job = handle.job_ref();
+        let start = cx.now().as_nanos();
+        let (app, other) = (
+            RequestTarget::new("http", APP, 80),
+            RequestTarget::new("http", OTHER, 80),
+        );
+        // Every slot of the other host ([jobs] concurrency 4): three held to
+        // the end, and X's.
+        let mut fillers = Vec::new();
+        for _ in 0..3 {
+            fillers.push(job.admit(&cx, "filler", &other).await.expect("filler"));
+        }
+        let x_slot = job.admit(&cx, "X", &other).await.expect("X");
+        let y_slot = job.admit(&cx, "Y", &app).await.expect("Y");
+        let (sender, y_job) = (ctl.sender.clone(), job.clone());
+        let mut y = cx
+            .spawn(move |tcx| async move {
+                let sent = post_in_job(&tcx, &sender, &y_job, APP, y_slot).await;
+                (sent, tcx.now().as_nanos())
+            })
+            .expect("spawn");
+        asupersync::time::sleep(cx.now(), Duration::from_secs(1)).await;
+        // X takes the session's turn once Y let it go.
+        let x = post_in_job(&cx, &ctl.sender, &job, OTHER, x_slot).await;
+        let x_done = cx.now().as_nanos();
+        let (y, y_done) = y.join(&cx).await.expect("join");
+        let ending = job.ending();
+        let counters = job.counters();
+        drop(fillers);
+        let _ = handle.finish(json!({}));
+        (
+            x,
+            y,
+            since(start, x_done),
+            since(start, y_done),
+            ending,
+            counters,
+        )
+    });
+    let (x, y, x_done, y_done, ending, counters) = &ran.out;
+    assert_eq!(ending, &None, "the job did not run out its time");
+    let x = x.as_ref().expect("X was sent");
+    let y = y.as_ref().expect("Y was sent");
+    assert!(x.csrf.fetched.is_some(), "X fetched on its own host: {x:?}");
+    // The other host has no sign-in of alice's (her cookie is the app's),
+    // so its page gives no fresh value: what matters here is that Y's fetch
+    // was made, on its own turn of the other host, after X.
+    let fetched = y.csrf.fetched.expect("Y fetched its source page");
+    assert!(
+        y_done >= x_done,
+        "Y's fetch waited for X's slot on the other host: {y_done:?} {x_done:?}"
+    );
+    assert!(
+        *y_done < Duration::from_secs(10),
+        "no bound ran out: {y_done:?}"
+    );
+    let flow = ran
+        .flows
+        .iter()
+        .find(|f| f.id == fetched)
+        .expect("source flow");
+    assert_eq!(
+        flow.destination.as_ref().map(|d| d.host.as_str()),
+        Some(OTHER)
+    );
+    // Two fetches and two POSTs, all counted in the job.
+    assert_eq!(counters.sent, 4, "{counters:?}");
+}
+
+/// bn-30ze: a source fetch to another host waits at most `NESTED_WAIT` for
+/// its turn (the caller holds its own slot meanwhile): here every slot of
+/// that host stays held, and the POST goes as it is after the bound
+/// (`not-refreshed`), nothing else sent and nothing spent for the fetch.
+/// It used to wait until the job's time budget. `scan status` says how long
+/// the wait may still last.
+#[test]
+fn a_cross_host_source_fetch_gives_up_after_its_bound() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(12, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        source_on_other(&ctl);
+        let handle = ctl
+            .jobs
+            .start(
+                &cx,
+                JobSpec::new("csrf-test", json!({})).max_time(Duration::from_secs(600)),
+            )
+            .await
+            .expect("job");
+        let job = handle.job_ref();
+        let id = job.id();
+        let start = cx.now().as_nanos();
+        let other = RequestTarget::new("http", OTHER, 80);
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(job.admit(&cx, "held", &other).await.expect("held"));
+        }
+        let admission = job
+            .admit(&cx, "POST", &RequestTarget::new("http", APP, 80))
+            .await
+            .expect("POST");
+        let jobs = ctl.jobs.clone();
+        let mut watch = cx
+            .spawn(move |tcx| async move {
+                asupersync::time::sleep(tcx.now(), Duration::from_secs(40)).await;
+                jobs.stall_of(id, Duration::from_secs(30))
+            })
+            .expect("spawn");
+        let sent = post_in_job(&cx, &ctl.sender, &job, APP, admission).await;
+        let done = since(start, cx.now().as_nanos());
+        let stall = watch.join(&cx).await.expect("join");
+        let ending = job.ending();
+        let counters = job.counters();
+        drop(held);
+        let _ = handle.finish(json!({}));
+        (sent, done, stall, ending, counters)
+    });
+    let (sent, done, stall, ending, counters) = &ran.out;
+    assert_eq!(ending, &None, "the job did not run out its time");
+    let sent = sent.as_ref().expect("the POST was sent");
+    assert_eq!(sent.csrf.fetched, None);
+    assert_eq!(sent.csrf.note, Some(NOT_REFRESHED));
+    assert_eq!(sent.csrf.reason, Some(TURN_WAIT_EXPIRED));
+    assert!(
+        *done >= NESTED_WAIT && *done < NESTED_WAIT + Duration::from_secs(2),
+        "the fetch gave up at its bound: {done:?}"
+    );
+    let stall = stall.as_ref().expect("nothing sent at 40 s");
+    assert_eq!(stall.waits.len(), 1, "{stall:?}");
+    let line = &stall.waits[0];
+    assert!(
+        line.starts_with(&format!(
+            "1 request waits for a turn on http://{OTHER}:80: its slots are all in use (4 in flight)"
+        )) && line.contains("(made inside another request: it gives up in at most 5"),
+        "{line}"
+    );
+    // Only the POST: the fetch was skipped, nothing spent for it.
+    assert_eq!(counters.sent, 1, "{counters:?}");
+    assert!(
+        !ran.flows.iter().any(|f| tags(f).contains(&SOURCE_TAG)),
+        "no source fetch was sent"
+    );
+}
+
+/// bn-30ze: a relogin in a job used to run its steps with `JobRef::nested`,
+/// so a step on another host (an SSO host) took no turn there: it went
+/// through that host's timing hold. Now only a step to the send's own host
+/// borrows the caller's slot; the SSO step takes its turn on the other host
+/// and waits for the hold to end.
+#[test]
+fn a_relogin_step_on_another_host_takes_its_turn_there() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(13, |cx, ctl| async move {
+        with_sso_login(&ctl);
+        let handle = ctl
+            .jobs
+            .start(
+                &cx,
+                JobSpec::new("csrf-test", json!({})).max_time(Duration::from_secs(300)),
+            )
+            .await
+            .expect("job");
+        let job = handle.job_ref();
+        let id = job.id();
+        let admission = job
+            .admit(&cx, "GET", &RequestTarget::new("http", APP, 80))
+            .await
+            .expect("admitted");
+        // A timing hold on the sign-in host, granted at once, let go at 5 s.
+        let lane = job
+            .timing_lane(
+                &cx,
+                "timing",
+                &RequestTarget::new("http", OTHER, 80),
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("the hold on the sign-in host");
+        let released = Arc::new(AtomicBool::new(false));
+        let (jobs, flag) = (ctl.jobs.clone(), Arc::clone(&released));
+        let mut holder = cx
+            .spawn(move |tcx| async move {
+                asupersync::time::sleep(tcx.now(), Duration::from_secs(2)).await;
+                let waits = jobs.lanes().waits_of(id);
+                asupersync::time::sleep(tcx.now(), Duration::from_secs(3)).await;
+                flag.store(true, Ordering::SeqCst);
+                drop(lane);
+                waits
+            })
+            .expect("spawn");
+        let sent = me_in_job(&cx, &ctl.sender, &job, APP, admission).await;
+        let after_hold = released.load(Ordering::SeqCst);
+        let waits = holder.join(&cx).await.expect("join");
+        let ending = job.ending();
+        let _ = handle.finish(json!({}));
+        (sent, after_hold, waits, ending)
+    });
+    let (sent, after_hold, waits, ending) = &ran.out;
+    assert_eq!(ending, &None, "the job did not run out its time");
+    let sent = sent.as_ref().expect("sent");
+    let used = sent.relogin.as_ref().expect("relogin");
+    assert_eq!(used.action, login::RELOGGED_IN, "{used:?}");
+    assert!(used.retried, "{used:?}");
+    assert_eq!(status(sent), Some(200), "{sent:?}");
+    assert!(
+        *after_hold,
+        "the SSO step waited for the hold on its own host"
+    );
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert!(
+        waits[0].starts_with(&format!(
+            "1 request waits for a turn on http://{OTHER}:80: a timing hold has the host for"
+        )) && waits[0].contains("(made inside another request: it gives up in at most"),
+        "{waits:?}"
+    );
+    let sso = ran
+        .flows
+        .iter()
+        .filter(|f| f.destination.as_ref().map(|d| d.host.as_str()) == Some(OTHER))
+        .count();
+    assert_eq!(sso, 1, "one SSO step");
+}
+
+/// bn-30ze: the deadlock a bounded relogin step alone would leave (and the
+/// bypass of the old `JobRef::nested` hid). Sender Y on the app runs the
+/// login; its SSO step needs a turn on the other host, whose last slot is
+/// held by sender Z, logged out too and waiting for that login. Lock order:
+/// the limiter's slots before the login turn, so Z stops waiting for the
+/// login (it is not sent again: `login-stopped`, `login-needs-this-host`),
+/// its slot frees, and the login goes on at once, instead of the SSO step
+/// waiting out `NESTED_WAIT` and the login failing for both.
+#[test]
+fn a_sender_waiting_for_the_login_lets_go_of_the_slot_the_login_waits_for() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(14, |cx, ctl| async move {
+        with_sso_login(&ctl);
+        let handle = ctl
+            .jobs
+            .start(
+                &cx,
+                JobSpec::new("csrf-test", json!({})).max_time(Duration::from_secs(300)),
+            )
+            .await
+            .expect("job");
+        let job = handle.job_ref();
+        let start = cx.now().as_nanos();
+        let (app, other) = (
+            RequestTarget::new("http", APP, 80),
+            RequestTarget::new("http", OTHER, 80),
+        );
+        let mut fillers = Vec::new();
+        for _ in 0..3 {
+            fillers.push(job.admit(&cx, "filler", &other).await.expect("filler"));
+        }
+        let z_slot = job.admit(&cx, "Z", &other).await.expect("Z");
+        let y_slot = job.admit(&cx, "Y", &app).await.expect("Y");
+        let (sender, y_job) = (ctl.sender.clone(), job.clone());
+        let mut y = cx
+            .spawn(move |tcx| async move {
+                let sent = me_in_job(&tcx, &sender, &y_job, APP, y_slot).await;
+                (sent, tcx.now().as_nanos())
+            })
+            .expect("spawn");
+        asupersync::time::sleep(cx.now(), Duration::from_secs(1)).await;
+        let z = me_in_job(&cx, &ctl.sender, &job, OTHER, z_slot).await;
+        let z_done = cx.now().as_nanos();
+        let (y, y_done) = y.join(&cx).await.expect("join");
+        let ending = job.ending();
+        drop(fillers);
+        let _ = handle.finish(json!({}));
+        (z, y, since(start, z_done), since(start, y_done), ending)
+    });
+    let (z, y, z_done, y_done, ending) = &ran.out;
+    assert_eq!(ending, &None, "the job did not run out its time");
+    let z = z.as_ref().expect("Z sent");
+    let z_used = z.relogin.as_ref().expect("Z relogin");
+    assert_eq!(z_used.action, login::LOGIN_STOPPED, "{z_used:?}");
+    assert_eq!(
+        z_used.reason.as_deref(),
+        Some(login::LOGIN_NEEDS_HOST),
+        "{z_used:?}"
+    );
+    assert!(!z_used.retried && !z_used.paused, "{z_used:?}");
+    let y = y.as_ref().expect("Y sent");
+    let y_used = y.relogin.as_ref().expect("Y relogin");
+    assert_eq!(y_used.action, login::RELOGGED_IN, "{y_used:?}");
+    assert!(y_used.retried, "{y_used:?}");
+    assert_eq!(status(y), Some(200), "{y:?}");
+    assert!(
+        *z_done < Duration::from_secs(5) && *y_done < Duration::from_secs(10),
+        "no bound ran out: Z {z_done:?}, Y {y_done:?}"
+    );
+}
+
+/// bn-30ze (bn-2hhl): the source page's answer is logged out. The fetch ran
+/// the relogin while it held the session's CSRF turn: the login's SSO step
+/// waited for a turn on the other host, whose slots were all held, one by
+/// sender Z, which waited for that CSRF turn. Y waited until the relogin
+/// job's time budget (an hour). Now the fetch is a probe (no follow-up
+/// under the turn): Y lets the turn go and runs the relogin outside it. Z
+/// takes the turn meanwhile, finds its own source page logged out too,
+/// yields to the login that needs its host (`login-stopped`) and goes as
+/// it is; its slot frees, the login goes on, and Y takes the turn again and
+/// looks again: the login's signed-in page left a fresh token, so no second
+/// fetch is needed, and Y posts it.
+#[test]
+fn a_logged_out_source_page_is_logged_in_again_outside_the_sessions_turn() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(15, |cx, ctl| async move {
+        logged_out_with(&ctl, SSO_LOGIN);
+        let handle = ctl
+            .jobs
+            .start(
+                &cx,
+                JobSpec::new("csrf-test", json!({})).max_time(Duration::from_secs(300)),
+            )
+            .await
+            .expect("job");
+        let job = handle.job_ref();
+        let start = cx.now().as_nanos();
+        let (app, other) = (
+            RequestTarget::new("http", APP, 80),
+            RequestTarget::new("http", OTHER, 80),
+        );
+        // Every slot of the other host (the sign-in host): three held to the
+        // end, and Z's.
+        let mut fillers = Vec::new();
+        for _ in 0..3 {
+            fillers.push(job.admit(&cx, "filler", &other).await.expect("filler"));
+        }
+        let z_slot = job.admit(&cx, "Z", &other).await.expect("Z");
+        let y_slot = job.admit(&cx, "Y", &app).await.expect("Y");
+        let (sender, y_job) = (ctl.sender.clone(), job.clone());
+        let mut y = cx
+            .spawn(move |tcx| async move {
+                let sent = post_in_job(&tcx, &sender, &y_job, APP, y_slot).await;
+                (sent, tcx.now().as_nanos())
+            })
+            .expect("spawn");
+        asupersync::time::sleep(cx.now(), Duration::from_secs(1)).await;
+        let z = post_in_job(&cx, &ctl.sender, &job, OTHER, z_slot).await;
+        let z_done = cx.now().as_nanos();
+        let (y, y_done) = y.join(&cx).await.expect("join");
+        let ending = job.ending();
+        drop(fillers);
+        let _ = handle.finish(json!({}));
+        (z, y, since(start, z_done), since(start, y_done), ending)
+    });
+    let (z, y, z_done, y_done, ending) = &ran.out;
+    assert_eq!(ending, &None, "the job did not run out its time");
+    let z = z.as_ref().expect("Z was sent");
+    // Z took the session's turn while Y's relogin waited for Z's host.
+    assert!(z.csrf.fetched.is_some(), "{z:?}");
+    assert_eq!(z.csrf.note, Some(NOT_REFRESHED), "{z:?}");
+    assert_eq!(z.csrf.reason, Some(SOURCE_LOGGED_OUT), "{z:?}");
+    assert_eq!(z.csrf.relogin, Some(login::LOGIN_STOPPED), "{z:?}");
+    let y = y.as_ref().expect("Y was sent");
+    assert_eq!(y.csrf.relogin, Some(login::RELOGGED_IN), "{y:?}");
+    assert_eq!(y.csrf.note, None, "{y:?}");
+    assert_eq!(status(y), Some(303), "the profile was updated: {y:?}");
+    let fetched = y.csrf.fetched.expect("Y's fetch");
+    let flow = ran
+        .flows
+        .iter()
+        .find(|f| f.id == fetched)
+        .expect("source flow");
+    assert!(tags(flow).contains(&SOURCE_TAG), "{:?}", tags(flow));
+    assert_eq!(
+        flow.response
+            .as_ref()
+            .and_then(|r| r.line.as_ref())
+            .map(|l| l.status),
+        Some(302),
+        "the source page's answer was logged out"
+    );
+    assert!(
+        *z_done < Duration::from_secs(10) && *y_done < Duration::from_secs(10),
+        "no bound ran out: Z {z_done:?}, Y {y_done:?}"
+    );
+    assert!(y_done >= z_done, "the login waited for Z's slot");
+}
+
+/// bn-30ze (bn-2hhl): a login step that carries a CSRF token (not set from
+/// a macro variable) takes the session's CSRF turn. The source fetch ran
+/// the relogin while it held that turn, so the step waited for a turn its
+/// own send held, for ever. Now the relogin runs with the turn let go: the
+/// step takes it (no value for its token is known and it has no source
+/// page, so it goes as it is), the login ends, and the send takes the turn
+/// again for its one more fetch.
+#[test]
+fn a_login_step_that_carries_a_csrf_token_takes_the_turn_the_source_fetch_let_go() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(16, |cx, ctl| async move {
+        logged_out_with(&ctl, CSRF_LOGIN);
+        let handle = ctl
+            .jobs
+            .start(
+                &cx,
+                JobSpec::new("csrf-test", json!({})).max_time(Duration::from_secs(300)),
+            )
+            .await
+            .expect("job");
+        let job = handle.job_ref();
+        let start = cx.now().as_nanos();
+        let admission = job
+            .admit(&cx, "POST", &RequestTarget::new("http", APP, 80))
+            .await
+            .expect("POST");
+        let sent = post_in_job(&cx, &ctl.sender, &job, APP, admission).await;
+        let done = since(start, cx.now().as_nanos());
+        let ending = job.ending();
+        let _ = handle.finish(json!({}));
+        (sent, done, ending)
+    });
+    let (sent, done, ending) = &ran.out;
+    assert_eq!(ending, &None, "the job did not run out its time");
+    let sent = sent.as_ref().expect("the POST was sent");
+    assert_eq!(sent.csrf.relogin, Some(login::RELOGGED_IN), "{sent:?}");
+    assert_eq!(sent.csrf.note, None, "{sent:?}");
+    assert_eq!(status(sent), Some(303), "the profile was updated: {sent:?}");
+    assert!(*done < Duration::from_secs(10), "{done:?}");
+    let step = ran
+        .flows
+        .iter()
+        .find(|f| {
+            target(f) == "/app/login"
+                && f.request
+                    .line
+                    .as_ref()
+                    .is_some_and(|l| l.method.0 == b"POST")
+        })
+        .expect("the login's POST");
+    assert!(
+        step.request.headers.get(b"x-csrf").is_some(),
+        "the login step carried its token"
+    );
+}
+
+/// The source fetches of a run, in order.
+fn source_flows(flows: &[Flow]) -> Vec<&Flow> {
+    flows
+        .iter()
+        .filter(|f| tags(f).contains(&SOURCE_TAG))
+        .collect()
+}
+
+fn answer_status(flow: &Flow) -> Option<u16> {
+    flow.response
+        .as_ref()
+        .and_then(|r| r.line.as_ref())
+        .map(|l| l.status)
+}
+
+/// One POST as alice to `host` in a job of its own; the sign-ins the app
+/// counted during it.
+async fn one_post(cx: &Cx, ctl: &Ctl, host: &str) -> (Result<SessionSent, String>, u64) {
+    let logins = state::counter("login_ok");
+    let handle = ctl
+        .jobs
+        .start(
+            cx,
+            JobSpec::new("csrf-test", json!({})).max_time(Duration::from_secs(300)),
+        )
+        .await
+        .expect("job");
+    let job = handle.job_ref();
+    let admission = job
+        .admit(cx, "POST", &RequestTarget::new("http", host, 80))
+        .await
+        .expect("POST");
+    let sent = post_in_job(cx, &ctl.sender, &job, host, admission).await;
+    assert_eq!(job.ending(), None, "the job did not run out its time");
+    let _ = handle.finish(json!({}));
+    (sent, state::counter("login_ok") - logins)
+}
+
+/// bn-30ze: the one more fetch after the relogin. alice's only origin is
+/// the app, and her login takes its form from the other host, so it leaves
+/// no token of hers: the send takes the session's turn again, finds the
+/// token still missing and fetches the source page once more. Signed in
+/// now, it gives the token the POST carries. Exactly one more source flow.
+/// Without the extra fetch the POST goes with its stale token (`403`).
+#[test]
+fn after_the_relogin_one_more_source_fetch_gets_the_token() {
+    let _turn = crate::testbed_spa::turn();
+    let before = counters();
+    let ran = run(17, |cx, ctl| async move {
+        logged_out_only_on(&ctl, FORM_ON_OTHER, APP);
+        let start = cx.now().as_nanos();
+        let (sent, logins) = one_post(&cx, &ctl, APP).await;
+        (sent, logins, since(start, cx.now().as_nanos()))
+    });
+    let after = counters();
+    let (sent, logins, done) = &ran.out;
+    let sent = sent.as_ref().expect("the POST was sent");
+    assert_eq!(sent.csrf.relogin, Some(login::RELOGGED_IN), "{sent:?}");
+    assert_eq!(*logins, 1, "one sign-in");
+    assert_eq!(sent.csrf.note, None, "{sent:?}");
+    assert_eq!(
+        sent.csrf.refreshed,
+        vec![CsrfEdit {
+            name: "csrf_token".to_owned(),
+            location: "form",
+        }],
+        "the POST carried the new token"
+    );
+    assert_eq!(status(sent), Some(303), "{sent:?}");
+    assert_eq!(after.0 - before.0, 1, "the profile was updated");
+    let sources = source_flows(&ran.flows);
+    let statuses: Vec<_> = sources.iter().map(|f| answer_status(f)).collect();
+    assert_eq!(
+        statuses,
+        vec![Some(302), Some(200)],
+        "the logged-out fetch and exactly one more, signed in"
+    );
+    assert_eq!(sent.csrf.fetched, Some(sources[1].id), "{sent:?}");
+    assert!(*done < Duration::from_secs(10), "{done:?}");
+}
+
+/// bn-30ze: the one more fetch is logged out too. alice's login takes its
+/// form from a host that is not one of her origins and signs her in on the
+/// app (its cookie is the app's), so it leaves her no token, and her source
+/// page on the other host answers logged out before and after a login that
+/// ran to its end. The send fetches once more after the relogin and then
+/// goes as it is: `not-refreshed`, `source-logged-out`. No third fetch, no
+/// second login.
+#[test]
+fn a_source_page_still_logged_out_after_the_relogin_is_fetched_once_more_only() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(18, |cx, ctl| async move {
+        logged_out_with(&ctl, FORM_ON_SSO);
+        let start = cx.now().as_nanos();
+        let (sent, logins) = one_post(&cx, &ctl, OTHER).await;
+        (sent, logins, since(start, cx.now().as_nanos()))
+    });
+    let (sent, logins, done) = &ran.out;
+    let sent = sent.as_ref().expect("the POST was sent");
+    assert_eq!(sent.csrf.relogin, Some(login::RELOGGED_IN), "{sent:?}");
+    assert_eq!(*logins, 1, "one sign-in, never a second");
+    assert_eq!(sent.csrf.note, Some(NOT_REFRESHED), "{sent:?}");
+    assert_eq!(sent.csrf.reason, Some(SOURCE_LOGGED_OUT), "{sent:?}");
+    assert!(sent.csrf.refreshed.is_empty(), "{sent:?}");
+    let sources = source_flows(&ran.flows);
+    let statuses: Vec<_> = sources.iter().map(|f| answer_status(f)).collect();
+    assert_eq!(
+        statuses,
+        vec![Some(302), Some(302)],
+        "the logged-out fetch and exactly one more, logged out too"
+    );
+    assert!(
+        sources
+            .iter()
+            .all(|f| f.destination.as_ref().map(|d| d.host.as_str()) == Some(OTHER)),
+        "the source page is the other host's"
+    );
+    assert_eq!(sent.csrf.fetched, Some(sources[1].id), "{sent:?}");
+    let login_posts = ran
+        .flows
+        .iter()
+        .filter(|f| {
+            target(f) == "/app/login"
+                && f.request
+                    .line
+                    .as_ref()
+                    .is_some_and(|l| l.method.0 == b"POST")
+        })
+        .count();
+    assert_eq!(login_posts, 1, "one login ran");
+    assert!(*done < Duration::from_secs(10), "{done:?}");
 }

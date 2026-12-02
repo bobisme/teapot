@@ -27,9 +27,12 @@
 //! # Where the login runs
 //!
 //! In the caller's job when the send has one (`SendOptions::in_job`), with
-//! [`JobRef::nested`]: each step admitted in the job (budgets, stop,
-//! window, one unit each) and no turn of the per-host limiter, which the
-//! caller's own admission holds. A send outside a job (`flows replay`,
+//! [`JobRef::nested_for_host`] of the send's own host: each step admitted
+//! in the job (budgets, stop, window, one unit each); a step to that host
+//! takes no turn of the per-host limiter, which the caller's own admission
+//! holds, and a step to any other host (a sign-in host) takes its ordinary
+//! turn there (its rate, its slots, its timing holds) and waits for it at
+//! most `NESTED_WAIT` (bn-30ze). A send outside a job (`flows replay`,
 //! `requests send`, `t.http.send`) runs it in a small job of its own,
 //! kind [`JOB_KIND`] (`relogin`), with the session on its row: its units,
 //! its stop region and its job row exist like any other job's. The new
@@ -57,18 +60,32 @@
 //! # Locks and stops
 //!
 //! The turn is an async mutex per session; the only lock held across an
-//! await. The wait for it runs inside a stop ticket (`Ticket::cut`), so
+//! await besides the limiter slot a sender in a job holds on its own host.
+//! The wait for it runs inside a stop ticket (`Ticket::cut`), so
 //! `teapot stop` releases every waiter at once, and everything the holder
 //! awaits (each step's admission and send) is cut by a stop too. The
 //! generation state is behind a plain mutex held for a few field updates,
 //! never across an await. A stop during a login cuts it: the original
 //! request is not sent again and the session is not paused.
 //!
+//! **The login turn and the limiter (bn-30ze).** A sender in a job holds its
+//! slot on its own host while it waits for the turn, and the login, which
+//! holds the turn, may wait for a turn of the limiter on another host (a
+//! sign-in host the scan also sends to). When every slot of that host is
+//! held by senders waiting for this login, neither can go. The order is:
+//! the limiter's slots first, the login turn after; so a waiter that holds a
+//! slot on host H stops waiting for the turn once the login (its waits are
+//! tagged with the session's [`WaitTag`]) has waited [`YIELD_AFTER`] for a
+//! turn on H. It is not sent again (`login-stopped`, reason
+//! [`LOGIN_NEEDS_HOST`]), its caller settles its admission, and the slot
+//! goes to the login. The login's own wait is bounded too (`NESTED_WAIT`),
+//! for a slot held by anything else.
+//!
 //! Owner: bn-k64x (M4, notes/m4-layout.md).
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -89,7 +106,7 @@ use teapot_store::project::ProjectDir;
 use super::{SessionSend, Sessions};
 use crate::allocator::UnitSource;
 use crate::clock::SharedClock;
-use crate::jobs::{JobRef, JobSpec, Jobs};
+use crate::jobs::{HostKey, JobRef, JobSpec, Jobs, WaitTag};
 use crate::macros::run::{
     MacroEnv, MacroOutcome, SecretSource, StepOutcome, StoreSecrets, Variables,
     run_in_job_with_units,
@@ -138,6 +155,20 @@ pub const LOGIN_STOPPED: &str = "login-stopped";
 pub const PAUSED: &str = "paused";
 /// `reported`: nothing was done (no login can run, outside a job).
 pub const REPORTED: &str = "reported";
+
+/// bn-30ze: why a send stopped waiting for the login.
+///
+/// The login waited for a turn on the host whose slot the send held (module
+/// docs, "Locks and stops"). Its action is `login-stopped`.
+pub const LOGIN_NEEDS_HOST: &str = "login-needs-this-host";
+
+/// bn-30ze: how long the login waits for a turn on a host before a sender
+/// holding a slot there stops waiting for it.
+pub const YIELD_AFTER: Duration = Duration::from_secs(1);
+
+/// bn-30ze: how often a sender holding a slot looks whether the login waits
+/// for it.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// The pause reason of a session logged out again straight after a login.
 pub const AGAIN_AFTER_LOGIN: &str =
@@ -414,6 +445,8 @@ struct GenState {
 struct PerSession {
     turn: Arc<asupersync::sync::Mutex<()>>,
     state: Mutex<GenState>,
+    /// bn-30ze: the mark on the limiter waits of this session's login.
+    tag: WaitTag,
 }
 
 impl PerSession {
@@ -527,6 +560,9 @@ pub(super) struct Seen<'a> {
     pub(super) sent: u64,
     /// The caller's job (`SendOptions::in_job`), if any.
     pub(super) job: Option<&'a JobRef>,
+    /// bn-30ze: the host the send went to: in a job the caller holds its
+    /// limiter slot there for the whole send.
+    pub(super) host: HostKey,
     /// A standalone referenced send's run identity. The login-turn winner
     /// becomes a separate job member of this run; waiters do not.
     pub(super) run: Option<&'a RunAttribution>,
@@ -635,13 +671,41 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             Ok(ticket) => ticket,
             Err(refused) => return stopped(generation, refused.reason()),
         };
-        let guard = match ticket
-            .cut(cx, OwnedMutexGuard::lock(Arc::clone(&per.turn), cx))
-            .await
-        {
-            Ok(Ok(guard)) => guard,
-            Ok(Err(_)) => return stopped(generation, "cancelled"),
-            Err(interruption) => return stopped(generation, interruption.reason.as_str()),
+        // bn-30ze: in a job the caller holds its slot on `seen.host` all the
+        // while. Lock order: the limiter's slots come before the login turn,
+        // so this waiter must not keep its slot from the login: it looks every
+        // `LOOK_EVERY` whether the login has waited `YIELD_AFTER` for a turn
+        // on that host, and if so stops waiting (the caller then settles its
+        // admission and the slot frees). Outside a job it holds no slot and
+        // waits for the turn as before.
+        let holds = seen.job.map(|_| &seen.host);
+        let lanes = hook.jobs().lanes().clone();
+        let mut lock = pin!(OwnedMutexGuard::lock(Arc::clone(&per.turn), cx));
+        let guard = loop {
+            let step = if holds.is_some() {
+                ticket
+                    .cut(
+                        cx,
+                        asupersync::time::timeout(cx.now(), LOOK_EVERY, lock.as_mut()),
+                    )
+                    .await
+                    .map(Result::ok)
+            } else {
+                ticket.cut(cx, lock.as_mut()).await.map(Some)
+            };
+            match step {
+                Ok(Some(Ok(guard))) => break guard,
+                Ok(Some(Err(_))) => return stopped(generation, "cancelled"),
+                Ok(None) => {
+                    if let Some(host) = holds
+                        && lanes.waits_tagged(per.tag, host, YIELD_AFTER)
+                    {
+                        tracing::info!(session = %name, %host, "sessions: the login waits for a turn on the host this send holds a slot on; the send stops waiting for the login and is not sent again");
+                        return stopped(generation, LOGIN_NEEDS_HOST);
+                    }
+                }
+                Err(interruption) => return stopped(generation, interruption.reason.as_str()),
+            }
         };
         drop(ticket);
         // Again, holding the turn: a login may have ended while this waited.
@@ -657,7 +721,8 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             state.attempts += 1;
             (generation, state.attempts)
         };
-        let handled = Box::pin(self.run_login(cx, hook, &login, &seen, generation, attempt)).await;
+        let handled =
+            Box::pin(self.run_login(cx, hook, &login, &seen, generation, attempt, per.tag)).await;
         let generation = {
             let mut state = per.state();
             if handled.action == RELOGGED_IN {
@@ -755,7 +820,12 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         }
     }
 
-    /// Runs the login once (module docs, "Where the login runs").
+    /// Runs the login once (module docs, "Where the login runs"), its
+    /// limiter waits tagged `tag` (bn-30ze).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one login run's inputs; each is read once"
+    )]
     async fn run_login(
         &self,
         cx: &Cx,
@@ -764,6 +834,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         seen: &Seen<'_>,
         generation: u64,
         attempt: u64,
+        tag: WaitTag,
     ) -> Handled {
         let mac = match hook.load(login) {
             Ok(mac) => mac,
@@ -772,7 +843,13 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         let session = SessionRef::Named(seen.name.clone());
         let sender = self.for_login();
         let (outcome, job) = if let Some(job) = seen.job {
-            let nested = job.nested();
+            // bn-30ze: the caller holds its slot on its own host, so a step
+            // there borrows it; a step to any other host (a sign-in host)
+            // takes its ordinary turn there, never a bypass of that host's
+            // limits, and waits for it at most `NESTED_WAIT`. The waits are
+            // tagged so a waiter for the turn holding a slot there lets it go
+            // (module docs, "Locks and stops").
+            let nested = job.nested_for_host(&seen.host).tagged(tag);
             let outcome = hook
                 .run(cx, &sender, &nested, UnitSource::Shared, &mac, &session)
                 .await;
@@ -798,8 +875,12 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             let units = seen
                 .run
                 .map_or(UnitSource::Shared, |_| handle.job_ref().units());
+            // Its own job: every step takes its turn; tagged (bn-30ze) so a
+            // waiter in a job that holds a slot the login waits for lets it
+            // go.
+            let login_job = handle.job_ref().tagged(tag);
             let outcome = hook
-                .run(cx, &sender, &handle.job_ref(), units, &mac, &session)
+                .run(cx, &sender, &login_job, units, &mac, &session)
                 .await;
             let id = handle.id();
             let flows: Vec<u64> = outcome

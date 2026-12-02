@@ -141,6 +141,16 @@ pub struct CsrfUsed {
     /// `unknown-source` or `not-refreshed` when a token could not be
     /// refreshed.
     pub note: Option<String>,
+    /// With `not-refreshed`, why, when it is known: `source-logged-out`
+    /// (the source page's answer was logged out), `turn-wait-expired` (no
+    /// turn on the source page's host in time) or `csrf-turn-held`. Absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What the relogin after a logged-out source answer did (the login's
+    /// action word, as `relogin.action`). Absent when there was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relogin: Option<String>,
     /// Tokens learned from the responses.
     pub learned: u64,
     /// A replay without a named session: the origin of the page the
