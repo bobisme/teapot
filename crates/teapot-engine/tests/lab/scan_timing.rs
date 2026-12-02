@@ -241,29 +241,36 @@ pub struct Peer {
 
 impl Peer {
     fn start() -> Self {
-        Self::start_with(Duration::ZERO, false)
+        Self::start_with(Duration::ZERO, false, None)
     }
 
     /// A peer that answers every request after `delay` (bn-1b46: the scan's
     /// endpoints take long enough to overlap, read in accept order).
     pub fn start_with_delay(delay: Duration) -> Self {
-        Self::start_with(delay, false)
+        Self::start_with(delay, false, None)
+    }
+
+    /// bn-3m6r: a peer that stops listening for good once it has accepted
+    /// `after` connections (its process died): later connects are refused.
+    pub fn start_dying(after: usize) -> Self {
+        Self::start_with(Duration::ZERO, false, Some(after))
     }
 
     /// A peer that answers every request after `delay` with the
     /// bot-protection challenge (bn-1b46: a host that challenges from the
     /// first request, so the scan's three blocked answers in a row stop it).
     pub fn start_challenging(delay: Duration) -> Self {
-        Self::start_with(delay, true)
+        Self::start_with(delay, true, None)
     }
 
-    fn start_with(delay: Duration, challenge: bool) -> Self {
+    fn start_with(delay: Duration, challenge: bool, die_after: Option<usize>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let log = Arc::new(Mutex::new(Log::default()));
         let done = Arc::new(AtomicBool::new(false));
         let (l, d) = (Arc::clone(&log), Arc::clone(&done));
         let accept = std::thread::spawn(move || {
+            let mut accepted = 0_usize;
             for stream in listener.incoming() {
                 if d.load(Ordering::SeqCst) {
                     break;
@@ -284,6 +291,11 @@ impl Peer {
                 };
                 let l = Arc::clone(&l);
                 std::thread::spawn(move || serve(stream, &l, conn, delay, challenge));
+                accepted += 1;
+                if die_after.is_some_and(|n| accepted >= n) {
+                    // The listener is dropped here: the port refuses.
+                    break;
+                }
             }
         });
         Self {

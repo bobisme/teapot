@@ -9,6 +9,8 @@
 //! "redacted": true, "bodies": false,
 //! "filter": {severity?, min_severity?, check?, state?, host?, job?, group?},
 //! "matched": 2,
+//! "incomplete_scans": [ {job, incomplete: "target-unreachable", unreachable: [ {host, port, failures,
+//!                        last_error, untested_endpoints, untested_checks} ]} ],   (only when any)
 //! "findings": [ {finding}, ... ]      (by finding id, one per line)
 //! }
 //! ```
@@ -103,6 +105,12 @@ pub fn write(
     json.member("bodies", &source.options().bodies)?;
     json.member("filter", &source.selection().to_json())?;
     json.member("matched", &matched)?;
+    // bn-3m6r: a scan that lost its target did not test everything.
+    let incomplete = source.incomplete_scans()?;
+    if incomplete.any() {
+        json.member("incomplete_scans", &incomplete.listed)?;
+        json.member("incomplete_scans_omitted", &incomplete.omitted)?;
+    }
     json.key("findings")?;
     json.begin_array()?;
     source.findings(None, tally, &mut |f| json.value(&finding(&f)))?;

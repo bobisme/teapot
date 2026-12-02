@@ -858,6 +858,12 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "endpoints_unreachable": {
+            "description": "Endpoints of a target that stopped answering connects (bn-3m6r):\nnot (fully) tested.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "work_ran": {
             "description": "Work items whose check ran.",
             "format": "uint64",
@@ -865,7 +871,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "work_skipped": {
-            "description": "Work items not run, by reason: `silent` (the probe saw no reaction\nand the check needs one), `blocked`, `check-method` (the check does\nnot take the endpoint's method), `ended` (the job ended first).",
+            "description": "Work items not run, by reason: `silent` (the probe saw no reaction\nand the check needs one), `blocked`, `unreachable` (the target stopped answering connects), `check-method` (the check does\nnot take the endpoint's method), `ended` (the job ended first).",
             "items": {
               "$ref": "#/$defs/ReasonCount"
             },
@@ -940,7 +946,7 @@ expression: pretty(schema)
             "description": "The findings it reported."
           },
           "incomplete": {
-            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`running`, `passive-history`, `passive-unavailable`,\n`passive-queue-overload`; null when complete.",
+            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`target-unreachable` (a target stopped answering connects; see\n`unreachable`), `running`, `passive-history`, `passive-unavailable`,\n`passive-queue-overload`; null when complete.",
             "type": [
               "string",
               "null"
@@ -1076,6 +1082,30 @@ expression: pretty(schema)
               "integer",
               "null"
             ]
+          },
+          "unreachable": {
+            "description": "Targets that stopped answering connects: the scan stopped work on\neach and says how much it left untested (bn-3m6r). The scan ends\nincomplete (`target-unreachable`). Omitted when none.",
+            "items": {
+              "$ref": "#/$defs/ScanUnreachable"
+            },
+            "type": "array"
+          },
+          "unreachable_omitted": {
+            "description": "Unreachable targets beyond the first [`LISTED`] rows of `unreachable`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unreachable_overflow": {
+            "description": "More targets reached the limit than the job could track: the list\nabove is partial, so no host is known to be unaffected.",
+            "type": "boolean"
+          },
+          "unreachable_targets": {
+            "description": "Every target that reached `[jobs] max-connect-failures` at some\ntime, even one whose stop an answer lifted later, rows or not; the\nexport's host filter searches it (bn-3m6r). Omitted when none.",
+            "items": {
+              "$ref": "#/$defs/ScanTarget"
+            },
+            "type": "array"
           },
           "waiting": {
             "anyOf": [
@@ -1302,6 +1332,74 @@ expression: pretty(schema)
           "max_requests",
           "max_time_secs",
           "sessions"
+        ],
+        "type": "object"
+      },
+      "ScanTarget": {
+        "description": "A target by host (canonical, an IPv6 address without brackets) and port.",
+        "properties": {
+          "host": {
+            "description": "The host.",
+            "type": "string"
+          },
+          "port": {
+            "description": "The port.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "host",
+          "port"
+        ],
+        "type": "object"
+      },
+      "ScanUnreachable": {
+        "description": "bn-3m6r: a target that stopped answering connects, and what the scan\ncould not test because of it.",
+        "properties": {
+          "failures": {
+            "description": "Connect failures in a row that stopped work on it (`[jobs]\nmax-connect-failures`); 0 when no request to it ever connected.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "host": {
+            "description": "The target's host, canonical and lower case; an IPv6 address has no\nbrackets.",
+            "type": "string"
+          },
+          "last_error": {
+            "description": "The last failure, in words.",
+            "type": "string"
+          },
+          "port": {
+            "description": "The target's port.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "untested_checks": {
+            "description": "Planned work items (a check at an endpoint or point) not run.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "untested_endpoints": {
+            "description": "Planned endpoints of this target the scan did not (fully) test.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "host",
+          "port",
+          "failures",
+          "last_error",
+          "untested_endpoints",
+          "untested_checks"
         ],
         "type": "object"
       },

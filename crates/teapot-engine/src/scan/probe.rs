@@ -209,6 +209,15 @@ pub enum Interrupted {
     },
     /// The job stopped work on the host after challenges in a row.
     HostBlocked,
+    /// bn-3m6r: the job found the target down (connect failures in a row)
+    /// and the send was skipped. Kept as seen at the refusal: an answer
+    /// that lifts the stop later does not make this endpoint tested.
+    TargetUnreachable {
+        /// The canonical host.
+        host: String,
+        /// The port.
+        port: u16,
+    },
     /// Written, and no whole answer came: never sent again.
     Unknown,
     /// The session is paused.
@@ -510,6 +519,19 @@ fn decoded(headers: &Headers, wire: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Why the job skipped a send: the target is down (kept as seen here,
+/// bn-3m6r), or the host is blocked.
+fn skipped_as(skipped: &crate::jobs::Skipped, port: u16) -> Interrupted {
+    if skipped.reason == crate::jobs::unreachable::HOST_UNREACHABLE {
+        Interrupted::TargetUnreachable {
+            host: skipped.host.clone(),
+            port,
+        }
+    } else {
+        Interrupted::HostBlocked
+    }
+}
+
 /// One admission and one send (`Err`: why nothing more goes to this point).
 /// `to` (bn-3w0b) is a macro step's current build: its destination, parent
 /// and the names it sets go with the send.
@@ -544,7 +566,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
                 reason: ended.reason,
             });
         }
-        Err(AdmitError::Skipped(_)) => return Err(Interrupted::HostBlocked),
+        Err(AdmitError::Skipped(skipped)) => return Err(skipped_as(&skipped, target.port)),
     };
     let (destination, parent) = to.map_or_else(
         || (endpoint.destination.clone(), Some(endpoint.flow)),

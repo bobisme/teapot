@@ -1823,6 +1823,446 @@ fn a_host_that_challenges_every_answer_is_stopped_after_three_and_at_most_width_
     lab.stop();
 }
 
+/// bn-3m6r: a target whose listener goes away mid-scan (its process died):
+/// the scan stops work on it after `[jobs] max-connect-failures` connect
+/// failures in a row, says so, and goes on with the host that answers.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one scenario, asserted end to end")]
+fn a_target_that_stops_listening_mid_scan_is_reported_unreachable_and_the_other_host_is_tested() {
+    let lab = Lab::start_with(
+        &[("lab", CHECKS)],
+        "\n[jobs]\nrate = 1000\nmax-connect-failures = 3\n",
+    );
+    // Eight captures through the proxy, then eight more connections, and the
+    // port refuses for good.
+    let dying = Peer::start_dying(16);
+    let alive = Peer::start_with_delay(Duration::ZERO);
+    let dying_names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    peer_flows(&lab, &dying, &dying_names);
+    let mark = peer_flows(&lab, &alive, &["x", "y"]);
+    let envelope = lab
+        .call("scan.start", &json!({"checks": "lab.report", "wait": true}))
+        .expect("the scan ran");
+    let report = envelope.value;
+    let down = dying.addr().to_string();
+    // The job ended: not a refusal limit, not a failure; the scan says it
+    // did not test everything and why.
+    assert_eq!(report["state"], "completed", "{report}");
+    assert_eq!(report["complete"], false, "{report}");
+    assert_eq!(report["incomplete"], "target-unreachable", "{report}");
+    assert_eq!(envelope.exit, Exit::GateFailed, "{report}");
+    assert!(
+        envelope
+            .advice
+            .iter()
+            .any(|a| a.kind == "gate-failed" && a.message.contains(&down)),
+        "the gate names the target: {:?}",
+        envelope.advice
+    );
+    let lost = report["unreachable"].as_array().expect("unreachable list");
+    assert_eq!(lost.len(), 1, "only the dead target: {report}");
+    assert_eq!(lost[0]["host"], "127.0.0.1", "{report}");
+    assert_eq!(lost[0]["port"], dying.addr().port(), "{report}");
+    assert_eq!(lost[0]["failures"], 3, "{report}");
+    let rows = report["endpoints"].as_array().expect("rows");
+    let on = |addr: &str| {
+        rows.iter()
+            .filter(|r| r["origin"].as_str().is_some_and(|o| o.ends_with(addr)))
+            .collect::<Vec<_>>()
+    };
+    let dead_rows = on(&down);
+    let untested = dead_rows
+        .iter()
+        .filter(|r| r["state"] == "unreachable")
+        .count() as u64;
+    assert!(untested >= 1, "an endpoint was left untested: {report}");
+    assert_eq!(lost[0]["untested_endpoints"], untested, "{report}");
+    assert_eq!(
+        report["progress"]["endpoints_unreachable"], untested,
+        "{report}"
+    );
+    assert!(
+        lost[0]["untested_checks"].as_u64().unwrap_or(0) >= 1,
+        "{report}"
+    );
+    assert!(
+        report["progress"]["work_skipped"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["reason"] == "unreachable")),
+        "work skipped as unreachable: {report}"
+    );
+    // The other host was tested to the end.
+    let alive_rows = on(&alive.addr().to_string());
+    assert_eq!(alive_rows.len(), 2, "{report}");
+    for row in alive_rows {
+        assert_eq!(row["state"], "done", "{row}");
+    }
+    assert!(
+        since(&alive, mark).len() >= 2 * 7,
+        "the live host got its probes and checks"
+    );
+    // The scan did not go on sending refusals: the three that stopped it,
+    // and at most the ones in flight with them.
+    assert!(
+        report["refused_total"].as_u64().unwrap_or(u64::MAX) <= 3 + 4,
+        "refusals are bounded: {report}"
+    );
+    // The same words come back from `scan status` and in the findings
+    // export.
+    let job = report["job"].as_u64().expect("job");
+    let status = lab.ok("scan.status", &json!({"job": job}));
+    assert_eq!(status["incomplete"], "target-unreachable", "{status}");
+    assert_eq!(
+        status["unreachable"][0]["port"],
+        dying.addr().port(),
+        "{status}"
+    );
+    // The findings come from this scan (the live peer's), so the export
+    // says the scan was incomplete, in every format, whatever else exists.
+    let port = dying.addr().port().to_string();
+    for format in ["json", "sarif", "markdown"] {
+        let export = lab.ok("findings.export", &json!({"as": format}));
+        assert!(export["findings"].as_u64().unwrap_or(0) >= 1, "{export}");
+        let doc = export["content"].as_str().expect("content");
+        assert!(
+            doc.contains("target-unreachable") || doc.contains("Incomplete scans"),
+            "{format} export carries it: {doc}"
+        );
+        assert!(
+            doc.contains(&port),
+            "{format} export names the target: {doc}"
+        );
+        if format == "sarif" {
+            assert!(doc.contains("\"executionSuccessful\":false"), "{doc}");
+        }
+        // Filtered to the host (equality, the canonical form) it is still
+        // there; filtered to another host it is not.
+        let same = lab.ok(
+            "findings.export",
+            &json!({"as": format, "host": "127.0.0.1"}),
+        );
+        assert!(
+            same["content"].as_str().is_some_and(|d| d.contains(&port)),
+            "{same}"
+        );
+        let other = lab.ok("findings.export", &json!({"as": format, "host": "[::1]"}));
+        assert!(
+            other["content"]
+                .as_str()
+                .is_some_and(|d| !d.contains(&port)),
+            "{other}"
+        );
+    }
+    lab.stop();
+}
+
+/// bn-3m6r: a check whose own send is skipped as `host-unreachable`
+/// mid-run leaves its endpoint untested, not "done with no finding". One
+/// endpoint; the peer answers the capture and the six probe requests, then
+/// stops listening, so the check's sends fail to connect and the third is
+/// skipped.
+#[test]
+fn a_check_whose_send_is_skipped_as_unreachable_leaves_its_endpoint_untested() {
+    let lab = Lab::start_with(
+        &[("lab", CHECKS)],
+        "\n[jobs]\nrate = 1000\nmax-connect-failures = 2\n",
+    );
+    let peer = Peer::start_dying(1 + 6);
+    peer_flows(&lab, &peer, &["a"]);
+    let envelope = lab
+        .call(
+            "scan.start",
+            &json!({"target": peer_target(&peer), "checks": "lab.many", "wait": true}),
+        )
+        .expect("the scan ran");
+    let report = envelope.value;
+    assert_eq!(report["incomplete"], "target-unreachable", "{report}");
+    assert_eq!(envelope.exit, Exit::GateFailed, "{report}");
+    let rows = report["endpoints"].as_array().expect("rows");
+    assert_eq!(rows[0]["state"], "unreachable", "{report}");
+    assert_eq!(
+        report["unreachable"][0]["untested_endpoints"], 1,
+        "{report}"
+    );
+    assert!(
+        report["progress"]["work_skipped"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["reason"] == "unreachable")),
+        "{report}"
+    );
+    // The export of the scan says so in every format.
+    let job = report["job"].as_u64().expect("job");
+    for format in ["json", "sarif", "markdown"] {
+        let export = lab.ok("findings.export", &json!({"as": format, "job": job}));
+        let doc = export["content"].as_str().expect("content");
+        assert!(
+            doc.contains("target-unreachable") || doc.contains("Incomplete scans"),
+            "{format}: {doc}"
+        );
+        if format == "sarif" {
+            assert!(doc.contains("\"executionSuccessful\":false"), "{doc}");
+        }
+    }
+    lab.stop();
+}
+
+/// bn-3m6r round 4: the baseline answers, and the failure that reaches the
+/// limit is the very last send of the last check: no later admission is
+/// skipped, so nothing but the job's own count knows the target died. The
+/// scan still ends `target-unreachable`, exit 3, unsuccessful exports.
+#[test]
+fn the_failure_that_reaches_the_limit_on_the_last_send_still_makes_the_scan_incomplete() {
+    let lab = Lab::start_with(
+        &[("lab", CHECKS)],
+        "\n[jobs]\nrate = 1000\nmax-connect-failures = 1\n",
+    );
+    // The capture and the six probe requests answer; the check's one send
+    // does not connect.
+    let peer = Peer::start_dying(1 + 6);
+    peer_flows(&lab, &peer, &["a"]);
+    let envelope = lab
+        .call(
+            "scan.start",
+            &json!({"target": peer_target(&peer), "checks": "lab.verify", "wait": true}),
+        )
+        .expect("the scan ran");
+    let report = envelope.value;
+    assert_eq!(report["state"], "completed", "{report}");
+    assert_eq!(report["complete"], false, "{report}");
+    assert_eq!(report["incomplete"], "target-unreachable", "{report}");
+    assert_eq!(envelope.exit, Exit::GateFailed, "{report}");
+    assert_eq!(report["unreachable"][0]["failures"], 1, "{report}");
+    assert_eq!(
+        report["unreachable_targets"][0]["port"],
+        peer.addr().port(),
+        "{report}"
+    );
+    assert_eq!(report["endpoints"][0]["state"], "unreachable", "{report}");
+    assert_eq!(report["progress"]["endpoints_done"], 0, "{report}");
+    let job = report["job"].as_u64().expect("job");
+    for format in ["json", "sarif", "markdown"] {
+        let export = lab.ok("findings.export", &json!({"as": format, "job": job}));
+        let doc = export["content"].as_str().expect("content");
+        assert!(
+            doc.contains("target-unreachable") || doc.contains("Incomplete scans"),
+            "{format}: {doc}"
+        );
+        if format == "sarif" {
+            assert!(doc.contains("\"executionSuccessful\":false"), "{doc}");
+        }
+    }
+    lab.stop();
+}
+
+/// bn-3m6r round 4: the real producer. A tracker that met one target more
+/// than it can track sets the overflow, and a report built from it makes the
+/// export warn for a host that is in neither list, in every format.
+#[test]
+fn a_tracker_that_lost_a_target_makes_every_export_warn_for_that_host() {
+    use teapot_engine::jobs::unreachable::{HostDowns, MAX_TRACKED_HOSTS, target_key};
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::ZERO);
+    peer_flows(&lab, &peer, &["a"]);
+    let report = lab.ok(
+        "scan.start",
+        &json!({"target": peer_target(&peer), "checks": "lab.report", "wait": true}),
+    );
+    let job = report["job"].as_u64().expect("job");
+    // MAX other targets reach the limit; the live peer's host is the one
+    // more, so the tracker declines it.
+    let mut downs = HostDowns::new(1);
+    for n in 0..MAX_TRACKED_HOSTS {
+        let _ = downs.failed(&format!("10.{}.{}.1:80", n / 250, n % 250), "refused");
+    }
+    let _ = downs.failed(&target_key("127.0.0.1", peer.addr().port()), "refused");
+    let (ever, overflow) = downs.ever();
+    assert!(overflow, "the tracker lost a target and says so");
+    let rows = ever
+        .iter()
+        .map(|d| {
+            let (host, port) = teapot_engine::jobs::unreachable::split_key(&d.host);
+            let row = teapot_api::commands::scan::ScanUnreachable {
+                host,
+                port,
+                failures: 1,
+                last_error: "refused".to_owned(),
+                ..Default::default()
+            };
+            (d.host.clone(), row)
+        })
+        .collect();
+    let produced = teapot_engine::scan::run::unreachable_fields(rows, overflow);
+    assert!(produced.unreachable_overflow);
+    assert_eq!(
+        produced.unreachable.len(),
+        teapot_api::commands::scan::LISTED
+    );
+    assert!(produced.unreachable_targets.len() <= MAX_TRACKED_HOSTS);
+    let fields = serde_json::to_value(&produced).expect("report json");
+    rewrite_result(&lab, job, |r| {
+        r.insert("incomplete".into(), json!("target-unreachable"));
+        r.insert("complete".into(), json!(false));
+        for key in [
+            "unreachable",
+            "unreachable_omitted",
+            "unreachable_targets",
+            "unreachable_overflow",
+        ] {
+            r.insert(key.into(), fields[key].clone());
+        }
+    });
+    for format in ["json", "sarif", "markdown"] {
+        let hit = lab.ok(
+            "findings.export",
+            &json!({"as": format, "host": "127.0.0.1"}),
+        );
+        assert!(hit["findings"].as_u64().unwrap_or(0) >= 1, "{hit}");
+        let doc = hit["content"].as_str().expect("content");
+        assert!(
+            doc.contains("target-unreachable") || doc.contains("Incomplete scans"),
+            "{format}: {doc}"
+        );
+        if format == "sarif" {
+            assert!(doc.contains("\"executionSuccessful\":false"), "{doc}");
+        }
+    }
+    lab.stop();
+}
+
+/// More rows than the job tracks (baseline failures that never reached the
+/// tracker) cut the searchable set, and the cut sets the overflow itself.
+#[test]
+fn cutting_the_searchable_set_sets_the_overflow_in_the_same_step() {
+    use teapot_engine::jobs::unreachable::MAX_TRACKED_HOSTS;
+    let rows = |n: usize| {
+        (0..n)
+            .map(|i| {
+                let row = teapot_api::commands::scan::ScanUnreachable {
+                    host: format!("h{i:05}.test"),
+                    port: 80,
+                    ..Default::default()
+                };
+                (format!("h{i:05}.test:80"), row)
+            })
+            .collect()
+    };
+    let at = teapot_engine::scan::run::unreachable_fields(rows(MAX_TRACKED_HOSTS), false);
+    assert!(!at.unreachable_overflow);
+    let over = teapot_engine::scan::run::unreachable_fields(rows(MAX_TRACKED_HOSTS + 1), false);
+    assert!(over.unreachable_overflow);
+    assert_eq!(over.unreachable_targets.len(), MAX_TRACKED_HOSTS);
+}
+
+/// Overwrites a finished scan's stored result with `change` applied.
+fn rewrite_result(lab: &Lab, job: u64, change: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    let conn = teapot_store::annotate::Connection::open(ProjectDir::new(&lab.project).db_path())
+        .expect("writer");
+    let text: String = conn
+        .query_row(
+            "SELECT result FROM jobs WHERE id = ?1",
+            [job.cast_signed()],
+            |r| r.get(0),
+        )
+        .expect("result");
+    let mut result: Value = serde_json::from_str(&text).expect("json");
+    change(result.as_object_mut().expect("object"));
+    conn.execute(
+        "UPDATE jobs SET result = ?2 WHERE id = ?1",
+        (job.cast_signed(), result.to_string()),
+    )
+    .expect("update");
+}
+
+/// bn-3m6r round 4: more unreachable targets than the export lists. A host
+/// filter selecting an omitted target still carries the incomplete warning
+/// in every format, and a scan that lost track of targets does for every
+/// host.
+#[test]
+fn a_host_filter_that_selects_an_omitted_unreachable_target_still_warns_in_every_format() {
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::ZERO);
+    peer_flows(&lab, &peer, &["a"]);
+    let report = lab.ok(
+        "scan.start",
+        &json!({"target": peer_target(&peer), "checks": "lab.report", "wait": true}),
+    );
+    assert_eq!(report["complete"], true, "{report}");
+    let job = report["job"].as_u64().expect("job");
+    let listed = teapot_api::commands::scan::LISTED;
+    let row = |n: usize| {
+        json!({"host": format!("10.0.0.{n}"), "port": 80, "failures": 3,
+               "last_error": "connect-failed", "untested_endpoints": 1, "untested_checks": 1})
+    };
+    // `listed` rows of other hosts, and the live peer's host beyond them.
+    rewrite_result(&lab, job, |r| {
+        r.insert("incomplete".into(), json!("target-unreachable"));
+        r.insert("complete".into(), json!(false));
+        r.insert(
+            "unreachable".into(),
+            Value::Array((0..listed).map(row).collect()),
+        );
+        let mut all: Vec<Value> = (0..listed)
+            .map(|n| json!({"host": format!("10.0.0.{n}"), "port": 80}))
+            .collect();
+        all.push(json!({"host": "127.0.0.1", "port": peer.addr().port()}));
+        r.insert("unreachable_targets".into(), Value::Array(all));
+        r.insert("unreachable_omitted".into(), json!(1));
+    });
+    for format in ["json", "sarif", "markdown"] {
+        let hit = lab.ok(
+            "findings.export",
+            &json!({"as": format, "host": "127.0.0.1"}),
+        );
+        assert!(hit["findings"].as_u64().unwrap_or(0) >= 1, "{hit}");
+        let doc = hit["content"].as_str().expect("content");
+        assert!(
+            doc.contains("target-unreachable") || doc.contains("Incomplete scans"),
+            "{format}: {doc}"
+        );
+        if format == "sarif" {
+            assert!(doc.contains("\"executionSuccessful\":false"), "{doc}");
+        }
+    }
+    // Overflow: the scan does not know which targets it lost, so it is
+    // incomplete for the host too, though no listed target is that host.
+    rewrite_result(&lab, job, |r| {
+        r.insert("unreachable".into(), json!([row(0)]));
+        r.insert(
+            "unreachable_targets".into(),
+            json!([{"host": "10.0.0.0", "port": 80}]),
+        );
+        r.insert("unreachable_omitted".into(), json!(0));
+    });
+    let clear = lab.ok(
+        "findings.export",
+        &json!({"as": "sarif", "host": "127.0.0.1"}),
+    );
+    assert!(
+        clear["content"]
+            .as_str()
+            .is_some_and(|d| d.contains("\"executionSuccessful\":true")),
+        "a scan that lost no target of the host is fine: {clear}"
+    );
+    rewrite_result(&lab, job, |r| {
+        r.insert("unreachable_overflow".into(), json!(true));
+    });
+    for format in ["json", "sarif", "markdown"] {
+        let hit = lab.ok(
+            "findings.export",
+            &json!({"as": format, "host": "127.0.0.1"}),
+        );
+        let doc = hit["content"].as_str().expect("content");
+        assert!(
+            doc.contains("target-unreachable") || doc.contains("Incomplete scans"),
+            "{format}: {doc}"
+        );
+        if format == "sarif" {
+            assert!(doc.contains("\"executionSuccessful\":false"), "{doc}");
+        }
+    }
+    lab.stop();
+}
+
 #[test]
 fn a_stop_mid_scan_keeps_what_each_cancelled_pipeline_did() {
     let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");

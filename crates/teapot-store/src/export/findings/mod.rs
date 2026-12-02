@@ -78,6 +78,135 @@ pub const PAGE: usize = 100;
 /// Evidence rows one finding shows at most; the rest are counted.
 pub const MAX_EVIDENCE_PER_FINDING: usize = 16;
 
+/// The `incomplete` reason of a scan whose target stopped answering.
+pub const UNREACHABLE_REASON: &str = "target-unreachable";
+
+/// Scans an export lists as incomplete at most.
+pub const INCOMPLETE_SCANS_LISTED: usize = 20;
+
+/// A host as the scan stores it: lower case, an IPv6 address without
+/// brackets.
+fn canonical_host(host: &str) -> String {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_ascii_lowercase()
+}
+
+/// What a scan result says of its unreachable targets for `want` (a
+/// canonical host, compared for equality; none: all): the listed rows that
+/// match, how many matching targets the rows do not show, and whether the
+/// scan is affected at all. The search covers every target the scan
+/// recorded (`unreachable_targets`), not only the bounded rows; a scan that
+/// lost track of targets (`unreachable_overflow`) is affected for every
+/// host (fail closed).
+struct Unreachable {
+    rows: Vec<Value>,
+    omitted: u64,
+    overflow: bool,
+}
+
+impl Unreachable {
+    const fn affected(&self) -> bool {
+        self.overflow || self.omitted > 0 || !self.rows.is_empty()
+    }
+}
+
+fn unreachable_for(result: &Value, want: Option<&str>) -> Unreachable {
+    let matches = |h: &Value| {
+        want.is_none_or(|want| {
+            h.get("host")
+                .and_then(Value::as_str)
+                .is_some_and(|t| canonical_host(t) == want)
+        })
+    };
+    let list = |key: &str| -> Vec<Value> {
+        result
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|h| matches(h))
+            .cloned()
+            .collect()
+    };
+    let rows = list("unreachable");
+    let targets = list("unreachable_targets").len();
+    let overflow = result
+        .get("unreachable_overflow")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Unreachable {
+        omitted: targets.saturating_sub(rows.len()) as u64,
+        rows,
+        overflow,
+    }
+}
+
+#[cfg(test)]
+mod unreachable_tests {
+    use super::*;
+
+    #[test]
+    fn an_ipv6_target_matches_its_host_filter_with_or_without_brackets() {
+        let result = json!({"unreachable": [
+            {"host": "::1", "port": 3000},
+            {"host": "app.test", "port": 80},
+        ]});
+        for want in ["::1", "[::1]"] {
+            let want = canonical_host(want);
+            let got = unreachable_for(&result, Some(&want)).rows;
+            assert_eq!(got.len(), 1, "{want}");
+            assert_eq!(got[0]["port"], 3000);
+        }
+        assert_eq!(unreachable_for(&result, Some("app.test")).rows.len(), 1);
+        assert!(!unreachable_for(&result, Some("::2")).affected());
+        assert_eq!(unreachable_for(&result, None).rows.len(), 2);
+    }
+
+    #[test]
+    fn a_target_beyond_the_listed_rows_and_an_overflow_still_affect_the_scan() {
+        let result = json!({
+            "unreachable": [{"host": "a.test", "port": 80}],
+            "unreachable_omitted": 1,
+            "unreachable_targets": [
+                {"host": "a.test", "port": 80},
+                {"host": "z.test", "port": 80},
+            ],
+        });
+        let z = unreachable_for(&result, Some("z.test"));
+        assert!(z.affected() && z.rows.is_empty() && z.omitted == 1);
+        assert!(!unreachable_for(&result, Some("other.test")).affected());
+        let lost = json!({"unreachable_overflow": true});
+        assert!(unreachable_for(&lost, Some("any.test")).affected());
+    }
+}
+
+/// The scans an export says did not test everything.
+#[derive(Debug, Default)]
+pub struct Incomplete {
+    /// The first [`INCOMPLETE_SCANS_LISTED`], newest first.
+    pub listed: Vec<Value>,
+    /// Scans over the limit, counted only.
+    pub omitted: u64,
+}
+
+impl Incomplete {
+    /// True when any contributing scan ended incomplete.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        !self.listed.is_empty() || self.omitted > 0
+    }
+}
+
+fn jobs_error(error: crate::jobs::JobsError) -> ExportError {
+    match error {
+        crate::jobs::JobsError::Sql(e) => ExportError::Sql(e),
+        crate::jobs::JobsError::Json(e) => ExportError::Json(e),
+        crate::jobs::JobsError::Invalid(m) => ExportError::Io(io::Error::other(m)),
+    }
+}
+
 /// Bytes of one body an export embeds at most (with `--bodies`).
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
@@ -705,6 +834,59 @@ impl<'a> Source<'a> {
             query.min_severity = None;
         }
         Ok(findings::count(self.reader.connection(), &query)?)
+    }
+
+    /// bn-3m6r: the scans that contributed the exported findings (a
+    /// finding's first or last job) and ended incomplete because a target
+    /// stopped answering connects; with `--job`, that job too. A report of
+    /// findings from such a scan must say the scan did not test everything.
+    /// At most [`INCOMPLETE_SCANS_LISTED`] are listed, newest first; the
+    /// rest are counted in `omitted`, so the indicator never depends on how
+    /// many scans there are.
+    ///
+    /// # Errors
+    ///
+    /// SQLite errors.
+    pub fn incomplete_scans(&self) -> Result<Incomplete, ExportError> {
+        let conn = self.reader.connection();
+        let mut jobs = std::collections::BTreeSet::new();
+        jobs.extend(self.selection.job);
+        self.rows(None, &mut |row| {
+            jobs.extend(row.first_job);
+            jobs.extend(row.last_job);
+            Ok(())
+        })?;
+        let host = self.selection.host.as_deref().map(canonical_host);
+        let mut out = Incomplete::default();
+        for id in jobs.into_iter().rev() {
+            let Some(row) = crate::jobs::get(conn, id).map_err(jobs_error)? else {
+                continue;
+            };
+            let Some(result) = row.result.as_ref() else {
+                continue;
+            };
+            if row.kind != "scan"
+                || result.get("incomplete").and_then(Value::as_str) != Some(UNREACHABLE_REASON)
+            {
+                continue;
+            }
+            let hosts = unreachable_for(result, host.as_deref());
+            if !hosts.affected() {
+                continue;
+            }
+            if out.listed.len() < INCOMPLETE_SCANS_LISTED {
+                out.listed.push(json!({
+                    "job": row.id,
+                    "incomplete": UNREACHABLE_REASON,
+                    "unreachable": hosts.rows,
+                    "unreachable_omitted": hosts.omitted,
+                    "unreachable_overflow": hosts.overflow,
+                }));
+            } else {
+                out.omitted += 1;
+            }
+        }
+        Ok(out)
     }
 
     /// Calls `each` for every matching finding row, by id, page by page.

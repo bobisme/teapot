@@ -13,6 +13,7 @@
 //! max-requests = 10000     # requests one job may send, unless --max-requests says
 //! max-time-secs = 3600     # seconds one job may run, unless --max-time says
 //! max-refused = 1000       # refusals that end a job (refused-limit)
+//! max-connect-failures = 10 # connect failures in a row that stop work on a host
 //! rate = 10                # requests a second to one host, all jobs together
 //! concurrency = 4          # requests at once to one host, all jobs together
 //! max-concurrency = 32     # requests at once, all hosts and jobs together
@@ -53,6 +54,10 @@ pub const MAX_MAX_TIME_SECS: u64 = 604_800;
 pub const DEFAULT_MAX_REFUSED: u64 = 1_000;
 /// The largest `max-refused`.
 pub const MAX_MAX_REFUSED: u64 = 10_000_000;
+/// The default connect failures in a row that stop a job's work on a host.
+pub const DEFAULT_MAX_CONNECT_FAILURES: u64 = 10;
+/// The largest `max-connect-failures`.
+pub const MAX_MAX_CONNECT_FAILURES: u64 = 10_000;
 /// The default requests a second to one host.
 pub const DEFAULT_RATE: u64 = 10;
 /// The largest `rate`.
@@ -79,6 +84,9 @@ pub struct Jobs {
     /// Refusals that end a job.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_refused: Option<u64>,
+    /// Connect failures in a row that stop a job's work on a host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connect_failures: Option<u64>,
     /// Requests a second to one host, all jobs together.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<u64>,
@@ -99,6 +107,8 @@ pub struct JobLimits {
     pub max_time: Duration,
     /// Refusals that end a job.
     pub max_refused: u64,
+    /// Connect failures in a row that stop a job's work on a host.
+    pub max_connect_failures: u64,
     /// Requests a second to one host.
     pub rate: u32,
     /// Requests at once to one host.
@@ -113,6 +123,7 @@ impl Default for JobLimits {
             max_requests: DEFAULT_MAX_REQUESTS,
             max_time: Duration::from_secs(DEFAULT_MAX_TIME_SECS),
             max_refused: DEFAULT_MAX_REFUSED,
+            max_connect_failures: DEFAULT_MAX_CONNECT_FAILURES,
             rate: small(DEFAULT_RATE),
             concurrency: small(DEFAULT_CONCURRENCY),
             max_concurrency: small(DEFAULT_MAX_CONCURRENCY),
@@ -160,6 +171,12 @@ impl Jobs {
                 DEFAULT_MAX_REFUSED,
                 MAX_MAX_REFUSED,
             )?,
+            max_connect_failures: ranged(
+                "max-connect-failures",
+                self.max_connect_failures,
+                DEFAULT_MAX_CONNECT_FAILURES,
+                MAX_MAX_CONNECT_FAILURES,
+            )?,
             rate: small(ranged("rate", self.rate, DEFAULT_RATE, MAX_RATE)?),
             concurrency: small(ranged(
                 "concurrency",
@@ -204,6 +221,14 @@ impl Section for Jobs {
             "Refused requests (scope, pass) that end a job with refused-limit; a refusal costs no unit",
         )
         .range(1, MAX_MAX_REFUSED),
+        KeyInfo::new(
+            "jobs.max-connect-failures",
+            "integer",
+            Some("10"),
+            AtStart,
+            "Connect failures in a row (nothing listens, the host is unreachable) after which a job stops work on that host; a scan then ends incomplete (target-unreachable) and counts the endpoints it did not test",
+        )
+        .range(1, MAX_MAX_CONNECT_FAILURES),
         KeyInfo::new(
             "jobs.rate",
             "integer",

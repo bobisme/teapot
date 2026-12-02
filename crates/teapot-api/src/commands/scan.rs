@@ -320,10 +320,14 @@ pub struct ScanProgress {
     pub endpoints_done: u64,
     /// Endpoints whose baseline, or every probed point, was blocked.
     pub endpoints_blocked: u64,
+    /// Endpoints of a target that stopped answering connects (bn-3m6r):
+    /// not (fully) tested.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub endpoints_unreachable: u64,
     /// Work items whose check ran.
     pub work_ran: u64,
     /// Work items not run, by reason: `silent` (the probe saw no reaction
-    /// and the check needs one), `blocked`, `check-method` (the check does
+    /// and the check needs one), `blocked`, `unreachable` (the target stopped answering connects), `check-method` (the check does
     /// not take the endpoint's method), `ended` (the job ended first).
     pub work_skipped: Vec<ReasonCount>,
     /// Active check runs that ended with an uncaught error or refusal (the scan goes on).
@@ -505,6 +509,60 @@ pub struct ScanWaiting {
     pub on: Vec<String>,
 }
 
+/// A target by host (canonical, an IPv6 address without brackets) and port.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanTarget {
+    /// The host.
+    pub host: String,
+    /// The port.
+    pub port: u16,
+}
+
+/// bn-3m6r: a target that stopped answering connects, and what the scan
+/// could not test because of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanUnreachable {
+    /// The target's host, canonical and lower case; an IPv6 address has no
+    /// brackets.
+    pub host: String,
+    /// The target's port.
+    pub port: u16,
+    /// Connect failures in a row that stopped work on it (`[jobs]
+    /// max-connect-failures`); 0 when no request to it ever connected.
+    pub failures: u64,
+    /// The last failure, in words.
+    pub last_error: String,
+    /// Planned endpoints of this target the scan did not (fully) test.
+    pub untested_endpoints: u64,
+    /// Planned work items (a check at an endpoint or point) not run.
+    pub untested_checks: u64,
+}
+
+impl ScanUnreachable {
+    /// `host:port`, with brackets round an IPv6 address.
+    #[must_use]
+    pub fn target(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// One line: the target and what was left untested.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!(
+            "{} stopped answering connects after {} failures in a row ({}): {} endpoint(s) and {} check(s) not tested",
+            self.target(),
+            self.failures,
+            self.last_error,
+            self.untested_endpoints,
+            self.untested_checks
+        )
+    }
+}
+
 /// bn-29t8: a running scan that has sent nothing for this many seconds
 /// says what it waits on (`waiting` in `scan status`).
 pub const STALL_AFTER_SECS: u64 = 30;
@@ -531,7 +589,8 @@ pub struct ScanReport {
     pub complete: bool,
     /// Why it is not complete: `stopped`, `pass-stop`, `budget`,
     /// `refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,
-    /// `running`, `passive-history`, `passive-unavailable`,
+    /// `target-unreachable` (a target stopped answering connects; see
+    /// `unreachable`), `running`, `passive-history`, `passive-unavailable`,
     /// `passive-queue-overload`; null when complete.
     pub incomplete: Option<String>,
     /// The session it sends as, and where the choice came from.
@@ -568,6 +627,23 @@ pub struct ScanReport {
     pub refused_total: u64,
     /// Hosts the job stopped work on after blocked answers in a row.
     pub blocked_hosts: Vec<String>,
+    /// Targets that stopped answering connects: the scan stopped work on
+    /// each and says how much it left untested (bn-3m6r). The scan ends
+    /// incomplete (`target-unreachable`). Omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable: Vec<ScanUnreachable>,
+    /// Unreachable targets beyond the first [`LISTED`] rows of `unreachable`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreachable_omitted: u64,
+    /// Every target that reached `[jobs] max-connect-failures` at some
+    /// time, even one whose stop an answer lifted later, rows or not; the
+    /// export's host filter searches it (bn-3m6r). Omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_targets: Vec<ScanTarget>,
+    /// More targets reached the limit than the job could track: the list
+    /// above is partial, so no host is known to be unaffected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreachable_overflow: bool,
     /// While it runs and has sent nothing for 30 seconds or more: what it
     /// waits on. Absent otherwise, and never in a stored result (bn-29t8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -691,6 +767,10 @@ impl Command for ScanStart {
         "blocked",
         "refused_by_reason",
         "blocked_hosts",
+        "unreachable",
+        "unreachable_omitted",
+        "unreachable_targets",
+        "unreachable_overflow",
         "units",
         "units_left",
         "methods",
@@ -817,6 +897,10 @@ impl Command for ScanStatus {
         "blocked",
         "refused_by_reason",
         "blocked_hosts",
+        "unreachable",
+        "unreachable_omitted",
+        "unreachable_targets",
+        "unreachable_overflow",
         "waiting",
         "units",
         "methods",

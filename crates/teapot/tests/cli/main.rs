@@ -86,6 +86,7 @@ mod reverse;
 mod rules;
 mod scan;
 mod scan_macro;
+mod scan_unreachable;
 mod scope;
 mod scope_suggest;
 mod script_commands;

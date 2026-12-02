@@ -150,6 +150,7 @@ pub mod lanes;
 pub mod listener;
 pub mod record;
 pub mod region;
+pub mod unreachable;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -218,6 +219,8 @@ pub const HOSTS_STOPPED_LISTED: usize = 100;
 /// result. The switcher itself is bounded too; this keeps a broad crawl's
 /// report bounded independently.
 pub const CHALLENGE_NOTICES_LISTED: usize = 100;
+/// The reason code of a send that could not connect (`replay::Outcome`).
+pub const CONNECT_FAILED: &str = "connect-failed";
 /// The reason of a request skipped because its job stopped work on the host.
 pub const HOST_BLOCKED: &str = "host-blocked";
 
@@ -661,6 +664,8 @@ struct Shared {
     lane: JobLane,
     /// Blocked responses per host, and the hosts stopped.
     blocks: Mutex<HostBlocks>,
+    /// Connect failures per target, and the targets found down (bn-3m6r).
+    downs: Mutex<unreachable::HostDowns>,
     /// Requests skipped because their host was stopped.
     skipped: AtomicU64,
     /// The session it sends as (`JobSpec::session`), for its listeners.
@@ -1043,6 +1048,9 @@ impl Jobs {
             region,
             lane,
             blocks: Mutex::new(HostBlocks::new(parts.challenge_host_limit)),
+            downs: Mutex::new(unreachable::HostDowns::new(
+                u32::try_from(parts.limits.max_connect_failures).unwrap_or(u32::MAX),
+            )),
             skipped: AtomicU64::new(0),
             session: spec.session.clone(),
             reference: spec.reference.as_ref().map(|r| r.reference.clone()),
@@ -2044,6 +2052,7 @@ impl JobRef {
             None => None,
         };
         let mut admission = self.admit_now(label).map_err(AdmitError::from)?;
+        admission.target = Some(unreachable::target_key(&target.host, target.port));
         admission.scope = scope;
         // bn-k64x: inside a held admission, no second turn (`nested`).
         if self.nested && self.nested_host.as_ref().is_none_or(|host| host == &key) {
@@ -2093,7 +2102,57 @@ impl JobRef {
             }
             .into());
         }
+        let down = locked(&self.shared.downs)
+            .get(&unreachable::target_key(&key.host, key.port))
+            .cloned();
+        if let Some(down) = down {
+            self.shared.skipped.fetch_add(1, Ordering::Relaxed);
+            return Err(Skipped {
+                message: format!(
+                    "job {} stopped work on {} after {} connect failures in a row; the request is skipped",
+                    self.shared.id.0, down.host, down.consecutive
+                ),
+                host: key.host.clone(),
+                reason: unreachable::HOST_UNREACHABLE,
+            }
+            .into());
+        }
         Ok(())
+    }
+
+    /// The stop of `host:port`, when the job found it down.
+    #[must_use]
+    pub fn unreachable_target(&self, host: &str, port: u16) -> Option<unreachable::HostDown> {
+        locked(&self.shared.downs)
+            .get(&unreachable::target_key(host, port))
+            .cloned()
+    }
+
+    /// The connect failures in a row at `target` (`host:port`) and the
+    /// last, down or not yet.
+    #[must_use]
+    pub fn connect_state(&self, target: &str) -> Option<(u32, String)> {
+        locked(&self.shared.downs).state(target)
+    }
+
+    /// Whether the job ever found `host:port` down (sticky).
+    #[must_use]
+    pub fn ever_unreachable_target(&self, host: &str, port: u16) -> bool {
+        locked(&self.shared.downs).ever_has(&unreachable::target_key(host, port))
+    }
+
+    /// Every target the job found down at some time (sticky: an answer
+    /// that lifted a stop does not remove it), and whether the set is
+    /// partial because it overflowed.
+    #[must_use]
+    pub fn unreachable_ever(&self) -> (Vec<unreachable::HostDown>, bool) {
+        locked(&self.shared.downs).ever()
+    }
+
+    /// Every target the job found down, in the order it did.
+    #[must_use]
+    pub fn unreachable(&self) -> Vec<unreachable::HostDown> {
+        locked(&self.shared.downs).down().to_vec()
     }
 
     /// Reports the result of one request to `host` (the request's target
@@ -2183,6 +2242,7 @@ impl JobRef {
                 settled: false,
                 counted: false,
                 scope: None,
+                target: None,
             }),
             Err(refused) => {
                 self.shared.account().released();
@@ -2302,6 +2362,9 @@ pub struct Admission {
     /// Counted sent already ([`connected`](Self::connected)).
     counted: bool,
     scope: Option<ScopePermit>,
+    /// bn-3m6r: the target (`host:port`) the request goes to, for the
+    /// job's count of connect failures: every job-owned send settles here.
+    target: Option<String>,
 }
 
 impl Admission {
@@ -2312,6 +2375,7 @@ impl Admission {
     /// `sent` and `units`. Once only; [`sent`](Self::sent) after it, or a
     /// drop, then only frees the host's slot.
     pub fn connected(&mut self) {
+        self.reached();
         if self.counted {
             return;
         }
@@ -2320,6 +2384,14 @@ impl Admission {
             scope.sent();
         }
         self.count_sent();
+    }
+
+    /// bn-3m6r: a connect to the target worked: the count starts again and
+    /// a stop in force is lifted.
+    fn reached(&self) {
+        if let Some(target) = &self.target {
+            locked(&self.shared.downs).connected(target);
+        }
     }
 
     /// Counts the request sent: the request budget, its units, and the time
@@ -2345,6 +2417,7 @@ impl Admission {
     /// ([`UNITS_PER_SEND`], ceiling or not), and the host's slot frees.
     pub fn sent(mut self) {
         self.settled = true;
+        self.reached();
         if let Some(slot) = self.slot.take() {
             slot.sent();
         }
@@ -2362,6 +2435,14 @@ impl Admission {
     /// ends the job (`refused-limit`): the next `admit()` says so.
     pub fn refused(mut self, reason: &str, what: &str) {
         self.settled = true;
+        if reason == CONNECT_FAILED
+            && let Some(target) = &self.target
+        {
+            let verdict = locked(&self.shared.downs).failed(target, reason);
+            if let unreachable::DownVerdict::Down(down) = &verdict {
+                tracing::info!(job = self.shared.id.0, host = %down.host, "{}", down.describe());
+            }
+        }
         // Not sent: the host's turn is given back.
         drop(self.slot.take());
         self.shared.account().released();

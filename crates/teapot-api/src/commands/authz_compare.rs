@@ -107,6 +107,9 @@ pub mod reasons {
     pub const STOPPED: &str = "stopped";
     /// The job stopped work on the host (blocked answers in a row).
     pub const HOST_BLOCKED: &str = "host-blocked";
+    /// The job found the target down (connect failures in a row, `[jobs]
+    /// max-connect-failures`) and sent it nothing more (bn-3m6r).
+    pub const HOST_UNREACHABLE: &str = "host-unreachable";
     /// The answer did not complete (an unknown outcome, a broken
     /// connection): never sent again.
     pub const NO_ANSWER: &str = "no-answer";

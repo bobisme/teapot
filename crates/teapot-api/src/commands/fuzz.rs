@@ -123,6 +123,9 @@ pub mod reasons {
     pub const ORIGINAL_BLOCKED: &str = "original-blocked";
     /// A challenge answered mid-run: the host is not asked again.
     pub const HOST_BLOCKED: &str = "host-blocked";
+    /// The job found the target down (connect failures in a row, `[jobs]
+    /// max-connect-failures`) and sent it nothing more (bn-3m6r).
+    pub const HOST_UNREACHABLE: &str = "host-unreachable";
     /// A send was refused (scope, the pass, the window).
     pub const SEND_REFUSED: &str = "send-refused";
     /// The original request got no whole answer.

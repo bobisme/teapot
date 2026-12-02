@@ -1018,6 +1018,10 @@ fn finish(
         refused_by_reason: Vec::new(),
         refused_total: 0,
         blocked_hosts: Vec::new(),
+        unreachable: Vec::new(),
+        unreachable_omitted: 0,
+        unreachable_targets: Vec::new(),
+        unreachable_overflow: false,
         waiting: None,
         units: 0,
         units_left: left,
@@ -1424,10 +1428,15 @@ fn gated(
             ),
         );
     } else if !report.complete {
+        let mut lost = String::new();
+        for u in &report.unreachable {
+            lost.push_str("; ");
+            lost.push_str(&u.describe());
+        }
         reply = reply.fail_gate(
             reasons::INCOMPLETE,
             format!(
-                "scan {id} is incomplete ({}): {} of {} endpoint(s) done, {} request(s) sent; its \
+                "scan {id} is incomplete ({}): {} of {} endpoint(s) done, {} request(s) sent{lost}; its \
                  findings so far are kept",
                 report.incomplete.as_deref().unwrap_or("unknown"),
                 report.progress.endpoints_done,
@@ -1653,6 +1662,10 @@ fn empty(row: &JobRow) -> ScanReport {
         refused_by_reason: Vec::new(),
         refused_total: row.counters.refused,
         blocked_hosts: Vec::new(),
+        unreachable: Vec::new(),
+        unreachable_omitted: 0,
+        unreachable_targets: Vec::new(),
+        unreachable_overflow: false,
         waiting: None,
         units: row.counters.units,
         units_left: None,
@@ -1946,6 +1959,94 @@ mod tests {
         let out = clip(&text);
         assert!(!out.contains('\u{1b}'));
         assert_eq!(out.chars().count(), CLIP);
+    }
+
+    /// bn-3m6r, the race: the failure threshold is reached, a baseline
+    /// admission is refused (the target is down), then an answer already in
+    /// flight lifts the stop, and only then is the endpoint classified and
+    /// the scan concluded. The refusal is what counts: the scan is
+    /// `target-unreachable`, not complete, and the saved result shows it.
+    #[test]
+    fn an_answer_that_lifts_the_stop_before_the_scan_concludes_does_not_make_it_complete() {
+        use crate::jobs::unreachable::{DownVerdict, HostDowns, target_key};
+        use crate::scan::probe::{EndpointProbes, Interrupted};
+        use serde_json::Value;
+        use teapot_api::commands::scan::ScanUnreachable;
+
+        let key = target_key("app.test", 3000);
+        let mut downs = HostDowns::new(2);
+        assert!(matches!(
+            downs.failed(&key, "connect-failed"),
+            DownVerdict::Failing { .. }
+        ));
+        assert!(matches!(
+            downs.failed(&key, "connect-failed"),
+            DownVerdict::Down(_)
+        ));
+        // The baseline admission is refused: what the probe stage records.
+        let probes = EndpointProbes {
+            flow: 1,
+            baseline: None,
+            probes: Vec::new(),
+            sent: 0,
+            interrupted: Some(Interrupted::TargetUnreachable {
+                host: "app.test".to_owned(),
+                port: 3000,
+            }),
+            base: None,
+        };
+        // An admitted request answers and lifts the stop.
+        downs.connected(&key);
+        assert!(downs.get(&key).is_none(), "the stop is lifted");
+        // Classification reads the refusal, not the lifted stop.
+        assert!(crate::scan::run::target_lost(&probes));
+        let (failures, last_error) = downs.state(&key).expect("the history keeps it");
+        let row = JobRow {
+            id: 1,
+            kind: "scan".to_owned(),
+            state: "completed".to_owned(),
+            instance: "test".to_owned(),
+            started_at_ns: 0,
+            ended_at_ns: Some(1),
+            session: None,
+            scope: Value::Null,
+            settings: Value::Null,
+            pass: None,
+            max_requests: None,
+            max_time_ns: None,
+            counters: teapot_store::jobs::JobCounters::default(),
+            end_reason: None,
+            result: None,
+            reference: None,
+            run: None,
+            accounting: None,
+            pass_path: None,
+            charges: Vec::new(),
+            charge_next: 0,
+        };
+        let mut report = empty(&row);
+        report.plan.endpoints = 3;
+        report.progress.endpoints_done = 2;
+        report.progress.endpoints_unreachable = 1;
+        report.unreachable.push(ScanUnreachable {
+            host: "app.test".to_owned(),
+            port: 3000,
+            failures: u64::from(failures),
+            last_error,
+            untested_endpoints: 1,
+            untested_checks: 4,
+        });
+        conclude(&mut report, "completed");
+        assert!(!report.complete);
+        assert_eq!(report.incomplete.as_deref(), Some("target-unreachable"));
+        // The saved result, as `scan status` shows it later.
+        let mut saved = row;
+        saved.result = Some(serde_json::to_value(&report).expect("result"));
+        let shown = shown(&saved, None);
+        assert!(!shown.complete);
+        assert_eq!(shown.incomplete.as_deref(), Some("target-unreachable"));
+        assert_eq!(shown.unreachable.len(), 1);
+        assert_eq!(shown.unreachable[0].failures, 2);
     }
 
     #[test]

@@ -343,6 +343,12 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     let admission = match job.admit(cx, label.clone(), &request_target).await {
         Ok(a) => a,
         Err(AdmitError::Ended(ended)) => return Err(Stop::Ended(ended)),
+        Err(AdmitError::Skipped(s)) if s.reason == crate::jobs::unreachable::HOST_UNREACHABLE => {
+            return Err(Stop::Refused(CommandError::refused(
+                s.reason,
+                s.message.clone(),
+            )));
+        }
         Err(AdmitError::Skipped(_)) => return Err(Stop::HostBlocked),
     };
     let mut send = Send::replay(message, destination.clone(), target.flow);

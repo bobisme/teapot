@@ -479,6 +479,8 @@ enum Sent {
     PausedBySend,
     /// The job stopped work on the host.
     HostBlocked,
+    /// bn-3m6r: the job found the target down (connect failures in a row).
+    HostUnreachable,
     /// The job is over.
     Ended(JobEnded),
 }
@@ -521,6 +523,9 @@ impl Sent {
             // bn-1lsm: the request (and the login, and the retry) went.
             Self::PausedBySend => missed("skipped", reasons::SESSION_PAUSED, true),
             Self::HostBlocked => missed("skipped", reasons::HOST_BLOCKED, false),
+            Self::HostUnreachable => {
+                missed("skipped", crate::jobs::unreachable::HOST_UNREACHABLE, false)
+            }
             Self::Ended(ended) => Missed {
                 ended: Some(ended),
                 ..missed("skipped", reasons::JOB_ENDED, false)
@@ -635,6 +640,9 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     let admission = match job.admit(cx, label.clone(), &request_target).await {
         Ok(a) => a,
         Err(AdmitError::Ended(ended)) => return Sent::Ended(ended),
+        Err(AdmitError::Skipped(s)) if s.reason == crate::jobs::unreachable::HOST_UNREACHABLE => {
+            return Sent::HostUnreachable;
+        }
         Err(AdmitError::Skipped(_)) => return Sent::HostBlocked,
     };
     let strip = env.sender.sessions().anon_strips();

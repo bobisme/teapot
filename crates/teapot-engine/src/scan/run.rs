@@ -105,6 +105,7 @@ use serde_json::json;
 use teapot_api::commands::crawl::ReasonCount;
 use teapot_api::commands::scan::{
     CHECK_ERRORS_LISTED, LISTED, ScanCheckError, ScanEndpoint, ScanPassive, ScanProbe, ScanReport,
+    ScanTarget, ScanUnreachable,
 };
 use teapot_core::filter::Filter;
 use teapot_core::findings::{FindingState, Severity, TestKind};
@@ -136,6 +137,8 @@ pub const SKIP_SILENT: &str = "silent";
 pub const SKIP_BLOCKED: &str = "blocked";
 /// Work skipped because the check does not take the endpoint's method.
 pub const SKIP_CHECK_METHOD: &str = "check-method";
+/// Work not run because the target stopped answering connects (bn-3m6r).
+pub const SKIP_UNREACHABLE: &str = "unreachable";
 /// Work not run because the job ended first.
 pub const SKIP_ENDED: &str = "ended";
 
@@ -306,9 +309,21 @@ struct Progress {
     report: ScanReport,
     counts: StageCounts,
     blocked_hosts: BTreeSet<String>,
+    /// bn-3m6r: per target (`host:port`), what the scan left untested
+    /// because it stopped answering connects.
+    unreachable: BTreeMap<String, Untested>,
     over: bool,
     /// bn-3w0b: the macro link, for its counts and its failure.
     link: Option<Arc<super::fresh::MacroLink>>,
+}
+
+/// What one unreachable target cost the scan (bn-3m6r).
+#[derive(Debug, Default)]
+struct Untested {
+    host: String,
+    port: u16,
+    endpoints: u64,
+    checks: u64,
 }
 
 impl Progress {
@@ -354,7 +369,106 @@ impl Progress {
             .collect();
         self.report.probe = probe_of(&self.counts);
         self.report.blocked_hosts = self.blocked_hosts.iter().take(LISTED).cloned().collect();
+        // bn-3m6r: every target the job ever found down, with or without an
+        // endpoint that recorded it (the failure that reaches the limit may
+        // be the last send of the scan).
+        let (ever, overflow) = job.unreachable_ever();
+        let mut rows: BTreeMap<String, ScanUnreachable> = BTreeMap::new();
+        for (key, n) in &self.unreachable {
+            let (failures, last_error) = job
+                .connect_state(key)
+                .unwrap_or_else(|| (0, "connect-failed".to_owned()));
+            rows.insert(
+                key.clone(),
+                ScanUnreachable {
+                    host: n.host.clone(),
+                    port: n.port,
+                    failures: u64::from(failures),
+                    last_error,
+                    untested_endpoints: n.endpoints,
+                    untested_checks: n.checks,
+                },
+            );
+        }
+        for down in ever {
+            rows.entry(down.host.clone()).or_insert_with(|| {
+                let (host, port) = crate::jobs::unreachable::split_key(&down.host);
+                ScanUnreachable {
+                    host,
+                    port,
+                    failures: u64::from(down.consecutive),
+                    last_error: down.last_error.clone(),
+                    untested_endpoints: 0,
+                    untested_checks: 0,
+                }
+            });
+        }
+        let f = unreachable_fields(rows, overflow);
+        self.report.unreachable = f.unreachable;
+        self.report.unreachable_omitted = f.unreachable_omitted;
+        self.report.unreachable_targets = f.unreachable_targets;
+        self.report.unreachable_overflow = f.unreachable_overflow;
     }
+}
+
+/// The report's unreachable fields from every target the scan lost.
+///
+/// `LISTED` display rows, the searchable set bounded by
+/// `MAX_TRACKED_HOSTS`, and `unreachable_overflow` set in the same step
+/// as any loss: the tracker's own (`overflow`) or the cut of `rows` here,
+/// so a host missing from both lists is never taken for unaffected.
+#[must_use]
+pub fn unreachable_fields(
+    rows: BTreeMap<String, ScanUnreachable>,
+    overflow: bool,
+) -> UnreachableFields {
+    let max = crate::jobs::unreachable::MAX_TRACKED_HOSTS;
+    UnreachableFields {
+        unreachable_overflow: overflow || rows.len() > max,
+        unreachable_targets: rows
+            .values()
+            .take(max)
+            .map(|r| ScanTarget {
+                host: r.host.clone(),
+                port: r.port,
+            })
+            .collect(),
+        unreachable_omitted: rows.len().saturating_sub(LISTED) as u64,
+        unreachable: rows.into_values().take(LISTED).collect(),
+    }
+}
+
+/// The report's unreachable fields, see [`unreachable_fields`].
+#[derive(Debug, Default, serde::Serialize)]
+pub struct UnreachableFields {
+    pub unreachable: Vec<ScanUnreachable>,
+    pub unreachable_omitted: u64,
+    pub unreachable_targets: Vec<ScanTarget>,
+    pub unreachable_overflow: bool,
+}
+
+/// The probe stage was refused because the target is down (bn-3m6r).
+const fn is_unreachable(why: &probe::Interrupted) -> bool {
+    matches!(why, probe::Interrupted::TargetUnreachable { .. })
+}
+
+/// What the probe stage itself saw of a lost target (bn-3m6r): a baseline
+/// that never connected, or a send the job skipped because it had found
+/// the target down. It is read from the refusal, never from the job's
+/// current state: an answer in flight can lift the stop before the
+/// endpoint is classified, and the endpoint stays untested.
+pub(crate) fn target_lost(probes: &EndpointProbes) -> bool {
+    let never_connected = probes.base.is_none()
+        && matches!(
+            &probes.interrupted,
+            Some(probe::Interrupted::Refused { reason }) if reason == crate::jobs::CONNECT_FAILED
+        );
+    never_connected
+        || probes.interrupted.iter().any(is_unreachable)
+        || probes
+            .probes
+            .iter()
+            .any(|p| p.interrupted.as_ref().is_some_and(is_unreachable))
 }
 
 /// The probe's view of a planned endpoint's representative.
@@ -585,6 +699,8 @@ struct Slot {
     over: bool,
     /// The endpoint is blocked: a challenged baseline or point.
     blocked: bool,
+    /// bn-3m6r: the endpoint's target stopped answering connects.
+    unreachable: bool,
     /// The job stopped work on the endpoint's host.
     host_blocked: bool,
     /// bn-3w0b: the row's flow, when the runs' parent is a macro step's.
@@ -789,11 +905,20 @@ impl Pipeline {
             .is_some_and(probe::Interrupted::ends_stage);
         let base_blocked = probes.base.as_ref().is_none_or(|b| b.blocked);
         let all_blocked = !probes.probes.is_empty() && probes.probes.iter().all(|pr| pr.blocked);
+        // bn-3m6r: a target that does not answer a connect is not a blocked
+        // one: see `target_lost`.
+        let never_connected = target_lost(&probes);
+        let unreachable = !stage_over
+            && (never_connected
+                || job
+                    .unreachable_target(&endpoint.host, endpoint.port)
+                    .is_some());
         {
             let mut s = locked(&slot);
             s.counts = counts;
             s.over = stage_over;
-            s.blocked = !stage_over && (base_blocked || all_blocked);
+            s.unreachable = unreachable;
+            s.blocked = !stage_over && !unreachable && (base_blocked || all_blocked);
         }
         // bn-3w0b: the checks start from the step as last built, its base
         // flow the first baseline sample (`ctx.flow`, each send's parent).
@@ -818,6 +943,15 @@ impl Pipeline {
                 skip(&slot, SKIP_ENDED, 1);
                 continue;
             };
+            if locked(&slot).unreachable
+                || job
+                    .unreachable_target(&endpoint.host, endpoint.port)
+                    .is_some()
+            {
+                locked(&slot).unreachable = true;
+                skip(&slot, SKIP_UNREACHABLE, 1);
+                continue;
+            }
             if job.host_stopped(&endpoint.host) {
                 locked(&slot).host_blocked = true;
                 skip(&slot, SKIP_BLOCKED, 1);
@@ -929,6 +1063,26 @@ impl Pipeline {
                 }
             };
             let ended = outcome.ended.is_some();
+            // bn-3m6r: a send of the run was skipped because the target is
+            // down: the endpoint is untested, and this item with it, unless
+            // the run had reported findings already.
+            // The failure that reaches the limit may be the run's own last
+            // send: no later admission is skipped, so ask the job (sticky).
+            let down =
+                outcome.target_down || job.ever_unreachable_target(&endpoint.host, endpoint.port);
+            if down && !ended && outcome.findings.is_empty() {
+                let mut s = locked(&slot);
+                s.inflight = None;
+                s.write_lifecycle = None;
+                s.unreachable = true;
+                s.skip(SKIP_UNREACHABLE, 1);
+                s.settled += 1;
+                drop(s);
+                continue;
+            }
+            if down {
+                locked(&slot).unreachable = true;
+            }
             // bn-2evr: a run that ends on an uncaught error, a refusal
             // (`not-in-check`) included, is a check error. The job's own end
             // (`ended`, a stop of the engine's) is not.
@@ -1178,6 +1332,7 @@ impl Scheduler<'_> {
             errors,
             slot_over,
             slot_blocked,
+            slot_unreachable,
             host_blocked,
             flow,
             parent,
@@ -1196,6 +1351,7 @@ impl Scheduler<'_> {
                 std::mem::take(&mut s.errors),
                 s.over,
                 s.blocked,
+                s.unreachable,
                 s.host_blocked,
                 s.flow,
                 s.parent,
@@ -1246,6 +1402,22 @@ impl Scheduler<'_> {
         for (reason, by) in &skipped {
             p.skip(reason, *by);
         }
+        let unreachable = slot_unreachable && !not_run;
+        if unreachable {
+            p.report.progress.endpoints_unreachable += 1;
+            let key = crate::jobs::unreachable::target_key(&endpoint.host, endpoint.port);
+            let row = p.unreachable.entry(key).or_insert_with(|| Untested {
+                host: crate::jobs::lanes::canonical_host(&endpoint.host),
+                port: endpoint.port,
+                ..Untested::default()
+            });
+            row.endpoints += 1;
+            row.checks += skipped
+                .iter()
+                .filter(|(reason, _)| reason == SKIP_UNREACHABLE)
+                .map(|(_, by)| *by)
+                .sum::<u64>();
+        }
         let items = u64::try_from(self.work[i].len()).unwrap_or(u64::MAX);
         p.skip(SKIP_ENDED, items.saturating_sub(settled));
         p.report.progress.work_ran += ran;
@@ -1284,14 +1456,16 @@ impl Scheduler<'_> {
         if not_run {
             p.set_endpoint(i, "not-run", 0);
         } else {
-            let state = if blocked {
+            let state = if unreachable {
+                "unreachable"
+            } else if blocked {
                 "blocked"
             } else if over {
                 "partial"
             } else {
                 "done"
             };
-            if !over || blocked {
+            if !unreachable && (!over || blocked) {
                 p.report.progress.endpoints_done += 1;
             }
             p.set_endpoint(i, state, ran);
@@ -1335,6 +1509,7 @@ pub async fn run_in_job(
         report,
         counts: StageCounts::default(),
         blocked_hosts: BTreeSet::new(),
+        unreachable: BTreeMap::new(),
         over: false,
         link: macro_link.clone(),
     };
@@ -1461,6 +1636,15 @@ pub fn conclude(report: &mut ScanReport, state: &str) {
     let taken = report.progress.endpoints_done;
     let blocked = report.progress.endpoints_blocked;
     let incomplete = match state {
+        // bn-3m6r: a target that stopped answering is the first thing to
+        // say: "stopped" would blame the operator.
+        "completed"
+            if !report.unreachable.is_empty()
+                || !report.unreachable_targets.is_empty()
+                || report.unreachable_overflow =>
+        {
+            Some("target-unreachable".to_owned())
+        }
         "completed" if taken < planned && report.settings.active => Some("stopped".to_owned()),
         "completed" if blocked.saturating_mul(2) > planned && planned > 0 => {
             Some("blocked-endpoints".to_owned())
@@ -1533,8 +1717,36 @@ mod tests {
     use std::ops::ControlFlow;
 
     use super::{
-        ActiveOutcome, JobError, QUEUE_ROOM_TRIES, check_error_word, queue_retry_decision, width_of,
+        ActiveOutcome, EndpointProbes, JobError, QUEUE_ROOM_TRIES, check_error_word,
+        queue_retry_decision, target_lost, width_of,
     };
+
+    /// bn-3m6r: an endpoint whose baseline the job refused while the target
+    /// was down is lost for good: it is read from the refusal, so a stop
+    /// that an in-flight answer lifted before the endpoint was classified
+    /// changes nothing (`conclude` then ends the scan `target-unreachable`,
+    /// which the lab scan test checks end to end).
+    #[test]
+    fn an_endpoint_refused_while_the_target_was_down_stays_untested_after_the_stop_is_lifted() {
+        let refused = EndpointProbes {
+            flow: 1,
+            baseline: None,
+            probes: Vec::new(),
+            sent: 0,
+            interrupted: Some(crate::scan::probe::Interrupted::TargetUnreachable {
+                host: "app.test".to_owned(),
+                port: 3000,
+            }),
+            base: None,
+        };
+        // No job state is read: nothing else says the target was down.
+        assert!(target_lost(&refused));
+        let blocked_host = EndpointProbes {
+            interrupted: Some(crate::scan::probe::Interrupted::HostBlocked),
+            ..refused
+        };
+        assert!(!target_lost(&blocked_host));
+    }
 
     #[test]
     fn queue_room_retry_stops_at_the_first_accepted_run() {
@@ -1547,6 +1759,7 @@ mod tests {
             refused: 0,
             findings: Vec::new(),
             ended: None,
+            target_down: false,
         };
         let accepted = ActiveOutcome {
             lua_job: teapot_lua::ops::JobId(2),
@@ -1557,6 +1770,7 @@ mod tests {
             refused: 1,
             findings: vec![42],
             ended: None,
+            target_down: false,
         };
         let mut completions = [refused.clone(), accepted.clone()].into_iter();
         let mut tries = 0;

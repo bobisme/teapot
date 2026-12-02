@@ -178,10 +178,12 @@ fn summary_fields(command: &str) -> Option<&'static [&'static str]> {
             "state",
             "stage",
             "reason",
+            "incomplete",
             "sent",
             "refused_total",
             "errors",
             "progress.endpoints_done",
+            "progress.endpoints_unreachable",
             "plan.endpoints",
             "plan.requests.at_most",
             "plan.units",
@@ -220,6 +222,19 @@ fn summary_rest(
             .collect::<Vec<_>>()
             .join("\n");
         value.insert("check_error_details".to_owned(), Value::String(details));
+    }
+    // bn-3m6r: a target that stopped answering, and what was not tested.
+    if let Some(list) = env.value.get("unreachable")
+        && let Ok(hosts) =
+            serde_json::from_value::<Vec<teapot_api::commands::scan::ScanUnreachable>>(list.clone())
+        && !hosts.is_empty()
+    {
+        let lines = hosts
+            .iter()
+            .map(teapot_api::commands::scan::ScanUnreachable::describe)
+            .collect::<Vec<_>>()
+            .join("\n");
+        value.insert("unreachable".to_owned(), Value::String(lines));
     }
     if value.is_empty() {
         return None;

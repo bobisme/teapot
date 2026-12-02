@@ -379,6 +379,9 @@ pub struct ActiveOutcome {
     pub findings: Vec<i64>,
     /// The scan job's end, when a send found it over.
     pub ended: Option<JobEnded>,
+    /// bn-3m6r: a send of the run was skipped because the job found the
+    /// target down (`host-unreachable`): the run did not test the endpoint.
+    pub target_down: bool,
 }
 
 // ---- The calls in flight ----------------------------------------------------------
@@ -404,6 +407,8 @@ struct RunState {
     own: BTreeSet<FlowId>,
     baseline: Option<Arc<[CheckResponse]>>,
     ended: Option<JobEnded>,
+    /// bn-3m6r: a send was skipped as `host-unreachable`.
+    target_down: bool,
     /// bn-bgg0: `ctx:timing` probes admitted (against `TIMING_PROBES`).
     timing: u32,
     /// bn-2evr: the last `not-in-check` the run was answered with.
@@ -584,6 +589,7 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
         refused: st.refused,
         findings: std::mem::take(&mut st.findings),
         ended: st.ended.take(),
+        target_down: st.target_down,
     }
 }
 
@@ -1168,7 +1174,10 @@ async fn admit_one(
             Err(error)
         }
         Err(ProbeError::Admit(AdmitError::Skipped(skipped))) => {
-            state(call).refused += 1;
+            let mut st = state(call);
+            st.refused += 1;
+            st.target_down |= skipped.reason == crate::jobs::unreachable::HOST_UNREACHABLE;
+            drop(st);
             Ok(Err(CheckResponse::refused(skipped.reason, skipped.message)))
         }
         // bn-bgg0: the lane ended: by a stop of the job (its end), or by

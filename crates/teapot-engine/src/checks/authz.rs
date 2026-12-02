@@ -480,6 +480,7 @@ pub async fn run(
         refused: u32::try_from(refused).unwrap_or(u32::MAX),
         findings,
         ended: flow.ended,
+        target_down: false,
     })
 }
 

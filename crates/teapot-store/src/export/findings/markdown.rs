@@ -7,6 +7,7 @@
 //! ## Approval        the pass (id, owner, reference, window, digest) or
 //!                    `unbound`, and the operator when `[report] operator` is set
 //! ## Summary         the count, whether it is redacted, the filter, a table by severity
+//! ## Incomplete scans  only when a scan of the selection lost its target (bn-3m6r)
 //! ## Critical (1)    one section per severity that has findings, worst first;
 //! ### 12. Title      each finding by id, with its check, endpoint, point,
 //!                    times, description, remediation and evidence flows
@@ -228,6 +229,15 @@ fn approval_section(out: &mut dyn Write, approval: &Approval) -> Result<(), Expo
     Ok(())
 }
 
+/// `host:port`, with brackets round an IPv6 address.
+fn target(host: &str, port: u64) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn finding_section(out: &mut dyn Write, f: &Exported) -> Result<(), ExportError> {
     let row = &f.row;
     writeln!(out, "### {}. {}\n", row.id, text(&row.title))?;
@@ -359,6 +369,7 @@ pub fn write(
         counts.push((*severity, n));
     }
     writeln!(out)?;
+    incomplete_scans(source, out)?;
     if matched == 0 {
         writeln!(out, "No findings match.")?;
     }
@@ -368,6 +379,68 @@ pub fn write(
         }
         writeln!(out, "## {} ({n})\n", title_case(severity))?;
         source.findings(Some(&[severity]), tally, &mut |f| finding_section(out, &f))?;
+    }
+    Ok(())
+}
+
+/// The "Incomplete scans" section, when a contributing scan lost a target.
+fn incomplete_scans(source: &Source<'_>, out: &mut dyn Write) -> Result<(), ExportError> {
+    // bn-3m6r: a scan that lost its target did not test everything.
+    let incomplete = source.incomplete_scans()?;
+    if incomplete.any() {
+        writeln!(out, "## Incomplete scans\n")?;
+        writeln!(
+            out,
+            "These scans stopped work on a target that stopped answering connects, so not everything was tested:\n"
+        )?;
+        for scan in &incomplete.listed {
+            let job = scan
+                .get("job")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let hosts = scan
+                .get("unreachable")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten();
+            let more = scan
+                .get("unreachable_omitted")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if more > 0 {
+                writeln!(
+                    out,
+                    "- Scan {job}: and {more} more unreachable target(s) not listed"
+                )?;
+            }
+            if scan
+                .get("unreachable_overflow")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                writeln!(
+                    out,
+                    "- Scan {job}: more targets stopped answering than the scan could track; any host may be affected"
+                )?;
+            }
+            for h in hosts {
+                let field = |k: &str| h.get(k).and_then(serde_json::Value::as_str).unwrap_or("");
+                let count = |k: &str| h.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+                writeln!(
+                    out,
+                    "- Scan {job}: {} unreachable after {} connect failures in a row ({}); {} endpoint(s) and {} check(s) were not tested",
+                    code(&target(field("host"), count("port"))),
+                    count("failures"),
+                    text(field("last_error")),
+                    count("untested_endpoints"),
+                    count("untested_checks"),
+                )?;
+            }
+        }
+        if incomplete.omitted > 0 {
+            writeln!(out, "- and {} more scan(s)", incomplete.omitted)?;
+        }
+        writeln!(out)?;
     }
     Ok(())
 }

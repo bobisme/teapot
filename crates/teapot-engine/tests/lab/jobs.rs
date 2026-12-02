@@ -552,6 +552,59 @@ fn refusals_cost_no_unit_and_no_budget_and_max_refused_ends_the_job() {
     assert_eq!(listed[0]["reason"], "out-of-scope");
 }
 
+// ---- A target that stops answering connects (bn-3m6r) ---------------------------------
+
+#[test]
+fn connect_failures_in_a_row_stop_a_target_and_any_answer_re_opens_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let run = Lab::new("jobs connect failures").run(3, move |cx| async move {
+        let limits = JobLimits {
+            max_connect_failures: 3,
+            rate: 1000,
+            ..JobLimits::default()
+        };
+        let w = world(&path, &pass_text(OPEN, None), limits, true);
+        let job = w
+            .jobs
+            .start(&cx, JobSpec::new("scan", json!({})))
+            .await
+            .expect("start");
+        let t = target();
+        let fail = |job: &teapot_engine::jobs::JobRef, cx: &Cx| {
+            let job = job.clone();
+            let cx = cx.clone();
+            let t = t.clone();
+            async move {
+                job.admit(&cx, "x", &t)
+                    .await
+                    .map(|a| a.refused("connect-failed", "x"))
+                    .is_ok()
+            }
+        };
+        // Two failures, a send that connected (a macro step, a probe: any
+        // job-owned send settles the same way), two more: still up.
+        assert!(fail(&job, &cx).await && fail(&job, &cx).await);
+        job.admit(&cx, "ok", &t).await.expect("admit").sent();
+        assert!(fail(&job, &cx).await && fail(&job, &cx).await);
+        let up_after_reset = job.unreachable().is_empty();
+        // An answer in flight while the third failure lands.
+        let in_flight = job.admit(&cx, "slow", &t).await.expect("admit");
+        let third = fail(&job, &cx).await;
+        let down = job.unreachable_target(&t.host, t.port).is_some();
+        let skipped = matches!(
+            job.admit(&cx, "x", &t).await,
+            Err(teapot_engine::jobs::AdmitError::Skipped(s)) if s.reason == "host-unreachable"
+        );
+        // The answer re-opens the target.
+        in_flight.sent();
+        let reopened = job.admit(&cx, "again", &t).await.is_ok();
+        let _ = job.finish(json!({}));
+        (up_after_reset, third, down, skipped, reopened)
+    });
+    assert_eq!(run.output, (true, true, true, true, true));
+}
+
 // ---- Two jobs share the allocator without stranding units -----------------------------
 
 #[test]

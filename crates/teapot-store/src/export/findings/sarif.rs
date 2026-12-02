@@ -20,7 +20,7 @@
 //!   carries the finding in the JSON document's terms (`id`, `check`,
 //!   `severity`, `confidence`, `state`, `remediation`, `point`, the times,
 //!   `evidence`).
-//! - `invocations`: one, `executionSuccessful` true.
+//! - `invocations`: one, `executionSuccessful` true (false when a contributing scan lost its target).
 //! - `properties.teapot` of the run: the document name and version of
 //!   [`super::json`], the approval header, `redacted`, `bodies`, `filter`
 //!   and `matched`.
@@ -219,10 +219,14 @@ pub fn write(
         "tool",
         &json!({ "driver": { "name": "teapot", "rules": rules.values().collect::<Vec<_>>() } }),
     )?;
-    json.member("invocations", &json!([{ "executionSuccessful": true }]))?;
+    // bn-3m6r: a scan that lost its target did not test everything: the
+    // run says it did not run to its end.
+    let incomplete = source.incomplete_scans()?;
     json.member(
-        "properties",
-        &json!({ "teapot": {
+        "invocations",
+        &json!([{ "executionSuccessful": !incomplete.any() }]),
+    )?;
+    let mut teapot = json!({
             "format": SCHEMA_NAME,
             "version": EXPORT_VERSION,
             "approval": approval.to_json(),
@@ -230,8 +234,12 @@ pub fn write(
             "bodies": source.options().bodies,
             "filter": source.selection().to_json(),
             "matched": matched,
-        }}),
-    )?;
+    });
+    if incomplete.any() {
+        teapot["incomplete_scans"] = json!(incomplete.listed);
+        teapot["incomplete_scans_omitted"] = json!(incomplete.omitted);
+    }
+    json.member("properties", &json!({ "teapot": teapot }))?;
     json.key("results")?;
     json.begin_array()?;
     source.findings(None, tally, &mut |f| {

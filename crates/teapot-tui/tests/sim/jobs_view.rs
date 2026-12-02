@@ -511,6 +511,7 @@ fn scan_report(job: u64) -> ScanReport {
         progress: ScanProgress {
             endpoints_done: 2,
             endpoints_blocked: 1,
+            endpoints_unreachable: 0,
             work_ran: 17,
             work_skipped: vec![ReasonCount {
                 reason: "silent".to_owned(),
@@ -541,6 +542,10 @@ fn scan_report(job: u64) -> ScanReport {
         }],
         refused_total: 3,
         blocked_hosts: vec!["cdn.shop.test".to_owned()],
+        unreachable: Vec::new(),
+        unreachable_omitted: 0,
+        unreachable_targets: Vec::new(),
+        unreachable_overflow: false,
         waiting: None,
         units: 143,
         units_left: None,
