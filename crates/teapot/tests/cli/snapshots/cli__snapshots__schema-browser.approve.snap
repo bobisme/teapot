@@ -1,0 +1,251 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "BrowserApproveArgs": {
+        "description": "Arguments of `teapot browser approve`.",
+        "properties": {
+          "digest": {
+            "description": "The digest of `browser.path` and `browser.args` (64 hex digits), as\n`teapot doctor` and the refusal show it. Values with another digest\nare refused.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The browser executable: exactly the project's `browser.path`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "digest"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/BrowserApproveArgs"
+  },
+  "command": "browser approve",
+  "destructive": 2,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "browser.approve",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "BrowserApproval": {
+        "description": "The result of `teapot browser approve`.",
+        "properties": {
+          "args": {
+            "description": "The approved `browser.args`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "change": {
+            "description": "`approved`, or `unchanged` when exactly these values were approved\nalready.",
+            "type": "string"
+          },
+          "digest": {
+            "description": "The digest of both, as recorded.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The approved `browser.path`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "args",
+          "digest",
+          "change"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "approval": {
+        "$ref": "#/$defs/BrowserApproval"
+      }
+    },
+    "required": [
+      "approval",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Approve the project's browser.path by its exact path and digest"
+}

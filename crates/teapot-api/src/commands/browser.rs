@@ -203,7 +203,7 @@ impl Command for Browser {
          engine running, one is started for the browser and stopped afterwards. \
          --headless loads URL, reports title and errors, and closes. browser.path and \
          browser.args from config.toml are used only once approved (--approve-config, \
-         typed at a terminal).",
+         typed at a terminal, or teapot browser approve with no terminal).",
     )
     .mutating()
     .json_only_items()
@@ -248,4 +248,83 @@ impl Command for Browser {
 
 impl Streaming for Browser {
     type Item = BrowserLaunched;
+}
+
+/// The dotted name of `browser approve`.
+pub const APPROVE: &str = "browser.approve";
+
+/// Arguments of `teapot browser approve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BrowserApproveArgs {
+    /// The browser executable: exactly the project's `browser.path`.
+    pub path: String,
+    /// The digest of `browser.path` and `browser.args` (64 hex digits), as
+    /// `teapot doctor` and the refusal show it. Values with another digest
+    /// are refused.
+    pub digest: String,
+}
+
+/// The result of `teapot browser approve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BrowserApproval {
+    /// The approved `browser.path`.
+    pub path: String,
+    /// The approved `browser.args`.
+    pub args: Vec<String>,
+    /// The digest of both, as recorded.
+    pub digest: String,
+    /// `approved`, or `unchanged` when exactly these values were approved
+    /// already.
+    pub change: String,
+}
+
+/// `teapot browser approve PATH --digest HEX`: approve the project's
+/// `browser.path` and `browser.args` without a terminal.
+#[derive(Debug)]
+pub struct BrowserApprove;
+
+impl Command for BrowserApprove {
+    type Args = BrowserApproveArgs;
+    type Output = BrowserApproval;
+    const SPEC: CommandSpec = CommandSpec::new(
+        APPROVE,
+        "Approve the project's browser.path by its exact path and digest",
+        "approval",
+    )
+    .about(
+        "Records that you allow this project's browser.path and browser.args, so \
+         teapot browser and the browser crawl may run them. It is the form a script \
+         or an agent can use: PATH must be exactly browser.path, and --digest the \
+         digest of browser.path and browser.args that teapot doctor (or the refusal) \
+         shows; any other path or digest is refused and nothing is recorded, so \
+         values that changed after you looked are not approved. PATH must be an \
+         executable file; it is not run. The approval is what teapot browser \
+         --approve-config records at a terminal: kept in your state directory, \
+         against the project ID and the digest, never in the project, and it lapses \
+         when either value changes. Destructive level 2: --yes off a terminal. A \
+         locked engine refuses it, and a script cannot call it. Recorded in the \
+         audit log.",
+    )
+    .mutating()
+    .offline()
+    .destructive(Destructive::Confirm)
+    .args(&[
+        ArgHint::positional("path").value_name("PATH"),
+        ArgHint::flag("digest").value_name("HEX"),
+    ])
+    .examples(&[Example::new(
+        "Approve what teapot doctor showed",
+        "teapot browser approve /opt/chrome/chrome --digest 3f1c... --yes",
+    )])
+    .workflow(&[
+        Example::new("See the browser and its digest", "teapot doctor --json"),
+        Example::new(
+            "Approve it",
+            "teapot browser approve /opt/chrome/chrome --digest 3f1c... --yes --json",
+        )
+        .output(
+            r#"{"approval":{"path":"/opt/chrome/chrome","args":[],"digest":"3f1c...","change":"approved"},"advice":[]}"#,
+        ),
+        Example::new("Check it", "teapot doctor"),
+    ]);
 }

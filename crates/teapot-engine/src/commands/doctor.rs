@@ -430,6 +430,9 @@ pub struct EngineSelf {
     pub(crate) socks: (SocketAddr, SocksDispatch),
     /// The pass file bound to this running engine, when it has one.
     pub(crate) pass: Option<PathBuf>,
+    /// bn-3rgp: the project ID it holds, so a check never reopens the
+    /// database for it.
+    pub(crate) project_id: String,
 }
 
 /// Everything a check may look at.
@@ -495,7 +498,7 @@ impl DoctorCx {
     }
 
     /// The project, when it exists.
-    fn existing_project(&self) -> Option<ProjectDir> {
+    pub(crate) fn existing_project(&self) -> Option<ProjectDir> {
         self.located()
             .ok()
             .map(|l| l.dir)
@@ -1582,6 +1585,7 @@ impl DoctorHost for EngineCtx {
                 lua: self.lua.host_problem(),
                 socks: (self.listener, self.socks),
                 pass: self.gate.start_pass().map(|pass| pass.path.clone()),
+                project_id: self.project_id.to_string(),
             }),
             ca_store: Some(self.ca_store.clone()),
             system: Box::new(RealSystem),

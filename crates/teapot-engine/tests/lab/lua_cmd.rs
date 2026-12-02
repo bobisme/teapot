@@ -298,6 +298,11 @@ fn a_script_command_replays_a_flow_and_both_commands_are_audited() {
         ("scope.add", json!({"target": "example.com"})),
         ("rules.approve", json!({"rule": "1", "yes": true})),
         ("lua.eval", json!({"code": "return 1", "yes": true})),
+        // bn-3rgp: approving browser.path, level 2 for an agent, never a script.
+        (
+            "browser.approve",
+            json!({"path": "/usr/bin/chromium", "digest": "0".repeat(64), "yes": true}),
+        ),
     ] {
         let r = engine.script_call(name, &args);
         assert_eq!(
@@ -310,7 +315,13 @@ fn a_script_command_replays_a_flow_and_both_commands_are_audited() {
     }
     // Each attempt leaves an audit row: what a person reviewing the
     // engagement wants to see.
-    for name in ["scripts.trust", "scope.add", "rules.approve", "lua.eval"] {
+    for name in [
+        "scripts.trust",
+        "scope.add",
+        "rules.approve",
+        "lua.eval",
+        "browser.approve",
+    ] {
         let events = engine.audit_until(|e| e.command == name && e.client == "lua");
         let row = events
             .iter()

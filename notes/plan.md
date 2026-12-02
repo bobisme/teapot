@@ -802,7 +802,7 @@ Common to both:
 - A page state is identified by route plus a hash of its interactive elements, so the crawl terminates on apps that render the same view under many URLs.
 - Version 1 is deliberately shallow: one interaction deep from each state, forms filled with typed dummy values, hard time and action budgets. Multi-step state exploration (wizards, drag and drop, canvas apps) comes later.
 
-Needs a Chromium or Chrome on the machine. `doctor` reports whether one was found, and HTTP mode works without it.
+Needs a Chromium or Chrome on the machine. `doctor` reports whether one was found, and HTTP mode works without it. A `browser.path` that is set but not approved is reported as such, with the command that approves it (`teapot browser approve PATH --digest HEX --yes`, which works with no terminal); doctor does not run it until then.
 
 Browser choice (applies to `teapot browser` too):
 

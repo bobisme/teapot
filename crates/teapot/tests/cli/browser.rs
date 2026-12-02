@@ -436,13 +436,23 @@ fn project_browser_config_needs_approval_and_sandbox_switches_are_refused() {
         error["error"]["reason"], "browser-config-not-approved",
         "{error:#}"
     );
+    // bn-3rgp: the fix is the exact command that approves these values with
+    // no terminal; the message names the typed form too.
+    let fix = error["error"]["fix"].as_str().expect("fix").to_owned();
     assert!(
-        error["error"]["fix"]
-            .as_str()
-            .is_some_and(|f| f.contains("--approve-config")),
+        fix.starts_with(&format!(
+            "teapot browser approve {} --digest ",
+            exe.display()
+        )) && fix.contains(" --yes"),
         "{error:#}"
     );
-    // Approving needs a person: with no terminal it is refused.
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("--approve-config")),
+        "{error:#}"
+    );
+    // The typed form needs a person: with no terminal it is refused.
     let out = world.run(&[
         "browser",
         "--headless",
@@ -458,6 +468,37 @@ fn project_browser_config_needs_approval_and_sandbox_switches_are_refused() {
     );
     world.engine_gone();
 
+    // The fix as printed, with no terminal, approves them; then the browser
+    // runs (bn-3rgp).
+    let words: Vec<&str> = fix
+        .strip_prefix("teapot ")
+        .expect("a teapot command")
+        .split_whitespace()
+        .collect();
+    let out = world.run(&words);
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    assert!(world.root().join("state/teapot/approvals").exists());
+    let out = world.run(&["browser", "--headless", "https://fake.test/", "--json"]);
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    let result = json_lines(&stdout(&out)).pop().expect("envelope")["browser"].clone();
+    assert_eq!(result["launched"]["found_by"], "config", "{result:#}");
+    world.engine_gone();
+    // A changed browser.args lapses the approval.
+    world.config(&format!(
+        "[proxy]\nport = 0\n[browser]\npath = \"{}\"\nargs = [\"--lang=de\"]\n",
+        exe.display()
+    ));
+    let out = world.run(&["browser", "--headless", "https://fake.test/", "--json"]);
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    assert!(stderr(&out).contains("browser-config-not-approved"));
+    world.engine_gone();
+    // The old command now names values that are not in config: refused.
+    let out = world.run(&words);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(stderr(&out).contains("digest-changed"), "{}", stderr(&out));
+    fs::remove_dir_all(world.root().join("log")).expect("rm log");
+    fs::create_dir(world.root().join("log")).expect("log");
+
     // A sandbox switch in browser.args is refused by config itself.
     world.config("[proxy]\nport = 0\n[browser]\nargs = [\"--no-sandbox\"]\n");
     let out = world.run(&["browser", "--headless", "https://fake.test/", "--json"]);
@@ -467,6 +508,71 @@ fn project_browser_config_needs_approval_and_sandbox_switches_are_refused() {
         fs::read_dir(world.root().join("log")).expect("log").count(),
         0
     );
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+/// bn-3rgp (review): doctor inside a running engine (its database has a
+/// write-ahead log) takes the project ID from the engine, finds the
+/// approval and probes the configured browser.
+#[test]
+fn doctor_in_a_running_engine_finds_the_approval_and_probes_the_browser() {
+    let world = World::new();
+    let exe = world.fake_browser();
+    let exe_text = exe.display().to_string();
+    world.config(&format!(
+        "[proxy]\nport = 0\n[browser]\npath = \"{exe_text}\"\n"
+    ));
+    // The engine makes the project; approving goes through it.
+    let out = world.run(&["proxy", "start", "--detach", "--json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        world.project().join(".teapot/project.db-wal").exists(),
+        "a running engine keeps its WAL"
+    );
+    // The digest, from the refusal of a wrong one.
+    let zeros = "0".repeat(64);
+    let out = world.run(&[
+        "browser", "approve", &exe_text, "--digest", &zeros, "--yes", "--json",
+    ]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let error = json_lines(&stderr(&out)).pop().expect("error");
+    let message = error["error"]["message"].as_str().expect("message");
+    let digest = message
+        .split("have the digest ")
+        .nth(1)
+        .and_then(|rest| rest.get(..64))
+        .unwrap_or_else(|| panic!("no digest in {message}"))
+        .to_owned();
+    let out = world.run(&[
+        "browser", "approve", &exe_text, "--digest", &digest, "--yes", "--json",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    let out = world.run(&["doctor", "--json"]);
+    let value: Value = json_lines(&stdout(&out)).pop().expect("envelope");
+    let browser = value["checks"]
+        .as_array()
+        .and_then(|a| a.iter().find(|c| c["id"] == "browser"))
+        .unwrap_or_else(|| panic!("no browser check: {value}"))
+        .clone();
+    let detail = browser["detail"].as_str().expect("detail");
+    assert!(detail.contains(&exe_text), "{browser}");
+    assert!(
+        !detail.contains("not approved") && !detail.contains("not checked"),
+        "{browser}"
+    );
+    // The fake was run with --version.
+    let probed = fs::read_dir(world.root().join("log"))
+        .expect("log")
+        .flatten()
+        .any(|run| {
+            fs::read_to_string(run.path().join("argv"))
+                .is_ok_and(|argv| argv.lines().any(|l| l == "--version"))
+        });
+    assert!(probed, "doctor did not probe the approved browser");
+    let out = world.run(&["proxy", "stop"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
     world.engine_gone();
     world.assert_no_leftovers();
 }

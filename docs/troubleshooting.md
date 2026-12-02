@@ -21,6 +21,20 @@ engine keeps serving. Each call has a time bound and is cancelled with its
 request. On a stop, doctor kills the program's process group. A program that
 starts a background process in a new session (`setsid`) is not contained, so
 doctor runs only the programs the operator configured or discovery found.
+A `browser.path` set in the project's config runs only once you approve it,
+and doctor does not run it before that. Doctor then reports it as set but
+not approved and gives the command that approves it, pinned to the path and
+to the digest of `browser.path` and `browser.args`: `teapot browser approve
+PATH --digest HEX --yes`. This works with no terminal, so a script or an
+agent can use it. Values that changed after doctor showed them have another
+digest and are refused. At a terminal, `teapot browser --approve-config`
+approves them too. A locked engine refuses `browser approve`, and a Lua
+script cannot call it. If the project has an unfinished write-ahead log
+(`project.db-wal`, left by a crash or a copy) and no engine runs, doctor
+cannot read the approval without writing beside the database. It then says
+"approval not checked" and runs no browser; start the engine (`teapot proxy
+start --detach`) and run doctor again.
+
 A SIGINT or SIGTERM to `teapot doctor` stops and reaps that group, and the
 command then ends as the signal would end it. A SIGKILL of teapot itself
 leaves the helper running; the helper is not tied to its parent.

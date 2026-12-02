@@ -194,6 +194,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::rules::RulesToggle>,
     Registry::register::<teapot_api::commands::rules::RulesApprove>,
     Registry::register::<teapot_api::commands::rules::RulesRevoke>,
+    // bn-3rgp: browser approve (`.offline()`).
+    Registry::register::<teapot_api::commands::browser::BrowserApprove>,
     // bn-3g0: decode, encode.
     Registry::register::<teapot_api::commands::decode::Decode>,
     Registry::register::<teapot_api::commands::decode::Encode>,
@@ -360,6 +362,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::flows::FlowsExport>,
     // bn-1a5: browser, run.
     Registry::register_streaming::<teapot_api::commands::browser::Browser>,
+    // bn-3rgp: browser approve.
+    Registry::register::<teapot_api::commands::browser::BrowserApprove>,
     Registry::register::<teapot_api::commands::run::Run>,
     // bn-2nv: guide, schema.
     Registry::register::<teapot_api::commands::guide::Guide>,

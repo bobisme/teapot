@@ -32,6 +32,7 @@
 //! | `config reload` | when `config.toml` now holds other `pass.*` values than the engine started with |
 //! | `scripts trust` | every form but `--dry-run` (which records nothing), so `--follow` too |
 //! | `lua eval` | unless the engine was started with `--allow-eval` |
+//! | `rules approve`, `browser approve` | always |
 //!
 //! `teapot resume` is not refused: it widens nothing (plan 9.5). Reads are
 //! never refused.
@@ -224,6 +225,10 @@ pub const LOCKED: &[Locked] = &[
     // above, `Rule::PolicyKey`). `proxy start --mode` needs no line: while a
     // locked engine runs, a start with another mode is refused already, and
     // a new start is the stop-and-start path.
+    // bn-3rgp: browser approve, the approval with no terminal (refused while
+    // locked, like rules approve; `browser --approve-config` at a terminal is
+    // the person's form).
+    Locked::new("browser.approve", Rule::Always, "browser approve"),
     // M5 (notes/m5-layout.md): each bone adds its lines directly under its own
     // slot. No M5 command is expected to be locked: none widens the pass,
     // scope or policy. A bone that decides otherwise adds its line here and

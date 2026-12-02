@@ -91,6 +91,10 @@ pub const SCRIPT_REFUSED: &[Refused] = &[
         why: "approving a map-local rule is a person's approval: a script could approve the files it then reads",
     },
     Refused {
+        command: "browser.approve",
+        why: "approving browser.path is a person's approval: a script could approve the program teapot then runs",
+    },
+    Refused {
         command: "ca.install",
         why: "it puts teapot's CA in the system's trust stores: a person's decision on their machine",
     },

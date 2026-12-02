@@ -5,6 +5,11 @@ expression: help
 Launch a browser that uses the proxy and trusts the CA
 
 Usage: teapot browser [OPTIONS] [URL]
+       teapot browser <COMMAND>
+
+Commands:
+  approve  Approve the project's browser.path by its exact path and digest
+  help     Print this message or the help of the given subcommand(s)
 
 Arguments:
   [URL]  The page to open. Needed with --headless.
@@ -65,7 +70,7 @@ engine running, one is started for the browser and stopped afterwards.
 
 --headless loads URL, reports title and errors, and closes. browser.path and
 browser.args from config.toml are used only once approved (--approve-config,
-typed at a terminal).
+typed at a terminal, or teapot browser approve with no terminal).
 
 Examples:
   # Browse through the proxy

@@ -286,6 +286,14 @@ expression: pretty(&listing)
       "summary": "Launch a browser that uses the proxy and trusts the CA"
     },
     {
+      "command": "browser approve",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "browser.approve",
+      "streaming": false,
+      "summary": "Approve the project's browser.path by its exact path and digest"
+    },
+    {
       "command": "run",
       "destructive": 1,
       "effect": "mutating",

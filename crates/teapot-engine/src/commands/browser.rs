@@ -26,18 +26,24 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest as _, Sha256};
 use teapot_api::commands::browser::{
-    Browser, BrowserArgs, BrowserClosed, BrowserLaunched, SandboxReport,
+    Browser, BrowserApproval, BrowserApprove, BrowserApproveArgs, BrowserArgs, BrowserClosed,
+    BrowserLaunched, SandboxReport,
 };
 use teapot_api::commands::doctor::CheckStatus;
 use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, Items, Reply, StreamHandler, reason,
+    Advice, AdviceLevel, CommandError, Handler, Items, Reply, StreamHandler, reason,
 };
 use teapot_core::dirs::{self, Env};
 use teapot_core::session::Secret;
 use teapot_store::config::Config;
 use teapot_store::config::browser::Browser as BrowserConfig;
+use teapot_store::open;
+use teapot_store::project::ProjectDir;
 
+use super::Offline;
 use super::doctor::{Check, DoctorCx, Outcome, ProbeLimits};
+use super::flows::shell_word;
+use super::projects::existing;
 use crate::browser::approval;
 use crate::browser::discover::{self, Found, NOT_FOUND_FIX};
 use crate::browser::launch::{
@@ -52,9 +58,25 @@ use crate::engine::EngineCtx;
 /// How often the handler looks at its session.
 const POLL: Duration = Duration::from_millis(50);
 
-/// The fix for a refused `browser.path`/`browser.args`.
+/// The fix for a refused `browser.path`/`browser.args` at a terminal: the
+/// typed confirmation. [`approve_command`] is the form with no terminal.
 pub const APPROVE_FIX: &str =
     "teapot browser --approve-config (at a terminal: it asks you to type 'browser')";
+
+/// bn-3rgp: the exact command that approves `config` with no terminal.
+///
+/// `teapot browser approve PATH --digest HEX --yes`, pinned to these values.
+/// `None` when `browser.path` is unset (`browser.args` alone are approved at
+/// a terminal, [`APPROVE_FIX`]).
+#[must_use]
+pub fn approve_command(config: &BrowserConfig) -> Option<String> {
+    let path = config.path.as_deref()?;
+    Some(format!(
+        "teapot browser approve {} --digest {} --yes",
+        shell_word(path),
+        approval::digest(config)
+    ))
+}
 
 /// No browser was found: doctor's warning and the browser crawl's
 /// `browser-not-found` (exit 2) say this.
@@ -265,15 +287,26 @@ fn approved(
     if approval::is_approved(&state, &project, config) {
         Ok(None)
     } else {
+        // bn-3rgp: the fix is the exact command, pinned to these values, that
+        // approves them with no terminal; the typed form is named too.
+        let (fix, also) = approve_command(config).map_or_else(
+            || (APPROVE_FIX.to_owned(), String::new()),
+            |command| {
+                (
+                    command,
+                    "; at a terminal, teapot browser --approve-config approves them too".to_owned(),
+                )
+            },
+        );
         Err(CommandError::refused(
             "browser-config-not-approved",
             format!(
-                "this project's config.toml sets browser.path {} and browser.args {:?}, which choose the program teapot runs; they are used only once you approve them",
+                "this project's config.toml sets browser.path {} and browser.args {:?}, which choose the program teapot runs; they are used only once you approve them{also}",
                 config.path.as_deref().unwrap_or("(unset)"),
                 config.args
             ),
         )
-        .with_fix(APPROVE_FIX))
+        .with_fix(fix))
     }
 }
 
@@ -557,6 +590,141 @@ impl StreamHandler<EngineCtx> for Browser {
     }
 }
 
+// ---- browser approve (bn-3rgp) -------------------------------------------
+//
+// The approval says "the operator chose this program": a copied project, or
+// a config change alone, must never make teapot run one. The typed prompt
+// (`teapot browser --approve-config`) is the form for a person at a
+// terminal. This is the form for a script or an agent, and it records the
+// same thing (`approval::approve`: the project ID and the digest of
+// `browser.path` and `browser.args`). It approves only what the caller
+// names: the exact path, and the digest of the values as they were shown to
+// it. A value changed after that (another `config set`, a hand edit) has
+// another digest and is refused, so the caller never approves values it
+// did not see. The level (2: `--yes` off a terminal), the policy lock
+// (`LOCKED`) and the script refusal (`teapot_lua::api::cmd::SCRIPT_REFUSED`)
+// apply on top.
+
+fn approve_pinned(
+    dir: &ProjectDir,
+    project_id: &str,
+    args: &BrowserApproveArgs,
+) -> Result<Reply<BrowserApproval>, CommandError> {
+    let config = Config::load(&dir.config_path())
+        .and_then(|c| c.section::<BrowserConfig>())
+        .map_err(|e| {
+            CommandError::usage("config-invalid", e.to_string()).with_fix("teapot config list")
+        })?;
+    let Some(path) = config.path.clone() else {
+        let why = if config.args.is_empty() {
+            "browser.path is not set, so there is nothing to approve"
+        } else {
+            "browser.path is not set; browser.args alone are approved at a terminal (teapot browser --approve-config)"
+        };
+        return Err(CommandError::usage(
+            "browser-path-not-set",
+            format!("{why}; nothing was approved"),
+        )
+        .with_fix("teapot config set browser.path /path/to/chrome"));
+    };
+    if args.path != path {
+        return Err(CommandError::usage(
+            "browser-path-mismatch",
+            format!(
+                "{:?} is not this project's browser.path, which is {path:?}; nothing was approved",
+                args.path
+            ),
+        )
+        .with_fix("teapot doctor"));
+    }
+    let given = args.digest.to_ascii_lowercase();
+    if given.len() != 64 || !given.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CommandError::usage(
+            "bad-digest",
+            format!(
+                "`{}` is not a digest (64 hex digits, as teapot doctor shows it); nothing was approved",
+                crate::text::display_safe(&args.digest)
+            ),
+        )
+        .with_fix("teapot doctor"));
+    }
+    let digest = approval::digest(&config);
+    if given != digest {
+        return Err(CommandError::usage(
+            "digest-changed",
+            format!(
+                "browser.path and browser.args (now {path:?} and {:?}) have the digest {digest}, not the one you gave: they changed since you looked, or the digest is for other values; nothing was approved",
+                config.args
+            ),
+        )
+        .with_fix("teapot doctor"));
+    }
+    // The file is looked at, never run.
+    discover::configured(Path::new(&path)).map_err(|e| {
+        CommandError::usage("browser-path-invalid", format!("{e}; nothing was approved"))
+            .with_fix("teapot config set browser.path /path/to/chrome")
+    })?;
+    let state = dirs::state_dir(&process_env()).map_err(|e| {
+        system(
+            "state-dir-unknown",
+            e.to_string(),
+            "set HOME or XDG_STATE_HOME",
+        )
+    })?;
+    let change = if approval::is_approved(&state, project_id, &config) {
+        "unchanged"
+    } else {
+        approval::approve(&state, project_id, &config).map_err(|e| {
+            system(
+                "approval-not-saved",
+                format!("cannot record the approval: {e}"),
+                "teapot doctor",
+            )
+        })?;
+        "approved"
+    };
+    Ok(Reply::new(BrowserApproval {
+        path,
+        args: config.args,
+        digest,
+        change: change.to_owned(),
+    })
+    .next("teapot doctor"))
+}
+
+impl Handler<Offline> for BrowserApprove {
+    fn run(
+        ctx: &Offline,
+        args: BrowserApproveArgs,
+    ) -> impl Future<Output = Result<Reply<BrowserApproval>, CommandError>> + Send {
+        let result = existing(ctx).and_then(|dir| {
+            // A writing command: the ordinary read-only open is fine here.
+            let unreadable = |e: open::OpenError| {
+                CommandError::system("project-unreadable", e.to_string())
+                    .with_fix("teapot projects verify")
+            };
+            let conn = open::open_read(&dir).map_err(unreadable)?;
+            let id = open::project_id(&conn).map_err(unreadable)?;
+            drop(conn);
+            approve_pinned(&dir, &id.to_string(), &args)
+        });
+        std::future::ready(result)
+    }
+}
+
+impl Handler<EngineCtx> for BrowserApprove {
+    fn run(
+        ctx: &EngineCtx,
+        args: BrowserApproveArgs,
+    ) -> impl Future<Output = Result<Reply<BrowserApproval>, CommandError>> + Send {
+        std::future::ready(approve_pinned(
+            &ctx.project,
+            &ctx.project_id.to_string(),
+            &args,
+        ))
+    }
+}
+
 // ---- doctor ---------------------------------------------------------------
 
 fn outcome(status: CheckStatus, detail: impl Into<String>, fix: Option<&str>) -> Outcome {
@@ -567,7 +735,158 @@ fn outcome(status: CheckStatus, detail: impl Into<String>, fix: Option<&str>) ->
     }
 }
 
-/// Doctor's `browser`: a Chromium-based browser was found, and its version.
+/// bn-3rgp: the browser `teapot browser` would start, as doctor sees it.
+///
+/// Doctor runs a browser (`--version`, the sandbox probe) only when teapot
+/// itself would: the configured `browser.path` once approved, else the one
+/// discovery finds. An unapproved `browser.path` is reported with the exact
+/// command that approves it, and never run.
+#[derive(Debug)]
+enum Chosen {
+    /// The browser to look at.
+    Run(Found),
+    /// None to run: what doctor says, and the fix.
+    Not { detail: String, fix: String },
+}
+
+/// The project's `browser` section; the defaults (discovery) when there is
+/// no project or `config.toml` does not load (the `config` check says so).
+fn doctor_config(cx: &DoctorCx) -> (Option<ProjectDir>, BrowserConfig) {
+    let dir = cx.existing_project();
+    let config = dir
+        .as_ref()
+        .and_then(|dir| Config::load(&dir.config_path()).ok())
+        .and_then(|c| c.section::<BrowserConfig>().ok())
+        .unwrap_or_default();
+    (dir, config)
+}
+
+/// What doctor could learn of the approval of `config`.
+#[derive(Debug)]
+enum Approval {
+    /// Approved for this project.
+    Yes,
+    /// Not approved, or the reason it could not be read.
+    No(Option<String>),
+    /// bn-3rgp (review): the database has a write-ahead log and no engine
+    /// runs the check, so the project ID cannot be read without writing a
+    /// file beside the database. Not checked, and nothing is run.
+    NotChecked,
+}
+
+/// Whether `config` is approved for the project. Reads only: inside an
+/// engine the ID is the engine's; otherwise the database is opened only
+/// when that writes nothing ([`open::project_id_quietly`]).
+fn doctor_approved(cx: &DoctorCx, dir: Option<&ProjectDir>, config: &BrowserConfig) -> Approval {
+    let id = if let Some(engine) = &cx.engine {
+        engine.project_id.clone()
+    } else {
+        let Some(dir) = dir else {
+            return Approval::No(Some("there is no project".to_owned()));
+        };
+        match open::project_id_quietly(dir) {
+            Ok(Some(id)) => id.to_string(),
+            Ok(None) => return Approval::NotChecked,
+            Err(e) => return Approval::No(Some(e.to_string())),
+        }
+    };
+    match dirs::state_dir(&cx.env) {
+        Ok(state) if approval::is_approved(&state, &id, config) => Approval::Yes,
+        Ok(_) => Approval::No(None),
+        Err(e) => Approval::No(Some(e.to_string())),
+    }
+}
+
+/// The fix for [`Approval::NotChecked`]: an engine has the project open, so
+/// doctor runs in it and asks it.
+const NOT_CHECKED_FIX: &str = "teapot proxy start --detach, then teapot doctor";
+
+fn choose(cx: &DoctorCx) -> Chosen {
+    let (dir, config) = doctor_config(cx);
+    if !config.is_set() {
+        return discover::discover(&cx.env).map_or_else(
+            || Chosen::Not {
+                detail: NO_BROWSER.to_owned(),
+                fix: NOT_FOUND_FIX.to_owned(),
+            },
+            Chosen::Run,
+        );
+    }
+    let usable = config
+        .path
+        .as_deref()
+        .map(|path| discover::configured(Path::new(path)));
+    let set_path = "teapot config set browser.path /path/to/chrome";
+    let approved = match doctor_approved(cx, dir.as_ref(), &config) {
+        Approval::NotChecked => {
+            let set = config.path.as_deref().map_or_else(
+                || format!("browser.args {:?} are set", config.args),
+                |path| format!("browser.path {path} is set"),
+            );
+            return Chosen::Not {
+                detail: format!(
+                    "{set} in this project's config.toml; approval not checked: the project has an unfinished write-ahead log (project.db-wal) and no engine runs, and reading it would write a file beside the database; doctor ran no browser"
+                ),
+                fix: NOT_CHECKED_FIX.to_owned(),
+            };
+        }
+        Approval::Yes => Ok(true),
+        Approval::No(None) => Ok(false),
+        Approval::No(Some(why)) => Err(why),
+    };
+    match approved {
+        Ok(true) => match usable {
+            Some(Ok(found)) => Chosen::Run(found),
+            Some(Err(e)) => Chosen::Not {
+                detail: format!(
+                    "browser.path is approved, but teapot browser and the browser crawl cannot start it: {e}"
+                ),
+                fix: set_path.to_owned(),
+            },
+            None => discover::discover(&cx.env).map_or_else(
+                || Chosen::Not {
+                    detail: NO_BROWSER.to_owned(),
+                    fix: NOT_FOUND_FIX.to_owned(),
+                },
+                Chosen::Run,
+            ),
+        },
+        approved => {
+            let cannot_tell = approved.err().map_or_else(String::new, |why| {
+                format!(" (cannot read the approval: {why})")
+            });
+            let Some(path) = config.path.as_deref() else {
+                return Chosen::Not {
+                    detail: format!(
+                        "browser.args {:?} are set in this project's config.toml but not approved{cannot_tell}, so teapot browser and the browser crawl refuse to start a browser; doctor ran none",
+                        config.args
+                    ),
+                    fix: APPROVE_FIX.to_owned(),
+                };
+            };
+            let set = format!(
+                "browser.path {path} (browser.args {:?}, digest {}) is set in this project's config.toml but not approved{cannot_tell}, so teapot browser and the browser crawl refuse it; doctor did not run it",
+                config.args,
+                approval::digest(&config)
+            );
+            match usable {
+                Some(Err(e)) => Chosen::Not {
+                    detail: format!("{set}; it is not usable either: {e}"),
+                    fix: set_path.to_owned(),
+                },
+                _ => Chosen::Not {
+                    detail: format!(
+                        "{set}; approve it if you chose it (or, at a terminal, teapot browser --approve-config)"
+                    ),
+                    fix: approve_command(&config).unwrap_or_else(|| APPROVE_FIX.to_owned()),
+                },
+            }
+        }
+    }
+}
+
+/// Doctor's `browser`: the browser teapot would start (bn-3rgp: the
+/// approved `browser.path`, else discovery) and its version.
 #[derive(Debug, Clone, Copy)]
 pub struct BrowserCheck;
 
@@ -577,8 +896,11 @@ impl Check for BrowserCheck {
     }
 
     fn run(&self, cx: &DoctorCx) -> Outcome {
-        let Some(found) = discover::discover(&cx.env) else {
-            return outcome(CheckStatus::Warn, NO_BROWSER, Some(NOT_FOUND_FIX));
+        let found = match choose(cx) {
+            Chosen::Run(found) => found,
+            Chosen::Not { detail, fix } => {
+                return outcome(CheckStatus::Warn, detail, Some(&fix));
+            }
         };
         let exe = found.executable.display();
         match cx.system.version_of(&found.executable, &cx.probe) {
@@ -621,12 +943,20 @@ impl Check for BrowserSandboxCheck {
     }
 
     fn run(&self, cx: &DoctorCx) -> Outcome {
-        let Some(found) = discover::discover(&cx.env) else {
-            return outcome(
-                CheckStatus::Warn,
-                "not checked: no browser found",
-                Some(NOT_FOUND_FIX),
-            );
+        let found = match choose(cx) {
+            Chosen::Run(found) => found,
+            Chosen::Not { detail, fix } => {
+                let detail = if detail == NO_BROWSER {
+                    "no browser found"
+                } else {
+                    &detail
+                };
+                return outcome(
+                    CheckStatus::Warn,
+                    format!("not checked: {detail}"),
+                    Some(&fix),
+                );
+            }
         };
         match cx
             .system

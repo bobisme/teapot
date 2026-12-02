@@ -601,6 +601,29 @@ fn offline_while_a_locked_engine_runs_policy_keys_are_refused() {
     );
 }
 
+/// bn-3rgp: approving `browser.path` with no terminal is refused while a
+/// locked engine runs, before the handler looks at the path or the digest.
+#[test]
+fn offline_while_a_locked_engine_runs_browser_approve_is_refused() {
+    let p = Project::new();
+    p.set("browser.path", "/usr/bin/chromium")
+        .expect("before the engine");
+    let (_lock, _marker) = p.engine("engine-b", &locked_policy());
+    let err = assert_locked(
+        call(
+            &p.dir,
+            "browser.approve",
+            json!({"path": "/usr/bin/chromium", "digest": "0".repeat(64)}),
+        ),
+        "browser approve",
+    );
+    assert!(
+        err.message().contains("browser approve"),
+        "{}",
+        err.message()
+    );
+}
+
 /// bn-24i0 (lead default): `proxy.mode` decides where all traffic goes, so a
 /// locked project cannot be pointed at a new upstream proxy through teapot's
 /// own commands; other `[proxy]` settings still change.

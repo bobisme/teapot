@@ -60,7 +60,6 @@
 //! Owner: bn-287.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
@@ -74,7 +73,7 @@ use teapot_core::flow::BodyHash;
 use crate::blob::{
     BlobConfig, BlobError, BlobStore, Corruption, Verify, hash_from_names, is_hex, is_temp_name,
 };
-use crate::open::{BUSY_TIMEOUT, side_files};
+use crate::open::{BUSY_TIMEOUT, immutable_uri, side_files};
 use crate::project::ProjectDir;
 use crate::schema;
 
@@ -906,21 +905,6 @@ impl<'a> Run<'a> {
             }
         }
     }
-}
-
-/// `file:` URI for `path` with `immutable=1`, percent-encoded.
-fn immutable_uri(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt as _;
-    let mut uri = String::from("file:");
-    for &byte in path.as_os_str().as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
-            uri.push(char::from(byte));
-        } else {
-            let _ = write!(uri, "%{byte:02X}");
-        }
-    }
-    uri.push_str("?immutable=1");
-    uri
 }
 
 /// Flow ids that refer to `hash` as a body, a WebSocket payload or a chain.

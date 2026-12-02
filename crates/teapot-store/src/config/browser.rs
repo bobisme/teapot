@@ -28,8 +28,10 @@
 //!
 //! `path` and `args` are things a copied project could use to run a program, so the
 //! engine honours them only once the user approved their exact value
-//! (`teapot browser --approve-config`, a typed confirmation); the approval
-//! is kept in the user's state directory, never in the project (plan 13).
+//! (`teapot browser --approve-config`, a typed confirmation, or bn-3rgp's
+//! `teapot browser approve PATH --digest HEX`, pinned to the values the
+//! caller saw); the approval is kept in the user's state directory, never in
+//! the project (plan 13).
 //!
 //! Owner: bn-1a5; `refuse-own-traffic` bn-2bfz, its default deny bn-1hox.
 

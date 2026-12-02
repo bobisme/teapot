@@ -1256,6 +1256,32 @@ fn real_output_validates_against_the_published_schema() {
     // M6 (notes/m6-layout.md): each bone adds its lines under its own slot.
     // bn-2m4t: exact-host clearance revocation (empty is idempotent success).
     seen.case(&lab, &["clearances", "drop", "app.example.test"], &[0]);
+    // bn-3rgp: browser approve, refused for a digest the values do not have
+    // (its message names theirs), then approved with it.
+    let set = lab.run(&["config", "set", "browser.path", "/bin/sh"]);
+    assert_eq!(code(&set), 0, "{}", stderr(&set));
+    let zeros = "0".repeat(64);
+    let refused = seen.case(
+        &lab,
+        &["browser", "approve", "/bin/sh", "--digest", &zeros, "--yes"],
+        &[1],
+    );
+    let message = refused["error"]["message"].as_str().expect("message");
+    let digest = message
+        .split("have the digest ")
+        .nth(1)
+        .and_then(|rest| rest.get(..64))
+        .unwrap_or_else(|| panic!("no digest in {message}"))
+        .to_owned();
+    seen.case(
+        &lab,
+        &[
+            "browser", "approve", "/bin/sh", "--digest", &digest, "--yes",
+        ],
+        &[0],
+    );
+    let unset = lab.run(&["config", "unset", "browser.path"]);
+    assert_eq!(code(&unset), 0, "{}", stderr(&unset));
 
     // Which commands were checked how.
     let infos = infos();
@@ -1635,6 +1661,12 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     // bn-2tc: requests send.
     // bn-1gah: requests lookup: no reference is recorded in a scratch project.
     ("teapot requests lookup order-7", 1),
+    // bn-3rgp: a scratch project sets no browser.path, so there is nothing
+    // to approve.
+    (
+        "teapot browser approve /opt/chrome/chrome --digest 3f1c... --yes",
+        1,
+    ),
     // bn-u4h5: no run members are recorded in a scratch project.
     ("teapot runs show nightly-2026-11-25 --json", 1),
     // bn-1w9: flows diff.
@@ -2082,6 +2114,10 @@ const SHOWS_CAPTURED: &[&str] = &[
 /// Every other command, and why it prints no captured bytes. A new command is
 /// in neither list until someone decides, and the test fails until then.
 const NO_CAPTURED: &[(&str, &str)] = &[
+    (
+        "browser.approve",
+        "the project's browser.path and browser.args the caller set, and a digest; no peer bytes",
+    ),
     (
         "jobs.show",
         "fixed job kind/state words and counts, outcome states and statuses the engine recorded; no peer payload bytes",

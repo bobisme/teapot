@@ -207,6 +207,11 @@ pub const TOPICS: &[Topic] = &[
                 "A browser already set up to use it",
                 "teapot browser https://app.example.test/",
             ),
+            // bn-3rgp: browser approve.
+            step(
+                "A browser.path in config.toml runs only once approved. `teapot doctor` shows it as not approved with this exact command (its path and digest), which works with no terminal; at a terminal, `teapot browser --approve-config` does the same",
+                "teapot browser approve /opt/chrome/chrome --digest 3f1c... --yes",
+            ),
             step(
                 "Or run one command through it. A flow that a script hook or a rule edited is a request teapot changed, so it is sent only to a destination in scope (the refusal you meet first): `teapot scope suggest` lists what to add",
                 "teapot run -- curl -s https://app.example.test/",

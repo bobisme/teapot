@@ -1,0 +1,74 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Approve the project's browser.path by its exact path and digest
+
+Usage: teapot browser approve [OPTIONS] --digest <HEX> <PATH>
+
+Arguments:
+  <PATH>  The browser executable: exactly the project's `browser.path`.
+
+Options:
+      --digest <HEX>  The digest of `browser.path` and `browser.args` (64 hex
+                      digits), as `teapot doctor` and the refusal show it.
+                      Values with another digest are refused.
+  -h, --help          Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+Records that you allow this project's browser.path and browser.args, so teapot
+browser and the browser crawl may run them.
+
+It is the form a script or an agent can use: PATH must be exactly browser.path,
+and --digest the digest of browser.path and browser.args that teapot doctor (or
+the refusal) shows; any other path or digest is refused and nothing is recorded,
+so values that changed after you looked are not approved.
+
+PATH must be an executable file; it is not run. The approval is what teapot
+browser --approve-config records at a terminal: kept in your state directory,
+against the project ID and the digest, never in the project, and it lapses when
+either value changes. Destructive level 2: --yes off a terminal.
+
+A locked engine refuses it, and a script cannot call it. Recorded in the audit
+log.
+
+Examples:
+  # Approve what teapot doctor showed
+  teapot browser approve /opt/chrome/chrome --digest 3f1c... --yes
+
+Agent workflow:
+  # See the browser and its digest
+  teapot doctor --json
+
+  # Approve it
+  teapot browser approve /opt/chrome/chrome --digest 3f1c... --yes --json
+  {"approval":{"path":"/opt/chrome/chrome","args":[],"digest":"3f1c...","change":"approved"},"advice":[]}
+
+  # Check it
+  teapot doctor
+
+Changes state; runs without an engine when none is running.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

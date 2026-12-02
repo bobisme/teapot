@@ -124,6 +124,8 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<projects::ProjectsVerify>,
     // bn-1a5: browser, run.
     CommandInfo::of_streaming::<browser::Browser>,
+    // bn-3rgp: browser approve.
+    CommandInfo::of::<browser::BrowserApprove>,
     CommandInfo::of::<run::Run>,
     // bn-2sw: doctor.
     CommandInfo::of::<doctor::Doctor>,

@@ -523,6 +523,7 @@ fn engine_check_with_no_project_no_engine_and_inside_an_engine() {
             SocksDispatch::Auto,
         ),
         pass: None,
+        project_id: "00".repeat(16),
     });
     let inside = run(&EngineState, &cx);
     assert_status(&inside, CheckStatus::Ok);
@@ -543,6 +544,7 @@ fn socks_check_reports_live_modes_and_non_loopback_exposure() {
         lua: None,
         socks: ("[::1]:8080".parse().expect("listener"), SocksDispatch::Only),
         pass: None,
+        project_id: "00".repeat(16),
     });
     let ipv6 = run(&Socks, &cx);
     assert_status(&ipv6, CheckStatus::Ok);
@@ -633,6 +635,7 @@ fn a_loadable_pass_is_ok_from_the_flag_the_environment_and_the_config() {
             SocksDispatch::Auto,
         ),
         pass: Some(pass),
+        project_id: "00".repeat(16),
     });
     let running = run(&PassFile, &cx);
     assert_status(&running, CheckStatus::Ok);

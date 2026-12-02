@@ -135,6 +135,58 @@ fn open_read_with_busy_timeout(
     Ok(conn)
 }
 
+/// bn-3rgp: the project ID, read without writing anything beside the
+/// database, for a command that promises to change nothing (`doctor`).
+///
+/// With no `-wal` file (no engine has the database open: an engine keeps
+/// it while it runs, and a clean stop removes it), the database is opened
+/// `immutable`, which writes nothing. With one, `None`: reading what is
+/// committed in a WAL needs an ordinary open, and SQLite then creates or
+/// refreshes the `-shm` file beside it. That is an engine running, or one
+/// that stopped without its last checkpoint (a crash, a copied project).
+/// The caller asks a running engine, or says it could not look.
+///
+/// # Errors
+///
+/// As [`open_read`] and [`project_id`].
+pub fn project_id_quietly(dir: &ProjectDir) -> Result<Option<ProjectId>, OpenError> {
+    let db = checked_db(dir)?;
+    let [wal, _] = side_files(&db);
+    // Anything but "no such file" (a WAL, or a doubt) is not looked into.
+    if !wal
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(
+        immutable_uri(&db),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    harden(&conn, BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "query_only", true)?;
+    schema::check(&conn)?;
+    project_id(&conn).map(Some)
+}
+
+/// `file:` URI for `path` with `immutable=1`, percent-encoded.
+pub(crate) fn immutable_uri(path: &Path) -> String {
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut uri = String::from("file:");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            uri.push(char::from(byte));
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
+}
+
 /// The project ID stored in the database.
 ///
 /// # Errors
@@ -254,6 +306,28 @@ mod tests {
             open_write(&b, &lock_a.lock),
             Err(OpenError::WrongLock)
         ));
+    }
+
+    #[test]
+    fn the_quiet_project_id_read_writes_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("e").expect("acquire");
+        let id = acquired.id;
+        drop(acquired);
+        let [wal, shm] = side_files(&dir.db_path());
+        for side in [&wal, &shm] {
+            let _ = fs::remove_file(side);
+        }
+        assert_eq!(project_id_quietly(&dir).expect("id"), Some(id));
+        assert!(!wal.exists() && !shm.exists(), "a side file was made");
+        // A stale WAL with no SHM (a crash, a copied project): not opened,
+        // so no SHM is made. The control: an ordinary open makes one.
+        fs::write(&wal, b"").expect("wal");
+        assert_eq!(project_id_quietly(&dir).expect("with a WAL"), None);
+        assert!(!shm.exists(), "the quiet read made a SHM");
+        drop(open_read(&dir).expect("read"));
+        assert!(shm.exists(), "control: an ordinary read-only open makes it");
     }
 
     #[test]

@@ -416,3 +416,241 @@ fn sigint_stops_a_hung_version_helper_and_its_children() {
         assert!(gone, "pid {pid} outlived the interrupted doctor");
     }
 }
+
+/// bn-3rgp: a fake browser outside `PATH` that leaves a mark each time it
+/// runs and prints a version.
+fn configured_browser(world: &World) -> (PathBuf, PathBuf) {
+    let marks = world.home().join("marks");
+    fs::create_dir(&marks).expect("marks");
+    let dir = world.home().join("opt/chrome");
+    fs::create_dir_all(&dir).expect("opt");
+    let exe = dir.join("chrome");
+    let script = format!(
+        "#!/bin/sh\n: > '{}/ran-'$$\necho 'Chromium 147.0.7727.15'\n",
+        marks.display()
+    );
+    fs::write(&exe, script).expect("script");
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod");
+    (exe, marks)
+}
+
+fn runs(marks: &Path) -> usize {
+    fs::read_dir(marks).expect("marks").count()
+}
+
+/// The words of a printed `teapot ...` command, `--project` added when the
+/// line has none and `--json` at the end.
+fn words_of(world: &World, line: &str) -> Vec<String> {
+    let mut words: Vec<String> = line
+        .strip_prefix("teapot ")
+        .unwrap_or_else(|| panic!("not a teapot command: {line}"))
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if !words.iter().any(|w| w == "--project") {
+        words.push("--project".to_owned());
+        words.push(world.project().to_string_lossy().into_owned());
+    }
+    words.push("--json".to_owned());
+    words
+}
+
+fn run_words(world: &World, words: &[String]) -> Output {
+    let args: Vec<&str> = words.iter().map(String::as_str).collect();
+    world.run(&args)
+}
+
+#[test]
+fn an_unapproved_browser_path_is_reported_with_the_command_that_approves_it_off_a_terminal() {
+    let world = World::new();
+    world.init();
+    let (exe, marks) = configured_browser(&world);
+    let exe_text = exe.to_str().expect("utf-8").to_owned();
+    let out = world.run(&[
+        "config",
+        "set",
+        "browser.path",
+        &exe_text,
+        "--project",
+        world.project().to_str().expect("utf-8"),
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    // Doctor names the configured browser, says it is not approved, gives
+    // the exact command, never runs it and changes nothing.
+    let before = listing(world.home());
+    let out = world.doctor(&["--json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let value = json(&out);
+    let browser = check(&value, "browser").clone();
+    assert_eq!(browser["status"], "warn", "{browser}");
+    let detail = browser["detail"].as_str().expect("detail");
+    assert!(detail.contains(&exe_text), "{detail}");
+    assert!(detail.contains("not approved"), "{detail}");
+    assert!(!detail.contains("no Chromium"), "{detail}");
+    let fix = browser["fix"].as_str().expect("fix").to_owned();
+    assert!(
+        fix.starts_with(&format!("teapot browser approve {exe_text} --digest ")),
+        "{fix}"
+    );
+    // The CLI adds the --project the command needs (bn-20av).
+    assert!(
+        fix.ends_with(&format!(" --yes --project {}", world.project().display())),
+        "{fix}"
+    );
+    let sandbox = check(&value, "browser-sandbox");
+    assert_eq!(sandbox["status"], "warn", "{sandbox}");
+    assert!(
+        sandbox["detail"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("not checked") && d.contains("not approved")),
+        "{sandbox}"
+    );
+    assert_eq!(sandbox["fix"].as_str(), Some(fix.as_str()));
+    assert_eq!(runs(&marks), 0, "doctor ran an unapproved browser");
+    assert_eq!(before, listing(world.home()), "doctor must change nothing");
+
+    // The command needs --yes off a terminal; without it nothing is recorded.
+    let mut no_yes = words_of(&world, &fix);
+    no_yes.retain(|w| w != "--yes");
+    let out = run_words(&world, &no_yes);
+    assert_ne!(code(&out), 0, "{}", stdout(&out));
+    assert!(stderr(&out).contains("--yes"), "{}", stderr(&out));
+    assert!(!world.home().join(".local/state/teapot/approvals").exists());
+
+    // The exact command, with no terminal, approves it.
+    let out = run_words(&world, &words_of(&world, &fix));
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let approval = json(&out)["approval"].clone();
+    assert_eq!(approval["path"], exe_text.as_str(), "{approval}");
+    assert_eq!(approval["change"], "approved", "{approval}");
+    assert!(fix.contains(approval["digest"].as_str().expect("digest")));
+    assert_eq!(runs(&marks), 0, "approving ran the browser");
+
+    // Doctor now runs it, as teapot browser would.
+    let out = world.doctor(&["--json"]);
+    let value = json(&out);
+    let browser = check(&value, "browser");
+    assert_eq!(browser["status"], "ok", "{browser}");
+    assert!(
+        browser["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("147.0.7727.15") && d.contains(&exe_text)),
+        "{browser}"
+    );
+    assert!(runs(&marks) > 0);
+
+    // Again: nothing more to record.
+    let out = run_words(&world, &words_of(&world, &fix));
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(json(&out)["approval"]["change"], "unchanged");
+}
+
+#[test]
+fn browser_approve_refuses_values_the_caller_did_not_see() {
+    let world = World::new();
+    world.init();
+    let (exe, marks) = configured_browser(&world);
+    let exe_text = exe.to_str().expect("utf-8").to_owned();
+    let project = world.project().to_string_lossy().into_owned();
+    let set = |key: &str, value: &str| {
+        let out = world.run(&["config", "set", key, value, "--project", &project]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+    };
+    set("browser.path", &exe_text);
+    let fix = check(&json(&world.doctor(&["--json"])), "browser")["fix"]
+        .as_str()
+        .expect("fix")
+        .to_owned();
+    let state = world.home().join(".local/state/teapot/approvals");
+    let refused = |words: &[String], reason: &str| {
+        let out = run_words(&world, words);
+        assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+        let error: Value = serde_json::from_str(stderr(&out).trim())
+            .unwrap_or_else(|e| panic!("{e}: {}", stderr(&out)));
+        assert_eq!(error["error"]["reason"], reason, "{error}");
+        assert!(!state.exists(), "{reason}: an approval was recorded");
+    };
+
+    // browser.args changed after the digest was read: refused.
+    set("browser.args", "[\"--lang=de\"]");
+    refused(&words_of(&world, &fix), "digest-changed");
+
+    // Another path than browser.path: refused, even with the right digest.
+    let fix = check(&json(&world.doctor(&["--json"])), "browser")["fix"]
+        .as_str()
+        .expect("fix")
+        .to_owned();
+    let other = words_of(&world, &fix.replace(&exe_text, "/usr/bin/true"));
+    refused(&other, "browser-path-mismatch");
+
+    // Not a digest.
+    let digest = fix.split_whitespace().nth(5).expect("digest").to_owned();
+    refused(
+        &words_of(&world, &fix.replace(&digest, "abc")),
+        "bad-digest",
+    );
+
+    // A path that is not an executable file is not approved.
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).expect("chmod");
+    refused(&words_of(&world, &fix), "browser-path-invalid");
+    assert_eq!(runs(&marks), 0);
+}
+
+/// bn-3rgp (review): a stale write-ahead log with no SHM (a crash, a copied
+/// project) and no engine. Reading the project ID would make SQLite write a
+/// SHM beside the database, so doctor does not look: the approval is "not
+/// checked", nothing is run and nothing on disk changes, even though the
+/// browser is approved.
+#[test]
+fn a_stale_wal_leaves_the_approval_unchecked_and_runs_nothing() {
+    let world = World::new();
+    world.init();
+    let (exe, marks) = configured_browser(&world);
+    let exe_text = exe.to_str().expect("utf-8").to_owned();
+    let project = world.project().to_string_lossy().into_owned();
+    let out = world.run(&[
+        "config",
+        "set",
+        "browser.path",
+        &exe_text,
+        "--project",
+        &project,
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let fix = check(&json(&world.doctor(&["--json"])), "browser")["fix"]
+        .as_str()
+        .expect("fix")
+        .to_owned();
+    let out = run_words(&world, &words_of(&world, &fix));
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(runs(&marks), 0);
+
+    let db = world.project().join(".teapot/project.db");
+    let wal = db.with_file_name("project.db-wal");
+    let shm = db.with_file_name("project.db-shm");
+    let _ = fs::remove_file(&shm);
+    fs::write(&wal, b"").expect("stale wal");
+    fs::set_permissions(&wal, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let before = listing(world.home());
+    let out = world.doctor(&["--json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let value = json(&out);
+    for id in ["browser", "browser-sandbox"] {
+        let c = check(&value, id);
+        assert_eq!(c["status"], "warn", "{c}");
+        let detail = c["detail"].as_str().expect("detail");
+        assert!(detail.contains("approval not checked"), "{c}");
+        assert!(detail.contains("write-ahead log"), "{c}");
+        assert!(detail.contains(&exe_text), "{c}");
+        let fix = c["fix"].as_str().expect("fix");
+        assert!(
+            fix.starts_with("teapot proxy start --detach") && fix.ends_with(", then teapot doctor"),
+            "{c}"
+        );
+    }
+    assert_eq!(runs(&marks), 0, "doctor ran a browser it could not check");
+    assert!(!shm.exists(), "doctor made a SHM");
+    assert_eq!(before, listing(world.home()), "doctor must change nothing");
+}
