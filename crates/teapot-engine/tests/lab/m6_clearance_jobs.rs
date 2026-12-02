@@ -9,7 +9,7 @@ use std::net::TcpListener;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::task::Poll;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -149,6 +149,31 @@ impl Solver for PausedBrowser {
                 record_id: self.record_id,
             })
         })
+    }
+}
+
+/// Polls `future` exactly once with the calling task's waker.
+async fn poll_once<F: Future + ?Sized>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    std::future::poll_fn(move |task| Poll::Ready(future.as_mut().poll(task))).await
+}
+
+/// A waker that counts its wakes, so a test can assert one fired.
+#[derive(Debug, Default)]
+struct CountingWake(AtomicU64);
+
+impl CountingWake {
+    fn count(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl Wake for CountingWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -906,28 +931,38 @@ fn coalesced_waiter_stops_immediately_and_a_job_never_reopens_a_used_destination
             }
         };
 
-        let owner_solver = Arc::clone(&solver);
-        let owner_request = request_for(owner_job.clone(), destination.clone());
-        let mut owner = cx
-            .spawn(move |task_cx| async move { owner_solver.solve(&task_cx, owner_request).await })
-            .expect("owner solve");
-        while observed.calls.load(Ordering::Acquire) == 0 {
-            sleep(cx.now(), Duration::from_millis(5)).await;
-        }
+        // bn-xku3: the owner and the waiter are driven by hand on this task,
+        // so their order is fixed by the polls below, not by elapsed time.
+        // One poll that returns Pending means the owner holds the flight and
+        // is paused in the browser.
+        let mut owner = solver.solve(&cx, request_for(owner_job.clone(), destination.clone()));
+        assert!(
+            poll_once(owner.as_mut()).await.is_pending(),
+            "the owner is paused in the browser"
+        );
+        assert_eq!(observed.calls.load(Ordering::Acquire), 1);
 
-        let waiter_result = Arc::new(Mutex::new(None));
-        let waiter_result_task = Arc::clone(&waiter_result);
-        let waiter_solver = Arc::clone(&solver);
-        let waiter_request = request_for(waiter_job.clone(), destination.clone());
-        let mut waiter = cx
-            .spawn(move |task_cx| async move {
-                let result = waiter_solver.solve(&task_cx, waiter_request).await;
-                *waiter_result_task.lock().expect("waiter result") = Some(result);
-            })
-            .expect("waiter solve");
-        for _ in 0..10 {
-            asupersync::runtime::yield_now().await;
-        }
+        // One poll of the waiter with its own waker: Pending means it joined
+        // the owner's flight, found no result and no job end, and parked on
+        // both notifications.
+        let waiter_wake = Arc::new(CountingWake::default());
+        let waiter_waker = Waker::from(Arc::clone(&waiter_wake));
+        let mut waiter_context = Context::from_waker(&waiter_waker);
+        let mut waiter = solver.solve(&cx, request_for(waiter_job.clone(), destination.clone()));
+        assert!(
+            waiter.as_mut().poll(&mut waiter_context).is_pending(),
+            "the waiter joins the owner's flight and parks"
+        );
+        assert_eq!(
+            observed.calls.load(Ordering::Acquire),
+            1,
+            "a coalesced waiter starts no browser of its own"
+        );
+        assert_eq!(
+            waiter_wake.count(),
+            0,
+            "nothing has woken the parked waiter"
+        );
         let mut other_vendor = request_for(owner_job.clone(), destination.clone());
         other_vendor.vendor = "akamai".to_owned();
         assert_eq!(
@@ -972,21 +1007,23 @@ fn coalesced_waiter_stops_immediately_and_a_job_never_reopens_a_used_destination
             jobs.stop_job(waiter_job.id(), "stop only the coalesced waiter")
                 .is_some()
         );
-        for _ in 0..100 {
-            if waiter_result.lock().expect("waiter result").is_some() {
-                break;
-            }
-            asupersync::runtime::yield_now().await;
-        }
+        // The stop ends the job inside the call, so the job-end notification
+        // has woken the parked waiter by the time stop_job returns. The owner
+        // has not been polled since it paused, so it cannot have finished.
+        assert!(
+            waiter_wake.count() > 0,
+            "the waiter's own job stop wakes it while the owner is still paused"
+        );
+        assert!(!observed.release.load(Ordering::Acquire));
         assert_eq!(
-            *waiter_result.lock().expect("waiter result"),
-            Some(Err(SolveError::EngineStopped)),
+            waiter.as_mut().poll(&mut waiter_context),
+            Poll::Ready(Err(SolveError::EngineStopped)),
             "the waiter wakes from its own job stop without the owner finishing"
         );
+        drop(waiter);
 
         observed.release.store(true, Ordering::Release);
-        assert!(owner.join(&cx).await.expect("owner task").is_ok());
-        waiter.join(&cx).await.expect("waiter task");
+        assert!(owner.await.is_ok());
 
         // Keep a compatible flight owned by another job alive while the
         // first job's canonical-host ledger is already Done. Its rejected
@@ -998,14 +1035,13 @@ fn coalesced_waiter_stops_immediately_and_a_job_never_reopens_a_used_destination
             .await
             .expect("other owner job starts");
         let other_job = other_handle.job_ref();
-        let other_solver = Arc::clone(&solver);
-        let other_request = request_for(other_job.clone(), destination.clone());
-        let mut other_owner = cx
-            .spawn(move |task_cx| async move { other_solver.solve(&task_cx, other_request).await })
-            .expect("other owner solve");
-        while observed.calls.load(Ordering::Acquire) < 2 {
-            sleep(cx.now(), Duration::from_millis(5)).await;
-        }
+        let mut other_owner =
+            solver.solve(&cx, request_for(other_job.clone(), destination.clone()));
+        assert!(
+            poll_once(other_owner.as_mut()).await.is_pending(),
+            "the other owner is paused in the browser"
+        );
+        assert_eq!(observed.calls.load(Ordering::Acquire), 2);
         assert_eq!(
             solver
                 .solve(&cx, request_for(owner_job.clone(), destination.clone()),)
@@ -1014,13 +1050,7 @@ fn coalesced_waiter_stops_immediately_and_a_job_never_reopens_a_used_destination
             "join rejection is prompt and cannot relock the active map from SharedSolve::drop"
         );
         observed.release.store(true, Ordering::Release);
-        assert!(
-            other_owner
-                .join(&cx)
-                .await
-                .expect("other owner task")
-                .is_ok()
-        );
+        assert!(other_owner.await.is_ok());
         assert_eq!(
             solver
                 .solve(&cx, request_for(owner_job.clone(), other_port))
