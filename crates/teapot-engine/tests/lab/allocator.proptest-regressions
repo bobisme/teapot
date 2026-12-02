@@ -4,5 +4,10 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
+# bn-24mr: the two seeds below failed once, together, in a `just check` on an
+# overloaded machine whose /tmp (RAM) was nearly full, and pass when replayed.
+# A spend that fails once on the disk (an injected ENOSPC) fails both tests
+# the same way and leaves seeds like these; CPU load alone does not. They
+# are kept as two more cases; a failure now prints its cause.
 cc 9bfd601c63a3ecb4ad6ca3dc95d8bfb5e42f845cdea0461a07b06a283709a5cc # shrinks to total = 47, lives = [(0, 3, true), (1, 5, true), (1, 4, true), (0, 4, true), (0, 1, true), (1, 5, true), (1, 1, true), (0, 3, false), (1, 2, true)]
 cc 48eaf579bd366ab9edeedbd1cbb37dea88fa746b53cfa99625f68b838427efb2 # shrinks to commands = [[12, 38, 26, 22, 16], [14, 4, 22, 24], [10, 38]], total = 279, prespent = 5

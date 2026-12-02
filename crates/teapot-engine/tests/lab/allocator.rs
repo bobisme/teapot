@@ -14,7 +14,7 @@ use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -154,9 +154,13 @@ impl World {
         assert!(outcome.refusal.is_none(), "{outcome:?}");
     }
 
-    /// The ledger's own tally for `requests`.
+    /// The ledger's own tally for `requests` (0 before the first spend).
+    /// A ledger that does not read fails the test with hallpass's reason,
+    /// never reads as 0 (bn-24mr).
     fn ledger(&self) -> u64 {
-        teapot_lab::ledger::spent(&self.pass, COUNTER).unwrap_or(0)
+        teapot_lab::ledger::tally(&self.pass)
+            .unwrap_or_else(|error| panic!("the ledger does not read: {error}"))
+            .spent(COUNTER)
     }
 
     fn ledger_exists(&self) -> bool {
@@ -670,6 +674,102 @@ fn a_cancelled_atomic_batch_waiter_cannot_reuse_any_possibly_spent_ordinal() {
     );
 }
 
+/// bn-24mr: a spender that records its first block for real, then reports
+/// the error hallpass gives when it cannot write the witness after the
+/// ledger append (a full disk does that).
+#[derive(Debug)]
+struct RecordThenFail {
+    inner: StateDirSpender,
+    failed: AtomicBool,
+}
+
+impl Spender for RecordThenFail {
+    fn spend(
+        &self,
+        pass: &Path,
+        request: &SpendRequest,
+        now: OffsetDateTime,
+    ) -> Result<SpendOutcome, hallpass::Error> {
+        let outcome = self.inner.spend(pass, request, now)?;
+        if self.failed.swap(true, Ordering::SeqCst) {
+            return Ok(outcome);
+        }
+        Err(hallpass::Error::WitnessNotUpdated {
+            path: hallpass::ledger_path(pass),
+            seq: outcome.seq.unwrap_or(0),
+            detail: "No space left on device (os error 28)".to_owned(),
+        })
+    }
+}
+
+/// After a failed block spend (nothing handed out, nothing in hand), the
+/// next reservation of 5 draws one block of 99 (a tenth of the 999 the
+/// allocator saw left at start) and the counts add up: the ledger is
+/// `ledger`, and used + left is the total of 1000.
+fn the_next_draw_works(world: &World, allocator: &Allocator, ledger: u64) {
+    let status = allocator.status().expect("metered");
+    assert_eq!(
+        (status.handed, status.in_hand, status.drawn),
+        (0, 0, 0),
+        "nothing handed out or in hand: {status:?}"
+    );
+    let mut units = with_cx(|cx| reserve(cx, allocator, Draw::units(5))).expect("next draw");
+    while units.use_one().is_ok() {}
+    drop(units);
+    let status = allocator.status().expect("metered");
+    assert_eq!(world.ledger(), ledger);
+    assert_eq!(status.ledger, Some(ledger));
+    assert_eq!((status.handed, status.in_hand, status.drawn), (5, 94, 99));
+    assert_eq!(
+        status.spent.zip(status.left).map(|(s, l)| s + l),
+        Some(1000),
+        "used + left is the total: {status:?}"
+    );
+}
+
+/// bn-24mr: hallpass refuses to spend when it cannot write its state
+/// directory (here made read-only; a full disk fails the same write). The
+/// reservation fails closed with hallpass's reason and records nothing; the
+/// next one, once the directory can be written, draws as usual.
+#[test]
+fn a_state_dir_that_cannot_be_written_hands_out_nothing_and_the_next_draw_works() {
+    let world = World::manual(&pass_text(Some("requests = 1000"), false, ""));
+    world.prespend(1);
+    let allocator = world.caller();
+    let state = world.state.path().expect("state dir").to_owned();
+    let mode = |bits| {
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(bits)).expect("chmod");
+    };
+    mode(0o500);
+    let failed = with_cx(|cx| reserve(cx, &allocator, Draw::units(5)));
+    mode(0o700);
+    let failed = failed.expect_err("the state directory is read-only");
+    assert_eq!(failed.class(), ErrorClass::System);
+    assert_eq!(failed.reason(), "spend-failed");
+    assert!(failed.to_string().contains("not writable"), "{failed}");
+    assert_eq!(world.ledger(), 1, "nothing recorded");
+    the_next_draw_works(&world, &allocator, 100);
+}
+
+/// bn-24mr: hallpass appended the block to the ledger, then reported an
+/// error. The reservation fails closed: nothing is handed out or put in
+/// hand. The block stays in the ledger, counted as used, never as left.
+#[test]
+fn a_block_recorded_with_an_error_hands_out_nothing_and_counts_as_used() {
+    let world = World::manual(&pass_text(Some("requests = 1000"), false, ""));
+    world.prespend(1);
+    let spender = Arc::new(RecordThenFail {
+        inner: StateDirSpender(world.state.clone()),
+        failed: AtomicBool::new(false),
+    });
+    let allocator = world.allocator(spender, SpendOn::Caller);
+    let failed = with_cx(|cx| reserve(cx, &allocator, Draw::units(5))).expect_err("failed");
+    assert_eq!(failed.reason(), "spend-failed");
+    assert!(failed.to_string().contains("No space left"), "{failed}");
+    assert_eq!(world.ledger(), 100, "hallpass recorded the block");
+    the_next_draw_works(&world, &allocator, 199);
+}
+
 /// One command of the property test: reservations of these sizes, each
 /// used in full.
 fn commands() -> impl Strategy<Value = Vec<Vec<u64>>> {
@@ -683,6 +783,11 @@ proptest! {
     /// runtime's workers interleave them: the units drawn from hallpass are
     /// exactly the blocks spent (the ledger says so), every request sent had
     /// a unit, and nothing goes past the total.
+    ///
+    /// bn-24mr: a reservation refused for any reason but the ceiling fails
+    /// the case with the allocator's error, which carries hallpass's (for
+    /// example `No space left on device` when the temporary directory is
+    /// full), so a failure caused by the machine says so.
     #[test]
     fn concurrent_commands_draw_exactly_what_the_ledger_records(
         commands in commands(),
@@ -694,7 +799,7 @@ proptest! {
         let spender = Arc::new(Counting::new(world.state.clone(), false));
         let allocator = world.allocator(Arc::clone(&spender) as Arc<dyn Spender>, SpendOn::Thread);
         let rt = runtime::build(RuntimeSettings::new(4)).expect("runtime");
-        let results: Vec<(u64, u64)> = {
+        let results: Vec<Result<u64, AllocError>> = {
             let allocator = allocator.clone();
             rt.runtime.block_on(async move {
                 let cx = Cx::current().expect("cx");
@@ -702,7 +807,7 @@ proptest! {
                 for sizes in commands {
                     let allocator = allocator.clone();
                     handles.push(cx.spawn(move |cx| async move {
-                        let (mut sent, mut refused) = (0_u64, 0_u64);
+                        let mut sent = 0_u64;
                         for size in sizes {
                             match allocator.reserve(&cx, Draw::units(size)).await {
                                 Ok(mut units) => {
@@ -711,12 +816,12 @@ proptest! {
                                         sent += 1;
                                     }
                                 }
-                                Err(AllocError::CeilingReached { .. }) => refused += 1,
-                                Err(other) => panic!("{other}"),
+                                Err(AllocError::CeilingReached { .. }) => {}
+                                Err(other) => return Err(other),
                             }
                             asupersync::time::sleep(cx.now(), Duration::from_micros(50)).await;
                         }
-                        (sent, refused)
+                        Ok(sent)
                     }).expect("spawn"));
                 }
                 let mut out = Vec::new();
@@ -726,7 +831,18 @@ proptest! {
                 out
             })
         };
-        let sent: u64 = results.iter().map(|r| r.0).sum();
+        let mut sent = 0_u64;
+        for result in results {
+            match result {
+                Ok(n) => sent += n,
+                Err(error) => {
+                    return Err(TestCaseError::fail(format!(
+                        "a reservation failed for a reason other than the ceiling ({}): {error}",
+                        error.reason()
+                    )));
+                }
+            }
+        }
         let status = allocator.status().expect("metered");
         let drawn = spender.units.load(Ordering::SeqCst);
         prop_assert_eq!(world.ledger(), prespent + drawn, "the ledger records exactly the blocks");
@@ -814,8 +930,18 @@ proptest! {
                 prop_assert!(handed <= world.ledger());
                 let mut sent = 0;
                 while uses.is_none_or(|u| sent < u) {
-                    let Ok(mut units) = reserve(cx, &allocator, Draw::one()) else {
-                        break;
+                    // bn-24mr: only the ceiling ends a life early. Any other
+                    // refusal (a spend that failed on a full disk) fails the
+                    // case with its reason, not with a count that is off.
+                    let mut units = match reserve(cx, &allocator, Draw::one()) {
+                        Ok(units) => units,
+                        Err(AllocError::CeilingReached { .. }) => break,
+                        Err(other) => {
+                            return Err(TestCaseError::fail(format!(
+                                "a reservation failed for a reason other than the ceiling ({}): {other}",
+                                other.reason()
+                            )));
+                        }
                     };
                     units.use_one().expect("unit");
                     sent += 1;
