@@ -119,6 +119,54 @@ jobs:
           python3 -B scripts/package-check-test.py
           python3 -B scripts/release-workflow-test.py
 
+  # bn-28v3: the tests of the binary users install. The release archive builds
+  # with `--features impersonate`; the slices above build with no feature, so
+  # every test behind `cfg(feature = "impersonate")` (the lab's m6_impersonate,
+  # m6_clearance_*, the CLI's m6_doctor_target and leakage_m6, and unit tests in
+  # upstream, relay and replay) ran nowhere. One build of the workspace with the
+  # feature (its own cache key: the feature changes the dependency set), then
+  # the default-filter suite, which `just test-impersonate` runs. Built and run
+  # in one job, without an archive: no second job would save time, as its
+  # tests are about the size of one slice.
+  impersonate-tests:
+    name: impersonate tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    # Not yet measured on the runner. A cold build of the workspace with
+    # BoringSSL is about the `build` job's cold case (30 min) plus the suite
+    # (about 10 min on 2 vCPUs, the slices' 622 s in all); a stuck test is
+    # killed at 5 minutes (.config/nextest.toml). The limit is 60.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0 (the branch; it sets the toolchain itself)
+
+      - name: install BoringSSL build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: just,cargo-nextest
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: impersonate-tests-${{ hashFiles('Cargo.toml') }}
+          cache-on-failure: true
+
+      # The `ci` profile of .config/nextest.toml: 8 test threads, a JUnit file.
+      - run: just test-impersonate
+        env:
+          NEXTEST_PROFILE: ci
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: junit-impersonate
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+
   # bn-1r7e (notes/build-speed.md, "Test archive"): the test binaries are built
   # once, here, into a nextest archive; the `tests` slices and the soak run
   # from it and compile nothing. Before, each of four slices built all 46 test
@@ -322,14 +370,14 @@ jobs:
   ok:
     name: CI ok
     if: always()
-    needs: [changes, lint, impersonate, build, test, exit, fuzz, soak]
+    needs: [changes, lint, impersonate, impersonate-tests, build, test, exit, fuzz, soak]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - env:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
-          RESULTS: ${{ needs.lint.result }} ${{ needs.impersonate.result }} ${{ needs.build.result }} ${{ needs.test.result }} ${{ needs.exit.result }} ${{ needs.fuzz.result }}
+          RESULTS: ${{ needs.lint.result }} ${{ needs.impersonate.result }} ${{ needs.impersonate-tests.result }} ${{ needs.build.result }} ${{ needs.test.result }} ${{ needs.exit.result }} ${{ needs.fuzz.result }}
           # The soak runs on pushes to main only: there it must pass like the
           # others; elsewhere it must be skipped.
           SOAK: ${{ needs.soak.result }}

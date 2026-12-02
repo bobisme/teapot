@@ -45,6 +45,24 @@ test: _nextest
     cargo nextest run --workspace --locked
     cargo test --workspace --locked --doc
 
+# bn-28v3: the tests of the binary users install. The release archive and
+# `just install` build with `--features impersonate`; `check` builds with no
+# feature, so the tests behind `cfg(feature = "impersonate")` run only here
+# (and in CI's "impersonate tests" job, on every push). Clippy with the
+# feature, then the default-filter suite with it. Not part of `check` (one more
+# build of the tree). Required before a merge that touches
+# crates/teapot-impersonate, crates/teapot-engine/src/upstream, relay, replay,
+# challenge or clearance code (AGENTS.md). Needs cmake, clang and libclang
+# (BoringSSL).
+check-impersonate: _nextest
+    cargo clippy --workspace --all-targets --locked --features teapot/impersonate -- -D warnings
+    just test-impersonate
+
+# The default-filter suite over the whole workspace with the impersonate
+# feature (CI's "impersonate tests" job runs this).
+test-impersonate:
+    cargo nextest run --workspace --locked --features teapot/impersonate
+
 # bn-1sxt: one slice of `test` for CI, which runs the slices side by side (one
 # job each). `slice` is `N/M`: the tests whose name hashes to N of M, so the M
 # slices together run every test exactly once. Locally: `just test-slice 1/4`.
