@@ -51,13 +51,13 @@ pub use audit::{AuditError, AuditLog, AuditRecord, AuditSink, MemorySink, PassIn
 pub use command::{
     ArgHint, CollectItems, Command, CommandSpec, Confirmation, Destructive, Digested, Effect,
     Example, Handler, ItemSink, Items, NoArgs, NoItems, PathForm, Preview, Redaction, Secret,
-    StreamClosed, StreamHandler, Streaming, ValueHint,
+    SelectorKind, StreamClosed, StreamHandler, Streaming, ValueHint,
 };
 pub use envelope::{
     Advice, AdviceLevel, Envelope, EnvelopeError, GateFailed, Reply, default_command,
 };
 pub use error::{CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryError, reason};
-pub use middleware::{Invocation, Middleware, Outcome, Prepare, Prepared};
+pub use middleware::{Invocation, Middleware, Outcome, Prepare, Prepared, Replacement};
 pub use paths::resolve_paths;
 pub use redaction::{class_by_name, reference, url_for_record};
 pub use schema::{ArgKind, ArgSpec, CommandInfo, CommandSchema, ValueType, error_schema};
@@ -161,6 +161,26 @@ type RunFn<C> =
 
 /// The advice type of a command's own confirmation text (bn-1ocx).
 pub const WILL_DO: &str = "will-do";
+
+/// The advice type that names the flows a confirmation asks about (bn-e3up).
+///
+/// It rides on a confirmation of a call with flow selectors that name a
+/// flow by what is current (`@last`, `@-n`, `@sel`): its message is a JSON
+/// list of [`Replacement`]s, each the argument, the place in it, the selector
+/// as typed and the flow id. Nothing else of the call is in it. A client's
+/// yes merges them into its own call, so a selection that moves, or a flow
+/// that arrives, while the prompt is open changes nothing.
+pub const RESOLVED_CALL: &str = "resolved-call";
+
+/// The advice type that counts requests sent (bn-e3up).
+///
+/// It rides on a scope refusal or failure of a command that sends: its
+/// message is the number of requests the call wrote to the wire before it
+/// stopped, counted by the engine (the job's own account, or none written
+/// at all when the refusal came before the first send). `0`
+/// proves nothing was sent, so the call may run again; a command that does
+/// not say is never assumed to have sent none.
+pub const REQUESTS_SENT: &str = "requests-sent";
 
 /// bn-1ocx: what a command adds to its confirmation (`Handler::confirm_detail`).
 type DetailFn<C> = fn(&C, &Parsed) -> Option<String>;
@@ -359,6 +379,23 @@ impl<C: Sync + 'static> Registry<C> {
         let sent = request;
         let request = rewritten.as_ref().unwrap_or(request);
         let mut result = self.invoke_prepared(ctx, request, items).await;
+        // bn-e3up: a confirmation names the call it asks about, selectors
+        // resolved, when they were any.
+        result = match result {
+            Err(e) if e.reason() == reason::CONFIRMATION_REQUIRED => {
+                let replaced = self
+                    .prepare
+                    .as_ref()
+                    .map_or_else(Vec::new, |hook| hook.replacements(sent, request));
+                Err(match serde_json::to_string(&replaced) {
+                    Ok(text) if !replaced.is_empty() => {
+                        e.with_advice(Advice::new(AdviceLevel::Info, RESOLVED_CALL, text))
+                    }
+                    _ => e,
+                })
+            }
+            other => other,
+        };
         if let Ok(envelope) = &mut result {
             envelope.advice.extend(advice);
             if rewritten.is_some()

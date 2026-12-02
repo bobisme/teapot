@@ -337,3 +337,87 @@ fn every_flow_argument_takes_every_selector() {
         failures.join("\n")
     );
 }
+
+/// bn-e3up: a confirmation names the flows its selectors resolved to, and
+/// nothing else of the call: request content that the command classifies
+/// for redaction is not echoed, in any output form.
+#[test]
+fn a_confirmation_names_the_flow_and_echoes_no_request_content() {
+    let world = World::start();
+    let marks = [
+        "MARK-BODY-1",
+        "MARK-HEADER-2",
+        "MARK-SET-3",
+        "MARK-REQUEST-4",
+    ];
+    let request = world.tmp.path().join("request.txt");
+    fs::write(
+        &request,
+        format!("GET / HTTP/1.1\r\nHost: x\r\nX-Note: {}\r\n\r\n", marks[3]),
+    )
+    .expect("request file");
+    let request = request.display().to_string();
+    let call = [
+        "flows",
+        "replay",
+        "@last",
+        "--macro",
+        "m",
+        "--step",
+        "1",
+        "--body",
+        marks[0],
+        "--header",
+        &format!("X-Secret: {}", marks[1]),
+        "--set",
+        &format!("json:a={}", marks[2]),
+        "--request",
+        &request,
+    ];
+    let run = |extra: &[&str]| {
+        let mut args = call.to_vec();
+        args.extend_from_slice(extra);
+        teapot_command(world.tmp.path(), &world.project, &args)
+            .output()
+            .expect("teapot runs")
+    };
+    for (form, extra) in [
+        ("json", &["--json"][..]),
+        ("text", &[][..]),
+        ("quiet", &["--quiet"][..]),
+    ] {
+        let out = run(extra);
+        // The confirmation's own fix line is the command line as typed
+        // (bn-3o32 records it redacted); what the selector advice adds must
+        // not carry any content of the call.
+        let all: String = format!("{}{}", stdout(&out), stderr(&out))
+            .lines()
+            .filter(|l| !l.contains("teapot flows replay") && !l.contains("\"fix\""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_ne!(code(&out), 0, "{form}: {all}");
+        for mark in marks {
+            assert!(!all.contains(mark), "{form}: {mark} echoed: {all}");
+        }
+    }
+    let out = run(&["--json"]);
+    let text = stderr(&out);
+    let error: Value = text
+        .lines()
+        .rev()
+        .find(|l| l.starts_with('{'))
+        .and_then(|l| serde_json::from_str(l).ok())
+        .unwrap_or_else(|| panic!("no JSON error: {text}"));
+    assert_eq!(error["error"]["reason"], "confirmation-required", "{error}");
+    let advice = error["advice"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["type"] == "resolved-call"))
+        .unwrap_or_else(|| panic!("a resolved-call advice: {error}"));
+    let replaced: Value =
+        serde_json::from_str(advice["message"].as_str().expect("text")).expect("JSON");
+    assert_eq!(
+        replaced,
+        serde_json::json!([{"arg": "flow", "typed": "@last", "id": 3}]),
+        "only the selector: {advice}"
+    );
+}

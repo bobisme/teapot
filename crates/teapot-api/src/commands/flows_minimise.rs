@@ -240,7 +240,7 @@ impl Command for FlowsMinimise {
     .columns(&["job", "state", "minimised", "summary"])
     .ascii_text()
     .args(&[
-        ArgHint::positional("flow").value_name("FLOW"),
+        ArgHint::positional("flow").flow().value_name("FLOW"),
         ArgHint::flag("keep").value_name("FILTER"),
         ArgHint::flag("max_requests").value_name("N"),
         ArgHint::flag("session").value_name("NAME|anon|none"),

@@ -593,7 +593,7 @@ impl Command for FuzzStart {
     .args(&[
         ArgHint::flag("ref").value_name("REF"),
         ArgHint::flag("run").value_name("RUN"),
-        ArgHint::positional("target")
+        ArgHint::positional("target").flow()
                 .redact(Redaction::Url).value_name("FLOW"),
         ArgHint::flag("at").value_name("SPEC"),
         ArgHint::flag("raw_file")

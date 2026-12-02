@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use teapot_api::commands::flows::FlowRow;
 use teapot_api::registry::{
-    ClientKind, CollectItems, CommandError, Confirmation, Envelope, ItemSink,
+    Advice, AdviceLevel, ClientKind, CollectItems, CommandError, Confirmation, Envelope, ItemSink,
+    REQUESTS_SENT,
 };
 use teapot_api::socket::client::{ClientConfig, Connection};
 use teapot_api::socket::dir::ProjectKey;
@@ -510,7 +511,8 @@ fn an_out_of_scope_edit_opens_the_scope_dialog_and_escape_leaves_it_paused() {
         "out-of-scope",
         "teapot sends its own requests, and requests it changed, only to hosts in scope; evil.test (the Host header) is out of scope, so the request was not forwarded.",
     )
-    .with_fix("teapot scope add evil.test")));
+    .with_fix("teapot scope add evil.test")
+    .with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, "0"))));
     sim.key(Key::char('i'));
     sim.key(key(KeyCode::Enter));
     edit_target(&mut sim, "http://evil.test/v1/orders");
@@ -559,7 +561,8 @@ fn an_out_of_scope_edit_opens_the_scope_dialog_and_escape_leaves_it_paused() {
         "out-of-scope",
         "evil.test is out of scope",
     )
-    .with_fix("teapot scope add evil.test")));
+    .with_fix("teapot scope add evil.test")
+    .with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, "0"))));
     sim.key(Key::ctrl('s'));
     assert_eq!(top(&sim), Some("scope"));
     sim.key(key(KeyCode::Enter));
@@ -574,6 +577,73 @@ fn an_out_of_scope_edit_opens_the_scope_dialog_and_escape_leaves_it_paused() {
     );
     assert_eq!(resumes[3].args["request"], resumes[2].args["request"]);
     assert_eq!(resumes[3].args.get("dry_run"), None);
+}
+
+/// bn-e3up: the yes of a scope dialog forwards only into the opening of the
+/// editor that asked. The editor is opened again (a new opening of the same
+/// hold) above the open dialog and closed; the answer then forwards nothing
+/// and says so.
+#[test]
+fn a_scope_dialogs_yes_forwards_nothing_into_another_opening_of_the_editor() {
+    let fake = Fake::new();
+    let (mut sim, _feed) = fake_app(&fake);
+    fake.resume_reply(Err(CommandError::refused(
+        "out-of-scope",
+        "evil.test is out of scope, so the request was not forwarded.",
+    )
+    .with_fix("teapot scope add evil.test")
+    .with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, "0"))));
+    sim.key(Key::char('i'));
+    sim.key(key(KeyCode::Enter));
+    edit_target(&mut sim, "http://evil.test/v1/orders");
+    sim.key(Key::ctrl('s'));
+    assert_eq!(top(&sim), Some("scope"));
+    let resumes = fake.calls("intercept.queue.resume").len();
+
+    // Another opening of the same hold, above the dialog; then closed.
+    sim.send(Msg::Action("intercept.edit"));
+    assert_eq!(top(&sim), Some("intercept-edit"));
+    sim.key(key(KeyCode::Esc));
+    assert_eq!(top(&sim), Some("scope"), "the first dialog again");
+
+    sim.key(key(KeyCode::Enter));
+    assert_eq!(fake.calls("scope.add").len(), 1, "the host is added");
+    assert_eq!(
+        fake.calls("intercept.queue.resume").len(),
+        resumes,
+        "nothing was forwarded into the other opening"
+    );
+}
+
+/// bn-e3up: a refusal that does not say nothing was sent (no count, or a
+/// nonzero one) only adds the host: the edit is never forwarded after it.
+#[test]
+fn a_refusal_without_a_zero_count_only_adds_the_host_in_the_intercept_editor() {
+    for sent in [None, Some("1")] {
+        let fake = Fake::new();
+        let (mut sim, _feed) = fake_app(&fake);
+        let mut error = CommandError::refused("out-of-scope", "evil.test is out of scope")
+            .with_fix("teapot scope add evil.test");
+        if let Some(n) = sent {
+            error = error.with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, n));
+        }
+        fake.resume_reply(Err(error));
+        sim.key(Key::char('i'));
+        sim.key(key(KeyCode::Enter));
+        edit_target(&mut sim, "http://evil.test/v1/orders");
+        sim.key(Key::ctrl('s'));
+        assert_eq!(top(&sim), Some("scope"), "{sent:?}");
+        let text = sim.screen(SMALL.0, SMALL.1).text();
+        assert!(text.contains("It is not sent again"), "{sent:?}: {text}");
+        let resumes = fake.calls("intercept.queue.resume").len();
+        sim.key(key(KeyCode::Enter));
+        assert_eq!(fake.calls("scope.add").len(), 1, "{sent:?}");
+        assert_eq!(
+            fake.calls("intercept.queue.resume").len(),
+            resumes,
+            "{sent:?}: nothing forwarded"
+        );
+    }
 }
 
 #[test]

@@ -468,7 +468,7 @@ impl Command for FlowsReplay {
         .sends()
         .destructive(Destructive::Confirm)
         .args(&[
-            ArgHint::positional("flow").value_name("FLOW"),
+            ArgHint::positional("flow").flow().value_name("FLOW"),
             ArgHint::flag("session").value_name("NAME|anon|none"),
             ArgHint::flag("macro").value_name("NAME"),
             ArgHint::flag("step").value_name("N"),

@@ -278,18 +278,23 @@ pub fn start(app: &mut App, call: Call) -> Cmd<Msg> {
         waits: waits.clone(),
     });
     let sent = call.clone();
+    let frozen = crate::overlays::scope::freeze(app, &call.command, &call.args);
     let spawned = thread::Builder::new()
         .name("teapot-tui-wait".to_owned())
         .spawn({
             let waits = waits.clone();
+            let frozen = frozen.clone();
             move || {
-                let result = client.call_cancellable(&sent, &cancel);
+                // bn-e3up: the frozen ids go out, not `@sel` read again.
+                let wire = crate::app::actions::with_args(&sent, frozen.as_ref());
+                let result = client.call_cancellable(&wire, &cancel);
                 let ended = cancel.is_cancelled().then(|| wait.ended.clone());
                 waits.finish(Finished {
                     id,
                     done: CommandDone {
                         action: RUN,
                         call: sent,
+                        frozen,
                         result,
                     },
                     ended,
@@ -302,6 +307,7 @@ pub fn start(app: &mut App, call: Call) -> Cmd<Msg> {
             done: CommandDone {
                 action: RUN,
                 call,
+                frozen,
                 result: Err(CommandError::system("thread-failed", e.to_string())),
             },
             ended: None,

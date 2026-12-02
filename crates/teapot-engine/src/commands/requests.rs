@@ -560,7 +560,8 @@ async fn send_recorded(
     let prepared = match Box::pin(client.prepare(cx, request)).await {
         Ok(prepared) => prepared,
         Err(e) => {
-            let error = CommandError::from(&e);
+            // bn-e3up: the count `prepare` proves (0 before any helper).
+            let error = e.command();
             return Err(match ledger {
                 Some(ledger) => ledger.refused(cx, error).await,
                 None => error,

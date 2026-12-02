@@ -562,6 +562,7 @@ async fn compare(
     let cx = Cx::current().ok_or_else(|| {
         CommandError::system(reason::INTERNAL, "authz compare has no runtime context")
     })?;
+    preflight(ctx, &planned)?;
     let job_spec = spec(ctx, &args, &planned);
     let Planned {
         candidates,
@@ -625,6 +626,33 @@ async fn compare(
             ),
         ))
         .next("teapot jobs list")))
+}
+
+/// bn-e3up: before the job starts, every destination it would send to is
+/// checked for the stop, window, scope and pass as a send is. A refusal ends
+/// the command at once, no job exists, and its `requests-sent` advice says 0.
+/// The job keeps its own handling of refusals that come later.
+fn preflight(ctx: &EngineCtx, planned: &Planned) -> Result<(), CommandError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for target in &planned.selection.targets {
+        let (Some(_), Some((message, destination))) = (&target.reference, &target.request) else {
+            continue;
+        };
+        let key = format!(
+            "{}://{}:{}",
+            destination.scheme.as_str(),
+            destination.host,
+            destination.port
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        let send = crate::replay::Send::replay(message.clone(), destination.clone(), None);
+        ctx.sessions
+            .preflight_send(&send)
+            .map_err(|refused| refused.command())?;
+    }
+    Ok(())
 }
 
 struct Completed {

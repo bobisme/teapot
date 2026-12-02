@@ -309,9 +309,9 @@ impl Command for FlowsRace {
     .args(&[
         ArgHint::flag("ref").value_name("REF"),
         ArgHint::flag("run").value_name("RUN"),
-        ArgHint::positional("flow").value_name("FLOW"),
+        ArgHint::positional("flow").flow().value_name("FLOW"),
         ArgHint::flag("times").value_name("N"),
-        ArgHint::flag("with")
+        ArgHint::flag("with").flow()
                 .redact(Redaction::Kept).value_name("FLOW"),
         ArgHint::flag("macro").value_name("NAME"),
         ArgHint::flag("step").value_name("N"),

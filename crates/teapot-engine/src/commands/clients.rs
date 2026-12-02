@@ -35,11 +35,11 @@ use asupersync::time::sleep;
 use serde_json::Value;
 use teapot_api::commands::clients::{
     Attached, ClientInfo, ClientsAttach, ClientsList, ClientsSelect, ClientsSelectArgs, Detached,
-    SEL, Selected, comma_flow_id_fields, sel_target, selector_values,
+    SEL, Selected, comma_flow_id_fields, sel_target, selector_args, selector_values,
 };
 use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, Envelope, Handler, Items, NoArgs, Prepare, Prepared, Reply,
-    Request, StreamHandler, reason,
+    Advice, AdviceLevel, CommandError, Envelope, Handler, Items, NoArgs, Prepare, Prepared,
+    Replacement, Reply, Request, SelectorKind, StreamHandler, reason,
 };
 use teapot_store::selector::Selector;
 use time::OffsetDateTime;
@@ -269,8 +269,20 @@ fn describe(clients: &[ClientInfo]) -> String {
 }
 
 /// The registry hook that resolves `@sel` (see the module docs).
-#[derive(Debug, Clone)]
-pub struct SelectionResolver(pub Arc<Clients>);
+#[derive(Clone)]
+pub struct SelectionResolver(pub Arc<Clients>, pub Option<BackResolver>);
+
+/// The flow id `@last` (1) or `@-n` names now; `None` when there is none.
+pub type BackResolver = Arc<dyn Fn(u32) -> Option<u64> + Send + Sync>;
+
+impl std::fmt::Debug for SelectionResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectionResolver")
+            .field("clients", &self.0)
+            .field("back", &self.1.is_some())
+            .finish()
+    }
+}
 
 fn mentions_sel(args: &Value, command: &str) -> bool {
     let mut args = args.clone();
@@ -320,6 +332,88 @@ fn resolve_selection(
     let resolved = clients.resolve(target)?;
     cache.insert(key, resolved.clone());
     Ok(resolved)
+}
+
+/// The selectors of `sent`, in the arguments `command` declares as flow
+/// selectors, that name a flow by what is current, with the flows they name:
+/// `prepared` (what [`Prepare::prepare`] made of the request) has `@sel`
+/// resolved already, and `back` resolves `@last` and `@-n` now. Nothing but
+/// the declared arguments is read, and only plain flow ids come out. `None`
+/// when a selector names no flow.
+fn replaced(
+    sent: &Request,
+    prepared: &Request,
+    back: Option<&BackResolver>,
+) -> Option<Vec<Replacement>> {
+    let declared = selector_args(&sent.command);
+    let (Value::Object(was), Value::Object(now)) = (&sent.args, &prepared.args) else {
+        return Some(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (arg, kind) in declared {
+        let (Some(was), Some(now)) = (was.get(arg), now.get(arg)) else {
+            continue;
+        };
+        let list = kind == SelectorKind::FlowList;
+        match (was, now) {
+            (Value::String(was), Value::String(now)) => {
+                push_replaced(&mut out, arg, None, was, now, list, back)?;
+            }
+            (Value::Array(was), Value::Array(now)) if was.len() == now.len() => {
+                for (item, (was, now)) in was.iter().zip(now).enumerate() {
+                    if let (Value::String(was), Value::String(now)) = (was, now) {
+                        push_replaced(&mut out, arg, Some(item), was, now, list, back)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+fn push_replaced(
+    out: &mut Vec<Replacement>,
+    arg: &str,
+    item: Option<usize>,
+    was: &str,
+    now: &str,
+    list: bool,
+    back: Option<&BackResolver>,
+) -> Option<()> {
+    let split = list && was.contains(',');
+    let typed: Vec<&str> = if split {
+        was.split(',').collect()
+    } else {
+        vec![was]
+    };
+    let current: Vec<&str> = if split {
+        now.split(',').collect()
+    } else {
+        vec![now]
+    };
+    if typed.len() != current.len() {
+        return Some(());
+    }
+    for (part, (typed, current)) in typed.iter().zip(&current).enumerate() {
+        let (typed, current) = (typed.trim(), current.trim());
+        let now = match typed.parse::<Selector>() {
+            Ok(Selector::Back(n)) => back.and_then(|b| b(n))?.to_string(),
+            _ => current.to_owned(),
+        };
+        if now == typed {
+            continue;
+        }
+        let id = now.parse::<u64>().ok().filter(|id| *id > 0)?;
+        out.push(Replacement {
+            arg: arg.to_owned(),
+            item,
+            part: split.then_some(part),
+            typed: typed.to_owned(),
+            id,
+        });
+    }
+    Some(())
 }
 
 impl Prepare for SelectionResolver {
@@ -382,6 +476,10 @@ impl Prepare for SelectionResolver {
             })
             .collect();
         Ok(Some(Prepared { args, advice }))
+    }
+
+    fn replacements(&self, sent: &Request, prepared: &Request) -> Vec<Replacement> {
+        replaced(sent, prepared, self.1.as_ref()).unwrap_or_default()
     }
 
     /// bn-3cbh: a result that names its one flow with `id` or `flow` and the
@@ -558,12 +656,93 @@ mod tests {
         assert_eq!(clients.list().len(), 0);
     }
 
+    /// bn-e3up: a confirmation names only the selectors of the arguments the
+    /// command declares, with the flows they name; request content and prose
+    /// that says `@last`, `@-1` or `@sel` is never in it.
+    #[test]
+    fn only_declared_selector_arguments_are_replaced() {
+        let back: BackResolver = Arc::new(|n| Some(40 + u64::from(n)));
+        let resolver = SelectionResolver(Arc::new(Clients::new()), Some(back));
+        let replaced = |command: &str, args: Value| {
+            let request = request_as(command, args);
+            resolver.replacements(&request, &request)
+        };
+        let secret = json!({
+            "flow": "@last",
+            "macro": "checkout",
+            "step": 1,
+            "body": "@last",
+            "header": ["X-Ref: @-1", "@-2"],
+            "set": ["json:a=@last", "@-1"],
+            "request": "@-3",
+            "session": "@last",
+        });
+        let got = replaced("flows.replay", secret);
+        assert_eq!(
+            got,
+            [Replacement {
+                arg: "flow".to_owned(),
+                item: None,
+                part: None,
+                typed: "@last".to_owned(),
+                id: 41,
+            }]
+        );
+        // A declared list is replaced part by part, with the index.
+        let got = replaced(
+            "flows.tag",
+            json!({"target": "3,@last, @-2", "tags": ["@last"]}),
+        );
+        let places: Vec<_> = got
+            .iter()
+            .map(|r| (r.arg.as_str(), r.part, r.typed.as_str(), r.id))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("target", Some(1), "@last", 41),
+                ("target", Some(2), "@-2", 42)
+            ]
+        );
+        // A repeated argument gives the item.
+        let got = replaced("flows.export", json!({"flows": ["1", "@last"]}));
+        assert_eq!((got[0].item, got[0].part, got[0].id), (Some(1), None, 41));
+        // A command that declares no selector gives nothing.
+        assert_eq!(replaced("notes.add", json!({"text": "@last"})), []);
+        // One that names no flow gives nothing at all.
+        let none: BackResolver = Arc::new(|_| None);
+        let resolver = SelectionResolver(Arc::new(Clients::new()), Some(none));
+        let request = request_as("flows.delete", json!({"target": "@last"}));
+        assert_eq!(resolver.replacements(&request, &request), []);
+    }
+
+    /// bn-e3up: `@sel` in content is not a selector either: `prepare` leaves
+    /// it, and resolves the one in the flow argument.
+    #[test]
+    fn at_sel_in_content_is_not_resolved() {
+        let clients = Arc::new(Clients::new());
+        let tui = clients.attach(at()).expect("attach");
+        clients.select(tui.id(), Some(7)).expect("select");
+        let resolver = SelectionResolver(Arc::clone(&clients), None);
+        let prepared = resolver
+            .prepare(&request_as(
+                "flows.replay",
+                json!({"flow": "@sel", "body": "@sel", "header": ["X: @sel"], "set": ["@sel"]}),
+            ))
+            .expect("prepared")
+            .expect("rewritten");
+        assert_eq!(prepared.args["flow"], "7");
+        assert_eq!(prepared.args["body"], "@sel");
+        assert_eq!(prepared.args["header"], json!(["X: @sel"]));
+        assert_eq!(prepared.args["set"], json!(["@sel"]));
+    }
+
     /// bn-3cbh: `flows show @sel` and `flows note @sel` say the selector in
     /// the result, as `@last` does; other commands and a selector the
     /// handler already set are left alone.
     #[test]
     fn the_result_names_the_selector_as_written() {
-        let resolver = SelectionResolver(Arc::new(Clients::new()));
+        let resolver = SelectionResolver(Arc::new(Clients::new()), None);
         let finish = |command: &str, flow: &str, value: Value| {
             let mut envelope = Envelope {
                 key: "flow".into(),
@@ -603,7 +782,7 @@ mod tests {
     #[test]
     fn one_client_resolves_several_need_a_name() {
         let clients = Arc::new(Clients::new());
-        let resolver = SelectionResolver(Arc::clone(&clients));
+        let resolver = SelectionResolver(Arc::clone(&clients), None);
         let none = resolver
             .prepare(&request(json!({"flow": "@sel"})))
             .expect_err("no client");
@@ -654,7 +833,7 @@ mod tests {
 
     #[test]
     fn arguments_without_a_selector_are_left_alone() {
-        let resolver = SelectionResolver(Arc::new(Clients::new()));
+        let resolver = SelectionResolver(Arc::new(Clients::new()), None);
         for args in [
             json!({"flow": "12"}),
             json!({"text": "about @sel", "flows": ["1,@sel"]}),
@@ -676,7 +855,7 @@ mod tests {
     #[test]
     fn mixed_id_lists_resolve_selection_once_and_keep_list_semantics() {
         let clients = Arc::new(Clients::new());
-        let resolver = SelectionResolver(Arc::clone(&clients));
+        let resolver = SelectionResolver(Arc::clone(&clients), None);
         let one = clients.attach(at()).expect("attach");
         clients.select(one.id(), Some(12)).expect("select");
 
@@ -730,7 +909,7 @@ mod tests {
         assert_eq!(empty_slots.args["from"], "3,,12");
 
         let no_selection = Arc::new(Clients::new());
-        let resolver = SelectionResolver(Arc::clone(&no_selection));
+        let resolver = SelectionResolver(Arc::clone(&no_selection), None);
         let err = resolver
             .prepare(&request_as(
                 "macros.create",

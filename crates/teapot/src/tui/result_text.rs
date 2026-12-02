@@ -180,18 +180,18 @@ mod tests {
 
     #[test]
     fn an_error_shows_the_cli_error_and_fix() {
-        let error = CommandError::usage("out-of-scope", "example.test is not in scope")
+        let error = CommandError::usage("window-closed", "example.test is outside the window")
             .with_fix("teapot scope add example.test");
         let cli = render("requests.send", &Err(error.clone()));
         assert_eq!(
             cli,
-            "Error: example.test is not in scope (out-of-scope)\nFix: teapot scope add example.test\n"
+            "Error: example.test is outside the window (window-closed)\nFix: teapot scope add example.test\n"
         );
         let mut sim = sim(Err(error));
         run_line(&mut sim, "requests send GET http://example.test/");
         let screen = sim.screen(80, 24).text();
         assert!(
-            screen.contains("Error: example.test is not in scope (out-of-scope)"),
+            screen.contains("Error: example.test is outside the window (window-closed)"),
             "{screen}"
         );
         assert!(

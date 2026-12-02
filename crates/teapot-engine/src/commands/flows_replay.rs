@@ -957,24 +957,30 @@ async fn send_through(
     times: u32,
 ) -> Result<SentParts, CommandError> {
     if times > 1 {
-        ctx.sessions
+        return ctx
+            .sessions
             .send_times(cx, request, times)
             .await
             .map(|sent| (sent.batch, sent.withheld, sent.csrf, sent.relogin))
-    } else {
-        ctx.sessions.send(cx, request).await.map(|sent| {
-            (
-                Batch {
-                    sent: vec![sent.replayed],
-                    ended_by: None,
-                },
-                sent.withheld,
-                sent.csrf,
-                sent.relogin,
-            )
-        })
+            .map_err(|e| CommandError::from(&e));
     }
-    .map_err(|e| CommandError::from(&e))
+    // bn-e3up: `send` in its two halves; a refusal of the first wrote
+    // nothing (its checks run before any helper request), and says so.
+    let prepared = Box::pin(ctx.sessions.prepare(cx, request))
+        .await
+        .map_err(|e| e.command())?;
+    let sent = Box::pin(ctx.sessions.send_prepared(cx, prepared))
+        .await
+        .map_err(|e| CommandError::from(&e))?;
+    Ok((
+        Batch {
+            sent: vec![sent.replayed],
+            ended_by: None,
+        },
+        sent.withheld,
+        sent.csrf,
+        sent.relogin,
+    ))
 }
 
 /// bn-k64x: the relogin line and its advice (`crate::sessions::sender`).

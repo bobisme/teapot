@@ -2886,6 +2886,7 @@ mod tests {
             command: "flows.replay".to_owned(),
             args,
             confirmation: Confirmation::None,
+            op: 0,
         };
         // Nothing to wait for: the call is made (and fails to connect).
         selection.set(Some(5));

@@ -40,6 +40,11 @@ pub enum Msg {
     Action(actions::ActionId),
     /// The person said yes to the question a destructive command asked.
     ActionConfirmed(actions::ActionId),
+    /// The person said yes to the confirm of [`App::confirm_then`] with this
+    /// number.
+    Confirmed(u64),
+    /// The person said no to it.
+    Declined(u64),
     /// A registry command an action sent has finished.
     CommandDone(Box<actions::CommandDone>),
     // bn-2c0y: what the `:` line, the palette and the result overlay hand over.
@@ -50,6 +55,24 @@ pub enum Msg {
 impl From<Event> for Msg {
     fn from(e: Event) -> Self {
         Self::Event(e)
+    }
+}
+
+type ConfirmRun = Box<dyn FnOnce(&mut App) -> Cmd<Msg> + Send>;
+
+/// The actions of the confirms that are open, by number.
+#[derive(Default)]
+struct ConfirmRuns {
+    last: u64,
+    runs: std::collections::BTreeMap<u64, ConfirmRun>,
+}
+
+impl std::fmt::Debug for ConfirmRuns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfirmRuns")
+            .field("last", &self.last)
+            .field("open", &self.runs.len())
+            .finish()
     }
 }
 
@@ -130,6 +153,8 @@ pub struct App {
     // bn-294t: the findings count for the header and the scan dialog.
     pub(crate) findings_count: crate::shell::findings_count::CountHandle,
     pub(crate) scan_dialog: crate::overlays::scan_dialog::ScanHandle,
+    /// What each open confirm runs on yes, by its number (bn-e3up).
+    confirms: ConfirmRuns,
     // M6 (notes/m6-layout.md): application state.
     // bn-2tug: Tour overlay and progress.
     pub(crate) tour: crate::overlays::tour::progress::TourHandle,
@@ -215,6 +240,7 @@ impl App {
             // bn-294t.
             findings_count: crate::shell::findings_count::CountHandle::default(),
             scan_dialog: crate::overlays::scan_dialog::ScanHandle::default(),
+            confirms: ConfirmRuns::default(),
             // M6 (notes/m6-layout.md): initial application state.
             // bn-2tug: Tour overlay and progress.
             tour: crate::overlays::tour::progress::TourHandle::default(),
@@ -406,6 +432,7 @@ impl App {
             self.shell.on_done(&actions::CommandDone {
                 action: crate::shell::STATUS_ACTION,
                 call: crate::shell::status_call(),
+                frozen: None,
                 result: Err(teapot_api::registry::CommandError::system(
                     "no-engine",
                     "no engine is connected",
@@ -441,6 +468,27 @@ impl App {
         false
     }
 
+    /// Asks a yes/no question and runs `run` on yes (bn-e3up). The question
+    /// and `run` are one unit: they are built together from the call they
+    /// are about, and each confirm has its own number, so an answer to one
+    /// never runs another's. No (Escape too) drops `run`.
+    pub fn confirm_then(
+        &mut self,
+        title: &str,
+        question: String,
+        labels: (&str, &str),
+        run: impl FnOnce(&mut Self) -> Cmd<Msg> + Send + 'static,
+    ) {
+        self.confirms.last += 1;
+        let op = self.confirms.last;
+        self.confirms.runs.insert(op, Box::new(run));
+        self.open(
+            Confirm::new(title, question, Msg::Confirmed(op))
+                .on_no(Msg::Declined(op))
+                .labels(labels.0, labels.1),
+        );
+    }
+
     /// Asks a yes/no question; `confirm`'s message is delivered to `update`
     /// on yes.
     pub fn confirm(&mut self, confirm: Confirm<Msg>) {
@@ -470,6 +518,7 @@ impl App {
             if self.shell.view() == crate::views::View::Sessions {
                 crate::views::sessions::footer_for_panel(self.sessions.panel(), &mut keys);
             }
+            crate::shell::scope_offer::footer(self, &mut keys);
             return keys;
         };
         let mut keys: Vec<_> = self
@@ -769,6 +818,15 @@ impl Model for App {
                     Some(read) => Cmd::Batch(vec![cmd, read]),
                     None => cmd,
                 }
+            }
+            // bn-e3up: the answer to a confirm that carries its own action.
+            Msg::Confirmed(op) => {
+                let run = self.confirms.runs.remove(&op);
+                run.map_or(Cmd::None, |run| run(self))
+            }
+            Msg::Declined(op) => {
+                self.confirms.runs.remove(&op);
+                Cmd::None
             }
             // bn-2c0y: the `:` line's requests.
             Msg::Line(request) => crate::overlays::command_line::on_request(self, request),

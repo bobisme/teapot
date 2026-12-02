@@ -435,6 +435,9 @@ struct Editor {
     sending: bool,
     /// A refused text waiting on the scope dialog.
     pending: Option<String>,
+    /// Which opening of the editor this is (bn-e3up): a scope dialog's yes
+    /// forwards only into the same hold of the same opening.
+    generation: u64,
     keys: Keys<ActionId>,
     footer: Vec<(String, &'static str)>,
 }
@@ -460,6 +463,8 @@ pub struct InterceptHandle(Rc<RefCell<State>>);
 
 #[derive(Debug, Default)]
 struct State {
+    /// The number of the last editor opened (bn-e3up).
+    generations: u64,
     status: Option<InterceptStatus>,
     queue: Vec<PausedRow>,
     rules: Vec<InterceptRuleRow>,
@@ -1692,7 +1697,10 @@ pub fn edit(app: &mut App) -> Cmd<Msg> {
     let hold = row.id;
     let inbox = {
         let mut s = app.intercept.borrow_mut();
+        s.generations += 1;
+        let generation = s.generations;
         s.editor = Some(Editor {
+            generation,
             hold,
             flow: row.flow,
             direction: Direction::of(&row),
@@ -1952,7 +1960,9 @@ fn take(s: &mut State, arrival: Arrival, follow: &mut Follow) {
                     if e.reason() == OutOfScope::CODE
                         && let Some(host) = fix_host(e.fix())
                     {
-                        editor.pending = text;
+                        // bn-e3up: forwarded again only when the engine
+                        // proves nothing was sent; otherwise add-only.
+                        editor.pending = text.filter(|_| scope::proves_nothing_sent(&e));
                         editor
                             .banner
                             .push((Role::Muted, format!("#{hold} is still paused.")));
@@ -2000,6 +2010,44 @@ fn rule_added(
     }
 }
 
+/// "Add <host> to scope and send?" for the refused text of the open editor
+/// (bn-e3up). The yes carries the held id, the opening's number and the text,
+/// taken now. When it runs it forwards only if that same hold of that same
+/// opening is still the open editor; otherwise it forwards nothing and says
+/// so.
+fn offer_forward(app: &mut App, host: &str) -> Result<(), teapot_core::scope::EntryError> {
+    let refused = {
+        let mut s = app.intercept.borrow_mut();
+        s.editor
+            .as_mut()
+            .and_then(|e| e.pending.take().map(|text| (e.hold, e.generation, text)))
+    };
+    let Some((hold, generation, text)) = refused else {
+        return scope::offer_add_only(app, host);
+    };
+    scope::offer_add_and_send_with(
+        app,
+        host,
+        Box::new(move |app| {
+            let same = {
+                let s = app.intercept.borrow();
+                s.editor
+                    .as_ref()
+                    .is_some_and(|e| e.hold == hold && e.generation == generation && !e.sending)
+            };
+            if same {
+                start_send(app, Some(text))
+            } else {
+                app.toast(
+                    Level::Info,
+                    &format!("#{hold} is no longer held in that editor: nothing was forwarded"),
+                );
+                Cmd::None
+            }
+        }),
+    )
+}
+
 /// [`REFRESH`]: takes in what the workers left (the queue, a decision, the
 /// paused message, a forward) and opens what it calls for.
 pub fn refresh(app: &mut App) -> Cmd<Msg> {
@@ -2033,7 +2081,7 @@ pub fn refresh(app: &mut App) -> Cmd<Msg> {
         app.close_overlay(EDIT);
     }
     if let Some(host) = follow.offer_scope
-        && let Err(e) = scope::offer_add_and_send(app, &host, Msg::Action(SEND_CONFIRMED))
+        && let Err(e) = offer_forward(app, &host)
     {
         let mut s = app.intercept.borrow_mut();
         if let Some(editor) = s.editor.as_mut() {

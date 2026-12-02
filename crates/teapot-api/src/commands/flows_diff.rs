@@ -135,8 +135,8 @@ impl Command for FlowsDiff {
              evidence from parsed/rebuilt alternate-transport responses.",
         )
         .args(&[
-            ArgHint::positional("a").value_name("A"),
-            ArgHint::positional("b").value_name("B"),
+            ArgHint::positional("a").flow().value_name("A"),
+            ArgHint::positional("b").flow().value_name("B"),
         ])
         .columns(DIFF_COLUMNS)
         .examples(&[

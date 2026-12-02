@@ -714,6 +714,8 @@ struct Session {
     sending: bool,
     /// A refused text waiting on the scope dialog.
     pending: Option<String>,
+    /// Which editor this is (bn-e3up).
+    id: u64,
     history: Vec<Sent>,
     /// The send whose response is shown.
     shown: Option<usize>,
@@ -764,6 +766,9 @@ thread_local! {
     /// The open editor, if any (the overlay holds the only strong handle,
     /// so closing it ends the session).
     static CURRENT: RefCell<Weak<RefCell<Session>>> = const { RefCell::new(Weak::new()) };
+    /// The number the next editor gets (bn-e3up): a scope dialog's yes is
+    /// bound to the editor that asked, by this number.
+    static NEXT_ID: Cell<u64> = const { Cell::new(1) };
 }
 
 fn current() -> Option<Rc<RefCell<Session>>> {
@@ -949,26 +954,8 @@ impl Session {
     fn start_send(&mut self, text: String) -> Cmd<Msg> {
         self.sending = true;
         self.banner = vec![(Role::Muted, "Sending…".to_owned())];
-        let client = self.client.clone();
-        let inbox = Arc::clone(&self.inbox);
-        let flow = self.flow;
-        let choice = self.chosen();
-        Cmd::task(move || {
-            let result = client
-                .call(&send_call_as(flow, &text, &choice))
-                .and_then(|envelope| {
-                    serde_json::from_value::<FlowReplayed>(envelope.value)
-                        .map(Box::new)
-                        .map_err(|e| {
-                            CommandError::system(
-                                "bad-reply",
-                                format!("flows.replay answered something else: {e}"),
-                            )
-                        })
-                });
-            lock(&inbox).push(Arrival::Sent { text, result });
-            Msg::Action(REFRESH)
-        })
+        let call = send_call_as(self.flow, &text, &self.chosen());
+        spawn_send(self.client.clone(), Arc::clone(&self.inbox), call, text)
     }
 
     /// Fetches the response of the send `flow`.
@@ -985,8 +972,8 @@ impl Session {
     }
 
     /// Takes in one arrival. Returns the follow-up command and, for a scope
-    /// refusal, the host to offer.
-    fn take(&mut self, arrival: Arrival) -> (Cmd<Msg>, Option<String>) {
+    /// refusal, the host to offer and whether the send may be repeated.
+    fn take(&mut self, arrival: Arrival) -> (Cmd<Msg>, Option<Offer>) {
         match arrival {
             Arrival::Loaded(Ok(detail)) => {
                 self.url = detail.url.clone().unwrap_or_default();
@@ -1033,7 +1020,7 @@ impl Session {
         &mut self,
         text: String,
         result: Result<Box<FlowReplayed>, CommandError>,
-    ) -> (Cmd<Msg>, Option<String>) {
+    ) -> (Cmd<Msg>, Option<Offer>) {
         match result {
             Ok(replayed) => {
                 let line = summary(&replayed);
@@ -1085,6 +1072,10 @@ impl Session {
                 let host = (e.reason() == OutOfScope::CODE)
                     .then(|| fix_host(e.fix()))
                     .flatten();
+                // bn-e3up: the send is repeated after the add only when the
+                // engine proves the call wrote nothing (`requests-sent` 0);
+                // a count above 0, or none, only adds the host.
+                let resend = scope::proves_nothing_sent(&e);
                 self.banner = vec![(
                     Role::Error,
                     format!(
@@ -1105,10 +1096,10 @@ impl Session {
                         self.banner.push((Role::Muted, format!("Next: {command}")));
                     }
                 }
-                if host.is_some() {
+                if host.is_some() && resend {
                     self.pending = Some(text);
                 }
-                (Cmd::None, host)
+                (Cmd::None, host.map(|host| Offer { host, resend }))
             }
         }
     }
@@ -1599,6 +1590,7 @@ pub fn open(app: &mut App) -> Cmd<Msg> {
         banner: Vec::new(),
         sending: false,
         pending: None,
+        id: NEXT_ID.with(|n| n.replace(n.get() + 1)),
         history: Vec::new(),
         shown: None,
         focus: Focus::Request,
@@ -1642,8 +1634,12 @@ pub fn refresh(app: &mut App) -> Cmd<Msg> {
             offer = offer.or(host);
         }
     }
-    if let Some(host) = offer
-        && let Err(e) = scope::offer_add_and_send(app, &host, Msg::Action(SEND_CONFIRMED))
+    if let Some(Offer { host, resend }) = offer
+        && let Err(e) = if resend {
+            offer_resend(app, &session, &host)
+        } else {
+            scope::offer_add_only(app, &host)
+        }
     {
         let mut s = session.borrow_mut();
         s.pending = None;
@@ -1651,6 +1647,76 @@ pub fn refresh(app: &mut App) -> Cmd<Msg> {
             .push((Role::Error, format!("{host} cannot be a scope entry: {e}")));
     }
     Cmd::Batch(cmds)
+}
+
+/// Sends `call` (the request `text`, as a replay) and leaves the answer in
+/// `inbox`.
+fn spawn_send(client: SharedClient, inbox: Inbox, call: Call, text: String) -> Cmd<Msg> {
+    Cmd::task(move || {
+        let result = client.call(&call).and_then(|envelope| {
+            serde_json::from_value::<FlowReplayed>(envelope.value)
+                .map(Box::new)
+                .map_err(|e| {
+                    CommandError::system(
+                        "bad-reply",
+                        format!("flows.replay answered something else: {e}"),
+                    )
+                })
+        });
+        lock(&inbox).push(Arrival::Sent { text, result });
+        Msg::Action(REFRESH)
+    })
+}
+
+/// A scope refusal's host and whether the send may be repeated after the
+/// add (bn-e3up).
+struct Offer {
+    host: String,
+    resend: bool,
+}
+
+/// "Add <host> to scope and send?" for the refused text of `session`
+/// (bn-e3up). The yes carries everything it will send, taken now: the call
+/// and the text, and the number of the editor that asked. It reads no editor
+/// state when it runs, so another editor, open by then, never sends or loses
+/// its own text to it.
+fn offer_resend(
+    app: &mut App,
+    session: &Rc<RefCell<Session>>,
+    host: &str,
+) -> Result<(), teapot_core::scope::EntryError> {
+    let (id, call, text, client, inbox) = {
+        let mut s = session.borrow_mut();
+        let Some(text) = s.pending.take() else {
+            return scope::offer_add_only(app, host);
+        };
+        let call = send_call_as(s.flow, &text, &s.chosen());
+        (s.id, call, text, s.client.clone(), Arc::clone(&s.inbox))
+    };
+    scope::offer_add_and_send_with(
+        app,
+        host,
+        Box::new(move |app| {
+            // The editor that asked, if it is still the open one: it shows
+            // the send. Another editor is left alone.
+            if let Some(open) = current()
+                && open.borrow().id == id
+            {
+                let mut s = open.borrow_mut();
+                if s.sending {
+                    return Cmd::None;
+                }
+                s.sending = true;
+                s.banner = vec![(Role::Muted, "Sending…".to_owned())];
+            } else {
+                app.toast(
+                    Level::Info,
+                    "The editor was closed: its request is sent as you confirmed",
+                );
+            }
+            spawn_send(client, inbox, call, text)
+        }),
+    )
 }
 
 /// `Ctrl+S`: sends the text in the editor.

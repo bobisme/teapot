@@ -52,6 +52,10 @@ pub struct Call {
     pub args: Value,
     /// The confirmation the person gave, if any.
     pub confirmation: Confirmation,
+    /// Which scope dialog's add this is (bn-e3up): 0 for any other call. The
+    /// engine never sees it; the reply carries the call back, so the dialog's
+    /// own continuation, and no other, runs.
+    pub op: u64,
 }
 
 impl Call {
@@ -62,6 +66,7 @@ impl Call {
             command: command.into(),
             args,
             confirmation: Confirmation::None,
+            op: 0,
         }
     }
 

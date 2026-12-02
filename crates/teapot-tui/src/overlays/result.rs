@@ -48,7 +48,7 @@ use crate::app::actions::CommandDone;
 use crate::app::{App, Msg};
 use crate::render_backend::grid::fit;
 use crate::render_backend::{
-    Confirm, Event, Handled, Key, KeyCode, Line, Modal, Rect, Role, Span, Style, Surface, Wrap,
+    Event, Handled, Key, KeyCode, Line, Modal, Rect, Role, Span, Style, Surface, Wrap,
 };
 
 /// The overlay's name.
@@ -115,9 +115,19 @@ pub(crate) fn on_done(app: &mut App, done: &CommandDone) -> bool {
         && error.reason() == reason::CONFIRMATION_REQUIRED
         && done.call.confirmation == Confirmation::None
     {
-        let again = Msg::Line(Request::Run(done.call.clone().confirmed()));
+        // bn-e3up: the yes confirms this very call, as the question named
+        // it (`confirmable`), never `@sel` or `@last` read again.
+        let confirmed = match crate::app::actions::confirmable(done, error) {
+            Ok(call) => call,
+            Err(why) => {
+                app.show_result(crate::render_backend::Role::Error, &why);
+                return true;
+            }
+        };
         let question = crate::app::actions::run_question(app, &done.call, error);
-        app.confirm(Confirm::new("Confirm", question, again).labels("Run", "Cancel"));
+        app.confirm_then("Confirm", question, ("Run", "Cancel"), move |app| {
+            crate::overlays::command_line::on_request(app, Request::Run(confirmed))
+        });
         return true;
     }
     let view = ResultView::of(done);

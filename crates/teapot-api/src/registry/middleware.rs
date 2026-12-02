@@ -72,6 +72,36 @@ pub trait Prepare: Send + Sync {
     fn finish(&self, request: &Request, envelope: &mut Envelope) {
         let _ = (request, envelope);
     }
+
+    /// bn-e3up: the flow selectors of `sent` that name another flow by the
+    /// time the call was accepted (`@sel` resolved by [`Self::prepare`],
+    /// `@last` and `@-n` as of now), and the ids they name. A confirmation
+    /// asks about these and the answer sends them. Only declared selector
+    /// arguments appear, and nothing else of the call. Empty when there are
+    /// none, or when one cannot be resolved. The default has none.
+    fn replacements(&self, sent: &Request, prepared: &Request) -> Vec<Replacement> {
+        let _ = (sent, prepared);
+        Vec::new()
+    }
+}
+
+/// One selector of a call and the flow it named when a confirmation was
+/// asked (bn-e3up): where it is, what was typed, the flow id. Carries no
+/// other part of the call.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Replacement {
+    /// The argument's name (declared as a flow selector).
+    pub arg: String,
+    /// The index in a repeated argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<usize>,
+    /// The index in a comma-separated list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<usize>,
+    /// The selector as typed (`@last`, `@-2`, `@sel`, `@sel:tui-2`).
+    pub typed: String,
+    /// The flow it named.
+    pub id: u64,
 }
 
 /// What a [`Prepare`] hook made of a request.

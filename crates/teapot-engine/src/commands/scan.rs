@@ -57,7 +57,7 @@ use teapot_api::commands::scan::{
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 use teapot_api::registry::url_for_record;
 use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
+    Advice, AdviceLevel, CommandError, Failure as _, Handler, REQUESTS_SENT, Reply, reason,
 };
 use teapot_core::filter::Filter;
 use teapot_core::findings::{FindingState, Severity};
@@ -349,7 +349,9 @@ fn macro_endpoint(
                 clip(&host)
             ),
         )
-        .with_fix(format!("teapot scope add {}", shell_word(&host))));
+        .with_fix(format!("teapot scope add {}", shell_word(&host)))
+        // bn-e3up: refused before the scan sent anything.
+        .with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, "0")));
     }
     let extraction = points::extract(&Parts::of(request, &planned.body), options);
     let input = FlowInput {
@@ -906,7 +908,9 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
                 clip(&host)
             ),
         )
-        .with_fix(format!("teapot scope add {}", shell_word(&host))));
+        .with_fix(format!("teapot scope add {}", shell_word(&host)))
+        // bn-e3up: refused before the scan sent anything.
+        .with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, "0")));
     }
     let shown = selection.shown;
     let passive = selection.passive;

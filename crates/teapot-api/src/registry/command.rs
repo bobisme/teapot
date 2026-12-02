@@ -531,6 +531,23 @@ pub struct ArgHint {
     /// reads or writes. Not part of `teapot schema`.
     #[serde(skip)]
     pub path: Option<PathForm>,
+    /// bn-e3up: set when the argument's grammar takes a flow selector (a flow
+    /// ID, `@last`, `@-n`, `@sel`); the one place that says so. Only such
+    /// arguments are ever rewritten as selectors (a client's `@sel`, a
+    /// confirmation's resolved call); any other string, whatever it holds,
+    /// is left as it was given. Default: not a selector. Not part of
+    /// `teapot schema`.
+    #[serde(skip)]
+    pub selector: Option<SelectorKind>,
+}
+
+/// What kind of flow selector an argument takes ([`ArgHint::selector`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectorKind {
+    /// One flow (or, for a repeated argument, one per value).
+    Flow,
+    /// A comma-separated list of flows (`3,@last,@-2`).
+    FlowList,
 }
 
 impl ArgHint {
@@ -547,6 +564,7 @@ impl ArgHint {
             also_flag: false,
             redact: None,
             path: None,
+            selector: None,
         }
     }
 
@@ -604,6 +622,20 @@ impl ArgHint {
     #[must_use]
     pub const fn path(mut self, form: PathForm) -> Self {
         self.path = Some(form);
+        self
+    }
+
+    /// bn-e3up: the argument takes a flow selector (see [`ArgHint::selector`]).
+    #[must_use]
+    pub const fn flow(mut self) -> Self {
+        self.selector = Some(SelectorKind::Flow);
+        self
+    }
+
+    /// bn-e3up: the argument takes a comma-separated list of flow selectors.
+    #[must_use]
+    pub const fn flow_list(mut self) -> Self {
+        self.selector = Some(SelectorKind::FlowList);
         self
     }
 

@@ -661,10 +661,10 @@ pub async fn check<R: Resolve + 'static, D: Dial>(
     // this future stays small for its callers (`clippy::large_futures`).
     let as_session = Box::pin(sender.prepare(cx, build(SessionRef::Named(planned.name.clone()))))
         .await
-        .map_err(|e| CommandError::from(&e))?;
+        .map_err(|e| CommandError::from(&e.error))?;
     let as_anon = Box::pin(sender.prepare(cx, build(SessionRef::Anon)))
         .await
-        .map_err(|e| CommandError::from(&e))?;
+        .map_err(|e| CommandError::from(&e.error))?;
     let session_sent = Box::pin(sender.send_prepared(cx, as_session)).await;
     let anon_sent = Box::pin(sender.send_prepared(cx, as_anon)).await;
     sender.committed().await;

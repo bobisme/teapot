@@ -559,7 +559,20 @@ pub fn engine_registry(engine: &EngineCtx) -> Result<Registry<EngineCtx>, Regist
             .with_pass(move || crate::policy_lock::pass_in_force(&gate)),
     );
     // bn-1nb: `@sel` is resolved once, when a command is accepted.
-    registry.set_prepare(clients::SelectionResolver(Arc::clone(&engine.clients)));
+    let project = engine.project.clone();
+    let back: clients::BackResolver = Arc::new(move |n| {
+        let reader = teapot_store::query::FlowReader::open(&project).ok()?;
+        teapot_store::selector::resolve(
+            reader.connection(),
+            teapot_store::selector::Selector::Back(n),
+        )
+        .ok()
+        .map(|id| id.0)
+    });
+    registry.set_prepare(clients::SelectionResolver(
+        Arc::clone(&engine.clients),
+        Some(back),
+    ));
     // bn-6keo: the scripts' commands (`t.command`), beside the static ones.
     registry.set_dynamic(crate::lua::commands::Layer);
     // bn-125r: what a script may not call through `t.cmd` (audited refusals).

@@ -29,11 +29,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 use teapot_api::commands::scope::ScopeRow;
-use teapot_core::scope::{EntryError, HostPattern, ScopeEntry};
+use teapot_api::registry::CommandError;
+use teapot_core::scope::{EntryError, HostPattern, OutOfScope, ScopeEntry};
 
 use crate::app::actions::{self, CommandDone};
 use crate::app::client::Call;
 use crate::app::{App, Msg};
+use crate::overlays::request_editor::fix_host;
 use crate::render_backend::{
     Cmd, Event, Handled, Key, KeyCode, Line, Modal, MouseButton, MouseKind, Rect, Role, Span,
     Style, Surface, Wrap,
@@ -61,16 +63,36 @@ pub const ENTRY: &str = "scope.entry";
 pub const BUTTON: &str = "scope.button";
 
 /// What a confirmed dialog asks for.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum Pick {
-    /// Add `entry`, then deliver `then` if the add worked.
+    /// Add `entry`, then run `then` if the add worked.
     Add {
         entry: ScopeEntry,
-        then: Option<Msg>,
+        then: Option<Cont>,
     },
     /// Remove the entry of this row.
     Remove(ScopeRow),
 }
+
+/// What runs when a dialog's add has worked.
+pub(crate) enum Cont {
+    /// A message for the app (the editors' send).
+    Msg(Msg),
+    /// The refused action, once more (see [`offer_retry`]).
+    Retry(RetryFn),
+}
+
+impl std::fmt::Debug for Cont {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Msg(_) => "Cont::Msg",
+            Self::Retry(_) => "Cont::Retry",
+        })
+    }
+}
+
+/// What runs the refused action once more.
+pub type RetryFn = Box<dyn FnOnce(&mut App) -> Cmd<Msg> + Send>;
 
 #[derive(Debug, Default)]
 struct Shared {
@@ -78,8 +100,13 @@ struct Shared {
     rows: Vec<ScopeRow>,
     /// A confirmed change, until [`apply`] takes it.
     picked: Option<Pick>,
-    /// The message to deliver when the add in flight works.
-    then: Option<Msg>,
+    /// The last operation number given to an add.
+    last_op: u64,
+    /// What each add in flight runs when it works, by its operation number.
+    /// The `scope.add` call carries the number back in its reply, so two
+    /// dialogs never run each other's continuation (bn-e3up). A dialog that
+    /// is cancelled never put anything here.
+    conts: std::collections::BTreeMap<u64, Cont>,
 }
 
 /// What the app and the scope dialogs share: the scope as last listed and
@@ -166,7 +193,7 @@ pub struct AddDialog {
     prompt: String,
     choices: Vec<Choice>,
     selected: usize,
-    then: Option<Msg>,
+    then: Option<Cont>,
     /// Offers that cannot be accepted, each with the reason (bn-11e7).
     notes: Vec<String>,
 }
@@ -219,13 +246,13 @@ impl AddDialog {
         }
     }
 
-    fn confirm(&self) -> Handled<Msg> {
+    fn confirm(&mut self) -> Handled<Msg> {
         let Some(choice) = self.choices.get(self.selected) else {
             return Handled::Close;
         };
         self.handle.lock().picked = Some(Pick::Add {
             entry: choice.entry.clone(),
-            then: self.then.clone(),
+            then: self.then.take(),
         });
         Handled::CloseWith(Msg::Action(APPLY))
     }
@@ -397,6 +424,23 @@ pub fn add_selected(app: &mut App) -> Cmd<Msg> {
     crate::shell::scope_offer::refresh(app)
 }
 
+/// The entry a refusal's host names, only when it is that host exactly: no
+/// wildcard, subdomain mode, scheme, port or path (bn-e3up). The dialog adds
+/// this entry and nothing wider.
+fn exact_entry(host: &str) -> Result<ScopeEntry, EntryError> {
+    let entry = ScopeEntry::parse(&host_text(host))?;
+    if !matches!(entry.host(), HostPattern::Exact(_)) {
+        return Err(EntryError::Wildcard);
+    }
+    if entry.scheme().is_some() || entry.port().is_some() {
+        return Err(EntryError::PortInHost);
+    }
+    if entry.path().as_str() != "/*" {
+        return Err(EntryError::PathInUrl);
+    }
+    Ok(entry)
+}
+
 /// The refusal dialog "Add <host> to scope and send?".
 ///
 /// Confirming runs `scope add <host>` and then delivers `then` (the editor's
@@ -405,20 +449,155 @@ pub fn add_selected(app: &mut App) -> Cmd<Msg> {
 ///
 /// # Errors
 ///
-/// [`EntryError`] when `host` cannot be a scope entry; nothing is opened.
+/// [`EntryError`] when `host` is not one exact host (a wildcard, a port, a
+/// path, a bad name); nothing is opened.
 pub fn offer_add_and_send(app: &mut App, host: &str, then: Msg) -> Result<(), EntryError> {
-    let entry = ScopeEntry::parse(&host_text(host))?;
+    open_refusal(app, host, Some(Cont::Msg(then)))
+}
+
+/// [`offer_add_and_send`] for a send that holds everything it will do: `run`
+/// is called once when the add has worked, and reads no state of the UI that
+/// can have changed since the dialog opened (bn-e3up).
+///
+/// # Errors
+///
+/// As [`offer_add_and_send`].
+pub fn offer_add_and_send_with(app: &mut App, host: &str, run: RetryFn) -> Result<(), EntryError> {
+    open_refusal(app, host, Some(Cont::Retry(run)))
+}
+
+/// The dialog that only adds `host`: the refused call is not sent again.
+///
+/// # Errors
+///
+/// As [`offer_add_and_send`].
+pub fn offer_add_only(app: &mut App, host: &str) -> Result<(), EntryError> {
+    open_refusal(app, host, None)
+}
+
+fn open_refusal(app: &mut App, host: &str, then: Option<Cont>) -> Result<(), EntryError> {
+    let entry = exact_entry(host)?;
+    let (prompt, label) = if then.is_some() {
+        (format!("Add {host} to scope and send?"), "Add and send")
+    } else {
+        (
+            format!("Add {host} to scope? It is not sent again: do it again after."),
+            "Add",
+        )
+    };
     let dialog = AddDialog {
         handle: app.scope.clone(),
         title: "Not in scope".to_owned(),
-        prompt: format!("Add {host} to scope and send?"),
-        choices: vec![Choice::new("Add and send", entry)],
+        prompt,
+        choices: vec![Choice::new(label, entry)],
         selected: 0,
-        then: Some(then),
+        then,
         notes: Vec::new(),
     };
     app.open(dialog);
     Ok(())
+}
+
+/// A send the engine refused for scope: opens the dialog.
+///
+/// The dialog is the same "Add <host> to scope and send?" for every action.
+/// It opens when `error` is an out-of-scope refusal whose fix names one
+/// exact host. `retry` is what runs after the add worked (the action again,
+/// once); it belongs to this dialog alone, so Escape drops it and no other
+/// dialog runs it. With `None` the dialog only adds the host and says so.
+/// Returns false, and opens nothing, for any other refusal (a pass, a stop,
+/// a window, a narrower entry than a host), so the caller shows it as before.
+///
+/// What `retry` sends must be concrete: the ids a selector named when the
+/// call was first sent ([`freeze`]), never the selector read again. An
+/// action that is not safe to repeat blind makes `retry` ask again rather
+/// than send: the add comes first, the action's own confirmation after.
+pub fn offer_retry(app: &mut App, error: &CommandError, retry: Option<RetryFn>) -> bool {
+    if error.reason() != OutOfScope::CODE {
+        return false;
+    }
+    let Some(host) = fix_host(error.fix()) else {
+        return false;
+    };
+    open_refusal(app, &host, retry.map(Cont::Retry)).is_ok()
+}
+
+/// Whether a refusal proves the call sent no request, so the whole call may
+/// run again after the add (bn-e3up).
+///
+/// Only the engine knows: it counts every request the call wrote (source
+/// fetches, logins, steps) and says so in the `requests-sent` advice. `0`
+/// proves it; a larger count, an unreadable one, or no advice does not, for
+/// every command. Nothing is guessed from the command's name: the dialog
+/// then only adds the host.
+#[must_use]
+pub fn proves_nothing_sent(error: &CommandError) -> bool {
+    error
+        .advice()
+        .iter()
+        .find(|a| a.kind == teapot_api::registry::REQUESTS_SENT)
+        .is_some_and(|a| a.message.trim() == "0")
+}
+
+/// `args` of `command` with every flow selector replaced by the id it names
+/// now.
+///
+/// Only the arguments the command declares as flow selectors are looked at
+/// (`ArgHint::flow`); every other value, whatever it says, is kept as it
+/// is. `@sel` is the selected flow; `None` when a selector cannot be fixed
+/// (`@last`, `@-2`, `@sel:<client>`, or no selection). A declared list is
+/// frozen part by part.
+#[must_use]
+pub fn freeze(app: &App, command: &str, args: &Value) -> Option<Value> {
+    use teapot_api::commands::clients::selector_args;
+    let declared = selector_args(command);
+    let Value::Object(map) = args else {
+        return Some(args.clone());
+    };
+    let one = |part: &str| -> Option<String> {
+        let trimmed = part.trim();
+        if !trimmed.starts_with('@') || trimmed.contains(char::is_whitespace) {
+            return Some(part.to_owned());
+        }
+        if trimmed == "@sel" {
+            app.selected_flow().map(|id| id.to_string())
+        } else {
+            None
+        }
+    };
+    let text = |value: &str, list: bool| -> Option<String> {
+        if list && value.contains(',') {
+            value
+                .split(',')
+                .map(one)
+                .collect::<Option<Vec<_>>>()
+                .map(|parts| parts.join(","))
+        } else {
+            one(value)
+        }
+    };
+    let mut out = serde_json::Map::new();
+    for (name, value) in map {
+        let list = declared
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, kind)| *kind == teapot_api::registry::SelectorKind::FlowList);
+        let frozen = match (list, value) {
+            (Some(list), Value::String(s)) => Value::String(text(s, list)?),
+            (Some(list), Value::Array(items)) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(s) => text(s, list).map(Value::String),
+                        other => Some(other.clone()),
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            _ => value.clone(),
+        };
+        out.insert(name.clone(), frozen);
+    }
+    Some(Value::Object(out))
 }
 
 // ---- carrying out a change ---------------------------------------------------
@@ -452,8 +631,14 @@ pub fn apply(app: &mut App) -> Cmd<Msg> {
     match picked {
         None => Cmd::None,
         Some(Pick::Add { entry, then }) => {
-            app.scope.lock().then = then;
-            actions::run_call(app, ADDED, add_call(&entry))
+            let mut call = add_call(&entry);
+            if let Some(then) = then {
+                let mut s = app.scope.lock();
+                s.last_op += 1;
+                call.op = s.last_op;
+                s.conts.insert(call.op, then);
+            }
+            actions::run_call(app, ADDED, call)
         }
         Some(Pick::Remove(row)) => actions::run_call(app, REMOVED, remove_call(&row)),
     }
@@ -486,13 +671,20 @@ pub(crate) fn rows_of(value: &Value) -> Option<Vec<ScopeRow>> {
 pub(crate) fn on_done(app: &mut App, done: &CommandDone) -> Cmd<Msg> {
     match done.action {
         ADDED => {
-            let then = app.scope.lock().then.take();
+            // The continuation of this add, and no other (bn-e3up); a failed
+            // add drops it.
+            let then = app.scope.lock().conts.remove(&done.call.op);
             if done.result.is_err() {
                 return Cmd::None;
             }
+            let then = match then {
+                Some(Cont::Msg(msg)) => Cmd::Msg(msg),
+                Some(Cont::Retry(run)) => run(app),
+                None => Cmd::None,
+            };
             Cmd::Batch(vec![
                 actions::run_call(app, SYNC, list_call()),
-                then.map_or(Cmd::None, Cmd::Msg),
+                then,
                 // bn-11e7: scope is not empty any more: no offer, until a
                 // read says otherwise.
                 crate::shell::scope_offer::note_added(app),

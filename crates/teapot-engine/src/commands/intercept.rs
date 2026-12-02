@@ -42,7 +42,9 @@ use teapot_api::commands::intercept::{
     QueueDecision, QueueDrop, QueueList, QueueListArgs, QueueResume, QueueResumeArgs,
     QueueResumeReceipt, QueueShow, QueueTargetArgs, WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
 };
-use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, NoArgs, Reply, reason};
+use teapot_api::registry::{
+    Advice, AdviceLevel, CommandError, Handler, NoArgs, REQUESTS_SENT, Reply, reason,
+};
 use teapot_core::edit::json_path::LocateError;
 use teapot_core::edit::parse::{parse_body, parse_header, parse_request_text, parse_response_text};
 use teapot_core::edit::{
@@ -1114,6 +1116,7 @@ fn resume(
         } else {
             ctx.refused(*refusal)
         })
+        .with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, "0"))
         .with_advice(Advice::new(
             AdviceLevel::Info,
             "still-paused",

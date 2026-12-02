@@ -390,6 +390,95 @@ fn the_editor_footer_drops_whole_keys_and_keeps_send_session_and_close() {
     assert!(!footer.contains("Ctrl+n"), "{footer}");
 }
 
+fn sent_advice(count: &str) -> teapot_api::registry::Advice {
+    teapot_api::registry::Advice::new(
+        teapot_api::registry::AdviceLevel::Info,
+        teapot_api::registry::REQUESTS_SENT,
+        count,
+    )
+}
+
+fn scope_refusal(advice: Option<&str>) -> CommandError {
+    let error = CommandError::refused(
+        "out-of-scope",
+        "evil.test (the Host header) is out of scope, so the request was not sent.",
+    )
+    .with_fix("teapot scope add evil.test");
+    match advice {
+        Some(count) => error.with_advice(sent_advice(count)),
+        None => error,
+    }
+}
+
+/// bn-e3up: a refusal that says helper requests were written, or says
+/// nothing, only adds the host: the editor's send is not repeated.
+#[test]
+fn a_refusal_without_a_zero_count_only_adds_the_host_in_the_editor() {
+    for advice in [None, Some("1"), Some("3")] {
+        let fake = Fake::default();
+        let (mut sim, _feed) = fake_app(&fake);
+        fake.replay(Err(scope_refusal(advice)));
+        sim.key(Key::char('e'));
+        sim.key(ctrl('s'));
+        assert_eq!(top(&sim), Some("scope"), "{advice:?}");
+        let text = sim.screen(LARGE.0, LARGE.1).text();
+        assert!(
+            text.contains("Add evil.test to scope? It is not sent again"),
+            "{advice:?}: {text}"
+        );
+        assert!(!text.contains("and send?"), "{advice:?}: {text}");
+        sim.key(Key::new(KeyCode::Enter));
+        assert_eq!(fake.calls("scope.add").len(), 1, "{advice:?}");
+        assert_eq!(
+            fake.calls("flows.replay").len(),
+            1,
+            "{advice:?}: the send is not repeated"
+        );
+    }
+}
+
+/// bn-e3up: the yes of an editor's scope dialog sends what that editor
+/// asked about, whatever editor is open when it is answered. Editor A is
+/// refused (its dialog stays open), B opens above and is refused too, and is
+/// closed; the answer to A's dialog sends A's request, once, and never B's.
+#[test]
+fn a_scope_dialogs_yes_sends_the_request_of_the_editor_that_asked() {
+    let fake = Fake::default();
+    let (mut sim, feed) = fake_app(&fake);
+    fake.flow(2, detail(2, HEAD, ORDER, 200, r#"{"order":8}"#));
+    feed.commit(vec![row(1), row(2)]);
+    sim.event(&Event::Dirty);
+    sim.send(teapot_tui::app::Msg::Action("flows.up"));
+    assert_eq!(sim.model().selected_flow(), Some(1));
+
+    // A: flow 1, refused; its dialog is open.
+    fake.replay(Err(scope_refusal(Some("0"))));
+    sim.key(Key::char('e'));
+    sim.key(ctrl('s'));
+    assert_eq!(top(&sim), Some("scope"));
+    // B: flow 2 opens above it and is refused; its dialog is declined and
+    // the editor closed.
+    sim.send(teapot_tui::app::Msg::Action("flows.down"));
+    assert_eq!(sim.model().selected_flow(), Some(2));
+    sim.send(teapot_tui::app::Msg::Action("editor.open"));
+    fake.replay(Err(scope_refusal(Some("0"))));
+    sim.key(ctrl('s'));
+    assert_eq!(top(&sim), Some("scope"));
+    sim.key(Key::new(KeyCode::Esc));
+    assert_eq!(top(&sim), Some("editor"));
+    sim.key(Key::new(KeyCode::Esc));
+    assert_eq!(top(&sim), Some("scope"), "A's dialog again");
+    assert_eq!(fake.calls("flows.replay").len(), 2);
+
+    // The yes: A's request goes, with A's flow.
+    fake.replay(Ok(replayed(3, 200)));
+    sim.key(Key::new(KeyCode::Enter));
+    let replays = fake.calls("flows.replay");
+    assert_eq!(replays.len(), 3, "{replays:#?}");
+    assert_eq!(replays[2].args["flow"], "1", "{replays:#?}");
+    assert_eq!(replays[2].args["request"], replays[0].args["request"]);
+}
+
 #[test]
 fn an_out_of_scope_refusal_opens_the_scope_dialog_and_escape_sends_nothing() {
     let fake = Fake::default();
@@ -398,7 +487,8 @@ fn an_out_of_scope_refusal_opens_the_scope_dialog_and_escape_sends_nothing() {
         "out-of-scope",
         "teapot sends its own requests, and requests it changed, only to hosts in scope; evil.test (the Host header) is out of scope, so the request to http://shop.example.test:80 was not sent.",
     )
-    .with_fix("teapot scope add evil.test")));
+    .with_fix("teapot scope add evil.test")
+    .with_advice(sent_advice("0"))));
     sim.key(Key::char('e'));
     sim.key(ctrl('s'));
     assert_eq!(top(&sim), Some("scope"));

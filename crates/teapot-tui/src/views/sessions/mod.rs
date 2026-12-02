@@ -95,7 +95,7 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use teapot_api::commands::authz_compare::AuthzCompared;
 use teapot_api::commands::authz_matrix::{LegendEntry, MatrixCell, MatrixRow};
 use teapot_api::commands::macros::{MacroRow, StepView};
@@ -111,7 +111,7 @@ use crate::app::client::Call;
 use crate::app::{App, Msg};
 use crate::render_backend::grid::{Grid, GridPos};
 use crate::render_backend::hit::wheel_over_any;
-use crate::render_backend::{Cmd, Confirm, Key, KeyCode, Mouse, MouseButton, MouseKind, Role};
+use crate::render_backend::{Cmd, Key, KeyCode, Mouse, MouseButton, MouseKind, Role};
 use crate::shell::toasts::Level;
 use crate::views::View;
 
@@ -119,14 +119,8 @@ use crate::views::View;
 pub const SHOW: ActionId = "sessions-view.show";
 /// The action that takes in what a worker read or ran.
 pub const ARRIVED: ActionId = "sessions-view.arrived";
-/// The yes of the resume dialog.
-pub const RESUME_CONFIRMED: ActionId = "sessions-view.resume-confirmed";
 /// The compare dialog's Enter: count what the chosen sessions would send.
 pub const COMPARE_CHOSEN: ActionId = "sessions-view.compare-chosen";
-/// The yes of the compare confirm.
-pub const COMPARE_CONFIRMED: ActionId = "sessions-view.compare-confirmed";
-/// The yes of the macro run confirm.
-pub const MACRO_CONFIRMED: ActionId = "sessions-view.macro-confirmed";
 /// bn-29ty: the macro dialog's Enter: ask what a run as the chosen session sends.
 pub const MACRO_AS_CHOSEN: ActionId = "sessions-view.macro-as-chosen";
 
@@ -355,16 +349,6 @@ struct MacrosPart {
 /// What a confirm dialog asked about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
-    Resume(String),
-    Compare {
-        sessions: Vec<String>,
-        filter: Option<String>,
-        reference: Option<String>,
-    },
-    Macro {
-        name: String,
-        session: Option<String>,
-    },
     /// bn-29ty: the macro whose session the dialog is choosing.
     MacroPick(String),
 }
@@ -970,8 +954,24 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
     let Done {
         kind,
         command,
+        call,
         result,
     } = done;
+    // bn-e3up: a send refused for scope asks "Add <host> to scope and
+    // send?"; yes asks again from the start (`retry_asking`), so the
+    // confirmation the command wants comes back before anything is sent. The
+    // refusal shows below as before.
+    if let Err(e) = &result {
+        let retry = crate::overlays::scope::freeze(app, &call.command, &call.args)
+            .filter(|_| crate::overlays::scope::proves_nothing_sent(e))
+            .map(|args| {
+                let (kind, again) = retry_asking(&kind, Call::new(call.command, args));
+                let run: crate::overlays::scope::RetryFn =
+                    Box::new(move |app| send(app, kind, command, again));
+                run
+            });
+        crate::overlays::scope::offer_retry(app, e, retry);
+    }
     match (kind, result) {
         (DoneKind::MacroAsk { name, session }, Err(e))
             if e.reason() == reason::CONFIRMATION_REQUIRED =>
@@ -1047,6 +1047,46 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
             app.show_result(Role::Success, &line);
             read_macros(app)
         }
+    }
+}
+
+/// What a refused call is sent as again: the state that asks, with the
+/// original arguments and no yes, so a run the person confirmed is confirmed
+/// again once the host is in scope (bn-e3up).
+fn retry_asking(kind: &DoneKind, call: Call) -> (DoneKind, Call) {
+    let text = |key: &str| call.args[key].as_str().map(str::to_owned);
+    match kind {
+        DoneKind::MacroRun(name) => (
+            DoneKind::MacroAsk {
+                name: name.clone(),
+                session: text("session"),
+            },
+            call,
+        ),
+        DoneKind::CompareRun => {
+            let filter = call.args["filter"]
+                .as_array()
+                .and_then(|f| f.first())
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let sessions: Vec<String> = text("sessions")
+                .unwrap_or_default()
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let reference = text("reference");
+            let args = load::compare_args(filter.as_deref(), &sessions, reference.as_deref(), true);
+            (
+                DoneKind::CompareDry {
+                    sessions,
+                    filter,
+                    reference,
+                },
+                Call::new("authz.compare", args),
+            )
+        }
+        other => (other.clone(), call),
     }
 }
 
@@ -1490,21 +1530,17 @@ pub fn resume(app: &mut App) -> Cmd<Msg> {
         return Cmd::None;
     }
     let question = draw::resume_question(&item);
-    app.sessions.pending = Some(Pending::Resume(name));
-    app.confirm(
-        Confirm::new("Resume session", question, Msg::Action(RESUME_CONFIRMED))
-            .labels("Resume", "Cancel"),
+    // The prompt owns what its yes sends (bn-e3up).
+    app.confirm_then(
+        "Resume session",
+        question,
+        ("Resume", "Cancel"),
+        move |app| {
+            let call = Call::new("sessions.resume", json!({ "name": name })).confirmed();
+            send(app, DoneKind::Resume(name), "sessions.resume", call)
+        },
     );
     Cmd::None
-}
-
-/// The yes of the resume dialog.
-pub fn resume_confirmed(app: &mut App) -> Cmd<Msg> {
-    let Some(Pending::Resume(name)) = app.sessions.pending.take() else {
-        return Cmd::None;
-    };
-    let call = Call::new("sessions.resume", json!({ "name": name })).confirmed();
-    send(app, DoneKind::Resume(name), "sessions.resume", call)
 }
 
 /// `a`: the sessions dialog of `authz compare`.
@@ -1627,38 +1663,21 @@ fn ask_compare(
         Role::Muted,
         "authz compare: counted; nothing is sent before the yes",
     );
-    app.sessions.pending = Some(Pending::Compare {
-        sessions,
-        filter,
-        reference,
-    });
-    app.confirm(
-        Confirm::new(
-            "Compare as other sessions",
-            question,
-            Msg::Action(COMPARE_CONFIRMED),
-        )
-        .labels("Compare", "Cancel"),
+    app.confirm_then(
+        "Compare as other sessions",
+        question,
+        ("Compare", "Cancel"),
+        move |app| {
+            let args =
+                load::compare_args(filter.as_deref(), &sessions, reference.as_deref(), false);
+            send(
+                app,
+                DoneKind::CompareRun,
+                "authz.compare",
+                Call::new("authz.compare", args).confirmed(),
+            )
+        },
     );
-}
-
-/// The yes of the compare confirm: the comparison, as an engine job.
-pub fn compare_confirmed(app: &mut App) -> Cmd<Msg> {
-    let Some(Pending::Compare {
-        sessions,
-        filter,
-        reference,
-    }) = app.sessions.pending.take()
-    else {
-        return Cmd::None;
-    };
-    let args = load::compare_args(filter.as_deref(), &sessions, reference.as_deref(), false);
-    send(
-        app,
-        DoneKind::CompareRun,
-        "authz.compare",
-        Call::new("authz.compare", args).confirmed(),
-    )
 }
 
 fn compare_started(app: &mut App, run: &AuthzCompared) -> Cmd<Msg> {
@@ -1800,28 +1819,19 @@ fn ask_macro(app: &mut App, name: String, session: Option<String>, error: &Comma
         }
     };
     let question = draw::macro_question(&name, &as_session, &detail);
-    app.sessions.pending = Some(Pending::Macro { name, session });
-    app.confirm(
-        Confirm::new("Run macro", question, Msg::Action(MACRO_CONFIRMED)).labels("Run", "Cancel"),
-    );
-}
-
-/// The yes of the macro confirm: `macros run` with the person's yes.
-pub fn macro_confirmed(app: &mut App) -> Cmd<Msg> {
-    let Some(Pending::Macro { name, session }) = app.sessions.pending.take() else {
-        return Cmd::None;
-    };
-    let mut args = json!({ "name": name });
-    if let Some(s) = &session {
-        args["session"] = json!(s);
-    }
-    app.show_result(Role::Muted, &format!("macros run {name}: running…"));
-    send(
-        app,
-        DoneKind::MacroRun(name),
-        "macros.run",
-        Call::new("macros.run", args).confirmed(),
-    )
+    app.confirm_then("Run macro", question, ("Run", "Cancel"), move |app| {
+        let mut args = json!({ "name": name });
+        if let Some(s) = &session {
+            args["session"] = json!(s);
+        }
+        app.show_result(Role::Muted, &format!("macros run {name}: running…"));
+        send(
+            app,
+            DoneKind::MacroRun(name),
+            "macros.run",
+            Call::new("macros.run", args).confirmed(),
+        )
+    });
 }
 
 /// `s`: the surprising rows only, or every row.

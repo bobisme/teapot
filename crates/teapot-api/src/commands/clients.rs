@@ -32,7 +32,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example, NoArgs, Streaming};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use crate::registry::{ArgHint, Command, CommandSpec, Example, NoArgs, SelectorKind, Streaming};
 
 /// `clients attach`.
 pub const ATTACH: &str = "clients.attach";
@@ -72,55 +75,77 @@ pub fn sel_target(value: &str) -> Option<Option<&str>> {
         .map(Some)
 }
 
-/// The fields whose argument grammar is a comma-separated flow ID list.
+/// The arguments of `command` that take flow selectors, with their kind.
+///
+/// Those its declaration marks ([`ArgHint::flow`], [`ArgHint::flow_list`]).
+/// Nothing is guessed from a name or a value: an argument that is not marked
+/// takes no selector, whatever its text.
 #[must_use]
-pub fn comma_flow_id_fields(command: &str) -> &'static [&'static str] {
-    match command {
-        "flows.tag" | "flows.delete" => &["target"],
-        "macros.create" => &["from"],
-        "macros.check" => &["flows", "again"],
-        _ => &[],
-    }
+pub fn selector_args(command: &str) -> Vec<(&'static str, SelectorKind)> {
+    static TABLE: OnceLock<BTreeMap<&'static str, Vec<(&'static str, SelectorKind)>>> =
+        OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table = BTreeMap::new();
+        for describe in super::ALL {
+            let Ok(info) = describe() else { continue };
+            let marked: Vec<_> = info
+                .spec()
+                .args
+                .iter()
+                .filter_map(|a| a.selector.map(|kind| (a.name, kind)))
+                .collect();
+            if !marked.is_empty() {
+                table.insert(info.spec().name, marked);
+            }
+        }
+        table
+    });
+    table.get(command).cloned().unwrap_or_default()
 }
 
-/// Every string argument that can contain a selector: top-level strings and
-/// array entries, with comma-separated expansion only for commands whose
-/// schema defines a comma-separated flow ID list.
+/// The fields whose argument grammar is a comma-separated flow ID list.
+#[must_use]
+pub fn comma_flow_id_fields(command: &str) -> Vec<&'static str> {
+    selector_args(command)
+        .into_iter()
+        .filter(|(_, kind)| *kind == SelectorKind::FlowList)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Every string argument that can contain a selector.
+///
+/// The strings and string array entries of the arguments `command` declares as flow selectors, with
+/// comma-separated expansion only for those declared as lists. Every other
+/// argument is left out.
 pub fn selector_values<'a>(
     args: &'a mut Value,
     command: &str,
 ) -> impl Iterator<Item = &'a mut String> + 'a {
-    // These arguments are comma-separated flow ID lists. Keep list parsing
-    // scoped to fields whose command contract defines that grammar; arbitrary
-    // prose that happens to contain commas must not become selectors.
-    let list_fields = comma_flow_id_fields(command);
+    let declared = selector_args(command);
     let mut values = Vec::new();
     if let Value::Object(map) = args {
         for (name, value) in map {
-            let is_list = list_fields.contains(&name.as_str());
+            let Some(kind) = declared
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, kind)| *kind)
+            else {
+                continue;
+            };
+            let is_list = kind == SelectorKind::FlowList;
+            let takes = |s: &str| {
+                sel_target(s).is_some()
+                    || (is_list
+                        && s.contains(',')
+                        && s.split(',').any(|part| sel_target(part.trim()).is_some()))
+            };
             match value {
-                Value::String(s)
-                    if sel_target(s).is_some()
-                        || (is_list
-                            && s.contains(',')
-                            && s.split(',').any(|part| sel_target(part.trim()).is_some())) =>
-                {
-                    values.push(s);
-                }
+                Value::String(s) if takes(s) => values.push(s),
                 Value::Array(items) => {
-                    values.extend(items.iter_mut().filter_map(|item| {
-                        match item {
-                            Value::String(s)
-                                if sel_target(s).is_some()
-                                    || (is_list
-                                        && s.contains(',')
-                                        && s.split(',')
-                                            .any(|part| sel_target(part.trim()).is_some())) =>
-                            {
-                                Some(s)
-                            }
-                            _ => None,
-                        }
+                    values.extend(items.iter_mut().filter_map(|item| match item {
+                        Value::String(s) if takes(s) => Some(s),
+                        _ => None,
                     }));
                 }
                 _ => {}
@@ -355,23 +380,28 @@ mod tests {
 
     #[test]
     fn binding_names_the_client_once() {
+        // Only the declared selector argument (`flows`) is bound; a field of
+        // another name, whatever it says, is content.
         let mut args = json!({
             "flow": "@sel",
             "flows": ["1", "@sel", "@sel:tui-9"],
             "text": "about @sel",
             "n": 3,
         });
-        assert_eq!(bind_selection(&mut args, "flows.tag", "tui-1"), 2);
+        assert_eq!(bind_selection(&mut args, "flows.export", "tui-1"), 1);
         assert_eq!(
             args,
             json!({
-                "flow": "@sel:tui-1",
+                "flow": "@sel",
                 "flows": ["1", "@sel:tui-1", "@sel:tui-9"],
                 "text": "about @sel",
                 "n": 3,
             })
         );
-        assert_eq!(bind_selection(&mut args, "flows.show", "tui-1"), 0);
+        assert_eq!(bind_selection(&mut args, "flows.export", "tui-1"), 0);
+        let mut show = json!({"flow": "@sel"});
+        assert_eq!(bind_selection(&mut show, "flows.show", "tui-1"), 1);
+        assert_eq!(show, json!({"flow": "@sel:tui-1"}));
     }
 
     #[test]
@@ -387,6 +417,51 @@ mod tests {
                 "target": "12, @sel:tui-1, @sel:tui-9",
                 "text": "12, @sel",
             })
+        );
+    }
+
+    /// bn-e3up: the arguments that take flow selectors, by declaration. A
+    /// command that gains one shows here as a change to this table.
+    #[test]
+    fn the_selector_arguments_are_the_declared_ones() {
+        let mut found = Vec::new();
+        for describe in crate::commands::ALL {
+            let info = describe().expect("a valid declaration");
+            for arg in info.spec().args {
+                if let Some(kind) = arg.selector {
+                    found.push(format!("{}.{} {kind:?}", info.name(), arg.name));
+                }
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "flows.delete.target FlowList",
+                "flows.diff.a Flow",
+                "flows.diff.b Flow",
+                "flows.export.flows Flow",
+                "flows.minimise.flow Flow",
+                "flows.note.flow Flow",
+                "flows.race.flow Flow",
+                "flows.race.with Flow",
+                "flows.replay.flow Flow",
+                "flows.show.flow Flow",
+                "flows.tag.target FlowList",
+                "flows.ws.list.flow Flow",
+                "flows.ws.send.flow Flow",
+                "flows.ws.show.flow Flow",
+                "fuzz.start.target Flow",
+                "macros.check.again FlowList",
+                "macros.check.flows FlowList",
+                "macros.check.from FlowList",
+                "macros.create.from FlowList",
+                "scan.start.target Flow",
+                "sessions.capture.from Flow",
+            ]
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
         );
     }
 }

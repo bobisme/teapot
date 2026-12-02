@@ -38,6 +38,7 @@ mod quit;
 mod request_editor;
 mod scope;
 mod scope_offer;
+mod scope_refusal;
 mod scripts_view;
 // bn-oy72: the session offer.
 mod session_offer;

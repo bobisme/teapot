@@ -11,6 +11,19 @@ teapot guide limits
 teapot guide refused
 ```
 
+In the TUI, a send refused for scope asks "Add <host> to scope and send?".
+This holds for every action that sends: replay (`r`), the `:` line, the scan
+dialog, authz compare, macro runs, findings verify, the request editor and
+the intercept editor. Enter adds that exact host (never a wider pattern) and
+sends once more, but only when the refusal proves the call sent no request:
+the engine counts every request the call wrote (source fetches, logins,
+steps) and says `requests-sent: 0`. A refusal without that count, or with a
+larger one (a macro stopped at step 2), only adds the host: run it again by
+hand. The main request's scope check comes before any helper request. `authz compare` checks every request it would send before it starts a job: a refusal ends the command with `requests-sent: 0` and no job exists. Escape adds nothing. A refusal for a pass, a stop or a time
+window does not open the dialog. When scope is empty and a suggestion
+exists, the flow table shows only the suggested hosts (the filter bar says
+"suggestion"); `F` shows every flow again.
+
 See [enforcement limits](limits.md#engagement-enforcement-and-accounting).
 
 ## Pinned clients and pass-through

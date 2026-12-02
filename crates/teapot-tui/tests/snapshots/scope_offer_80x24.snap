@@ -19,6 +19,6 @@
                                                │
                                                │
  Scope is empty. Add https://app.example.com? S opens   X dismisses
-
+ ◇ suggestion: host:app.example.com or host:cdn.example.com             1 shown
                                                      3 hidden (noise) · n shows
- q quit  Ctrl+x stop  r replay  f filter  / search  : command  ? help  ↑↓ move
+ F unfilter  q quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

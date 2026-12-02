@@ -78,7 +78,7 @@ impl Command for FlowsTag {
     .mutating()
     .offline()
     .args(&[
-        ArgHint::positional("target")
+        ArgHint::positional("target").flow_list()
                 .redact(Redaction::Kept).value_name("FLOW|FILTER"),
         ArgHint::positional("tags").value_name("TAG"),
     ])
@@ -147,7 +147,7 @@ impl Command for FlowsNote {
         .mutating()
         .offline()
         .args(&[
-            ArgHint::positional("flow").value_name("FLOW"),
+            ArgHint::positional("flow").flow().value_name("FLOW"),
             ArgHint::positional("text").value_name("TEXT"),
         ])
         .examples(&[
@@ -228,7 +228,7 @@ impl Command for FlowsDelete {
     .mutating()
     .offline()
     .destructive(Destructive::Confirm)
-    .args(&[ArgHint::positional("target")
+    .args(&[ArgHint::positional("target").flow_list()
                 .redact(Redaction::Kept).value_name("FLOW|FILTER")])
     .examples(&[
         Example::new("See what would go", "teapot flows delete 412 --dry-run"),

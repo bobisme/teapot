@@ -139,6 +139,9 @@ struct State {
     /// Rows in the view store, as of the last look.
     shown: usize,
     open: bool,
+    /// The filter text the scope suggestion applied (bn-e3up); the bar marks
+    /// it while it is still the filter in force.
+    suggestion: Option<String>,
 }
 
 impl Default for State {
@@ -157,6 +160,7 @@ impl Default for State {
             fresh_values: BTreeSet::new(),
             shown: 0,
             open: false,
+            suggestion: None,
         }
     }
 }
@@ -168,6 +172,13 @@ impl State {
             .as_deref()
             .or_else(|| self.applied.as_ref().map(|a| a.text.as_str()))
             .unwrap_or("")
+    }
+
+    /// The text that is, or is about to be, in force.
+    fn in_force(&self) -> &str {
+        self.wanted
+            .as_deref()
+            .unwrap_or_else(|| self.current_text())
     }
 }
 
@@ -223,6 +234,26 @@ impl FilterBar {
             .applied
             .as_ref()
             .map_or(0, |a| a.generation)
+    }
+
+    /// The filter text in force, or about to be.
+    #[must_use]
+    pub fn in_force(&self) -> String {
+        self.state.borrow().in_force().to_owned()
+    }
+
+    /// Notes (or, with `None`, forgets) the filter text the scope suggestion
+    /// applied (bn-e3up). The bar's label says "suggestion" while it is still the
+    /// filter in force.
+    pub fn set_suggestion(&self, text: Option<String>) {
+        self.state.borrow_mut().suggestion = text;
+    }
+
+    /// Whether the filter in force is the scope suggestion's.
+    #[must_use]
+    pub fn suggestion_active(&self) -> bool {
+        let s = self.state.borrow();
+        s.suggestion.as_deref().is_some_and(|t| t == s.in_force())
     }
 
     /// Whether the bar is open.
@@ -291,7 +322,16 @@ impl FilterBar {
             return;
         }
         let right = counts_text(&state);
-        let label = Span::role(LABEL, Role::Muted);
+        // bn-e3up: the scope suggestion's filter says so in the label.
+        let suggested = state
+            .suggestion
+            .as_deref()
+            .is_some_and(|t| t == state.in_force());
+        let label = if suggested {
+            Span::role(" ◇ suggestion: ", Role::Accent)
+        } else {
+            Span::role(LABEL, Role::Muted)
+        };
         let shown = if text.is_empty() {
             Span::role("(every flow)", Role::Muted)
         } else {
@@ -433,11 +473,27 @@ pub fn rerun(app: &mut App) -> Cmd<Msg> {
 ///
 /// The parse error when `text` is not a filter; nothing changes then.
 pub fn apply(app: &mut App, text: &str) -> Result<Cmd<Msg>, ParseError> {
+    apply_with(app, text, true)
+}
+
+/// [`apply`] for a filter the app sets on its own (the scope suggestion's):
+/// it does not go into the bar's history.
+///
+/// # Errors
+///
+/// The parse error when `text` is not a filter; nothing changes then.
+pub fn apply_quiet(app: &mut App, text: &str) -> Result<Cmd<Msg>, ParseError> {
+    apply_with(app, text, false)
+}
+
+fn apply_with(app: &mut App, text: &str, history: bool) -> Result<Cmd<Msg>, ParseError> {
     Filter::parse(text)?;
     {
         let mut s = app.filter.state.borrow_mut();
         s.input.set_value(text);
-        s.input.push_history();
+        if history {
+            s.input.push_history();
+        }
         s.error = None;
         s.wanted = Some(text.to_owned());
     }

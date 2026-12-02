@@ -28,7 +28,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, Confirmation, Envelope, ItemSink, WILL_DO, reason,
+    Advice, AdviceLevel, CommandError, Confirmation, Envelope, ItemSink, REQUESTS_SENT, WILL_DO,
+    reason,
 };
 use teapot_tui::app::App;
 use teapot_tui::app::actions::ACTIONS;
@@ -1796,5 +1797,104 @@ fn the_footer_follows_the_active_panel_at_both_sizes() {
     }
     for key in ["surprising", "check", "resume", "compare"] {
         assert!(!large.contains(key), "{large}");
+    }
+}
+
+// ---- bn-e3up: a confirmed send refused for scope asks again -----------------------
+
+#[test]
+fn a_confirmed_macro_run_refused_for_scope_asks_again_after_the_host_is_added() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    key(&mut sim, KeyCode::BackTab);
+    sim.key(Key::char('j'));
+    key(&mut sim, KeyCode::Enter);
+    sim.key(Key::char('r'));
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(sim.model().overlays().top(), Some("confirm"));
+    fake.refuse(
+        "macros.run",
+        CommandError::usage("out-of-scope", "shop.test is out of scope")
+            .with_fix("teapot scope add shop.test")
+            .with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, "0")),
+    );
+    sim.key(Key::char('y'));
+    assert_eq!(sim.model().overlays().top(), Some("scope"));
+    fake.with(|e| {
+        e.refuse.remove("macros.run");
+    });
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(fake.calls("scope.add").len(), 1);
+    let runs = fake.calls("macros.run");
+    assert_eq!(runs.len(), 3, "ask, confirmed (refused), ask again");
+    assert_eq!(runs[2].confirmation, Confirmation::None);
+    assert_eq!(runs[2].args, runs[0].args);
+    assert_eq!(sim.model().overlays().top(), Some("confirm"));
+}
+
+#[test]
+fn a_confirmed_compare_refused_for_scope_asks_again_after_the_host_is_added() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = app(&fake);
+    sim.key(Key::char('4'));
+    sim.event(&Event::Tick);
+    to_matrix(&mut sim);
+    sim.key(Key::char('a'));
+    sim.key(Key::char(' '));
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(sim.model().overlays().top(), Some("confirm"));
+    fake.refuse(
+        "authz.compare",
+        CommandError::usage("out-of-scope", "shop.test is out of scope")
+            .with_fix("teapot scope add shop.test")
+            .with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, "0")),
+    );
+    sim.key(Key::char('y'));
+    assert_eq!(sim.model().overlays().top(), Some("scope"));
+    fake.with(|e| {
+        e.refuse.remove("authz.compare");
+    });
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(fake.calls("scope.add").len(), 1);
+    let runs = fake.calls("authz.compare");
+    assert_eq!(runs.len(), 3, "dry run, confirmed (refused), dry run again");
+    assert_eq!(runs[2].args["dry_run"], true);
+    assert_eq!(runs[2].args["sessions"], runs[0].args["sessions"]);
+    assert_eq!(runs[2].confirmation, Confirmation::None);
+    assert_eq!(sim.model().overlays().top(), Some("confirm"));
+}
+
+/// bn-e3up: a macro that stopped at a later step has sent the earlier ones;
+/// the dialog adds the host and never runs the macro again from step 1.
+#[test]
+fn a_macro_refused_after_it_sent_requests_only_adds_the_host() {
+    for sent in [Some("1"), Some("2"), Some("many"), None] {
+        let fake = Fake::default();
+        shop(&fake);
+        let (mut sim, _feed) = opened(&fake);
+        key(&mut sim, KeyCode::BackTab);
+        sim.key(Key::char('j'));
+        key(&mut sim, KeyCode::Enter);
+        sim.key(Key::char('r'));
+        key(&mut sim, KeyCode::Enter);
+        let mut error = CommandError::usage("out-of-scope", "shop.test is out of scope")
+            .with_fix("teapot scope add shop.test");
+        if let Some(n) = sent {
+            error = error.with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, n));
+        }
+        fake.refuse("macros.run", error);
+        sim.key(Key::char('y'));
+        assert_eq!(sim.model().overlays().top(), Some("scope"), "{sent:?}");
+        let text = sim.screen(SMALL.0, SMALL.1).text();
+        assert!(text.contains("It is not sent again"), "{sent:?}: {text}");
+        fake.with(|e| {
+            e.refuse.remove("macros.run");
+        });
+        key(&mut sim, KeyCode::Enter);
+        assert_eq!(fake.calls("scope.add").len(), 1, "{sent:?}");
+        assert_eq!(fake.calls("macros.run").len(), 2, "{sent:?}: not run again");
+        assert_eq!(sim.model().overlays().top(), None, "{sent:?}");
     }
 }

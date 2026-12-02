@@ -428,7 +428,7 @@ impl Command for MacrosCreate {
     .bool_words(&[("state_changing", "changes-state", "-")])
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
-        ArgHint::flag("from").value_name("ID|@-n|@sel,..."),
+        ArgHint::flag("from").flow_list().value_name("ID|@-n|@sel,..."),
         ArgHint::flag("session").value_name("NAME"),
     ])
     .examples(&[

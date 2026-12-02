@@ -1472,3 +1472,109 @@ fn a_redirect_off_origin_is_not_followed_and_a_secret_never_goes_to_another_orig
         }
     }
 }
+
+/// bn-e3up: a macro refused for scope at a later step has already sent the
+/// earlier steps. The refusal says how many requests it sent, so a client
+/// never runs the whole macro again by guess: step 1 reaches the peer once.
+#[test]
+fn a_macro_refused_for_scope_at_step_two_reports_the_requests_it_sent() {
+    let _counters = ORDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = World::new(&["http://TB", "http://other.example.test"]);
+    world.macro_file(
+        "twostep",
+        r#"format = 1
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "GET"
+url = "http://TB/app/api/catalog"
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://other.example.test/x"
+"#,
+    );
+    let before = state::counter("catalog_reads");
+    let (exit, value) = world.run_macro("twostep", "alice", &[]);
+    assert_eq!(exit, 4, "{value:#}");
+    assert_eq!(value["error"]["reason"], "out-of-scope", "{value:#}");
+    assert_eq!(
+        state::counter("catalog_reads"),
+        before + 1,
+        "step 1 reached the peer once"
+    );
+    let sent = value["advice"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["type"] == "requests-sent"))
+        .unwrap_or_else(|| panic!("a requests-sent advice: {value:#}"));
+    assert_eq!(sent["message"], "1", "{value:#}");
+}
+
+/// bn-e3up: refused at step 1, nothing was sent and the refusal says so.
+#[test]
+fn a_macro_refused_for_scope_at_step_one_reports_zero_requests() {
+    let world = World::new(&["http://TB", "http://other.example.test"]);
+    world.macro_file(
+        "firstout",
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://other.example.test/x"
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/hello"
+"#,
+    );
+    let (exit, value) = world.run_macro("firstout", "alice", &[]);
+    assert_eq!(exit, 4, "{value:#}");
+    assert_eq!(value["error"]["reason"], "out-of-scope", "{value:#}");
+    let sent = value["advice"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["type"] == "requests-sent"))
+        .unwrap_or_else(|| panic!("a requests-sent advice: {value:#}"));
+    assert_eq!(sent["message"], "0", "{value:#}");
+}
+
+/// bn-e3up: the number a refusal reports as `requests-sent`.
+fn requests_sent(value: &Value) -> String {
+    value["advice"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["type"] == "requests-sent"))
+        .unwrap_or_else(|| panic!("a requests-sent advice: {value:#}"))["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// bn-e3up: `requests send` and a one-flow replay refused for scope say 0:
+/// the client may offer add-and-send on that proof alone.
+#[test]
+fn a_single_send_refused_for_scope_reports_zero_requests() {
+    let world = World::new(&["http://TB", "http://other.example.test"]);
+    let (exit, value) = world.json(&[
+        "requests",
+        "send",
+        "GET",
+        "http://other.example.test/x",
+        "--session",
+        "alice",
+    ]);
+    assert_eq!(exit, 4, "{value:#}");
+    assert_eq!(value["error"]["reason"], "out-of-scope", "{value:#}");
+    assert_eq!(requests_sent(&value), "0", "{value:#}");
+}

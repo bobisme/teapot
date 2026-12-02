@@ -302,7 +302,7 @@ impl Command for SessionsCapture {
     .bool_words(&[("state_changing", "login", "-")])
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
-        ArgHint::flag("from").value_name("FLOW"),
+        ArgHint::flag("from").flow().value_name("FLOW"),
         ArgHint::flag("timeout").value_name("SECONDS"),
         ArgHint::flag("hide_field").value_name("FIELD"),
     ])

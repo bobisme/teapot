@@ -471,6 +471,9 @@ pub(super) struct Before {
     pub(super) note: Option<&'static str>,
     pub(super) reason: Option<&'static str>,
     pub(super) relogin: Option<&'static str>,
+    /// bn-e3up: requests the source fetches and relogins wrote (hops, login
+    /// steps): a lower bound, 0 when nothing was written.
+    pub(super) helper_writes: u32,
 }
 
 impl Before {
@@ -558,6 +561,10 @@ pub(crate) fn source_request(url: &Url, original: &Request, now: time::OffsetDat
 /// source fetch"): takes the session's turn when the request carries a
 /// token for a destination in the session's origins, and fetches the
 /// source page when a token has no fresh value.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one loop: turn, fetch, relogin outside it, look again; every exit counts its helper writes"
+)]
 pub(super) async fn before<R: Resolve + 'static, D: Dial>(
     sender: &SessionSend<R, D>,
     cx: &Cx,
@@ -576,11 +583,13 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
     let mut fetched = None;
     let mut reason = None;
     let mut relogin = None;
+    let mut writes: u32 = 0;
     loop {
         if turn_reentered(sessions, name, cx) {
             return Before {
                 note: Some(NOT_REFRESHED),
                 reason: Some(TURN_HELD),
+                helper_writes: writes,
                 ..Before::default()
             };
         }
@@ -589,6 +598,7 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
             return Before {
                 fetched,
                 relogin,
+                helper_writes: writes,
                 ..Before::default()
             };
         };
@@ -600,6 +610,7 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
                 _turn: turn,
                 fetched,
                 relogin,
+                helper_writes: writes,
                 ..Before::default()
             };
         }
@@ -612,6 +623,7 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
                 fetched,
                 note: Some(UNKNOWN_SOURCE),
                 relogin,
+                helper_writes: writes,
                 ..Before::default()
             };
         };
@@ -625,6 +637,7 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
                 let generation = sender.generation_now(Some(name));
                 let got = fetch(sender, cx, request, req, &source, admission).await;
                 fetched = got.flow.or(fetched);
+                writes = writes.saturating_add(got.writes);
                 if let Some(out) = got.logged_out {
                     reason = Some(SOURCE_LOGGED_OUT);
                     // bn-tte3: a sender with a deadline runs no login (its
@@ -638,6 +651,8 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
                         let handled =
                             relogin_outside(sender, cx, request, name, generation, &out).await;
                         relogin = Some(handled.action);
+                        writes = writes
+                            .saturating_add(u32::try_from(handled.flows.len()).unwrap_or(u32::MAX));
                         if handled.allows_retry() {
                             backed_off = false;
                         } else {
@@ -675,6 +690,7 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
             note: still.then_some(NOT_REFRESHED),
             reason: reason.filter(|_| still),
             relogin,
+            helper_writes: writes,
         };
     }
 }
@@ -881,6 +897,8 @@ struct Fetched {
     flow: Option<FlowId>,
     /// Its answer was logged out (the session's rule).
     logged_out: Option<LoggedOut>,
+    /// bn-e3up: requests it wrote (its hops).
+    writes: u32,
 }
 
 /// One `GET` of `source` as the original send's session, admitted in its
@@ -937,6 +955,7 @@ async fn fetch<R: Resolve + 'static, D: Dial>(
             Fetched {
                 flow: answer.replayed.hops.first().and_then(|h| h.flow),
                 logged_out: answer.logged_out,
+                writes: u32::try_from(answer.replayed.hops.len()).unwrap_or(u32::MAX),
             }
         }
         Err(error) => {

@@ -49,6 +49,8 @@ pub(super) enum DoneKind {
 pub(super) struct Done {
     pub kind: DoneKind,
     pub command: &'static str,
+    /// The call, kept so a scope refusal can send it again (bn-e3up).
+    pub call: Call,
     pub result: Result<Envelope, CommandError>,
 }
 
@@ -132,6 +134,7 @@ pub(super) fn run(
     Done {
         kind,
         command,
+        call: call.clone(),
         result: client.call(call),
     }
 }

@@ -93,7 +93,7 @@ use crate::app::actions::{ActionGroup, ActionId};
 use crate::app::client::Call;
 use crate::app::{App, Msg};
 use crate::render_backend::hit::wheel_over_any;
-use crate::render_backend::{Cmd, Confirm, Mouse, MouseButton, MouseKind, Role};
+use crate::render_backend::{Cmd, Mouse, MouseButton, MouseKind, Role};
 use crate::shell::toasts::Level;
 use crate::views::View;
 
@@ -107,8 +107,6 @@ pub const DISMISS_CHOSEN: ActionId = "findings-view.dismiss-chosen";
 pub const FIX_CHOSEN: ActionId = "findings-view.fix-chosen";
 /// The reason prompt's Enter for a reopen: `findings reopen` with the reason.
 pub const REOPEN_CHOSEN: ActionId = "findings-view.reopen-chosen";
-/// The yes of the verify confirm.
-pub const VERIFY_CONFIRMED: ActionId = "findings-view.verify-confirmed";
 
 /// The view's movement keys: one footer hint and one help row.
 pub const MOVE: ActionGroup = ActionGroup {
@@ -220,12 +218,6 @@ impl Section {
     }
 }
 
-/// What a confirm dialog asked about.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Pending {
-    Verify(i64),
-}
-
 /// The Findings view. See the module docs.
 #[derive(Debug)]
 pub struct FindingsView {
@@ -254,7 +246,6 @@ pub struct FindingsView {
     list_page: Cell<usize>,
     built: Cell<usize>,
     inbox: Arc<Mutex<Inbox>>,
-    pending: Option<Pending>,
     /// A flow Enter asked Flows to show, once its filter lands.
     pending_open: Option<u64>,
     wait: Duration,
@@ -284,7 +275,6 @@ impl Default for FindingsView {
             list_page: Cell::new(1),
             built: Cell::new(0),
             inbox: Arc::default(),
-            pending: None,
             pending_open: None,
             wait: Duration::ZERO,
             refresh: REFRESH,
@@ -820,8 +810,28 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
     let Done {
         kind,
         command,
+        call,
         result,
     } = done;
+    // bn-e3up: a send refused for scope asks "Add <host> to scope and
+    // send?"; yes asks again from the start (a confirmed verify becomes the
+    // asking one), so the confirmation comes back before anything is sent.
+    // The refusal shows below as before.
+    if let Err(e) = &result {
+        let retry = crate::overlays::scope::freeze(app, &call.command, &call.args)
+            .filter(|_| crate::overlays::scope::proves_nothing_sent(e))
+            .map(|args| {
+                let kind = match &kind {
+                    DoneKind::Verify(id) => DoneKind::VerifyAsk(*id),
+                    other => other.clone(),
+                };
+                let again = Call::new(call.command, args);
+                let run: crate::overlays::scope::RetryFn =
+                    Box::new(move |app| send(app, kind, command, again));
+                run
+            });
+        crate::overlays::scope::offer_retry(app, e, retry);
+    }
     match (kind, result) {
         (DoneKind::VerifyAsk(id), Err(e)) if e.reason() == reason::CONFIRMATION_REQUIRED => {
             ask_verify(app, id, &e);
@@ -1185,29 +1195,24 @@ fn ask_verify(app: &mut App, id: i64, error: &CommandError) {
         .find(|a| a.kind == WILL_DO)
         .map_or_else(|| error.message().to_owned(), |a| a.message.clone());
     let question = draw::verify_question(id, &detail);
-    app.findings.pending = Some(Pending::Verify(id));
-    app.confirm(
-        Confirm::new("Verify finding", question, Msg::Action(VERIFY_CONFIRMED))
-            .labels("Send it", "Cancel"),
+    // The prompt owns what its yes sends (bn-e3up).
+    app.confirm_then(
+        "Verify finding",
+        question,
+        ("Send it", "Cancel"),
+        move |app| {
+            app.show_result(
+                Role::Muted,
+                &format!("findings repro {id} --verify: sending one request…"),
+            );
+            send(
+                app,
+                DoneKind::Verify(id),
+                "findings.repro",
+                Call::new("findings.repro", load::verify_args(id)).confirmed(),
+            )
+        },
     );
-}
-
-/// The yes of the verify confirm: `findings repro --verify` with the
-/// person's yes.
-pub fn verify_confirmed(app: &mut App) -> Cmd<Msg> {
-    let Some(Pending::Verify(id)) = app.findings.pending.take() else {
-        return Cmd::None;
-    };
-    app.show_result(
-        Role::Muted,
-        &format!("findings repro {id} --verify: sending one request…"),
-    );
-    send(
-        app,
-        DoneKind::Verify(id),
-        "findings.repro",
-        Call::new("findings.repro", load::verify_args(id)).confirmed(),
-    )
 }
 
 /// `x`: the `:` line with `findings export ` typed, so its format, filters

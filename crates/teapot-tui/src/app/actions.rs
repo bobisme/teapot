@@ -62,7 +62,7 @@ use teapot_api::registry::{CommandError, Confirmation, Envelope, WILL_DO, reason
 use super::client::Call;
 use super::{App, Msg};
 use crate::render_backend::keys::Dispatch;
-use crate::render_backend::{Cmd, Confirm, Event, Key};
+use crate::render_backend::{Cmd, Event, Key};
 
 /// An action's id: dotted lower case (`flows.replay`).
 pub type ActionId = &'static str;
@@ -685,6 +685,13 @@ pub const ACTIONS: &[ActionDef] = &[
     .hint("dismiss offer")
     .help("Dismiss the offer on the status row: scope (S opens it) or session (c saves it)"),
     ActionDef::ui(
+        crate::shell::scope_offer::UNDO,
+        crate::shell::scope_offer::undo_filter,
+    )
+    .keys(&[(FLOWS, "F")])
+    .hint("unfilter")
+    .help("Show every flow again after the scope suggestion filtered the table"),
+    ActionDef::ui(
         crate::shell::scope_offer::REFRESHED,
         crate::shell::scope_offer::refreshed,
     )
@@ -900,29 +907,11 @@ pub const ACTIONS: &[ActionDef] = &[
     .hint("sessions")
     .help("Take in what a Sessions view worker read or ran"),
     ActionDef::ui(
-        crate::views::sessions::RESUME_CONFIRMED,
-        crate::views::sessions::resume_confirmed,
-    )
-    .hint("resume")
-    .help("Resume the session the dialog asked about"),
-    ActionDef::ui(
         crate::views::sessions::COMPARE_CHOSEN,
         crate::views::sessions::compare_chosen,
     )
     .hint("compare")
     .help("Count what a comparison as the chosen sessions would send"),
-    ActionDef::ui(
-        crate::views::sessions::COMPARE_CONFIRMED,
-        crate::views::sessions::compare_confirmed,
-    )
-    .hint("compare")
-    .help("Start the comparison the dialog asked about"),
-    ActionDef::ui(
-        crate::views::sessions::MACRO_CONFIRMED,
-        crate::views::sessions::macro_confirmed,
-    )
-    .hint("run")
-    .help("Run the macro the dialog asked about"),
     // bn-29ty: the macro dialog's Enter.
     ActionDef::ui(
         crate::views::sessions::MACRO_AS_CHOSEN,
@@ -1095,12 +1084,6 @@ pub const ACTIONS: &[ActionDef] = &[
     )
     .hint("reopen")
     .help("Open the finding again with the reason the prompt took"),
-    ActionDef::ui(
-        crate::views::findings::VERIFY_CONFIRMED,
-        crate::views::findings::verify_confirmed,
-    )
-    .hint("verify")
-    .help("Send the verification the dialog asked about"),
     // bn-26xc: Leads view (show it, move, Enter to the `:` line, dismiss).
     ActionDef::ui(crate::views::leads::SHOW, crate::views::leads::show)
         .keys(&[
@@ -1357,12 +1340,6 @@ pub const ACTIONS: &[ActionDef] = &[
     .hint("scan")
     .help("Ask the engine for the scan the dialog describes (it asks for a yes first)"),
     ActionDef::ui(
-        crate::overlays::scan_dialog::START_CONFIRMED,
-        crate::overlays::scan_dialog::start_confirmed,
-    )
-    .hint("scan")
-    .help("Start the scan the confirm asked about"),
-    ActionDef::ui(
         crate::shell::findings_count::REFRESHED,
         crate::shell::findings_count::refreshed,
     )
@@ -1452,6 +1429,11 @@ pub struct CommandDone {
     pub action: ActionId,
     /// What was sent.
     pub call: Call,
+    /// The call's arguments with every selector (`@sel`) replaced by the id
+    /// it named when the call was sent; `None` when one cannot be frozen
+    /// (`@last`, `@-2`, or no selection). A scope refusal sends again only
+    /// these (bn-e3up), never a selector read again later.
+    pub frozen: Option<Value>,
     /// The registry's reply: the envelope the CLI would print, or the error
     /// with its exit code and `reason`.
     pub result: Result<Envelope, CommandError>,
@@ -1463,9 +1445,13 @@ pub(super) fn update(app: &mut App, msg: Msg) -> Cmd<Msg> {
         Msg::Action(id) => run(app, id, false),
         Msg::ActionConfirmed(id) => run(app, id, true),
         Msg::CommandDone(done) => on_done(app, *done),
-        Msg::Event(_) | Msg::Quit | Msg::QuitActive(_) | Msg::QuitChoice(_) | Msg::Line(_) => {
-            Cmd::None
-        }
+        Msg::Event(_)
+        | Msg::Quit
+        | Msg::QuitActive(_)
+        | Msg::QuitChoice(_)
+        | Msg::Confirmed(_)
+        | Msg::Declined(_)
+        | Msg::Line(_) => Cmd::None,
     }
 }
 
@@ -1534,6 +1520,7 @@ fn run(app: &mut App, id: ActionId, confirmed: bool) -> Cmd<Msg> {
 /// line and the palette as well as keys.
 #[must_use]
 pub fn run_call(app: &App, action: ActionId, call: Call) -> Cmd<Msg> {
+    let frozen = crate::overlays::scope::freeze(app, &call.command, &call.args);
     let Some(client) = app.client.clone() else {
         let result = Err(CommandError::system(
             "no-engine",
@@ -1543,17 +1530,127 @@ pub fn run_call(app: &App, action: ActionId, call: Call) -> Cmd<Msg> {
         return Cmd::Msg(Msg::CommandDone(Box::new(CommandDone {
             action,
             call,
+            frozen,
             result,
         })));
     };
+    // bn-e3up: what goes out is the frozen call, the ids its selectors named
+    // now, never `@sel` read again by the engine when the worker gets to it
+    // (the selection may have moved by then). The retry sends the same ids.
+    let wire = with_args(&call, frozen.as_ref());
     Cmd::task(move || {
-        let result = client.call(&call);
+        let result = client.call(&wire);
         Msg::CommandDone(Box::new(CommandDone {
             action,
             call,
+            frozen,
             result,
         }))
     })
+}
+
+/// bn-e3up: the call a confirmation's yes may send, or why there is none.
+///
+/// What goes out is this client's own call (its `@sel` frozen to the selected
+/// id), with the flows the engine said its selectors named when it asked
+/// (`resolved-call`: `@last`, `@-n` and `@sel:<client>` as of then) put in.
+/// An entry is taken only for an argument the command declares as a flow
+/// selector, at a place that holds the selector as typed, with a plain flow
+/// id; anything else is a refusal. A call that still holds a selector after
+/// that has no yes: it would name something that moves while the prompt is
+/// open.
+pub(crate) fn confirmable(done: &CommandDone, error: &CommandError) -> Result<Call, String> {
+    let moving = || {
+        let words = done.call.command.replace('.', " ");
+        format!(
+            "`{words}` names a moving selector (@last, @-n or another client's @sel), so it is not run from a prompt: give a flow id, as `{words} <id>`"
+        )
+    };
+    let mut args = done
+        .frozen
+        .clone()
+        .unwrap_or_else(|| done.call.args.clone());
+    let advice = error
+        .advice()
+        .iter()
+        .find(|a| a.kind == teapot_api::registry::RESOLVED_CALL);
+    if let Some(advice) = advice {
+        let replaced: Vec<teapot_api::registry::Replacement> =
+            serde_json::from_str(&advice.message).map_err(|_| moving())?;
+        let declared = teapot_api::commands::clients::selector_args(&done.call.command);
+        for r in &replaced {
+            if !declared.iter().any(|(name, _)| *name == r.arg) || r.id == 0 {
+                return Err(moving());
+            }
+            let slot = args.get_mut(&r.arg).ok_or_else(moving)?;
+            let text = match (slot, r.item) {
+                (Value::String(text), None) => text,
+                (Value::Array(items), Some(item)) => match items.get_mut(item) {
+                    Some(Value::String(text)) => text,
+                    _ => return Err(moving()),
+                },
+                _ => return Err(moving()),
+            };
+            *text = put(text, r.part, &r.typed, r.id).ok_or_else(moving)?;
+        }
+    }
+    if holds_selector(&done.call.command, &args) {
+        return Err(moving());
+    }
+    Ok(Call::new(done.call.command.clone(), args).confirmed())
+}
+
+/// `text` with the selector `typed` at `part` of its comma list (or all of
+/// it) replaced by flow `id`; `None` when it does not hold `typed` there.
+fn put(text: &str, part: Option<usize>, typed: &str, id: u64) -> Option<String> {
+    match part {
+        None => (text.trim() == typed).then(|| id.to_string()),
+        Some(at) => {
+            let mut parts: Vec<String> = text.split(',').map(str::to_owned).collect();
+            let found = parts.get_mut(at).filter(|p| p.trim() == typed)?;
+            *found = id.to_string();
+            Some(parts.join(","))
+        }
+    }
+}
+
+/// Whether an argument `command` declares as a flow selector holds one in
+/// `args` (`@sel`, `@last`, `@-2`, `@sel:tui-2`, alone or as a part of a
+/// comma list). Any other argument is content, whatever it says.
+fn holds_selector(command: &str, args: &Value) -> bool {
+    let declared = teapot_api::commands::clients::selector_args(command);
+    let is_selector = |part: &str| {
+        part == "@last"
+            || part == "@sel"
+            || part.starts_with("@sel:")
+            || part
+                .strip_prefix("@-")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let holds = |value: &Value| match value {
+        Value::String(text) => text.split(',').map(str::trim).any(is_selector),
+        Value::Array(items) => items.iter().any(|item| {
+            item.as_str()
+                .is_some_and(|text| text.split(',').map(str::trim).any(is_selector))
+        }),
+        _ => false,
+    };
+    args.as_object().is_some_and(|map| {
+        declared
+            .iter()
+            .any(|(name, _)| map.get(*name).is_some_and(holds))
+    })
+}
+
+/// `call` with `args` in place of its own, when there are any.
+pub(crate) fn with_args(call: &Call, args: Option<&Value>) -> Call {
+    args.map_or_else(
+        || call.clone(),
+        |args| Call {
+            args: args.clone(),
+            ..call.clone()
+        },
+    )
 }
 
 /// The question of the confirm dialog for `command` (bn-2e30): what will
@@ -1669,11 +1766,51 @@ fn on_done(app: &mut App, done: CommandDone) -> Cmd<Msg> {
     {
         let title = app.keymap.find(done.action).map_or("Confirm", |d| d.help);
         let question = run_question(app, &done.call, error);
-        app.confirm(
-            Confirm::new(title, question, Msg::ActionConfirmed(done.action))
-                .labels("Run", "Cancel"),
-        );
+        // bn-e3up: the yes confirms this very call, not the action rebuilt
+        // from the selection when the answer comes: the ids its selectors
+        // named when it was sent (`frozen`), so a selection that moved
+        // since never changes what is sent.
+        let confirmed = match confirmable(&done, error) {
+            Ok(call) => call,
+            Err(why) => {
+                app.show_result(crate::render_backend::Role::Error, &why);
+                return Cmd::None;
+            }
+        };
+        let action = done.action;
+        app.confirm_then(title, question, ("Run", "Cancel"), move |app| {
+            run_call(app, action, confirmed)
+        });
         return Cmd::None;
+    }
+    // bn-e3up: a send refused for scope (a replay, a macro run, the `:` line,
+    // the palette) asks "Add <host> to scope and send?"; yes sends the same
+    // call once more, with the ids its selectors named the first time and
+    // without the earlier confirmation, so a command that asked for a yes
+    // asks again. A call whose selector cannot be frozen only adds the host.
+    // The refusal itself shows as it always did.
+    if let Err(error) = &done.result {
+        let action = done.action;
+        let command = done.call.command.clone();
+        let retry = done
+            .frozen
+            .clone()
+            .filter(|_| crate::overlays::scope::proves_nothing_sent(error))
+            .map(|args| {
+                let call = Call::new(command, args);
+                let run: crate::overlays::scope::RetryFn = Box::new(move |app| {
+                    if action == crate::overlays::command_line::RUN {
+                        crate::overlays::command_line::on_request(
+                            app,
+                            crate::overlays::command_line::Request::Run(call),
+                        )
+                    } else {
+                        run_call(app, action, call)
+                    }
+                });
+                run
+            });
+        crate::overlays::scope::offer_retry(app, error, retry);
     }
     match &done.result {
         Ok(_) => tracing::info!("{}: done", done.call.command),

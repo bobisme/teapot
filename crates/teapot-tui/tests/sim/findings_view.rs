@@ -30,7 +30,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use teapot_api::commands::findings_repro::{FindingReproduced, ReproVerified};
 use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, Confirmation, Envelope, ItemSink, WILL_DO, reason,
+    Advice, AdviceLevel, CommandError, Confirmation, Envelope, ItemSink, REQUESTS_SENT, WILL_DO,
+    reason,
 };
 use teapot_tui::app::App;
 use teapot_tui::app::client::{Call, CommandClient, SharedClient};
@@ -1425,4 +1426,61 @@ fn a_click_selects_a_finding_and_tab_moves_the_keys_to_the_detail() {
     assert_eq!(sim.model().findings().focus(), Focus::Detail);
     key(&mut sim, KeyCode::BackTab);
     assert_eq!(sim.model().findings().focus(), Focus::List);
+}
+
+/// bn-e3up: a verify the person confirmed and the engine then refused for
+/// scope asks again after the add, instead of sending the confirmed call.
+#[test]
+fn a_confirmed_verify_refused_for_scope_asks_again_after_the_host_is_added() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    sim.key(Key::char('v'));
+    assert_eq!(sim.model().overlays().top(), Some("confirm"));
+    fake.refuse(
+        "findings.repro",
+        CommandError::usage("out-of-scope", "shop.test is out of scope")
+            .with_fix("teapot scope add shop.test")
+            .with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, "0")),
+    );
+    sim.key(Key::char('y'));
+    assert_eq!(sim.model().overlays().top(), Some("scope"));
+    fake.with(|e| {
+        e.refuse.remove("findings.repro");
+    });
+    key(&mut sim, KeyCode::Enter);
+    let adds = fake.calls("scope.add");
+    assert_eq!(adds.len(), 1);
+    assert_eq!(adds[0].args["target"], "shop.test");
+    let calls = fake.calls("findings.repro");
+    assert_eq!(calls.len(), 3, "the question, the refusal, the question");
+    assert_eq!(calls[2].confirmation, Confirmation::None);
+    assert_eq!(
+        sim.model().overlays().top(),
+        Some("confirm"),
+        "the confirmation is asked again"
+    );
+}
+
+/// bn-e3up: a refusal that does not say nothing was sent is never run again.
+#[test]
+fn a_verify_refused_for_scope_without_a_zero_count_only_adds_the_host() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    sim.key(Key::char('v'));
+    fake.refuse(
+        "findings.repro",
+        CommandError::usage("out-of-scope", "shop.test is out of scope")
+            .with_fix("teapot scope add shop.test"),
+    );
+    sim.key(Key::char('y'));
+    assert_eq!(sim.model().overlays().top(), Some("scope"));
+    fake.with(|e| {
+        e.refuse.remove("findings.repro");
+    });
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(fake.calls("scope.add").len(), 1);
+    assert_eq!(fake.calls("findings.repro").len(), 2, "nothing sent again");
+    assert_eq!(sim.model().overlays().top(), None);
 }

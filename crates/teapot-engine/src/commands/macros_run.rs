@@ -22,7 +22,7 @@ use teapot_api::commands::macros_run::{
 };
 use teapot_api::commands::sessions::SessionUsed;
 use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
+    Advice, AdviceLevel, CommandError, Failure as _, Handler, REQUESTS_SENT, Reply, reason,
 };
 use teapot_core::macros::Macro;
 use teapot_store::annotate::Connection;
@@ -387,6 +387,9 @@ async fn run(ctx: &EngineCtx, args: MacrosRunArgs) -> Result<Reply<MacroRun>, Co
     result.units_left = ctx.allocator.left();
     let stored = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
     if let Some(failure) = &outcome.failure {
+        // bn-e3up: everything the job wrote to the wire (source fetches,
+        // logins, challenge follow-ups and steps), from its own account.
+        let wire = job.counters().sent;
         let ended = job.fail(failure.reason(), failure.error.message(), stored);
         // bn-2tqj: `jobs list` shows the end once this answers.
         let row = ctx.jobs.end_written(&cx, ended.id).await;
@@ -400,6 +403,14 @@ async fn run(ctx: &EngineCtx, args: MacrosRunArgs) -> Result<Reply<MacroRun>, Co
                 "job {} ended {}{step}; {} of {} steps sent",
                 ended.id, ended.state, outcome.sent, last
             ),
+        ));
+        // bn-e3up: how many requests this call sent before it stopped, as a
+        // number, so a client can tell "refused before anything was sent"
+        // (safe to run again) from "stopped part way" (it is not).
+        error = error.with_advice(Advice::new(
+            AdviceLevel::Info,
+            REQUESTS_SENT,
+            wire.to_string(),
         ));
         if let Some(late) = row.advice(ended.id) {
             error = error.with_advice(late);

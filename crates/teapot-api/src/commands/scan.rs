@@ -825,7 +825,7 @@ impl Command for ScanStart {
     .args(&[
         ArgHint::flag("ref").value_name("REF"),
         ArgHint::flag("run").value_name("RUN"),
-        ArgHint::positional("target")
+        ArgHint::positional("target").flow()
                 .redact(Redaction::Url).value_name("FILTER|URL|FLOW"),
         ArgHint::flag("checks").value_name("IDS"),
         ArgHint::flag("profile").value_name("quick|standard|thorough"),

@@ -201,7 +201,7 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use serde::Serialize;
-use teapot_api::registry::{Advice, CommandError};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, REQUESTS_SENT};
 use teapot_core::flow::{Destination, FlowId, Request, Response};
 use teapot_core::session::{ANON, ORIGIN_REFUSAL, SessionName, SessionRef};
 
@@ -446,6 +446,68 @@ pub struct SessionBatch {
     /// logged in again (or paused) after the batch; nothing of it is sent
     /// again (`not_retried: times`).
     pub relogin: Option<teapot_api::commands::sessions::ReloginUsed>,
+}
+
+/// bn-e3up: where [`SessionSend::prepare`] refused a send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalStage {
+    /// By the checks that come first: nothing at all was sent.
+    PreHelper,
+    /// After a helper request (a CSRF source fetch) was written: the live
+    /// checks of the main request refused later, say because the scope
+    /// changed meanwhile. `sent` counts what the helper wrote (at least).
+    PostHelper {
+        /// Requests the helper wrote.
+        sent: u32,
+    },
+}
+
+/// The refusal of [`SessionSend::prepare`]: the error and how much was
+/// written before it (bn-e3up). Converts to the bare [`SessionSendError`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareRefused {
+    /// What refused.
+    pub error: SessionSendError,
+    /// Requests the helper wrote before it.
+    pub helper_writes: u32,
+}
+
+impl PrepareRefused {
+    const fn before_helpers(error: SessionSendError) -> Self {
+        Self {
+            error,
+            helper_writes: 0,
+        }
+    }
+
+    /// Where it refused.
+    #[must_use]
+    pub const fn stage(&self) -> RefusalStage {
+        if self.helper_writes == 0 {
+            RefusalStage::PreHelper
+        } else {
+            RefusalStage::PostHelper {
+                sent: self.helper_writes,
+            }
+        }
+    }
+
+    /// The command error, with the `requests-sent` advice: the count the
+    /// refusal proves (0 only before any helper request).
+    #[must_use]
+    pub fn command(&self) -> CommandError {
+        CommandError::from(&self.error).with_advice(Advice::new(
+            AdviceLevel::Info,
+            REQUESTS_SENT,
+            self.helper_writes.to_string(),
+        ))
+    }
+}
+
+impl From<PrepareRefused> for SessionSendError {
+    fn from(refused: PrepareRefused) -> Self {
+        refused.error
+    }
 }
 
 /// A send that cannot go: nothing was written and no unit was spent.
@@ -1133,7 +1195,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         &self,
         cx: &Cx,
         request: SessionRequest,
-    ) -> Result<PreparedSend, SessionSendError> {
+    ) -> Result<PreparedSend, PrepareRefused> {
         // bn-1143: the session's turn and the CSRF source fetch, when the
         // request carries a token (`csrf.rs`). A refusal below drops the
         // turn with the error.
@@ -1143,12 +1205,71 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         // bn-jo96: its stored error then does not say it was not sent again.
         let mut request = request;
         request.send.resend_if_unknown = again.as_ref().is_some_and(sender::Again::resends_unknown);
+        // bn-e3up: the checks on the main request first, so a refused
+        // request sends nothing, not even a CSRF source fetch.
+        self.precheck(&request)
+            .map_err(PrepareRefused::before_helpers)?;
         // Boxed: clippy large_futures (callers embed this future in theirs).
         let before = Box::pin(csrf::before(self, cx, &request)).await;
-        let mut prepared = Box::pin(self.prepare_plain(cx, request)).await?;
+        let helper_writes = before.helper_writes;
+        let mut prepared = Box::pin(self.prepare_plain(cx, request))
+            .await
+            .map_err(|error| PrepareRefused {
+                error,
+                helper_writes,
+            })?;
         prepared.csrf = before;
         prepared.again = again;
         Ok(prepared)
+    }
+
+    /// bn-e3up: the checks that refuse a send before anything is written,
+    /// run before the CSRF step so a refused main request sends no helper
+    /// request first: the session (unknown, paused, raw), then the stop,
+    /// the window, the scope and the pass. The session is not applied (that
+    /// would take a CSRF token, `csrf::apply`) and nothing is dialled,
+    /// written or spent: [`Self::prepare`] does the same checks again with
+    /// the session applied, and a send that passes is prepared as before.
+    fn precheck(&self, request: &SessionRequest) -> Result<(), SessionSendError> {
+        if let Some(session) = &request.session {
+            if matches!(request.send.message, Message::Raw(_)) {
+                return Err(SessionSendError::Raw);
+            }
+            match self.sessions.check(session) {
+                Ok(_) => {}
+                Err(registry::Refusal::Unknown) => {
+                    return Err(SessionSendError::Unknown(session.as_str().to_owned()));
+                }
+                Err(registry::Refusal::Paused { reason, evidence }) => {
+                    return Err(SessionSendError::Paused {
+                        name: session.as_str().to_owned(),
+                        reason,
+                        evidence,
+                    });
+                }
+            }
+        }
+        let mut send = request.send.clone();
+        send.session = None;
+        self.replay.checked(send)?;
+        Ok(())
+    }
+
+    /// bn-e3up: the stop, window, scope and pass checks of `send` as
+    /// [`Self::prepare`] makes them, with nothing dialled, written or spent:
+    /// a command that sends later, in a job, asks first so a refusal ends it
+    /// before the job starts. The refusal proves nothing was written.
+    ///
+    /// # Errors
+    ///
+    /// [`PrepareRefused`] with no helper writes.
+    pub fn preflight_send(&self, send: &Send) -> Result<(), PrepareRefused> {
+        let mut send = send.clone();
+        send.session = None;
+        match self.replay.checked(send) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(PrepareRefused::before_helpers(e.into())),
+        }
     }
 
     /// bn-ubh3: the checks of [`Self::prepare`] without the unit and
@@ -1336,6 +1457,8 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         // bn-k64x: the retry rules after the batch (no request is sent
         // again; the session is logged in again or paused).
         let again = self.again_for(&request);
+        // bn-e3up: refused checks first, before any source fetch.
+        self.precheck(&request)?;
         // bn-1143: one turn and at most one source fetch for the batch.
         // Boxed: clippy large_futures (callers embed this future in theirs).
         let before = Box::pin(csrf::before(self, cx, &request)).await;

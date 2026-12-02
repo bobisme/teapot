@@ -106,7 +106,12 @@ fn a_command_that_asks_for_a_yes_is_asked_again_with_a_confirm_dialog() {
     client.reply(Err(CommandError::usage(
         reason::CONFIRMATION_REQUIRED,
         "this deletes flows",
-    )));
+    )
+    .with_advice(teapot_api::registry::Advice::new(
+        teapot_api::registry::AdviceLevel::Info,
+        teapot_api::registry::RESOLVED_CALL,
+        r#"[{"arg":"flow","typed":"@sel","id":7}]"#,
+    ))));
     let mut sim = app_with(&client);
     sim.key(Key::char('r'));
     assert_eq!(sim.model().overlays().depth(), 1, "the dialog is open");
@@ -115,7 +120,11 @@ fn a_command_that_asks_for_a_yes_is_asked_again_with_a_confirm_dialog() {
     let calls = client.calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].confirmation, Confirmation::None);
-    assert_eq!(calls[1], replay_call().confirmed());
+    // The yes sends what the question was asked about (the engine's resolved call).
+    assert_eq!(
+        calls[1],
+        Call::new("flows.replay", json!({"flow": "7"})).confirmed()
+    );
     assert!(
         sim.model_mut()
             .take_command()

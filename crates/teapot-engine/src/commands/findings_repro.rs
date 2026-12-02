@@ -721,7 +721,18 @@ async fn send_once(
         ..SendOptions::default()
     };
     let request = SessionRequest::new(outgoing, chosen.reference).with_options(options);
-    let sent = match Box::pin(ctx.sessions.send(&cx, request)).await {
+    // bn-e3up: `send` in its two halves, so a refusal of the first carries
+    // the proof of what was written before it (`requests-sent`).
+    let prepared = match Box::pin(ctx.sessions.prepare(&cx, request)).await {
+        Ok(prepared) => prepared,
+        Err(refused) => {
+            if let Some(why) = refused.error.blocked() {
+                return Ok(Err(blocked("challenge", why.describe())));
+            }
+            return Err(refused.command());
+        }
+    };
+    let sent = match Box::pin(ctx.sessions.send_prepared(&cx, prepared)).await {
         Ok(sent) => sent,
         Err(error) => {
             if let Some(why) = error.blocked() {

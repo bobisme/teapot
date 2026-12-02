@@ -26,8 +26,8 @@ use crate::app::client::Call;
 use crate::app::{App, Msg};
 use crate::render_backend::grid::fit;
 use crate::render_backend::{
-    Cmd, Confirm, Event, Handled, KeyCode, Line, Modal, MouseButton, MouseKind, Rect, Role, Span,
-    Style, Surface,
+    Cmd, Event, Handled, KeyCode, Line, Modal, MouseButton, MouseKind, Rect, Role, Span, Style,
+    Surface,
 };
 
 /// The dialog's name on the modal stack.
@@ -41,8 +41,6 @@ pub const ESTIMATE: &str = "scan.estimate";
 pub const ARRIVED: &str = "scan.arrived";
 /// Enter: ask the engine for the scan.
 pub const START: &str = "scan.start";
-/// The yes of the engine's confirmation.
-pub const START_CONFIRMED: &str = "scan.start-confirmed";
 
 /// The profiles, in the order `p` goes through them. The first is the
 /// project's own default (`[scan] profile`).
@@ -86,9 +84,7 @@ struct State {
     /// The estimates that arrived: `(generation, answer)`.
     arrived: Vec<(u64, Result<Value, String>)>,
     /// The scan the engine answered for (the call, the answer).
-    started: Vec<(Call, Result<Envelope, CommandError>)>,
-    /// The call a yes would send.
-    pending: Option<Call>,
+    started: Vec<Started>,
     problem: Option<String>,
 }
 
@@ -220,8 +216,8 @@ pub fn arrived(app: &mut App) -> Cmd<Msg> {
             });
         }
     }
-    for (call, result) in started {
-        on_started(app, call, result);
+    for started in started {
+        on_started(app, started);
     }
     Cmd::None
 }
@@ -229,19 +225,23 @@ pub fn arrived(app: &mut App) -> Cmd<Msg> {
 /// Enter, with an estimate shown: asks the engine for the scan, without the
 /// person's yes; the engine's confirmation is the question that follows.
 pub fn start(app: &mut App) -> Cmd<Msg> {
-    let call = Call::new("scan.start", app.scan_dialog.lock().args(false));
-    send(app, call)
-}
-
-/// The yes of the engine's confirmation: the same scan, confirmed.
-pub fn start_confirmed(app: &mut App) -> Cmd<Msg> {
-    let Some(call) = app.scan_dialog.lock().pending.take() else {
-        return Cmd::None;
+    let (args, what) = {
+        let s = app.scan_dialog.lock();
+        (s.args(false), s.what.clone())
     };
-    send(app, call.confirmed())
+    send(app, Call::new("scan.start", args), what)
 }
 
-fn send(app: &mut App, call: Call) -> Cmd<Msg> {
+/// A scan call and the answer to it, with the words that name its target
+/// (taken when the call was built, never from the dialog later: bn-e3up).
+#[derive(Debug)]
+struct Started {
+    call: Call,
+    what: String,
+    result: Result<Envelope, CommandError>,
+}
+
+fn send(app: &mut App, call: Call, what: String) -> Cmd<Msg> {
     let Some(client) = app.client.clone() else {
         app.show_result(
             Role::Error,
@@ -253,12 +253,13 @@ fn send(app: &mut App, call: Call) -> Cmd<Msg> {
     let handle = app.scan_dialog.clone();
     Cmd::task(move || {
         let result = client.call(&call);
-        handle.lock().started.push((call, result));
+        handle.lock().started.push(Started { call, what, result });
         Msg::Action(ARRIVED)
     })
 }
 
-fn on_started(app: &mut App, call: Call, result: Result<Envelope, CommandError>) {
+fn on_started(app: &mut App, started: Started) {
+    let Started { call, what, result } = started;
     match result {
         Ok(envelope) => {
             let job = report_of(envelope.value).ok().and_then(|r| r.job);
@@ -272,29 +273,43 @@ fn on_started(app: &mut App, call: Call, result: Result<Envelope, CommandError>)
             if error.reason() == reason::CONFIRMATION_REQUIRED
                 && call.confirmation == Confirmation::None =>
         {
-            let question = question(app, &call, &error);
-            app.scan_dialog.lock().pending = Some(call);
-            app.confirm(
-                Confirm::new("Start scan", question, Msg::Action(START_CONFIRMED))
-                    .labels("Scan", "Cancel"),
-            );
+            // This prompt holds its own call and its own words (bn-e3up): a
+            // scan dialog opened since, or another prompt, changes neither;
+            // No drops them, Yes sends this call once.
+            let question = question(&what, &call, &error);
+            let confirmed = call.confirmed();
+            app.confirm_then("Start scan", question, ("Scan", "Cancel"), move |app| {
+                send(app, confirmed, what)
+            });
         }
-        Err(error) => app.show_result(Role::Error, &format!("scan start: {}", refusal(&error))),
+        Err(error) => {
+            // bn-e3up: a scope refusal asks "Add <host> to scope and send?".
+            // The scan is sent again only when the engine says this call
+            // sent nothing (`requests-sent` 0; its pre-flight refusals do),
+            // then with the arguments this call named, not what the dialog
+            // holds by then, unconfirmed, so the engine's own question
+            // ("Scan ...? Active checks send payloads") comes back first.
+            // Otherwise the dialog only adds the host.
+            let retry = crate::overlays::scope::proves_nothing_sent(&error).then(|| {
+                let again = Call::new(call.command, call.args);
+                let run: crate::overlays::scope::RetryFn =
+                    Box::new(move |app| send(app, again, what));
+                run
+            });
+            crate::overlays::scope::offer_retry(app, &error, retry);
+            app.show_result(Role::Error, &format!("scan start: {}", refusal(&error)));
+        }
     }
 }
 
 /// What the person is asked: the engine's own words for what it will send,
 /// and for `--methods all` that requests which change state are repeated.
-fn question(app: &App, call: &Call, error: &CommandError) -> String {
-    let (what, all) = {
-        let s = app.scan_dialog.lock();
-        (s.what.clone(), s.all_methods)
-    };
+fn question(what: &str, call: &Call, error: &CommandError) -> String {
     let mut text = format!(
         "Scan {}? Active checks send payloads to the target.",
-        fit(&what, 80, None).trim_end()
+        fit(what, 80, None).trim_end()
     );
-    if call.args["methods"] == "all" || all {
+    if call.args["methods"] == "all" {
         text.push_str(
             " Methods: all. Requests that change state (POST, PUT, DELETE, ...) are repeated.",
         );

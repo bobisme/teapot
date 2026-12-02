@@ -219,11 +219,11 @@ impl Command for MacrosCheck {
     .ascii_text()
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
-        ArgHint::flag("flows").value_name("ID|@-n|@sel,..."),
-        ArgHint::flag("from").value_name("ID|@-n|@sel,..."),
+        ArgHint::flag("flows").flow_list().value_name("ID|@-n|@sel,..."),
+        ArgHint::flag("from").flow_list().value_name("ID|@-n|@sel,..."),
         ArgHint::flag("session").value_name("NAME"),
         ArgHint::flag("no_responses"),
-        ArgHint::flag("again").value_name("ID|@-n|@sel,..."),
+        ArgHint::flag("again").flow_list().value_name("ID|@-n|@sel,..."),
     ])
     .examples(&[
         Example::new(

@@ -812,7 +812,7 @@ impl Command for FlowsShow {
              `response_sent_head`) are shown when they differ too. Captured data is escaped in text output unless the \
              global --raw is given. Read-only; works with no engine running.",
         )
-        .args(&[ArgHint::positional("flow").value_name("FLOW")])
+        .args(&[ArgHint::positional("flow").flow().value_name("FLOW")])
         .columns(SHOW_COLUMNS)
         .examples(&[
             Example::new("One flow", "teapot flows show 412"),
@@ -1182,7 +1182,7 @@ impl Command for FlowsExport {
          teapot, also when the engine writes it.",
     )
     .args(&[
-        ArgHint::positional("flows").value_name("FLOW|FILTER"),
+        ArgHint::positional("flows").flow().value_name("FLOW|FILTER"),
         ArgHint::flag("output")
             .short('o')
             .value_name("FILE")

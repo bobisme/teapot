@@ -106,6 +106,10 @@ struct State {
     since_poll: Option<Duration>,
     every: Option<Duration>,
     inbox: Option<Arrival>,
+    /// The filter the suggestion put on the flow table (bn-e3up).
+    filtered: Option<String>,
+    /// The person undid that filter: it stays off while the offer shows.
+    filter_undone: bool,
 }
 
 /// What the offer knows. Cloning gives another handle to the same state.
@@ -247,7 +251,114 @@ pub fn refreshed(app: &mut App) -> Cmd<Msg> {
     }
     let hosts = app.offer.hosts();
     app.flows.set_suggested(hosts);
-    Cmd::None
+    sync_filter(app)
+}
+
+/// Most hosts one suggestion filter names.
+const FILTER_HOSTS: usize = 5;
+
+/// The filter text for the hosts the offer would add (`host:a or host:b`),
+/// or `None` when no offer shows.
+fn suggestion_filter(offer: &OfferHandle) -> Option<String> {
+    offer.current()?;
+    let hosts: Vec<String> = {
+        let s = offer.lock();
+        s.suggestions
+            .iter()
+            .filter(|x| x.add.is_some() && !s.dismissed.contains(&x.host))
+            .map(|x| x.host.to_ascii_lowercase())
+            .filter(|h| {
+                !h.is_empty()
+                    && h.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            })
+            .take(FILTER_HOSTS)
+            .collect()
+    };
+    if hosts.is_empty() {
+        return None;
+    }
+    let text = hosts
+        .iter()
+        .map(|h| format!("host:{h}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    teapot_core::filter::Filter::parse(&text).ok()?;
+    Some(text)
+}
+
+/// bn-e3up: while the offer shows, the flow table is filtered to the
+/// suggested hosts (plan 4: a suggestion colours and filters the view at
+/// once). Rules:
+///
+/// - Only an empty filter is replaced: a filter the person typed is never
+///   overwritten (the hosts stay coloured).
+/// - The filter lasts as long as the offer: an add or a dismissal ends the
+///   offer and takes the filter off, if it is still the one in force.
+/// - [`UNDO`] takes it off at once and keeps it off until the offer is gone
+///   (it is never put back behind the person's back).
+/// - The bar marks it ("◇ scope suggestion") and the footer shows the key.
+pub(crate) fn sync_filter(app: &mut App) -> Cmd<Msg> {
+    let wanted = suggestion_filter(&app.offer);
+    let (held, undone) = {
+        let mut s = app.offer.lock();
+        if wanted.is_none() {
+            s.filter_undone = false;
+        }
+        (s.filtered.clone(), s.filter_undone)
+    };
+    let in_force = app.filter.in_force();
+    match (wanted, held) {
+        (Some(text), held) if !undone => {
+            if held.as_deref() == Some(text.as_str()) && in_force == text {
+                return Cmd::None;
+            }
+            // Never over a filter the person set.
+            let ours = held.as_deref() == Some(in_force.as_str());
+            if !in_force.is_empty() && !ours {
+                return Cmd::None;
+            }
+            app.offer.lock().filtered = Some(text.clone());
+            app.filter.set_suggestion(Some(text.clone()));
+            crate::overlays::filter_bar::apply_quiet(app, &text).unwrap_or(Cmd::None)
+        }
+        (_, Some(text)) => {
+            // The offer is gone, or the person undid it: off, when still ours.
+            app.offer.lock().filtered = None;
+            app.filter.set_suggestion(None);
+            if in_force == text {
+                crate::overlays::filter_bar::apply_quiet(app, "").unwrap_or(Cmd::None)
+            } else {
+                Cmd::None
+            }
+        }
+        _ => Cmd::None,
+    }
+}
+
+/// The key that undoes the suggestion's filter.
+pub const UNDO: &str = "scope.offer-unfilter";
+
+/// [`UNDO`]: shows every flow again; the hosts stay coloured and the offer
+/// stays.
+pub fn undo_filter(app: &mut App) -> Cmd<Msg> {
+    if !app.filter.suggestion_active() {
+        return Cmd::None;
+    }
+    app.offer.lock().filter_undone = true;
+    sync_filter(app)
+}
+
+/// Leaves the undo key out of the footer unless the suggestion's filter is
+/// in force; then it leads, so a narrow footer still shows it.
+pub(crate) fn footer(app: &App, keys: &mut Vec<crate::app::keymap::FooterKey>) {
+    let Some(at) = keys.iter().position(|k| k.action == UNDO) else {
+        return;
+    };
+    let key = keys.remove(at);
+    if app.filter.suggestion_active() {
+        keys.insert(0, key);
+    }
 }
 
 /// `S` while an offer shows: opens the scope dialog on the suggestion.
@@ -291,9 +402,9 @@ pub(crate) fn open_offer(app: &mut App) -> Option<Cmd<Msg>> {
 
 /// An add worked: scope is not empty, so the offer goes at once (the next
 /// read confirms).
-pub fn note_added(app: &App) -> Cmd<Msg> {
+pub fn note_added(app: &mut App) -> Cmd<Msg> {
     app.offer.lock().scope_empty = Some(false);
-    Cmd::None
+    sync_filter(app)
 }
 
 /// `X`: dismisses the offer for its host, for good in this project. With
@@ -332,9 +443,12 @@ pub fn dismiss(app: &mut App) -> Cmd<Msg> {
                 );
             }
         }
-        _ => app.toast(Level::Info, "There is no scope offer to dismiss"),
+        _ => {
+            app.toast(Level::Info, "There is no scope offer to dismiss");
+            return Cmd::None;
+        }
     }
-    Cmd::None
+    sync_filter(app)
 }
 
 /// Draws the offer on `area` (the status row) when one shows.

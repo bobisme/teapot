@@ -1217,6 +1217,13 @@ fn a_refused_send_costs_nothing_and_stores_no_verdict() {
     let (exit, value) = w.verify(id, &[]);
     assert_eq!(exit, 4, "{value:#}");
     assert_eq!(value["error"]["reason"], "out-of-scope", "{value:#}");
+    // bn-e3up: the engine proves nothing was written, so a client may
+    // offer to add the host and send again.
+    let proof = value["advice"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["type"] == "requests-sent"))
+        .unwrap_or_else(|| panic!("a requests-sent advice: {value:#}"));
+    assert_eq!(proof["message"], "0", "{value:#}");
     assert_eq!(w.seen("GET /app/health"), seen0, "nothing reached the peer");
     assert_eq!(w.units_left(flow), left0, "a refused send costs nothing");
     let (_, shown) = w.json(&["findings", "show", &id.to_string()]);

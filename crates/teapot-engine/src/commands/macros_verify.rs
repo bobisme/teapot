@@ -40,7 +40,7 @@ use teapot_api::commands::macros_verify::{
 };
 use teapot_api::commands::sessions::SessionUsed;
 use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
+    Advice, AdviceLevel, CommandError, Failure as _, Handler, REQUESTS_SENT, Reply, reason,
 };
 use teapot_core::macros::Macro;
 use teapot_store::export::redact::Redactor;
@@ -435,6 +435,8 @@ async fn verify(
             message: failure.error.message().to_owned(),
         });
         let stored = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+        // bn-e3up: all the job wrote to the wire, from its own account.
+        let wire = job.counters().sent;
         let ended = job.fail(failure.reason(), failure.error.message(), stored);
         // bn-2tqj: `jobs list` shows the end once this answers.
         let row = ctx.jobs.end_written(&cx, ended.id).await;
@@ -456,6 +458,12 @@ async fn verify(
                     ""
                 }
             ),
+        ));
+        // bn-e3up: the number of requests sent, as in `macros run`.
+        error = error.with_advice(Advice::new(
+            AdviceLevel::Info,
+            REQUESTS_SENT,
+            wire.to_string(),
         ));
         if let Some(late) = row.advice(ended.id) {
             error = error.with_advice(late);

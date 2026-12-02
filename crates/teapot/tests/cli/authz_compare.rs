@@ -1,3 +1,7 @@
+// base blob: 43e586855d8ccc037f4b3aa255f48a93c7e7bee7
+// side epoch blob: 61f1bbd9dac7222f3193e61ac58f1405af0e33b7
+// side bn-e3up blob: 4eabf435b762820fcae720829c5cdafd713c3e8b
+
 //! `teapot authz compare` against a real engine on loopback (bn-yur1).
 //!
 //! admin, alice and bob log in to the testbed out of band; their `sid`
@@ -1135,4 +1139,28 @@ fn active_flows_are_not_selected_unless_all_origins() {
     let got = rows(&ran);
     assert_eq!(got.len(), 1, "{ran:#}");
     assert_eq!(got[0]["flow"], order, "{ran:#}");
+}
+
+/// bn-e3up: a comparison whose requests scope refuses fails as a command,
+/// before any job starts, and proves that nothing was written, so a client
+/// may add the host and run it again.
+#[test]
+fn an_out_of_scope_compare_is_refused_before_a_job_with_the_zero_proof() {
+    let _reads = order_reads();
+    let w = World::new();
+    w.record("bob", "/app/api/orders/1003");
+    let (exit, value) = w.json(&["scope", "remove", "127.0.0.1"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let (exit, value) = w.compare(&["path:/app/api/", "--sessions", "alice", "--wait"]);
+    assert_ne!(exit, 0, "{value:#}");
+    assert_eq!(value["error"]["reason"], "out-of-scope", "{value:#}");
+    let proof = value["advice"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["type"] == "requests-sent"))
+        .unwrap_or_else(|| panic!("a requests-sent advice: {value:#}"));
+    assert_eq!(proof["message"], "0", "{value:#}");
+    assert!(
+        w.jobs().iter().all(|j| j.kind != "authz-compare"),
+        "no job was started"
+    );
 }

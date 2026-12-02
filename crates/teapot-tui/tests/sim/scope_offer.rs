@@ -81,6 +81,46 @@ struct Rigged<C> {
     suggestions: Vec<Value>,
     added: bool,
     suggests: Arc<Mutex<u32>>,
+    /// The flows the stand-in store holds (oldest first).
+    rows: Vec<FlowRow>,
+}
+
+fn rows_of(hosts: &[&str]) -> Vec<FlowRow> {
+    hosts
+        .iter()
+        .zip(1..)
+        .map(|(host, id)| flow(id, host))
+        .collect()
+}
+
+/// `flows.list` over `rows`: the `host:X` terms of the filter (any of them,
+/// as `host:a or host:b` says), newest first; `--count` counts them.
+fn list_rows(rows: &[FlowRow], args: &Value) -> Value {
+    let text = args["filter"].as_array().map_or_default(|f| {
+        f.iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let wanted: Vec<&str> = text
+        .split_whitespace()
+        .filter_map(|w| w.trim_matches(['(', ')']).strip_prefix("host:"))
+        .collect();
+    let hits: Vec<&FlowRow> = rows
+        .iter()
+        .rev()
+        .filter(|r| {
+            wanted.is_empty()
+                || wanted
+                    .iter()
+                    .any(|w| r.host.as_deref().unwrap_or("").contains(w))
+        })
+        .collect();
+    if args["count"] == json!(true) {
+        let n = hits.len();
+        return json!({"matched": n, "at_most": n, "complete": true});
+    }
+    serde_json::to_value(hits).expect("rows")
 }
 
 impl<C: Send + 'static> CommandClient for Rigged<C>
@@ -106,11 +146,22 @@ where
                 exit: Exit::Success,
             });
         }
-        if call.command == "flows.list" && call.args["count"] == json!(true) {
-            // The noise count the status line shows.
+        if call.command == "flows.list" {
+            let noise = call.args["filter"]
+                .as_array()
+                .and_then(|f| f.first())
+                .and_then(Value::as_str)
+                .is_some_and(|f| f.starts_with("is:noise"));
+            // The noise count the status line shows; any other list reads
+            // the stand-in store.
+            let value = if noise && call.args["count"] == json!(true) {
+                json!({"matched": 3, "at_most": 3, "complete": true})
+            } else {
+                list_rows(&self.rows, &call.args)
+            };
             return Ok(Envelope {
-                key: "count".into(),
-                value: json!({"matched": 3, "at_most": 3, "complete": true}),
+                key: "flows".into(),
+                value,
                 advice: Vec::new(),
                 exit: Exit::Success,
             });
@@ -146,6 +197,7 @@ fn rig(suggestions: Vec<Value>, hosts: &[&str]) -> Rig {
         suggestions,
         added: false,
         suggests: Arc::clone(&suggests),
+        rows: rows_of(hosts),
     };
     let (bridge, feed) = Bridge::new(100);
     let app = App::new(LogBuffer::default())
@@ -195,6 +247,8 @@ fn empty_scope_and_traffic_offer_the_site_and_accepting_adds_it_through_the_regi
     let mut rig = rig(vec![site(), cdn()], &["app.example.com"]);
     assert!(!rig.screen().contains("Scope is empty"), "no read yet");
     rig.tick();
+    // bn-e3up: the offer filters the table to the suggested hosts.
+    rig.sim.event(&Event::Dirty);
     let screen = rig.sim.screen(SMALL.0, SMALL.1);
     assert!(screen.contains(OFFER), "{}", screen.text());
     assert_snapshot("scope_offer_80x24", &screen);
@@ -286,6 +340,17 @@ fn a_scope_that_has_entries_gets_no_offer_and_no_suggestions_get_none() {
 fn suggested_hosts_are_marked_and_coloured_apart_from_scope() {
     let mut rig = rig(vec![site()], &["app.example.com", "plain.example.com"]);
     rig.tick();
+    // bn-e3up: the suggestion filters the table to its host, so the other
+    // row is there once the filter is undone.
+    rig.sim.event(&Event::Dirty);
+    assert!(
+        !rig.sim
+            .screen(LARGE.0, LARGE.1)
+            .text()
+            .contains("plain.example.com")
+    );
+    rig.sim.key(Key::char('F'));
+    rig.sim.event(&Event::Dirty);
     let screen = rig.sim.screen(LARGE.0, LARGE.1);
     // The table row (the left half), not the pane that names the host too.
     let row = |host: &str| {
@@ -333,6 +398,7 @@ fn a_dismissed_host_stays_dismissed_in_a_new_app_reading_the_projects_file() {
         suggestions: vec![site()],
         added: false,
         suggests: Arc::default(),
+        rows: Vec::new(),
     };
     let new_app = |client| {
         Simulator::new(
@@ -362,9 +428,92 @@ fn a_dismissed_host_stays_dismissed_in_a_new_app_reading_the_projects_file() {
         suggestions: vec![site()],
         added: false,
         suggests: Arc::default(),
+        rows: Vec::new(),
     };
     let mut sim = new_app(again);
     sim.event(&Event::Tick);
     let screen = sim.screen(SMALL.0, SMALL.1);
     assert!(!screen.contains("Scope is empty"), "{}", screen.text());
+}
+
+/// bn-e3up: plan 4, "a suggestion colours and filters the view at once".
+#[test]
+fn the_offer_filters_the_flow_table_to_the_suggested_hosts_and_one_key_undoes_it() {
+    let mut rig = rig(vec![site(), cdn()], &["app.example.com", "other.test"]);
+    rig.tick();
+    rig.sim.event(&Event::Dirty);
+    let model = rig.sim.model();
+    assert_eq!(
+        model.filter().in_force(),
+        "host:app.example.com or host:cdn.example.com"
+    );
+    assert!(model.filter().suggestion_active());
+    let screen = rig.sim.screen(SMALL.0, SMALL.1);
+    assert!(
+        screen.contains("◇ suggestion: host:app.example.com"),
+        "{}",
+        screen.text()
+    );
+    assert!(
+        screen.contains("F unfilter"),
+        "the footer names the key:\n{}",
+        screen.text()
+    );
+    assert!(
+        screen.contains(OFFER),
+        "the offer stays:\n{}",
+        screen.text()
+    );
+    assert!(
+        screen.contains("app.example.com") && !screen.contains("other.test"),
+        "{}",
+        screen.text()
+    );
+
+    // One key shows every flow again; the offer and the colour stay, and a
+    // later read does not put the filter back.
+    rig.sim.key(Key::char('F'));
+    assert_eq!(rig.sim.model().filter().in_force(), "");
+    let screen = rig.sim.screen(SMALL.0, SMALL.1);
+    assert!(!screen.contains("F unfilter"), "{}", screen.text());
+    assert!(!screen.contains("◇ suggestion"), "{}", screen.text());
+    assert!(screen.contains(OFFER), "{}", screen.text());
+    rig.sim.event(&Event::Dirty);
+    let screen = rig.sim.screen(SMALL.0, SMALL.1);
+    assert!(
+        screen.contains("other.test"),
+        "every flow again:\n{}",
+        screen.text()
+    );
+    rig.sim.model().scope_offer().set_poll_every(Duration::ZERO);
+    rig.tick();
+    rig.tick();
+    assert_eq!(rig.sim.model().filter().in_force(), "", "stays off");
+}
+
+#[test]
+fn the_suggestion_filter_leaves_a_typed_filter_alone_and_goes_when_the_offer_does() {
+    // A filter the person set is never replaced.
+    let mut rig = rig(vec![site()], &["app.example.com"]);
+    rig.sim.key(Key::char('f'));
+    rig.sim.type_text("status:5xx");
+    rig.sim.key(Key::new(KeyCode::Enter));
+    rig.tick();
+    assert_eq!(rig.sim.model().filter().in_force(), "status:5xx");
+    assert!(!rig.sim.model().filter().suggestion_active());
+
+    // Accepting the offer takes the suggestion's own filter off.
+    let mut rig = rig_with_offer_filter();
+    rig.sim.key(Key::char('S'));
+    rig.sim.key(Key::new(KeyCode::Enter));
+    assert_eq!(rig.sim.model().filter().in_force(), "");
+    assert!(!rig.sim.model().filter().suggestion_active());
+    assert_eq!(rig.audit().len(), 1);
+}
+
+fn rig_with_offer_filter() -> Rig {
+    let mut rig = rig(vec![site()], &["app.example.com"]);
+    rig.tick();
+    assert_eq!(rig.sim.model().filter().in_force(), "host:app.example.com");
+    rig
 }

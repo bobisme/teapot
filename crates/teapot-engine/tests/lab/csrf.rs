@@ -1,3 +1,7 @@
+// base blob: 9123ecfb212d77cb74d982f64aa22ae697bd591b
+// side epoch blob: a571a8e5825a9bb8d9d4cf5e8e447cd7ce9e8932
+// side bn-e3up blob: 9e7c5ecd8217a2268eca7048ecd8d80d86f46b2b
+
 //! Lab tests of bn-1143 (M4, notes/m4-layout.md): a replayed form POST with
 //! a session gets the fresh token (and fails 403 without the stage); the
 //! substitution is in the flow's edit record; one source fetch when no
@@ -73,6 +77,7 @@ use teapot_engine::sessions::{
 use teapot_engine::stop::{StopController, WorkKind};
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, name_task};
+use teapot_lab::fault::{DirPlan, FaultPlan};
 use teapot_lab::resolver::{ScriptedResolver, Step};
 use teapot_lab::vnet::VirtualNet;
 use teapot_store::backup::GcGate;
@@ -280,6 +285,8 @@ struct Ctl {
     sender: SessionSend<ScriptedResolver, VirtualNet>,
     sessions: Sessions,
     jobs: Jobs,
+    gate: Gate,
+    net: VirtualNet,
 }
 
 struct Ran<T> {
@@ -301,6 +308,10 @@ fn spawn_testbed(cx: &Cx, net: &VirtualNet, ip: &str) -> asupersync::runtime::Ta
     .expect("spawn testbed")
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one harness: the net, the testbeds, the engine and its control handles"
+)]
 fn run<T, F, Fut>(seed: u64, scenario: F) -> Ran<T>
 where
     T: std::marker::Send + 'static,
@@ -386,6 +397,8 @@ where
                 sender,
                 sessions: sessions.clone(),
                 jobs,
+                gate: gate.clone(),
+                net: net.clone(),
             };
             let out = scenario(cx.clone(), ctl).await;
             // The engine's teardown: what was learned is written.
@@ -1967,4 +1980,125 @@ fn a_source_page_still_logged_out_after_the_relogin_is_fetched_once_more_only() 
         .count();
     assert_eq!(login_posts, 1, "one login ran");
     assert!(*done < Duration::from_secs(10), "{done:?}");
+}
+
+/// bn-e3up: the main request's checks run before the source fetch. alice
+/// may send to a host that is not in scope, and her token's source page is
+/// in scope; the send is refused for scope and nothing helper is sent
+/// first: no source flow, no unit.
+#[test]
+fn a_refused_main_request_sends_no_source_fetch_first() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(9, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        let outside = "out-of-scope.example.test";
+        ctl.sessions
+            .update(&alice_name(), |s| {
+                s.set_origins(vec![
+                    OriginPattern::parse("http://app.example.test").expect("origin"),
+                    OriginPattern::parse(&format!("http://{outside}")).expect("origin"),
+                ])
+                .expect("origins");
+                // Used up, with its source page (the app's) in scope.
+                let mut token = s.csrf.get("csrftoken").expect("token").clone();
+                token.spent = true;
+                s.csrf.set("csrftoken", token).expect("set");
+            })
+            .expect("alice");
+        let refused = ctl
+            .sender
+            .send(
+                &cx,
+                SessionRequest::new(recorded_post(outside, false), as_alice()),
+            )
+            .await
+            .expect_err("out of scope");
+        refused.to_string()
+    });
+    assert!(ran.out.contains("out of scope"), "{}", ran.out);
+    assert!(
+        ran.flows.iter().all(|f| !tags(f).contains(&SOURCE_TAG)),
+        "no source page was fetched"
+    );
+    // login page, login POST, its redirect: nothing after them.
+    assert_eq!(ran.flows.len(), 3);
+    assert_eq!(ran.units, 3);
+}
+
+/// bn-e3up: the checks that pass before the source fetch are not the last
+/// word: the scope changes while the fetch is in flight, and the main
+/// request is refused after a helper request was written. The refusal says
+/// how many requests were written (at least the fetch), never 0, so a
+/// client never sends the whole call again on it.
+#[test]
+fn a_main_request_refused_after_the_source_fetch_reports_what_was_written() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(10, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        ctl.sessions
+            .update(&alice_name(), |s| {
+                s.set_origins(vec![
+                    OriginPattern::parse("http://app.example.test").expect("origin"),
+                    OriginPattern::parse(&format!("http://{OTHER}")).expect("origin"),
+                ])
+                .expect("origins");
+                let mut token = s.csrf.get("csrftoken").expect("token").clone();
+                token.spent = true;
+                s.csrf.set("csrftoken", token).expect("set");
+            })
+            .expect("alice");
+        // The app answers the source fetch only after 3 s of virtual time.
+        ctl.net.fault_peer(
+            sock(APP_IP, 80),
+            FaultPlan::new().write(DirPlan::new().stall_at(0, Duration::from_secs(3))),
+        );
+        // At 1 s, the fetch in flight, the main host leaves the scope.
+        let gate = ctl.gate.clone();
+        let mut remover = cx
+            .spawn(move |tcx| async move {
+                asupersync::time::sleep(tcx.now(), Duration::from_secs(1)).await;
+                let mut only_app = Scope::default();
+                assert_eq!(
+                    only_app.add(ScopeEntry::parse(APP).expect("entry")),
+                    Ok(true)
+                );
+                gate.scope().replace(only_app);
+            })
+            .expect("spawn");
+        let Err(refused) = ctl
+            .sender
+            .prepare(
+                &cx,
+                SessionRequest::new(recorded_post(OTHER, false), as_alice()),
+            )
+            .await
+        else {
+            panic!("the main host left the scope");
+        };
+        remover.join(&cx).await.expect("join");
+        refused
+    });
+    let refused = &ran.out;
+    assert!(
+        refused.error.to_string().contains("out of scope"),
+        "{refused:?}"
+    );
+    assert!(
+        matches!(
+            refused.stage(),
+            teapot_engine::sessions::RefusalStage::PostHelper { sent } if sent >= 1
+        ),
+        "{refused:?}"
+    );
+    let command = refused.command();
+    let advice = command
+        .advice()
+        .iter()
+        .find(|a| a.kind == teapot_api::registry::REQUESTS_SENT)
+        .expect("a requests-sent advice");
+    assert_ne!(advice.message, "0", "the helper was written");
+    assert!(
+        ran.flows.iter().any(|f| tags(f).contains(&SOURCE_TAG)),
+        "the source page was fetched"
+    );
 }

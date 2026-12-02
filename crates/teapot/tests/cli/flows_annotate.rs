@@ -382,6 +382,42 @@ fn attached_selection_resolves_in_flow_lists<F, P>(
             .is_some_and(|advice| advice.iter().any(|a| a["type"] == "selector-resolved")),
         "{mixed}"
     );
+    // bn-e3up: a confirmation names the call it asks about, with every
+    // selector resolved to the id it named then, so the yes of a prompt
+    // cannot reach another flow when the selection moves or a flow arrives.
+    let resolved_of = |args: &[&str]| -> Option<Value> {
+        let out = cli(args);
+        assert_eq!(code(&out), 1, "{args:?}: {}{}", stdout(&out), stderr(&out));
+        let value: Value = serde_json::from_str(stderr(&out).trim()).expect("error JSON");
+        assert_eq!(value["error"]["reason"], "confirmation-required", "{value}");
+        value["advice"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["type"] == "resolved-call"))
+            .map(|a| serde_json::from_str(a["message"].as_str().expect("text")).expect("JSON"))
+    };
+    let named = resolved_of(&["flows", "delete", "@sel:tui-1"]).expect("a resolved call");
+    assert_eq!(
+        named,
+        serde_json::json!([{"arg": "target", "typed": "@sel:tui-1", "id": 2}])
+    );
+    let last = resolved_of(&["flows", "delete", "@last"]).expect("a resolved call");
+    assert_eq!(
+        last,
+        serde_json::json!([{"arg": "target", "typed": "@last", "id": 3}])
+    );
+    let listed = resolved_of(&["flows", "delete", "1,@last,@sel:tui-1"]).expect("a resolved call");
+    assert_eq!(
+        listed,
+        serde_json::json!([
+            {"arg": "target", "part": 1, "typed": "@last", "id": 3},
+            {"arg": "target", "part": 2, "typed": "@sel:tui-1", "id": 2},
+        ])
+    );
+    assert_eq!(
+        resolved_of(&["flows", "delete", "2"]),
+        None,
+        "nothing to resolve"
+    );
     attach.kill().expect("detach client");
     attach.wait().expect("reap client");
 }
