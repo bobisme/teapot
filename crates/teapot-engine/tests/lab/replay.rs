@@ -14,12 +14,13 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use asupersync::Cx;
-use asupersync::io::AsyncReadExt;
+use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::time::sleep;
 use hallpass::StateDir;
 use teapot_api::registry::{CommandError, Exit};
@@ -30,7 +31,10 @@ use teapot_core::flow::{
     WireBytes,
 };
 use teapot_core::scope::{Scope, ScopeEntry};
-use teapot_engine::allocator::{Allocator, COUNTER, SpendOn, Spender, StateDirSpender};
+use teapot_engine::allocator::{
+    Allocator, COUNTER, ChargeLog, Dedicated, DedicatedCharge, SpendOn, Spender, StateDirSpender,
+    UnitSource,
+};
 use teapot_engine::capture::bus::{BusConfig, EventBus};
 use teapot_engine::dispatch::ConnSettings;
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
@@ -44,7 +48,7 @@ use teapot_engine::replay::{
     HOST_NONCANONICAL_TAG, Message, OUTCOME_UNKNOWN_TAG, Outcome, ReplayClient, ReplayParts,
     ReplaySettings, Send as Replay, SendError,
 };
-use teapot_engine::stop::{StopController, StopReason};
+use teapot_engine::stop::{DEADLINE_TAG, StopController, StopReason};
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::Lab;
 use teapot_lab::peer::{HttpPeer, Peer};
@@ -69,6 +73,7 @@ const HOP: &str = "hop.example.test";
 const FOLLOW: &str = "follow.example.test";
 const DROP: &str = "drop.example.test";
 const SILENT: &str = "silent.example.test";
+const DRIP: &str = "drip.example.test";
 const NAMED: &str = "named.example.test";
 const THIRD: &str = "third.example.net";
 const APP_IP: &str = "192.0.2.10";
@@ -77,6 +82,7 @@ const HOP_IP: &str = "192.0.2.31";
 const FOLLOW_IP: &str = "192.0.2.32";
 const DROP_IP: &str = "192.0.2.40";
 const SILENT_IP: &str = "192.0.2.41";
+const DRIP_IP: &str = "192.0.2.42";
 const NAMED_IP: &str = "192.0.2.50";
 const THIRD_IP: &str = "198.51.100.9";
 
@@ -156,6 +162,32 @@ fn dropping(heads: Heads) -> Peer {
     })
 }
 
+/// What [`dripping`] answers, one byte every [`DRIP_GAP`].
+const DRIPPED: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 26\r\n\r\nabcdefghijklmnopqrstuvwxyz";
+const DRIP_GAP: Duration = Duration::from_millis(100);
+
+/// A peer that reads one request head, then writes [`DRIPPED`] a byte at a
+/// time, [`DRIP_GAP`] apart: never silent for long, never done soon.
+fn dripping() -> Peer {
+    Peer::handler(|cx, conn| async move {
+        let mut stream = conn.stream;
+        let mut got = Vec::new();
+        let mut buf = [0_u8; 512];
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        for byte in DRIPPED {
+            if stream.write_all(std::slice::from_ref(byte)).await.is_err() {
+                return;
+            }
+            sleep(cx.now(), DRIP_GAP).await;
+        }
+    })
+}
+
 /// A peer on every address a case could reach, so a wrong dial shows.
 fn world(heads: &Heads) -> (VirtualNet, ScriptedResolver) {
     let net = VirtualNet::new();
@@ -171,6 +203,7 @@ fn world(heads: &Heads) -> (VirtualNet, ScriptedResolver) {
     );
     net.peer(sock(DROP_IP, 80), dropping(heads.clone()));
     net.peer(sock(SILENT_IP, 80), Peer::silent());
+    net.peer(sock(DRIP_IP, 80), dripping());
     net.peer(sock(NAMED_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
     net.peer(sock(THIRD_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
     let ip = |s: &str| [s.parse::<IpAddr>().expect("ip")];
@@ -181,6 +214,7 @@ fn world(heads: &Heads) -> (VirtualNet, ScriptedResolver) {
         .script(FOLLOW, [Step::answer(ip(FOLLOW_IP))])
         .script(DROP, [Step::answer(ip(DROP_IP))])
         .script(SILENT, [Step::answer(ip(SILENT_IP))])
+        .script(DRIP, [Step::answer(ip(DRIP_IP))])
         .script(NAMED, [Step::answer(ip(NAMED_IP))])
         .script(THIRD, [Step::answer(ip(THIRD_IP))]);
     (net, resolver)
@@ -210,6 +244,7 @@ revoked = {revoked}
         ("follow", FOLLOW_IP),
         ("drop", DROP_IP),
         ("silent", SILENT_IP),
+        ("drip", DRIP_IP),
     ] {
         let _ = write!(
             text,
@@ -723,6 +758,194 @@ fn a_connection_dropped_after_writing_is_an_unknown_outcome_and_never_retried() 
         "{:?}",
         ran.stored.flow(1).error
     );
+}
+
+/// bn-1968: `doctor --target`'s absolute deadline
+/// ([`ReplayClient::send_by`]) cuts a peer that drips its response a byte at
+/// a time at the deadline, on virtual time, whatever the peer's progress.
+/// The cut is in band: the connection is closed and the flow, already
+/// started, ends `interrupted` with the deadline, an unknown outcome and the
+/// request as written, before any restart could recover it. The response
+/// timeout alone (head and body idle, as `doctor` sets them) starts again
+/// with every byte, so it lets the same peer run to the end. A deadline
+/// already passed sends nothing.
+#[test]
+fn an_absolute_deadline_cuts_a_dripping_peer_the_response_timeout_lets_run() {
+    const WAIT: Duration = Duration::from_secs(1);
+    const WHY: &str = "the absolute test deadline of 1 s passed";
+    let since = |from: asupersync::types::Time, to: asupersync::types::Time| {
+        Duration::from_nanos(to.as_nanos() - from.as_nanos())
+    };
+    let heads = Heads::default();
+    let ran = run(
+        23,
+        &heads,
+        Setup::bound(scope(&[DRIP])),
+        move |cx, ctl| async move {
+            let client = ctl.client.with_response_timeout(WAIT);
+            let start = cx.now();
+            let cut = client.send_by(&cx, start + WAIT, WHY, &get(DRIP)).await;
+            let cut_at = cx.now();
+            let again = cx.now();
+            let whole = client.send(&cx, &get(DRIP)).await;
+            let whole_at = cx.now();
+            let late = client.send_by(&cx, cx.now(), WHY, &get(DRIP)).await;
+            (start, cut, cut_at, again, whole, whole_at, late)
+        },
+    );
+    let (start, cut, cut_at, again, whole, whole_at, late) = ran.out;
+    let drip = ran.net.handle(sock(DRIP_IP, 80)).connections();
+    assert_eq!(drip.len(), 2, "one connection per sent request: {drip:?}");
+
+    // With the deadline: cut at it, mid-drip, and the connection closed.
+    let took = since(start, cut_at);
+    assert!(took >= WAIT && took < WAIT + DRIP_GAP, "cut after {took:?}");
+    let first = &drip[0];
+    let closed = first.near.closed_at().expect("teapot closed its end");
+    assert!(
+        since(start, closed) < WAIT + DRIP_GAP,
+        "teapot let go after {:?}",
+        since(start, closed)
+    );
+    let per_wait = u64::try_from(WAIT.as_nanos() / DRIP_GAP.as_nanos()).expect("small") + 1;
+    assert!(
+        first.near.bytes_in <= per_wait,
+        "teapot read {} bytes: the drip went on past the deadline",
+        first.near.bytes_in
+    );
+    // The hop says so: written, the answer unknown, not retried.
+    let cut = cut.expect("written before the deadline");
+    let hop = &cut.hops[0];
+    match &hop.outcome {
+        Outcome::Unknown { reason } => assert!(reason.contains(WHY), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(hop.state, FlowState::Interrupted);
+    assert!(hop.sent_bytes > 0 && hop.sent_bytes_known);
+    assert_eq!(hop.sent_bytes, first.far.bytes_in, "what the peer read");
+    // And so does the stored flow: ended, not left live.
+    let flow = ran.stored.flow(0);
+    assert_eq!(flow.state, FlowState::Interrupted, "{flow:?}");
+    assert!(has_tag(flow, DEADLINE_TAG), "{flow:?}");
+    assert!(has_tag(flow, OUTCOME_UNKNOWN_TAG), "{flow:?}");
+    let error = flow.error.as_deref().unwrap_or_default();
+    assert!(error.contains(WHY), "{error}");
+    assert!(
+        error.contains(&format!("{} bytes written", hop.sent_bytes)),
+        "{error}"
+    );
+    let sent = flow.request_sent.as_ref().expect("the request as written");
+    assert!(sent.raw_head.0.starts_with(b"GET / HTTP/1.1"), "{sent:?}");
+    assert_eq!(
+        ran.stored.body(0, MessageKind::Response),
+        None,
+        "no answer recorded"
+    );
+
+    // Without it: every gap is under the response timeout, so it all came.
+    let whole = whole.expect("written");
+    assert!(
+        whole.hops[0].outcome.is_complete(),
+        "{:?}",
+        whole.hops[0].outcome
+    );
+    assert_eq!(whole.hops[0].status, Some(200));
+    let all = u64::try_from(DRIPPED.len()).expect("small");
+    assert_eq!(drip[1].near.bytes_in, all);
+    let gaps = u32::try_from(DRIPPED.len() - 1).expect("small");
+    assert!(
+        since(again, whole_at) >= DRIP_GAP * gaps,
+        "the whole drip took {:?}",
+        since(again, whole_at)
+    );
+    assert!(since(again, whole_at) > WAIT * 5);
+    assert_eq!(ran.stored.flow(1).state, FlowState::Complete);
+
+    // A deadline already passed: refused before a dial, no flow.
+    match late {
+        Err(SendError::Stopped(interruption)) => {
+            assert_eq!(interruption.reason, StopReason::Deadline);
+            assert_eq!(interruption.sent_before_stop, 0);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ran.net.dials_to(sock(DRIP_IP, 80)).len(), 2);
+    assert_eq!(ran.stored.len(), 2);
+}
+
+/// A charge log whose durable record never completes: a stalled write of
+/// a referenced send's charge.
+struct StalledChargeLog;
+
+impl ChargeLog for StalledChargeLog {
+    fn charged<'a>(
+        &'a self,
+        _cx: &'a Cx,
+        _charge: DedicatedCharge,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + std::marker::Send + 'a>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// bn-1968 (review cr-1lwqs9): the deadline also bounds the wait for
+/// request units. A referenced send's charge log stalls after Hallpass
+/// debited its unit; at the deadline the send ends, on virtual time, with
+/// the reason `deadline`, nothing dialled and no flow. The debit stays in
+/// the ledger and its ordinal is never reused (the allocator's
+/// cancellation path).
+#[test]
+fn an_absolute_deadline_cuts_a_stalled_unit_wait_before_any_dial() {
+    const WAIT: Duration = Duration::from_secs(1);
+    let heads = Heads::default();
+    let ran = run(
+        24,
+        &heads,
+        Setup {
+            pass: Some((UNTIL, false, Some(100))),
+            scope: scope(&[DRIP]),
+            prespent: 0,
+        },
+        move |cx, ctl| async move {
+            let mut send = get(DRIP);
+            send.units = UnitSource::Dedicated(Dedicated::new(
+                "replay-lab",
+                "stalled-log",
+                Box::new(StalledChargeLog),
+            ));
+            let start = cx.now();
+            let result = ctl
+                .client
+                .send_by(
+                    &cx,
+                    start + WAIT,
+                    "the absolute test deadline passed",
+                    &send,
+                )
+                .await;
+            let took = Duration::from_nanos(cx.now().as_nanos() - start.as_nanos());
+            (took, result)
+        },
+    );
+    let (took, result) = ran.out;
+    assert!(
+        took >= WAIT && took < WAIT + DRIP_GAP,
+        "returned after {took:?}"
+    );
+    match result {
+        Err(SendError::Stopped(interruption)) => {
+            assert_eq!(interruption.reason, StopReason::Deadline);
+            assert_eq!(interruption.sent_before_stop, 0);
+            assert!(
+                interruption.message.contains("the absolute test deadline"),
+                "{interruption:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(ran.net.dials_to(sock(DRIP_IP, 80)).is_empty(), "no dial");
+    ran.net.assert_no_peer_reached();
+    assert_eq!(ran.stored.len(), 0, "no flow");
+    assert_eq!(ran.ledger, 1, "the debit Hallpass made stays");
 }
 
 /// One case of the check order: what fails, and the refusal expected.

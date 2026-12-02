@@ -965,7 +965,13 @@ fn every_stop_reason_is_in_the_audit_log_and_in_status() {
     assert_eq!(status.in_flight, 0);
     seen_status.extend(status.history.iter().map(|r| r.reason));
     seen_audit.extend(sink.rows().iter().filter_map(|r| r.reason.clone()));
-    let mut want: Vec<&str> = StopReason::ALL.iter().map(|r| r.as_str()).collect();
+    // bn-1968: `deadline` is one piece of work's own deadline
+    // (`Ticket::cut_at`), never a controller stop: no history, no audit row.
+    let mut want: Vec<&str> = StopReason::ALL
+        .iter()
+        .filter(|r| **r != StopReason::Deadline)
+        .map(|r| r.as_str())
+        .collect();
     want.sort_unstable();
     let mut audited: Vec<&str> = seen_audit.iter().map(String::as_str).collect();
     audited.sort_unstable();

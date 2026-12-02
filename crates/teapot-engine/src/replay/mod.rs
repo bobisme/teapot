@@ -488,6 +488,9 @@ pub struct ReplayClient<R, D: Dial> {
     settings: ReplaySettings,
     /// bn-175c: the challenge matcher every response is classified with.
     challenges: crate::challenge::Challenges,
+    /// bn-1968: the absolute time (runtime clock) every send's ticket is
+    /// cut at, and the message the cut carries ([`Self::send_by`]).
+    deadline: Option<(asupersync::types::Time, String)>,
 }
 
 impl<R, D: Dial> Clone for ReplayClient<R, D> {
@@ -503,6 +506,7 @@ impl<R, D: Dial> Clone for ReplayClient<R, D> {
             clock: self.clock.clone(),
             settings: self.settings,
             challenges: self.challenges.clone(),
+            deadline: self.deadline.clone(),
         }
     }
 }
@@ -737,6 +741,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             challenges: crate::challenge::Challenges::bundled(
                 teapot_store::config::challenge::ChallengeConfig::default(),
             ),
+            deadline: None,
         }
     }
 
@@ -822,6 +827,43 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         self.one(cx, send, &prepared, &mut units, 1).await
     }
 
+    /// [`Self::send`], cut at the absolute runtime time `deadline` (`doctor
+    /// --target`, bn-1968). The head and body-idle times of
+    /// [`Self::with_response_timeout`] start again with every byte read, so
+    /// a peer that drips a byte at a time never trips them; this is the
+    /// bound for such a peer.
+    ///
+    /// The cut is in band: the send's ticket is interrupted at `deadline`
+    /// ([`crate::stop::Ticket::cut_at`]), so whatever waits then (the dial,
+    /// the TLS handshake, a write, a read) ends as a stop would end it. The
+    /// connection is closed and, once the flow has started, it ends
+    /// `interrupted`, tagged `deadline` and `outcome-unknown`, with what was
+    /// written. `message` says which deadline it was.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send`]: before the first byte, a deadline is
+    /// [`SendError::Stopped`] with the reason `deadline`; after it, the hop's
+    /// outcome is [`Outcome::Unknown`].
+    pub async fn send_by(
+        &self,
+        cx: &Cx,
+        deadline: asupersync::types::Time,
+        message: &str,
+        send: &Send,
+    ) -> Result<Replayed, SendError> {
+        let mut client = self.clone();
+        client.deadline = Some((deadline, message.to_owned()));
+        client.send(cx, send).await
+    }
+
+    /// Arms the client's deadline, if any, on a newly admitted ticket.
+    fn arm(&self, ticket: &Ticket) {
+        if let Some((deadline, message)) = &self.deadline {
+            ticket.cut_at(*deadline, message.clone());
+        }
+    }
+
     /// The first half of [`Self::send`] (bn-wef0): completeness, the
     /// session applied to the first request, the stop and the window, the
     /// scope and the pass, one unit reserved. Nothing is resolved, dialled
@@ -862,6 +904,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             None => work,
         };
         let ticket = self.window.admit(work, self.settings.time.needed())?;
+        self.arm(&ticket);
         let permit = self.permit(&prepared, &send.destination, &provenance, send.http2.into())?;
         Ok(Checked {
             send,
@@ -1104,13 +1147,26 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             None => work,
         };
         let ticket = self.window.admit(work, self.settings.time.needed())?;
+        self.arm(&ticket);
         let permit = self.permit(leg.prepared, leg.destination, leg.provenance, leg.offer)?;
         if units.as_ref().is_none_or(|u| u.left() == 0) {
             let draw = Draw::units(u64::from(reserve));
             // bn-1woy: a job's send draws in the job, so an exhausted
             // ceiling stops that job.
             let draw = send.job.map_or(draw, |job| draw.in_job(job));
-            *units = Some(self.units_for(cx, send, leg.destination, draw).await?);
+            // bn-1968: the wait for units (a block spend, a dedicated debit
+            // and its charge log) is cut by the ticket like every later
+            // wait, so a send's deadline bounds it too. Dropping it there is
+            // the allocator's cancellation path: a block granted later goes
+            // back in hand, and a dedicated ordinal is never reused. Nothing
+            // was resolved, dialled or written.
+            let wanted = self.units_for(cx, send, leg.destination, draw);
+            *units = Some(
+                ticket
+                    .cut(cx, wanted)
+                    .await
+                    .map_err(|interruption| SendError::Stopped(Box::new(interruption)))??,
+            );
         }
         Ok((Arc::new(ticket), permit))
     }

@@ -1980,6 +1980,58 @@ fn session_job_stop_at_started_barrier_is_unknown_and_never_retried() {
     drop(backend_hold);
 }
 
+/// bn-1968 (review cr-1lwqs9): a send's own deadline at the possible-emission
+/// seam. The worker has taken the request (it may have emitted it) and is
+/// held before the wire; the deadline cuts the wait. The outcome is unknown
+/// with an unknown physical count, and the flow keeps the `deadline` tag.
+#[test]
+fn deadline_after_worker_handoff_is_unknown_and_keeps_the_deadline_tag() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let (backend, pause) =
+        ImpersonateBackend::spawn_wire_paused_for_test("chrome-149").expect("wire-paused backend");
+    let backend_hold = Arc::clone(&backend);
+    // The head wait well past the deadline, so only the deadline cuts.
+    let replay = replay_client(clock, &gate, backend_choice(), backend, address)
+        .with_response_timeout(Duration::from_secs(5));
+    let request = replay_request(address, Scheme::Http);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        let replayed = on_runtime(move |cx: asupersync::Cx| async move {
+            let deadline = cx.now() + Duration::from_millis(200);
+            replay
+                .send_by(&cx, deadline, "the absolute test deadline passed", &request)
+                .await
+                .expect("a possibly emitted request has a hop")
+        });
+        result_tx.send(replayed).expect("send result");
+    });
+    pause.wait_until_arrived();
+    let replayed = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the deadline wins while the worker stays paused");
+    let hop = replayed.hops.first().expect("one replay hop");
+    let Outcome::Unknown { reason } = &hop.outcome else {
+        panic!("{hop:?}");
+    };
+    assert!(
+        reason.contains("the absolute test deadline passed"),
+        "{reason}"
+    );
+    assert!(reason.contains("physical byte count unknown"), "{reason}");
+    assert_eq!(hop.state, FlowState::Interrupted);
+    assert!(!hop.sent_bytes_known, "{hop:?}");
+    for tag in ["deadline", "outcome-unknown", "request-sent-wire-unknown"] {
+        assert!(hop.tags.iter().any(|t| t == tag), "{tag}: {hop:?}");
+    }
+    assert_no_peer(&listener);
+    pause.release();
+    sending.join().expect("sender");
+    drop(backend_hold);
+}
+
 #[test]
 fn authoritative_ticket_stop_before_worker_start_is_dormant_and_zero_peer() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");

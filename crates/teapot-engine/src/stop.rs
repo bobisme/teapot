@@ -56,6 +56,12 @@
 //!    unknown-count state in the error. Never retry it.
 //!    Drop the ticket when the work ends (it deregisters).
 //!
+//! One piece of work can also carry its own absolute deadline
+//! ([`Ticket::cut_at`], bn-1968: `doctor --target`). At that time the work
+//! is interrupted as if a stop reached it, with the reason `deadline`, so a
+//! send ends in band: the transport is closed and the flow ends
+//! `interrupted`. Nothing else is stopped, and nothing is audited.
+//!
 //! Jobs ([`Work::job`]) are cancelled together by [`StopController::stop_job`]
 //! (`ceiling-reached`). A Lua job holds a ticket of kind [`WorkKind::Job`]
 //! for its whole life and ends when a stop reaches it
@@ -121,6 +127,8 @@ pub const WINDOW_ENDING_TAG: &str = "window-ending";
 pub const CEILING_REACHED_TAG: &str = "ceiling-reached";
 /// The flow tag of a job's work cut when its time budget ran out (bn-1woy).
 pub const JOB_BUDGET_TAG: &str = "job-budget";
+/// The flow tag of work cut at its own absolute deadline (bn-1968).
+pub const DEADLINE_TAG: &str = "deadline";
 
 /// Why originated traffic stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -151,11 +159,14 @@ pub enum StopReason {
     /// A job's own time budget ran out (bn-1woy, `crate::jobs`): that job
     /// only.
     JobBudget,
+    /// One piece of work reached its own absolute deadline
+    /// ([`Ticket::cut_at`], bn-1968): that work only.
+    Deadline,
 }
 
 impl StopReason {
     /// Every reason.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Operator,
         Self::CallerGone,
         Self::EngineStopping,
@@ -167,6 +178,7 @@ impl StopReason {
         Self::WindowEnding,
         Self::CeilingReached,
         Self::JobBudget,
+        Self::Deadline,
     ];
 
     /// The stable spelling (audit `reason`, `proxy status`, exit-4 `reason`).
@@ -184,6 +196,7 @@ impl StopReason {
             Self::WindowEnding => "window-ending",
             Self::CeilingReached => "ceiling-reached",
             Self::JobBudget => "job-budget",
+            Self::Deadline => "deadline",
         }
     }
 
@@ -215,6 +228,7 @@ impl StopReason {
             Self::WindowEnding => WINDOW_ENDING_TAG,
             Self::CeilingReached => CEILING_REACHED_TAG,
             Self::JobBudget => JOB_BUDGET_TAG,
+            Self::Deadline => DEADLINE_TAG,
         }
     }
 
@@ -539,6 +553,9 @@ struct CellState {
     on_interrupt: Option<OnInterrupt>,
     /// Worker start controls set under the same lock as `interrupted`.
     dispatch_cancels: Vec<Weak<dyn DispatchCancel>>,
+    /// bn-1968: this work's own absolute deadline (runtime time) and the
+    /// message its interruption carries.
+    deadline: Option<(asupersync::types::Time, String)>,
 }
 
 impl std::fmt::Debug for CellState {
@@ -548,6 +565,7 @@ impl std::fmt::Debug for CellState {
             .field("waker", &self.waker)
             .field("on_interrupt", &self.on_interrupt.is_some())
             .field("dispatch_cancels", &self.dispatch_cancels.len())
+            .field("deadline", &self.deadline)
             .finish()
     }
 }
@@ -1243,6 +1261,9 @@ impl Ticket {
         // A pass stop the controller has not acted on yet is acted on now,
         // so this and every other ticket is cancelled.
         self.controller.sync();
+        if let Some(now) = Cx::current().map(|cx| cx.now()) {
+            self.reach_deadline(now);
+        }
         if let Some(interruption) = self.cell.interrupted() {
             return Err(interruption);
         }
@@ -1269,6 +1290,47 @@ impl Ticket {
             }));
         }
         Ok(())
+    }
+
+    /// Interrupts this work alone at the runtime time `deadline` (bn-1968),
+    /// with the reason [`StopReason::Deadline`] and `message`: every wait
+    /// cut by this ticket ([`Self::cut`], [`Self::interrupted`]) ends then,
+    /// and [`Self::check`] refuses from then on. An earlier deadline wins.
+    pub fn cut_at(&self, deadline: asupersync::types::Time, message: impl Into<String>) {
+        let mut state = self.cell.lock();
+        if state
+            .deadline
+            .as_ref()
+            .is_none_or(|(armed, _)| deadline < *armed)
+        {
+            state.deadline = Some((deadline, message.into()));
+        }
+    }
+
+    /// The deadline [`Self::cut_at`] set, when `now` has reached it and no
+    /// stop came first: interrupts the work and wakes its waiter.
+    fn reach_deadline(&self, now: asupersync::types::Time) -> bool {
+        let message = {
+            let state = self.cell.lock();
+            match &state.deadline {
+                Some((deadline, message)) if now >= *deadline && state.interrupted.is_none() => {
+                    message.clone()
+                }
+                _ => return false,
+            }
+        };
+        let at = stamp(self.controller.now());
+        if let Some(pending) = self
+            .cell
+            .mark_interrupted(StopReason::Deadline, &message, &at)
+        {
+            self.cell.notify(pending);
+        }
+        true
+    }
+
+    fn deadline(&self) -> Option<asupersync::types::Time> {
+        self.cell.lock().deadline.as_ref().map(|(at, _)| *at)
     }
 
     /// Counts `bytes` originated bytes written.
@@ -1369,6 +1431,7 @@ impl Ticket {
             ticket: self,
             cx,
             timer: None,
+            deadline: None,
         }
     }
 
@@ -1400,6 +1463,9 @@ pub struct Interrupted<'a> {
     cx: &'a Cx,
     /// A timer at the window's end, and the `valid_until` it is for.
     timer: Option<(OffsetDateTime, Sleep)>,
+    /// A timer at the ticket's own deadline ([`Ticket::cut_at`]), and the
+    /// deadline it is for.
+    deadline: Option<(asupersync::types::Time, Sleep)>,
 }
 
 impl Future for Interrupted<'_> {
@@ -1411,6 +1477,23 @@ impl Future for Interrupted<'_> {
         loop {
             if let Some(i) = this.ticket.cell.poll(task.waker()) {
                 return Poll::Ready(i);
+            }
+            // bn-1968: the work's own deadline, on the runtime's clock.
+            if let Some(at) = this.ticket.deadline() {
+                if this.ticket.reach_deadline(this.cx.now()) {
+                    this.deadline = None;
+                    continue;
+                }
+                let sleep = match &mut this.deadline {
+                    Some((armed, sleep)) if *armed == at => sleep,
+                    slot => &mut slot.insert((at, Sleep::new(at))).1,
+                };
+                if Pin::new(sleep).poll(task).is_ready() {
+                    this.deadline = None;
+                    if this.ticket.reach_deadline(at) {
+                        continue;
+                    }
+                }
             }
             let Some(until) = controller.inner.gate.window_end() else {
                 return Poll::Pending;

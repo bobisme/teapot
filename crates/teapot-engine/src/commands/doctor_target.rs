@@ -462,31 +462,20 @@ pub async fn run(
                 continue;
             }
             let outbound = send_for(ctx, &target, row.backend, pinned_addr);
-            let replayed = match asupersync::time::timeout(
-                cx.now(),
-                remaining,
-                replay.send(&cx, &outbound),
-            )
-            .await
-            {
-                Err(_) => {
-                    backends.push(failed_backend(
-                        row.backend,
-                        None,
-                        format!(
-                            "the absolute doctor target deadline of {} s expired; this backend's wire outcome is unknown and teapot did not retry it",
-                            wall.as_secs()
-                        ),
-                    ));
-                    prior_failure = Some(row.backend);
-                    continue;
-                }
-                Ok(Err(error)) => {
+            // The absolute bound: the response timeout above restarts with
+            // every byte, so only this cuts a peer that drips. It is cut in
+            // band, so a started flow still ends `interrupted` (bn-1968).
+            let message = format!(
+                "the absolute doctor target deadline of {} s passed; teapot did not retry it",
+                wall.as_secs()
+            );
+            let replayed = match replay.send_by(&cx, deadline, &message, &outbound).await {
+                Err(error) => {
                     backends.push(failed_backend(row.backend, Some(false), error.to_string()));
                     prior_failure = Some(row.backend);
                     continue;
                 }
-                Ok(Ok(replayed)) => replayed,
+                Ok(replayed) => replayed,
             };
             let Some(hop) = replayed.last() else {
                 backends.push(failed_backend(

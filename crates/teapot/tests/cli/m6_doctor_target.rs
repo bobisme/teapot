@@ -90,6 +90,27 @@ fn advice_kinds(row: &Value) -> Vec<&str> {
     })
 }
 
+/// Starts the engine with `PATH` only the world's empty `bin`. `doctor
+/// --target` runs the installation checks after the target, and the
+/// browser-sandbox check launches any Chromium on `PATH` (a hosted CI runner
+/// has Google Chrome) for up to 30 s: that time would be counted against the
+/// target's deadline (bn-1968).
+fn start_engine(world: &World, extra: &[&str]) -> Value {
+    let bin = world.root().join("bin");
+    world.start_engine(&[("PATH", &bin)], extra)
+}
+
+/// The detail of the check `id` in a doctor result.
+fn check_detail<'a>(value: &'a Value, id: &str) -> &'a str {
+    value["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|row| row["id"] == id)
+        .and_then(|row| row["detail"].as_str())
+        .unwrap_or_else(|| panic!("no {id} check: {value:#}"))
+}
+
 fn doctor(world: &World, url: &str, extra: &[&str]) -> std::process::Output {
     let mut args = vec!["doctor", "--target", url, "--json"];
     args.extend_from_slice(extra);
@@ -128,8 +149,8 @@ fn scope_refusal_and_dry_run_are_zero_traffic() {
     let world = World::new();
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &["--pass", pass.to_str().expect("pass path"), "--insecure"],
     );
     let url = fixture_url(&testbed, "/app/challenge/fingerprint");
@@ -186,8 +207,8 @@ fn non_loopback_and_mixed_answers_are_refused_before_any_request() {
         configure_hosts(&world, &format!("\"{name}\" = {addresses}\n"));
         let testbed = Testbed::start().expect("testbed");
         let pass = write_pass(&world, testbed.https_addr().port());
-        world.start_engine(
-            &[],
+        start_engine(
+            &world,
             &["--pass", pass.to_str().expect("pass path"), "--insecure"],
         );
         assert_eq!(code(&world.run(&["scope", "add", name])), 0);
@@ -213,8 +234,8 @@ fn native_preflight_classifies_fingerprint_challenge_and_advises() {
     let world = World::new();
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &["--pass", pass.to_str().expect("pass path"), "--insecure"],
     );
     let scoped = world.run(&["scope", "add", "127.0.0.1"]);
@@ -249,8 +270,8 @@ fn literal_ip_trial_is_truthfully_native_only() {
     let world = World::new();
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &["--pass", pass.to_str().expect("pass path"), "--insecure"],
     );
     assert_eq!(code(&world.run(&["scope", "add", "127.0.0.1"])), 0);
@@ -277,8 +298,8 @@ fn loopback_trial_reports_unavailable_backend_without_sending_it() {
     let world = World::new();
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &["--pass", pass.to_str().expect("pass path"), "--insecure"],
     );
     assert_eq!(code(&world.run(&["scope", "add", "127.0.0.1"])), 0);
@@ -304,8 +325,8 @@ fn loopback_trial_covers_fingerprint_clearance_and_rechallenge_cases() {
     configure_hosts(&world, "\"localhost\" = \"127.0.0.1\"\n");
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &["--pass", pass.to_str().expect("pass path"), "--insecure"],
     );
     assert_eq!(code(&world.run(&["scope", "add", "localhost"])), 0);
@@ -366,8 +387,8 @@ fn hostname_trial_dry_run_counts_two_and_resolves_or_sends_nothing() {
     configure_hosts(&world, "\"localhost\" = \"127.0.0.1\"\n");
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &["--pass", pass.to_str().expect("pass path"), "--insecure"],
     );
     assert_eq!(code(&world.run(&["scope", "add", "localhost"])), 0);
@@ -391,8 +412,8 @@ fn target_diagnostic_never_follows_or_retries_a_redirect() {
     let world = World::new();
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &["--pass", pass.to_str().expect("pass path"), "--insecure"],
     );
     assert_eq!(code(&world.run(&["scope", "add", "127.0.0.1"])), 0);
@@ -414,8 +435,8 @@ fn upstream_proxy_mode_refuses_fingerprint_trial_before_any_request() {
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
     let mode = format!("upstream:http://127.0.0.1:{}", testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &[
             "--pass",
             pass.to_str().expect("pass path"),
@@ -444,8 +465,8 @@ fn absolute_deadline_stops_a_slow_drip_after_one_request() {
     world.config("[proxy]\nport = 0\nupstream-response-timeout-secs = 1\n");
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &["--pass", pass.to_str().expect("pass path"), "--insecure"],
     );
     assert_eq!(code(&world.run(&["scope", "add", "127.0.0.1"])), 0);
@@ -462,6 +483,11 @@ fn absolute_deadline_stops_a_slow_drip_after_one_request() {
         began.elapsed()
     );
     let value = json_lines(&stdout(&output)).pop().expect("result envelope");
+    // The time above is the target's alone: no browser was launched.
+    assert_eq!(
+        check_detail(&value, "browser-sandbox"),
+        "not checked: no browser found"
+    );
     let native = backend(target_row(&value), "native");
     assert!(
         native["error"]
@@ -482,8 +508,8 @@ fn hard_body_ceiling_closes_an_endless_response_after_one_request() {
     let world = World::new();
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &["--pass", pass.to_str().expect("pass path"), "--insecure"],
     );
     assert_eq!(code(&world.run(&["scope", "add", "127.0.0.1"])), 0);
@@ -518,8 +544,8 @@ fn second_backend_timeout_keeps_native_evidence_and_retry_warning() {
     );
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &["--pass", pass.to_str().expect("pass path"), "--insecure"],
     );
     assert_eq!(code(&world.run(&["scope", "add", "localhost"])), 0);
@@ -556,8 +582,8 @@ fn first_backend_pre_head_failure_keeps_ambiguous_and_not_attempted_rows() {
     );
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &["--pass", pass.to_str().expect("pass path"), "--insecure"],
     );
     assert_eq!(code(&world.run(&["scope", "add", "localhost"])), 0);
@@ -613,8 +639,8 @@ fn bot_protection_guide_native_preflight_runs_in_order() {
     let world = World::new();
     let testbed = Testbed::start().expect("testbed");
     let pass = write_pass(&world, testbed.https_addr().port());
-    world.start_engine(
-        &[],
+    start_engine(
+        &world,
         &["--pass", pass.to_str().expect("pass path"), "--insecure"],
     );
     let url = fixture_url(&testbed, "/hello");

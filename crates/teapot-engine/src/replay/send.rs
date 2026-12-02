@@ -67,7 +67,7 @@ use crate::gate::{Lease, Revoked};
 use crate::h2::upstream as h2;
 use crate::pipeline::capture::{BodyRecord, CaptureEvent, FlowFinal};
 use crate::pipeline::gate::{GateQuery, UNBOUND_TAG};
-use crate::stop::{Interruption, Ticket};
+use crate::stop::{Interruption, StopReason, Ticket};
 use crate::stream::{read_some, write_all, write_all_unflushed};
 use crate::upstream::backend::Purpose;
 use crate::upstream::connector::{
@@ -1047,6 +1047,29 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     .await;
                 return Err(error);
             }
+            Read::Stopped(interruption) if interruption.reason == StopReason::Deadline => {
+                // bn-1968: the send's own deadline, not a stop. The request
+                // went out (or, on an alternate transport, may have) and no
+                // answer came in time: an unknown outcome, with the
+                // deadline's tag beside it. Before the generic arm below,
+                // so an unknown physical count keeps the tag too.
+                let outcome = Outcome::Unknown {
+                    reason: format!(
+                        "{}; {}",
+                        interruption.message,
+                        super::outcome::physical_emission_description(
+                            "the request",
+                            written,
+                            sent_bytes_known
+                        )
+                    ),
+                };
+                rec.tag(cx, interruption.reason.tag()).await;
+                rec.tag(cx, OUTCOME_UNKNOWN_TAG).await;
+                let error = outcome.stored_error(resend && sent_bytes_known);
+                rec.end(cx, FlowState::Interrupted, end, Some(error)).await;
+                (outcome, FlowState::Interrupted)
+            }
             Read::Stopped(interruption) if !sent_bytes_known => {
                 let outcome = Outcome::Unknown {
                     reason: format!(
@@ -1574,10 +1597,17 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                                 );
                                 if wire_unknown {
                                     read = match read {
-                                        Read::Stopped(interruption) => Read::Unknown(format!(
-                                            "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
-                                            interruption.message
-                                        )),
+                                        // bn-1968: a deadline stays a deadline;
+                                        // the exchange's end makes it unknown
+                                        // with its tag.
+                                        Read::Stopped(interruption)
+                                            if interruption.reason != StopReason::Deadline =>
+                                        {
+                                            Read::Unknown(format!(
+                                                "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
+                                                interruption.message
+                                            ))
+                                        }
                                         Read::Revoked(revoked) => Read::Unknown(format!(
                                             "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
                                             revoked.message()
