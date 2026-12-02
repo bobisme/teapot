@@ -5,7 +5,7 @@ expression: body
 errors                   0
 findings.reported        0
 plan.endpoints           1
-plan.requests.at_most    10176
+plan.requests.at_most    10296
 plan.units               10000
 probe.requests           0
 progress.endpoints_done  0
@@ -15,6 +15,6 @@ sent                     0
 stage                    planned
 state                    planned
 Warn: authz.idor did not run: it compares the answers of two stored sessions and --sessions named none; give --sessions with two or more sessions to run it; nothing was sent for it
-Note: nothing was sent; the scan sends at most 10176 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1440 if no probe reacts and nothing is found); unmetered (no pass ceiling)
-Warn: with --methods all, 360 request(s) go to endpoints that are not GET or HEAD if nothing reacts, at most 2544: each repeats a state-changing request
-Note: macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 1080 request(s) of them if nothing reacts, at most 7632
+Note: nothing was sent; the scan sends at most 10296 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1560 if no probe reacts and nothing is found); unmetered (no pass ceiling)
+Warn: with --methods all, 390 request(s) go to endpoints that are not GET or HEAD if nothing reacts, at most 2574: each repeats a state-changing request
+Note: macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 1170 request(s) of them if nothing reacts, at most 7722

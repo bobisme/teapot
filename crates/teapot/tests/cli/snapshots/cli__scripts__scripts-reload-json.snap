@@ -290,28 +290,28 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "disclosure.stack-trace",
             "kind": "passive",
-            "line": 166,
+            "line": 172,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.internal-ip",
             "kind": "passive",
-            "line": 232,
+            "line": 238,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.source-map",
             "kind": "passive",
-            "line": 285,
+            "line": 291,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.directory-listing",
             "kind": "passive",
-            "line": 347,
+            "line": 353,
             "severity": "low",
             "state": "enabled"
           }
@@ -823,7 +823,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "traversal.file",
             "kind": "active",
-            "line": 70,
+            "line": 92,
             "severity": "high",
             "state": "enabled"
           }
@@ -897,14 +897,14 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "redirect.open",
             "kind": "active",
-            "line": 111,
+            "line": 151,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "crlf.header",
             "kind": "active",
-            "line": 203,
+            "line": 257,
             "severity": "medium",
             "state": "enabled"
           }

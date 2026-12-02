@@ -72,8 +72,8 @@ expression: body
       "notes": [],
       "points": 16,
       "requests": {
-        "at_most": 4108,
-        "exact_if_silent": 696
+        "at_most": 4146,
+        "exact_if_silent": 734
       },
       "skipped": [
         {
@@ -91,8 +91,8 @@ expression: body
           "exact_if_silent": 6
         },
         "payloads": {
-          "at_most": 654,
-          "exact_if_silent": 642
+          "at_most": 692,
+          "exact_if_silent": 680
         },
         "probes": {
           "at_most": 48,
@@ -160,7 +160,7 @@ expression: body
       "flows": "<flow-1>",
       "kind": "url"
     },
-    "sent": 498,
+    "sent": 525,
     "session": {
       "name": null,
       "source": "none"
@@ -202,7 +202,7 @@ expression: body
     "stage": "done",
     "started": "<time>",
     "state": "completed",
-    "units": 498,
+    "units": 525,
     "units_left": null
   }
 }

@@ -5,8 +5,8 @@ expression: body
 errors                   0
 findings.reported        0
 plan.endpoints           2
-plan.requests.at_most    4108
-plan.units               4108
+plan.requests.at_most    4146
+plan.units               4146
 probe.requests           0
 progress.endpoints_done  0
 progress.work_ran        0
@@ -15,4 +15,4 @@ sent                     0
 stage                    planned
 state                    planned
 Warn: authz.idor did not run: it compares the answers of two stored sessions and --sessions named none; give --sessions with two or more sessions to run it; nothing was sent for it
-Note: nothing was sent; the scan sends at most 4108 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 696 if no probe reacts and nothing is found); unmetered (no pass ceiling)
+Note: nothing was sent; the scan sends at most 4146 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 734 if no probe reacts and nothing is found); unmetered (no pass ceiling)

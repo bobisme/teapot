@@ -22,7 +22,7 @@ use teapot_testbed::server::Testbed;
 
 const GUARD: Duration = Duration::from_secs(90);
 const CHECK: &str = "traversal.file";
-const DECLARED_THOROUGH: u64 = 10;
+const DECLARED_THOROUGH: u64 = 13;
 
 struct Lab {
     _tmp: tempfile::TempDir,
@@ -224,7 +224,7 @@ fn the_clean_twin_and_an_all_404_endpoint_are_silent() {
         assert_eq!(report["findings"]["reported"], 0, "{path}: {report}");
         assert_eq!(lab.query("SELECT count(*) FROM findings"), before, "{path}");
         let own = own_sends(&report, sent);
-        assert_eq!(own, 9, "one control and eight bounded reads: {report}");
+        assert_eq!(own, 12, "one control and eleven bounded reads: {report}");
         assert!(own <= DECLARED_THOROUGH);
     }
     lab.stop();

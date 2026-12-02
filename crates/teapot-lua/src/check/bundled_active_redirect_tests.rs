@@ -43,6 +43,9 @@ const CRLF: &str = "crlf.header";
 /// The declared payload ceiling of each check, thorough profile (the most a
 /// run may send: the lab test reads the same numbers from the scan).
 const REDIRECT_CEILING: usize = 4;
+/// The same, for a parameter whose value is an absolute URL (bn-35jk): the
+/// three shapes, four allow-list shapes and the control.
+const REDIRECT_URL_CEILING: usize = 8;
 const CRLF_CEILING: usize = 4;
 
 type Answer = Box<dyn Fn(&[u8], usize) -> CheckResponse + Send + Sync>;
@@ -218,6 +221,15 @@ impl Run {
 }
 
 fn run(check: &str, answer: impl Fn(&[u8], usize) -> CheckResponse + Send + Sync + 'static) -> Run {
+    run_at(check, "/go?url=%2Fhome", answer)
+}
+
+/// `run` at a captured request with the target `target`.
+fn run_at(
+    check: &str,
+    target: &str,
+    answer: impl Fn(&[u8], usize) -> CheckResponse + Send + Sync + 'static,
+) -> Run {
     let site = Arc::new(Site {
         answer: Box::new(answer),
         sends: Mutex::new(Vec::new()),
@@ -227,7 +239,12 @@ fn run(check: &str, answer: impl Fn(&[u8], usize) -> CheckResponse + Send + Sync
     });
     let runner: Arc<dyn OpRunner> = Arc::clone(&site) as Arc<dyn OpRunner>;
     let host = CheckHost::start(Limits::default(), runner, loaded()).expect("start");
-    let snap = snapshot();
+    let mut snap = snapshot();
+    snap.flow.request.line = Some(RequestLine {
+        method: "GET".into(),
+        target: target.into(),
+        version: HttpVersion::Http11,
+    });
     let point = points(&snap.flow.request, b"", &Options::default())
         .into_iter()
         .find(|p| p.name == "url")
@@ -758,6 +775,181 @@ fn what_a_run_declares_is_what_it_may_send() {
         .find(|b| b.name == "active-redirect-crlf")
         .expect("bundled")
         .text;
-    assert!(source.contains("payloads = { quick = 2, standard = 4, thorough = 4 }"));
+    assert!(source.contains("payloads = { quick = 2, standard = 8, thorough = 8 }"));
     assert!(source.contains("payloads = { quick = 2, standard = 3, thorough = 4 }"));
+}
+
+// ---------------------------------------------------------------------------
+// Allow-list bypass shapes (bn-35jk)
+// ---------------------------------------------------------------------------
+
+/// What a weak allow-list accepts.
+type Accept = fn(&str) -> bool;
+
+const ALLOWED: &str = "https://github.com/juice-shop/juice-shop";
+const ALLOWED_TARGET: &str = "/go?url=https%3A%2F%2Fgithub.com%2Fjuice-shop%2Fjuice-shop";
+
+/// A site that sends the visitor on when the value CONTAINS an allowed URL
+/// (Juice Shop's check), and answers 406 otherwise.
+fn contains_allowed(payload: &[u8]) -> CheckResponse {
+    if text(payload).contains(ALLOWED) {
+        redirect_to(payload)
+    } else {
+        answer(406, &[], "Unrecognized target URL for redirect")
+    }
+}
+
+#[test]
+fn a_contains_check_on_an_allowed_url_is_beaten_by_the_url_kept_in_the_query() {
+    let run = run_at(REDIRECT, ALLOWED_TARGET, |p, _| contains_allowed(p));
+    assert_eq!(
+        run.sends,
+        [
+            "https://example.invalid/",
+            "//example.invalid/",
+            "/\\example.invalid/",
+            "https://example.invalid/?x=https://github.com/juice-shop/juice-shop",
+            "https://check-b.example.invalid/?x=https://github.com/juice-shop/juice-shop",
+        ],
+        "three plain shapes, then the first allow-list shape, then its control"
+    );
+    let r = run.one();
+    assert_eq!(r.confidence, Confidence::Firm);
+    assert_eq!(r.detail["shape"], "allowlist-query");
+    assert_eq!(r.detail["confirmed"], true);
+    verify_parses(r);
+}
+
+#[test]
+fn each_allow_list_shape_is_found_where_its_check_is_weak() {
+    // (name, what the site accepts, the shape that must win)
+    let cases: [(&str, Accept); 3] = [
+        // Only the fragment form: a check that looks for the URL after `#`.
+        ("allowlist-fragment", |s| {
+            s.starts_with("https://") && s.contains("/#https://github.com/")
+        }),
+        // A prefix check: the value starts with the allowed host's name.
+        ("allowlist-subdomain", |s| {
+            s.starts_with("https://github.com.")
+        }),
+        // A check that reads the user-info part as the host.
+        ("allowlist-userinfo", |s| {
+            s.starts_with("https://github.com@")
+        }),
+    ];
+    for (shape, accept) in cases {
+        let run = run_at(REDIRECT, ALLOWED_TARGET, move |p, _| {
+            if accept(&text(p)) {
+                redirect_to(p)
+            } else {
+                answer(406, &[], "no")
+            }
+        });
+        let r = run.one();
+        assert_eq!(r.detail["shape"], shape, "{:?}", run.sends);
+        assert_eq!(r.confidence, Confidence::Firm, "{shape}");
+        assert!(run.sends.len() <= REDIRECT_URL_CEILING, "{:?}", run.sends);
+    }
+}
+
+#[test]
+fn the_subdomain_shape_judges_the_redirect_by_the_host_it_wrote() {
+    // A site that redirects to the allowed host itself, whatever it is sent,
+    // is no finding: the Location host is not the one teapot wrote.
+    let run = run_at(REDIRECT, ALLOWED_TARGET, |_, _| {
+        answer(302, &[("Location", ALLOWED)], "")
+    });
+    silent(&run);
+    assert_eq!(
+        run.sends.len(),
+        7,
+        "every shape once, no control: {:?}",
+        run.sends
+    );
+    assert!(run.sends.len() <= REDIRECT_URL_CEILING);
+}
+
+#[test]
+fn a_strict_allow_list_is_silent_after_every_shape() {
+    let run = run_at(REDIRECT, ALLOWED_TARGET, |p, _| {
+        if text(p) == ALLOWED {
+            redirect_to(p)
+        } else {
+            answer(406, &[], "Unrecognized target URL for redirect")
+        }
+    });
+    silent(&run);
+    assert_eq!(run.sends.len(), 7);
+}
+
+#[test]
+fn a_parameter_that_is_not_an_absolute_url_gets_no_allow_list_shapes() {
+    for target in [
+        "/go?url=%2Fhome",
+        "/go?url=home",
+        "/go?url=ftp%3A%2F%2Fgithub.com%2Fx",
+        "/go?url=",
+    ] {
+        let run = run_at(REDIRECT, target, |_, _| answer(200, &[], "ok"));
+        silent(&run);
+        assert_eq!(run.sends.len(), 3, "{target}: {:?}", run.sends);
+    }
+}
+
+#[test]
+fn an_allow_list_hit_the_control_does_not_repeat_is_a_single_odd_answer() {
+    let run = run_at(REDIRECT, ALLOWED_TARGET, |p, n| {
+        // Only the one send of the first allow-list shape redirects.
+        if n == 3 {
+            redirect_to(p)
+        } else {
+            answer(406, &[], "no")
+        }
+    });
+    silent(&run);
+}
+
+#[test]
+fn the_finding_detail_holds_a_template_never_the_captured_original() {
+    let target = "/go?url=https%3A%2F%2Fgithub.com%2FPATHMARK-9f2c1%2Fx%3Fzq%3DQRYMARK-7c1d4";
+    let cases: [(&str, &str, Accept); 4] = [
+        (
+            "allowlist-query",
+            "https://<reserved-host>/?x=<original>",
+            |s| s.contains("/?x=https://github.com/PATHMARK-9f2c1"),
+        ),
+        (
+            "allowlist-fragment",
+            "https://<reserved-host>/#<original>",
+            |s| s.contains("/#https://github.com/PATHMARK"),
+        ),
+        (
+            "allowlist-subdomain",
+            "https://<original-host>.<reserved-host>/",
+            |s| s.starts_with("https://github.com."),
+        ),
+        (
+            "allowlist-userinfo",
+            "https://<original-host>@<reserved-host>/",
+            |s| s.starts_with("https://github.com@"),
+        ),
+    ];
+    for (shape, template, accept) in cases {
+        let run = run_at(REDIRECT, target, move |p, _| {
+            if accept(&text(p)) {
+                redirect_to(p)
+            } else {
+                answer(406, &[], "no")
+            }
+        });
+        assert_eq!(run.reports.len(), 1, "{shape}: {:?}", run.sends);
+        let r = run.one();
+        assert_eq!(r.detail["shape"], shape);
+        assert_eq!(r.detail["payload"], template);
+        assert_eq!(r.detail["reserved_host"], "example.invalid");
+        let all = r.detail.to_string();
+        for marker in ["PATHMARK", "QRYMARK", "github.com"] {
+            assert!(!all.contains(marker), "{shape}: {all}");
+        }
+    }
 }

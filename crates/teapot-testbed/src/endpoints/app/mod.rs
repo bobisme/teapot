@@ -33,3 +33,5 @@ pub mod state;
 // M6 (notes/m6-layout.md): ownership in each module.
 pub mod challenge;
 pub mod demo;
+// bn-35jk: fixtures for the third-party validation gaps G5 to G8.
+pub mod gaps;

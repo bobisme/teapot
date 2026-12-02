@@ -373,6 +373,8 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         super::challenge::ROUTES,
         // bn-3pxi: Demo landing and tour targets.
         super::demo::ROUTES,
+        // bn-35jk: Fixtures for the third-party validation gaps G5 to G8.
+        super::gaps::ROUTES,
     ]
 }
 
@@ -477,6 +479,10 @@ where
     // bn-3pxi: Demo landing and tour targets.
     if let Some(call) = miss.find(req, super::demo::ROUTES) {
         return super::demo::serve(conn, req, &call).await;
+    }
+    // bn-35jk: Fixtures for the third-party validation gaps G5 to G8.
+    if let Some(call) = miss.find(req, super::gaps::ROUTES) {
+        return super::gaps::serve(conn, req, &call).await;
     }
 
     if miss.allow.is_empty() {

@@ -1053,3 +1053,84 @@ fn an_ordinary_page_gets_nothing_from_this_pack() {
     page.request.push(("Cookie", "sid=abc".to_owned()));
     silent(&page);
 }
+
+// ---- bn-35jk: HTML error pages, listings of serve-index and IIS -----------
+
+const EXPRESS_FRAMES: &str = "<pre>Error: boom<br> &nbsp; &nbsp;at /app/build/routes/redirect.js:18:18<br> &nbsp; &nbsp;at Layer.handle [as handle_request] (/app/node_modules/express/lib/router/layer.js:95:5)<br> &nbsp; &nbsp;at next (/app/node_modules/express/lib/router/route.js:149:13)</pre>";
+
+#[test]
+fn an_express_html_error_page_with_nbsp_before_at_is_a_node_trace() {
+    let page = reply("text/html", 500, EXPRESS_FRAMES);
+    assert_eq!(traces(&page), ["node"]);
+    let reports = judge(&page);
+    let r = one(&reports, "disclosure.stack-trace");
+    assert_eq!(r["detail"]["frames"], 3, "the path-only frame counts too");
+    // List form, as Express writes it.
+    let list = reply(
+        "text/html",
+        500,
+        "<ul><li> &nbsp; &nbsp;at Layer.handle (/app/node_modules/express/lib/router/layer.js:95:5)</li><li> &nbsp; &nbsp;at next (/app/node_modules/express/lib/router/route.js:149:13)</li></ul>",
+    );
+    assert_eq!(traces(&list), ["node"]);
+    // Frames with no function name and no parentheses, two of them.
+    let bare = reply(
+        "text/plain",
+        500,
+        "Error: x\n    at /srv/app/a.js:1:2\n    at /srv/app/b.js:3:4\n",
+    );
+    assert_eq!(traces(&bare), ["node"]);
+}
+
+#[test]
+fn nbsp_and_path_text_that_is_not_a_trace_stays_silent() {
+    for body in [
+        // One frame only.
+        "<pre>&nbsp; &nbsp;at /srv/app/a.js:1:2</pre>",
+        // Prose with a path and no line and column.
+        "<p>Meet me&nbsp;at /srv/app/a.js and then&nbsp;at /srv/app/b.js again.</p>",
+        // A URL path is not a frame without a file extension and line.
+        "<p>&nbsp;at /api/users:1:2 &nbsp;at /api/orders:3:4</p>",
+    ] {
+        assert!(traces(&reply("text/html", 500, body)).is_empty(), "{body}");
+    }
+}
+
+#[test]
+fn serve_index_and_iis_listings_are_found_and_their_lookalikes_are_not() {
+    let serve_index = html(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>listing directory /ftp</title></head><body class=\"directory\"><div id=\"wrapper\"><h1><a href=\"/\">~</a>/<a href=\"/ftp\">ftp</a></h1><ul id=\"files\"><li><a href=\"/ftp/quarantine\" class=\"icon icon-directory\"><span class=\"name\">quarantine</span></a></li></ul></div></body></html>",
+    );
+    assert_eq!(
+        one(&judge(&serve_index), "disclosure.directory-listing")["detail"]["server"],
+        "node-serve-index"
+    );
+    let iis = html(
+        "<html><head><title>localhost - /ftp/</title></head><body><H1>localhost - /ftp/</H1><hr>\r\n\r\n<pre><A HREF=\"/\">[To Parent Directory]</A><br><br> 1/1/2024  1:00 PM    123 <A HREF=\"/ftp/a.pdf\">a.pdf</A><br></pre><hr></body></html>",
+    );
+    assert_eq!(
+        one(&judge(&iis), "disclosure.directory-listing")["detail"]["server"],
+        "iis"
+    );
+    // The IIS root has no parent link; the title, heading and <pre> carry it.
+    let iis_root = html(
+        "<html><head><title>localhost:8080 - /</title></head><body><H1>localhost:8080 - /</H1><hr>\r\n<pre><br><A HREF=\"/a/\">a</A><br></pre><hr></body></html>",
+    );
+    assert_eq!(
+        one(&judge(&iis_root), "disclosure.directory-listing")["detail"]["server"],
+        "iis"
+    );
+    for body in [
+        // A product page whose title has the same shape, with no <pre> listing.
+        "<html><head><title>Acme - /pricing</title></head><body><h1>Acme - /pricing</h1><p>Plans</p></body></html>",
+        // A title in the same shape and a heading, no hr and pre.
+        "<html><head><title>docs - /guide</title></head><body><h1>docs - /guide</h1><pre>code</pre></body></html>",
+        // The words in prose, or a title with no path.
+        "<html><head><title>listing directory</title></head><body><p>Use listing directory /x to see.</p></body></html>",
+        "<html><head><title>Listing directories in Node</title></head><body><p>serve-index</p></body></html>",
+    ] {
+        assert!(
+            !fires(&html(body), "disclosure.directory-listing"),
+            "{body}"
+        );
+    }
+}

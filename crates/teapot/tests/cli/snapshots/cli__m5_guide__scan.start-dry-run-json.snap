@@ -11,7 +11,7 @@ expression: body
     },
     {
       "level": "info",
-      "message": "nothing was sent; the scan sends at most 4108 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 696 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
+      "message": "nothing was sent; the scan sends at most 4146 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 734 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
       "type": "dry-run"
     }
   ],
@@ -73,8 +73,8 @@ expression: body
       "notes": [],
       "points": 16,
       "requests": {
-        "at_most": 4108,
-        "exact_if_silent": 696
+        "at_most": 4146,
+        "exact_if_silent": 734
       },
       "skipped": [
         {
@@ -92,8 +92,8 @@ expression: body
           "exact_if_silent": 6
         },
         "payloads": {
-          "at_most": 654,
-          "exact_if_silent": 642
+          "at_most": 692,
+          "exact_if_silent": 680
         },
         "probes": {
           "at_most": 48,
@@ -112,7 +112,7 @@ expression: body
         "at_most": 0,
         "exact_if_silent": 0
       },
-      "units": 4108,
+      "units": 4146,
       "units_left": null,
       "work": 94
     },

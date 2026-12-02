@@ -28,19 +28,46 @@ const CONTROL: &str = "tpt-file-control-4d7a.txt";
 const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\nsecret-file-row-8d41f\n";
 const WIN_INI: &str = "; fixture\r\n[fonts]\r\n[extensions]\r\nsecret-file-row-8d41f\r\n";
 
-const PROBES: [(&str, &str, &str); 8] = [
-    ("../../etc/passwd", "etc-passwd", "plain"),
-    ("..%2F..%2Fetc%2Fpasswd", "etc-passwd", "url-encoded"),
+const PROBES: [(&str, &str, &str); 11] = [
+    ("../../../../../../../../etc/passwd", "etc-passwd", "plain"),
     (
-        "..%252F..%252Fetc%252Fpasswd",
+        "..%2F..%2F..%2F..%2F..%2F..%2F..%2F..%2Fetc%2Fpasswd",
+        "etc-passwd",
+        "url-encoded",
+    ),
+    (
+        "..%252F..%252F..%252F..%252F..%252F..%252F..%252F..%252Fetc%252Fpasswd",
         "etc-passwd",
         "double-encoded",
     ),
     ("/etc/passwd", "etc-passwd", "absolute"),
-    ("..\\..\\windows\\win.ini", "win-ini", "plain"),
-    ("..%5C..%5Cwindows%5Cwin.ini", "win-ini", "url-encoded"),
     (
-        "..%255C..%255Cwindows%255Cwin.ini",
+        "....//....//....//....//....//....//....//....//etc/passwd",
+        "etc-passwd",
+        "nested-dots",
+    ),
+    (
+        "..;/..;/..;/..;/..;/..;/..;/..;/etc/passwd",
+        "etc-passwd",
+        "semicolon",
+    ),
+    (
+        "../../../../../../../../etc/passwd%00",
+        "etc-passwd",
+        "null-byte",
+    ),
+    (
+        "..\\..\\..\\..\\..\\..\\..\\..\\windows\\win.ini",
+        "win-ini",
+        "plain",
+    ),
+    (
+        "..%5C..%5C..%5C..%5C..%5C..%5C..%5C..%5Cwindows%5Cwin.ini",
+        "win-ini",
+        "url-encoded",
+    ),
+    (
+        "..%255C..%255C..%255C..%255C..%255C..%255C..%255C..%255Cwindows%255Cwin.ini",
         "win-ini",
         "double-encoded",
     ),
@@ -366,4 +393,68 @@ fn the_finding_keeps_only_shape_and_a_working_verify_rule() {
     };
     assert!(matches(PASSWD));
     assert!(!matches("no such file\n"));
+}
+
+/// How many `../` a payload climbs before it names `etc/passwd` (None when
+/// it is not that shape). Evasion forms are not counted.
+fn climbs(input: &str) -> Option<usize> {
+    let rest = input.strip_suffix("etc/passwd")?;
+    let n = rest.matches("../").count();
+    (rest == "../".repeat(n)).then_some(n)
+}
+
+#[test]
+fn a_file_five_levels_down_is_found_by_the_plain_form_and_two_levels_would_not() {
+    // DVWA's shape (bn-35jk): the document directory is five levels below
+    // the root, so fewer than five `../` stay inside it.
+    let site: Site = Box::new(|input| match climbs(input) {
+        Some(n) if n >= 5 => answer(200, PASSWD.as_bytes(), 0),
+        _ => answer(404, b"no such file\n", 0),
+    });
+    let outcome = run_on(site);
+    assert_eq!(outcome.reports.len(), 1, "{:?}", outcome.sent);
+    assert_eq!(outcome.reports[0].detail["variant"], "plain");
+    assert_eq!(climbs("../../etc/passwd"), Some(2));
+    assert_eq!(outcome.sent.len(), 3, "control, hit, confirmation");
+}
+
+#[test]
+fn a_filter_that_strips_the_pattern_once_is_found_by_the_nested_form() {
+    // `....//` becomes `../` after one pass of `replace("../", "")`.
+    let site: Site = Box::new(|input| {
+        let once = input.replacen("../", "", usize::MAX);
+        if once.starts_with("../") && once.ends_with("etc/passwd") && input.contains("....//") {
+            answer(200, PASSWD.as_bytes(), 0)
+        } else {
+            answer(404, b"no such file\n", 0)
+        }
+    });
+    let outcome = run_on(site);
+    assert_eq!(outcome.reports.len(), 1, "{:?}", outcome.sent);
+    assert_eq!(outcome.reports[0].detail["variant"], "nested-dots");
+}
+
+#[test]
+fn a_forced_extension_is_found_by_the_null_byte_form_and_only_there() {
+    let site: Site = Box::new(|input| match input.strip_suffix("%00") {
+        Some(name) if climbs(name).is_some() => answer(200, PASSWD.as_bytes(), 0),
+        _ => answer(404, b"no such file\n", 0),
+    });
+    let outcome = run_on(site);
+    assert_eq!(outcome.reports.len(), 1, "{:?}", outcome.sent);
+    assert_eq!(outcome.reports[0].detail["variant"], "null-byte");
+}
+
+#[test]
+fn the_worst_case_is_thirteen_requests_a_point() {
+    // Control, eleven probes, and a confirmation of the last one.
+    let outcome = run_on(Box::new(|input| {
+        if input == PROBES[10].0 {
+            answer(200, WIN_INI.as_bytes(), 0)
+        } else {
+            answer(404, b"no such file\n", 0)
+        }
+    }));
+    assert_eq!(outcome.reports.len(), 1);
+    assert_eq!(outcome.sent.len(), 13);
 }

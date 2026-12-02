@@ -143,13 +143,19 @@ t.check.passive{
 -- Stack traces --------------------------------------------------------------
 
 -- Each language: how many frames it takes, a pattern for one frame.
+-- A frame starts after white space, an escaped tab or newline, the start of
+-- the text, or `;` or `>`: an HTML error page (Express's default) writes
+-- `&nbsp; &nbsp;at Layer.handle (...)`, so `at` follows `;` (bn-35jk).
 local TRACES = {
   { name = "java", need = 2,
-    frame = [[(?-u)(?:\s|\\[tn]|^)at [A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z0-9_$<>]+)+\((?:[A-Za-z0-9_$]+\.(?:java|kt|scala|groovy):[0-9]+|Native Method|Unknown Source)\)]] },
+    frame = [[(?-u)(?:\s|\\[tn]|^|[;>])at [A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z0-9_$<>]+)+\((?:[A-Za-z0-9_$]+\.(?:java|kt|scala|groovy):[0-9]+|Native Method|Unknown Source)\)]] },
   { name = "dotnet", need = 1,
-    frame = [[(?-u)(?:\s|\\[tn]|^)at [A-Za-z_][A-Za-z0-9_.<>`+]*\([^)\n]{0,200}\) in [^\n]{1,200}:line [0-9]+]] },
+    frame = [[(?-u)(?:\s|\\[tn]|^|[;>])at [A-Za-z_][A-Za-z0-9_.<>`+]*\([^)\n]{0,200}\) in [^\n]{1,200}:line [0-9]+]] },
   { name = "node", need = 2,
-    frame = [[(?-u)(?:\s|\\[tn]|^)at [^\n()]{1,100} \((?:/|[A-Za-z]:\\|file:|node:)[^)\n]{1,200}\)]] },
+    -- `at /path/file.js:1:2` (no function name, no parentheses; first, so a
+    -- name part cannot swallow it and the frame after it) and
+    -- `at fn (/path/file.js:1:2)`.
+    frame = [[(?-u)(?:\s|\\[tn]|^|[;>])at (?:(?:/|[A-Za-z]:\\|file:|node:)[^\s()<>]{1,200}\.[A-Za-z0-9]{1,6}:[0-9]+:[0-9]+|[^\n()]{1,100} \((?:/|[A-Za-z]:\\|file:|node:)[^)\n]{1,200}\))]] },
   { name = "php", need = 2,
     frame = [[(?-u)#[0-9]+ [^\n]{1,200}\.php\([0-9]+\): ]] },
   { name = "ruby", need = 2,
@@ -349,7 +355,7 @@ t.check.passive{
   title = "A directory listing is shown",
   severity = "low",
   confidence = "firm",
-  description = "The server answered with an automatic directory listing (\"Index of /path\"), which names every file in the directory, including backups, exports and files nobody links to.",
+  description = "The server answered with an automatic directory listing (\"Index of /path\", \"listing directory /path\", \"host - /path\"), which names every file in the directory, including backups, exports and files nobody links to.",
   remediation = "Turn directory indexing off (Apache: Options -Indexes; nginx: autoindex off; IIS: Directory Browsing disabled) and serve an index page or a 403.",
   run = function(flow)
     local resp, body = read(flow, function(k) return k == "text/html" or k == "application/xhtml+xml" end)
@@ -362,6 +368,13 @@ t.check.passive{
       end
     elseif re.find([[(?is)<title>\s*Directory listing for /[^<]{0,300}</title>]], body) then
       server = "python"
+    elseif re.find([[(?s)<title>\s*listing directory /[^<]{0,300}</title>]], body) then
+      -- Node serve-index (bn-35jk): its lower case title is its own.
+      server = "node-serve-index"
+    elseif re.find([[(?is)<title>\s*[A-Za-z0-9._-]{1,100}(?::[0-9]{1,5})? - /[^<]{0,300}</title>]], body)
+      and re.find([[(?is)<h1>[^<]{1,300}</h1>\s*<hr>\s*<pre>]], body) then
+      -- IIS: "<host> - /dir/" as title and heading, the listing in <pre>.
+      server = "iis"
     elseif re.find([=[\[To Parent Directory\]]=], body) then
       server = "iis"
     end

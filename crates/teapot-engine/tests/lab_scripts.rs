@@ -31,6 +31,7 @@ mod active_xss;
 // bn-3bdi: the bundled in-band XXE check through a real scan.
 #[path = "lab/active_xxe.rs"]
 mod active_xxe;
+// bn-35jk: the fixtures for the third-party validation gaps G5 to G8.
 #[path = "lab/allocator.rs"]
 mod allocator;
 #[path = "lab/authz_compare.rs"]
@@ -81,6 +82,8 @@ mod h2_replay;
 mod h2_translation;
 #[path = "lab/h2_upstream.rs"]
 mod h2_upstream;
+#[path = "lab/reality_gaps.rs"]
+mod reality_gaps;
 // bn-rf42: a pass and ledger written under hallpass df90119 still read the same.
 #[path = "lab/hallpass_disk.rs"]
 mod hallpass_disk;

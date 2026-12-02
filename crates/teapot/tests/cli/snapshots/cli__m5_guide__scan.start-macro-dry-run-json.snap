@@ -11,17 +11,17 @@ expression: body
     },
     {
       "level": "info",
-      "message": "nothing was sent; the scan sends at most 10176 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1440 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
+      "message": "nothing was sent; the scan sends at most 10296 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1560 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
       "type": "dry-run"
     },
     {
       "level": "warn",
-      "message": "with --methods all, 360 request(s) go to endpoints that are not GET or HEAD if nothing reacts, at most 2544: each repeats a state-changing request",
+      "message": "with --methods all, 390 request(s) go to endpoints that are not GET or HEAD if nothing reacts, at most 2574: each repeats a state-changing request",
       "type": "state-changing"
     },
     {
       "level": "info",
-      "message": "macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 1080 request(s) of them if nothing reacts, at most 7632",
+      "message": "macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 1170 request(s) of them if nothing reacts, at most 7722",
       "type": "macro-steps"
     }
   ],
@@ -85,8 +85,8 @@ expression: body
       "notes": [],
       "points": 9,
       "requests": {
-        "at_most": 10176,
-        "exact_if_silent": 1440
+        "at_most": 10296,
+        "exact_if_silent": 1560
       },
       "skipped": [
         {
@@ -104,12 +104,12 @@ expression: body
           "exact_if_silent": 3
         },
         "macro_steps": {
-          "at_most": 7632,
-          "exact_if_silent": 1080
+          "at_most": 7722,
+          "exact_if_silent": 1170
         },
         "payloads": {
-          "at_most": 348,
-          "exact_if_silent": 330
+          "at_most": 378,
+          "exact_if_silent": 360
         },
         "probes": {
           "at_most": 27,
@@ -125,8 +125,8 @@ expression: body
         }
       },
       "state_changing": {
-        "at_most": 2544,
-        "exact_if_silent": 360
+        "at_most": 2574,
+        "exact_if_silent": 390
       },
       "units": 10000,
       "units_left": null,

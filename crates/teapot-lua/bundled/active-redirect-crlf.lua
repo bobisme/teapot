@@ -17,6 +17,9 @@
 --   redirected to in the same way; when the site answers the control
 --   differently the first answer was a single odd one and nothing is
 --   reported; `tentative` when the control could not be sent.
+--   When the parameter's own value is an absolute http(s) URL, four more
+--   shapes keep that value where an allow-list check on the whole string
+--   looks for it (see ALLOW_SHAPES): bn-35jk.
 --
 -- crlf.header
 --   Writes a line break and a header line of a marker name into a parameter
@@ -52,11 +55,48 @@ end
 local HOST_A = "example.invalid"
 local HOST_B = "check-b.example.invalid"
 
+-- A shape writes `h` (a reserved host) into a value. `make(h, o)` is the
+-- value; `host(h, o)` is the host a redirect it caused must go to. `o` is the
+-- parameter's original value (`o.url`) and its host (`o.host`): the allow-list
+-- shapes (bn-35jk) need it, and are tried only when the original is an
+-- absolute http(s) URL, the one case where an application checks a value
+-- against a list. Each keeps the original where a "contains" or "starts with"
+-- check on the whole value looks for it:
+--   * `https://h/?x=<original>`   the original sits in the query
+--   * `https://h/#<original>`     the original sits in the fragment
+--   * `https://<orig-host>.h/`    the original host is a label of ours
+--   * `https://<orig-host>@h/`    the original host is the user-info
+local function same_host(h) return h end
 local SHAPES = {
-  { name = "absolute", make = function(h) return "https://" .. h .. "/" end },
-  { name = "scheme-relative", make = function(h) return "//" .. h .. "/" end },
-  { name = "backslash", make = function(h) return "/\\" .. h .. "/" end },
+  { name = "absolute", make = function(h) return "https://" .. h .. "/" end, host = same_host },
+  { name = "scheme-relative", make = function(h) return "//" .. h .. "/" end, host = same_host },
+  { name = "backslash", make = function(h) return "/\\" .. h .. "/" end, host = same_host },
 }
+
+local ALLOW_SHAPES = {
+  { name = "allowlist-query",
+    make = function(h, o) return "https://" .. h .. "/?x=" .. o.url end, host = same_host,
+    template = "https://<reserved-host>/?x=<original>" },
+  { name = "allowlist-fragment",
+    make = function(h, o) return "https://" .. h .. "/#" .. o.url end, host = same_host,
+    template = "https://<reserved-host>/#<original>" },
+  { name = "allowlist-subdomain",
+    make = function(h, o) return "https://" .. o.host .. "." .. h .. "/" end,
+    host = function(h, o) return o.host .. "." .. h end,
+    template = "https://<original-host>.<reserved-host>/" },
+  { name = "allowlist-userinfo",
+    make = function(h, o) return "https://" .. o.host .. "@" .. h .. "/" end, host = same_host,
+    template = "https://<original-host>@<reserved-host>/" },
+}
+
+-- The original value as `{ url, host }` when it is an absolute http(s) URL
+-- with a plain host name, else nil.
+local function original_of(value)
+  if type(value) ~= "string" or #value > 512 then return nil end
+  local m = re.match([[^(?i:https?)://([A-Za-z0-9.-]{1,100})(?::[0-9]{1,5})?(?:[/?#]|$)]], value)
+  if not m then return nil end
+  return { url = value, host = m[1]:lower() }
+end
 
 -- The host a browser would go to for `url`, lower case, or nil when `url`
 -- stays on the site (a path, a query, a fragment, or no authority at all).
@@ -115,7 +155,10 @@ t.check.active{
   description = "A parameter decides where the application redirects the visitor, and it accepted an address on another site: the answer's Location (or a meta refresh) went to the host teapot wrote there. An attacker can send a victim a link on this site that lands on a site of the attacker's choice, which makes phishing links look trustworthy and can leak tokens that travel in the URL.",
   remediation = "Redirect only to paths on this site, or to targets chosen from a fixed list by key. If a full URL must be accepted, parse it and compare its host with an allow list; refuse URLs that start with // or \\ and URLs with a user-info part.",
   points = { "query", "body" },
-  payloads = { quick = 2, standard = 4, thorough = 4 },
+  -- Worst case: the three shapes, then (a URL-valued parameter only) the
+  -- four allow-list shapes, then the control. A parameter that does not hold
+  -- an absolute URL stays at 3 + 1 as before bn-35jk.
+  payloads = { quick = 2, standard = 8, thorough = 8 },
   baselines = 2,
   run = function(ctx)
     local point = ctx.point
@@ -123,13 +166,21 @@ t.check.active{
     -- A parameter that already carries the reserved name proves nothing.
     if tostring(point.value or ""):lower():find(HOST_A, 1, true) then return end
 
+    local orig = original_of(point.value)
+    local shapes = SHAPES
+    if orig then
+      shapes = {}
+      for _, sh in ipairs(SHAPES) do shapes[#shapes + 1] = sh end
+      for _, sh in ipairs(ALLOW_SHAPES) do shapes[#shapes + 1] = sh end
+    end
+
     local hit
-    for _, shape in ipairs(SHAPES) do
-      local r = ctx:send(point:with(shape.make(HOST_A)))
+    for _, shape in ipairs(shapes) do
+      local r = ctx:send(point:with(shape.make(HOST_A, orig)))
       -- A refusal, a challenge and an answer that did not come whole say
       -- nothing about the page, and are not tried again.
       if r.refused or r.blocked or r.class ~= "answered" then return end
-      local via = redirects_to(r, HOST_A)
+      local via = redirects_to(r, shape.host(HOST_A, orig))
       if via then
         hit = { shape = shape, response = r, via = via }
         break
@@ -139,13 +190,13 @@ t.check.active{
 
     -- The control: another reserved host in the same shape must be
     -- redirected to as well, or the first answer was a coincidence.
-    local control = ctx:send(point:with(hit.shape.make(HOST_B)))
+    local control = ctx:send(point:with(hit.shape.make(HOST_B, orig)))
     -- An answer that does not repeat it is a single odd answer: no finding.
     -- A control that could not be sent (ceiling, refusal, challenge) leaves
     -- the finding tentative.
     local confirmed = false
     if control.class == "answered" then
-      if redirects_to(control, HOST_B) ~= hit.via then return end
+      if redirects_to(control, hit.shape.host(HOST_B, orig)) ~= hit.via then return end
       confirmed = true
     end
 
@@ -167,7 +218,10 @@ t.check.active{
         name = clean(point.name, 100),
         via = hit.via,
         shape = hit.shape.name,
-        payload = hit.shape.make(HOST_A),
+        -- Never the value written when it holds the captured original (it
+        -- may carry a credential): a template with placeholders instead.
+        payload = hit.shape.template or hit.shape.make(HOST_A),
+        reserved_host = HOST_A,
         status = hit.response.status,
         confirmed = confirmed,
         verify = verify,
