@@ -1327,6 +1327,7 @@ async fn send_one_with_options(
             generation,
             WorkerTransport {
                 gate_id,
+                stop: &stop,
                 trust,
                 cached_client: &mut *cached_client,
             },
@@ -1352,6 +1353,7 @@ async fn watch_dispatch_deadline(deadline: Option<DispatchDeadline>) {
 
 struct WorkerTransport<'a> {
     gate_id: u64,
+    stop: &'a WakeFlag,
     trust: &'a wreq::tls::trust::CertStore,
     cached_client: &'a mut Option<CachedClient>,
 }
@@ -1405,6 +1407,13 @@ async fn send_one_inner(
         pause.arrive_and_wait().await;
     }
     cancellation.authorize_transport_start(|| {
+        // bn-6rnb: every control decides here, not only at the next poll of
+        // the watchers around this future. A client stop that lands while
+        // this poll is already past them must still leave the request
+        // dormant.
+        if transport.stop.is_set() {
+            return Err("impersonate client stopped before dispatch".to_owned());
+        }
         validate_authorization(&request, &generation, transport.gate_id, false)
     })?;
 

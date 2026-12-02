@@ -172,6 +172,10 @@ enum Read {
     /// bn-ubh3: a held request whose race ended before the release; the
     /// last byte was never written.
     Withheld(String),
+    /// bn-6rnb: the alternate transport failed before it started the
+    /// request, and its cancellation won, so no server saw it.
+    #[cfg(feature = "impersonate")]
+    Unsent(String),
     /// The peer guaranteed that it did not process the stream.
     Unprocessed {
         stream_id: u32,
@@ -185,6 +189,115 @@ fn gate_cut(ticket: &Ticket, revoked: Revoked) -> Read {
         Err(interruption) => Read::Stopped(interruption),
         Ok(()) => Read::Revoked(revoked),
     }
+}
+
+/// Why a request flush failed. The words depend on whether a server can
+/// have been involved, which only the caller knows (bn-6rnb).
+enum Flush {
+    /// A stop or the pass lease cut the flush.
+    Cut(Read),
+    /// `time.head` ran out.
+    TimedOut,
+    /// The stream failed.
+    Failed(String),
+}
+
+impl Flush {
+    /// The flush of bytes the server may have received.
+    fn read(self, head: Duration) -> Read {
+        match self {
+            Self::Cut(read) => read,
+            Self::TimedOut => Read::Unknown(format!(
+                "the server did not flush the request within {}",
+                limit_text(head)
+            )),
+            Self::Failed(error) => Read::Unknown(format!(
+                "the connection failed while the request was flushed: {error}"
+            )),
+        }
+    }
+
+    /// The flush of an impersonate transaction whose cancellation won before
+    /// the worker started it: no server saw the request.
+    #[cfg(feature = "impersonate")]
+    fn unsent(self, head: Duration) -> Read {
+        match self {
+            Self::Cut(read) => read,
+            Self::TimedOut => Read::Unsent(format!(
+                "the alternate transport did not start the request within {}; nothing was sent",
+                limit_text(head)
+            )),
+            Self::Failed(error) => Read::Unsent(format!(
+                "the alternate transport ended before it started the request: {error}; nothing was sent"
+            )),
+        }
+    }
+}
+
+/// A time limit in words: whole seconds, or milliseconds below a second.
+fn limit_text(limit: Duration) -> String {
+    if limit.subsec_nanos() == 0 {
+        format!("{} s", limit.as_secs())
+    } else {
+        format!("{} ms", limit.as_millis())
+    }
+}
+
+/// Whether a send's request is known to have left nothing: no byte written
+/// and an exact count. Such a send ends before the send (a [`SendError`]) or
+/// as a stop with zero bytes, never as an unknown outcome (bn-6rnb).
+const fn known_unsent(written: u64, sent_bytes_known: bool) -> bool {
+    written == 0 && sent_bytes_known
+}
+
+/// bn-6rnb: whether an impersonate transaction's evidence lets its request
+/// have left teapot. Only `Started` and `ResponseHead` do. A `Dormant`
+/// transaction whose cancellation won never reached a peer and never will,
+/// so it ends known-unsent whatever cut it. Exhaustive on purpose: a new
+/// evidence state must be judged here.
+#[cfg(feature = "impersonate")]
+const fn may_have_left(evidence: teapot_impersonate::TransactionEvidence) -> bool {
+    use teapot_impersonate::TransactionEvidence as Evidence;
+    match evidence {
+        Evidence::Started | Evidence::ResponseHead => true,
+        Evidence::Dormant => false,
+    }
+}
+
+/// The read for a failed impersonate flush once its cancellation has fixed
+/// `evidence`, and whether the physical byte count is unknown.
+///
+/// Dormant evidence always wins (bn-6rnb): a cut keeps its exact zero-byte
+/// meaning, and a timeout or a failure is [`Read::Unsent`]. With evidence
+/// that the request may have left, every cut is unknown, except the send's
+/// own deadline (bn-1968), which the exchange's end makes unknown with its
+/// tag.
+#[cfg(feature = "impersonate")]
+fn impersonate_flush_read(
+    flush: Flush,
+    evidence: teapot_impersonate::TransactionEvidence,
+    head: Duration,
+) -> (Read, bool) {
+    if !may_have_left(evidence) {
+        return (flush.unsent(head), false);
+    }
+    let read = match flush.read(head) {
+        Read::Stopped(interruption) if interruption.reason != StopReason::Deadline => {
+            Read::Unknown(format!(
+                "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
+                interruption.message
+            ))
+        }
+        Read::Revoked(revoked) => Read::Unknown(format!(
+            "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
+            revoked.message()
+        )),
+        Read::Withheld(reason) => Read::Unknown(format!(
+            "{reason} after the alternate transport may have emitted the request; the physical byte count is unknown"
+        )),
+        other => other,
+    };
+    (read, true)
 }
 
 /// The response as it is read.
@@ -1047,6 +1160,28 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     .await;
                 return Err(error);
             }
+            #[cfg(feature = "impersonate")]
+            Read::Unsent(reason) => {
+                // Known unsent, like a connection that was never made: no
+                // hop, and the request is free to be sent again.
+                let error = SendError::Connect(reason);
+                rec.end(cx, FlowState::Error, end, Some(error.to_string()))
+                    .await;
+                return Err(error);
+            }
+            Read::Stopped(interruption)
+                if interruption.reason == StopReason::Deadline
+                    && known_unsent(written, sent_bytes_known) =>
+            {
+                // bn-6rnb: the deadline came before any byte left (on an
+                // alternate transport: its cancellation won the start
+                // decision). As `send_by` promises, that is a stop before the
+                // send, with the deadline's tag on the flow.
+                for event in interruption.capture_events(end) {
+                    rec.put(cx, event).await;
+                }
+                return Err(SendError::Stopped(Box::new(interruption)));
+            }
             Read::Stopped(interruption) if interruption.reason == StopReason::Deadline => {
                 // bn-1968: the send's own deadline, not a stop. The request
                 // went out (or, on an alternate transport, may have) and no
@@ -1091,7 +1226,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 }
                 (Outcome::Stopped { interruption }, FlowState::Interrupted)
             }
-            Read::Revoked(revoked) if written == 0 && sent_bytes_known => {
+            Read::Revoked(revoked) if known_unsent(written, sent_bytes_known) => {
                 let error = SendError::Gate(revoked.refusal);
                 rec.end(cx, FlowState::Error, end, Some(error.to_string()))
                     .await;
@@ -1491,6 +1626,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     Read::Unknown(why) | Read::Malformed(why) | Read::Withheld(why) => {
                         (why.clone(), Read::Withheld(why))
                     }
+                    #[cfg(feature = "impersonate")]
+                    Read::Unsent(why) => (why.clone(), Read::Withheld(why)),
                     Read::Complete | Read::Unprocessed { .. } => (
                         "a request failed".to_owned(),
                         Read::Withheld("a request failed".to_owned()),
@@ -1571,9 +1708,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                         // head as bytes written to the peer.
                         #[cfg(feature = "impersonate")]
                         {
-                            wire_unknown = stream.transaction_evidence().is_some_and(
-                                teapot_impersonate::TransactionEvidence::may_have_emitted,
-                            );
+                            wire_unknown = stream.transaction_evidence().is_some_and(may_have_left);
                         }
                         if !wire_unknown {
                             failed = Some(Read::Unknown(
@@ -1583,53 +1718,42 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                         }
                     }
                     Ok(()) => {}
-                    Err(read) => {
+                    Err(flush) => {
+                        let head = self.settings.time.head;
                         #[cfg(feature = "impersonate")]
                         {
-                            let mut read = read;
-                            if impersonate_transaction {
-                                // Cancellation and the physical-send decision use
-                                // one synchronized winner. A revocation that lost
-                                // that decision is no longer a pre-send refusal.
-                                let evidence = stream.cancel_transaction();
-                                wire_unknown = evidence.is_some_and(
-                                    teapot_impersonate::TransactionEvidence::may_have_emitted,
-                                );
-                                if wire_unknown {
-                                    read = match read {
-                                        // bn-1968: a deadline stays a deadline;
-                                        // the exchange's end makes it unknown
-                                        // with its tag.
-                                        Read::Stopped(interruption)
-                                            if interruption.reason != StopReason::Deadline =>
-                                        {
-                                            Read::Unknown(format!(
-                                                "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
-                                                interruption.message
-                                            ))
-                                        }
-                                        Read::Revoked(revoked) => Read::Unknown(format!(
-                                            "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
-                                            revoked.message()
-                                        )),
-                                        Read::Withheld(reason) => Read::Unknown(format!(
-                                            "{reason} after the alternate transport may have emitted the request; the physical byte count is unknown"
-                                        )),
-                                        other => other,
-                                    };
+                            // Cancellation and the physical-send decision use
+                            // one synchronized winner. A cut that lost that
+                            // decision is no longer a pre-send refusal; one
+                            // that won is exactly unsent (bn-6rnb).
+                            let read = match stream.cancel_transaction() {
+                                Some(evidence) if impersonate_transaction => {
+                                    let (read, unknown) =
+                                        impersonate_flush_read(flush, evidence, head);
+                                    wire_unknown = unknown;
+                                    read
                                 }
-                            }
+                                _ => flush.read(head),
+                            };
                             failed = Some(read);
                         }
                         #[cfg(not(feature = "impersonate"))]
                         {
-                            failed = Some(read);
+                            failed = Some(flush.read(head));
                         }
                     }
                 }
             }
         }
 
+        // bn-6rnb: an unknown physical count comes only from evidence that
+        // the request may have left (Started or ResponseHead), never from a
+        // dormant transaction. The evidence is monotonic, so it still holds.
+        #[cfg(feature = "impersonate")]
+        debug_assert!(
+            !wire_unknown || stream.transaction_evidence().is_some_and(may_have_left),
+            "wire-unknown without Started or ResponseHead evidence"
+        );
         let sent_at = self.clock.now_utc();
         let mut sent = prepared.sent.clone();
         let head_len = prepared.head_len.min(prepared.bytes.len());
@@ -1849,23 +1973,20 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         ticket: &Ticket,
         pass_lease: &Lease,
         stream: &mut S,
-    ) -> Result<(), Read>
+    ) -> Result<(), Flush>
     where
         S: asupersync::io::AsyncWrite + Unpin + Send,
     {
-        ticket.check().map_err(Read::Stopped)?;
+        ticket
+            .check()
+            .map_err(|interruption| Flush::Cut(Read::Stopped(interruption)))?;
         let flush = timeout(cx.now(), self.settings.time.head, stream.flush());
         let flush = ticket.cut(cx, pass_lease.cut(cx, flush)).await;
         match flush {
-            Err(interruption) => Err(Read::Stopped(interruption)),
-            Ok(Err(revoked)) => Err(gate_cut(ticket, revoked)),
-            Ok(Ok(Err(_))) => Err(Read::Unknown(format!(
-                "the server did not flush the request within {} s",
-                self.settings.time.head.as_secs()
-            ))),
-            Ok(Ok(Ok(Err(error)))) => Err(Read::Unknown(format!(
-                "the connection failed while the request was flushed: {error}"
-            ))),
+            Err(interruption) => Err(Flush::Cut(Read::Stopped(interruption))),
+            Ok(Err(revoked)) => Err(Flush::Cut(gate_cut(ticket, revoked))),
+            Ok(Ok(Err(_))) => Err(Flush::TimedOut),
+            Ok(Ok(Ok(Err(error)))) => Err(Flush::Failed(error.to_string())),
             Ok(Ok(Ok(Ok(())))) => Ok(()),
         }
     }
@@ -2567,6 +2688,90 @@ mod tests {
         assert_eq!(downgrade.destination.scheme, Scheme::Http);
         for name in [b"cookie".as_slice(), b"user-agent", b"sec-ch-ua"] {
             assert!(!downgrade.prepared.given.headers.contains(name), "{name:?}");
+        }
+    }
+
+    /// bn-6rnb: every flush failure, crossed with what the impersonate
+    /// transaction proved. Dormant evidence always wins: the read never
+    /// claims the request may have left, and the exchange's end has an exact
+    /// zero to judge. `Started` or `ResponseHead` evidence makes every failure
+    /// unknown, except the send's own deadline, which keeps its tag.
+    #[cfg(feature = "impersonate")]
+    #[test]
+    fn dormant_evidence_wins_every_flush_failure() {
+        use crate::gate::lease::RevokeReason;
+        use crate::gate::refusal::{Refusal, RefusalCode};
+        use teapot_impersonate::TransactionEvidence as Evidence;
+
+        fn stopped(reason: StopReason) -> Flush {
+            Flush::Cut(Read::Stopped(Interruption {
+                reason,
+                message: format!("{reason} cut"),
+                at: "2030-01-01T00:00:00Z".to_owned(),
+                sent_before_stop: 0,
+                sent_before_stop_known: true,
+            }))
+        }
+        type Case = (&'static str, fn() -> Flush);
+        let cases: [Case; 6] = [
+            ("deadline", || stopped(StopReason::Deadline)),
+            ("operator stop", || stopped(StopReason::Operator)),
+            ("pass revoked stop", || stopped(StopReason::PassRevoked)),
+            ("lease revoked", || {
+                Flush::Cut(Read::Revoked(Revoked {
+                    reason: RevokeReason::Stopped,
+                    refusal: Box::new(Refusal::new(RefusalCode::NameUnreadable, "revoked")),
+                }))
+            }),
+            ("head timer", || Flush::TimedOut),
+            ("stream failed", || Flush::Failed("worker error".to_owned())),
+        ];
+        let head = Duration::from_millis(100);
+        for (name, flush) in &cases {
+            let (read, unknown) = impersonate_flush_read(flush(), Evidence::Dormant, head);
+            assert!(!unknown, "{name}: dormant is never wire-unknown");
+            assert!(known_unsent(0, !unknown), "{name}");
+            match (*name, &read) {
+                ("deadline", Read::Stopped(i)) => assert_eq!(i.reason, StopReason::Deadline),
+                ("operator stop", Read::Stopped(i)) => assert_eq!(i.reason, StopReason::Operator),
+                ("pass revoked stop", Read::Stopped(i)) => {
+                    assert_eq!(i.reason, StopReason::PassRevoked);
+                }
+                ("lease revoked", Read::Revoked(_)) => {}
+                ("head timer", Read::Unsent(why)) => assert_eq!(
+                    why,
+                    "the alternate transport did not start the request within 100 ms; nothing was sent"
+                ),
+                ("stream failed", Read::Unsent(why)) => {
+                    assert!(why.ends_with("worker error; nothing was sent"), "{why}");
+                }
+                _ => panic!("{name}: dormant read {}", read_kind(&read)),
+            }
+            for evidence in [Evidence::Started, Evidence::ResponseHead] {
+                let (read, unknown) = impersonate_flush_read(flush(), evidence, head);
+                assert!(unknown, "{name} {evidence:?}: may have left");
+                assert!(!known_unsent(0, !unknown), "{name} {evidence:?}");
+                match (*name, &read) {
+                    ("deadline", Read::Stopped(i)) => assert_eq!(i.reason, StopReason::Deadline),
+                    ("deadline", _) => panic!("deadline {evidence:?}: {}", read_kind(&read)),
+                    (_, Read::Unknown(_)) => {}
+                    _ => panic!("{name} {evidence:?}: {}", read_kind(&read)),
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "impersonate")]
+    fn read_kind(read: &Read) -> &'static str {
+        match read {
+            Read::Complete => "complete",
+            Read::Malformed(_) => "malformed",
+            Read::Unknown(_) => "unknown",
+            Read::Stopped(_) => "stopped",
+            Read::Revoked(_) => "revoked",
+            Read::Withheld(_) => "withheld",
+            Read::Unsent(_) => "unsent",
+            Read::Unprocessed { .. } => "unprocessed",
         }
     }
 }

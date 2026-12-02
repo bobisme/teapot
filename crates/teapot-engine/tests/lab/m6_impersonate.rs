@@ -94,6 +94,16 @@ const REPLAY_TIME: RequestTime = RequestTime {
     head: Duration::from_millis(100),
     body_idle: Duration::from_secs(2),
 };
+/// bn-6rnb: for an impersonate transaction the engine's head timer runs from
+/// the synthetic flush, so it also covers the time the worker sits dormant at
+/// a test barrier. A test that stops or revokes at that barrier must not race
+/// it: `gate.recheck()` alone waits out hallpass's 250 ms settle period for a
+/// pass file written just before, longer than [`REPLAY_TIME`]'s 100 ms.
+const DORMANT_TIME: RequestTime = RequestTime {
+    connect: Duration::from_secs(2),
+    head: Duration::from_secs(30),
+    body_idle: Duration::from_secs(2),
+};
 
 struct AuditStore {
     _tmp: tempfile::TempDir,
@@ -1407,7 +1417,14 @@ fn authoritative_pass_revocation_before_worker_start_is_dormant_and_zero_peer() 
     let (backend, pause) = ImpersonateBackend::spawn_start_decision_paused_for_test("chrome-149")
         .expect("start-decision-paused backend");
     let backend_hold = Arc::clone(&backend);
-    let replay = replay_client(clock, &gate, backend_choice(), backend, address);
+    let (replay, _stop) = replay_client_with_stop_and_time(
+        clock,
+        &gate,
+        backend_choice(),
+        backend,
+        address,
+        DORMANT_TIME,
+    );
     let request = replay_request(address, Scheme::Http);
     let (result_tx, result_rx) = mpsc::sync_channel(1);
     let sender = thread::spawn(move || {
@@ -2032,6 +2049,57 @@ fn deadline_after_worker_handoff_is_unknown_and_keeps_the_deadline_tag() {
     drop(backend_hold);
 }
 
+/// bn-6rnb (review cr-27nmsl): a send's own deadline that passes while the
+/// worker is still before the start decision. The deadline's cancellation
+/// wins that decision, so nothing reached a peer: as `send_by` promises for
+/// a deadline before the first byte, the send is a stop, not an unknown hop.
+#[test]
+fn deadline_before_worker_start_is_a_stop_before_the_send() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let (backend, pause) = ImpersonateBackend::spawn_start_decision_paused_for_test("chrome-149")
+        .expect("start-decision-paused backend");
+    let backend_hold = Arc::clone(&backend);
+    // The head wait well past the deadline, so only the deadline cuts.
+    let (replay, _stop) = replay_client_with_stop_and_time(
+        clock,
+        &gate,
+        backend_choice(),
+        backend,
+        address,
+        DORMANT_TIME,
+    );
+    let request = replay_request(address, Scheme::Http);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        let result = on_runtime(move |cx: asupersync::Cx| async move {
+            let deadline = cx.now() + Duration::from_millis(200);
+            replay
+                .send_by(&cx, deadline, "the absolute test deadline passed", &request)
+                .await
+        });
+        result_tx.send(result).expect("send result");
+    });
+    pause.wait_until_arrived();
+    // The worker stays at the barrier until the send has ended.
+    let result = result_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the deadline ends the dormant transaction");
+    pause.release();
+    let Err(teapot_engine::replay::SendError::Stopped(interruption)) = &result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(interruption.reason, StopReason::Deadline);
+    assert_eq!(interruption.message, "the absolute test deadline passed");
+    assert_eq!(interruption.sent_before_stop, 0);
+    assert!(interruption.sent_before_stop_known);
+    assert_no_peer(&listener);
+    sending.join().expect("sender");
+    drop(backend_hold);
+}
+
 #[test]
 fn authoritative_ticket_stop_before_worker_start_is_dormant_and_zero_peer() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
@@ -2041,7 +2109,14 @@ fn authoritative_ticket_stop_before_worker_start_is_dormant_and_zero_peer() {
     let (backend, pause) = ImpersonateBackend::spawn_start_decision_paused_for_test("chrome-149")
         .expect("start-decision-paused backend");
     let backend_hold = Arc::clone(&backend);
-    let (replay, stop) = replay_client_with_stop(clock, &gate, backend_choice(), backend, address);
+    let (replay, stop) = replay_client_with_stop_and_time(
+        clock,
+        &gate,
+        backend_choice(),
+        backend,
+        address,
+        DORMANT_TIME,
+    );
     let request = replay_request(address, Scheme::Http);
     let (result_tx, result_rx) = mpsc::sync_channel(1);
     let sending = thread::spawn(move || {
@@ -2068,7 +2143,9 @@ fn authoritative_ticket_stop_before_worker_start_is_dormant_and_zero_peer() {
     let Outcome::Stopped { interruption } = &hop.outcome else {
         panic!("{hop:?}");
     };
+    assert_eq!(interruption.reason, StopReason::Operator);
     assert_eq!(interruption.sent_before_stop, 0);
+    assert!(interruption.sent_before_stop_known);
     assert_eq!(hop.sent_bytes, 0);
     assert!(
         hop.sent_bytes_known,
@@ -2079,6 +2156,45 @@ fn authoritative_ticket_stop_before_worker_start_is_dormant_and_zero_peer() {
             .iter()
             .any(|tag| tag == "request-sent-wire-unknown"),
         "a stop that wins before dispatch is exactly unsent: {hop:?}"
+    );
+    assert_no_peer(&listener);
+    sending.join().expect("sender");
+    drop(backend_hold);
+}
+
+/// bn-6rnb: when the head timer runs out while the worker is still dormant,
+/// the engine's cancellation wins the start decision. Nothing reached a
+/// server, so the send fails like a connection that was never made; it is not
+/// an unknown outcome blamed on the server.
+#[test]
+fn head_timeout_before_worker_start_is_unsent_not_unknown() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let (backend, pause) = ImpersonateBackend::spawn_start_decision_paused_for_test("chrome-149")
+        .expect("start-decision-paused backend");
+    let backend_hold = Arc::clone(&backend);
+    let replay = replay_client(clock, &gate, backend_choice(), backend, address);
+    let request = replay_request(address, Scheme::Http);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        let result = on_runtime(move |cx| async move { replay.send(&cx, &request).await });
+        result_tx.send(result).expect("send result");
+    });
+
+    pause.wait_until_arrived();
+    // The worker stays at the barrier until the engine has given up.
+    let result = result_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the 100 ms head limit ends the dormant transaction");
+    pause.release();
+    let Err(teapot_engine::replay::SendError::Connect(reason)) = &result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(
+        reason,
+        "the alternate transport did not start the request within 100 ms; nothing was sent"
     );
     assert_no_peer(&listener);
     sending.join().expect("sender");
