@@ -13,6 +13,13 @@ can disable solving per job with `--no-solve` or set `[challenge] solve = false`
 Macro replay solving requires `--solve`. Pair it with `--headed` to show the
 solve browser for operator interaction.
 
+A site can bind a clearance to the TLS hello that earned it, and the hello
+includes the ALPN offer. A job's own requests, the retry after a solve among
+them, offer HTTP/1.1 only. So teapot sends the solve browser's requests
+upstream with an HTTP/1.1-only offer too, even when `proxy.http2` is on. A
+clearance captured by hand through the proxy with `proxy.http2` on was earned
+with an HTTP/2 offer, and such a site can refuse it on a job's requests.
+
 The job solver supports a limited set of JavaScript clearance challenges.
 Image CAPTCHAs and plain flow replay remain outside its coverage. The optional
 impersonation backend can compare a browser profile in the diagnostic. Treat

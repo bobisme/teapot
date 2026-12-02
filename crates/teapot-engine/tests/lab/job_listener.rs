@@ -500,10 +500,6 @@ where
 }
 
 /// [`run`], with `stages` on every listener (the job's included).
-#[allow(
-    clippy::too_many_lines,
-    reason = "the engine is built in start-up order, as scope_gate.rs does"
-)]
 fn run_with<T, F, Fut>(
     seed: u64,
     scope: Scope,
@@ -516,14 +512,68 @@ where
     F: FnOnce(Cx, Ctl) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = T> + Send + 'static,
 {
+    run_full(seed, scope, limits, stages, None, scenario)
+}
+
+/// The ALPN protocols each TLS hello to the app offered, in order.
+type Offers = Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>>;
+
+/// The app's certificate resolver, noting what each hello offered first.
+#[derive(Debug)]
+struct NoteOffers {
+    inner: Arc<dyn rustls::server::ResolvesServerCert>,
+    offers: Offers,
+}
+
+impl rustls::server::ResolvesServerCert for NoteOffers {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let offered = hello
+            .alpn()
+            .map_or_default(|protocols| protocols.map(<[u8]>::to_vec).collect());
+        self.offers.lock().expect("offers").push(offered);
+        self.inner.resolve(hello)
+    }
+}
+
+/// [`run_with`]; with `offers`, the app notes each hello's ALPN offer there.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the engine is built in start-up order, as scope_gate.rs does"
+)]
+fn run_full<T, F, Fut>(
+    seed: u64,
+    scope: Scope,
+    limits: JobLimits,
+    stages: Stages,
+    offers: Option<Offers>,
+    scenario: F,
+) -> Ran<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Cx, Ctl) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
     let (net, resolver) = world();
     let pki = Pki::new(seed);
+    let mut app_tls = pki
+        .origin
+        .server_config(APP, Variant::Valid)
+        .expect("app tls");
+    if let Some(offers) = offers {
+        app_tls.cert_resolver = Arc::new(NoteOffers {
+            inner: Arc::clone(&app_tls.cert_resolver),
+            offers,
+        });
+    }
     net.peer(
         sock(APP_IP, 443),
         Peer::http(
             HttpPeer::new()
                 .respond(OK)
-                .tls(pki.origin.acceptor(APP, Variant::Valid).expect("acceptor")),
+                .tls(asupersync::tls::TlsAcceptor::new(app_tls)),
         ),
     );
     let store = Store::start();
@@ -985,7 +1035,11 @@ mod m6_containment;
 /// CONNECT `app.example.test:443`, TLS to teapot's leaf, then `request`
 /// inside the tunnel: what came before the TLS and the reply inside it.
 async fn through_tunnel(ctl: &Ctl, request: &str) -> (Vec<u8>, String) {
-    let mut c = ctl.job_client();
+    through_tunnel_on(ctl, ctl.job_client(), request).await
+}
+
+/// [`through_tunnel`] on the listener `c` is connected to.
+async fn through_tunnel_on(ctl: &Ctl, mut c: NetStream, request: &str) -> (Vec<u8>, String) {
     c.write_all(connect("app.example.test:443").as_bytes())
         .await
         .expect("write connect");
@@ -1050,6 +1104,60 @@ fn each_request_inside_a_tunnel_is_judged_again() {
     assert_eq!(sent.len(), 1, "{:#?}", ran.flows);
     assert_eq!(sent[0].origin, "crawl");
     assert_eq!(sent[0].provenance, "originated");
+}
+
+/// bn-2w8r: a site binds a clearance to the TLS hello that earned it, ALPN
+/// offer included. The job's retry after a solve, like every job send,
+/// offers HTTP/1.1 only, so the solve browser's requests are offered
+/// upstream the same way, while the proxy (HTTP/2 on) still offers both.
+#[test]
+fn a_clearance_solve_offers_upstream_only_the_alpn_the_jobs_own_sends_offer() {
+    const GET_APP: &str =
+        "GET /challenged HTTP/1.1\r\nhost: app.example.test\r\nconnection: close\r\n\r\n";
+    let offers = Offers::default();
+    let ran = run_full(
+        35,
+        default_scope(),
+        JobLimits::default(),
+        Stages::default(),
+        Some(Arc::clone(&offers)),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start_clearance_solve(&cx).await;
+            let (_, solve) = through_tunnel(&ctl, GET_APP).await;
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            let (_, proxied) = through_tunnel_on(&ctl, ctl.main_client(), GET_APP).await;
+            (solve, proxied, outcome)
+        },
+    );
+    let (solve, proxied, outcome) = &ran.out;
+    assert!(solve.starts_with("HTTP/1.1 200"), "{solve}");
+    assert!(proxied.starts_with("HTTP/1.1 200"), "{proxied}");
+    assert_eq!(outcome.counters.sent, 1);
+    // What a job's send offers: the native config without HTTP/2.
+    let pki = Pki::new(35);
+    let job_send = UpstreamTls::new(
+        LabClock::default().shared(),
+        &TrustSettings::only(vec![pki.origin.root().cert_der().to_vec()]),
+    )
+    .expect("upstream tls")
+    .for_connection(false)
+    .0
+    .alpn_protocols;
+    assert_eq!(job_send, vec![b"http/1.1".to_vec()]);
+    let offers = offers.lock().expect("offers").clone();
+    assert_eq!(
+        offers,
+        vec![job_send, vec![b"h2".to_vec(), b"http/1.1".to_vec()]],
+        "the solve's hello, then the proxy's"
+    );
+    let solve_flows: Vec<_> = ran
+        .flows
+        .iter()
+        .filter(|flow| flow.origin == "clearance-solve")
+        .collect();
+    assert_eq!(solve_flows.len(), 1, "{:#?}", ran.flows);
+    assert_eq!(solve_flows[0].status, Some(200), "{:?}", solve_flows[0]);
 }
 
 // ---- the destination rule (the pass permits the app by name) ----------------------

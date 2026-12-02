@@ -655,6 +655,13 @@ impl JobTraffic {
             )
     }
 
+    /// True on a contained clearance-solve listener: its requests earn the
+    /// clearance that the paused job's own sends then present (bn-2w8r).
+    #[must_use]
+    pub const fn earns_clearance(&self) -> bool {
+        self.solve.is_some()
+    }
+
     /// Tags put on every solve flow.
     #[must_use]
     pub fn solve_tags(&self) -> Vec<String> {

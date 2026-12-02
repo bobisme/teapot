@@ -1197,8 +1197,18 @@ where
         scheme: Scheme,
     ) -> Result<Option<upstream_h2::Plan>, String> {
         let forwarding = fl.ex.upstream_forwarding(request);
+        // bn-2w8r: a site binds a clearance to the TLS hello that earned it,
+        // and the hello includes the ALPN offer. A job's sends (the retry
+        // after the solve among them) offer HTTP/1.1 only, so the browser
+        // on a solve listener earns its clearance under that offer too.
+        let earns_clearance = self
+            .ctx
+            .job
+            .as_ref()
+            .is_some_and(|job| job.earns_clearance());
         if scheme != Scheme::Https
             || self.ctx.interception.http2().is_none()
+            || earns_clearance
             || forwarding.persistence == teapot_core::codec::serialize::Persistence::Upgrade
         {
             return Ok(None);
