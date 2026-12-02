@@ -58,8 +58,8 @@ expression: body
         "medium": 1
       },
       "ids": [
-        1,
-        2
+        "<traversal.file>",
+        "<xss.reflected>"
       ],
       "new": 2,
       "reported": 2

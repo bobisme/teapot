@@ -1418,3 +1418,55 @@ its rebuild in the measured whole lab suite. The lead reserved the full
 `just check` lane for merge candidates, so this replay intentionally did not
 claim a full-gate A/B; the earlier default-profile gate on `b631e20a` is only
 historical evidence and not qualification of this tree.
+
+## Test scratch on disk (bn-1nnn, 2026-12-02)
+
+The tests keep their projects, stores and sockets under `TMPDIR`. On the
+workstation `/tmp` is tmpfs (RAM, with `usrquota`), often 75 % full with swap
+full while several workers run. There the stores failed with SQLite
+`disk I/O error` (extended code 778, a failed write) and `Disk quota
+exceeded (os error 122)`. An injected `EDQUOT` on `pwrite64` (strace
+`-e inject=pwrite64:error=EDQUOT:when=40`) gives the same failure,
+`acquire: ... extended_code: 778 ... disk I/O error`, in lab
+`intercept::an_intercept_filter_with_noise_terms_matches_the_flows_noise_class`.
+
+Every recipe that runs tests (`test`, `doctests`, `test-impersonate`,
+`test-slice`, `soak`, `exit-tests`, `_from-archive`, `browser-tests`) now
+runs them under `scripts/test-tmp.sh`:
+
+- `TMPDIR` is the checkout's `target/tmp`, on disk. Nothing is deleted
+  there by the script; tempfile removes what a test made.
+- Through a short symlink, `/tmp/tp-<10 hex of the path>`. A control socket
+  is `TMPDIR` plus 74 bytes, and a Unix socket path holds at most 107.
+  `target/tmp` itself is 49 bytes in a maw workspace (sockets 123 bytes:
+  hundreds of tests failed before the run was stopped) and 42 on a CI
+  runner; the symlink is 18 (92).
+  Tests that canonicalize a socket directory (which gives the long
+  spelling) keep `test_support::short_tempdir`, a small directory in /tmp.
+- fsync is a no-op (`scripts/test-nofsync.c`, preloaded; built once per
+  checkout with `cc`). On tmpfs fsync costs nothing; on this disk under the
+  workers' builds it took 6 ms a call, and
+  `budget::tests::a_collection_does_not_delay_commits_beyond_the_bound`
+  (about 7,000 fsyncs) went from 3.8 s to 46-116 s; the whole suite from
+  45 s to 190 s. With the shim it is 6 s under strace, no fsync reaches the
+  disk, and the data still goes through the page cache, so a killed process
+  loses nothing. `TEAPOT_TEST_FSYNC=1` keeps real fsync, for a run that
+  injects fsync faults with strace (bn-24mr). CI's tests were on the
+  runner's disk with real fsync before; they are not any more.
+
+`enforce-tests` is unchanged: its tests run inside playpen, one at a time,
+and could not be run here (no pinned playpen built).
+
+The test step of `just check` (nextest and the doctests, warm build),
+alternated with main's commands (`TMPDIR=/tmp`, real fsync) on the
+workstation while other workers built (load 40 to 60 at each start):
+
+| run | main's step | nextest | this step | nextest |
+|---|---|---|---|---|
+| 1 | 53 s | 45.5 s | 46 s | 39.2 s |
+| 2 | 48 s | 40.8 s | 51 s | 43.8 s |
+| 3 | 51 s | 40.0 s | 62 s | 46.4 s |
+
+Medians: 51 s and 51 s for the step, 40.8 s and 43.8 s for nextest; the
+spread of each is larger than the difference. What is still slower on disk
+is directory work (an `openat` 122 µs, against 12 µs on tmpfs).

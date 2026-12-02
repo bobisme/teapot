@@ -103,7 +103,10 @@ fn help_schema_and_enforcement_refusal_are_public() {
 #[test]
 fn explicitly_initialized_projects_are_discoverable_and_can_be_backed_up_by_flag() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let project = tmp.path().join("outside-data");
+    // `projects list` prints the canonical path; TMPDIR may be a symlink
+    // (scripts/test-tmp.sh).
+    let root = tmp.path().canonicalize().expect("canonical tempdir");
+    let project = root.join("outside-data");
     let project = project.to_str().expect("project path");
     let output = tmp.path().join("backup");
     let output = output.to_str().expect("backup path");
@@ -179,7 +182,12 @@ fn print_url_answers_through_the_proxy_has_exact_scope_and_stops_cleanly() {
     let proxied = request(proxy, url, origin.0);
     assert!(proxied.starts_with("HTTP/1.1 200"), "{proxied}");
 
-    let regular = tmp.path().join("data/teapot/projects/regular");
+    // Canonical, as `projects list` prints it (TMPDIR may be a symlink).
+    let regular = tmp
+        .path()
+        .canonicalize()
+        .expect("canonical tempdir")
+        .join("data/teapot/projects/regular");
     let regular = regular.to_str().expect("regular path");
     let init = run_cli(&["projects", "init", regular]);
     assert_eq!(code(&init), 0, "{}", stderr(&init));

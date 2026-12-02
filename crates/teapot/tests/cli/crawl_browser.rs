@@ -399,17 +399,27 @@ impl World {
         )
     }
 
-    fn profile_proxy_port(pid: u32) -> u16 {
-        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).expect("browser command line");
-        cmdline
-            .split(|byte| *byte == 0)
-            .find_map(|arg| {
-                let text = std::str::from_utf8(arg).ok()?;
-                text.strip_prefix("--proxy-server=http://127.0.0.1:")?
+    /// bn-1nnn: the browser process of this world's profile and the port of
+    /// its private solve listener. Of the processes [`World::live_profile_pids`]
+    /// finds, only the browser process itself carries `--proxy-server`; its
+    /// helpers (zygote, GPU, renderers, `--type=...`) name the profile too, and
+    /// the first PID in `/proc` order is often one of them.
+    fn live_browser_proxy(&self) -> Option<(u32, u16)> {
+        self.live_profile_pids().into_iter().find_map(|pid| {
+            let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+            if args.iter().any(|arg| arg.starts_with(b"--type=")) {
+                return None;
+            }
+            let port = args.iter().find_map(|arg| {
+                std::str::from_utf8(arg)
+                    .ok()?
+                    .strip_prefix("--proxy-server=http://127.0.0.1:")?
                     .parse()
                     .ok()
-            })
-            .expect("private solve-listener port")
+            })?;
+            Some((pid, port))
+        })
     }
 
     /// Polls `crawl status JOB` until it is not running (hang guard: 600
@@ -799,16 +809,16 @@ fn real_chromium_teapot_stop_during_clearance_solve_reaps_browser_and_closes_pri
     ]);
     assert_eq!(exit, 0, "{started:#}\n{}", w.engine_logs());
     let job = started["scan"]["job"].as_u64().expect("scan job");
-    let mut pid = None;
+    let mut browser = None;
     for _ in 0..300 {
-        pid = w.live_profile_pids().into_iter().next();
-        if pid.is_some() {
+        browser = w.live_browser_proxy();
+        if browser.is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let pid = pid.unwrap_or_else(|| panic!("clearance browser did not start: {}", w.engine_logs()));
-    let port = World::profile_proxy_port(pid);
+    let (pid, port) =
+        browser.unwrap_or_else(|| panic!("clearance browser did not start: {}", w.engine_logs()));
     TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_secs(1),

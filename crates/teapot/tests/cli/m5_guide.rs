@@ -22,9 +22,11 @@
 //! sleep, and a step that stops something is run only when the thing has
 //! ended, so its exit does not depend on how fast the job ran.
 //!
-//! What varies between runs (the port, the project path, times, durations)
-//! is replaced before a snapshot is taken ([`steady`]).
+//! What varies between runs (the port, the project path, times, durations,
+//! the order in which a scan's findings were numbered) is replaced before a
+//! snapshot is taken ([`steady`], [`finding_names`]).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
@@ -503,6 +505,64 @@ fn timing_json(snap: &str, mut json: Value) -> Value {
     json
 }
 
+/// bn-1nnn: the check of each finding a scan step's snapshot lists by id
+/// (`ids=(1; 2)`, `"ids": [1, 2]`); empty for other steps. The scan lists its
+/// findings in plan order (bn-1b46), but the store numbers them in the order
+/// they are recorded, and the endpoints' pipelines run side by side: under
+/// load the second endpoint's finding was recorded first and the snapshot
+/// read `ids=(2; 1)`. The check of each id does not depend on timing and
+/// still shows the plan order.
+fn finding_names(w: &World, snap: &str) -> BTreeMap<u64, String> {
+    if matches!(snap, "scan.start" | "scan.status" | "scan.stop") {
+        finding_checks(w).into_iter().collect()
+    } else {
+        BTreeMap::new()
+    }
+}
+
+/// `<check>` for each id named in `findings`, in every `ids=(...)` of `text`.
+fn finding_ids_text(findings: &BTreeMap<u64, String>, text: &str) -> String {
+    const OPEN: &str = "ids=(";
+    if findings.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(OPEN) {
+        let (head, tail) = rest.split_at(at + OPEN.len());
+        out.push_str(head);
+        let end = tail.find(')').unwrap_or(tail.len());
+        let list: Vec<String> = tail[..end]
+            .split("; ")
+            .map(|id| {
+                id.parse::<u64>()
+                    .ok()
+                    .and_then(|n| findings.get(&n))
+                    .map_or_else(|| id.to_owned(), |check| format!("<{check}>"))
+            })
+            .collect();
+        out.push_str(&list.join("; "));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `json` with `scan.findings.ids` as `<check>` strings, as [`finding_ids_text`].
+fn finding_ids_json(findings: &BTreeMap<u64, String>, mut json: Value) -> Value {
+    if let Some(ids) = json
+        .pointer_mut("/scan/findings/ids")
+        .and_then(Value::as_array_mut)
+    {
+        for id in ids {
+            if let Some(check) = id.as_u64().and_then(|n| findings.get(&n)) {
+                *id = Value::from(format!("<{check}>"));
+            }
+        }
+    }
+    json
+}
+
 /// bn-3mhv: the job and flow ids a snapshot shows, by order of first
 /// appearance. Which id a job or a flow gets depends on how many requests
 /// the steps before it sent, so a new check (a few more requests in a scan)
@@ -645,10 +705,12 @@ impl Ids {
 /// The snapshot `<snap>-<mode>` of one step's output.
 fn snapshot(w: &World, mode: Mode, snap: &str, out: &Output, json: Option<&Value>) {
     let name = format!("{snap}-{}", mode.name());
+    let findings = finding_names(w, snap);
     let body = json.map_or_else(
         || {
             let mut ids = Ids::default();
-            let mut text = ids.text(&timing_text(snap, &steady(w, &stdout(out))));
+            let text = finding_ids_text(&findings, &stdout(out));
+            let mut text = ids.text(&timing_text(snap, &steady(w, &text)));
             let err = stderr(out);
             if !err.is_empty() {
                 let _ = write!(
@@ -660,7 +722,8 @@ fn snapshot(w: &World, mode: Mode, snap: &str, out: &Output, json: Option<&Value
             text
         },
         |json| {
-            let json = timing_json(snap, Ids::default().json(&steady_json(w, json)));
+            let json = finding_ids_json(&findings, json.clone());
+            let json = timing_json(snap, Ids::default().json(&steady_json(w, &json)));
             let mut text = serde_json::to_string_pretty(&json).expect("serializes");
             text.push('\n');
             text

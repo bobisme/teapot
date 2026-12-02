@@ -41,9 +41,12 @@ lint:
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # The tests and doctests: the second half of `check`.
+# bn-1nnn: every recipe that runs tests runs them under scripts/test-tmp.sh:
+# TMPDIR on disk in target/tmp (through a short symlink, for the sockets'
+# path limit), not on the RAM of /tmp.
 test: _nextest
-    cargo nextest run --workspace --locked
-    cargo test --workspace --locked --doc
+    scripts/test-tmp.sh cargo nextest run --workspace --locked
+    scripts/test-tmp.sh cargo test --workspace --locked --doc
 
 # bn-28v3: the tests of the binary users install. The release archive and
 # `just install` build with `--features impersonate`; `check` builds with no
@@ -61,7 +64,7 @@ check-impersonate: _nextest
 # The default-filter suite over the whole workspace with the impersonate
 # feature (CI's "impersonate tests" job runs this).
 test-impersonate:
-    cargo nextest run --workspace --locked --features teapot/impersonate
+    scripts/test-tmp.sh cargo nextest run --workspace --locked --features teapot/impersonate
 
 # bn-1sxt: one slice of `test` for CI, which runs the slices side by side (one
 # job each). `slice` is `N/M`: the tests whose name hashes to N of M, so the M
@@ -73,7 +76,7 @@ test-slice slice archive="":
     set -euo pipefail
     if [ -z '{{archive}}' ]; then
         just _nextest
-        exec cargo nextest run --workspace --locked --partition 'hash:{{slice}}'
+        exec scripts/test-tmp.sh cargo nextest run --workspace --locked --partition 'hash:{{slice}}'
     fi
     exec just _from-archive '{{archive}}' --partition 'hash:{{slice}}'
 
@@ -85,7 +88,7 @@ test-archive archive: _nextest
 # The doctests alone (nextest does not run them); CI runs them in the job that
 # builds the archive, which has already built the libraries they link.
 doctests:
-    cargo test --workspace --locked --doc
+    scripts/test-tmp.sh cargo test --workspace --locked --doc
 
 # bn-31ks: a property test that fails one run in a few passes a single `check`
 # (points::tests::the_cap_is_never_exceeded failed one run in three on main).
@@ -98,7 +101,7 @@ soak runs="5" archive="":
     filter='kind(lib) | binary(codec_props) | binary(discover)'
     if [ -z '{{archive}}' ]; then
         just _nextest
-        exec cargo nextest run --workspace --locked --stress-count '{{runs}}' -E "$filter"
+        exec scripts/test-tmp.sh cargo nextest run --workspace --locked --stress-count '{{runs}}' -E "$filter"
     fi
     exec just _from-archive '{{archive}}' --stress-count '{{runs}}' -E "$filter"
 
@@ -120,7 +123,7 @@ exit-tests archive="":
     filter='test(/^m5_exit::/) | test(/^m5_false_positives::/)'
     if [ -z '{{archive}}' ]; then
         just _nextest
-        exec cargo nextest run --workspace --locked --ignore-default-filter -E "$filter"
+        exec scripts/test-tmp.sh cargo nextest run --workspace --locked --ignore-default-filter -E "$filter"
     fi
     exec just _from-archive '{{archive}}' --ignore-default-filter -E "$filter"
 
@@ -147,7 +150,7 @@ _from-archive archive *args:
         exit 1
     fi
     mkdir -p target/tmp
-    INSTA_WORKSPACE_ROOT=$root exec cargo-nextest nextest run --archive-file "$archive" \
+    INSTA_WORKSPACE_ROOT=$root exec scripts/test-tmp.sh cargo-nextest nextest run --archive-file "$archive" \
         --workspace-remap "$root" --extract-to "$root" --extract-overwrite "$@"
 
 _nextest:

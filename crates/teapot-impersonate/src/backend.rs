@@ -1959,6 +1959,13 @@ mod tests {
 
     const FIREFOX_UA: &str =
         "Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0";
+    /// bn-1nnn: how long a test waits for a result its controls have already
+    /// decided (a control won, a deadline passed, the pause was released): a
+    /// hang guard, not a performance bound. It was 2 s, which a worker thread
+    /// stalled under machine load (swap full, load 190) can outlast while the
+    /// outcome is already fixed.
+    #[cfg(feature = "test-hooks")]
+    const HANG_GUARD: Duration = Duration::from_secs(30);
     const PATH_MARKER: &str = "path-error-marker-4581";
     const QUERY_MARKER: &str = "query-error-marker-20fc";
     const HEADER_MARKER: &str = "header-error-marker-5fdc";
@@ -3388,7 +3395,7 @@ mod tests {
                 _ => unreachable!(),
             }
             let error = result_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(HANG_GUARD)
                 .unwrap_or_else(|error| panic!("{control} did not wake the parked worker: {error}"))
                 .expect_err("control must cancel before peer connect");
             let expected = match control {
@@ -3457,7 +3464,7 @@ mod tests {
             }
             pause.release();
             let error = result_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(HANG_GUARD)
                 .unwrap_or_else(|error| panic!("{control} did not win ready dispatch: {error}"))
                 .expect_err("control must cancel before physical send");
             let expected = match control {
@@ -3509,7 +3516,7 @@ mod tests {
 
         pause.wait_until_arrived();
         let error = result_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(HANG_GUARD)
             .expect("exact deadline must wake without releasing transport")
             .expect_err("deadline must cancel before peer connect");
         assert!(error.contains("dispatch deadline expired"), "{error}");

@@ -11,7 +11,7 @@ incomplete  -
 progress    check_errors=0, endpoints_blocked=0, endpoints_done=2, work_ran=88, work_skipped=-
 sent        425
 units       425
-findings    by_severity=(critical=0, high=1, info=0, low=0, medium=1), ids=(1; 2), new=2, reported=2
+findings    by_severity=(critical=0, high=1, info=0, low=0, medium=1), ids=(<traversal.file>; <xss.reflected>), new=2, reported=2
 ended       <time>
 Note: scan <job-1> already ended: completed; nothing to stop
 Next: teapot findings list --job <job-1> --project <root>/p

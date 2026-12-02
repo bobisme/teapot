@@ -62,12 +62,21 @@ fn no_scope() -> Option<Arc<Scope>> {
     None
 }
 
+/// Starts the follower once the writer has committed every record sent so
+/// far (bn-1nnn). The follower folds a live flow as soon as its response head
+/// is in, and an annotation that lands after the fold is not folded again
+/// (module docs, "Watermark and crashes"). The tests send a flow's records,
+/// then its annotations, through the writer's queue; started on a store the
+/// writer was still committing, the follower could fold the flow between two
+/// batches, without its session or tag (seen under load: sessions `[]`, not
+/// `["alice"]`). Records sent after the start are folded live, as before.
 fn start_follower(
     dir: &ProjectDir,
     acquired: &Acquired,
     writer: &Writer,
     config: FollowerConfig,
 ) -> Follower {
+    committed(writer);
     Follower::start(dir, &acquired.lock, writer.sender(), no_scope, config).expect("follower")
 }
 
@@ -237,13 +246,18 @@ fn wait_for(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// Waits until the writer has committed everything and the follower has
-/// passed the newest flow.
-fn drain(writer: &Writer, follower: &Follower) {
+/// Waits until the writer has committed every record sent to it.
+fn committed(writer: &Writer) {
     wait_for("writer commit", Duration::from_secs(30), || {
         let s = writer.stats();
         s.queued_records == 0 && s.oldest_uncommitted.is_none()
     });
+}
+
+/// Waits until the writer has committed everything and the follower has
+/// passed the newest flow.
+fn drain(writer: &Writer, follower: &Follower) {
+    committed(writer);
     let last = writer.stats().last_flow_id;
     wait_for("site map caught up", Duration::from_secs(60), || {
         let s = follower.status();
@@ -1367,7 +1381,9 @@ fn a_busy_job_slot_is_waited_for() {
         let _ = wait_release.recv_timeout(Duration::from_secs(30));
     });
     writer.request_job(job).map_err(|(e, _)| e).expect("job");
-    let follower = start_follower(&dir, &acquired, &writer, fast());
+    // Not `start_follower`: it would wait for the writer this test holds.
+    let follower =
+        Follower::start(&dir, &acquired.lock, writer.sender(), no_scope, fast()).expect("follower");
     std::thread::sleep(Duration::from_millis(50));
     drop(release);
     drain(&writer, &follower);

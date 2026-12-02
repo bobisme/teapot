@@ -18,7 +18,7 @@ sent       425
 blocked    0
 units      425
 methods    command=-, endpoints=0, points=0
-findings   by_severity=(critical=0, high=1, info=0, low=0, medium=1), ids=(1; 2), new=2, reported=2
+findings   by_severity=(critical=0, high=1, info=0, low=0, medium=1), ids=(<traversal.file>; <xss.reflected>), new=2, reported=2
 started    <time>
 ended      <time>
 Next: teapot findings list --job <job-1> --project <root>/p
