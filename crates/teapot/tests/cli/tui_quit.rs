@@ -635,6 +635,25 @@ fn signal(name: &str, pid: u32) {
     assert!(status.success(), "kill -{name} {pid}");
 }
 
+/// bn-3qv6: `kill -CONT pid` for a process that may end by itself meanwhile.
+/// The stopped engine is resumed without us: it leads its own process group
+/// and its parent is the TUI, so when the TUI exits that group is orphaned
+/// with a stopped member, and the kernel sends it SIGHUP and SIGCONT. The
+/// engine goes on and can exit at once (the stop the TUI asked for is
+/// queued). A check of `/proc/pid` before `kill` races with that exit. A
+/// failed `kill` is fine when the process is gone.
+fn resume(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-CONT", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("kill runs");
+    assert!(
+        status.success() || !Path::new(&format!("/proc/{pid}")).exists(),
+        "kill -CONT {pid}: the process is still there"
+    );
+}
+
 fn alive(world: &World) -> bool {
     let (exit, status) = world.json(&["proxy", "status"]);
     exit == 0 && status["proxy"]["running"] == true
@@ -932,9 +951,7 @@ fn termination_reports_failure_when_the_owned_engine_cannot_answer() {
     signal("TERM", tui_pid);
     let status = tui.exit_code();
     // Resume before asserting so even a failing witness can clean up safely.
-    if Path::new(&format!("/proc/{engine_pid}")).exists() {
-        signal("CONT", engine_pid);
-    }
+    resume(engine_pid);
     assert_eq!(
         status,
         Some(2),

@@ -680,6 +680,19 @@ pub fn world() -> World {
     World::with_config(&[], &[("jobs.rate", "1000")])
 }
 
+/// bn-3qv6: a [`world`] whose scans run one endpoint at a time, for the
+/// recipes whose snapshots show finding ids. A scan runs `[jobs]
+/// concurrency` endpoints at once (bn-1b46), and each finding gets its id
+/// when its run reports it, so with two endpoints at once the file read and
+/// the reflected `q` took ids 1 and 2 in either order (`ids=(2; 1)` in
+/// `scan status`, the rows of `findings list` swapped). The report lists
+/// ids in plan order on purpose; which id a finding gets is not part of
+/// what a guide step shows. Overlapped scans have their own tests (lab
+/// `scan::`).
+fn serial_world() -> World {
+    World::with_config(&[], &[("jobs.rate", "1000"), ("jobs.concurrency", "1")])
+}
+
 /// `args` as JSON in `w`: the result on exit 0 or 3.
 fn read(w: &World, args: &[&str]) -> Value {
     let (exit, value) = w.json(args);
@@ -747,7 +760,7 @@ const SCAN_WALK: &[Row] = &[
 ];
 
 fn scan_recipe(mode: Mode) {
-    let w = world();
+    let w = serial_world();
     let flows = browse_all(&w, SCAN_PAGES);
     // The real checkout macro: it uses alice's secrets, so the printed line
     // names her session, as a person must type it.
@@ -913,7 +926,7 @@ fn finding_checks(w: &World) -> Vec<(u64, String)> {
 }
 
 fn findings_recipe(mode: Mode) {
-    let w = world();
+    let w = serial_world();
     browse_all(
         &w,
         &[SCAN_PAGES, &["/app/login?next=/app/account"]].concat(),

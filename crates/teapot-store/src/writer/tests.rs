@@ -1039,7 +1039,18 @@ fn crash_child() {
         inner: store_blobs(&dir),
         commits: AtomicU32::new(0),
     };
-    let writer = Writer::start_with(&dir, &acquired.lock, config(), sink).expect("start");
+    // bn-3qv6: one batch of ten flows (50 records) is exactly one commit.
+    // A batch closes at `batch_records` or when its window ends; with the
+    // 5 ms window of `config()`, a sender descheduled for 5 ms under load
+    // split a batch in two, and the third commit came inside the second
+    // batch. The long window is never reached: each batch closes on its
+    // count, so the commit boundaries do not depend on timing.
+    let config = WriterConfig {
+        batch_window: Duration::from_secs(300),
+        batch_records: 50,
+        ..config()
+    };
+    let writer = Writer::start_with(&dir, &acquired.lock, config, sink).expect("start");
     let tx = writer.sender();
     for batch in 1..=3_u64 {
         for _ in 0..10 {

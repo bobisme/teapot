@@ -293,6 +293,24 @@ fn write_pass(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
 }
 
+/// bn-3qv6: [`write_pass`] for a pass that is on disk before the run, as an
+/// operator's pass is: its modification time is a minute ago. Hallpass reads
+/// a file modified in the last 250 ms again once 250 ms have passed (a save
+/// in progress can leave a valid prefix that grants more), a real sleep
+/// outside the lab clock. Every run wrote its pass just before it loaded
+/// it, so each run slept 250 ms: the generative test's 400 runs took 100 s.
+/// A pass edited during a run is written with [`write_pass`] and still
+/// settles as hallpass requires.
+fn write_settled_pass(path: &Path, text: &str) {
+    write_pass(path, text);
+    let a_minute_ago = std::time::SystemTime::now() - Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(a_minute_ago))
+        .expect("pass modification time");
+}
+
 /// TLS: teapot's CA (the minter, trusted by the test clients) and the
 /// origins' CA (trusted by the connector). Both made at the lab clock's base
 /// date, outside any task, so the bytes repeat per seed.
@@ -658,7 +676,7 @@ where
         PassFile::None => None,
         PassFile::Text(text) => {
             let path = dir.path().join("engagement.pass.toml");
-            write_pass(&path, text);
+            write_settled_pass(&path, text);
             Some(PassLocation {
                 path,
                 source: PassSource::Flag,

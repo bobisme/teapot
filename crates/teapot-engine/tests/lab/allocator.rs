@@ -638,9 +638,19 @@ fn a_cancelled_atomic_batch_waiter_cannot_reuse_any_possibly_spent_ordinal() {
         while spender.entered.load(Ordering::SeqCst) == 0 {
             asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
         }
+        // bn-3qv6: the waiter is gone before the debit it asked for commits.
+        // `join` waits for the aborted task to end, and the spend thread
+        // holds the batch until `release`. Released first, the debit could
+        // commit and its reply arrive before the aborted task was polled
+        // again; a oneshot value wins over a cancellation, so that waiter
+        // records the charges it got (correct, and not this test's case).
         first.abort();
+        let joined = first.join(&cx).await;
+        assert!(
+            !matches!(joined, Ok(Ok(_))),
+            "the batch was still held, so its waiter got no units: {joined:?}"
+        );
         spender.release();
-        let _ = first.join(&cx).await;
         allocator.dedicated(&cx, &units, &destination).await
     });
     assert!(

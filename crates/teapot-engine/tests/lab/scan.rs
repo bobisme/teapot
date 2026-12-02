@@ -1771,7 +1771,14 @@ fn a_host_that_challenges_every_answer_is_stopped_after_three_and_at_most_width_
     // host is stopped, and the endpoints after the ones in flight send
     // nothing at all.
     let mark = peer_flows(&lab, &peer, &["a", "b", "c", "d", "e", "f", "g", "h"]);
-    let report = scan_peer(&lab, &peer, "lab.once", &json!({}));
+    // bn-3qv6: no contained clearance solve. `[challenge] solve` is on by
+    // default, so where Chromium is installed the scan opened a browser on
+    // this peer, which never stops challenging, and waited out the solve's
+    // 90 s budget (`clearance::jobs::MAX_TIME`) before it ended: 92 s alone,
+    // past nextest's 60 s slow mark. Where no Chromium is installed (CI) the
+    // solve was `Unavailable` at once, so the test ran a different scan per
+    // machine. The bound under test is the host stop, not the solve.
+    let report = scan_peer(&lab, &peer, "lab.once", &json!({"no_solve": true}));
     let visits = since(&peer, mark);
     assert!(
         visits.iter().all(|v| v.challenged),
