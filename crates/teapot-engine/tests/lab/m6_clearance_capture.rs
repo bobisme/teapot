@@ -31,7 +31,7 @@ use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::{GateSettings, RelayPolicy};
 use teapot_engine::listener::{self, ListenerStats, RegionMode, ServeConfig};
 use teapot_engine::modes::reverse::ReverseRoute;
-use teapot_engine::passthrough::{AUTO_SWITCH_AFTER, Passthrough, Reason};
+use teapot_engine::passthrough::{AUTO_SWITCH_AFTER, Hold, Passthrough, Reason};
 use teapot_engine::pipeline::stage::{Stage, StageSlot, Stages};
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::stream::read_some;
@@ -297,12 +297,32 @@ async fn reverse_exchange_on(
     response
 }
 
+/// A TLS `ClientHello` naming `APP` (its bytes only; nothing is answered).
+fn client_hello() -> Vec<u8> {
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("versions")
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(APP.to_owned()).expect("name");
+    let mut conn = rustls::ClientConnection::new(Arc::new(config), name).expect("client");
+    let mut out = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut out).expect("hello");
+    }
+    out
+}
+
 async fn opaque_connect(net: &VirtualNet) -> Vec<u8> {
     let mut client = net
         .client(PROXY.parse().expect("proxy addr"))
         .expect("opaque client");
     let mut request = format!("CONNECT {APP}:443 HTTP/1.1\r\nHost: {APP}:443\r\n\r\n").into_bytes();
-    request.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x00]);
+    // A whole ClientHello for APP: a switched host's tunnel is relayed only
+    // after its hello is read (bn-zir9), so the capture refusal is reached.
+    request.extend_from_slice(&client_hello());
     client
         .write_all(&request)
         .await
@@ -349,11 +369,15 @@ fn passthrough_for(route: Option<OpaqueRoute>, now: OffsetDateTime) -> Passthrou
         Some(OpaqueRoute::Ignored) => {
             let passthrough =
                 Passthrough::from_config(&IgnoreHosts(vec![APP.to_owned()])).expect("ignore host");
-            assert_eq!(passthrough.choose(&app, false), Some(Reason::Ignored));
+            assert_eq!(
+                passthrough.choose(&app, Hold::default(), now),
+                Some(Reason::Ignored)
+            );
             passthrough
         }
         Some(OpaqueRoute::PinnedClient) => {
-            let passthrough = Passthrough::default();
+            // bn-zir9: automatic switches need `proxy.auto-passthrough`.
+            let passthrough = Passthrough::default().with_auto_passthrough(true);
             let trusted = canonicalize_authority(OUTSIDE.as_bytes()).expect("trusted host");
             passthrough.note_success(&trusted);
             let notice = passthrough
@@ -366,12 +390,15 @@ fn passthrough_for(route: Option<OpaqueRoute>, now: OffsetDateTime) -> Passthrou
                         last: Some(FailureKind::CertificateRejected),
                         ..HostFailures::default()
                     }),
-                    false,
+                    Hold::default(),
                     now,
                 )
                 .expect("pinned client switch");
             assert_eq!(notice.tag, teapot_engine::passthrough::SWITCHED_TAG);
-            assert_eq!(passthrough.choose(&app, false), Some(Reason::PinnedClient));
+            assert_eq!(
+                passthrough.choose(&app, Hold::default(), now),
+                Some(Reason::PinnedClient)
+            );
             passthrough
         }
         None | Some(OpaqueRoute::NoCa) => Passthrough::default(),
@@ -443,7 +470,11 @@ where
         },
         clock.clone(),
     ));
-    gate.scope().replace(scope());
+    // bn-zir9: an in-scope host is never switched to pass-through, so the
+    // switched host of the pinned-client route is out of scope.
+    if !matches!(opaque, Some(OpaqueRoute::PinnedClient)) {
+        gate.scope().replace(scope());
+    }
     let resolver = ScriptedResolver::new()
         .script(
             APP,

@@ -551,8 +551,8 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
     let first = rows.first().map(|r| r.id);
     let noise = noise_advice(args, &rows);
     let mut reply = Reply::new(FlowsListed::Rows(rows));
-    if let Some(noise) = noise {
-        reply = reply.advise(noise);
+    for advice in noise.into_iter().chain(switched_advice(ctx)) {
+        reply = reply.advise(advice);
     }
     if let Some(stop) = page.scan.stopped {
         let message = format!(
@@ -601,6 +601,13 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
         Some(advice) => reply.advise(advice),
         None => reply,
     })
+}
+
+/// bn-zir9: a host the engine passes through by itself records no requests;
+/// the list says so, with the command that keeps it so.
+fn switched_advice(ctx: &impl ProjectCtx) -> Vec<Advice> {
+    ctx.passthrough()
+        .map_or_else(Vec::new, |p| p.advice(&[crate::passthrough::SWITCHED_CODE]))
 }
 
 fn list_ids(

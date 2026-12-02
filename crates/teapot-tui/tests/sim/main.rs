@@ -32,6 +32,8 @@ mod noise;
 // bn-dok4: the footer under every overlay; the mouse in the overlays.
 mod overlay_keys;
 mod pass_line;
+// bn-zir9: pass-through notices.
+mod passthrough_notice;
 mod quit;
 mod request_editor;
 mod scope;

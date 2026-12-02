@@ -545,6 +545,16 @@ impl Handler<EngineCtx> for ProxyStatusCommand {
                 ),
             ));
         }
+        // bn-zir9: a host passed through by itself, or a host kept
+        // intercepted though its client rejects the certificate (in scope, or
+        // `proxy.auto-passthrough` off), is said in words, with its command.
+        for advice in ctx.interception.passthrough().advice(&[
+            crate::passthrough::SWITCHED_CODE,
+            crate::passthrough::IN_SCOPE_CODE,
+            crate::passthrough::AUTO_OFF_CODE,
+        ]) {
+            reply = reply.advise(advice);
+        }
         if let Some(failure) = ctx.capture.state().failure() {
             reply = reply
                 .advise(Advice::new(

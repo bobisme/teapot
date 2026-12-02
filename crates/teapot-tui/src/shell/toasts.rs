@@ -31,6 +31,9 @@ pub enum Level {
     Info,
     /// Something worked.
     Success,
+    /// Something needs attention but nothing failed (bn-zir9: a host kept
+    /// intercepted with a command to pass it through).
+    Warning,
     /// A refusal or failure.
     Error,
 }
@@ -42,6 +45,7 @@ impl Level {
         match self {
             Self::Info => Role::Accent,
             Self::Success => Role::Success,
+            Self::Warning => Role::Warning,
             Self::Error => Role::Error,
         }
     }
@@ -49,7 +53,8 @@ impl Level {
     const fn lifetime(self) -> Duration {
         match self {
             Self::Info | Self::Success => INFO_FOR,
-            Self::Error => ERROR_FOR,
+            // Long enough to read and copy the command it carries.
+            Self::Warning | Self::Error => ERROR_FOR,
         }
     }
 }

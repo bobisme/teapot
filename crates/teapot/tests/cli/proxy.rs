@@ -84,6 +84,7 @@ const HEALTH: &[&str] = &[
     "/policy_lock/reasons",
     "/passthrough/ignore_hosts",
     "/passthrough/auto_switch_after",
+    "/passthrough/auto_passthrough",
     "/passthrough/client_trusts_ca",
     "/passthrough/switched",
     "/passthrough/findings",

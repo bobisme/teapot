@@ -89,6 +89,12 @@ pub trait ProjectCtx: Sync {
     fn scope_in_force(&self) -> Option<std::sync::Arc<teapot_core::scope::Scope>> {
         None
     }
+
+    /// The running engine's pass-through decisions (bn-zir9: `flows list`
+    /// advises hosts switched to pass-through), or `None` without an engine.
+    fn passthrough(&self) -> Option<&crate::passthrough::Passthrough> {
+        None
+    }
 }
 
 impl ProjectCtx for Offline {
@@ -116,6 +122,10 @@ impl ProjectCtx for EngineCtx {
 
     fn scope_in_force(&self) -> Option<std::sync::Arc<teapot_core::scope::Scope>> {
         Some(self.scope.current())
+    }
+
+    fn passthrough(&self) -> Option<&crate::passthrough::Passthrough> {
+        Some(self.interception.passthrough())
     }
 }
 

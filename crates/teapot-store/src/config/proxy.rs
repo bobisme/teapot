@@ -27,7 +27,18 @@
 //! h2-max-overhead-frames = 1024         # unsolicited control/empty frames
 //! mode = "regular"           # or "reverse:https://host", "upstream:http://host:3128", "socks5"
 //! socks = true               # accept SOCKS5 greetings on the regular listener
+//! auto-passthrough = false   # pass a pinned client's out-of-scope host through by itself
 //! ```
+//!
+//! `auto-passthrough` (bn-zir9) is off by default. Off, a host whose client
+//! keeps rejecting teapot's certificate stays intercepted, and its finding
+//! gives the `ignore-hosts` command. On, such a host (out of scope, not on a
+//! pass destination that lists names) is passed through without
+//! interception until the engine stops. Turning it on is the same kind of
+//! choice as an `ignore-hosts` entry: inside a passed-through tunnel the
+//! encrypted `Host` (or HTTP/2 `:authority`) is not visible, so a client can
+//! reach an in-scope name through a switched host on a shared server, and
+//! that traffic is not captured, checked or intercepted.
 //!
 //! `mode` (bn-ouw4, plan 3.1) is the listener mode, parsed once by
 //! [`teapot_core::mode::Mode`]; `proxy start --mode` overrides it, and
@@ -206,6 +217,9 @@ pub struct Proxy {
     // bn-24ce: Shared SOCKS mode parsing and default.
     /// Accept SOCKS5 greetings in regular mode. Defaults to true.
     pub socks: Option<bool>,
+    /// Pass a pinned client's out-of-scope host through without interception
+    /// by itself (bn-zir9). Defaults to false (module docs).
+    pub auto_passthrough: Option<bool>,
     // bn-1ym2: HTTP/2 connection resource settings.
     // bn-ksw5: Client-side HTTP/2 negotiation switch.
 }
@@ -401,6 +415,13 @@ impl Section for Proxy {
             AtStart,
             "Listener mode: regular, reverse:<http(s)://host[:port]>, upstream:<http://host[:port]> or socks5. teapot proxy start --mode overrides it",
         ),
+        KeyInfo::new(
+            "proxy.auto-passthrough",
+            "boolean",
+            Some("false"),
+            AtStart,
+            "Pass an out-of-scope host through without interception after its client rejects teapot's certificate 3 times in a row. Off: it stays intercepted and proxy status gives the ignore-hosts command. On is an ignore-hosts-class choice: the encrypted Host inside the tunnel is not seen, so a client can reach an in-scope name through it uncaptured",
+        ),
     ];
 
     fn check_range(&self) -> Result<(), String> {
@@ -469,6 +490,9 @@ pub struct ProxySettings {
     pub mode: Mode,
     /// Accept SOCKS5 greetings in regular mode.
     pub socks: bool,
+    /// Pass a pinned client's out-of-scope host through by itself
+    /// (bn-zir9); off unless set.
+    pub auto_passthrough: bool,
 }
 
 impl Default for ProxySettings {
@@ -498,6 +522,7 @@ impl Default for ProxySettings {
             h2_max_overhead_frames: DEFAULT_H2_MAX_OVERHEAD_FRAMES,
             mode: Mode::Regular,
             socks: true,
+            auto_passthrough: false,
         }
     }
 }
@@ -664,6 +689,7 @@ impl Proxy {
             h2_max_overhead_frames: h2.max_overhead_frames,
             mode,
             socks: self.socks.unwrap_or(defaults.socks),
+            auto_passthrough: self.auto_passthrough.unwrap_or(defaults.auto_passthrough),
         })
     }
 
@@ -834,6 +860,7 @@ h2-initial-window-bytes = 131072
 h2-continuation-timeout-ms = 250
 h2-max-overhead-frames = 300
 mode = \"reverse:https://target.example.test\"
+auto-passthrough = true
 ";
         let config = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("parse");
         let settings = config
@@ -868,6 +895,7 @@ mode = \"reverse:https://target.example.test\"
                 h2_max_overhead_frames: 300,
                 mode: "reverse:https://target.example.test".parse().expect("mode"),
                 socks: true,
+                auto_passthrough: true,
             }
         );
     }

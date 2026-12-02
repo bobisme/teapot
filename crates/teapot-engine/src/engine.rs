@@ -1000,7 +1000,8 @@ pub fn run(
     let writer = config.section::<Writer>()?.resolve()?;
     let budget = config.section::<Budget>()?.resolve()?;
     let log_config = config.section::<Log>()?.resolve()?;
-    // bn-1v0: `ignore-hosts`, shared by every connection's interception.
+    // bn-1v0: `ignore-hosts` and `proxy.auto-passthrough`, shared by every
+    // connection's interception.
     let interception = Arc::new(
         Interception::default()
             .with_http2(
@@ -1008,7 +1009,11 @@ pub fn run(
                     .http2
                     .then(|| crate::h2::driver::Limits::from_proxy(&proxy)),
             )
-            .with_passthrough(Passthrough::from_config(&config.section::<IgnoreHosts>()?)?),
+            .with_passthrough(
+                // bn-zir9: automatic switches only when the operator chose so.
+                Passthrough::from_config(&config.section::<IgnoreHosts>()?)?
+                    .with_auto_passthrough(proxy.auto_passthrough),
+            ),
     );
     // bn-3p1: the pass this run names, its gate, and the policy lock.
     let pass_config = config.section::<PassConfig>()?;

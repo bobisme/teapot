@@ -26,6 +26,9 @@
 //! - Intercept state for the header: `App::set_intercept`.
 //! - The stop key's report and every refused command already become toasts
 //!   (`Shell::on_done`).
+//! - bn-zir9: each new pass-through finding in the polled status (a host
+//!   switched to pass-through, or kept intercepted with the `ignore-hosts`
+//!   command) becomes a toast and the status line (`passthrough_notice`).
 //!
 //! Owner: bn-2kd.
 
@@ -33,6 +36,8 @@ pub mod findings_count;
 pub mod footer;
 pub mod header;
 pub mod pass_line;
+// bn-zir9: pinned clients' pass-through switches and suggestions.
+pub mod passthrough_notice;
 // bn-11e7 (M3, notes/m3-layout.md): the scope offer.
 pub mod scope_offer;
 // bn-31vi: the default session for the header and the editor's selector.
@@ -47,6 +52,7 @@ use teapot_api::registry::{CommandError, Envelope, reason};
 
 use self::header::Header;
 use self::pass_line::PassLine;
+use self::passthrough_notice::PassthroughNotices;
 use self::toasts::{Level, Toasts, escape};
 use crate::app::actions::{self, CommandDone};
 use crate::app::attach::{ENGINE_STOPPED, is_gone};
@@ -137,6 +143,8 @@ pub struct Shell {
     polling: bool,
     /// The engine cannot be reached any more (bn-dqg3).
     gone: bool,
+    /// bn-zir9: the pass-through findings already told.
+    passthrough: PassthroughNotices,
 }
 
 impl Default for Shell {
@@ -154,6 +162,7 @@ impl Default for Shell {
             since_poll: STATUS_EVERY,
             polling: false,
             gone: false,
+            passthrough: PassthroughNotices::default(),
         }
     }
 }
@@ -310,6 +319,14 @@ impl Shell {
                 self.header.apply_status(&envelope.value);
                 // bn-1i1: the pass line reads the same status.
                 self.pass.apply_status(&envelope.value);
+                // bn-zir9: a host passed through (or kept intercepted) for a
+                // pinning client is told once, with the command.
+                // The status line stays in the warning role, so a later
+                // notice replaces an earlier one.
+                for (level, text) in self.passthrough.new_in(&envelope.value) {
+                    self.toasts.push(level, &text);
+                    self.set_status(Role::Warning, &text);
+                }
                 self.gone = false;
             } else {
                 self.header.offline();

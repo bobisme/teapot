@@ -152,7 +152,7 @@ Where teapot runs hallpass or playpen and reports their result, it translates th
 | Upstream proxy chaining | yes | `--mode upstream:http://corp:3128` |
 | SOCKS5 mode | yes (M6) | |
 | Transparent, WireGuard, local capture | no | |
-| Pass-through for pinned or uninteresting hosts | yes | `ignore-hosts`; automatic after repeated client TLS failures for out-of-scope hosts only (section 4) |
+| Pass-through for pinned or uninteresting hosts | yes | `ignore-hosts`; automatic after repeated client TLS failures for out-of-scope hosts only, and only with `proxy.auto-passthrough` on (off by default; section 4) |
 | HTTP/1.1 | yes | Own codec |
 | HTTP/2 | yes (M6) | Section 1.3 |
 | WebSocket capture | yes | Messages recorded and shown; editable and droppable by a Lua hook (M3); intercept, edit and inject in M6 |
@@ -279,7 +279,7 @@ Concrete behaviours, each a testable requirement.
 - **Insertion points.** Fuzz and scan find every injectable position, including JSON leaves, path segments, cookies, and values nested inside encodings.
 - **Deduplication.** Scan and crawl treat `/item/1` and `/item/2` as one endpoint.
 - **Baselines.** Active checks learn which parts of a response vary on their own before judging a difference.
-- **Pinned clients.** An out-of-scope host whose clients keep rejecting our certificate is switched to pass-through, with a notice. An in-scope host, or one on a name-restricted pass destination, is never switched automatically, because pass-through also ends the name checks of 9.5; teapot shows the `ignore-hosts` command instead.
+- **Pinned clients.** By default a host whose clients keep rejecting our certificate stays intercepted, and teapot shows the `ignore-hosts` command that passes it through. With `proxy.auto-passthrough` on (the operator's choice, off by default), an out-of-scope host is switched to pass-through instead, with a notice that names the setting. The switch is opt-in because the encrypted `Host` or `:authority` inside a raw tunnel is not visible: a client could reach an in-scope name on a shared server through a switched host, which is the same risk an `ignore-hosts` entry accepts. An in-scope host, or one on a name-restricted pass destination, is never switched automatically, because pass-through also ends the name checks of 9.5; teapot shows the `ignore-hosts` command instead.
 - **Next steps.** Text output ends with the likely next command; JSON output carries the same in `advice`.
 - **Leads.** teapot keeps a ranked list of things worth a look (a parameter that looks like an object ID, an admin-looking path, a value that differs between two users) so nobody has to scroll history to decide what to test next (9.6).
 - **Correlation.** In a recorded multi-step sequence, teapot works out which response values feed later requests, so any step can be replayed or fuzzed with the rest kept valid (9.8).

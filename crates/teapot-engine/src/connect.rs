@@ -23,8 +23,14 @@
 //!    are recorded as an `error` flow, and no peer is dialled.
 //! 3. **`200 Connection Established`**, with no header and no body. Then
 //!    `crate::passthrough` (bn-1v0) is asked: a host in `ignore-hosts`, or
-//!    one switched because its client pins, goes straight to step 6 with
-//!    the leftover and no peek, tagged with the reason.
+//!    one switched because its client pins (only with `proxy.auto-passthrough`
+//!    on, and never while it is in scope or on a destination that lists
+//!    names, bn-zir9), goes straight to step 6 with
+//!    the leftover and no peek, tagged with the reason. For a switched host
+//!    the `ClientHello` is read first: only the host's own server name (or
+//!    none), out of scope, is relayed raw; any other hello goes to step 5
+//!    with its bytes replayed, and one that cannot be read is refused
+//!    (`crate::passthrough`, "A switch holds for its own server name only").
 //! 4. **Peek.** The first bytes inside the tunnel (the leftover first, then
 //!    reads within the header timeout) decide: a TLS handshake record
 //!    (`0x16`) goes to interception; an HTTP request line (an upper-case
@@ -116,6 +122,7 @@ use crate::dispatch::{ConnContext, Ended, Failure, TimeoutKind};
 use crate::gate::{Gate, Permit, Refusal};
 use crate::obs::counters::TlsSide;
 use crate::obs::mask;
+use crate::passthrough::Hold;
 use crate::pipeline::capture::{CaptureSource, RecordSink};
 use crate::prefixed::Prefixed;
 use crate::relay::local_reply as relay_reply;
@@ -1110,21 +1117,49 @@ where
     H: InnerHttp,
     C: CaptureSource,
 {
-    let tunnel_facts = ConnectionFacts {
+    let mut tunnel_facts = ConnectionFacts {
         connect_authority: Some(target.raw.clone()),
         ..req.facts.clone()
     };
 
     // bn-1v0: a host that is never intercepted is relayed as it is, before
     // the peek (`crate::passthrough`).
-    let restricted = names_restricted(env.gate, &admitted);
-    if let Some(reason) = env
-        .interception
-        .passthrough()
-        .choose(&target.host, restricted)
+    let hold = hold(env.gate, &admitted, &target.host);
+    if let Some(reason) =
+        env.interception
+            .passthrough()
+            .choose(&target.host, hold, ctx.clock.now_utc())
     {
         let mut first = req.leftover.clone();
-        if restricted {
+        if reason == crate::passthrough::Reason::PinnedClient {
+            // bn-zir9: an automatic switch holds for the switched host's own
+            // TLS identity only. The ClientHello is read first, every time;
+            // any other server name is intercepted, never relayed raw.
+            match pinned_hello(cx, ctx, env, &req, &target, &admitted, &mut stream).await {
+                PinnedHello::Relay {
+                    bytes,
+                    permit,
+                    server_name,
+                } => {
+                    first = bytes;
+                    admitted.permit = permit;
+                    tunnel_facts.client_tls = Some(hello_facts(server_name));
+                }
+                PinnedHello::Intercept(bytes) => {
+                    let parts = Parts {
+                        env,
+                        req: &req,
+                        target,
+                        admitted,
+                        facts: tunnel_facts,
+                        admission,
+                    };
+                    return intercept_unswitched(cx, ctx, parts, Prefixed::new(bytes, stream))
+                        .await;
+                }
+                PinnedHello::Refused(outcome) => return outcome,
+            }
+        } else if hold.restricted {
             // On a destination that lists names the tunnel is not opened
             // blind: the ClientHello's server name is checked first.
             match screen_hello(cx, ctx, env, &req, &target, &admitted, &mut stream).await {
@@ -1191,6 +1226,198 @@ where
     }
 }
 
+/// Refusal code: a switched host's tunnel named another server and there is
+/// no CA to intercept it, so it is closed (bn-zir9).
+pub const PINNED_SNI_NOT_PASSED: &str = "pinned-client-sni-not-passed";
+
+/// A tunnel to a switched host whose `ClientHello` may not be relayed raw:
+/// intercepted as any tunnel, or closed when there is no CA (bn-zir9).
+async fn intercept_unswitched<S, R, D, T, H, C>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    parts: Parts<'_, '_, T, H, C>,
+    stream: Prefixed<S>,
+) -> ConnectOutcome
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+    T: TunnelDial,
+    H: InnerHttp,
+    C: CaptureSource,
+{
+    if let Some(minter) = ctx.minter.get() {
+        return intercept(cx, ctx, parts, stream, &minter).await;
+    }
+    refuse_tunnel(
+        cx,
+        ctx,
+        parts.env,
+        parts.req,
+        &parts.target,
+        PINNED_SNI_NOT_PASSED,
+        "the ClientHello names another server than the host teapot passes through, and teapot \
+         has no CA to intercept it; nothing was sent"
+            .to_owned(),
+        Ended::Clean,
+    )
+    .await
+}
+
+/// The client's TLS facts known from a `ClientHello` alone: its server name.
+const fn hello_facts(server_name: Option<String>) -> teapot_core::flow::TlsFacts {
+    teapot_core::flow::TlsFacts {
+        version: String::new(),
+        cipher: String::new(),
+        sni: server_name,
+        alpn: None,
+    }
+}
+
+/// Records a pass-through tunnel refused before anything was dialled, and
+/// its outcome.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the connection's context, its target and the refusal"
+)]
+async fn refuse_tunnel<R: Resolve, D: Dial, T: Sync, H: Sync, C: CaptureSource>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    env: &ConnectEnv<'_, T, H, C>,
+    req: &ConnectRequest,
+    target: &ConnectTarget,
+    code: &'static str,
+    error: String,
+    ended: Ended,
+) -> ConnectOutcome {
+    let req = ConnectRequest {
+        facts: ConnectionFacts {
+            connect_authority: Some(target.raw.clone()),
+            ..req.facts.clone()
+        },
+        ..req.clone()
+    };
+    tracing::info!(connection = ?req.facts.id, code, "pass-through tunnel refused");
+    let ending = Ending {
+        destination: None,
+        tag: Some(crate::passthrough::PASSTHROUGH_REFUSED_TAG),
+        notice: None,
+        state: FlowState::Error,
+        error,
+    };
+    record_once(cx, &ctx.clock, env.capture, &req, ending).await;
+    outcome(Route::RefusedInside(code), ended)
+}
+
+/// What the `ClientHello` of a `CONNECT` to a switched host decides.
+enum PinnedHello {
+    /// The hello names the switched host (or no name), out of scope, and
+    /// the names pass the gate: relay raw, these bytes first, under this
+    /// permit.
+    Relay {
+        bytes: Vec<u8>,
+        permit: Permit,
+        server_name: Option<String>,
+    },
+    /// Any other server name: intercept, these bytes first.
+    Intercept(Vec<u8>),
+    /// No readable hello: refused and recorded.
+    Refused(ConnectOutcome),
+}
+
+/// bn-zir9: reads the `ClientHello` of a `CONNECT` to a host switched to
+/// pass-through and decides whether this tunnel may be relayed raw. Only a
+/// hello whose server name is absent or is the switched host itself
+/// (canonical), that host out of scope, and whose names pass the gate's
+/// recheck ([`recheck_names`]) is relayed. Anything else is intercepted: an
+/// in-scope name, or a disagreeing one that the interception path then
+/// refuses with its own conflict check. A hello that cannot be read is
+/// refused; it is never relayed. The pass-through finding records what was
+/// seen.
+async fn pinned_hello<S, R, D, T, H, C>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    env: &ConnectEnv<'_, T, H, C>,
+    req: &ConnectRequest,
+    target: &ConnectTarget,
+    admitted: &Admitted,
+    stream: &mut S,
+) -> PinnedHello
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+    T: Sync,
+    H: Sync,
+    C: CaptureSource,
+{
+    use crate::passthrough::read_hello;
+    use teapot_core::names::canonical::canonicalize_server_name;
+
+    let hello = match read_hello(
+        cx,
+        ctx.settings.header_timeout,
+        stream,
+        req.leftover.clone(),
+    )
+    .await
+    {
+        Ok(hello) => hello,
+        Err(e) => {
+            let ended = if e == crate::passthrough::HelloError::Cancelled {
+                Ended::Cancelled
+            } else {
+                Ended::Failed(Failure::Unusable(e.code()))
+            };
+            return PinnedHello::Refused(
+                refuse_tunnel(cx, ctx, env, req, target, e.code(), e.to_string(), ended).await,
+            );
+        }
+    };
+    let named = hello
+        .server_name
+        .as_deref()
+        .map(|name| canonicalize_server_name(name.as_bytes()));
+    let same_host = match &named {
+        None => true,
+        Some(Ok(host)) => *host == target.host,
+        Some(Err(_)) => false,
+    };
+    let scope = env.gate.scope().current();
+    let in_scope = scope.covers_host(&target.host)
+        || matches!(&named, Some(Ok(host)) if scope.covers_host(host));
+    let checked = ConnectionFacts {
+        connect_authority: Some(target.raw.clone()),
+        client_tls: Some(hello_facts(hello.server_name.clone())),
+        ..req.facts.clone()
+    };
+    let permit = if same_host && !in_scope {
+        recheck_names(env.gate, req, &checked, target, admitted).ok()
+    } else {
+        None
+    };
+    let relayed = permit.is_some();
+    env.interception.passthrough().note_hello(
+        &target.host,
+        hello.server_name.as_deref(),
+        relayed,
+        ctx.clock.now_utc(),
+    );
+    if let Some(permit) = permit {
+        return PinnedHello::Relay {
+            bytes: hello.bytes,
+            permit,
+            server_name: hello.server_name,
+        };
+    }
+    tracing::warn!(
+        connection = ?req.facts.id,
+        "the ClientHello of a tunnel to a host teapot passes through names another server, an \
+         in-scope one, or one the gate refuses; intercepted, not passed through"
+    );
+    PinnedHello::Intercept(hello.bytes)
+}
+
 /// bn-1v0: reads the `ClientHello` of a pass-through tunnel on a destination
 /// that lists names, without terminating TLS, and checks its server name
 /// with the gate as interception does (module docs, step 5). `Ok` is every
@@ -1215,29 +1442,14 @@ where
     H: Sync,
     C: CaptureSource,
 {
-    use crate::passthrough::{PASSTHROUGH_REFUSED_TAG, read_hello};
+    use crate::passthrough::read_hello;
 
     let facts = ConnectionFacts {
         connect_authority: Some(target.raw.clone()),
         ..req.facts.clone()
     };
     let refused = |code: &'static str, error: String, ended: Ended| {
-        let req = ConnectRequest {
-            facts: facts.clone(),
-            ..req.clone()
-        };
-        async move {
-            tracing::info!(connection = ?req.facts.id, code, "pass-through tunnel refused");
-            let ending = Ending {
-                destination: None,
-                tag: Some(PASSTHROUGH_REFUSED_TAG),
-                notice: None,
-                state: FlowState::Error,
-                error,
-            };
-            record_once(cx, &ctx.clock, env.capture, &req, ending).await;
-            outcome(Route::RefusedInside(code), ended)
-        }
+        refuse_tunnel(cx, ctx, env, req, target, code, error, ended)
     };
     let hello = match read_hello(
         cx,
@@ -1258,13 +1470,8 @@ where
         }
     };
     let checked = ConnectionFacts {
-        client_tls: Some(teapot_core::flow::TlsFacts {
-            version: String::new(),
-            cipher: String::new(),
-            sni: hello.server_name.clone(),
-            alpn: None,
-        }),
-        ..facts.clone()
+        client_tls: Some(hello_facts(hello.server_name.clone())),
+        ..facts
     };
     match recheck_names(env.gate, req, &checked, target, admitted) {
         Ok(permit) => Ok((hello.bytes, permit)),
@@ -1272,10 +1479,15 @@ where
     }
 }
 
-/// True when some admitted address is on a pass destination that lists
-/// names: such a host is never switched to pass-through automatically.
-fn names_restricted(gate: &Gate, admitted: &Admitted) -> bool {
-    admitted.addrs.iter().any(|a| gate.names_restricted(*a))
+/// What keeps `host` from an automatic switch to pass-through
+/// (`crate::passthrough::Hold`): some admitted address is on a pass
+/// destination that lists names, or the scope in force covers the host
+/// (`Scope::covers_host`, the gate's own scope snapshot).
+fn hold(gate: &Gate, admitted: &Admitted, host: &WireHost) -> Hold {
+    Hold {
+        restricted: admitted.addrs.iter().any(|a| gate.names_restricted(*a)),
+        in_scope: gate.scope().current().covers_host(host),
+    }
 }
 
 /// Reads the tunnel's first bytes until [`sniff`] decides (module docs,
@@ -1349,8 +1561,8 @@ where
     let done = match accepted {
         Ok(done) => done,
         Err(failure) => {
-            let restricted = names_restricted(env.gate, &admitted);
-            return handshake_failed(cx, ctx, env, req, &target, &failure, restricted).await;
+            let hold = hold(env.gate, &admitted, &target.host);
+            return handshake_failed(cx, ctx, env, req, &target, &failure, hold).await;
         }
     };
     ctx.counters.tls_handshake(TlsSide::Client, true);
@@ -1416,7 +1628,7 @@ async fn handshake_failed<R: Resolve, D: Dial, T: Sync, H: Sync, C: CaptureSourc
     req: &ConnectRequest,
     target: &ConnectTarget,
     failure: &HandshakeFailure,
-    restricted: bool,
+    hold: Hold,
 ) -> ConnectOutcome {
     let kind = failure.kind;
     if kind == FailureKind::Cancelled {
@@ -1447,7 +1659,7 @@ async fn handshake_failed<R: Resolve, D: Dial, T: Sync, H: Sync, C: CaptureSourc
         &target.host,
         kind,
         counts,
-        restricted,
+        hold,
         ctx.clock.now_utc(),
     );
     let mut error = failure.to_string();

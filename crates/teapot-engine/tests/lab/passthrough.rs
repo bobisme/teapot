@@ -24,6 +24,7 @@ use teapot_core::codec::event::Event;
 use teapot_core::codec::head::{Feed, HeadParser, MessageKind as HeadKind};
 use teapot_core::codec::limits::Limits;
 use teapot_core::flow::{ConnectionFacts, FlowId, FlowState, Provenance, Timing, TunnelSummary};
+use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_engine::ca::authority::{CaSubject, CertificateAuthority};
 use teapot_engine::ca::mint::{LeafName, RingKeys};
 use teapot_engine::ca::resolver::{Minter, MinterParts};
@@ -35,8 +36,8 @@ use teapot_engine::connect::{
 use teapot_engine::dispatch::{ConnContext, ConnSettings, MinterSlot};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
 use teapot_engine::passthrough::{
-    AUTO_SWITCH_AFTER, IGNORED_TAG, PASSTHROUGH_REFUSED_TAG, PINNED_CLIENT_TAG, Passthrough,
-    SUGGESTED_TAG, SWITCHED_TAG,
+    AUTO_OFF_CODE, AUTO_SWITCH_AFTER, IGNORED_TAG, IN_SCOPE_CODE, PASSTHROUGH_REFUSED_TAG,
+    PINNED_CLIENT_TAG, Passthrough, SUGGESTED_TAG, SWITCHED_CODE, SWITCHED_TAG,
 };
 use teapot_engine::pipeline::capture::{CaptureSource, RecordSink, SinkClosed};
 use teapot_engine::stream::{ConnStream, read_some, write_all};
@@ -141,6 +142,8 @@ struct Flow {
     server_addr: Option<SocketAddr>,
     started_at: OffsetDateTime,
     ended_at: Option<OffsetDateTime>,
+    /// The client's server name as the flow's start recorded it.
+    client_sni: Option<String>,
     /// Kinds of every record of the flow, in order.
     kinds: Vec<&'static str>,
 }
@@ -161,6 +164,11 @@ impl MemCapture {
                         server_addr: None,
                         started_at: start.started_at,
                         ended_at: None,
+                        client_sni: start
+                            .connection
+                            .client_tls
+                            .as_ref()
+                            .and_then(|t| t.sni.clone()),
                         kinds: Vec::new(),
                     },
                 )),
@@ -293,12 +301,17 @@ struct World {
 
 impl World {
     /// `ignore`: the `ignore-hosts` entries. `pass`: attach the pass, relay
-    /// `block`.
+    /// `block`. `proxy.auto-passthrough` off, its default.
+    fn new(ignore: &[&str], pass: bool) -> Arc<Self> {
+        Self::with_auto(ignore, pass, false)
+    }
+
+    /// [`World::new`] with `proxy.auto-passthrough` set to `auto`.
     #[allow(
         clippy::too_many_lines,
         reason = "builds one test world in order; splitting it hides the wiring"
     )]
-    fn new(ignore: &[&str], pass: bool) -> Arc<Self> {
+    fn with_auto(ignore: &[&str], pass: bool, auto: bool) -> Arc<Self> {
         let net = VirtualNet::new();
         let clock = LabClock::default();
         let (minter, teapot_root) = ed_minter(&clock, "teapot lab");
@@ -390,7 +403,11 @@ impl World {
         let interception = Interception::new(InterceptSettings {
             handshake_timeout: HANDSHAKE_TIMEOUT,
         })
-        .with_passthrough(Passthrough::from_config(&section).expect("ignore-hosts"));
+        .with_passthrough(
+            Passthrough::from_config(&section)
+                .expect("ignore-hosts")
+                .with_auto_passthrough(auto),
+        );
         Arc::new(Self {
             net,
             clock,
@@ -861,8 +878,22 @@ struct PinnedTrace {
     flows: Vec<Flow>,
     minted_before_last: u64,
     minted: u64,
+    status_before_last: teapot_engine::passthrough::PassthroughStatus,
     status: teapot_engine::passthrough::PassthroughStatus,
     last_answer: Option<Vec<u8>>,
+    /// The `ClientHello` sent on the last visit to `OPEN_IP`.
+    sent_hello: Option<Vec<u8>>,
+}
+
+/// A scope of host entries.
+fn scope_of(hosts: &[&str]) -> Scope {
+    Scope::from_entries(
+        hosts
+            .iter()
+            .map(|h| ScopeEntry::parse(h).expect("scope entry"))
+            .collect(),
+    )
+    .expect("scope")
 }
 
 /// `AUTO_SWITCH_AFTER` visits by a client that rejects teapot's
@@ -872,7 +903,34 @@ struct PinnedTrace {
 /// With `trusted`, a client that trusts teapot's CA first completes a
 /// handshake for another host (`open-alias.example.test`): the evidence that
 /// the CA is installed, without which nothing is switched.
+/// `proxy.auto-passthrough` is on: these runs are about the switch and its
+/// holds.
 fn pinned_run(
+    pass: bool,
+    trusted: bool,
+    authority: &'static str,
+    sni: &'static str,
+    seed: u64,
+) -> PinnedTrace {
+    let scoped = Scoped {
+        auto: true,
+        ..Scoped::default()
+    };
+    pinned_run_scoped(scoped, pass, trusted, authority, sni, seed)
+}
+
+/// The scope of a pinned run: from the start, and put in force (as the
+/// gate's snapshot, nothing else told) just before the last visit; and
+/// `proxy.auto-passthrough`.
+#[derive(Debug, Clone, Copy, Default)]
+struct Scoped {
+    from_start: &'static [&'static str],
+    before_last: Option<&'static [&'static str]>,
+    auto: bool,
+}
+
+fn pinned_run_scoped(
+    scoped: Scoped,
     pass: bool,
     trusted: bool,
     authority: &'static str,
@@ -881,7 +939,8 @@ fn pinned_run(
 ) -> PinnedTrace {
     let visits = AUTO_SWITCH_AFTER as usize;
     let run = lab("pinned").run(seed, move |cx| async move {
-        let w = World::new(&[], pass);
+        let w = World::with_auto(&[], pass, scoped.auto);
+        w.gate.scope().replace(scope_of(scoped.from_start));
         let peers = w.net.start(&cx).expect("peers");
         let listener = w.net.listen(proxy_addr());
         let mut proxy = spawn_proxy(&cx, &w, listener, visits + 1 + usize::from(trusted));
@@ -910,15 +969,33 @@ fn pinned_run(
             .await;
             assert!(got.is_none(), "the client rejects teapot's leaf");
         }
+        if scoped.before_last.is_some() {
+            // The client sees its handshake fail before the proxy has
+            // judged the failure: wait for the judgement (its finding), so
+            // the scope changes after the switch, not during it.
+            for _ in 0..1000 {
+                if !w.interception.passthrough().status().findings.is_empty() {
+                    break;
+                }
+                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+            }
+        }
+        let status_before_last = w.interception.passthrough().status();
+        if let Some(hosts) = scoped.before_last {
+            w.gate.scope().replace(scope_of(hosts));
+        }
         let minted_before_last = w.minter.minted();
+        let mut sent_hello = None;
         let last_answer = if authority.starts_with(OPEN_IP) {
             let mut stream = w.net.client(proxy_addr()).expect("client");
             let reply = send_connect(&mut stream, &connect_head(authority)).await;
             assert_eq!(reply, connect::ESTABLISHED);
-            // A TLS record type: intercepted unless switched.
-            write_all(&mut stream, b"\x16\x03\x01ping")
-                .await
-                .expect("write");
+            // A real ClientHello for the address (no server name: TLS
+            // names no address): intercepted unless switched, and a switch
+            // relays it only as a hello (bn-zir9).
+            let hello = open_hello(&w);
+            write_all(&mut stream, &hello).await.expect("write");
+            sent_hello = Some(hello);
             stream.shutdown().await.expect("half-close");
             let mut rest = Vec::new();
             let _ = stream.read_to_end(&mut rest).await;
@@ -944,8 +1021,10 @@ fn pinned_run(
             flows: w.capture.flows(),
             minted_before_last,
             minted: w.minter.minted(),
+            status_before_last,
             status: w.interception.passthrough().status(),
             last_answer,
+            sent_hello,
         }
     });
     run.output
@@ -1014,11 +1093,8 @@ fn under_a_pass_an_unrestricted_destination_is_switched() {
     );
     let last = t.outcomes.last().expect("last");
     assert!(matches!(last.route, Route::Tunnel(_)), "{:?}", last.route);
-    assert_eq!(
-        t.last_answer.as_deref(),
-        Some(&b"\x16\x03\x01ping"[..]),
-        "echoed"
-    );
+    assert!(t.sent_hello.is_some());
+    assert_eq!(t.last_answer, t.sent_hello, "the hello was echoed whole");
     assert_eq!(t.status.switched, [OPEN_IP]);
 }
 
@@ -1079,9 +1155,527 @@ fn without_a_client_that_trusts_the_ca_nothing_is_switched() {
     );
 }
 
+// ---- scope (bn-zir9) ------------------------------------------------------------------
+
+/// Plan 4: the engagement target is never passed through by itself. The
+/// same pinning client as in the switch test above, the host in scope: it
+/// stays intercepted, and every failure past the threshold carries the
+/// command that passes it through by hand.
+#[test]
+fn a_pinned_client_of_an_in_scope_host_is_suggested_never_switched() {
+    let scoped = Scoped {
+        from_start: &["app.example.test"],
+        before_last: None,
+        auto: true,
+    };
+    let t = pinned_run_scoped(scoped, false, true, "app.example.test:443", APP, 24);
+    let fix = "teapot config set ignore-hosts '[\"app.example.test\"]'";
+    assert_rejections(&t, SUGGESTED_TAG, fix);
+    let last = t.outcomes.last().expect("last");
+    assert_eq!(
+        last.route,
+        Route::HandshakeFailed(FailureKind::CertificateRejected),
+        "still intercepted"
+    );
+    assert!(
+        t.last_answer.is_none(),
+        "the client never reached the origin"
+    );
+    let flow = t.flows.last().expect("flow");
+    assert_eq!(
+        route_tags(flow),
+        [connect::CLIENT_TLS_FAILED_TAG, SUGGESTED_TAG],
+        "every later failure carries the command"
+    );
+    let error = flow.error.as_deref().unwrap_or_default();
+    assert!(error.contains("is in scope"), "{error}");
+    assert!(error.contains(fix), "{error}");
+    assert!(
+        t.flows
+            .iter()
+            .all(|f| f.state != Some(FlowState::Passthrough)),
+        "nothing was passed through"
+    );
+    assert_eq!(t.status.switched, Vec::<String>::new());
+    assert!(t.status.client_trusts_ca);
+    assert_eq!(t.status.findings.len(), 1);
+    let finding = &t.status.findings[0];
+    assert_eq!(finding.code, IN_SCOPE_CODE);
+    assert_eq!(finding.host, APP);
+    assert_eq!(finding.fix, fix);
+    assert_eq!(finding.rejected_in_a_row, AUTO_SWITCH_AFTER + 1);
+}
+
+/// A scope that covers other hosts changes nothing for this one: it is out
+/// of scope, so it is switched as before.
+#[test]
+fn a_pinned_client_of_an_out_of_scope_host_is_still_switched() {
+    let scoped = Scoped {
+        from_start: &["notpinned.example.test", "*.app.example.test"],
+        before_last: None,
+        auto: true,
+    };
+    let t = pinned_run_scoped(scoped, false, true, "app.example.test:443", APP, 25);
+    assert_rejections(
+        &t,
+        SWITCHED_TAG,
+        "teapot config set ignore-hosts '[\"app.example.test\"]'",
+    );
+    let last = t.outcomes.last().expect("last");
+    assert!(matches!(last.route, Route::Tunnel(_)), "{:?}", last.route);
+    assert!(
+        t.last_answer
+            .is_some_and(|a| a.starts_with(b"HTTP/1.1 200 ")),
+        "the pinning client reached the origin itself"
+    );
+    assert_eq!(t.status.switched, [APP]);
+    assert_eq!(t.status.findings[0].code, SWITCHED_CODE);
+}
+
+/// The host was switched while out of scope; then the scope came to cover
+/// it (the gate's snapshot replaced, nothing else told). Its next `CONNECT`
+/// is intercepted again, and the status says it is in scope, with the
+/// command.
+#[test]
+fn a_switched_host_that_comes_into_scope_is_intercepted_again() {
+    let scoped = Scoped {
+        from_start: &[],
+        before_last: Some(&["app.example.test"]),
+        auto: true,
+    };
+    let t = pinned_run_scoped(scoped, false, true, "app.example.test:443", APP, 26);
+    let fix = "teapot config set ignore-hosts '[\"app.example.test\"]'";
+    assert_rejections(&t, SWITCHED_TAG, fix);
+    assert_eq!(t.status_before_last.switched, [APP], "switched first");
+    let last = t.outcomes.last().expect("last");
+    assert_eq!(
+        last.route,
+        Route::HandshakeFailed(FailureKind::CertificateRejected),
+        "intercepted again"
+    );
+    assert!(t.last_answer.is_none());
+    let flow = t.flows.last().expect("flow");
+    assert_eq!(
+        route_tags(flow),
+        [connect::CLIENT_TLS_FAILED_TAG, SUGGESTED_TAG]
+    );
+    assert_eq!(t.status.switched, Vec::<String>::new());
+    let finding = &t.status.findings[0];
+    assert_eq!(finding.code, IN_SCOPE_CODE);
+    assert_eq!(finding.fix, fix);
+}
+
+// ---- a switch holds for its own server name only (bn-zir9) --------------------------
+
+/// How a client reaches the proxy: an HTTP `CONNECT`, or SOCKS5 (the shared
+/// handoff, `socks::serve_with`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    Http,
+    Socks,
+}
+
+/// The proxy side for `via`: one connection.
+async fn front_via<S: ConnStream>(
+    cx: &Cx,
+    w: &World,
+    stream: S,
+    remote: SocketAddr,
+    via: Via,
+) -> Option<ConnectOutcome> {
+    match via {
+        Via::Http => Some(front(cx, w, stream, remote).await),
+        Via::Socks => {
+            let env = ConnectEnv {
+                gate: &w.gate,
+                tunnels: &*w.connector,
+                interception: &w.interception,
+                inner: &Answer501,
+                capture: &w.capture,
+            };
+            let facts = ConnectionFacts {
+                client_addr: Some(remote),
+                listener_addr: Some(proxy_addr()),
+                ..ConnectionFacts::default()
+            };
+            let _ = teapot_engine::socks::serve_with(cx, &w.ctx, &env, stream, facts).await;
+            None
+        }
+    }
+}
+
+/// [`spawn_proxy`] for `via`.
+fn spawn_proxy_via(
+    cx: &Cx,
+    w: &Arc<World>,
+    listener: NetListener,
+    connections: usize,
+    via: Via,
+) -> asupersync::runtime::TaskHandle<Vec<Option<ConnectOutcome>>> {
+    let w = Arc::clone(w);
+    cx.spawn(move |scx| async move {
+        name_task(&scx, "proxy");
+        let mut out = Vec::new();
+        for _ in 0..connections {
+            let (stream, remote) = listener.accept().await.expect("accept");
+            out.push(Box::pin(front_via(&scx, &w, stream, remote, via)).await);
+        }
+        out
+    })
+    .expect("spawn proxy")
+}
+
+/// Opens a tunnel to `authority` (`name:port`) through the proxy by `via`.
+async fn open_via(w: &World, via: Via, authority: &str) -> teapot_lab::vnet::NetStream {
+    let mut stream = w.net.client(proxy_addr()).expect("client");
+    match via {
+        Via::Http => {
+            let reply = send_connect(&mut stream, &connect_head(authority)).await;
+            assert_eq!(reply, connect::ESTABLISHED, "the reply is exactly the 200");
+        }
+        Via::Socks => {
+            let (name, port) = authority.rsplit_once(':').expect("name:port");
+            let port: u16 = port.parse().expect("port");
+            write_all(&mut stream, &[5, 1, 0]).await.expect("greeting");
+            let mut method = [0_u8; 2];
+            stream.read_exact(&mut method).await.expect("method");
+            assert_eq!(method, [5, 0], "no authentication");
+            let mut request = vec![5, 1, 0, 3, u8::try_from(name.len()).expect("short name")];
+            request.extend_from_slice(name.as_bytes());
+            request.extend_from_slice(&port.to_be_bytes());
+            write_all(&mut stream, &request).await.expect("request");
+            let mut reply = [0_u8; 10];
+            stream.read_exact(&mut reply).await.expect("reply");
+            assert_eq!(reply[..2], [5, 0], "succeeded");
+        }
+    }
+    stream
+}
+
+/// [`tls_visit`] by `via`, without lingering.
+async fn tls_visit_via(
+    w: &World,
+    via: Via,
+    authority: &str,
+    sni: &str,
+    config: Arc<ClientConfig>,
+) -> Option<Vec<u8>> {
+    let stream = open_via(w, via, authority).await;
+    let mut tls = TlsConnector::new((*config).clone())
+        .connect(sni, stream)
+        .await
+        .ok()?;
+    let request = format!("GET / HTTP/1.1\r\nHost: {sni}\r\n\r\n");
+    write_all(&mut tls, request.as_bytes()).await.expect("GET");
+    let mut answer = Vec::new();
+    let mut chunk = vec![0_u8; 4096];
+    while !answer.windows(4).any(|w| w == b"\r\n\r\n") {
+        match read_some(&mut tls, &mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => answer.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let _ = tls.shutdown().await;
+    Some(answer)
+}
+
+/// The switched authority: out of scope, on the same address as `APP`.
+const SWITCHED: &str = "notpinned.example.test";
+
+/// What a two-connection SNI run shows.
+#[derive(Debug)]
+struct SniTrace {
+    outcomes: Vec<Option<ConnectOutcome>>,
+    flows: Vec<Flow>,
+    /// The answer to a client naming the in-scope `APP` under the switched
+    /// authority (it trusts teapot's CA, so interception can complete).
+    in_scope_answer: Option<Vec<u8>>,
+    /// The finding's last hello after that connection.
+    after_in_scope: Option<teapot_engine::passthrough::HelloSeen>,
+    /// The answer to a client pinning the origin and naming the switched
+    /// host itself.
+    same_answer: Option<Vec<u8>>,
+    after_same: Option<teapot_engine::passthrough::HelloSeen>,
+    /// What the client got after bytes that are no `ClientHello`.
+    garbage_answer: Vec<u8>,
+    status: teapot_engine::passthrough::PassthroughStatus,
+}
+
+/// `APP` in scope, `proxy.auto-passthrough` on. `SWITCHED` (same address,
+/// out of scope) is switched by a pinning client; then, by `via`: a `CONNECT` to `SWITCHED` whose hello
+/// names `APP`; one whose hello names `SWITCHED`; one whose first bytes are
+/// no hello.
+fn sni_run(via: Via, seed: u64) -> SniTrace {
+    let visits = AUTO_SWITCH_AFTER as usize;
+    let run = lab("pinned-sni").run(seed, move |cx| async move {
+        let w = World::with_auto(&[], false, true);
+        w.gate.scope().replace(scope_of(&[APP]));
+        let peers = w.net.start(&cx).expect("peers");
+        let listener = w.net.listen(proxy_addr());
+        let mut proxy = spawn_proxy_via(&cx, &w, listener, 1 + visits + 3, via);
+        let switched = format!("{SWITCHED}:443");
+        let trusted = tls_visit_via(
+            &w,
+            via,
+            "open-alias.example.test:443",
+            "open-alias.example.test",
+            w.client(Trusts::Teapot),
+        )
+        .await;
+        assert!(trusted.is_some(), "a trusting client");
+        for _ in 0..visits {
+            let got = tls_visit_via(&w, via, &switched, SWITCHED, w.client(Trusts::Nothing)).await;
+            assert!(got.is_none(), "the client rejects teapot's leaf");
+        }
+        // The client sees its handshake fail before the proxy judges it.
+        for _ in 0..1000 {
+            if !w.interception.passthrough().status().switched.is_empty() {
+                break;
+            }
+            asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            w.interception.passthrough().status().switched,
+            [SWITCHED],
+            "switched"
+        );
+        let last_hello = |w: &World| {
+            w.interception
+                .passthrough()
+                .status()
+                .findings
+                .into_iter()
+                .find(|f| f.host == SWITCHED)
+                .and_then(|f| f.last_hello)
+        };
+        let in_scope_answer =
+            tls_visit_via(&w, via, &switched, APP, w.client(Trusts::Teapot)).await;
+        let after_in_scope = last_hello(&w);
+        let same_answer =
+            tls_visit_via(&w, via, &switched, SWITCHED, w.client(Trusts::Origin)).await;
+        let after_same = last_hello(&w);
+        let mut stream = open_via(&w, via, &switched).await;
+        write_all(&mut stream, b"\x16\x03\x01ping")
+            .await
+            .expect("write");
+        stream.shutdown().await.expect("half-close");
+        let mut garbage_answer = Vec::new();
+        let _ = stream.read_to_end(&mut garbage_answer).await;
+        let outcomes = proxy.join(&cx).await.expect("proxy");
+        peers.stop(&cx).await;
+        SniTrace {
+            outcomes,
+            flows: w.capture.flows(),
+            in_scope_answer,
+            after_in_scope,
+            same_answer,
+            after_same,
+            garbage_answer,
+            status: w.interception.passthrough().status(),
+        }
+    });
+    run.output
+}
+
+fn assert_sni_bound(t: &SniTrace) {
+    // The in-scope name under the switched authority was intercepted: the
+    // client finished a handshake with teapot's leaf, and the gate's name
+    // check refused the request inside (the names disagree). Not raw.
+    let answer = t
+        .in_scope_answer
+        .as_deref()
+        .expect("intercepted: handshake done");
+    assert!(
+        !answer.starts_with(b"HTTP/1.1 200 "),
+        "{}",
+        String::from_utf8_lossy(answer)
+    );
+    let seen = t.after_in_scope.as_ref().expect("hello recorded");
+    assert_eq!(seen.server_name.as_deref(), Some(APP));
+    assert!(!seen.passed_through);
+    // The switched host's own name is still relayed raw, end to end.
+    assert!(
+        t.same_answer
+            .as_deref()
+            .is_some_and(|a| a.starts_with(b"HTTP/1.1 200 ")),
+        "the pinning client reached the origin: {:?}",
+        t.same_answer
+    );
+    let seen = t.after_same.as_ref().expect("hello recorded");
+    assert_eq!(seen.server_name.as_deref(), Some(SWITCHED));
+    assert!(seen.passed_through);
+    // Exactly one raw tunnel: that one, with its server name recorded.
+    let raw: Vec<&Flow> = t
+        .flows
+        .iter()
+        .filter(|f| f.state == Some(FlowState::Passthrough))
+        .collect();
+    assert_eq!(raw.len(), 1, "{:?}", t.flows);
+    assert_eq!(raw[0].client_sni.as_deref(), Some(SWITCHED));
+    assert!(route_tags(raw[0]).contains(&PINNED_CLIENT_TAG));
+    // Bytes that are no ClientHello: refused, never relayed.
+    let refused = t.flows.last().expect("flow");
+    assert!(
+        route_tags(refused).contains(&PASSTHROUGH_REFUSED_TAG),
+        "{refused:?}"
+    );
+    assert_eq!(refused.state, Some(FlowState::Error));
+    assert!(
+        t.garbage_answer.is_empty(),
+        "nothing came back from a server"
+    );
+    assert_eq!(t.status.switched, [SWITCHED], "the switch itself stays");
+}
+
+#[test]
+fn a_switched_authority_relays_only_its_own_server_name_over_http_connect() {
+    let t = sni_run(Via::Http, 30);
+    assert_sni_bound(&t);
+    let routes: Vec<&Route> = t.outcomes.iter().flatten().map(|o| &o.route).collect();
+    let n = routes.len();
+    assert!(
+        matches!(routes[n - 3], Route::RefusedInside(_)),
+        "in-scope name: intercepted and refused inside: {:?}",
+        routes[n - 3]
+    );
+    assert!(
+        matches!(routes[n - 2], Route::Tunnel(_)),
+        "{:?}",
+        routes[n - 2]
+    );
+    assert!(
+        matches!(routes[n - 1], Route::RefusedInside(_)),
+        "no hello: refused: {:?}",
+        routes[n - 1]
+    );
+}
+
+#[test]
+fn a_switched_authority_relays_only_its_own_server_name_over_socks() {
+    let t = sni_run(Via::Socks, 31);
+    assert_sni_bound(&t);
+}
+
+// ---- automatic switches are the operator's choice (bn-zir9) -----------------------
+
+/// What a run with `proxy.auto-passthrough` at its default shows.
+#[derive(Debug)]
+struct UnswitchedTrace {
+    outcomes: Vec<Option<ConnectOutcome>>,
+    flows: Vec<Flow>,
+    /// What the pinning client got on the visit after the threshold.
+    last_answer: Option<Vec<u8>>,
+    status: teapot_engine::passthrough::PassthroughStatus,
+}
+
+/// `proxy.auto-passthrough` off (the default), nothing in scope. A client
+/// that trusts teapot's CA visits another host (so a switch would be
+/// allowed), a pinning client rejects `APP`'s leaf `AUTO_SWITCH_AFTER`
+/// times, its finding is waited for, and then the same pinning client (it
+/// trusts the origin only) visits `APP` once more, all by `via`.
+fn unswitched_run(via: Via, seed: u64) -> UnswitchedTrace {
+    let visits = AUTO_SWITCH_AFTER as usize;
+    let run = lab("pinned-off").run(seed, move |cx| async move {
+        let w = World::new(&[], false);
+        let peers = w.net.start(&cx).expect("peers");
+        let listener = w.net.listen(proxy_addr());
+        let mut proxy = spawn_proxy_via(&cx, &w, listener, 1 + visits + 1, via);
+        let app = format!("{APP}:443");
+        let trusted = tls_visit_via(
+            &w,
+            via,
+            "open-alias.example.test:443",
+            "open-alias.example.test",
+            w.client(Trusts::Teapot),
+        )
+        .await;
+        assert!(trusted.is_some(), "a trusting client");
+        for _ in 0..visits {
+            let got = tls_visit_via(&w, via, &app, APP, w.client(Trusts::Nothing)).await;
+            assert!(got.is_none(), "the client rejects teapot's leaf");
+        }
+        // The client sees its handshake fail before the proxy judges it:
+        // wait for the judgement, so the last visit comes after it.
+        for _ in 0..1000 {
+            if !w.interception.passthrough().status().findings.is_empty() {
+                break;
+            }
+            asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+        }
+        let last_answer = tls_visit_via(&w, via, &app, APP, w.client(Trusts::Origin)).await;
+        let outcomes = proxy.join(&cx).await.expect("proxy");
+        peers.stop(&cx).await;
+        UnswitchedTrace {
+            outcomes,
+            flows: w.capture.flows(),
+            last_answer,
+            status: w.interception.passthrough().status(),
+        }
+    });
+    run.output
+}
+
+fn assert_not_switched(t: &UnswitchedTrace) {
+    let fix = "teapot config set ignore-hosts '[\"app.example.test\"]'";
+    assert!(
+        t.last_answer.is_none(),
+        "the pinning client never reached the origin: {:?}",
+        t.last_answer
+    );
+    assert!(
+        t.flows
+            .iter()
+            .all(|f| f.state != Some(FlowState::Passthrough)),
+        "nothing was passed through: {:?}",
+        t.flows
+    );
+    // Intercepted: teapot served its leaf, the pinning client rejected it,
+    // and the failure carries the command.
+    let last = t.flows.last().expect("flow");
+    assert_eq!(
+        route_tags(last),
+        [connect::CLIENT_TLS_FAILED_TAG, SUGGESTED_TAG],
+        "the failure carries the command"
+    );
+    let error = last.error.as_deref().unwrap_or_default();
+    assert!(error.contains(fix), "{error}");
+    assert!(error.contains("proxy.auto-passthrough is off"), "{error}");
+    assert!(!t.status.auto_passthrough);
+    assert_eq!(t.status.switched, Vec::<String>::new());
+    assert_eq!(t.status.findings.len(), 1, "{:?}", t.status.findings);
+    let finding = &t.status.findings[0];
+    assert_eq!(finding.code, AUTO_OFF_CODE);
+    assert_eq!(finding.host, APP);
+    assert_eq!(finding.fix, fix);
+    assert_eq!(finding.allowed_by, None);
+}
+
+#[test]
+fn by_default_a_pinned_client_is_not_switched_over_http_connect() {
+    let t = unswitched_run(Via::Http, 32);
+    assert_not_switched(&t);
+    let last = t.outcomes.last().and_then(Option::as_ref).expect("outcome");
+    assert_eq!(
+        last.route,
+        Route::HandshakeFailed(FailureKind::CertificateRejected),
+        "still intercepted"
+    );
+}
+
+#[test]
+fn by_default_a_pinned_client_is_not_switched_over_socks() {
+    let t = unswitched_run(Via::Socks, 33);
+    assert_not_switched(&t);
+}
+
 // ---- ClientHello screening on a name-restricted destination -----------------------
 
 /// The `ClientHello` a client sends for `sni`, produced sans-io.
+/// A `ClientHello` for `OPEN_IP` from a client that pins the origin.
+fn open_hello(w: &World) -> Vec<u8> {
+    client_hello(&w.client(Trusts::Origin), OPEN_IP)
+}
+
 fn client_hello(config: &Arc<ClientConfig>, sni: &str) -> Vec<u8> {
     let name = rustls::pki_types::ServerName::try_from(sni.to_owned()).expect("name");
     let mut conn = rustls::ClientConnection::new(Arc::clone(config), name).expect("client");
@@ -1388,4 +1982,166 @@ fn an_ignore_hosts_entry_in_config_toml_takes_effect_in_the_engine() {
         .collect();
     tags.sort();
     assert_eq!(tags, [IGNORED_TAG, "tunnel-closed"]);
+}
+
+/// bn-zir9, in a real engine: a host switched to pass-through is advised by
+/// `flows list` and `proxy status` with the command that keeps it so; a
+/// `scope add` that covers it ends the switch and says so in its advice,
+/// with the command that passes it through by hand. The switch is made
+/// through the engine's own pass-through state (the lab tests above drive
+/// it with real handshakes); the commands go through the engine's registry.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one engine, one story: switch, advice, scope add, advice after"
+)]
+fn scope_add_ends_a_switch_and_says_so_in_the_engine() {
+    use serde_json::json;
+    use teapot_api::registry::{Advice, Client, ClientKind, CollectItems, Envelope, Request};
+    use teapot_core::dirs::Env;
+    use teapot_core::names::canonical::canonicalize_authority;
+    use teapot_engine::engine::{self, EngineOptions};
+    use teapot_engine::passthrough::Hold;
+    use teapot_engine::tls::client_failures::HostFailures;
+    use teapot_store::project::ProjectDir;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let project = tmp.path().join("p");
+    std::fs::create_dir_all(project.join(".teapot")).expect("project dir");
+    std::fs::create_dir_all(tmp.path().join("run")).expect("runtime dir");
+    std::fs::write(
+        project.join(".teapot/config.toml"),
+        // bn-zir9: automatic switches are the operator's choice.
+        "[proxy]\nport = 0\nworkers = 2\nauto-passthrough = true\n",
+    )
+    .expect("config");
+    let env = Env::new()
+        .with("XDG_RUNTIME_DIR", tmp.path().join("run"))
+        .with("XDG_DATA_HOME", tmp.path().join("data"))
+        .with("XDG_STATE_HOME", tmp.path().join("state"));
+    let mut options = EngineOptions::new(ProjectDir::new(&project), env);
+    options.handle_signals = false;
+    options.log = None;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        engine::run(options, |started| {
+            tx.send(started.clone()).expect("send started");
+        })
+    });
+    // Hang guard only, never a performance bound.
+    let started = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the engine started");
+    let registry = teapot_engine::commands::engine_registry(&started.engine).expect("registry");
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("command runtime");
+    let call = |command: &str, args: serde_json::Value| -> Envelope {
+        let request = Request::new(
+            command,
+            args,
+            Client::new(ClientKind::Cli),
+            OffsetDateTime::UNIX_EPOCH,
+        );
+        runtime
+            .block_on(registry.invoke(&started.engine, &request, &mut CollectItems::default()))
+            .unwrap_or_else(|e| panic!("{command}: {e:?}"))
+    };
+    let of_kind = |env: &Envelope, kind: &str| -> Vec<Advice> {
+        env.advice
+            .iter()
+            .filter(|a| a.kind == kind)
+            .cloned()
+            .collect()
+    };
+    let fix = "teapot config set ignore-hosts '[\"app.example.test\"]'";
+
+    // Switched: another host's client trusts the CA, this one's rejected
+    // the certificate three times in a row.
+    let passthrough = started.engine.interception.passthrough();
+    let host = |s: &str| canonicalize_authority(s.as_bytes()).expect("host");
+    passthrough.note_success(&host("other.example.test"));
+    let counts = HostFailures {
+        rejected_in_a_row: AUTO_SWITCH_AFTER,
+        failures: u64::from(AUTO_SWITCH_AFTER),
+        ..HostFailures::default()
+    };
+    let notice = passthrough
+        .after_failure(
+            &host("app.example.test"),
+            FailureKind::CertificateRejected,
+            Some(counts),
+            Hold::default(),
+            OffsetDateTime::UNIX_EPOCH,
+        )
+        .expect("switched");
+    assert_eq!(notice.tag, SWITCHED_TAG);
+    assert!(
+        passthrough.status().auto_passthrough,
+        "read from [proxy] auto-passthrough"
+    );
+
+    for command in ["flows.list", "proxy.status"] {
+        let env = call(command, json!({}));
+        let advice = of_kind(&env, SWITCHED_CODE);
+        assert_eq!(advice.len(), 1, "{command}: {:?}", env.advice);
+        assert!(
+            advice[0].message.starts_with("app.example.test: "),
+            "{command}: {}",
+            advice[0].message
+        );
+        assert_eq!(advice[0].command.as_deref(), Some(fix), "{command}");
+    }
+
+    // `scope add` covers it: the switch ends, and the reply says so.
+    let added = call("scope.add", json!({"target": "app.example.test"}));
+    let advice = of_kind(&added, IN_SCOPE_CODE);
+    assert_eq!(advice.len(), 1, "{:?}", added.advice);
+    assert!(
+        advice[0]
+            .message
+            .contains("passed app.example.test through")
+            && advice[0].message.contains("intercepts it again"),
+        "{}",
+        advice[0].message
+    );
+    assert_eq!(advice[0].command.as_deref(), Some(fix));
+    assert_eq!(passthrough.status().switched, Vec::<String>::new());
+    assert_eq!(
+        passthrough.choose(
+            &host("app.example.test"),
+            Hold::default(),
+            OffsetDateTime::UNIX_EPOCH
+        ),
+        None,
+        "intercepted again"
+    );
+
+    // Afterwards: `flows list` has no switch to tell; `proxy status` tells
+    // the in-scope finding.
+    let listed = call("flows.list", json!({}));
+    assert!(
+        of_kind(&listed, SWITCHED_CODE).is_empty(),
+        "{:?}",
+        listed.advice
+    );
+    let status = call("proxy.status", json!({}));
+    assert!(
+        of_kind(&status, SWITCHED_CODE).is_empty(),
+        "{:?}",
+        status.advice
+    );
+    assert_eq!(
+        of_kind(&status, IN_SCOPE_CODE).len(),
+        1,
+        "{:?}",
+        status.advice
+    );
+
+    drop(registry);
+    started.shutdown.request();
+    thread
+        .join()
+        .expect("engine thread")
+        .expect("engine stopped cleanly");
 }

@@ -63,18 +63,36 @@ const RESTORE_LISTED: usize = 20;
 /// What `scope` handlers need beyond [`PassCtx`]: to put a new scope in force
 /// in the process that enforces it.
 trait ScopeCtx: PassCtx {
-    /// `scope` was saved; make it the scope in force. An offline process
-    /// enforces nothing, so it does nothing.
-    fn put_in_force(&self, _scope: &Scope) {}
+    /// `scope` was saved; make it the scope in force, and return the advice
+    /// the change brings. An offline process enforces nothing, so it does
+    /// nothing.
+    fn put_in_force(&self, _scope: &Scope) -> Vec<Advice> {
+        Vec::new()
+    }
 }
 
 impl ScopeCtx for Offline {}
 
 impl ScopeCtx for EngineCtx {
-    fn put_in_force(&self, scope: &Scope) {
+    fn put_in_force(&self, scope: &Scope) -> Vec<Advice> {
         self.scope.replace(scope.clone());
         self.bus
             .publish_engine(crate::capture::bus::EngineEvent::FlowReset);
+        // bn-zir9: a host switched to pass-through that is in scope now is
+        // intercepted again; say so, with the command that passes it through.
+        self.interception
+            .passthrough()
+            .rescope(scope, self.clock.now_utc())
+            .into_iter()
+            .map(|f| {
+                Advice::new(
+                    AdviceLevel::Warn,
+                    f.code,
+                    safe(&format!("{}: {}", f.host, f.message)),
+                )
+                .with_command(f.fix)
+            })
+            .collect()
     }
 }
 
@@ -321,7 +339,7 @@ fn add<C: ScopeCtx>(ctx: &C, args: &ScopeAddArgs) -> Result<Reply<Vec<ScopeChang
     }
     if added > 0 && !args.dry_run {
         save(&mut config, &scope)?;
-        ctx.put_in_force(&scope);
+        advice.extend(ctx.put_in_force(&scope));
     }
     if incomplete {
         advice.push(Advice::new(
@@ -399,16 +417,18 @@ fn remove<C: ScopeCtx>(
         )
         .with_fix("teapot scope list"));
     }
-    if !args.dry_run {
+    let advice = if args.dry_run {
+        Vec::new()
+    } else {
         save(&mut config, &scope)?;
-        ctx.put_in_force(&scope);
-    }
+        ctx.put_in_force(&scope)
+    };
     let status = if args.dry_run {
         "would-remove"
     } else {
         "removed"
     };
-    let mut reply = Reply::new(vec![change(&entry, status, None)]);
+    let mut reply = with_advice(Reply::new(vec![change(&entry, status, None)]), advice);
     if args.dry_run {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,
@@ -486,17 +506,19 @@ fn clear<C: ScopeCtx>(
             .next("teapot scope add <host>"));
     }
     scope.clear();
-    if !args.dry_run {
+    let advice = if args.dry_run {
+        Vec::new()
+    } else {
         save(&mut config, &scope)?;
-        ctx.put_in_force(&scope);
-    }
+        ctx.put_in_force(&scope)
+    };
     let status = if args.dry_run {
         "would-remove"
     } else {
         "removed"
     };
     let rows = removed.iter().map(|e| change(e, status, None)).collect();
-    let mut reply = Reply::new(rows);
+    let mut reply = with_advice(Reply::new(rows), advice);
     if args.dry_run {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,
