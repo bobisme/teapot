@@ -21,4 +21,4 @@ Enter: diff #57 and #59 · status 200 · 131 bytes · at 2026-11-21T10:05:00Z ·
 Sp public · So seen only as · S! check · D different · N denied · B blocked · K…
 
  authz compare: counted; nothing is sent before the yes
- q quit  Ctrl+x stop  ↑↓←→ move  Tab panel  Enter diff  Ctrl+r reread  ? help
+ Ctrl+x stop  y yes  n/Esc no  Tab move  Enter answer

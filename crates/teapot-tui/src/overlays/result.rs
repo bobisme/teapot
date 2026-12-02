@@ -436,6 +436,18 @@ impl Modal<Msg> for ResultView {
         }
     }
 
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        let mut keys = vec![("j/k".to_owned(), "scroll")];
+        if self.cli_text.is_some() {
+            keys.push(("v".to_owned(), "json"));
+        }
+        if self.next.is_some() {
+            keys.push(("Enter".to_owned(), "next"));
+        }
+        keys.push(("Esc".to_owned(), "close"));
+        keys
+    }
+
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let width = WIDTH.min(screen.width.saturating_sub(4)).max(20);
         // Rows the text takes once wrapped (border, margins and the key

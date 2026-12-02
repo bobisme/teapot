@@ -78,6 +78,53 @@ pub const CLI_LINES: &[(&str, &[&str])] = &[
             "teapot guide authz        the walkthrough for comparing sessions",
         ],
     ),
+    // bn-dok4: the Sitemap, Leads, Findings, Jobs and Scripts views.
+    (
+        actions::SITEMAP,
+        &[
+            "teapot sitemap show       the same tree; HOST and a filter narrow it",
+            "teapot flows list shape:<key>   an endpoint's flows (f here)",
+            "teapot guide sitemap      the walkthrough for the site map",
+        ],
+    ),
+    (
+        actions::LEADS,
+        &[
+            "teapot leads list         the same ranked list; --state, --untested",
+            "teapot leads show <id>    one lead: why it ranks, its flows, what next",
+            "teapot leads dismiss <id>   dismiss it (d here); reversible",
+            "teapot leads promote <id>   make it a finding, with your note",
+            "teapot guide leads        the walkthrough for leads",
+        ],
+    ),
+    (
+        actions::FINDINGS,
+        &[
+            "teapot findings list      the same list, duplicates grouped; --state",
+            "teapot findings show <id>   one finding and its evidence flows",
+            "teapot findings dismiss <id>   with a reason (d here; f fix, o reopen)",
+            "teapot findings repro <id> --verify   send it once again (v here)",
+            "teapot findings export    write the findings to a file (x here)",
+            "teapot guide findings     the walkthrough for findings",
+        ],
+    ),
+    (
+        actions::JOBS,
+        &[
+            "teapot jobs list          the same list: running and ended jobs",
+            "teapot jobs show <id>     what a finished job stored (a race's groups)",
+            "teapot jobs stop <id>     stop one job (x here); teapot stop stops all",
+        ],
+    ),
+    (
+        actions::SCRIPTS,
+        &[
+            "teapot scripts list       the same list: where each is from, if it runs",
+            "teapot scripts reload     find the scripts again (r here)",
+            "teapot scripts trust <name>   approve a project script (t here shows it)",
+            "teapot guide scripts      the walkthrough for scripts",
+        ],
+    ),
     (
         actions::GLOBAL,
         &[
@@ -348,6 +395,14 @@ impl Modal<Msg> for Help {
             Rect::new(body.x, body.bottom(), body.width, 1),
             &Line::from_spans([Span::role(more, Role::Muted)]),
         );
+    }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![
+            ("j/k".to_owned(), "scroll"),
+            ("PgUp/PgDn".to_owned(), "page"),
+            ("Esc".to_owned(), "close"),
+        ]
     }
 }
 

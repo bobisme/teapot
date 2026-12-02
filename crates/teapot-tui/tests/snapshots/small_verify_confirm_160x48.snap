@@ -45,4 +45,4 @@
                                                                                                │
 
 
- q quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort  O reverse
+ Ctrl+x stop  y yes  n/Esc no  Tab move  Enter answer

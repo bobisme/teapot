@@ -322,4 +322,8 @@ impl Modal<Msg> for Tour {
             &Line::from_spans([Span::role(keys, Role::Muted)]),
         );
     }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![("j/k".to_owned(), "scroll"), ("Esc".to_owned(), "close")]
+    }
 }

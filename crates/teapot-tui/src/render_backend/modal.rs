@@ -73,6 +73,15 @@ pub trait Modal<M> {
 
     /// Draws the modal over `screen` (the whole surface).
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect);
+
+    /// The keys this modal handles, as `(chord, hint)`, for the app's footer
+    /// (bn-dok4). While the modal is on top the footer lists these and the
+    /// stop key, never the keys of the view below, which the modal
+    /// swallows. The default is Escape alone: a modal that draws its own key
+    /// line inside keeps the footer short.
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![("Esc".to_owned(), "close")]
+    }
 }
 
 /// Where [`ModalStack::handle`] sent an event.
@@ -142,6 +151,13 @@ impl<M> ModalStack<M> {
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
         self.stack.iter().any(|m| m.name() == name)
+    }
+
+    /// The footer keys of the top modal ([`Modal::footer`]); `None` when no
+    /// modal is open.
+    #[must_use]
+    pub fn footer(&self) -> Option<Vec<(String, &'static str)>> {
+        self.stack.last().map(|m| m.footer())
     }
 
     /// Gives an input event to the top modal. See [`Routed`].
@@ -377,6 +393,48 @@ impl<M> Modal<M> for Confirm<M> {
             1,
         );
     }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        let yes = self
+            .also_yes
+            .map_or_else(|| "y".to_owned(), |c| format!("y/{c}"));
+        vec![
+            (yes, "yes"),
+            ("n/Esc".to_owned(), "no"),
+            ("Tab".to_owned(), "move"),
+            ("Enter".to_owned(), "answer"),
+        ]
+    }
+}
+
+/// A row of buttons (`[ Scan ]  [ Cancel ]`) drawn from `row`'s left, each
+/// recorded as region `target` with its index, so a click presses it. The
+/// focused button is drawn selected. Returns the columns used.
+pub(crate) fn draw_buttons(
+    surface: &mut Surface<'_, '_>,
+    row: Rect,
+    labels: &[&str],
+    focused: Option<usize>,
+    target: &'static str,
+) -> u16 {
+    let mut x = row.x;
+    for (i, label) in labels.iter().enumerate() {
+        let text = format!("[ {label} ]");
+        let width = u16::try_from(Span::raw(text.as_str()).width()).unwrap_or(u16::MAX);
+        if x.saturating_add(width) > row.right() {
+            break;
+        }
+        let style = if focused == Some(i) {
+            Role::Selected.style().bold()
+        } else {
+            Style::new()
+        };
+        let rect = Rect::new(x, row.y, width, 1);
+        surface.line(rect, &Line::from_spans([Span::styled(text, style)]));
+        surface.record_hit(rect, target, i);
+        x = x.saturating_add(width + 2);
+    }
+    x.saturating_sub(row.x)
 }
 
 #[cfg(test)]

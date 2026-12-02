@@ -399,4 +399,12 @@ impl Modal<Msg> for Picker {
             &Line::from_spans([Span::role(help, Role::Muted)]),
         );
     }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![
+            ("Up/Down".to_owned(), "choose"),
+            ("Enter".to_owned(), "copy"),
+            ("Esc".to_owned(), "close"),
+        ]
+    }
 }

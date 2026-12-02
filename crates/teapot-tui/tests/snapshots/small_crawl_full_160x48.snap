@@ -45,4 +45,4 @@
                               │ Enter :crawl status  Esc close  Up/Down scroll                                                   │
                               └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 
- q quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort  O reverse
+ Ctrl+x stop  j/k scroll  Enter next  Esc close

@@ -45,4 +45,4 @@
                                                                                                │
 
 
- q quit  Ctrl+x stop  ? help  r replay  f filter
+ Ctrl+x stop  j/k scroll  PgUp/PgDn page  Esc close

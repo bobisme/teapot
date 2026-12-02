@@ -6,7 +6,7 @@
 use serde_json::json;
 use teapot_api::commands::ALL;
 use teapot_api::registry::{Envelope, Exit};
-use teapot_tui::app::actions::{ActionDef, EDITOR, FLOWS, PENDING_COMMANDS};
+use teapot_tui::app::actions::{self, ActionDef, EDITOR, FLOWS, PENDING_COMMANDS};
 use teapot_tui::app::keymap::Keymap;
 use teapot_tui::app::{App, Msg, actions::ACTIONS};
 use teapot_tui::overlays::help::{CLI_LINES, Help, TERMINAL_NOTE};
@@ -275,6 +275,43 @@ fn the_page_follows_the_context_it_is_given() {
     let other = Help::from_keymap(&keymap, &["intercept"]);
     let flows = Help::from_keymap(&keymap, &[FLOWS]);
     assert_ne!(format!("{:?}", other.rows()), format!("{:?}", flows.rows()));
+}
+
+/// bn-dok4: the help of the Sitemap, Leads, Findings, Jobs and Scripts views
+/// lists the CLI commands that do the same, opened with `?` on the view.
+#[test]
+fn the_five_views_help_lists_their_cli_commands() {
+    for (view, context, command) in [
+        ('2', actions::SCRIPTS, "teapot scripts list"),
+        ('3', actions::SITEMAP, "teapot sitemap show"),
+        ('5', actions::FINDINGS, "teapot findings list"),
+        ('6', actions::LEADS, "teapot leads list"),
+        ('7', actions::JOBS, "teapot jobs list"),
+    ] {
+        let mut sim = app();
+        press(&mut sim, view);
+        assert_eq!(sim.model().shell().context(), context);
+        press(&mut sim, '?');
+        assert_eq!(sim.model().overlays().top(), Some("help"));
+        let text: String = pages(&mut sim, large)
+            .iter()
+            .map(Screen::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains(command), "{context}: {text}");
+        let rows = Help::from_keymap(&Keymap::defaults(ACTIONS), &[context]);
+        let cli: &[&str] = CLI_LINES
+            .iter()
+            .find(|(c, _)| *c == context)
+            .map(|(_, lines)| *lines)
+            .expect("the view has CLI lines");
+        for line in cli {
+            assert!(
+                rows.rows().contains(&HelpRow::Text((*line).to_owned())),
+                "{context}: {line}"
+            );
+        }
+    }
 }
 
 #[test]

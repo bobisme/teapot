@@ -71,6 +71,9 @@ struct Editor {
 #[derive(Debug, Default)]
 pub(crate) struct Handle(Rc<RefCell<Option<Editor>>>);
 
+/// The hit target of the message text (bn-dok4).
+pub const TEXT: &str = "websocket-edit.text";
+
 #[derive(Debug)]
 struct Overlay(Rc<RefCell<Option<Editor>>>);
 
@@ -95,6 +98,14 @@ impl Modal<Msg> for Overlay {
             if let Some(action) = editor.keys.lookup("", *key) {
                 return Handled::Emit(Msg::Action(action));
             }
+        }
+        // bn-dok4: the text takes a click and the wheel as the request
+        // editors' does.
+        if let Event::Mouse(mouse) = event {
+            if editor.original.is_some() {
+                editor.text.on_mouse(mouse);
+            }
+            return Handled::Consumed;
         }
         if editor.outstanding.is_none() {
             if editor.original.is_some() {
@@ -175,7 +186,7 @@ fn open(app: &mut App, target: Target, call: Option<Call>) -> Cmd<Msg> {
     };
     *app.websocket_editor.0.borrow_mut() = Some(Editor {
         target,
-        text: RequestText::default(),
+        text: RequestText::default().with_target(TEXT),
         original: editable.then(String::new),
         outstanding: call.clone(),
         confirm: None,

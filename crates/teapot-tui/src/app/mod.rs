@@ -449,45 +449,40 @@ impl App {
         &self.overlays
     }
 
-    /// bn-uhe4: the overlays that own every key and show their own key line.
-    /// While one is open the global and view keys do nothing, so the footer
-    /// shows only what still works: the stop key and Escape.
-    const INPUT_OWNERS: [&'static str; 5] = [
-        actions::EDITOR,
-        actions::DIFF,
-        actions::INTERCEPT,
-        crate::overlays::intercept::EDIT,
-        crate::overlays::websocket_intercept::NAME,
-    ];
+    /// The action the footer names for a key an overlay handles itself: no
+    /// keymap action runs it (bn-dok4).
+    pub const OVERLAY_KEY: actions::ActionId = "overlay.key";
 
     /// The keys the footer shows now (bn-2kd): the focused view's and the
-    /// global ones, or, while an overlay that owns input is open, the stop
-    /// key and Escape (bn-uhe4). Closing the overlay brings the view's back.
+    /// global ones. While an overlay is open it swallows every key but the
+    /// stop key, so the footer shows the stop key and the keys of the top
+    /// overlay ([`Modal::footer`]), nothing of the view below (bn-uhe4,
+    /// bn-dok4). Closing the overlay brings the view's back.
     #[must_use]
     pub fn footer_keys(&self) -> Vec<crate::app::keymap::FooterKey> {
-        if !Self::INPUT_OWNERS
-            .iter()
-            .any(|name| self.overlays.contains(name))
-        {
+        let Some(overlay) = self.overlays.footer() else {
             let mut keys = self.keymap.footer(&[self.shell.context()]);
             // bn-3s58: the Sessions view shows the keys of the panel it is on.
             if self.shell.view() == crate::views::View::Sessions {
                 crate::views::sessions::footer_for_panel(self.sessions.panel(), &mut keys);
             }
             return keys;
-        }
+        };
         let mut keys: Vec<_> = self
             .keymap
             .footer(&[])
             .into_iter()
-            .filter(|k| k.hint == "stop")
+            .filter(|k| k.action == actions::STOP)
             .collect();
-        keys.push(crate::app::keymap::FooterKey {
-            chord: "Esc".to_owned(),
-            hint: "close",
-            // Each overlay handles its own Esc; no keymap action runs it.
-            action: "overlay.close",
-        });
+        keys.extend(
+            overlay
+                .into_iter()
+                .map(|(chord, hint)| crate::app::keymap::FooterKey {
+                    chord,
+                    hint,
+                    action: Self::OVERLAY_KEY,
+                }),
+        );
         keys
     }
 

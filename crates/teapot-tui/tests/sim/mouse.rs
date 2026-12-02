@@ -1,11 +1,14 @@
 //! Simulator tests of clicks, wheel and splitter drag.
 //!
-//! The views the bones build later (flow table, tabs) are not here yet, so
-//! the test view below records the same kinds of regions they will (rows,
-//! header cells, tabs, two scrolling panes, a split divider) and reacts the
-//! way `render_backend::hit` documents.
+//! Two parts. The first drives a small test model that records the kinds of
+//! regions the views record (rows, header cells, tabs, two scrolling panes, a
+//! split divider), to pin down what `render_backend::hit` documents. The
+//! second (bn-dok4) drives the real `App` on a stand-in engine: the Flows,
+//! Findings, Leads and Scripts views, both request editors, the palette and
+//! the confirm, scope and scan dialogs, each by clicks and the wheel on the
+//! cells they draw.
 //!
-//! Owner: bn-2ws.
+//! Owner: bn-2ws; the real-App part bn-dok4.
 
 use teapot_tui::render_backend::hit::{DividerDrag, Wheel, wheel_over, wheel_over_any};
 use teapot_tui::render_backend::{
@@ -262,4 +265,283 @@ fn dragging_the_divider_changes_the_ratio_and_the_layout() {
     assert_eq!(x, 43);
     wheel(&mut sim, MouseKind::Moved, 10, 5);
     assert_eq!(sim.model().split.permille(), after);
+}
+
+// ---- the real App (bn-dok4) ---------------------------------------------------------
+
+mod app {
+    use serde_json::json;
+    use teapot_tui::app::{App, Msg};
+    use teapot_tui::overlays::{intercept, request_editor, scan_dialog};
+    use teapot_tui::render_backend::{
+        Confirm, Event, Key, KeyCode, Mouse, MouseKind, Screen, Simulator,
+    };
+    use teapot_tui::views::View;
+
+    use super::super::overlay_keys::{HEAD, ORDER, Stage, detail, staged};
+    use super::super::support::LARGE;
+
+    fn screen(sim: &mut Simulator<App>) -> Screen {
+        sim.screen(LARGE.0, LARGE.1)
+    }
+
+    /// Clicks the first cell that shows `needle`, `dx` columns into it.
+    fn click_on(sim: &mut Simulator<App>, needle: &str, dx: u16) {
+        let (x, y) = screen(sim)
+            .find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` is not drawn: {}", screen(sim).text()));
+        sim.click(x + dx, y);
+    }
+
+    fn wheel_on(sim: &mut Simulator<App>, needle: &str, kind: MouseKind) {
+        let (x, y) = screen(sim)
+            .find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` is not drawn: {}", screen(sim).text()));
+        sim.event(&Event::Mouse(Mouse::new(kind, x, y)));
+    }
+
+    fn top(sim: &Simulator<App>) -> Option<&'static str> {
+        sim.model().overlays().top()
+    }
+
+    fn opened(view: char) -> (Simulator<App>, Stage) {
+        let stage = Stage::default();
+        let (mut sim, _feed) = staged(&stage, None);
+        sim.key(Key::char(view));
+        sim.event(&Event::Tick);
+        (sim, stage)
+    }
+
+    #[test]
+    fn flows_a_click_selects_a_row_and_the_wheel_moves_the_selection() {
+        let stage = Stage::default();
+        let (mut sim, _feed) = staged(&stage, None);
+        sim.key(Key::new(KeyCode::Home));
+        assert_eq!(sim.model().selected_flow(), Some(1));
+        // The second row of the table: the second "/v1/orders" drawn.
+        let s = screen(&mut sim);
+        let (x, y) = (0..s.height())
+            .filter_map(|y| s.row(y).find("/v1/orders").map(|x| (x, y)))
+            .nth(1)
+            .expect("two rows");
+        let x = u16::try_from(s.row(y)[..x].chars().count()).expect("column");
+        sim.click(x, y);
+        assert_eq!(sim.model().selected_flow(), Some(2));
+        sim.event(&Event::Mouse(Mouse::new(MouseKind::ScrollUp, x, y)));
+        assert_eq!(sim.model().selected_flow(), Some(1));
+    }
+
+    #[test]
+    fn findings_a_click_selects_a_finding() {
+        let (mut sim, stage) = opened('5');
+        assert_eq!(sim.model().shell().view(), View::Findings);
+        assert_eq!(sim.model().findings().selected_id(), Some(3));
+        click_on(&mut sim, "xss.reflected", 0);
+        assert_eq!(sim.model().findings().selected_id(), Some(5));
+        assert_eq!(
+            stage.calls("findings.show").pop().expect("a read").args["target"],
+            "5"
+        );
+    }
+
+    #[test]
+    fn leads_a_click_selects_a_lead() {
+        let (mut sim, stage) = opened('6');
+        assert_eq!(sim.model().shell().view(), View::Leads);
+        click_on(&mut sim, "idor.guess", 0);
+        assert_eq!(sim.model().leads().selected_id(), Some(8));
+        assert_eq!(
+            stage.calls("leads.show").pop().expect("a read").args["target"],
+            "8"
+        );
+    }
+
+    #[test]
+    fn scripts_a_click_selects_a_script() {
+        let (mut sim, _stage) = opened('2');
+        assert_eq!(sim.model().shell().view(), View::Scripts);
+        assert_eq!(sim.model().scripts().selected(), 0);
+        click_on(&mut sim, "orders", 0);
+        assert_eq!(sim.model().scripts().selected(), 1);
+        // `t` on a running script shows no trust dialog: the click moved
+        // the keys' target too.
+        sim.key(Key::char('t'));
+        assert_eq!(top(&sim), None);
+    }
+
+    /// The request editor: a click puts the cursor where typing goes; the
+    /// wheel scrolls the text and leaves the cursor; a key brings it back.
+    #[test]
+    fn request_editor_a_click_puts_the_cursor_and_the_wheel_scrolls() {
+        let stage = Stage::default();
+        let (mut sim, _feed) = staged(&stage, None);
+        sim.key(Key::char('e'));
+        assert_eq!(top(&sim), Some("editor"));
+        // On the `1` of `"qty":1`.
+        click_on(&mut sim, "\"qty\":1", 6);
+        sim.type_text("X");
+        let text = request_editor::open_text().expect("open");
+        assert!(text.contains("\"qty\":X1"), "{text}");
+
+        // A long body: the wheel over the text scrolls it.
+        let body = (0..60)
+            .map(|i| format!("line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        stage.answer("flows.show", detail(1, &body, "{}"));
+        sim.key(Key::new(KeyCode::Esc));
+        sim.key(Key::char('e'));
+        let first = |sim: &mut Simulator<App>| {
+            let s = screen(sim);
+            let (_, y) = s.find("POST /v1/orders HTTP/1.1").unwrap_or((0, 2));
+            (y, s)
+        };
+        let (y0, s) = first(&mut sim);
+        assert!(s.contains("POST /v1/orders HTTP/1.1"), "{}", s.text());
+        wheel_on(&mut sim, "Host: shop.example.test", MouseKind::ScrollDown);
+        wheel_on(&mut sim, "line 00", MouseKind::ScrollDown);
+        // Two notches, three lines each: the head's four lines, the blank
+        // line and `line 00` are above the first row.
+        let s = screen(&mut sim);
+        assert!(!s.contains("POST /v1/orders HTTP/1.1"), "{}", s.text());
+        assert!(s.row(y0).contains("line 01"), "{}", s.text());
+        assert_eq!(
+            request_editor::open_cursor(),
+            Some((0, 0)),
+            "the cursor stays"
+        );
+        // A click on a scrolled line puts the cursor there.
+        click_on(&mut sim, "line 03", 0);
+        sim.type_text("Y");
+        assert!(
+            request_editor::open_text().is_some_and(|t| t.contains("Yline 03")),
+            "{:?}",
+            request_editor::open_text()
+        );
+        // A key after the wheel: the view follows the cursor again.
+        wheel_on(&mut sim, "Yline 03", MouseKind::ScrollDown);
+        sim.key(Key::new(KeyCode::Up));
+        assert!(screen(&mut sim).contains("Yline 03"));
+    }
+
+    /// The intercept editor: the same widget, its own region.
+    #[test]
+    fn intercept_editor_a_click_puts_the_cursor_and_the_wheel_scrolls() {
+        let stage = Stage::default();
+        let (mut sim, _feed) = staged(&stage, None);
+        sim.key(Key::char('i'));
+        sim.key(Key::new(KeyCode::Enter));
+        assert_eq!(top(&sim), Some("intercept-edit"));
+        let handle = intercept::handle(sim.model());
+        assert_eq!(
+            handle.editor_text().as_deref(),
+            Some(format!("{HEAD}\n\n{ORDER}").as_str())
+        );
+        click_on(&mut sim, "\"qty\":1", 6);
+        sim.type_text("X");
+        let text = handle.editor_text().expect("open");
+        assert!(text.contains("\"qty\":X1"), "{text}");
+        // The wheel scrolls: the text is short, so it stops at the top line
+        // that keeps the last line shown; the request line stays.
+        wheel_on(&mut sim, "Host: shop.example.test", MouseKind::ScrollDown);
+        assert!(screen(&mut sim).contains("POST /v1/orders HTTP/1.1"));
+        wheel_on(&mut sim, "Host: shop.example.test", MouseKind::ScrollUp);
+        click_on(&mut sim, "Host: shop", 0);
+        sim.type_text("Z");
+        assert!(
+            handle
+                .editor_text()
+                .is_some_and(|t| t.contains("\nZHost: shop")),
+            "{:?}",
+            handle.editor_text()
+        );
+    }
+
+    #[test]
+    fn palette_a_click_selects_and_a_second_click_runs() {
+        let stage = Stage::default();
+        let (mut sim, _feed) = staged(&stage, None);
+        sim.key(Key::ctrl('p'));
+        assert_eq!(top(&sim), Some("palette"));
+        click_on(&mut sim, "Show the keys that work here", 0);
+        assert_eq!(top(&sim), Some("palette"), "one click selects");
+        click_on(&mut sim, "Show the keys that work here", 0);
+        assert_eq!(
+            top(&sim),
+            Some("help"),
+            "a click on the selected row runs it"
+        );
+        // The wheel moves the selection without running anything.
+        sim.key(Key::new(KeyCode::Esc));
+        sim.key(Key::ctrl('p'));
+        wheel_on(
+            &mut sim,
+            "Show the keys that work here",
+            MouseKind::ScrollDown,
+        );
+        assert_eq!(top(&sim), Some("palette"));
+    }
+
+    #[test]
+    fn confirm_a_click_on_a_button_answers() {
+        let stage = Stage::default();
+        let (mut sim, _feed) = staged(&stage, None);
+        sim.model_mut()
+            .confirm(Confirm::new("Quit", "Leave teapot?", Msg::Quit));
+        click_on(&mut sim, "[ No ]", 2);
+        assert_eq!(top(&sim), None);
+        assert!(sim.is_running());
+        sim.model_mut()
+            .confirm(Confirm::new("Quit", "Leave teapot?", Msg::Quit));
+        click_on(&mut sim, "[ Yes ]", 2);
+        assert!(!sim.is_running(), "yes quit");
+    }
+
+    #[test]
+    fn scope_dialog_a_click_on_add_adds_and_on_cancel_adds_nothing() {
+        let stage = Stage::default();
+        let (mut sim, _feed) = staged(&stage, None);
+        sim.key(Key::char('S'));
+        assert_eq!(top(&sim), Some("scope"));
+        click_on(&mut sim, "[ Cancel ]", 2);
+        assert_eq!(top(&sim), None);
+        assert_eq!(stage.calls("scope.add"), []);
+        sim.key(Key::char('S'));
+        // The second choice, then Add.
+        click_on(&mut sim, "With subdomains", 0);
+        click_on(&mut sim, "[ Add ]", 2);
+        assert_eq!(top(&sim), None);
+        let added = stage.calls("scope.add");
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert_eq!(added[0].args["subdomains"], json!(true));
+    }
+
+    #[test]
+    fn scan_dialog_a_click_changes_a_choice_and_presses_a_button() {
+        let stage = Stage::default();
+        let (mut sim, _feed) = staged(&stage, None);
+        sim.key(Key::char('a'));
+        assert_eq!(top(&sim), Some(scan_dialog::NAME));
+        let estimates = stage.calls("scan.start").len();
+        click_on(&mut sim, "m methods:", 0);
+        assert_eq!(sim.model().scan_dialog().args()["methods"], json!("all"));
+        assert_eq!(
+            stage.calls("scan.start").len(),
+            estimates + 1,
+            "the estimate is read again"
+        );
+        // The stand-in refuses the estimate: Scan says so and starts nothing.
+        click_on(&mut sim, "[ Scan ]", 2);
+        assert_eq!(top(&sim), Some(scan_dialog::NAME));
+        assert!(screen(&mut sim).contains("the estimate was refused"));
+        assert!(
+            stage
+                .calls("scan.start")
+                .iter()
+                .all(|c| c.args["dry_run"] == json!(true)),
+            "nothing but dry runs"
+        );
+        click_on(&mut sim, "[ Cancel ]", 2);
+        assert_eq!(top(&sim), None);
+    }
 }

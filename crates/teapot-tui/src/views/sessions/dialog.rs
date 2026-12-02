@@ -263,6 +263,15 @@ impl Modal<Msg> for CompareDialog {
             Role::Muted,
         );
     }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![
+            ("Space".to_owned(), "toggle"),
+            ("r".to_owned(), "reference"),
+            ("Enter".to_owned(), "compare"),
+            ("Esc".to_owned(), "cancel"),
+        ]
+    }
 }
 
 // bn-29ty: the session a macro run is sent as.
@@ -408,5 +417,13 @@ impl Modal<Msg> for MacroAsDialog {
             "Up/Down: choose   Enter: go on   Esc: cancel",
             Role::Muted,
         );
+    }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![
+            ("Up/Down".to_owned(), "choose"),
+            ("Enter".to_owned(), "run"),
+            ("Esc".to_owned(), "cancel"),
+        ]
     }
 }

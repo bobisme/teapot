@@ -26,7 +26,8 @@ use crate::app::client::Call;
 use crate::app::{App, Msg};
 use crate::render_backend::grid::fit;
 use crate::render_backend::{
-    Cmd, Confirm, Event, Handled, KeyCode, Line, Modal, Rect, Role, Span, Style, Surface,
+    Cmd, Confirm, Event, Handled, KeyCode, Line, Modal, MouseButton, MouseKind, Rect, Role, Span,
+    Style, Surface,
 };
 
 /// The dialog's name on the modal stack.
@@ -395,19 +396,58 @@ struct Dialog {
     handle: ScanHandle,
 }
 
+/// What a key or a click asked the dialog for.
+#[derive(Debug, Clone, Copy)]
+enum Press {
+    Scan,
+    Cancel,
+    Profile,
+    Points,
+    Methods,
+}
+
+/// The hit target of the dialog's buttons: 0 is Scan, 1 is Cancel.
+pub const BUTTON: &str = "scan.button";
+/// The hit target of the choice rows: 0 the profile, 1 the points, 2 the
+/// methods. A click changes the choice as its key does.
+pub const CHOICE: &str = "scan.choice";
+
 impl Modal<Msg> for Dialog {
     fn name(&self) -> &'static str {
         NAME
     }
 
     fn handle(&mut self, event: &Event) -> Handled<Msg> {
-        let Event::Key(key) = event else {
-            return Handled::Consumed;
+        // bn-dok4: a click on a choice row changes it as its key does, a
+        // click on a button presses it.
+        let press = match event {
+            Event::Key(key) => match key.code {
+                KeyCode::Esc => Press::Cancel,
+                KeyCode::Enter => Press::Scan,
+                KeyCode::Char('p') => Press::Profile,
+                KeyCode::Char('t') => Press::Points,
+                KeyCode::Char('m') => Press::Methods,
+                _ => return Handled::Consumed,
+            },
+            Event::Mouse(m) if m.kind == MouseKind::Down(MouseButton::Left) => match m.hit {
+                Some(hit) if hit.target == BUTTON && hit.index == 0 => Press::Scan,
+                Some(hit) if hit.target == BUTTON => Press::Cancel,
+                Some(hit) if hit.target == CHOICE => match hit.index {
+                    0 => Press::Profile,
+                    1 => Press::Points,
+                    _ => Press::Methods,
+                },
+                _ => return Handled::Consumed,
+            },
+            _ => return Handled::Consumed,
         };
+        if matches!(press, Press::Cancel) {
+            return Handled::Close;
+        }
         let mut s = self.handle.lock();
-        let changed = match key.code {
-            KeyCode::Esc => return Handled::Close,
-            KeyCode::Enter => {
+        match press {
+            Press::Cancel => Handled::Close,
+            Press::Scan => {
                 if matches!(s.estimate, Some(Estimate::Ready(_))) {
                     return Handled::CloseWith(Msg::Action(START));
                 }
@@ -416,27 +456,23 @@ impl Modal<Msg> for Dialog {
                 } else {
                     "wait for the estimate".to_owned()
                 });
-                return Handled::Consumed;
+                Handled::Consumed
             }
-            KeyCode::Char('p') => {
+            Press::Profile => {
                 s.profile = (s.profile + 1) % PROFILES.len();
-                true
+                drop(s);
+                Handled::Emit(Msg::Action(ESTIMATE))
             }
-            KeyCode::Char('t') => {
+            Press::Points => {
                 s.points = (s.points + 1) % POINTS.len();
-                true
+                drop(s);
+                Handled::Emit(Msg::Action(ESTIMATE))
             }
-            KeyCode::Char('m') => {
+            Press::Methods => {
                 s.all_methods = !s.all_methods;
-                true
+                drop(s);
+                Handled::Emit(Msg::Action(ESTIMATE))
             }
-            _ => false,
-        };
-        drop(s);
-        if changed {
-            Handled::Emit(Msg::Action(ESTIMATE))
-        } else {
-            Handled::Consumed
         }
     }
 
@@ -459,6 +495,12 @@ impl Modal<Msg> for Dialog {
             y.set(y.get() + 1);
         };
         put(surface, &format!("Flow {}: {}", s.flow, s.what), Role::Text);
+        for (i, dy) in (1..4).enumerate() {
+            let row = Rect::new(x, inner.y + dy, inner.width.saturating_sub(2), 1);
+            if row.y < inner.bottom() {
+                surface.record_hit(row, CHOICE, i);
+            }
+        }
         put(
             surface,
             &format!(
@@ -497,11 +539,33 @@ impl Modal<Msg> for Dialog {
             put(surface, problem, Role::Error);
         }
         drop(s);
+        // bn-dok4: the buttons over the key line, when there is a row for
+        // them under what is drawn.
+        let buttons = inner.bottom().saturating_sub(2);
+        if buttons >= y.get() && buttons > inner.y {
+            crate::render_backend::modal::draw_buttons(
+                surface,
+                Rect::new(x, buttons, inner.width.saturating_sub(2), 1),
+                &["Scan", "Cancel"],
+                None,
+                BUTTON,
+            );
+        }
         y.set(inner.bottom().saturating_sub(1));
         put(
             surface,
             "Enter: scan (asks first)   Esc: cancel",
             Role::Muted,
         );
+    }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![
+            ("p".to_owned(), "profile"),
+            ("t".to_owned(), "points"),
+            ("m".to_owned(), "methods"),
+            ("Enter".to_owned(), "scan"),
+            ("Esc".to_owned(), "cancel"),
+        ]
     }
 }

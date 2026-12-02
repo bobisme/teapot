@@ -13,12 +13,12 @@
   │   2 With subdomains  app.example.com                                     │
   │     teapot scope add app.example.com --subdomains                        │
   │                                                                          │
+  │ [ Add ]  [ Cancel ]                                                      │
   │ Enter adds   1/2 or Up/Down choose   Esc adds nothing                    │
   │                                                                          │
   └──────────────────────────────────────────────────────────────────────────┘
                                                │
                                                │
-                                               │
 
 
- q quit  Ctrl+x stop  r replay  f filter  / search  : command  ? help  ↑↓ move
+ Ctrl+x stop  Up/Down choose  Enter add  Esc cancel

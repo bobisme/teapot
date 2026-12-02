@@ -390,4 +390,8 @@ impl Modal<Msg> for Note {
         ];
         surface.text(text_area, &lines, Wrap::Word);
     }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![("Enter".to_owned(), "hide"), ("Esc".to_owned(), "cancel")]
+    }
 }

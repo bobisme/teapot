@@ -312,6 +312,14 @@ impl Modal<Msg> for LogView {
             &Line::from_spans([Span::role(status, Role::Muted)]),
         );
     }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![
+            ("j/k".to_owned(), "scroll"),
+            ("w".to_owned(), "problems"),
+            ("Esc".to_owned(), "close"),
+        ]
+    }
 }
 
 /// Opens the log view (`L`).

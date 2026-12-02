@@ -119,6 +119,9 @@ use crate::shell::toasts::Level;
 /// The keymap context of the intercept editor (the queue overlay's is
 /// [`actions::INTERCEPT`]).
 pub const EDIT: &str = "intercept-edit";
+/// The hit target of the editor's text (bn-dok4): a click puts the cursor,
+/// the wheel scrolls.
+pub const TEXT: &str = "intercept-edit.text";
 
 /// The action a worker answers with: takes in what it left.
 pub const REFRESH: ActionId = "intercept.refresh";
@@ -1181,7 +1184,16 @@ impl Modal<Msg> for HeldEditor {
                 return Handled::Emit(Msg::Action(id));
             }
         }
-        if editor.original.is_none() || editor.sending {
+        if editor.original.is_none() {
+            return Handled::Consumed;
+        }
+        // bn-dok4: a click puts the cursor, the wheel scrolls; neither edits,
+        // so both work while a forward is on its way.
+        if let Event::Mouse(mouse) = event {
+            editor.text.on_mouse(mouse);
+            return Handled::Consumed;
+        }
+        if editor.sending {
             return Handled::Consumed;
         }
         if matches!(event, Event::Key(_) | Event::Paste(_)) && editor.text.handle(event) {
@@ -1687,7 +1699,7 @@ pub fn edit(app: &mut App) -> Cmd<Msg> {
             target: row.destination.clone(),
             original: None,
             failure: None,
-            text: RequestText::default(),
+            text: RequestText::default().with_target(TEXT),
             cost: Cost::Unchanged,
             banner: Vec::new(),
             sending: false,

@@ -12,7 +12,8 @@
 //! character); typed and pasted text has control characters other than
 //! newline and tab dropped by the editor.
 //!
-//! Positions are `(line, byte offset in the line)` ([`Pos`]).
+//! Positions are `(line, byte offset in the line)` ([`Pos`]). The owner
+//! turns a click into one and calls [`TextArea::set_cursor`].
 //!
 //! Owner: bn-14o.
 
@@ -39,6 +40,12 @@ impl Default for TextArea {
     fn default() -> Self {
         Self::new("")
     }
+}
+
+/// The graphemes of `text` in order: what a click or a cursor step counts
+/// (bn-dok4: an owner that draws the lines itself maps a column to one).
+pub fn graphemes(text: &str) -> impl Iterator<Item = &str> {
+    ftui_text::graphemes(text)
 }
 
 /// The byte offset of grapheme `grapheme` in `line` (the end when past it).
@@ -108,6 +115,25 @@ impl TextArea {
         };
         let (a, b) = (pos(s.anchor), pos(s.head));
         (a != b).then(|| if a <= b { (a, b) } else { (b, a) })
+    }
+
+    /// Puts the cursor at `pos` (kept within the text; a byte inside a
+    /// grapheme goes to the grapheme's start) and clears the selection: a
+    /// click (bn-dok4).
+    pub fn set_cursor(&mut self, pos: Pos) {
+        let line = pos.line.min(self.line_count() - 1);
+        let text = self.line(line).unwrap_or_default();
+        let mut grapheme = 0;
+        let mut at = 0;
+        for g in ftui_text::graphemes(&text) {
+            if at + g.len() > pos.byte {
+                break;
+            }
+            at += g.len();
+            grapheme += 1;
+        }
+        self.inner
+            .set_cursor_position(ftui_text::CursorPosition::new(line, grapheme, 0));
     }
 
     /// Whether there is an edit to undo.
@@ -202,6 +228,20 @@ mod tests {
         let (a, b) = area.selection().expect("a selection");
         assert_eq!((a.byte, b.byte), ("héll".len(), "héllo".len()));
         assert!(!area.handle(&Event::Key(Key::new(KeyCode::Esc)), 1));
+    }
+
+    #[test]
+    fn set_cursor_takes_a_byte_and_keeps_within_the_text() {
+        let mut area = TextArea::new("héllo\nab");
+        area.set_cursor(Pos { line: 0, byte: 3 });
+        assert_eq!(area.cursor(), Pos { line: 0, byte: 3 });
+        // Inside `é` (bytes 1..3): its start.
+        area.set_cursor(Pos { line: 0, byte: 2 });
+        assert_eq!(area.cursor(), Pos { line: 0, byte: 1 });
+        area.set_cursor(Pos { line: 9, byte: 99 });
+        assert_eq!(area.cursor(), Pos { line: 1, byte: 2 });
+        typed(&mut area, "c");
+        assert_eq!(area.text(), "héllo\nabc");
     }
 
     #[test]

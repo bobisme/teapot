@@ -21,4 +21,4 @@
  │                                                                            │
  │ 5 lines   Up/Down scroll  End follows  w warnings only  Esc closes         │
  └────────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+x stop  r replay  f filter  / search  : command  ? help  ↑↓ move
+ Ctrl+x stop  j/k scroll  w problems  Esc close

@@ -21,4 +21,4 @@
                                                │
 
 
- q quit  Ctrl+x stop  r replay  f filter  / search  : command  ? help  ↑↓ move
+ Ctrl+x stop  y yes  n/Esc no  Tab move  Enter answer

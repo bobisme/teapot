@@ -21,4 +21,4 @@
  │ off, so some tearing is expected.                                          │
  │ ▲ more above  j/k PgUp/PgDn scroll  Esc closes                             │
  └────────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+x stop  ? help  r replay  f filter
+ Ctrl+x stop  j/k scroll  PgUp/PgDn page  Esc close

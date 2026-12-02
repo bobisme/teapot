@@ -21,4 +21,4 @@
  │ teapot flows replay <id> --request -   send an edited request              │
  │ ▼ more below  j/k PgUp/PgDn scroll  Esc closes                             │
  └────────────────────────────────────────────────────────────────────────────┘
- Ctrl+x stop  Esc close
+ Ctrl+x stop  j/k scroll  PgUp/PgDn page  Esc close

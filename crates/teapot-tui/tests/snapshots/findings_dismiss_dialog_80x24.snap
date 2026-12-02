@@ -21,4 +21,4 @@ HIGH · 2 findings
  found as session alice
 
 
- q quit  Ctrl+x stop  ↑↓ move  Tab pane  Enter open  d dismiss  f fix  ? help
+ Ctrl+x stop  Enter confirm  Esc cancel

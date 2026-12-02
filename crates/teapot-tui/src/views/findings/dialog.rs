@@ -200,6 +200,13 @@ impl Modal<Msg> for ReasonDialog {
         y += 2;
         put(surface, y, self.purpose.hint(), Role::Muted);
     }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![
+            ("Enter".to_owned(), "confirm"),
+            ("Esc".to_owned(), "cancel"),
+        ]
+    }
 }
 
 #[cfg(test)]

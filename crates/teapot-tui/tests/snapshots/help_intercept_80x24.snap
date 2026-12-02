@@ -21,4 +21,4 @@
  │ teapot intercept queue drop <id>   drop a paused flow                      │
  │ ▼ more below  j/k PgUp/PgDn scroll  Esc closes                             │
  └────────────────────────────────────────────────────────────────────────────┘
- Ctrl+x stop  Esc close
+ Ctrl+x stop  j/k scroll  PgUp/PgDn page  Esc close

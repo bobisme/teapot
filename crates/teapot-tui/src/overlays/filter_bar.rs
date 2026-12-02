@@ -950,6 +950,14 @@ impl Modal<Msg> for FilterOverlay {
             popover.draw(surface, line, x.saturating_sub(1));
         }
     }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![
+            ("Tab".to_owned(), "complete"),
+            ("Enter".to_owned(), "apply"),
+            ("Esc".to_owned(), "cancel"),
+        ]
+    }
 }
 
 impl FilterOverlay {

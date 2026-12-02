@@ -158,4 +158,12 @@ impl Modal<Msg> for DismissDialog {
             Role::Muted,
         );
     }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![
+            ("Tab".to_owned(), "scope"),
+            ("Enter".to_owned(), "dismiss"),
+            ("Esc".to_owned(), "cancel"),
+        ]
+    }
 }

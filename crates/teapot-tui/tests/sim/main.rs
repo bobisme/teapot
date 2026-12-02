@@ -29,6 +29,8 @@ mod m5_path;
 mod message;
 mod mouse;
 mod noise;
+// bn-dok4: the footer under every overlay; the mouse in the overlays.
+mod overlay_keys;
 mod pass_line;
 mod quit;
 mod request_editor;

@@ -21,4 +21,4 @@ checkout           3     unverified (changed s… -            never
 Enter steps · r run (asks first) · Ctrl+r reread
 
 
- q quit  Ctrl+x stop  ↑↓ move  Tab panel  Enter steps  r run  ? help
+ Ctrl+x stop  Up/Down choose  Enter run  Esc cancel

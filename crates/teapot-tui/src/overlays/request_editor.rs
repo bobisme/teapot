@@ -103,10 +103,12 @@ use crate::app::client::{Call, SharedClient};
 use crate::app::{App, Msg};
 use crate::overlays::{diff, help, scope};
 use crate::render_backend::highlight::{self, Class, Lang, Piece, Pieces};
+use crate::render_backend::hit::wheel_over;
 use crate::render_backend::keys::{Chord, Keys};
 use crate::render_backend::text_area::{Pos, TextArea};
 use crate::render_backend::{
-    Cmd, Event, Handled, KeyCode, Line, Modal, Rect, Role, Span, Style, Surface, Wrap,
+    Cmd, Event, Handled, KeyCode, Line, Modal, Mouse, MouseButton, MouseKind, Rect, Role, Span,
+    Style, Surface, Wrap,
 };
 use crate::shell::session_state::Brief;
 use crate::shell::toasts::Level;
@@ -249,9 +251,19 @@ fn header_is(line: &str, name: &str) -> bool {
 
 // ---- the editing widget ------------------------------------------------------
 
+/// The hit target of the request editor's text (bn-dok4).
+pub const TEXT: &str = "editor.text";
+/// The hit target of the response pane under the request editor.
+pub const RESPONSE: &str = "editor.response";
+
 /// A request being edited: the text area with HTTP highlighting, drawn
 /// escaped, scrolled to keep the cursor in view. See the module docs (for
 /// bn-317).
+///
+/// Mouse (bn-dok4, [`RequestText::on_mouse`]): the text drawn is one hit
+/// region; a click puts the cursor at the clicked character, the wheel
+/// scrolls the text without moving the cursor. The next key brings the
+/// cursor back into view.
 #[derive(Debug, Default)]
 pub struct RequestText {
     area: TextArea,
@@ -260,6 +272,11 @@ pub struct RequestText {
     left: Cell<usize>,
     /// Rows the last frame had for text (PageUp/PageDown move by it).
     page: Cell<usize>,
+    /// The hit target the text is drawn as; `None`: [`TEXT`].
+    target: Option<&'static str>,
+    /// The wheel moved the view: it no longer follows the cursor until the
+    /// next key or click.
+    scrolled: bool,
 }
 
 impl RequestText {
@@ -278,11 +295,26 @@ impl RequestText {
         self.area.text()
     }
 
+    /// The same widget drawn as the hit region `target` (an editor that is
+    /// not the request editor names its own).
+    #[must_use]
+    pub const fn with_target(mut self, target: &'static str) -> Self {
+        self.target = Some(target);
+        self
+    }
+
+    /// The hit target the text is drawn as.
+    #[must_use]
+    pub fn target(&self) -> &'static str {
+        self.target.unwrap_or(TEXT)
+    }
+
     /// Replaces the text (the undo history starts again).
     pub fn set_text(&mut self, text: &str) {
         self.area.set_text(text);
         self.top.set(0);
         self.left.set(0);
+        self.scrolled = false;
     }
 
     /// The cursor.
@@ -295,7 +327,42 @@ impl RequestText {
     /// Escape, Tab and Back-Tab are the owner's.
     pub fn handle(&mut self, event: &Event) -> bool {
         let page = self.page.get().max(2) - 1;
+        self.scrolled = false;
         self.area.handle(event, page)
+    }
+
+    /// Gives a mouse event to the text (bn-dok4). A left click on the text
+    /// puts the cursor at the clicked character (past a line's end: at its
+    /// end); the wheel over the text scrolls it by three rows or
+    /// columns and leaves the cursor where it is. True when something
+    /// changed.
+    pub fn on_mouse(&mut self, mouse: &Mouse) -> bool {
+        let target = self.target();
+        if let Some(wheel) = wheel_over(mouse, target) {
+            let lines = self.area.line_count();
+            let max = lines.saturating_sub(self.page.get().max(1));
+            self.top.set(wheel.apply_rows(self.top.get(), max));
+            let left = self.left.get().saturating_add_signed(wheel.columns());
+            self.left.set(left);
+            self.scrolled = true;
+            return true;
+        }
+        let Some(hit) = mouse
+            .hit
+            .filter(|h| h.target == target && mouse.kind == MouseKind::Down(MouseButton::Left))
+        else {
+            return false;
+        };
+        let row = usize::from(mouse.y.saturating_sub(hit.rect.y));
+        let column = usize::from(mouse.x.saturating_sub(hit.rect.x)) + self.left.get();
+        let line = (self.top.get() + row).min(self.area.line_count() - 1);
+        let text = self.area.line(line).unwrap_or_default();
+        self.area.set_cursor(Pos {
+            line,
+            byte: byte_at_column(&text, column),
+        });
+        self.scrolled = false;
+        true
     }
 
     /// The line that ends the head (the first empty one), if it is near the
@@ -327,23 +394,29 @@ impl RequestText {
         self.page.set(height);
         let cursor = self.area.cursor();
         let selection = self.area.selection();
-        // Scroll so the cursor is on screen.
-        let mut top = self.top.get();
-        if cursor.line < top {
-            top = cursor.line;
-        } else if cursor.line >= top + height {
-            top = cursor.line + 1 - height;
-        }
-        self.top.set(top);
         let cursor_text = self.area.line(cursor.line).unwrap_or_default();
         let cursor_col = escaped_width(cursor_text.get(..cursor.byte).unwrap_or(&cursor_text));
+        let mut top = self.top.get();
         let mut left = self.left.get();
-        if cursor_col < left {
-            left = cursor_col;
-        } else if cursor_col + 1 > left + width {
-            left = cursor_col + 1 - width;
+        if self.scrolled {
+            // bn-dok4: the wheel moved the view; keep it within the text.
+            top = top.min(self.area.line_count().saturating_sub(height));
+        } else {
+            // Scroll so the cursor is on screen.
+            if cursor.line < top {
+                top = cursor.line;
+            } else if cursor.line >= top + height {
+                top = cursor.line + 1 - height;
+            }
+            if cursor_col < left {
+                left = cursor_col;
+            } else if cursor_col + 1 > left + width {
+                left = cursor_col + 1 - width;
+            }
         }
+        self.top.set(top);
         self.left.set(left);
+        surface.record_hit(area, self.target(), 0);
 
         let head_end = self.head_end();
         let json = self.json_body(head_end);
@@ -357,15 +430,39 @@ impl RequestText {
             let Ok(y) = u16::try_from(row) else { break };
             surface.line(area.row(y), &Line::from_spans(columns(spans, left, width)));
         }
+        // The cursor, when it is in view (the wheel may have moved it out).
         if focused
-            && let (Ok(x), Ok(y)) = (
-                u16::try_from(cursor_col - left),
-                u16::try_from(cursor.line - top),
+            && let (Some(x), Some(y)) = (
+                cursor_col
+                    .checked_sub(left)
+                    .filter(|x| *x < width)
+                    .and_then(|x| u16::try_from(x).ok()),
+                cursor
+                    .line
+                    .checked_sub(top)
+                    .filter(|y| *y < height)
+                    .and_then(|y| u16::try_from(y).ok()),
             )
         {
             surface.set_cursor(area.x.saturating_add(x), area.y.saturating_add(y));
         }
     }
+}
+
+/// The byte offset in `text` of the character drawn at `column` (escaped,
+/// from the line's start); past the end, the end.
+fn byte_at_column(text: &str, column: usize) -> usize {
+    let mut at = 0;
+    let mut byte = 0;
+    for g in crate::render_backend::text_area::graphemes(text) {
+        let width = escaped_width(g);
+        if at + width > column {
+            return byte;
+        }
+        at += width;
+        byte += g.len();
+    }
+    text.len()
 }
 
 /// The columns `text` takes once escaped.
@@ -1016,6 +1113,34 @@ impl Session {
         }
     }
 
+    /// A mouse event over the editor (bn-dok4): the text takes a click or
+    /// the wheel over it; the response pane scrolls under the wheel; a
+    /// click on either gives it the keys.
+    fn on_mouse(&mut self, mouse: &Mouse) {
+        let click = mouse.kind == MouseKind::Down(MouseButton::Left);
+        if self.text.on_mouse(mouse) {
+            if click {
+                self.focus = Focus::Request;
+            }
+            return;
+        }
+        let Some(lines) = self
+            .shown
+            .and_then(|i| self.history.get(i))
+            .and_then(|e| e.response.as_ref())
+            .map(Vec::len)
+        else {
+            return;
+        };
+        if let Some(wheel) = wheel_over(mouse, RESPONSE) {
+            let page = self.response_page.get().max(1);
+            self.response_scroll =
+                wheel.apply_rows(self.response_scroll.min(lines), lines.saturating_sub(page));
+        } else if click && mouse.hits(RESPONSE) {
+            self.focus = Focus::Response;
+        }
+    }
+
     /// Shows send `index` of the history: its text in the editor.
     fn show(&mut self, index: usize) {
         if let Some(entry) = self.history.get(index) {
@@ -1115,6 +1240,12 @@ impl Modal<Msg> for RequestEditor {
             }
         }
         if s.original.is_none() {
+            return Handled::Consumed;
+        }
+        // bn-dok4: a click on the text or the response gives it the keys;
+        // the wheel scrolls the pane under the pointer.
+        if let Event::Mouse(mouse) = event {
+            s.on_mouse(mouse);
             return Handled::Consumed;
         }
         match (s.focus, event) {
@@ -1413,6 +1544,8 @@ fn draw_response(surface: &mut Surface<'_, '_>, area: Rect, s: &Session, entry: 
         ),
     ];
     surface.line(area.row(0), &Line::from_spans(head));
+    // bn-dok4: the pane is a region: the wheel scrolls it, a click focuses it.
+    surface.record_hit(area, RESPONSE, 0);
     let rows = usize::from(area.height.saturating_sub(1));
     s.response_page.set(rows);
     let width = usize::from(area.width);

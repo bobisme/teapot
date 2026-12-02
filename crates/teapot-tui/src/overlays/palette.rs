@@ -152,7 +152,13 @@ impl Modal<Msg> for PaletteOverlay {
     }
 
     fn handle(&mut self, event: &Event) -> Handled<Msg> {
-        match self.palette.handle(event) {
+        // bn-dok4: a click selects a result, a click on the selected one
+        // runs it; the wheel moves the selection.
+        let choice = match event {
+            Event::Mouse(mouse) => self.palette.on_mouse(mouse),
+            _ => self.palette.handle(event),
+        };
+        match choice {
             Some(PaletteChoice::Execute(id)) => self.execute(&id),
             Some(PaletteChoice::Dismiss) => Handled::Close,
             None => Handled::Consumed,
@@ -161,6 +167,14 @@ impl Modal<Msg> for PaletteOverlay {
 
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         self.palette.draw(surface, screen);
+    }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![
+            ("Up/Down".to_owned(), "select"),
+            ("Enter".to_owned(), "run"),
+            ("Esc".to_owned(), "close"),
+        ]
     }
 }
 

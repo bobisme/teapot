@@ -9,12 +9,20 @@
 //! business (`overlays::palette` maps them to registry commands and UI
 //! actions).
 //!
+//! Mouse (bn-dok4, [`Palette::on_mouse`]): every result row drawn is the
+//! region [`ROW`] with its index in the results; a click selects the row and
+//! a click on the selected row executes it, the wheel moves the selection.
+//! The toolkit keeps its scroll offset private, so the palette follows it:
+//! the offset moves exactly as the toolkit's does (it only moves to keep the
+//! selection shown, and every reset puts the selection at the top too).
+//!
 //! Owner: bn-fh0.
 
 use ftui_widgets::Widget as _;
 use ftui_widgets::command_palette::{ActionItem, CommandPalette, PaletteAction};
 
-use super::event::{self, Event};
+use super::event::{self, Event, Key, KeyCode, Mouse, MouseButton, MouseKind};
+use super::hit::Wheel;
 use super::style::Style;
 use super::surface::{Rect, Surface};
 
@@ -43,6 +51,10 @@ pub enum PaletteChoice {
 /// Most characters a query keeps (a paste is cut there).
 pub const MAX_QUERY: usize = 256;
 
+/// The hit target of a result row; the index is the row's place in the
+/// results.
+pub const ROW: &str = "palette.row";
+
 /// An open palette. See the module docs.
 #[derive(Debug)]
 pub struct Palette {
@@ -53,6 +65,8 @@ pub struct Palette {
     items: Vec<PaletteItem>,
     /// Whether `inner` holds the titles padded to keep that order.
     ordered: bool,
+    /// The first result shown: the toolkit's scroll offset, followed.
+    offset: usize,
 }
 
 /// A character that takes no cell and three bytes.
@@ -108,6 +122,7 @@ impl Palette {
             rows: rows.max(1),
             items,
             ordered: false,
+            offset: 0,
         };
         palette.sync();
         palette
@@ -144,6 +159,7 @@ impl Palette {
                 let query: String = query.chars().take(MAX_QUERY).collect();
                 self.inner.set_query(query);
                 self.sync();
+                self.follow();
                 None
             }
             Event::Key(_) => {
@@ -155,6 +171,7 @@ impl Palette {
                 let raw = event::to_ftui(event)?;
                 let answer = self.inner.handle_event(&raw);
                 self.sync();
+                self.follow();
                 match answer? {
                     PaletteAction::Execute(id) => Some(PaletteChoice::Execute(id)),
                     PaletteAction::Dismiss => Some(PaletteChoice::Dismiss),
@@ -162,6 +179,63 @@ impl Palette {
             }
             _ => None,
         }
+    }
+
+    /// Moves the followed offset as the toolkit moved its own: only so far
+    /// as to keep the selection shown.
+    fn follow(&mut self) {
+        let selected = self.inner.selected_index();
+        if selected < self.offset {
+            self.offset = selected;
+        } else if selected >= self.offset + self.rows {
+            self.offset = selected + 1 - self.rows;
+        }
+    }
+
+    /// Moves the selection to result `index` by the toolkit's own keys
+    /// (within the rows shown, so the offset stays).
+    fn select(&mut self, index: usize) {
+        let last = self.inner.result_count().saturating_sub(1);
+        let index = index.min(last);
+        while self.inner.selected_index() != index {
+            let code = if self.inner.selected_index() < index {
+                KeyCode::Down
+            } else {
+                KeyCode::Up
+            };
+            let before = self.inner.selected_index();
+            self.handle(&Event::Key(Key::new(code)));
+            if self.inner.selected_index() == before {
+                break;
+            }
+        }
+    }
+
+    /// Gives a mouse event to the palette (bn-dok4): a left click on a
+    /// result row ([`ROW`]) selects it, a click on the selected row executes
+    /// it; the wheel moves the selection by [`Wheel::STEP`]. `None` while the
+    /// palette stays open.
+    pub fn on_mouse(&mut self, mouse: &Mouse) -> Option<PaletteChoice> {
+        if let Some(wheel) = Wheel::of(mouse.kind) {
+            let code = match wheel {
+                Wheel::Up => KeyCode::Up,
+                Wheel::Down => KeyCode::Down,
+                Wheel::Left | Wheel::Right => return None,
+            };
+            for _ in 0..Wheel::STEP {
+                self.handle(&Event::Key(Key::new(code)));
+            }
+            return None;
+        }
+        if mouse.kind != MouseKind::Down(MouseButton::Left) {
+            return None;
+        }
+        let hit = mouse.hit.filter(|h| h.target == ROW)?;
+        if hit.index == self.inner.selected_index() {
+            return self.handle(&Event::Key(Key::new(KeyCode::Enter)));
+        }
+        self.select(hit.index);
+        None
     }
 
     /// The query typed so far.
@@ -175,6 +249,7 @@ impl Palette {
         self.inner
             .set_query(query.chars().take(MAX_QUERY).collect::<String>());
         self.sync();
+        self.follow();
     }
 
     /// How many items the palette holds.
@@ -224,6 +299,21 @@ impl Palette {
         // The toolkit draws a rounded border of its own: a panel's replaces
         // it, leaving the inside as drawn.
         surface.panel(palette, &self.title, Style::new());
+        // bn-dok4: the result rows, as the toolkit lays them out (under the
+        // border and the query line), each a region.
+        let shown = self
+            .inner
+            .result_count()
+            .saturating_sub(self.offset)
+            .min(usize::from(height.saturating_sub(3)));
+        for row in 0..shown {
+            let Ok(dy) = u16::try_from(row) else { break };
+            surface.record_hit(
+                Rect::new(palette.x + 1, palette.y + 2 + dy, palette.width - 2, 1),
+                ROW,
+                self.offset + row,
+            );
+        }
     }
 }
 
@@ -283,6 +373,43 @@ mod tests {
             p.handle(&Event::Key(Key::new(KeyCode::Enter))),
             Some(PaletteChoice::Execute("c".into()))
         );
+    }
+
+    /// bn-dok4: the followed offset is the toolkit's, so a click maps to the
+    /// row drawn: a click selects, a second click executes, the wheel moves.
+    #[test]
+    fn the_offset_follows_the_selection_and_a_click_selects_then_executes() {
+        use crate::render_backend::surface::Hit;
+        let items: Vec<PaletteItem> = (0..20).map(|i| item(&format!("i{i}"), "x")).collect();
+        let mut p = Palette::new("Commands", items, 5);
+        for _ in 0..7 {
+            p.handle(&Event::Key(Key::new(KeyCode::Down)));
+        }
+        assert_eq!((p.inner.selected_index(), p.offset), (7, 3));
+        p.handle(&Event::Key(Key::new(KeyCode::Up)));
+        assert_eq!((p.inner.selected_index(), p.offset), (6, 3));
+        let click = |index: usize| {
+            let mut m = Mouse::new(MouseKind::Down(MouseButton::Left), 3, 3);
+            m.hit = Some(Hit {
+                target: ROW,
+                index,
+                rect: Rect::new(1, 3, 10, 1),
+            });
+            m
+        };
+        assert_eq!(p.on_mouse(&click(4)), None);
+        assert_eq!((p.inner.selected_index(), p.offset), (4, 3));
+        let fourth = p.results()[4].clone();
+        assert_eq!(p.on_mouse(&click(4)), Some(PaletteChoice::Execute(fourth)));
+        let mut p = Palette::new(
+            "Commands",
+            (0..20).map(|i| item(&format!("i{i}"), "x")).collect(),
+            5,
+        );
+        p.on_mouse(&Mouse::new(MouseKind::ScrollDown, 3, 3));
+        assert_eq!(p.inner.selected_index(), 3);
+        p.set_query("i1");
+        assert_eq!((p.inner.selected_index(), p.offset), (0, 0));
     }
 
     #[test]

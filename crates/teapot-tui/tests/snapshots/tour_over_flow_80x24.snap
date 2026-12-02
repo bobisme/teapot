@@ -21,4 +21,4 @@
   │[ ] Scan a form                                                           │
   │Esc, t or T closes   Up/Down scroll                                       │
   └──────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+x stop  r replay  f filter  / search  : command  ? help  ↑↓ move
+ Ctrl+x stop  j/k scroll  Esc close

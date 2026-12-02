@@ -56,6 +56,9 @@ pub const SHOW: &str = "scope.show";
 pub const CHOICE: &str = "scope.choice";
 /// The hit target of a row of the scope list; the index is the row.
 pub const ENTRY: &str = "scope.entry";
+/// The hit target of the add dialog's buttons (bn-dok4): 0 adds the chosen
+/// entry, as Enter does; 1 adds nothing, as Escape does.
+pub const BUTTON: &str = "scope.button";
 
 /// What a confirmed dialog asks for.
 #[derive(Debug, Clone)]
@@ -265,6 +268,8 @@ impl Modal<Msg> for AddDialog {
                     self.pick(hit.index);
                     Handled::Consumed
                 }
+                Some(hit) if hit.target == BUTTON && hit.index == 0 => self.confirm(),
+                Some(hit) if hit.target == BUTTON => Handled::Close,
                 _ => Handled::Consumed,
             },
             _ => Handled::Consumed,
@@ -274,7 +279,8 @@ impl Modal<Msg> for AddDialog {
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let width = 76.min(screen.width.saturating_sub(2)).max(30);
         let rows = u16::try_from(self.choices.len() * 3 + self.notes.len()).unwrap_or(u16::MAX);
-        let height = rows.saturating_add(7).min(screen.height.saturating_sub(2));
+        // bn-dok4: one row more than the text for the buttons.
+        let height = rows.saturating_add(8).min(screen.height.saturating_sub(2));
         let area = screen.centered(width, height);
         crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, &self.title, Style::new());
@@ -317,6 +323,21 @@ impl Modal<Msg> for AddDialog {
             );
             y += 1;
         }
+        let buttons = body.bottom().saturating_sub(2);
+        if buttons >= y && !self.choices.is_empty() {
+            let add = if self.then.is_some() {
+                "Add and send"
+            } else {
+                "Add"
+            };
+            crate::render_backend::modal::draw_buttons(
+                surface,
+                Rect::new(body.x, buttons, body.width, 1),
+                &[add, "Cancel"],
+                Some(0),
+                BUTTON,
+            );
+        }
         let keys = if self.choices.len() > 1 {
             "Enter adds   1/2 or Up/Down choose   Esc adds nothing"
         } else {
@@ -326,6 +347,14 @@ impl Modal<Msg> for AddDialog {
             Rect::new(body.x, body.bottom().saturating_sub(1), body.width, 1),
             &Line::from_spans([Span::role(keys, Role::Muted)]),
         );
+    }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![
+            ("Up/Down".to_owned(), "choose"),
+            ("Enter".to_owned(), "add"),
+            ("Esc".to_owned(), "cancel"),
+        ]
     }
 }
 
@@ -610,6 +639,14 @@ impl Modal<Msg> for ScopeList {
                 Role::Muted,
             )]),
         );
+    }
+
+    fn footer(&self) -> Vec<(String, &'static str)> {
+        vec![
+            ("Up/Down".to_owned(), "choose"),
+            ("d".to_owned(), "remove"),
+            ("Esc".to_owned(), "close"),
+        ]
     }
 }
 

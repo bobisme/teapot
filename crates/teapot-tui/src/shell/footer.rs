@@ -2,8 +2,9 @@
 //! ([`Keymap::footer`](crate::app::keymap::Keymap::footer)).
 //!
 //! What fits is shown whole: when the keys are wider than the screen, the
-//! last ones are dropped, but `stop` and `help` stay, because the person must
-//! always see how to stop and where to look for the rest.
+//! last ones are dropped, but `stop`, `help` and an overlay's Escape stay,
+//! because the person must always see how to stop, how to leave and where
+//! to look for the rest.
 //!
 //! Owner: bn-2kd.
 
@@ -30,7 +31,10 @@ pub fn fit(keys: &[FooterKey], width: usize) -> Vec<&FooterKey> {
             + 1
     };
     while total(&shown) > width {
-        let Some(at) = shown.iter().rposition(|k| !KEEP.contains(&k.hint)) else {
+        let Some(at) = shown
+            .iter()
+            .rposition(|k| !KEEP.contains(&k.hint) && !k.chord.contains("Esc"))
+        else {
             break;
         };
         shown.remove(at);
@@ -78,5 +82,19 @@ mod tests {
         assert_eq!(hints, ["quit", "stop", "help"]);
         let tiny: Vec<_> = fit(&keys, 1).iter().map(|k| k.hint).collect();
         assert_eq!(tiny, ["stop", "help"]);
+    }
+
+    /// bn-dok4: under an overlay, the way out stays when the rest is dropped.
+    #[test]
+    fn an_overlays_escape_stays_when_the_footer_is_narrow() {
+        let keys = [
+            key("Ctrl+x", "stop"),
+            key("Space", "toggle"),
+            key("r", "reference"),
+            key("Enter", "compare"),
+            key("Esc", "cancel"),
+        ];
+        let hints: Vec<_> = fit(&keys, 40).iter().map(|k| k.hint).collect();
+        assert_eq!(hints, ["stop", "toggle", "cancel"]);
     }
 }
