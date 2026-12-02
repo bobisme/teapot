@@ -89,13 +89,16 @@ use teapot_engine::jobs::{
     END_ROW_WAIT, EndRow, JOB_ROW_LATE, JobRecords, JobRef, JobSpec, Jobs, JobsParts,
     MemoryRecords, RecordOp, RequestTarget, RowAck, START_ROW_WAIT, StartError,
 };
+use teapot_engine::lua::ops::check;
 use teapot_engine::macros::run::{MacroEnv, SecretSource, StepOutcome, Variables, run_in_job};
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::replay::{
     Message, OUTCOME_UNKNOWN_TAG, Outcome, ReplayClient, ReplayParts, ReplaySettings,
-    Send as Replay,
+    Send as Replay, SendError,
 };
+use teapot_engine::scan::timing::GRACE;
+use teapot_engine::sessions::logged_out;
 use teapot_engine::sessions::login::{self, MacroLogin};
 use teapot_engine::sessions::sender::{RELOGIN_RETRY_TAG, RETRY_UNKNOWN_TAG};
 use teapot_engine::sessions::{
@@ -642,6 +645,8 @@ struct Stored {
     status: Option<u16>,
     tags: Vec<String>,
     in_job: bool,
+    /// bn-tte3: still `live` (no terminal record).
+    live: bool,
 }
 
 impl Stored {
@@ -660,6 +665,7 @@ impl Stored {
                 .and_then(teapot_core::flow::Response::status),
             tags: flow.annotations.tags.iter().cloned().collect(),
             in_job,
+            live: flow.state == teapot_core::flow::FlowState::Live,
         }
     }
 
@@ -1551,6 +1557,75 @@ fn a_stop_during_the_login_sends_nothing_again() {
     });
 }
 
+/// bn-tte3: a check's timing probe ([`check::send_on_lane`]) whose answer
+/// is logged-out while another send of the session holds its login turn
+/// (the slow login) returns at once: it starts no login and waits for
+/// none, and nothing is sent again. The answer is still judged: it says
+/// logged-out and the session's event is counted, so the next ordinary
+/// send logs in (here the holder's own login does).
+#[test]
+fn a_timing_probe_logged_out_while_the_login_turn_is_held_returns_at_once() {
+    const WAIT: Duration = Duration::from_secs(2);
+    let slow = Alice {
+        login: SLOW_LOGIN,
+        ..ALICE
+    };
+    seeds(|seed| {
+        let run = world(seed, slow, |cx, ctl| async move {
+            let sender = ctl.sender.clone();
+            let mut holder = cx
+                .spawn(move |tcx| async move {
+                    name_task(&tcx, "holder");
+                    as_alice(&tcx, &sender, send(APP, "GET", "/app/api/me", None, &[])).await
+                })
+                .expect("spawn");
+            // The holder's login has the turn: its slow page is being read.
+            sleep(cx.now(), Duration::from_secs(3)).await;
+            let events = || logged_out::events(ctl.sender.sessions(), &alice_name()).count;
+            let before = events();
+            let begun = cx.now().as_nanos();
+            let me = SessionRequest::new(send(APP, "GET", "/app/api/me", None, &[]), alice_ref());
+            let probe = check::send_on_lane(&cx, &ctl.sender, me, WAIT)
+                .await
+                .expect("sent");
+            let took = ms_since(&cx, begun);
+            let after = events();
+            let held = holder.join(&cx).await.expect("joined").expect("sent");
+            (
+                (
+                    status(&probe),
+                    probe.logged_out.is_some(),
+                    probe.relogin.is_some(),
+                ),
+                took,
+                (before, after),
+                held.relogin.as_ref().is_some_and(|used| used.retried),
+            )
+        });
+        let t = &run.output;
+        let (probe, took, events, holder_retried) = &t.out;
+        // Logged-out, judged and counted, with no login of its own.
+        assert_eq!(*probe, (Some(401), true, false), "{t:?}");
+        assert_eq!(events.1, events.0 + 1, "{t:?}");
+        // At once: the answer's time, not the login's, and well inside its
+        // wait.
+        assert!(*took < 1_000, "took {took} ms");
+        // The holder's login went on and its retry went; the probe's `me`
+        // went once and was never sent again.
+        assert!(*holder_retried, "{t:?}");
+        assert_eq!(t.at_testbed("GET /app/api/me"), 3, "{t:?}");
+        assert_eq!(
+            t.flows
+                .iter()
+                .filter(|f| f.tagged(RELOGIN_RETRY_TAG))
+                .count(),
+            1
+        );
+        assert!(t.flows.iter().all(|f| !f.live), "{:?}", t.flows);
+        run
+    });
+}
+
 // ---- 3. CSRF ------------------------------------------------------------------------------
 
 /// Logs alice in through her login macro (the first `me` is logged out).
@@ -1736,6 +1811,73 @@ fn an_unknown_outcome_on_a_token_post_is_not_retried_and_its_token_not_reused() 
         let drops = t.flows_of("POST", "/drop");
         assert_eq!(drops.len(), 1);
         assert!(drops[0].tagged(OUTCOME_UNKNOWN_TAG));
+        run
+    });
+}
+
+/// bn-tte3: a check's timing probe ([`check::send_on_lane`]) that needs the
+/// session's CSRF turn while another send holds it (hanging on the peer)
+/// waits for the turn only until its wait plus [`GRACE`]: it then ends
+/// refused with `deadline` before a dial. Nothing of it reaches the peer,
+/// it spends no unit, fetches no source page and leaves no flow, and the
+/// holder is not disturbed. Before bn-tte3 it waited for the holder's
+/// send timeout and then went.
+#[test]
+fn a_timing_probe_waiting_on_a_held_csrf_turn_ends_at_its_wait_and_grace_with_nothing_sent() {
+    const WAIT: Duration = Duration::from_secs(2);
+    seeds(|seed| {
+        let run = world(seed, ALICE, |cx, ctl| async move {
+            let body = format!("item=teapot&csrf_token={RECORDED}");
+            as_alice(&cx, &ctl.sender, send(EDGE, "GET", "/form", None, &[]))
+                .await
+                .expect("form");
+            let sender = ctl.sender.clone();
+            let hang = body.clone();
+            let mut holder = cx
+                .spawn(move |tcx| async move {
+                    name_task(&tcx, "holder");
+                    let sent =
+                        as_alice(&tcx, &sender, send(EDGE, "POST", "/hang", Some(&hang), &[]));
+                    word(&sent.await)
+                })
+                .expect("spawn");
+            sleep(cx.now(), Duration::from_secs(1)).await;
+            let begun = cx.now().as_nanos();
+            let submit = send(EDGE, "POST", "/submit", Some(&body), &[]);
+            let probe = check::send_on_lane(
+                &cx,
+                &ctl.sender,
+                SessionRequest::new(submit, alice_ref()),
+                WAIT,
+            )
+            .await;
+            let took = ms_since(&cx, begun);
+            let stopped = matches!(
+                &probe,
+                Err(SessionSendError::Send(SendError::Stopped(i))) if i.reason == StopReason::Deadline
+            );
+            let held = holder.join(&cx).await.expect("holder");
+            (word(&probe), stopped, took, held)
+        });
+        let t = &run.output;
+        let (probe, stopped, took, held) = &t.out;
+        let edge = u64::try_from((WAIT + GRACE).as_millis()).expect("ms");
+        assert_eq!(probe, "refused:deadline", "{t:?}");
+        assert!(*stopped, "{t:?}");
+        assert!(*took >= edge && *took < edge + 100, "took {took} ms");
+        // The holder hung to its own send timeout, undisturbed.
+        assert_eq!(held, "unknown", "{t:?}");
+        // At the peer: the form and the hanging POST; nothing of the probe
+        // (no source fetch, no POST), and no unit for it.
+        let order: Vec<String> = t
+            .edge
+            .iter()
+            .map(|g| format!("{} {}", g.method, g.target))
+            .collect();
+        assert_eq!(order, vec!["GET /form", "POST /hang"], "{t:?}");
+        assert_eq!(t.units, 2, "{t:?}");
+        assert!(t.flows_of("POST", "/submit").is_empty(), "{:?}", t.flows);
+        assert!(t.flows.iter().all(|f| !f.live), "{:?}", t.flows);
         run
     });
 }

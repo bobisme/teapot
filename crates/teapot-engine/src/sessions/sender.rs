@@ -673,6 +673,20 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         reason = "the ordered follow-up safety gates must remain visible in one state machine"
     )]
     pub(super) async fn after(&self, cx: &Cx, mut first: SessionSent, again: Again) -> SessionSent {
+        // bn-tte3: a send with a deadline (a timing probe) runs no follow-up:
+        // no login (whose turn could wait past the deadline), no retry, no
+        // challenge action. A logged-out answer was recorded on the session
+        // when it was judged, and the next ordinary send logs in; a good
+        // answer is noted as always (no wait).
+        if self.has_deadline() {
+            if let Some(name) = again.name.as_ref()
+                && first.logged_out.is_none()
+                && answered(&first)
+            {
+                self.logins.good(&self.sessions, name, again.generation);
+            }
+            return first;
+        }
         // A transport whose physical dispatch is unknown is terminal before
         // every challenge action as well as login/unknown retries. A
         // challenge response head does not make a possibly acted request

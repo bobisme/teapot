@@ -1035,9 +1035,49 @@ fn a_peer_that_never_answers_drips_for_ever_or_cuts_the_answer_ends_the_measurem
             "{mode}"
         );
         assert_scenario(&peer, mark, |v| v.q == "ok" || v.q.starts_with('!'));
+        // bn-tte3: the hostile probe's flow ended in band, before any
+        // restart could recover it: `interrupted` with an unknown outcome,
+        // never left `live`. The dripping peer never goes quiet, so only
+        // the probe's own cut ends it: tagged `deadline`.
+        let probes = hostile_flows(&lab, mode);
+        assert_eq!(probes.len(), 1, "{mode}: {probes:?}");
+        let (state, tags, error) = &probes[0];
+        assert_eq!(state, "interrupted", "{mode}: {probes:?}");
+        assert!(tags.contains("outcome-unknown"), "{mode}: {probes:?}");
+        assert_eq!(
+            tags.contains("deadline"),
+            mode == "drip",
+            "{mode}: {probes:?}"
+        );
+        if mode == "drip" {
+            assert!(
+                error.contains("the timing probe was cut"),
+                "{mode}: {error}"
+            );
+        }
     }
     drop(peer);
     lab.stop();
+}
+
+/// bn-tte3: the stored flows of the `lab.hostile` probes in `mode`: the
+/// state, the tags (space-separated) and the error of each.
+fn hostile_flows(lab: &Lab, mode: &str) -> Vec<(String, String, String)> {
+    let conn = open_read(&ProjectDir::new(&lab.project)).expect("reader");
+    let sql = format!(
+        "SELECT f.state, \
+           (SELECT coalesce(group_concat(t.tag, ' '), '') FROM flow_tags t WHERE t.flow_id = f.id), \
+           coalesce(f.error, '') \
+         FROM flows f \
+         WHERE f.origin = 'scan' AND f.query LIKE '%{mode}%' \
+           AND EXISTS (SELECT 1 FROM flow_tags t WHERE t.flow_id = f.id AND t.tag = 'check:lab.hostile') \
+         ORDER BY f.id"
+    );
+    let mut stmt = conn.prepare(&sql).expect("prepare");
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .expect("query")
+        .map(|row| row.expect("row"))
+        .collect()
 }
 
 /// Runs `ask` in one scan job and, once its first probe reached the peer,

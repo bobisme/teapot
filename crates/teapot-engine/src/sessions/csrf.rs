@@ -467,10 +467,16 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
     if carried.is_empty() || !allowed(sessions, name, destination) {
         return Before::default();
     }
-    let turn = OwnedMutexGuard::lock(sessions.csrf_turn(name), cx)
+    // bn-tte3: a sender with a deadline waits for the turn until it at
+    // most; then nothing is fetched, and the send is refused before a dial
+    // (its ticket is past the deadline).
+    let Some(locked) = sender
+        .by_deadline(OwnedMutexGuard::lock(sessions.csrf_turn(name), cx))
         .await
-        .ok()
-        .map(|guard| Turn { _guard: guard });
+    else {
+        return Before::default();
+    };
+    let turn = locked.ok().map(|guard| Turn { _guard: guard });
     let keys = core::keys(&carried);
     let (missing, page) = sessions
         .with(name, |s| {
@@ -577,7 +583,11 @@ async fn fetch<R: Resolve + 'static, D: Dial>(
                 destination.host.clone(),
                 destination.port,
             );
-            match job.admit(cx, send.label.clone(), &target).await {
+            // bn-tte3: bounded by the sender's deadline, as the turn is.
+            let admitted = sender
+                .by_deadline(job.admit(cx, send.label.clone(), &target))
+                .await?;
+            match admitted {
                 Ok(admission) => Some(admission),
                 Err(not) => {
                     // The job ended, or stopped work on this host: no

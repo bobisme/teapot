@@ -1004,6 +1004,43 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         }
     }
 
+    /// A copy whose every send is cut at the absolute runtime time
+    /// `deadline` (bn-tte3: a check's timing probe). Every phase is bounded:
+    ///
+    /// - The waits before the request (the session's CSRF turn, a source
+    ///   fetch's admission in the job) end at it with nothing sent, and the
+    ///   send is then refused before a dial: `SendError::Stopped` with the
+    ///   reason `deadline`. A source fetch already going is cut in band.
+    /// - The request itself is cut in band (`ReplayClient::with_deadline`):
+    ///   once written, its flow ends `interrupted`, tagged `deadline` and
+    ///   `outcome-unknown`.
+    /// - After the answer, no follow-up runs (`sender.rs`): no login, no
+    ///   retry, no challenge action. A logged-out answer is recorded as
+    ///   always ([`SessionSent::logged_out`], the session's event), and the
+    ///   next ordinary send logs in.
+    #[must_use]
+    pub fn with_deadline(&self, deadline: asupersync::types::Time, message: &str) -> Self {
+        Self {
+            replay: self.replay.with_deadline(deadline, message),
+            ..self.clone()
+        }
+    }
+
+    /// bn-tte3: `wait`, ended at this sender's deadline when it has one
+    /// (`None`: the deadline came first). Only for a wait that sends nothing
+    /// (a turn, an admission), so dropping it there is safe.
+    pub(crate) async fn by_deadline<F: std::future::Future>(&self, wait: F) -> Option<F::Output> {
+        match self.replay.deadline() {
+            None => Some(wait.await),
+            Some(at) => asupersync::time::timeout_at(at, Box::pin(wait)).await.ok(),
+        }
+    }
+
+    /// bn-tte3: whether this sender has a deadline ([`Self::with_deadline`]).
+    pub(crate) fn has_deadline(&self) -> bool {
+        self.replay.deadline().is_some()
+    }
+
     /// Waits until the store has committed every flow recorded so far
     /// (`ReplayClient::committed`).
     pub async fn committed(&self) {

@@ -852,9 +852,26 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         message: &str,
         send: &Send,
     ) -> Result<Replayed, SendError> {
+        self.with_deadline(deadline, message).send(cx, send).await
+    }
+
+    /// A copy of this client whose every send is cut at the absolute
+    /// runtime time `deadline`, in band, as [`Self::send_by`] cuts one
+    /// (bn-tte3: a check's timing probe, through
+    /// `crate::sessions::SessionSend::with_deadline`). Each ticket it admits
+    /// from now on is armed ([`crate::stop::Ticket::cut_at`]); `message`
+    /// says which deadline it was.
+    #[must_use]
+    pub fn with_deadline(&self, deadline: asupersync::types::Time, message: &str) -> Self {
         let mut client = self.clone();
         client.deadline = Some((deadline, message.to_owned()));
-        client.send(cx, send).await
+        client
+    }
+
+    /// bn-tte3: the deadline [`Self::with_deadline`] set, if any.
+    #[must_use]
+    pub fn deadline(&self) -> Option<asupersync::types::Time> {
+        self.deadline.as_ref().map(|(at, _)| *at)
     }
 
     /// Arms the client's deadline, if any, on a newly admitted ticket.
@@ -878,9 +895,20 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         // bn-1woy: a job's send draws in the job, so an exhausted ceiling
         // stops that job.
         let draw = checked.send.job.map_or(draw, |job| draw.in_job(job));
-        let units = self
-            .units_for(cx, &checked.send, &checked.send.destination, draw)
-            .await?;
+        let wanted = self.units_for(cx, &checked.send, &checked.send.destination, draw);
+        // bn-tte3: a client with a deadline ([`Self::with_deadline`]) cuts
+        // the wait for units at it too, as [`Self::send_by`] does (bn-1968;
+        // the allocator's cancellation path). Without one the wait is as
+        // it was.
+        let units = if self.deadline.is_some() {
+            checked
+                .ticket
+                .cut(cx, wanted)
+                .await
+                .map_err(|interruption| SendError::Stopped(Box::new(interruption)))??
+        } else {
+            wanted.await?
+        };
         Ok(checked.ready(units, None))
     }
 

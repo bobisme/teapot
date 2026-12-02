@@ -40,6 +40,7 @@ use teapot_engine::dispatch::ConnSettings;
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
+use teapot_engine::lua::ops::check;
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::loop_guard::OwnListeners;
@@ -48,6 +49,8 @@ use teapot_engine::replay::{
     HOST_NONCANONICAL_TAG, Message, OUTCOME_UNKNOWN_TAG, Outcome, ReplayClient, ReplayParts,
     ReplaySettings, Send as Replay, SendError,
 };
+use teapot_engine::scan::timing::GRACE;
+use teapot_engine::sessions::{SessionRequest, SessionSend, Sessions};
 use teapot_engine::stop::{DEADLINE_TAG, StopController, StopReason};
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::Lab;
@@ -946,6 +949,121 @@ fn an_absolute_deadline_cuts_a_stalled_unit_wait_before_any_dial() {
     ran.net.assert_no_peer_reached();
     assert_eq!(ran.stored.len(), 0, "no flow");
     assert_eq!(ran.ledger, 1, "the debit Hallpass made stays");
+}
+
+/// bn-tte3: a check's timing probe goes through
+/// [`check::send_on_lane`], the send `ctx:timing` makes on its lane. It
+/// waits `WAIT` for its head and between body reads, and a peer that drips
+/// its answer a byte at a time never trips that; the probe is cut at its
+/// wait plus [`GRACE`], on virtual time, in band: the connection is closed
+/// and the flow, already started, ends `interrupted` with the deadline and
+/// an unknown outcome before any restart could recover it. Before bn-tte3
+/// an outer timeout dropped the send there and the flow stayed `live`.
+///
+/// A peer that accepts and never answers is cut by the same deadline when
+/// it comes before the head wait (`SessionSend::with_deadline` alone, the
+/// head wait 10 s); under `send_on_lane` the head wait comes first and
+/// ends that flow as before (unknown, no deadline tag).
+#[test]
+fn a_timing_probe_is_cut_in_band_at_its_wait_and_grace_and_its_flow_ends() {
+    const WAIT: Duration = Duration::from_secs(1);
+    const WHY: &str = "the lab deadline of 1 s passed";
+    let since = |from: asupersync::types::Time, to: asupersync::types::Time| {
+        Duration::from_nanos(to.as_nanos() - from.as_nanos())
+    };
+    let heads = Heads::default();
+    let ran = run(
+        31,
+        &heads,
+        Setup::bound(scope(&[DRIP, SILENT])),
+        move |cx, ctl| async move {
+            let sender = SessionSend::new(
+                ctl.client.clone(),
+                Sessions::new(ctl.client.clock().clone()),
+            );
+            let probe = |host| SessionRequest::new(get(host), None);
+            let start = cx.now();
+            let drip = check::send_on_lane(&cx, &sender, probe(DRIP), WAIT).await;
+            let drip_at = cx.now();
+            let silent = check::send_on_lane(&cx, &sender, probe(SILENT), WAIT).await;
+            let silent_at = cx.now();
+            let only = sender.with_deadline(silent_at + WAIT, WHY);
+            let cut = only.send(&cx, probe(SILENT)).await;
+            let cut_at = cx.now();
+            let took = [(start, drip_at), (drip_at, silent_at), (silent_at, cut_at)];
+            (took.map(|(a, b)| since(a, b)), drip, silent, cut)
+        },
+    );
+    let ([drip_took, silent_took, cut_took], drip, silent, cut) = ran.out;
+    assert_eq!(ran.stored.len(), 3, "one flow per probe");
+
+    // The dripping peer: cut at the wait plus the grace, mid-drip.
+    let edge = WAIT + GRACE;
+    assert!(
+        drip_took >= edge && drip_took < edge + DRIP_GAP,
+        "cut after {drip_took:?}"
+    );
+    let conns = ran.net.handle(sock(DRIP_IP, 80)).connections();
+    assert_eq!(conns.len(), 1, "sent once: {conns:?}");
+    let per_edge = u64::try_from(edge.as_nanos() / DRIP_GAP.as_nanos()).expect("small") + 1;
+    assert!(
+        conns[0].near.bytes_in <= per_edge,
+        "teapot read {} bytes: the drip went on past the cut",
+        conns[0].near.bytes_in
+    );
+    assert!(conns[0].near.closed_at().is_some(), "teapot closed its end");
+    // The stored flow first: ended, not left `live`.
+    let flow = ran.stored.flow(0);
+    assert_eq!(flow.state, FlowState::Interrupted, "{flow:?}");
+    assert!(has_tag(flow, DEADLINE_TAG), "{flow:?}");
+    assert!(has_tag(flow, OUTCOME_UNKNOWN_TAG), "{flow:?}");
+    let error = flow.error.as_deref().unwrap_or_default();
+    assert!(error.contains("the timing probe was cut"), "{error}");
+    let drip = drip.expect("written before the cut");
+    let hop = &drip.replayed.hops[0];
+    match &hop.outcome {
+        Outcome::Unknown { reason } => {
+            assert!(reason.contains("the timing probe was cut"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(hop.state, FlowState::Interrupted);
+    assert!(hop.sent_bytes > 0 && hop.sent_bytes_known);
+    assert!(
+        error.contains(&format!("{} bytes written", hop.sent_bytes)),
+        "{error}"
+    );
+
+    // The silent peer under the probe's own wait: the head wait ends it.
+    assert!(
+        silent_took >= WAIT && silent_took < edge,
+        "ended after {silent_took:?}"
+    );
+    let silent = silent.expect("written");
+    assert!(matches!(
+        silent.replayed.hops[0].outcome,
+        Outcome::Unknown { .. }
+    ));
+    let flow = ran.stored.flow(1);
+    assert_eq!(flow.state, FlowState::Interrupted, "{flow:?}");
+    assert!(has_tag(flow, OUTCOME_UNKNOWN_TAG), "{flow:?}");
+    assert!(!has_tag(flow, DEADLINE_TAG), "{flow:?}");
+
+    // The silent peer with only the deadline: cut at it, in band.
+    assert!(
+        cut_took >= WAIT && cut_took < WAIT + DRIP_GAP,
+        "cut after {cut_took:?}"
+    );
+    let cut = cut.expect("written before the deadline");
+    match &cut.replayed.hops[0].outcome {
+        Outcome::Unknown { reason } => assert!(reason.contains(WHY), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    let flow = ran.stored.flow(2);
+    assert_eq!(flow.state, FlowState::Interrupted, "{flow:?}");
+    assert!(has_tag(flow, DEADLINE_TAG), "{flow:?}");
+    assert!(has_tag(flow, OUTCOME_UNKNOWN_TAG), "{flow:?}");
+    assert_eq!(ran.net.dials_to(sock(SILENT_IP, 80)).len(), 2);
 }
 
 /// One case of the check order: what fails, and the refusal expected.

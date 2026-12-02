@@ -28,7 +28,9 @@
 //!   then each probe is admitted by the lane ([`TimingLane::admit`]: one at
 //!   a time, the job's budget, stop and window) and sent through the same
 //!   session sender, never retried, waiting at most its delay plus
-//!   `timing::SLACK` and cut `timing::GRACE` later. The lane is let go when
+//!   `timing::SLACK` and cut `timing::GRACE` later, in band (bn-tte3,
+//!   [`send_on_lane`]: its flow ends `interrupted`, tagged `deadline` and
+//!   `outcome-unknown`). The lane is let go when
 //!   the measurement ends, on every path (the lane is dropped: a refusal,
 //!   an error, an ended job, a cancelled Lua job or scan); the host opens
 //!   to other requests only once a probe still in flight has closed its
@@ -85,10 +87,12 @@ use teapot_lua::ops::{
 use crate::engine::EngineCtx;
 use crate::findings::{CheckInfo, CheckReport, FindingWrite, point_ref};
 use crate::jobs::{AdmitError, JobEnded, JobRef, ProbeError, RequestTarget, TimingLane};
-use crate::replay::{Message, Outcome, Send};
+use crate::replay::{Message, Outcome, Send, SendError};
 use crate::scan::timing::{self, Interrupted, Measurement, Outcome as TimingOutcome, Probe};
-use crate::sessions::{SendOptions, SessionRequest, SessionSendError};
-use crate::stop::WorkKind;
+use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
+use crate::stop::{StopReason, WorkKind};
+use crate::upstream::dial::Dial;
+use crate::upstream::resolve::Resolve;
 
 /// The tag on every flow a check sends (with `check:<id>`).
 pub const TAG: &str = "scan";
@@ -1180,27 +1184,66 @@ async fn admit_one(
     }
 }
 
-/// The send itself. `None` (bn-bgg0) when a timing probe was cut at its
-/// wait: it waits at most `wait` for its head and between body reads, and
-/// is cut `GRACE` later whatever the peer does (a body that drips for
-/// ever). Never retried: the options leave `retry_unknown_once` off.
+/// The send itself: on a held timing lane, [`send_on_lane`]. Never
+/// retried: the options leave `retry_unknown_once` off.
 async fn deliver(
     cx: &Cx,
     engine: &EngineCtx,
     request: SessionRequest,
     on_lane: Option<OnLane<'_>>,
-) -> Option<Result<crate::sessions::SessionSent, SessionSendError>> {
+) -> Result<crate::sessions::SessionSent, SessionSendError> {
     // Boxed: a send's future is large (clippy large_futures).
     match on_lane {
-        None => Some(Box::pin(engine.sessions.send(cx, request)).await),
-        Some(on) => {
-            let sessions = engine.sessions.with_response_timeout(on.wait);
-            let sending = Box::pin(sessions.send(cx, request));
-            asupersync::time::timeout(cx.now(), on.wait + timing::GRACE, sending)
-                .await
-                .ok()
-        }
+        None => Box::pin(engine.sessions.send(cx, request)).await,
+        Some(on) => Box::pin(send_on_lane(cx, &engine.sessions, request, on.wait)).await,
     }
+}
+
+/// bn-bgg0, bn-tte3: a timing probe's send through `sessions`. It waits at
+/// most `wait` for its head and between body reads, and is cut
+/// [`timing::GRACE`] later whatever the peer does (a body that drips for
+/// ever).
+///
+/// The cut is in band (`SessionSend::with_deadline`, as `doctor --target`
+/// cuts, bn-1968): the send's ticket is interrupted then, so the send
+/// closes its connection and, once its flow has started, ends it
+/// `interrupted`, tagged `deadline` and `outcome-unknown`, with what was
+/// written. The send is never dropped mid-flight, so no flow is left live.
+/// The waits before the request (the session's CSRF turn) end at the same
+/// deadline, and no login or retry follows the answer, so the probe returns
+/// by its wait plus the grace whatever holds the session. A cut before the
+/// first byte is `SendError::Stopped` with the reason `deadline`: nothing
+/// was sent.
+///
+/// # Errors
+///
+/// As `SessionSend::send`.
+pub async fn send_on_lane<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    sessions: &SessionSend<R, D>,
+    request: SessionRequest,
+    wait: std::time::Duration,
+) -> Result<crate::sessions::SessionSent, SessionSendError> {
+    let cut = wait + timing::GRACE;
+    let message = format!(
+        "the timing probe was cut {} ms after it began (its wait and {} ms more)",
+        cut.as_millis(),
+        timing::GRACE.as_millis()
+    );
+    let sessions = sessions
+        .with_response_timeout(wait)
+        .with_deadline(cx.now() + cut, &message);
+    Box::pin(sessions.send(cx, request)).await
+}
+
+/// bn-tte3: whether `error` is a send's own deadline ([`send_on_lane`]),
+/// reached before its first byte.
+fn cut_before_writing(error: &SessionSendError) -> bool {
+    matches!(
+        error,
+        SessionSendError::Send(SendError::Stopped(interruption))
+            if interruption.reason == StopReason::Deadline
+    )
 }
 
 /// The job's end when a stop reached it (`None`: it goes on).
@@ -1262,22 +1305,10 @@ async fn send_message(
     // bn-3h1n: a timing probe's admission holds its host closed (even once
     // the lane has ended: `jobs::lanes`, "The timing lane" 5), so it is
     // settled only after the send's connection is closed: the send drops
-    // its stream before it returns, the probe's wait drops the whole send
-    // before `deliver` returns, and a cancelled run drops the send (the
-    // awaited future) before `admission` (declared first). Keep that order.
-    let Some(delivered) = deliver(cx, engine, request, on_lane).await else {
-        // bn-bgg0: a timing probe cut at its wait: written, no whole
-        // answer; counted as sent, an error of the job, never sent again.
-        admission.sent();
-        job.error();
-        let mut r = CheckResponse::refused(
-            "outcome-unknown",
-            "no whole answer within the timing probe's wait; it is not sent again",
-        );
-        r.class = ResponseClass::Unknown;
-        r.refused = None;
-        return Ok(r);
-    };
+    // its stream before it returns (bn-tte3: a probe cut at its wait too,
+    // in band), and a cancelled run drops the send (the awaited future)
+    // before `admission` (declared first). Keep that order.
+    let delivered = deliver(cx, engine, request, on_lane).await;
     let answered = match delivered {
         Ok(answered) => answered,
         Err(error) => {
@@ -1285,6 +1316,20 @@ async fn send_message(
             let what = format!("check {}", run.check.id);
             admission.refused(e.reason(), &what);
             state(call).refused += 1;
+            if cut_before_writing(&error) {
+                // bn-tte3: a timing probe whose deadline came before its
+                // request was written (a wait for the session's CSRF turn,
+                // the dial): nothing was sent, so it is settled as every
+                // stop before the first byte is (refused, the host's turn
+                // given back). The measurement reads it as no answer.
+                let mut r = CheckResponse::refused(
+                    e.reason(),
+                    "the timing probe's deadline passed before its request was written; nothing was sent",
+                );
+                r.class = ResponseClass::Unknown;
+                r.refused = None;
+                return Ok(r);
+            }
             if let Some(blocked) = error.blocked() {
                 job.record_block(&request_target.host, Some(&blocked));
                 let mut r = CheckResponse::refused(blocked.reason(), blocked.describe());
