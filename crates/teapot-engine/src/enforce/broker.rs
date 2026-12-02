@@ -468,31 +468,13 @@ mod tests {
     /// `HALLPASS_REVISION` is the commit in the `.cargo_vcs_info.json` of
     /// the hallpass crate this workspace resolves, so a hallpass upgrade
     /// cannot leave teapot refusing every playpen built from the same crate.
+    /// `build.rs` read that file when the crate was built (bn-2zcr); the test
+    /// runs no cargo, so it also passes from a nextest archive.
     #[test]
     fn hallpass_revision_is_the_built_crates_commit() {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let out = std::process::Command::new(cargo)
-            .args(["metadata", "--format-version", "1", "--locked", "--offline"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .expect("cargo metadata");
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let meta: Value = serde_json::from_slice(&out.stdout).expect("metadata JSON");
-        let manifest = meta["packages"]
-            .as_array()
-            .expect("packages")
-            .iter()
-            .find(|p| p["name"] == "hallpass")
-            .and_then(|p| p["manifest_path"].as_str())
-            .expect("hallpass in the resolved graph");
-        let info = std::path::Path::new(manifest).with_file_name(".cargo_vcs_info.json");
-        let info: Value = serde_json::from_str(&std::fs::read_to_string(&info).expect("vcs info"))
-            .expect("vcs info JSON");
-        assert_eq!(info["git"]["sha1"], HALLPASS_REVISION);
+        let built = env!("TEAPOT_BUILT_HALLPASS_REVISION");
+        assert!(!built.is_empty(), "build.rs could not read the revision");
+        assert_eq!(built, HALLPASS_REVISION);
     }
 
     fn found() -> ReceiptReply {

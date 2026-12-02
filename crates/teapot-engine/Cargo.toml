@@ -58,6 +58,9 @@ x509-parser.workspace = true
 # teapot-lab depends on this crate, so this is a dev-dependency cycle. Cargo
 # allows it, but only integration tests (tests/) see one copy of the engine;
 # lab-runtime tests therefore live in tests/lab/, never in #[cfg(test)] modules.
+[build-dependencies]
+serde_json.workspace = true
+
 [dev-dependencies]
 # Enable the manual watchdog clock in this crate's integration tests only.
 teapot-engine = { path = ".", features = ["test-watchdog", "test-hooks"] }
