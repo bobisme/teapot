@@ -302,18 +302,26 @@ fn not_attempted_backend(
     }
 }
 
-/// What the recorded wire facts prove. A response head proves emission; an
-/// exact positive physical count does too. An exact zero proves no emission.
-/// A rebuilt/alternate request with an unknown physical count remains
-/// ambiguous, especially for a pre-response failure.
-const fn request_sent(hop: &Hop) -> Option<bool> {
-    if hop.status.is_some() || (hop.sent_bytes_known && hop.sent_bytes > 0) {
+/// What the recorded wire facts prove, from the physical count alone: `true`
+/// only when request bytes are known written, `false` only when a known count
+/// is zero, `None` when emission is possible but the count is unknown. A
+/// complete answer also proves emission.
+const fn sent_evidence(sent_bytes: u64, sent_bytes_known: bool, answered: bool) -> Option<bool> {
+    if answered {
         Some(true)
-    } else if hop.sent_bytes_known {
-        Some(false)
-    } else {
+    } else if !sent_bytes_known {
         None
+    } else {
+        Some(sent_bytes > 0)
     }
+}
+
+const fn request_sent(hop: &Hop) -> Option<bool> {
+    sent_evidence(
+        hop.sent_bytes,
+        hop.sent_bytes_known,
+        hop.status.is_some() && hop.outcome.is_complete(),
+    )
 }
 
 fn target_check(report: DoctorTargetReport) -> DoctorCheck {
@@ -527,6 +535,15 @@ mod tests {
 
     fn url(text: &str) -> Url {
         checked_url(text).expect("valid URL")
+    }
+
+    #[test]
+    fn request_sent_is_true_only_for_known_written_bytes() {
+        assert_eq!(sent_evidence(83, true, false), Some(true));
+        assert_eq!(sent_evidence(0, true, false), Some(false));
+        assert_eq!(sent_evidence(0, false, false), None);
+        assert_eq!(sent_evidence(40, false, false), None);
+        assert_eq!(sent_evidence(0, false, true), Some(true));
     }
 
     #[test]

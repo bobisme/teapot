@@ -575,7 +575,7 @@ fn second_backend_timeout_keeps_native_evidence_and_retry_warning() {
 
 #[cfg(feature = "impersonate")]
 #[test]
-fn first_backend_pre_head_failure_keeps_ambiguous_and_not_attempted_rows() {
+fn first_backend_pre_head_failure_keeps_written_and_not_attempted_rows() {
     let world = World::new();
     world.config(
         "[proxy]\nport = 0\nupstream-response-timeout-secs = 1\n[hosts]\n\"localhost\" = \"127.0.0.1\"\n",
@@ -598,7 +598,7 @@ fn first_backend_pre_head_failure_keeps_ambiguous_and_not_attempted_rows() {
     let rows = row["target"]["backends"].as_array().expect("backend rows");
     assert_eq!(rows.len(), 2, "{row:#}");
     let native = backend(row, "native");
-    assert!(native["request_sent"].is_null(), "{native:#}");
+    assert_eq!(native["request_sent"], true, "{native:#}");
     assert!(
         native["error"]
             .as_str()
@@ -611,7 +611,7 @@ fn first_backend_pre_head_failure_keeps_ambiguous_and_not_attempted_rows() {
             .as_str()
             .is_some_and(|error| error.contains("not attempted"))
     );
-    assert_eq!(row["target"]["requests"], 0);
+    assert_eq!(row["target"]["requests"], 1);
     assert_eq!(testbed.recorder().request_count(), 1);
     world.stop_engine();
 }
