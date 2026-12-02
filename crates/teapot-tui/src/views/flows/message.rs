@@ -45,7 +45,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use teapot_api::commands::flows::{
-    BodyInfo, FlowDetail, RequestRepresentation, ResponseRepresentation,
+    BodyInfo, FlowDetail, HeaderJwt, RequestRepresentation, ResponseRepresentation,
 };
 use teapot_api::registry::CommandError;
 use teapot_core::flow::FlowProtocol;
@@ -152,6 +152,9 @@ pub struct Message {
     pub body: Body,
     /// Notes about this form (`same as received`).
     pub notes: Vec<Pieces>,
+    /// JWTs found in the head's headers and cookies, decoded and marked
+    /// unverified (bn-drg4). Shown under the head.
+    pub tokens: Vec<Pieces>,
 }
 
 impl Message {
@@ -163,6 +166,7 @@ impl Message {
             ),
             body: body::render(text, info),
             notes: Vec::new(),
+            tokens: Vec::new(),
         }
     }
 
@@ -174,6 +178,7 @@ impl Message {
         let plain = |l: &Pieces| (body::escape_line(l), None);
         out.extend(self.notes.iter().map(plain));
         out.extend(self.head.iter().map(plain));
+        out.extend(self.tokens.iter().map(plain));
         out.push((Vec::new(), None));
         out.extend(self.body.notes.iter().map(plain));
         match &self.body.content {
@@ -255,11 +260,12 @@ impl Prepared {
 #[must_use]
 pub fn prepare(detail: FlowDetail) -> Prepared {
     let d = &detail;
-    let request = Message::new(
+    let mut request = Message::new(
         d.request_head.as_deref(),
         d.request_body.as_deref(),
         d.request_body_info.as_ref(),
     );
+    request.tokens = jwt_lines(&d.jwts, "request");
     let request_sent = sent(
         &request,
         d.request_sent_head.as_deref(),
@@ -287,6 +293,7 @@ pub fn prepare(detail: FlowDetail) -> Prepared {
             )]),
         }
     }
+    response.tokens = jwt_lines(&d.jwts, "response");
     let response_sent = sent(
         &response,
         d.response_sent_head.as_deref(),
@@ -300,6 +307,44 @@ pub fn prepare(detail: FlowDetail) -> Prepared {
         response,
         response_sent,
     }
+}
+
+/// bn-drg4: the lines that show the JWTs `flows show` decoded from one
+/// side's headers. Each says it is not verified, shows the header and the
+/// claims and when the token expires; the signature is never shown.
+fn jwt_lines(jwts: &[HeaderJwt], side: &str) -> Vec<Pieces> {
+    let mut out = Vec::new();
+    for jwt in jwts.iter().filter(|j| j.at.starts_with(side)) {
+        out.push(vec![
+            Piece::new("jwt · ", Class::Key),
+            Piece::new(jwt.at.clone(), Class::Plain),
+            Piece::new(
+                " · decoded, NOT verified: any party can write these claims",
+                Class::Error,
+            ),
+        ]);
+        let field = |name: &str, value: String, class: Class| {
+            vec![
+                Piece::new(format!("  {name:<10}"), Class::Muted),
+                Piece::new(value, class),
+            ]
+        };
+        out.push(field("header", jwt.header.to_string(), Class::Plain));
+        out.push(field("claims", jwt.claims.to_string(), Class::Plain));
+        if let Some(at) = &jwt.summary.expires_at {
+            let (state, class) = match jwt.expired_when_sent {
+                Some(true) => (" · expired when sent", Class::Error),
+                _ => ("", Class::Plain),
+            };
+            out.push(field("expires", format!("{at}{state}"), class));
+        }
+        out.push(field(
+            "signature",
+            format!("{} bytes, not checked", jwt.summary.signature_bytes),
+            Class::Muted,
+        ));
+    }
+    out
 }
 
 /// The sent form: what differs from `received`, the rest taken from it with
@@ -329,7 +374,12 @@ fn sent(
             .insert(0, vec![Piece::new("body: as received", Class::Muted)]);
         body
     };
-    Some(Message { head, body, notes })
+    Some(Message {
+        head,
+        body,
+        notes,
+        tokens: Vec::new(),
+    })
 }
 
 /// Runs `flows show` for `id` (bodies up to [`FETCH_BODY`]) and reads the

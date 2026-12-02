@@ -238,7 +238,7 @@ fn check(expr: &Expr, source: &str, needs_body: &mut bool) -> Result<(), RuleErr
             Term::Text(_) => Err(refuse(
                 "a bare word searches the URL and the request too; write `res.body:\"...\"`",
             )),
-            Term::Str(_) | Term::Method(_) | Term::Port(_) | Term::Shape(_) => {
+            Term::Str(_) | Term::Method(_) | Term::Port(_) | Term::Shape(_) | Term::Graphql(_) => {
                 Err(refuse("it is about the request; a rule reads the response"))
             }
             Term::Size(_) => Err(refuse(

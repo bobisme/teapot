@@ -620,3 +620,59 @@ fn a_missing_response_representation_is_unknown_not_physical() {
     );
     assert!(!text.contains("physical upstream"), "{text}");
 }
+
+/// `{"alg":"HS256","typ":"JWT"}.{"sub":"42","exp":1700000000}.<"signature">`
+const TOKEN: &str =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsImV4cCI6MTcwMDAwMDAwMH0.c2lnbmF0dXJl";
+
+/// bn-drg4: a JWT in an Authorization header or a cookie is decoded under
+/// the head, marked unverified, with its expiry; the signature is a size.
+#[test]
+fn a_jwt_in_a_header_or_cookie_is_decoded_and_marked_unverified() {
+    let client = FakeClient::new();
+    let mut d = detail(7, "json", "application/json", "{}");
+    d["request_head"] = json!(format!(
+        "GET /v1/orders/7 HTTP/1.1\nHost: api.example.com\nAuthorization: Bearer {TOKEN}\nCookie: session={TOKEN}"
+    ));
+    let one = |at: &str| {
+        json!({
+            "at": at,
+            "header": {"alg": "HS256", "typ": "JWT"},
+            "claims": {"sub": "42", "exp": 1_700_000_000},
+            "summary": {
+                "alg": "HS256", "typ": "JWT", "exp": 1_700_000_000,
+                "expires_at": "2023-11-14T22:13:20Z", "issued_at": null,
+                "not_before": null, "signature_bytes": 9, "verified": false,
+            },
+            "expired_when_sent": true,
+            "note": "decoded only; the signature was not checked, so no claim is trusted",
+        })
+    };
+    d["jwts"] = json!([
+        one("request header authorization"),
+        one("request cookie session")
+    ]);
+    client.reply(Ok(reply(d)));
+    let (mut sim, _feed) = app_with_rows(&client, vec![row(7, "/v1/orders/7")]);
+    assert_eq!(sim.model().message().tab(), Tab::Request);
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert_snapshot("message_jwt", &screen);
+    let text = screen.text();
+    assert!(
+        text.contains("jwt · request header authorization · decoded, NOT verified"),
+        "{text}"
+    );
+    assert!(text.contains("jwt · request cookie session"), "{text}");
+    assert!(text.contains(r#"{"alg":"HS256","typ":"JWT"}"#), "{text}");
+    assert!(
+        text.contains("2023-11-14T22:13:20Z · expired when sent"),
+        "{text}"
+    );
+    assert!(text.contains("9 bytes, not checked"), "{text}");
+    // The signature segment shows only where the head holds it (twice, as
+    // wrapped rows of the two raw headers), never in the decoded lines.
+    assert_eq!(text.matches("c2lnbmF0dXJl").count(), 2, "{text}");
+    // The Response tab carries none of it.
+    sim.key(Key::new(KeyCode::Tab));
+    assert!(!sim.screen(LARGE.0, LARGE.1).contains("NOT verified"));
+}

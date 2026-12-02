@@ -1,0 +1,48 @@
+ teapot  proxy ?  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+     # Method  Proto Host                 Path                        St    Size Type      Time│ Request   Response   Timing   Notes
+     7 GET           api.example.com      /v1/orders/7               200   1.2kb json      83ms│#7 GET https://api.example.com/v1/orders/7 → 200 OK · 83 ms
+                                                                                               │GET /v1/orders/7 HTTP/1.1
+                                                                                               │Host: api.example.com
+                                                                                               │Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzd
+                                                                                               │WIiOiI0MiIsImV4cCI6MTcwMDAwMDAwMH0.c2lnbmF0dXJl
+                                                                                               │Cookie: session=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI
+                                                                                               │0MiIsImV4cCI6MTcwMDAwMDAwMH0.c2lnbmF0dXJl
+                                                                                               │jwt · request header authorization · decoded, NOT verified: any
+                                                                                               │party can write these claims
+                                                                                               │  header    {"alg":"HS256","typ":"JWT"}
+                                                                                               │  claims    {"exp":1700000000,"sub":"42"}
+                                                                                               │  expires   2023-11-14T22:13:20Z · expired when sent
+                                                                                               │  signature 9 bytes, not checked
+                                                                                               │jwt · request cookie session · decoded, NOT verified: any party
+                                                                                               │can write these claims
+                                                                                               │  header    {"alg":"HS256","typ":"JWT"}
+                                                                                               │  claims    {"exp":1700000000,"sub":"42"}
+                                                                                               │  expires   2023-11-14T22:13:20Z · expired when sent
+                                                                                               │  signature 9 bytes, not checked
+                                                                                               │
+                                                                                               │body: empty · 0 bytes
+                                                                                               │no body captured (a GET request has no body)
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+
+
+ q quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort  O reverse

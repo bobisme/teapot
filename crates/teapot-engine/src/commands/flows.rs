@@ -64,10 +64,11 @@ use std::time::Duration;
 use asupersync::Cx;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use teapot_api::commands::decode::JwtSummary;
 use teapot_api::commands::flows::{
     BodyInfo, DEFAULT_EXPORT_LIMIT, DEFAULT_LIST_LIMIT, DEFAULT_MAX_BODY, ExportFormat, ExportPart,
     ExportResult, FlowCount, FlowDetail, FlowRow, FlowsExport, FlowsExportArgs, FlowsList,
-    FlowsListArgs, FlowsListed, FlowsShow, FlowsShowArgs, FlowsTail, FlowsTailArgs,
+    FlowsListArgs, FlowsListed, FlowsShow, FlowsShowArgs, FlowsTail, FlowsTailArgs, HeaderJwt,
     MAX_CHANGE_BATCH, MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_SHOW_BODY, Order, Part,
     RequestRepresentation, ResponseRepresentation, SortBy, TailEnd, TailGap, TailIntercept,
     TailItem, TailLead,
@@ -75,6 +76,7 @@ use teapot_api::commands::flows::{
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Handler, Items, Reply, StreamHandler, reason,
 };
+use teapot_core::codec_text;
 use teapot_core::decode::{Coding, Status};
 use teapot_core::filter::eval::{
     BodySide, BodyText, FlowContext, Matcher, Scratch, inline_body_text,
@@ -127,6 +129,7 @@ const ROW_FIELDS: &[&str] = &[
     "method",
     "host",
     "path",
+    "graphql",
     "status",
     "size",
     "type",
@@ -360,6 +363,8 @@ fn row(s: &Summary, in_scope: Option<bool>) -> FlowRow {
         method: s.method.clone(),
         host: s.host.clone(),
         path: s.path.clone(),
+        // bn-drg4: set by `mark_graphql`, which reads the request bodies.
+        graphql: None,
         status: s.status,
         size: s.res_size.map(human_size),
         kind: s.content_type.as_deref().map(short_type),
@@ -383,6 +388,42 @@ fn row(s: &Summary, in_scope: Option<bool>) -> FlowRow {
         noise: s.noise,
         // bn-2nmj: set by `mark_leads`, which reads the leads for the page.
         has_lead: false,
+    }
+}
+
+/// Largest request body read to find a GraphQL operation for the list.
+const GRAPHQL_PEEK: usize = 64 * 1024;
+
+/// bn-drg4: sets `graphql` on `rows`, the flows of one page: the operation
+/// of a request body that sniffs as GraphQL. Only a flow with a request body
+/// of at most [`GRAPHQL_PEEK`] bytes (and whose method can carry one) is
+/// read, so a page of GETs costs nothing. A body that cannot be read leaves
+/// the field empty: the list never fails for it.
+fn mark_graphql(reader: &FlowReader, rows: &mut [FlowRow]) {
+    for row in rows {
+        let sized = row
+            .request_length
+            .is_some_and(|n| n > 0 && n <= GRAPHQL_PEEK as u64);
+        let method = row
+            .method
+            .as_deref()
+            .is_some_and(|m| !matches!(m, "GET" | "HEAD" | "OPTIONS" | "TRACE" | "CONNECT"));
+        if !sized || !method {
+            continue;
+        }
+        let read = reader.read_body(
+            FlowId(row.id),
+            MessageKind::Request,
+            BodyRead {
+                decode: true,
+                max_bytes: GRAPHQL_PEEK,
+            },
+        );
+        if let Ok(Some(body)) = read {
+            row.graphql = teapot_core::sniff::sniff(None, &body.bytes)
+                .kind
+                .graphql_label();
+        }
     }
 }
 
@@ -506,6 +547,7 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
         rows.push(row(s, marked));
     }
     mark_leads(&reader, &mut rows)?;
+    mark_graphql(&reader, &mut rows);
     let first = rows.first().map(|r| r.id);
     let noise = noise_advice(args, &rows);
     let mut reply = Reply::new(FlowsListed::Rows(rows));
@@ -581,6 +623,7 @@ fn list_ids(
         .map(|(summary, marked)| row(&summary, marked))
         .collect();
     mark_leads(&reader, &mut rows)?;
+    mark_graphql(&reader, &mut rows);
     Ok(Reply::new(FlowsListed::Rows(rows)))
 }
 
@@ -1284,7 +1327,75 @@ fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
         response_sent_body_base64: None,
         response_sent_body_info: None,
         login: None,
+        jwts: Vec::new(),
     }
+}
+
+/// bn-drg4: the JWTs in the request and response headers of `flow`, decoded
+/// from the stored heads, with one `jwt` advice line each for the text form.
+fn header_jwts(
+    flow: &Flow,
+    want_request: bool,
+    want_response: bool,
+    advice: &mut Vec<Advice>,
+) -> Vec<HeaderJwt> {
+    let started = flow.request.timing.start.unix_timestamp();
+    let mut found = Vec::new();
+    if want_request {
+        found.extend(codec_text::jwt::find_in_headers(
+            &flow.request.headers,
+            "request",
+        ));
+    }
+    if want_response && let Some(response) = &flow.response {
+        found.extend(codec_text::jwt::find_in_headers(
+            &response.headers,
+            "response",
+        ));
+    }
+    let mut out = Vec::with_capacity(found.len());
+    for f in found {
+        let t = &f.token;
+        let expired = t.exp().map(|exp| exp < started);
+        let summary = JwtSummary {
+            alg: t.alg().map(str::to_owned),
+            typ: t.typ().map(str::to_owned),
+            exp: t.exp(),
+            expires_at: t.time("exp"),
+            issued_at: t.time("iat"),
+            not_before: t.time("nbf"),
+            signature_bytes: t.signature_len,
+            verified: false,
+        };
+        let compact = |m: &serde_json::Map<String, serde_json::Value>| {
+            serde_json::to_string(m).unwrap_or_default()
+        };
+        let expiry = match (&summary.expires_at, expired) {
+            (Some(at), Some(true)) => format!("; expires {at} (expired when sent)"),
+            (Some(at), _) => format!("; expires {at}"),
+            _ => String::new(),
+        };
+        advice.push(Advice::new(
+            AdviceLevel::Info,
+            "jwt",
+            format!(
+                "{}: JWT, decoded and not verified (signature {} bytes, not checked); header {}; claims {}{expiry}",
+                f.at,
+                t.signature_len,
+                compact(&t.header),
+                compact(&t.payload),
+            ),
+        ));
+        out.push(HeaderJwt {
+            at: f.at,
+            header: serde_json::Value::Object(t.header.clone()),
+            claims: serde_json::Value::Object(t.payload.clone()),
+            summary,
+            expired_when_sent: expired,
+            note: "decoded only; the signature was not checked, so no claim is trusted".to_owned(),
+        });
+    }
+    out
 }
 
 /// The warning for a head shown in part.
@@ -1571,6 +1682,9 @@ fn show(
         detail.request_body_base64 = v.base64;
         detail.request_body_info = Some(v.info);
         advice.extend(v.advice);
+    }
+    if heads {
+        detail.jwts = header_jwts(&flow, want_request, want_response, &mut advice);
     }
     // bn-2un: what went upstream (or back to the client), where it differs.
     head_cut |= sent_forms(&reader, &flow, id, args, &mut detail, &mut advice)?;
@@ -2147,6 +2261,7 @@ impl<'a> Tail<'a> {
         };
         let mut rows = [row(&s, marked)];
         mark_leads(&self.reader, &mut rows)?;
+        mark_graphql(&self.reader, &mut rows);
         let [row] = rows;
         Ok(Some(row))
     }

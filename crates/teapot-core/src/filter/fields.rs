@@ -62,6 +62,8 @@ pub enum FieldKind {
     In,
     /// `shape:` (bn-ybs6): the endpoint shape key of the request.
     Shape,
+    /// `graphql:` (bn-drg4): the GraphQL operation of the request body.
+    Graphql,
 }
 
 /// How a text field compares a pattern with the flow's value.
@@ -373,6 +375,13 @@ pub static FIELDS: &[FieldInfo] = &[
         "admin",
     ),
     field("in", FieldKind::In, "membership; only in:scope", "scope"),
+    // bn-drg4: the GraphQL operation, as the flow list shows it.
+    field(
+        "graphql",
+        FieldKind::Graphql,
+        "the request is GraphQL and its operation (`mutation Login`, `query`) contains text or matches a glob; graphql:* is any GraphQL request",
+        "Login",
+    ),
     // bn-ybs6: the shape key of `sitemap show`.
     field(
         "shape",

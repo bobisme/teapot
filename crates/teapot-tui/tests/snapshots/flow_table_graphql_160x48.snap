@@ -1,0 +1,48 @@
+     # Method  Proto Host                 Path                        St    Size Type      Time│ Request   Response   Timing   Notes
+     1 POST          example.com          /graphql  mutation Login   200   1.2kb json      83ms│#4 POST https://example.com/graphql → 200 · 83 ms
+     2 POST          example.com          /graphql  query Feed       200   1.2kb json      83ms│Not loaded: no engine is connected
+     3 GET           example.com          /v1/orders                 200   1.2kb json      83ms│
+     4 POST          example.com          /graphql  query A�[2Jb     200   1.2kb json      83ms│
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │

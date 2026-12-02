@@ -1,0 +1,10 @@
+---
+source: crates/teapot/tests/cli/flows.rs
+expression: stdout(&out)
+---
+id  method  host             path        graphql         status  size  type  time  refused
+4   GET     api.example.com  /plain      -               200     3     text  83ms  -
+3   POST    api.example.com  /v1/orders  -               200     3     json  83ms  -
+2   POST    api.example.com  /graphql    query Feed      200     3     json  83ms  -
+1   POST    api.example.com  /graphql    mutation Login  200     3     json  83ms  -
+Next: teapot flows show 4

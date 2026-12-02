@@ -130,7 +130,7 @@ pub fn script_result(env: &Envelope, style: &Style) -> String {
 pub fn item(value: &Value, style: &Style) -> String {
     let mut line = match value {
         Value::Object(map) => {
-            let columns = columns(std::slice::from_ref(value), style);
+            let columns = columns(std::slice::from_ref(value), style, false);
             columns
                 .iter()
                 .map(|c| cell(map.get(c.as_str()).unwrap_or(&Value::Null), style))
@@ -151,7 +151,7 @@ pub fn item_header(value: &Value, style: &Style) -> Option<String> {
     if !style.header || !value.is_object() {
         return None;
     }
-    let names: Vec<String> = columns(std::slice::from_ref(value), style)
+    let names: Vec<String> = columns(std::slice::from_ref(value), style, false)
         .iter()
         .map(|c| text(c, style).into_owned())
         .collect();
@@ -239,13 +239,37 @@ fn nested(value: &Value, style: &Style) -> String {
 /// The columns of a table: `--fields` (or the command's default columns) if
 /// any row has one of them, otherwise `id` and then every other key in name
 /// order.
-fn columns(rows: &[Value], style: &Style) -> Vec<String> {
+///
+/// A default column spelled with a trailing `?` (`graphql?`) is shown only in
+/// a table (`optional`), and only when some row has a value for it, so a page
+/// with none keeps its columns. A stream of rows, which cannot know what later
+/// rows hold, leaves it out; `--fields` names it plainly.
+fn columns(rows: &[Value], style: &Style, optional: bool) -> Vec<String> {
     let has = |key: &String| {
         rows.iter()
             .any(|r| r.as_object().is_some_and(|m| m.contains_key(key)))
     };
-    if !style.fields.is_empty() && style.fields.iter().any(has) {
-        return style.fields.clone();
+    let has_value = |key: &str| {
+        rows.iter().any(|r| {
+            r.as_object()
+                .and_then(|m| m.get(key))
+                .is_some_and(|v| !v.is_null())
+        })
+    };
+    if !style.fields.is_empty() {
+        let fields: Vec<String> = style
+            .fields
+            .iter()
+            .filter_map(|f| {
+                f.strip_suffix('?').map_or_else(
+                    || Some(f.clone()),
+                    |name| (optional && has_value(name)).then(|| name.to_owned()),
+                )
+            })
+            .collect();
+        if fields.iter().any(has) {
+            return fields;
+        }
     }
     let mut keys: Vec<String> = Vec::new();
     for row in rows {
@@ -277,7 +301,7 @@ fn table(out: &mut String, items: &[Value], style: &Style) {
     if items.is_empty() {
         return;
     }
-    let columns = columns(items, style);
+    let columns = columns(items, style, true);
     let mut rows: Vec<Vec<Cow<'_, str>>> = Vec::with_capacity(items.len() + 1);
     // bn-20av: the header row, the column names as `--fields` takes them.
     let header = style.header && !columns.is_empty();
@@ -485,7 +509,7 @@ fn flatten<'a>(
 /// indented by two spaces, escaped in block mode, so data cannot start a
 /// line of its own.
 fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
-    let keys: Vec<String> = columns(&[Value::Object(map.clone())], style)
+    let keys: Vec<String> = columns(&[Value::Object(map.clone())], style, false)
         .into_iter()
         .filter(|k| map.contains_key(k))
         .collect();

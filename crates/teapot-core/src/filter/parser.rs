@@ -538,6 +538,7 @@ fn word_term(info: &'static FieldInfo, text: String, span: Span) -> Result<Term,
             pick(info, &text, &[(fields::IN_SCOPE, ())], span)?;
             Term::InScope
         }
+        FieldKind::Graphql => Term::Graphql(Pattern::new(text)),
         FieldKind::Shape => {
             if !fields::is_shape_key(&text) {
                 return Err(invalid(

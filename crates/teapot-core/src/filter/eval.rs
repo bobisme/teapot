@@ -469,6 +469,8 @@ enum Leaf {
     InScope,
     /// bn-ybs6: the request's endpoint shape key.
     Shape(Box<str>),
+    /// bn-drg4: the request's GraphQL operation label.
+    Graphql(StrCheck),
 }
 
 /// bn-2476: the terms that read nothing but the request (line and
@@ -528,7 +530,7 @@ fn cost(node: &Node) -> u8 {
         Node::And(items) | Node::Or(items) => items.iter().map(cost).max().unwrap_or(0),
         Node::Not(inner) => cost(inner),
         Node::Leaf(leaf) => match leaf {
-            Leaf::Text(_) | Leaf::Body { .. } | Leaf::Shape(_) => 3,
+            Leaf::Text(_) | Leaf::Body { .. } | Leaf::Shape(_) | Leaf::Graphql(_) => 3,
             Leaf::Head(HeadLeaf::Str(..) | HeadLeaf::Header { .. })
             | Leaf::Tag(_)
             | Leaf::Session(_) => 2,
@@ -585,6 +587,13 @@ fn lower_term(term: &Term) -> Leaf {
         Term::Session(pattern) => Leaf::Session(lower_pattern(pattern, NAME_RULES)),
         Term::InScope => Leaf::InScope,
         Term::Shape(key) => Leaf::Shape(key.as_str().into()),
+        Term::Graphql(pattern) => Leaf::Graphql(lower_pattern(
+            pattern,
+            TextRules {
+                matching: TextMatch::Contains,
+                ignore_case: true,
+            },
+        )),
     }
 }
 
@@ -924,7 +933,22 @@ fn eval_leaf<C: FlowContext + ?Sized>(leaf: &Leaf, view: &mut View<'_, C>) -> bo
             .is_some_and(|name| check_str(check, name)),
         Leaf::InScope => view.ctx.in_scope(flow),
         Leaf::Shape(key) => request_shape_key(view).is_some_and(|k| k == **key),
+        Leaf::Graphql(check) => request_graphql_label(view).is_some_and(|l| check_str(check, &l)),
     }
+}
+
+/// bn-drg4: the GraphQL label of the flow's request body (`mutation Login`),
+/// as the flow list shows it. A body that is not text, or not GraphQL, has
+/// none.
+fn request_graphql_label<C: FlowContext + ?Sized>(view: &View<'_, C>) -> Option<String> {
+    let text = view.body_text(BodySide::Request);
+    let BodyText::Text(text) = &text else {
+        return None;
+    };
+    // No declared type: the list reads the same, from the bytes alone.
+    crate::sniff::sniff(None, text.as_bytes())
+        .kind
+        .graphql_label()
 }
 
 /// bn-ybs6: the shape key of the flow's request, as the site map follower

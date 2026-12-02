@@ -122,6 +122,10 @@ pub enum Term {
     /// `shape:s1-<32 hex>` (bn-ybs6): the flow's request has this endpoint
     /// shape key (`crate::shape`). The key is stored as written (lower case).
     Shape(String),
+    /// `graphql:Login` (bn-drg4): the request body is GraphQL and its
+    /// operation label (`mutation Login`) contains the text or matches the
+    /// glob, without case.
+    Graphql(Pattern),
 }
 
 /// Which side of an exchange a term looks at.

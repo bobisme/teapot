@@ -368,6 +368,13 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "jwts": {
+            "description": "JWTs found in the headers shown (`Authorization: Bearer`, `Cookie`,\n`Set-Cookie`, or a header that is one token), decoded for reading.\nNever verified: any party can write any claim. Only what\nthe stored head already holds is decoded; the signature is not shown,\nonly its size. Absent when headers were not asked for or none holds a\ntoken.",
+            "items": {
+              "$ref": "#/$defs/HeaderJwt"
+            },
+            "type": "array"
+          },
           "login": {
             "description": "When the flow looks like a login (a password-like field, or\na credential field whose response sets a session cookie or returns a\ntoken), the command that shows what capturing it as a session would\nstore. By flow ID only; no value.",
             "type": [
@@ -660,6 +667,107 @@ expression: pretty(schema)
           "HTTP/2"
         ],
         "type": "string"
+      },
+      "HeaderJwt": {
+        "description": "A JWT found in a header or cookie of a flow, decoded and not verified.",
+        "properties": {
+          "at": {
+            "description": "Where it was: `request header authorization`,\n`request cookie session`, `response set-cookie sid`.",
+            "type": "string"
+          },
+          "claims": {
+            "description": "The token's claims (a JSON object). Unverified."
+          },
+          "expired_when_sent": {
+            "description": "True when `exp` was past at the time the request started, false when\nnot, null without an `exp`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "header": {
+            "description": "The token's header (a JSON object)."
+          },
+          "note": {
+            "description": "Always says the token is decoded, not verified.",
+            "type": "string"
+          },
+          "summary": {
+            "$ref": "#/$defs/JwtSummary",
+            "description": "`alg`, `typ`, expiry and the signature's size."
+          }
+        },
+        "required": [
+          "at",
+          "header",
+          "claims",
+          "summary",
+          "note"
+        ],
+        "type": "object"
+      },
+      "JwtSummary": {
+        "description": "The unverified claims of a decoded token.",
+        "properties": {
+          "alg": {
+            "description": "The `alg` header, if any. Nothing was verified: any party can write it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exp": {
+            "description": "The `exp` claim, seconds since the epoch.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "`exp` as a UTC date and time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issued_at": {
+            "description": "The `iat` claim as a UTC date and time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "not_before": {
+            "description": "The `nbf` claim as a UTC date and time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signature_bytes": {
+            "description": "Size of the signature in bytes (0: none).",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "typ": {
+            "description": "The `typ` header, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verified": {
+            "description": "Always false: this command never checks a signature.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "signature_bytes",
+          "verified"
+        ],
+        "type": "object"
       },
       "RequestRepresentation": {
         "description": "What relationship a displayed request has to bytes on an HTTP connection.\n\nAlternate transports may rebuild a checked request with a private HTTP\nstack. In that case teapot retains the useful logical form but cannot\nclaim that its spelling, header order, or framing is what the peer saw.",

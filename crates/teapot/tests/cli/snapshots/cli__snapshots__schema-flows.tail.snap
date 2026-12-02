@@ -202,6 +202,14 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "graphql": {
+            "default": null,
+            "description": "The GraphQL operation of the request body, when it is a GraphQL\nrequest: the type and name (`mutation Login`), the type alone for an\nunnamed operation (`query`), the name alone for a persisted query.\nNull for every other flow, and for a request with no stored body to\nread (a flow still being sent, a body over 64 KiB). Read from the\nstored bytes, never from the response. Filter with `graphql:`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "has_lead": {
             "default": false,
             "description": "True when an open lead was raised on this flow (a dismissed or\npromoted lead does not count), as of the read that made the row. The\ntext columns do not show it; the TUI draws the lead marker from it.\nSee `teapot leads list`.",

@@ -433,3 +433,40 @@ fn one_divider_separates_the_table_and_the_pane_with_and_without_a_scrollbar() {
         }
     }
 }
+
+/// bn-drg4: a GraphQL request says its operation after the path, so the
+/// calls of an app with one `/graphql` path can be told apart. Other rows
+/// are unchanged.
+#[test]
+fn a_graphql_row_shows_its_operation_after_the_path() {
+    let (mut sim, feed) = sim(100);
+    let graphql = |id: u64, op: &str| {
+        with(id, |v| {
+            v["method"] = "POST".into();
+            v["path"] = "/graphql".into();
+            v["graphql"] = op.into();
+        })
+    };
+    arrive(
+        &mut sim,
+        &feed,
+        vec![
+            graphql(1, "mutation Login"),
+            graphql(2, "query Feed"),
+            with(3, |v| v["path"] = "/v1/orders".into()),
+            // Control characters in an operation never reach the screen.
+            graphql(4, "query A\u{1b}[2Jb"),
+        ],
+    );
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert_snapshot("flow_table_graphql_160x48", &screen);
+    let text = screen.text();
+    assert!(text.contains("/graphql  mutation Login"), "{text}");
+    assert!(text.contains("/graphql  query Feed"), "{text}");
+    let (_, y) = screen.find("/v1/orders").expect("the plain row");
+    assert!(!screen.row(y).contains("query"), "no suffix off GraphQL");
+    assert!(!text.contains('\u{1b}'), "{text}");
+    // At 80 columns the row still draws and the path leads.
+    let small = sim.screen(SMALL.0, SMALL.1);
+    assert!(small.contains("/graphql"), "{}", small.text());
+}

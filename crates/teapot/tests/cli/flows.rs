@@ -151,6 +151,10 @@ fn put(tx: &Sender, flow: &Flow) {
             &flow.request,
         ))),
     );
+    if let Some(body) = flow.request.body.as_ref() {
+        let end = BodyEnd::from_body(id, MessageKind::Request, body, None, None).expect("body");
+        send(tx, Record::Body(Box::new(end)));
+    }
     if let Some(sent) = flow.request_sent.as_ref() {
         send(
             tx,
@@ -1095,4 +1099,183 @@ fn a_rule_refused_flow_is_in_state_error() {
     assert_eq!(rows.len(), 1, "{v}");
     assert_eq!(rows[0]["id"], 2, "{v}");
     assert_eq!(rows[0]["refused"], "out-of-scope", "{v}");
+}
+
+// ---- bn-drg4: GraphQL operations and header JWTs -------------------------------
+
+/// `{"alg":"HS256","typ":"JWT"}.{"sub":"42","exp":1700000000}.<"signature">`:
+/// expired long before `T0`.
+const TOKEN: &str =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsImV4cCI6MTcwMDAwMDAwMH0.c2lnbmF0dXJl";
+/// The token's signature segment, which no view may print as a result.
+const SIGNATURE: &str = "c2lnbmF0dXJl";
+
+fn post(path: &str, body: &[u8], extra: &[(&str, String)]) -> Flow {
+    let mut f = flow(Spec {
+        method: b"POST",
+        content_type: b"application/json",
+        ..spec(path)
+    });
+    f.request.body = Some(Body::complete_bytes(body.to_vec()));
+    f.request
+        .headers
+        .push(b"content-type".to_vec(), b"application/json".to_vec());
+    for (n, v) in extra {
+        f.request
+            .headers
+            .push(n.as_bytes().to_vec(), v.as_bytes().to_vec());
+    }
+    f
+}
+
+fn graphql_project() -> (tempfile::TempDir, std::path::PathBuf) {
+    store_flows(&[
+        post(
+            "/graphql",
+            br#"{"query":"mutation Login($u: String!) { login(user: $u) { token } }","operationName":"Login"}"#,
+            &[],
+        ),
+        post("/graphql", br#"{"query":"query Feed { feed { id } }"}"#, &[]),
+        post("/v1/orders", br#"{"item":3}"#, &[]),
+        flow(spec("/plain")),
+    ])
+}
+
+#[test]
+fn list_shows_the_graphql_operation_in_its_own_column_and_field() {
+    let (_tmp, root) = graphql_project();
+    let out = run(&root, &["flows", "list"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    insta::assert_snapshot!("list_graphql_text", stdout(&out));
+    // JSON: its own field; null for a flow that is not GraphQL.
+    let v = json(&run(
+        &root,
+        &[
+            "flows", "list", "--json", "--sort", "id", "--order", "oldest",
+        ],
+    ));
+    let ops: Vec<Value> = v["flows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| r["graphql"].clone())
+        .collect();
+    assert_eq!(
+        ops,
+        vec![
+            Value::from("mutation Login"),
+            Value::from("query Feed"),
+            Value::Null,
+            Value::Null
+        ]
+    );
+    // `--fields` can name it.
+    let out = run(&root, &["flows", "list", "--fields", "id,graphql"]);
+    assert!(stdout(&out).contains("mutation Login"), "{}", stdout(&out));
+}
+
+#[test]
+fn list_without_graphql_keeps_the_plan_columns() {
+    let (_tmp, root) = store_flows(&[post("/v1/orders", br#"{"item":3}"#, &[])]);
+    let out = run(&root, &["flows", "list"]);
+    assert!(!stdout(&out).contains("graphql"), "{}", stdout(&out));
+}
+
+#[test]
+fn the_graphql_filter_term_picks_flows_by_operation() {
+    let (_tmp, root) = graphql_project();
+    let ids = |filter: &str| -> Vec<u64> {
+        let v = json(&run(
+            &root,
+            &["flows", "list", filter, "--json", "--order", "oldest"],
+        ));
+        v["flows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| r["id"].as_u64().expect("id"))
+            .collect()
+    };
+    assert_eq!(ids("graphql:Login"), vec![1]);
+    assert_eq!(ids("graphql:feed"), vec![2], "without case");
+    assert_eq!(ids("graphql:mutation"), vec![1]);
+    assert_eq!(ids("graphql:*"), vec![1, 2], "any GraphQL request");
+    assert_eq!(ids("graphql:Nope"), Vec::<u64>::new());
+}
+
+#[test]
+fn show_decodes_header_and_cookie_jwts_and_marks_them_unverified() {
+    let (_tmp, root) = store_flows(&[post(
+        "/graphql",
+        br#"{"query":"query Me { me { id } }"}"#,
+        &[
+            ("authorization", format!("Bearer {TOKEN}")),
+            ("cookie", format!("theme=dark; session={TOKEN}; other=1")),
+        ],
+    )]);
+    let v = json(&run(&root, &["flows", "show", "1", "--json"]));
+    let jwts = v["flow"]["jwts"].as_array().expect("jwts");
+    let at: Vec<&str> = jwts.iter().map(|j| j["at"].as_str().expect("at")).collect();
+    assert_eq!(
+        at,
+        vec!["request header authorization", "request cookie session"]
+    );
+    let first = &jwts[0];
+    assert_eq!(first["header"]["alg"], "HS256");
+    assert_eq!(first["claims"]["sub"], "42");
+    assert_eq!(first["summary"]["verified"], false);
+    assert_eq!(first["summary"]["expires_at"], "2023-11-14T22:13:20Z");
+    assert_eq!(first["expired_when_sent"], true);
+    assert_eq!(first["summary"]["signature_bytes"], 9);
+    assert!(
+        first["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("not checked")),
+        "{first}"
+    );
+    // The signature is measured, never printed, in the decoded view.
+    assert!(!first.to_string().contains(SIGNATURE), "{first}");
+
+    // Text: the advice says so, with the claims and the expiry.
+    let text = stdout(&run(&root, &["flows", "show", "1"]));
+    assert!(
+        text.contains("request header authorization: JWT, decoded and not verified"),
+        "{text}"
+    );
+    assert!(text.contains("request cookie session: JWT"), "{text}");
+    assert!(text.contains(r#""sub":"42""#), "{text}");
+    assert!(
+        text.contains("expires 2023-11-14T22:13:20Z (expired when sent)"),
+        "{text}"
+    );
+    // Only the head the stored bytes already show: a body-only view has none.
+    let v = json(&run(
+        &root,
+        &["flows", "show", "1", "--part", "body", "--json"],
+    ));
+    assert!(v["flow"].get("jwts").is_none(), "{}", v["flow"]);
+}
+
+#[test]
+fn show_decodes_a_jwt_set_by_the_response_and_ignores_look_alikes() {
+    let mut f = flow(spec("/login"));
+    f.response.as_mut().expect("response").headers.push(
+        b"set-cookie".to_vec(),
+        format!("sid={TOKEN}; Path=/; HttpOnly").into_bytes(),
+    );
+    f.request
+        .headers
+        .push(b"authorization".to_vec(), b"Bearer eyJnotatoken".to_vec());
+    f.request
+        .headers
+        .push(b"x-trace".to_vec(), b"eyJhbGciOiJIUzI1NiJ9.e30".to_vec());
+    let (_tmp, root) = store_flows(&[f]);
+    let v = json(&run(&root, &["flows", "show", "1", "--json"]));
+    let at: Vec<&str> = v["flow"]["jwts"]
+        .as_array()
+        .expect("jwts")
+        .iter()
+        .map(|j| j["at"].as_str().expect("at"))
+        .collect();
+    assert_eq!(at, vec!["response set-cookie sid"]);
 }

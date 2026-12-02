@@ -83,6 +83,27 @@ impl Kind {
         !matches!(self, Self::Empty | Self::Image { .. } | Self::Binary)
     }
 
+    /// For a GraphQL request, the label the flow list shows: the operation
+    /// type and name (`mutation Login`), the type alone for an unnamed
+    /// operation, the name alone for a persisted query, and `graphql` when
+    /// neither is known. `None` for every other kind. Both parts are
+    /// printable by construction (see [`Kind::GraphQl`]).
+    #[must_use]
+    pub fn graphql_label(&self) -> Option<String> {
+        let Self::GraphQl {
+            operation_type,
+            operation_name,
+        } = self
+        else {
+            return None;
+        };
+        Some(match (operation_type, operation_name) {
+            (Some(t), Some(n)) => format!("{t} {n}"),
+            (Some(x), None) | (None, Some(x)) => x.clone(),
+            (None, None) => "graphql".to_owned(),
+        })
+    }
+
     /// The kind's name, as in JSON (`json`, `graphql`, ...).
     #[must_use]
     pub const fn name(&self) -> &'static str {

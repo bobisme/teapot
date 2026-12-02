@@ -302,6 +302,17 @@ fn id_label(row: &FlowRow) -> String {
     }
 }
 
+/// bn-drg4: the path, and for a GraphQL request its operation after it
+/// (`/graphql  mutation Login`): every call of such an app has one path. The
+/// cell cuts the operation first when narrow.
+fn path_cell(row: &FlowRow) -> Cow<'_, str> {
+    let path = clean(row.path.as_deref().unwrap_or(""));
+    match row.graphql.as_deref() {
+        Some(op) => Cow::Owned(format!("{path}  {}", clean(op))),
+        None => path,
+    }
+}
+
 /// `text` with control characters and bidirectional overrides replaced, so
 /// captured text cannot move the cursor or reorder the line (plan 7.2).
 fn clean(text: &str) -> Cow<'_, str> {
@@ -885,7 +896,7 @@ impl FlowTable {
                             Role::Text
                         },
                     ),
-                    Column::Path => (text(&row.path), Role::Text),
+                    Column::Path => (path_cell(row), Role::Text),
                     Column::Status => (
                         Cow::Owned(row.status.map_or_else(
                             || {

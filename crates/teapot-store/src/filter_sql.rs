@@ -712,6 +712,13 @@ impl Builder<'_> {
             },
             Term::InScope => Cond::exact(Sql::False),
             Term::Shape(key) => self.shape(key),
+            // bn-drg4: the operation is read from the request body, so no
+            // column holds it and the evaluator decides every row. Only a
+            // flow whose request has a body (or may still get one) can match.
+            Term::Graphql(_) => Cond {
+                maybe: Sql::expr("(flows.req_size IS NULL OR flows.req_size > 0)"),
+                sure: Sql::False,
+            },
         }
     }
 

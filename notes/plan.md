@@ -273,7 +273,7 @@ Concrete behaviours, each a testable requirement.
 
 - **Scope guess.** The first site you browse is offered as a scope: the exact origin, with including its subdomains as a separate choice. A suggestion colours and filters the view at once, but it does not authorize anything. Attack traffic needs a scope the operator confirmed, with `teapot scope add` or one key in the TUI. A send refused for scope, including every send while scope is empty, is one step from working: the TUI asks "Add <host> to scope and send?", and the CLI exits 4 with the exact `teapot scope add <host>` in the error and in `advice`. With a pass attached, `teapot scope add --from-pass` seeds scope from the pass's destination names and `hostname` hints, showing each entry before adding it. Scope is never filled silently.
 - **Noise hiding.** Browser background traffic, telemetry, fonts and static assets are captured but hidden by default in the TUI. One key toggles them. The status bar shows how many are hidden. The CLI never hides anything by default (decided 2026-11-20, bn-3pqx): an agent reading `flows list` must see what was captured. It offers `noise:` filter terms (`noise:none`, `noise:telemetry`, ...) and an advice line with the count of noise flows shown.
-- **Content understanding.** Bodies are decompressed and pretty-printed by sniffed type, not only by header: JSON, forms, multipart, XML, HTML, JWT, base64-wrapped JSON, GraphQL (operation name shown in the list).
+- **Content understanding.** Bodies are decompressed and pretty-printed by sniffed type, not only by header: JSON, forms, multipart, XML, HTML, JWT, base64-wrapped JSON, GraphQL (operation type and name shown in the list: a `graphql` field in `flows list --json`, a column in the text table when a row has one, a suffix on the path in the TUI; `graphql:` filters on it). A JWT in an `Authorization` header or a cookie is decoded in `flows show` (`jwts`, and an info line each) and under the head in the TUI detail pane, always marked as not verified, with its expiry.
 - **Session detection.** Login requests, session cookies and bearer tokens are recognised and offered as a named session. Expiry is detected from response changes.
 - **CSRF handling.** Tokens that change per response are recognised, and replays refresh them automatically.
 - **Insertion points.** Fuzz and scan find every injectable position, including JSON leaves, path segments, cookies, and values nested inside encodings.
@@ -476,6 +476,7 @@ res.body:"stack trace"         body contains (quoted phrase)
 body~/user_id=\d+/             regular expression
 type:json  size:>1mb  time:>2s 
 is:intercepted  is:replay  has:finding  tag:todo  session:admin  in:scope
+graphql:Login  graphql:*       GraphQL operation (type and name), read from the request body
 a b        AND                 a or b      OR          -a  /  not a      NOT        ( )
 ```
 

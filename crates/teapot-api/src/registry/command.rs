@@ -664,7 +664,9 @@ pub struct CommandSpec {
     pub args: &'static [ArgHint],
     /// The fields text and pretty output show by default, in order, when
     /// `--fields` is not given (bn-30v: plan 7.3's `flows list` columns).
-    /// Empty: every field, `id` first. JSON is not affected.
+    /// Empty: every field, `id` first. JSON is not affected. A name ending in
+    /// `?` is shown only in a table, and only when some row has a value for
+    /// it (bn-drg4: `flows list`'s GraphQL operation).
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub columns: &'static [&'static str],
     /// Text and pretty output lays a table wider than 100 columns out as one

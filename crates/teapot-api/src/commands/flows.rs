@@ -47,8 +47,11 @@ pub const MAX_EXPORT_LIMIT: u32 = 1000;
 
 /// The columns `flows list` and `flows tail` show in text, in order (plan
 /// 7.3); every other field is in `--json` and can be picked with `--fields`.
+///
+/// `graphql?` (bn-drg4) is the GraphQL operation: a column only in a table
+/// where some row has one, so a page with no GraphQL keeps the plan's row.
 pub const LIST_COLUMNS: &[&str] = &[
-    "id", "method", "host", "path", "status", "size", "type", "time", "refused",
+    "id", "method", "host", "path", "graphql?", "status", "size", "type", "time", "refused",
 ];
 
 /// What rows are ordered by, before the flow ID.
@@ -173,6 +176,14 @@ pub struct FlowRow {
     pub host: Option<String>,
     /// Request path, without the query.
     pub path: Option<String>,
+    /// The GraphQL operation of the request body, when it is a GraphQL
+    /// request: the type and name (`mutation Login`), the type alone for an
+    /// unnamed operation (`query`), the name alone for a persisted query.
+    /// Null for every other flow, and for a request with no stored body to
+    /// read (a flow still being sent, a body over 64 KiB). Read from the
+    /// stored bytes, never from the response. Filter with `graphql:`.
+    #[serde(default)]
+    pub graphql: Option<String>,
     /// Response status.
     pub status: Option<u16>,
     /// Response body size, display form (`1.2kb`), for the text columns.
@@ -684,6 +695,33 @@ pub struct FlowDetail {
     /// store. By flow ID only; no value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
+    /// JWTs found in the headers shown (`Authorization: Bearer`, `Cookie`,
+    /// `Set-Cookie`, or a header that is one token), decoded for reading.
+    /// Never verified: any party can write any claim. Only what
+    /// the stored head already holds is decoded; the signature is not shown,
+    /// only its size. Absent when headers were not asked for or none holds a
+    /// token.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jwts: Vec<HeaderJwt>,
+}
+
+/// A JWT found in a header or cookie of a flow, decoded and not verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HeaderJwt {
+    /// Where it was: `request header authorization`,
+    /// `request cookie session`, `response set-cookie sid`.
+    pub at: String,
+    /// The token's header (a JSON object).
+    pub header: serde_json::Value,
+    /// The token's claims (a JSON object). Unverified.
+    pub claims: serde_json::Value,
+    /// `alg`, `typ`, expiry and the signature's size.
+    pub summary: super::decode::JwtSummary,
+    /// True when `exp` was past at the time the request started, false when
+    /// not, null without an `exp`.
+    pub expired_when_sent: Option<bool>,
+    /// Always says the token is decoded, not verified.
+    pub note: String,
 }
 
 #[cfg(test)]
