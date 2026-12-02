@@ -272,7 +272,7 @@ pub(super) fn apply(
 }
 
 /// The URL of the page `request` asked for at `destination`.
-fn page_url(request: &Request, destination: &Destination) -> Option<Url> {
+pub(crate) fn page_url(request: &Request, destination: &Destination) -> Option<Url> {
     let target = String::from_utf8_lossy(registry::target_of(request));
     let lower = target.get(..8).map_or_default(str::to_ascii_lowercase);
     if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -294,7 +294,7 @@ fn page_url(request: &Request, destination: &Destination) -> Option<Url> {
 
 /// `body` decoded from its content coding, at most `MAX_SCAN_BYTES`; empty
 /// when it cannot be decoded (the headers are still read).
-fn decoded<'a>(headers: &Headers, body: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+pub(crate) fn decoded<'a>(headers: &Headers, body: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
     if headers.get(b"content-encoding").is_none() {
         return std::borrow::Cow::Borrowed(body.get(..MAX_SCAN_BYTES).unwrap_or(body));
     }
@@ -408,7 +408,7 @@ fn destination_of(url: &Url) -> Option<Destination> {
 }
 
 /// The `GET` of `url`, with the original request's `User-Agent`.
-fn source_request(url: &Url, original: &Request, now: time::OffsetDateTime) -> Request {
+pub(crate) fn source_request(url: &Url, original: &Request, now: time::OffsetDateTime) -> Request {
     let mut target = url.path().to_owned();
     if let Some(query) = url.query() {
         target.push('?');

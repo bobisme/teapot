@@ -346,7 +346,11 @@ fn html_tokens(url: &Url, body: &[u8], found: &mut Discovered) {
 
 /// Every string leaf of `value` whose key is a token name: `(path, key name,
 /// value)`, depth-first in document order, within the JSON bounds.
-fn json_leaves(value: &Value, truncated: &mut bool) -> Vec<(JsonPath, String, String)> {
+fn json_leaves(
+    value: &Value,
+    truncated: &mut bool,
+    accept: &dyn Fn(&str) -> bool,
+) -> Vec<(JsonPath, String, String)> {
     let mut out = Vec::new();
     let mut stack: Vec<(&Value, Vec<Segment>)> = vec![(value, Vec::new())];
     let mut visited = 0_usize;
@@ -365,7 +369,7 @@ fn json_leaves(value: &Value, truncated: &mut bool) -> Vec<(JsonPath, String, St
             Value::Object(map) => {
                 for (key, child) in map.iter().rev() {
                     if let Value::String(text) = child
-                        && is_token_name(key)
+                        && accept(key)
                     {
                         let mut p = path.clone();
                         p.push(Segment::Key(key.clone()));
@@ -396,7 +400,7 @@ fn json_tokens(body: &[u8], found: &mut Discovered) {
     let Ok(document) = serde_json::from_slice::<Value>(body) else {
         return;
     };
-    for (_, name, value) in json_leaves(&document, &mut found.truncated) {
+    for (_, name, value) in json_leaves(&document, &mut found.truncated, &is_token_name) {
         found.add(&name, TokenLocation::Json, &value);
     }
 }
@@ -557,9 +561,14 @@ fn form_decode(raw: &[u8], max: usize) -> Option<Vec<u8>> {
 }
 
 /// The pair occurrences of `raw` (`location` query or form).
-fn pair_occurrences(raw: &[u8], location: TokenLocation, out: &mut Vec<Occurrence>) {
+fn pair_occurrences(
+    raw: &[u8],
+    location: TokenLocation,
+    out: &mut Vec<Occurrence>,
+    accept: &Accept<'_>,
+) {
     for (i, pair) in split_pairs(raw).into_iter().enumerate() {
-        if out.len() >= MAX_PER_REQUEST {
+        if out.len() >= accept.max {
             return;
         }
         let (name, value) = pair
@@ -568,7 +577,7 @@ fn pair_occurrences(raw: &[u8], location: TokenLocation, out: &mut Vec<Occurrenc
             .map_or((pair, &b""[..]), |eq| (&pair[..eq], &pair[eq + 1..]));
         let Some(name) = form_decode(name, MAX_TOKEN_NAME_LEN)
             .and_then(|n| String::from_utf8(n).ok())
-            .filter(|n| is_token_name(n))
+            .filter(|n| (accept.names)(n, location))
         else {
             continue;
         };
@@ -594,10 +603,34 @@ fn query_start(target: &[u8]) -> Option<usize> {
     target.iter().position(|&b| b == b'?').map(|q| q + 1)
 }
 
+/// Which names [`occurrences`] lists, and how many.
+struct Accept<'a> {
+    /// True for a name at a location that is a token.
+    names: &'a dyn Fn(&str, TokenLocation) -> bool,
+    /// Most occurrences.
+    max: usize,
+}
+
+/// The token names only ([`is_token_name`]), at most [`MAX_PER_REQUEST`].
+fn by_name(name: &str, _: TokenLocation) -> bool {
+    is_token_name(name)
+}
+
 fn occurrences(request: &Request, body: Option<&[u8]>) -> Vec<Occurrence> {
+    occurrences_by(
+        request,
+        body,
+        &Accept {
+            names: &by_name,
+            max: MAX_PER_REQUEST,
+        },
+    )
+}
+
+fn occurrences_by(request: &Request, body: Option<&[u8]>, accept: &Accept<'_>) -> Vec<Occurrence> {
     let mut out = Vec::new();
     for (i, header) in request.headers.iter().enumerate() {
-        if i >= MAX_LINES || out.len() >= MAX_PER_REQUEST {
+        if i >= MAX_LINES || out.len() >= accept.max {
             break;
         }
         if header.is(b"cookie") {
@@ -606,7 +639,7 @@ fn occurrences(request: &Request, body: Option<&[u8]>) -> Vec<Occurrence> {
         let Ok(name) = std::str::from_utf8(header.name()) else {
             continue;
         };
-        if is_token_name(name) {
+        if (accept.names)(name, TokenLocation::Header) {
             out.push(Occurrence {
                 carried: Carried {
                     name: name.to_owned(),
@@ -625,6 +658,7 @@ fn occurrences(request: &Request, body: Option<&[u8]>) -> Vec<Occurrence> {
                 cut_bytes(&target[start..], MAX_SCAN_BYTES),
                 TokenLocation::Query,
                 &mut out,
+                accept,
             );
         }
     }
@@ -633,13 +667,14 @@ fn occurrences(request: &Request, body: Option<&[u8]>) -> Vec<Occurrence> {
     };
     let kind = content_type(&request.headers);
     if kind.starts_with("application/x-www-form-urlencoded") {
-        pair_occurrences(body, TokenLocation::Form, &mut out);
+        pair_occurrences(body, TokenLocation::Form, &mut out, accept);
     } else if kind.contains("json")
         && let Ok(document) = serde_json::from_slice::<Value>(body)
     {
         let mut truncated = false;
-        for (path, name, value) in json_leaves(&document, &mut truncated) {
-            if out.len() >= MAX_PER_REQUEST {
+        let json_name = |name: &str| (accept.names)(name, TokenLocation::Json);
+        for (path, name, value) in json_leaves(&document, &mut truncated, &json_name) {
+            if out.len() >= accept.max {
                 break;
             }
             out.push(Occurrence {
@@ -724,9 +759,18 @@ fn replace_pair(raw: &[u8], index: usize, value: &str) -> Vec<u8> {
 pub fn substitute(
     request: &mut Request,
     body: &mut Option<Vec<u8>>,
-    mut value_for: impl FnMut(&Carried, &Secret) -> Option<Secret>,
+    value_for: impl FnMut(&Carried, &Secret) -> Option<Secret>,
 ) -> Vec<Replaced> {
     let found = occurrences(request, body.as_deref());
+    substitute_found(request, body, found, value_for)
+}
+
+fn substitute_found(
+    request: &mut Request,
+    body: &mut Option<Vec<u8>>,
+    found: Vec<Occurrence>,
+    mut value_for: impl FnMut(&Carried, &Secret) -> Option<Secret>,
+) -> Vec<Replaced> {
     let mut replaced = Vec::new();
     for occurrence in found {
         let current = Secret::new(String::from_utf8_lossy(&occurrence.current));
@@ -772,6 +816,8 @@ pub fn substitute(
     }
     replaced
 }
+
+pub mod history;
 
 #[cfg(test)]
 mod tests;

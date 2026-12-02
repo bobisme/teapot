@@ -45,7 +45,9 @@ use teapot_api::commands::flows_replay::{
     FlowReplayed, FlowsReplay, FlowsReplayArgs, MAX_FOLLOW, MAX_INPUT_BYTES, MAX_TIMES, ReplayDiff,
     ReplayPlan, ReplayedFlow, WouldRefuse,
 };
-use teapot_api::registry::{Advice, AdviceLevel, CommandError, ErrorClass, Handler, Reply, reason};
+use teapot_api::registry::{
+    Advice, AdviceLevel, CommandError, ErrorClass, Failure as _, Handler, Reply, reason,
+};
 use teapot_core::codec::raw::exact_request;
 use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence, write_buffered};
 use teapot_core::diff::{Change, DiffOptions, diff_flows};
@@ -62,8 +64,10 @@ use teapot_store::selector::{Selector, SelectorError};
 use super::flows::{Written, open_reader, query_error, selector_error, shell_word, written};
 use super::flows_diff::StoreBodies;
 use super::session_flag::{Chosen, choose, csrf_used, withheld_advice, withheld_headers};
+use crate::allocator::{Draw, ReservedUnits, UnitSource};
 use crate::engine::EngineCtx;
 use crate::replay::{Batch, Hop, Message, Outcome, Send as ReplaySend, SendError};
+use crate::sessions::history_refresh as refresh;
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 
 /// Most bytes of the request text a dry run shows.
@@ -247,6 +251,8 @@ pub(crate) struct Built {
     source_body: Option<Completeness>,
     operator_edited: bool,
     notes: Vec<String>,
+    /// Names (lower case) the operator's own edits write: never refreshed.
+    written: std::collections::BTreeSet<String>,
 }
 
 pub(crate) fn incomplete(completeness: Completeness) -> CommandError {
@@ -295,6 +301,7 @@ fn raw_stored(reader: &FlowReader, id: FlowId, flow: &Flow) -> Result<Built, Com
         source_body,
         operator_edited: false,
         notes: Vec::new(),
+        written: std::collections::BTreeSet::new(),
     })
 }
 
@@ -428,6 +435,7 @@ fn edited(
         source_body: None,
         operator_edited,
         notes,
+        written: refresh::written_names(&list),
     })
 }
 
@@ -454,6 +462,7 @@ pub(crate) fn build(
             source_body: None,
             operator_edited: false,
             notes: Vec::new(),
+            written: std::collections::BTreeSet::new(),
         });
     }
     if args.as_sent {
@@ -711,7 +720,7 @@ fn plan(
     ctx: &EngineCtx,
     built: &Built,
     args: &FlowsReplayArgs,
-    version: &str,
+    (version, refresh_fetch): (&str, bool),
 ) -> Result<ReplayPlan, CommandError> {
     let bytes = wire_bytes(&built.message)?;
     let scope = ctx.scope.current();
@@ -749,7 +758,7 @@ fn plan(
         version: version.to_owned(),
         would_refuse,
         not_checked: NOT_CHECKED.to_owned(),
-        units_needed: u64::from(args.times),
+        units_needed: u64::from(args.times) + u64::from(refresh_fetch),
         units_left: ctx.allocator.left(),
     })
 }
@@ -806,12 +815,17 @@ fn dry_run(
     (id, sel): (FlowId, Selector),
     args: &FlowsReplayArgs,
     chosen: &Chosen,
-    version: &str,
+    (version, history): (&str, Option<&refresh::Found>),
 ) -> Result<Reply<FlowReplayed>, CommandError> {
     let destination = origin_text(&built.destination);
-    let plan = plan(ctx, &built, args, version)?;
+    let refresh_fetch = history.is_some_and(refresh::Found::will_fetch);
+    let plan = plan(ctx, &built, args, (version, refresh_fetch))?;
     let mut text = plan_text(&destination, &plan);
     let _ = writeln!(text, "{}", chosen.used.line());
+    let csrf = history.map(refresh::Found::would);
+    if let Some(line) = csrf.as_ref().and_then(refresh::line) {
+        let _ = writeln!(text, "{line}");
+    }
     let fix = plan.would_refuse.as_ref().and_then(|r| r.fix.clone());
     let reply = Reply::new(FlowReplayed {
         id: None,
@@ -831,7 +845,7 @@ fn dry_run(
         text,
         session: chosen.used.clone(),
         withheld: None,
-        csrf: None,
+        csrf,
         relogin: None,
     });
     let reply = default_replaces_cookie(reply, request_has_cookie(&built.message), &chosen.used);
@@ -880,6 +894,10 @@ fn dry_run(
     }
     if let Some(session) = &args.session {
         let _ = write!(again, " --session {}", shell_word(session));
+    }
+    // The opt-out is part of the command: the next run must not fetch.
+    if args.no_refresh {
+        again.push_str(" --no-refresh");
     }
     Ok(reply.next(again))
 }
@@ -973,6 +991,10 @@ fn relogin_advice(mut reply: Reply<FlowReplayed>, used: &SessionUsed) -> Reply<F
     reply
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one handler: build, choose the session, refresh from history, send, report"
+)]
 async fn replay(
     ctx: &EngineCtx,
     args: FlowsReplayArgs,
@@ -983,7 +1005,6 @@ async fn replay(
     let (id, flow, sel) = resolve(&reader, &written, args.flow.as_deref().unwrap_or_default())?;
     let mut built = build(&reader, id, &flow, &args)?;
     let (http2, version) = apply_protocol(&mut built.message, flow.request_http_version(), &args);
-    drop(reader);
     // bn-2ife: `--session`, else the project default, else none; raw bytes
     // take no default.
     let chosen = choose(
@@ -991,8 +1012,24 @@ async fn replay(
         args.session.as_deref(),
         matches!(built.message, Message::Raw(_)),
     )?;
+    // bn-1vrq: without a named session, the project's history is where a
+    // stale CSRF token's page is found.
+    let skip = built.written.clone();
+    let history_source = if refresh::wanted(&args, &built.message, chosen.reference.is_some()) {
+        refresh::find(&reader, &built.destination, &built.message, &skip)
+    } else {
+        None
+    };
+    drop(reader);
     if args.dry_run {
-        return dry_run(ctx, built, (id, sel), &args, &chosen, version);
+        return dry_run(
+            ctx,
+            built,
+            (id, sel),
+            &args,
+            &chosen,
+            (version, history_source.as_ref()),
+        );
     }
     let destination = origin_text(&built.destination);
     let cx = Cx::current().ok_or_else(|| {
@@ -1001,15 +1038,75 @@ async fn replay(
             "the replay handler has no runtime context",
         )
     })?;
+    // bn-1vrq: a refresh costs one more unit. Every unit of the call, the
+    // source request and the `--times` copies, is reserved in one
+    // all-or-none step before anything is sent, and both sends draw from
+    // it: too few units sends nothing, and success spends exactly times+1.
+    let held = match &history_source {
+        Some(found) if found.will_fetch() => {
+            // The replay's own admission (the stop, the window, scope with
+            // its path, the pass) is decided first, on the request as it
+            // stands, with nothing sent or spent: the source request never
+            // goes out for a replay that would be refused.
+            let probe = ReplaySend {
+                follow: args.follow,
+                http2,
+                ..ReplaySend::replay(built.message.clone(), built.destination.clone(), Some(id))
+            };
+            ctx.sessions
+                .check_held(crate::sessions::SessionRequest::new(
+                    probe,
+                    chosen.reference.clone(),
+                ))
+                .map_err(|e| CommandError::from(&e))?;
+            let units = u64::from(args.times) + 1;
+            let held = ctx
+                .allocator
+                .reserve(&cx, Draw::units(units))
+                .await
+                .map_err(|e| {
+                    let error = CommandError::new(e.class(), e.reason(), e.to_string());
+                    match e.fix() {
+                        Some(fix) => error.with_fix(fix),
+                        None => error,
+                    }
+                })?;
+            Some(ReservedUnits::new(held).then_shared())
+        }
+        _ => None,
+    };
+    let units = held
+        .as_ref()
+        .map_or(UnitSource::Shared, |h| UnitSource::Reserved(h.clone()));
+    let refreshed = match history_source {
+        Some(found) => {
+            refresh::apply(
+                ctx,
+                &cx,
+                id,
+                found,
+                &mut built.message,
+                &built.destination,
+                (&skip, &units),
+            )
+            .await
+        }
+        None => None,
+    };
+    let mut tags = if built.operator_edited {
+        vec!["replay-edited".to_owned()]
+    } else {
+        Vec::new()
+    };
+    if let Some(r) = &refreshed {
+        tags.extend(r.tags.iter().cloned());
+    }
     let send = ReplaySend {
         source_body: built.source_body,
         follow: args.follow,
-        tags: if built.operator_edited {
-            vec!["replay-edited".to_owned()]
-        } else {
-            Vec::new()
-        },
+        tags,
         http2,
+        units,
         ..ReplaySend::replay(built.message, built.destination, Some(id))
     };
     // bn-wef0: through `SessionSend`; a raw replay goes as written.
@@ -1017,7 +1114,7 @@ async fn replay(
     let request = crate::sessions::SessionRequest::new(send, chosen.reference.clone());
     let (batch, withheld, csrf, relogin) = send_through(ctx, &cx, request, args.times).await?;
     let withheld = withheld.map(withheld_headers);
-    let csrf = csrf_used(&csrf);
+    let csrf = csrf_used(&csrf).or_else(|| refreshed.map(|r| r.used));
 
     let flows = rows(&batch, id);
     let ended_by = batch
@@ -1043,6 +1140,9 @@ async fn replay(
     };
     let mut text = sent_text(&flows, diff.as_ref());
     let _ = writeln!(text, "{}", chosen.used.line());
+    if let Some(line) = csrf.as_ref().and_then(refresh::line) {
+        let _ = writeln!(text, "{line}");
+    }
     if let Some(w) = &withheld {
         let _ = writeln!(text, "withheld  {} ({})", w.names.join(", "), w.reason);
     }

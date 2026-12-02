@@ -73,6 +73,11 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "no_refresh": {
+            "default": false,
+            "description": "Do not refresh CSRF tokens from the project's history when no named\nsession is used: send the tokens the flow carries as they are.",
+            "type": "boolean"
+          },
           "raw_file": {
             "default": null,
             "description": "Send the bytes of this file exactly, uncorrected, to the flow's\ndestination. Not with edits, `--request` or `--as-sent`.",
@@ -313,6 +318,14 @@ expression: pretty(schema)
           "name": {
             "description": "The name as the request wrote it.",
             "type": "string"
+          },
+          "recognised": {
+            "default": null,
+            "description": "`name` when the name is a token name, `changed` when only the value\nchanging between the recorded page and the page fetched again\nrecognised it; null for a session's own refresh.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -352,6 +365,24 @@ expression: pretty(schema)
               "$ref": "#/$defs/CsrfEditUsed"
             },
             "type": "array"
+          },
+          "source_flow": {
+            "default": null,
+            "description": "The recorded flow that held the old values: open it in the project's\nhistory for the page's path. Null for a session's refresh.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "source_origin": {
+            "default": null,
+            "description": "A replay without a named session: the origin of the page the\ntokens came from (`scheme://host[:port]`, never a path or a query);\nnull for a session's refresh and for `origin-mismatch`.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

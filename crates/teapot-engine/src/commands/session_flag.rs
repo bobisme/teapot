@@ -166,11 +166,14 @@ pub fn csrf_used(report: &crate::sessions::csrf::CsrfReport) -> Option<CsrfUsed>
             .map(|e| CsrfEditUsed {
                 name: e.name.clone(),
                 location: e.location.to_owned(),
+                recognised: None,
             })
             .collect(),
         fetched: report.fetched.map(|f| f.0),
         note: report.note.map(str::to_owned),
         learned: report.learned as u64,
+        source_origin: None,
+        source_flow: None,
     })
 }
 

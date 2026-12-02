@@ -76,6 +76,7 @@ mod proxy;
 mod proxy_mode;
 mod relative_paths;
 mod replay;
+mod replay_csrf;
 mod replay_macro;
 mod requests;
 mod requests_accounting;

@@ -157,6 +157,10 @@ pub struct FlowsReplayArgs {
     /// as written).
     #[serde(default)]
     pub session: Option<String>,
+    /// Do not refresh CSRF tokens from the project's history when no named
+    /// session is used: send the tokens the flow carries as they are.
+    #[serde(default)]
+    pub no_refresh: bool,
 }
 
 /// The diff summary of a replay against its parent (plan 7.3): the
@@ -429,7 +433,17 @@ impl Command for FlowsReplay {
              where the choice came from (`session.source`: flag, default, none), and \
              the names of headers the session's origin rule kept off (`withheld`; \
              never a value). A paused session exits 4 (session-paused), an unknown \
-             one exits 1 (no-such-session). With --macro, the session is the one \
+             one exits 1 (no-such-session). Without a named session, a request \
+             that carries a CSRF token (a field named like one, or any form field, \
+             query parameter, JSON string or token header whose value an earlier \
+             captured page held) is refreshed: the page is fetched again (one more \
+             request, same scope and pass checks, a flow tagged csrf-source whose \
+             parent is the flow), and a field whose value changed there takes the new \
+             value. A field that did not change is left alone. The result's `csrf` \
+             says what was replaced (names, never values) and from which page; a \
+             page that cannot be fetched says `not-refreshed` and the request goes \
+             as it is. --no-refresh turns it off; edits with --body or --request \
+             are never refreshed. With --macro, the session is the one \
              that sends the steps; a macro may name only that session's secrets. \
              --macro NAME --step N replays step N of a macro instead of a flow \
              (no FLOW): steps 1 to N-1 run fresh in one job of kind replay-macro \
@@ -477,6 +491,7 @@ impl Command for FlowsReplay {
             ArgHint::flag("http2"),
             ArgHint::flag("times").value_name("N"),
             ArgHint::flag("follow").value_name("N"),
+            ArgHint::flag("no_refresh"),
         ])
         .columns(REPLAY_COLUMNS)
         .examples(&[

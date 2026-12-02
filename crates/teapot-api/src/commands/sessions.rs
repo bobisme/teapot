@@ -123,6 +123,11 @@ pub struct CsrfEditUsed {
     pub name: String,
     /// `form`, `header`, `json` or `query`.
     pub location: String,
+    /// `name` when the name is a token name, `changed` when only the value
+    /// changing between the recorded page and the page fetched again
+    /// recognised it; null for a session's own refresh.
+    #[serde(default)]
+    pub recognised: Option<String>,
 }
 
 /// What CSRF tracking did in a send; null in a result when it did
@@ -138,6 +143,15 @@ pub struct CsrfUsed {
     pub note: Option<String>,
     /// Tokens learned from the responses.
     pub learned: u64,
+    /// A replay without a named session: the origin of the page the
+    /// tokens came from (`scheme://host[:port]`, never a path or a query);
+    /// null for a session's refresh and for `origin-mismatch`.
+    #[serde(default)]
+    pub source_origin: Option<String>,
+    /// The recorded flow that held the old values: open it in the project's
+    /// history for the page's path. Null for a session's refresh.
+    #[serde(default)]
+    pub source_flow: Option<u64>,
 }
 
 /// What the session sender did about a logged-out answer; null in

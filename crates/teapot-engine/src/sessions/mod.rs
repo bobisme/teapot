@@ -182,6 +182,7 @@
 
 pub mod capture;
 pub mod csrf;
+pub mod history_refresh;
 pub mod logged_out;
 pub mod login;
 mod registry;

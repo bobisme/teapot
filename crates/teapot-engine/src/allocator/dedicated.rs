@@ -321,13 +321,29 @@ impl Eq for Dedicated {}
 /// taken for a send and dropped before its write returns its unused unit in
 /// the same way, so cancellation and pre-write refusal do not consume it.
 #[derive(Clone)]
-pub struct ReservedUnits(Arc<Mutex<Units>>);
+pub struct ReservedUnits(Arc<Mutex<Units>>, bool);
 
 impl ReservedUnits {
     /// Own `units` until all clones have gone away.
     #[must_use]
     pub fn new(units: Units) -> Self {
-        Self(Arc::new(Mutex::new(units)))
+        Self(Arc::new(Mutex::new(units)), false)
+    }
+
+    /// The same reservation, but a send that finds it empty draws from the
+    /// shared allocator as an ordinary send does (`flows replay --follow`:
+    /// the redirect hops of a send whose first units were reserved with its
+    /// CSRF source request).
+    #[must_use]
+    pub const fn then_shared(mut self) -> Self {
+        self.1 = true;
+        self
+    }
+
+    /// True when an empty reservation falls back to the shared allocator.
+    #[must_use]
+    pub const fn falls_back_to_shared(&self) -> bool {
+        self.1
     }
 
     /// Takes exactly `n` units from the reservation, or none when it cannot.

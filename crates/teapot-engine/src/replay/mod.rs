@@ -1211,7 +1211,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         match &send.units {
             UnitSource::Shared => self.allocator.reserve(cx, draw).await,
             UnitSource::Dedicated(units) => self.allocator.dedicated(cx, units, destination).await,
-            UnitSource::Reserved(units) => units.take(draw.units),
+            UnitSource::Reserved(units) => match units.take(draw.units) {
+                Err(_) if units.falls_back_to_shared() => self.allocator.reserve(cx, draw).await,
+                taken => taken,
+            },
         }
     }
 
