@@ -720,7 +720,15 @@ impl Lab {
 
     /// One GET through the proxy to `origin`; the stored flow's id once it
     /// can be read.
+    ///
+    /// bn-3129: the flow is this GET's own, newer than every proxy flow
+    /// stored before it. The proxy answers before the store has the flow,
+    /// so the newest flow of `path` when the answer is read may still be
+    /// one an earlier GET made, to an earlier peer on another port: a scan
+    /// of it went to that peer, long gone, and was refused
+    /// (`connect-failed`, a `screen-refused` screen).
     fn base(&self, origin: SocketAddr, path: &str) -> FlowId {
+        let after = self.query("SELECT coalesce(max(id), 0) FROM flows WHERE origin = 'proxy'");
         let mut stream = TcpStream::connect(self.started.listener).expect("connect");
         stream.set_read_timeout(Some(GUARD)).expect("hang guard");
         write!(
@@ -734,7 +742,7 @@ impl Lab {
         let deadline = Instant::now() + GUARD;
         let sql = format!(
             "SELECT coalesce(max(m.flow_id), 0) FROM messages m JOIN flows f ON f.id = m.flow_id \
-             WHERE m.target LIKE '%{}' AND f.origin = 'proxy'",
+             WHERE m.target LIKE '%{}' AND f.origin = 'proxy' AND f.id > {after}",
             path.replace('\'', "''")
         );
         loop {
@@ -1354,6 +1362,89 @@ fn a_stop_a_cancelled_scan_and_a_refusal_each_let_the_host_go() {
     lab.stop();
 }
 
+// ---- bn-3129: one engine, many scan jobs ---------------------------------------------
+
+/// One engine, a fresh peer for each of six scan jobs in turn: every job's
+/// screen goes to its own peer (one request there, `screen-fast`), and a
+/// measurement after it sends its probes there and does not confirm.
+#[test]
+fn every_scan_job_of_one_engine_sends_its_screen_to_its_own_peer() {
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    for n in 0..6 {
+        let peer = Peer::start_scaled(0.0);
+        let flow = lab.base(peer.addr, "/peer?q=1");
+        let mark = peer.visits().len();
+        let run = lab.run(vec![Ask::q(flow, "lab.screened")]);
+        let out = value(run.outcomes[0].as_ref());
+        assert_eq!(out["reason"], "screen-fast", "peer {n}: {out}");
+        assert_eq!(peer.visits()[mark..].len(), 1, "peer {n}: one screen");
+        let mark = peer.visits().len();
+        let run = lab.run(vec![Ask::q(flow, "lab.timing")]);
+        let out = value(run.outcomes[0].as_ref());
+        assert_ne!(out["verdict"], "confirmed", "peer {n}: {out}");
+        assert_ne!(out["verdict"], "refused", "peer {n}: {out}");
+        let sent = run.outcomes[0].as_ref().map_or(0, |o| o.sent);
+        assert!(sent > 0, "peer {n}: {out}");
+        assert_eq!(peer.visits()[mark..].len(), sent as usize, "peer {n}");
+        drop(peer);
+    }
+    lab.stop();
+}
+
+/// A scan job stopped mid-measurement and one cancelled mid-measurement
+/// hold nothing after: in the same engine, the next job's screen at that
+/// host goes on into a firm confirmation, a job at a new host sends its
+/// screen, and the limiter has nothing left in flight or waiting.
+#[test]
+fn a_stopped_or_cancelled_scan_job_holds_nothing_for_the_next_jobs() {
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let peer = Peer::start();
+    let hang = lab.base(peer.addr, "/peer?q=hang");
+    let after = lab.base(peer.addr, "/peer?q=1");
+    let engine = Arc::clone(&lab.started.engine);
+    let (stopped, _) = with_other(
+        &lab,
+        &peer,
+        Ask::q(hang, "lab.hostile"),
+        after,
+        None,
+        move |id| {
+            let _ = engine.jobs.stop_job(StopJobId(id), "jobs stop");
+        },
+    );
+    let stopped = stopped.outcomes[0].as_ref().expect("not cancelled");
+    assert!(stopped.result.is_err(), "the stop: {:?}", stopped.result);
+    let (cancelled, _) = with_other(
+        &lab,
+        &peer,
+        Ask::q(hang, "lab.hostile"),
+        after,
+        Some(Duration::from_millis(1_500)),
+        |_| {},
+    );
+    assert!(cancelled.outcomes[0].is_none(), "cancelled");
+
+    for n in 0..2 {
+        let mark = peer.visits().len();
+        let run = lab.run(vec![Ask::q(after, "lab.screened")]);
+        let out = value(run.outcomes[0].as_ref());
+        assert_eq!(out["verdict"], "confirmed", "run {n}: {out}");
+        assert_eq!(out["confidence"], "firm", "run {n}: {out}");
+        assert_alone(&peer.visits()[mark..], is_timed);
+    }
+    let fresh = Peer::start_scaled(0.0);
+    let flow = lab.base(fresh.addr, "/peer?q=1");
+    let run = lab.run(vec![Ask::q(flow, "lab.screened")]);
+    let out = value(run.outcomes[0].as_ref());
+    assert_eq!(out["reason"], "screen-fast", "{out}");
+    assert_eq!(fresh.visits().len(), 2, "the GET and one screen");
+
+    let lanes = lab.started.engine.jobs.lanes().status();
+    assert_eq!((lanes.in_flight, lanes.waiting), (0, 0), "{lanes:?}");
+    drop((peer, fresh));
+    lab.stop();
+}
+
 // ---- bn-8ejx: answers that vary in time ------------------------------------------------
 
 /// A peer that answers each request late by a seeded 0 to 100 ms (more than
@@ -1381,11 +1472,10 @@ fn answers_that_vary_in_time_still_confirm_a_real_delay() {
 /// whatever the seed: no false positive.
 #[test]
 fn answers_that_vary_in_time_never_confirm_a_delay_the_peer_does_not_hold() {
-    // A lab for each seed: one lab with a new peer for each seed refuses
-    // the screen of the fourth (`screen-refused`, not chased here: bn-8ejx
-    // follow-up in its report).
+    // One lab, a new peer for each seed: the base GET waits for its own
+    // flow (bn-3129), so a later seed's screen goes to its own peer.
+    let lab = Lab::start(&[("lab", CHECKS)]);
     for seed in [11_u64, 12, 13, 14, 15] {
-        let lab = Lab::start(&[("lab", CHECKS)]);
         let peer = Peer::start_jittered(0.0, seed, 100);
         let flow = lab.base(peer.addr, "/peer?q=1");
         let mark = peer.visits().len();
@@ -1401,6 +1491,6 @@ fn answers_that_vary_in_time_never_confirm_a_delay_the_peer_does_not_hold() {
         assert!(out["finding"].is_null(), "seed {seed}: {out}");
         assert!(peer.visits()[mark..].len() <= PROBES as usize);
         drop(peer);
-        lab.stop();
     }
+    lab.stop();
 }
