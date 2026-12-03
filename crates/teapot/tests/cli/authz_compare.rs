@@ -1827,14 +1827,18 @@ fn a_session_token_value_past_the_depth_limit_makes_its_cells_identity_partial()
 
 // ---- review cr-2htawl of bn-28z2: identities follow the session --------------------------------
 
-/// The testbed's pass boards (`/app/passes/...`) count per process: one
-/// test at a time reads them.
+/// The testbed's pass boards (`/app/passes/...`) count per process, and a
+/// test leaves them where it ended: one test at a time reads them, and each
+/// starts from no pass issued (under `cargo test` the tests share a process
+/// and run in any order; nextest gives each its own).
 static PASSES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn passes_turn() -> std::sync::MutexGuard<'static, ()> {
-    PASSES
+    let turn = PASSES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    teapot_testbed::endpoints::app::identity::reset_passes();
+    turn
 }
 
 /// No pass value is in `text`.

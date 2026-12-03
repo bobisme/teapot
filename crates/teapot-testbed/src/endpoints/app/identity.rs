@@ -185,6 +185,19 @@ fn pass_counter(user: &str) -> Option<&'static str> {
     }
 }
 
+/// Take every user's pass counter back to 0.
+///
+/// `POST /app/_reset` does it too, with the sessions. The counters are
+/// process-wide and a test that reads the boards leaves them where it ended,
+/// so a process that runs several such tests calls this before each.
+pub fn reset_passes() {
+    super::state::with(|s| {
+        for name in ["pass-admin", "pass-alice", "pass-bob"] {
+            s.clear_counter(name);
+        }
+    });
+}
+
 /// `user`'s pass number `n`: `tkt-<code>-<n, 4 digits>`, the code fixed
 /// per user and unlike any name, so a pass never holds the user's name.
 #[must_use]

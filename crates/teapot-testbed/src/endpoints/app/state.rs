@@ -327,6 +327,11 @@ impl State {
         *c
     }
 
+    /// Put counter `name` back to 0.
+    pub fn clear_counter(&mut self, name: &str) {
+        self.counters.remove(name);
+    }
+
     /// The value of counter `name` (0 when it was never bumped).
     #[must_use]
     pub fn counter(&self, name: &str) -> u64 {
