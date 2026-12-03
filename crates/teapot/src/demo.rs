@@ -410,6 +410,19 @@ pub fn run(
         ),
         Advice::next(format!("teapot --project {project_arg} flows list")),
     ];
+    // bn-245u: the resumed project's port was taken by something else, so the
+    // practice app moved. Say so: captured URLs and a pass naming the old port
+    // no longer fit, and a silent move looks like a different app.
+    if wanted_port != 0 && origin.port() != wanted_port {
+        advice.push(Advice::new(
+            AdviceLevel::Warn,
+            "demo-port-changed",
+            format!(
+                "The practice app's port {wanted_port} is in use, so it moved: http://{}:{wanted_port}/app/demo is now {url}. Captured URLs and a pass that name port {wanted_port} no longer reach it",
+                origin.ip()
+            ),
+        ));
+    }
     if let Some(pass) = &pass {
         advice.push(Advice::new(
             AdviceLevel::Info,

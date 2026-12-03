@@ -646,9 +646,13 @@ fn demo_accepts_a_pass_and_the_gate_judges_the_loopback_practice_app() {
             .contains(&port.to_string()),
         "{note}"
     );
-    // The resumed demo keeps its port, so the pass covers it.
+    // The resumed demo keeps its port, so the pass covers it. Under load
+    // another process can take that port first (bn-245u): the demo then
+    // moves and says so, and the pass (naming the old port) is not judged.
     let new_url = second["demo"]["url"].as_str().expect("url");
-    assert_eq!(new_url, url, "the practice app kept its port");
+    if moved_and_said_so(&second, &url, new_url) {
+        return stop_and_wait(home, &second);
+    }
     let status = run(
         home,
         &[
@@ -682,6 +686,62 @@ fn demo_accepts_a_pass_and_the_gate_judges_the_loopback_practice_app() {
 
 /// bn-kl4f: a detached child that refuses has its error forwarded unchanged,
 /// with its exit code, in JSON and in text.
+/// bn-245u: when the resumed project's port is taken, the practice app moves
+/// and the result says so (a `demo-port-changed` warning with both URLs);
+/// it never moves silently.
+#[test]
+fn a_resumed_demo_whose_port_is_taken_moves_and_says_so() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let (exit, first, guard) = start_detached(home, &[]);
+    assert_eq!(exit, 0, "{first}");
+    let guard = guard.expect("guard");
+    assert!(advice_of(&first, "demo-port-changed").is_none(), "{first}");
+    let url = first["demo"]["url"].as_str().expect("url").to_owned();
+    let port: u16 = url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|port| port.parse().ok())
+        .expect("port");
+    stop_and_wait(home, &first);
+    drop(guard);
+
+    // Something else holds the port now.
+    let _holder = std::net::TcpListener::bind(("127.0.0.1", port)).expect("hold the old port");
+    let (exit, second, guard) = start_detached(home, &[]);
+    assert_eq!(exit, 0, "{second}");
+    let _guard = guard.expect("guard");
+    assert_eq!(second["demo"]["resumed"], true, "{second}");
+    let new_url = second["demo"]["url"].as_str().expect("url");
+    assert_ne!(new_url, url, "the held port cannot be reused");
+    assert_moved_and_said_so(&second, &url, new_url);
+    stop_and_wait(home, &second);
+}
+
+/// A demo whose practice app moved from `old` to `new` says so: a
+/// `demo-port-changed` warning naming both URLs.
+fn assert_moved_and_said_so(started: &Value, old: &str, new: &str) {
+    let moved = advice_of(started, "demo-port-changed").expect("a moved demo says so");
+    let message = moved["message"].as_str().expect("message");
+    assert_eq!(moved["level"], "warn", "{moved}");
+    assert!(message.contains(old) && message.contains(new), "{moved}");
+}
+
+/// Whether the resumed demo moved off `old`; a move must be said, and a
+/// demo that did not move must not say it did.
+fn moved_and_said_so(started: &Value, old: &str, new: &str) -> bool {
+    if new == old {
+        assert!(
+            advice_of(started, "demo-port-changed").is_none(),
+            "{started}"
+        );
+        return false;
+    }
+    assert_moved_and_said_so(started, old, new);
+    eprintln!("the practice app's port was taken: it moved and said so");
+    true
+}
+
 #[test]
 fn detach_forwards_the_childs_refusal_unchanged() {
     let tmp = tempfile::tempdir().expect("tempdir");

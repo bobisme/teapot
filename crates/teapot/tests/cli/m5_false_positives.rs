@@ -300,8 +300,23 @@ fn a_thorough_scan_of_every_clean_control_exits_0_with_fail_on_and_finds_nothing
     // The findings list agrees, in JSON and in text, and --fail-on there
     // exits 0 too.
     let (exit, found) = w.json(&["findings", "list", "--fail-on", "info"]);
+    if found["findings"]["total"] != 0 {
+        // bn-245u: a load-only flake reported extra csrf and cookies
+        // findings here. Print what the next failure needs to be traced:
+        // each finding in full (its check, endpoint, point, flow evidence)
+        // and the flows in the order the engine stored them.
+        let mut why = String::new();
+        let (_, all) = w.json(&["findings", "list", "--ungrouped", "--state", "all"]);
+        for row in all["findings"]["rows"].as_array().into_iter().flatten() {
+            if let Some(id) = row["id"].as_u64() {
+                let (_, shown) = w.json(&["findings", "show", &id.to_string()]);
+                let _ = writeln!(why, "{shown:#}");
+            }
+        }
+        let (_, flows) = w.json(&["flows", "list", "--limit", "500"]);
+        panic!("the controls reported findings:\n{found:#}\n{why}\nflows:\n{flows:#}");
+    }
     assert_eq!(exit, 0, "{found:#}");
-    assert_eq!(found["findings"]["total"], 0, "{found:#}");
     assert_eq!(
         found["findings"]["rows"],
         serde_json::json!([]),
