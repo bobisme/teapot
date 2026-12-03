@@ -1096,9 +1096,6 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             && !prepared.raw
         {
             hook.0.learn(&prepared.given, response, destination);
-            // bn-1143: and the body read (CSRF tokens in a page or JSON).
-            hook.0
-                .learn_body(&prepared.given, response, &answer.body, destination);
         }
         let end = self.clock.now_utc();
         // bn-175c: classified as the classify stage does, on the decoded
@@ -1112,7 +1109,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         if let (Some(hook), Some(response)) = (session, &answer.response)
             && !prepared.raw
         {
-            hook.0.judge(&super::HopAnswer {
+            let logged_out = hook.0.judge(&super::HopAnswer {
                 request: &prepared.given,
                 response,
                 body: &answer.body,
@@ -1121,6 +1118,12 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 flow: rec.capture.recorder().flow(),
                 blocked: challenge.is_some(),
             });
+            // bn-1143: the body read (CSRF tokens in a page or JSON). bn-20g8:
+            // never from an answer the logged-out rule judged logged out.
+            if !logged_out {
+                hook.0
+                    .learn_body(&prepared.given, response, &answer.body, destination);
+            }
         }
         let mut kept_body = None;
         let mut kept_complete = Completeness::Complete;

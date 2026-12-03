@@ -57,6 +57,27 @@
 //! the session that renders a page meanwhile (a crawl) can still make the
 //! value in flight stale on such a site; that is the site's rule.
 //!
+//! A login or relogin that completes (the session's login generation moves,
+//! `login.rs`) marks every token of the session spent (bn-20g8): apps rotate
+//! tokens at sign-in, so a value learned from the sign-in form is stale. The
+//! next send that needs one fetches its source page first. A response read
+//! after the login still makes a token fresh. No token is learned from an
+//! answer the session's logged-out rule judges logged out (a sign-in page
+//! carries its own token); it stays spent. Every send also notes the login
+//! generation it went with (a retry keeps its first send's), and learns
+//! tokens only while the session is still at it, so a slow answer read after
+//! a login teaches nothing. The check and the storing are one registry
+//! operation (`Sessions::learn_csrf_if_generation`, the only way a token is
+//! learned), and a login's generation bump and the spending of every token
+//! are one too (`Sessions::login_completed`). An answer of a session removed
+//! and made again is not learned either. A job listener notes the session's
+//! life and generation as a `login-gen:<life>:<n>` tag. Credentials written
+//! from outside the engine (`sessions capture` over a session, an import) are
+//! a new life as well, whatever their bytes: the command writes the row with
+//! its login generation moved on (`teapot_store::sessions::save_new_life`),
+//! and the engine, rereading it, spends every token and refuses learning that
+//! was on its way.
+//!
 //! # The source fetch
 //!
 //! When a send that takes the turn carries a key with no fresh value, one
@@ -379,6 +400,7 @@ pub(crate) fn learn(
     response: &Response,
     body: &[u8],
     destination: &Destination,
+    at: registry::Stamp,
 ) -> usize {
     if !allowed(sessions, name, destination) {
         return 0;
@@ -391,8 +413,10 @@ pub(crate) fn learn(
     if found.tokens.is_empty() {
         return 0;
     }
+    // bn-20g8: the generation check and the storing are one registry
+    // operation: nothing else writes a learned token.
     sessions
-        .csrf(name, |session, now| {
+        .learn_csrf_if_generation(name, at, |session, now| {
             let report = session.csrf.learn(&found, &url, now);
             (report.stored, report.stored > 0)
         })

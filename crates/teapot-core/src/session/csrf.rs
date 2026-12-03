@@ -480,6 +480,17 @@ impl CsrfState {
         Some(token.value.clone())
     }
 
+    /// bn-20g8: marks every tracked token spent (a login finished: apps
+    /// rotate tokens when a user signs in). Returns how many were fresh.
+    pub fn spend_all(&mut self) -> usize {
+        let mut fresh = 0;
+        for token in self.tokens.values_mut().filter(|t| !t.spent) {
+            token.spent = true;
+            fresh += 1;
+        }
+        fresh
+    }
+
     /// The source page recorded for `key`, if any.
     #[must_use]
     pub fn source_page(&self, key: &str) -> Option<&str> {

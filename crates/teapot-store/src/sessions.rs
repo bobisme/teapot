@@ -477,6 +477,45 @@ pub fn save(conn: &mut Connection, session: &Session) -> Result<()> {
     Ok(())
 }
 
+/// Makes `session` a new life of a row stored at `stored_generation`.
+///
+/// The login generation becomes one past both, so a running engine that
+/// reads the row again sees it move past its own and starts a new lifetime
+/// (in-flight learning is refused) even when the credential bytes did not
+/// change; and every CSRF token is spent, so the first state-changing send
+/// of the new life, in this engine or one started later, fetches its source.
+pub fn begin_new_life(session: &mut Session, stored_generation: u64) {
+    session.login_generation = stored_generation
+        .max(session.login_generation)
+        .saturating_add(1);
+    session.csrf.spend_all();
+}
+
+/// Writes `session` as a new life of the row.
+///
+/// For a write from outside the engine's own send path (bn-20g8: a capture,
+/// `--replace`, an import). See [`begin_new_life`] for what changes; it is
+/// applied in the same transaction as the read of the stored generation, so
+/// the row never holds a fresh token of the old life, whether or not an
+/// engine is running to read it again. Returns the generation written.
+///
+/// # Errors
+///
+/// As [`save`].
+pub fn save_new_life(conn: &mut Connection, session: &Session) -> Result<u64> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let stored = load(&tx, &session.name)?;
+    let insert = stored.is_none();
+    if insert && count(&tx)? >= MAX_SESSIONS {
+        return Err(SessionStoreError::TooManySessions);
+    }
+    let mut session = session.clone();
+    begin_new_life(&mut session, stored.map_or(0, |s| s.login_generation));
+    write(&tx, &session, insert)?;
+    tx.commit()?;
+    Ok(session.login_generation)
+}
+
 /// Changes an existing row in one transaction.
 ///
 /// `edit` gets the stored live state, and what it leaves is written.
@@ -497,6 +536,93 @@ pub fn update(
     let Some(mut session) = load(&tx, name)? else {
         return Ok(false);
     };
+    edit(&mut session);
+    write(&tx, &session, false)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Which life of a row a write-behind copy was taken from (bn-20g8).
+///
+/// A row's life is its `created_at` (a removed and re-created row is
+/// another life) and its login generation (a new life written from outside
+/// the engine, [`save_new_life`], moves it forward). The engine's
+/// write-behind may only write to the life its copy was taken from: a
+/// copy queued before a capture, an import or a re-creation must never put
+/// the old row, or a CSRF token of the old life, back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowLife {
+    /// The row's `created_at` when the copy was taken.
+    pub created_at: OffsetDateTime,
+    /// The login generation of the copy.
+    pub login_generation: u64,
+}
+
+impl RowLife {
+    /// The life `session` belongs to.
+    #[must_use]
+    pub const fn of(session: &Session) -> Self {
+        Self {
+            created_at: session.created_at,
+            login_generation: session.login_generation,
+        }
+    }
+
+    /// Whether `stored` is still this life: the same row, at no newer
+    /// login generation.
+    #[must_use]
+    pub fn holds(self, stored: &Session) -> bool {
+        stored.created_at == self.created_at && stored.login_generation <= self.login_generation
+    }
+}
+
+/// [`save`] for a write-behind copy of `session` (bn-20g8).
+///
+/// Writes only when the stored row is the life the copy was taken from
+/// ([`RowLife::holds`]), or, with `create`, when there is no row. `Ok(false)`
+/// when nothing was written: the row is gone, or it is another life (then
+/// the copy is stale and must leave the engine's memory).
+///
+/// # Errors
+///
+/// As [`save`].
+pub fn save_behind(conn: &mut Connection, session: &Session, create: bool) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let stored = load(&tx, &session.name)?;
+    match &stored {
+        Some(row) if !RowLife::of(session).holds(row) => return Ok(false),
+        None if !create => return Ok(false),
+        _ => {}
+    }
+    let insert = stored.is_none();
+    if insert && count(&tx)? >= MAX_SESSIONS {
+        return Err(SessionStoreError::TooManySessions);
+    }
+    write(&tx, session, insert)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// [`update`] for a write-behind change taken from the row's `life`
+/// (bn-20g8): `Ok(false)`, and nothing written, when there is no row or the
+/// stored row is another life ([`RowLife::holds`]).
+///
+/// # Errors
+///
+/// As [`update`].
+pub fn update_behind(
+    conn: &mut Connection,
+    name: &SessionName,
+    life: RowLife,
+    edit: impl FnOnce(&mut Session),
+) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut session) = load(&tx, name)? else {
+        return Ok(false);
+    };
+    if !life.holds(&session) {
+        return Ok(false);
+    }
     edit(&mut session);
     write(&tx, &session, false)?;
     tx.commit()?;

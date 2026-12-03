@@ -54,6 +54,15 @@ in again, then looks for a fresh token once more. If the token is still not
 fresh, the result shows `csrf: not-refreshed` with the reason
 `source-logged-out`, and `relogin` names what the login did.
 
+CSRF tokens are never learned from an answer the session's logged-out rule
+judges logged out (a sign-in page has its own token). When a login or relogin
+completes, every token the session holds is marked spent, because apps rotate
+tokens when a user signs in. The next send that needs one fetches its source
+page first. A token learned after the login is fresh and is not fetched again.
+An answer to a send made before the login teaches no token, and neither does
+a retry of such a send: a send learns tokens only while the session is still at
+the login generation the send went with.
+
 See [Supported platforms and known limits](limits.md) for prerequisites.
 Review captures before sharing them because they may contain credentials or
 application data.

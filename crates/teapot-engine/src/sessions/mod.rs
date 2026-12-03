@@ -208,8 +208,8 @@ use teapot_core::session::{ANON, ORIGIN_REFUSAL, SessionName, SessionRef};
 pub use csrf::{CsrfEdit, CsrfReport};
 pub use registry::{
     HEADER_REPLACED_TAG, HeaderEdit, HeaderRejected, JarChange, ListenerHeaders, ListenerLoggedOut,
-    ListenerUse, MAX_TOKEN_HISTORY, Persist, Sessions, SessionsStatus, TokensSince, WriterPersist,
-    merge_jar,
+    ListenerUse, MAX_TOKEN_HISTORY, Persist, Sessions, SessionsStatus, Stamp, TokensSince,
+    WriterPersist, merge_jar,
 };
 
 use crate::replay::{
@@ -261,6 +261,10 @@ pub struct SendOptions {
     /// retry may set this; replacement makes that retry refuse instead of
     /// silently sending another credential.
     pub(crate) clearance_record: Option<teapot_core::session::ClearanceRecordId>,
+    /// bn-20g8: the stamp (life of the session and login generation) a
+    /// retry learns CSRF tokens as: the first send's, whole, never a fresh
+    /// one. `None`: the stamp when the send is prepared.
+    pub(crate) learn_stamp: Option<registry::Stamp>,
 }
 
 impl SendOptions {
@@ -279,6 +283,16 @@ impl SendOptions {
     #[must_use]
     pub fn in_job(mut self, job: crate::jobs::JobRef) -> Self {
         self.job = Some(JobAdmit(job));
+        self
+    }
+
+    /// bn-20g8: the send learns CSRF tokens as `stamp` (see
+    /// [`Sessions::stamp_now`]), not as the session is when it is
+    /// prepared. The sender sets it, whole, on every retry; a caller sets it
+    /// to send as of an earlier generation or life of the session.
+    #[must_use]
+    pub const fn learn_as(mut self, stamp: Stamp) -> Self {
+        self.learn_stamp = Some(stamp);
         self
     }
 
@@ -635,6 +649,10 @@ struct Applied {
     learned: Mutex<Learned>,
     /// bn-1143: CSRF tokens of this send.
     csrf: csrf::PerSend,
+    /// bn-20g8: the life of the session and the login generation this send
+    /// went with. Tokens are learned from its answers only while the
+    /// session is still at both. `None`: not a named session, or gone.
+    stamp: Option<registry::Stamp>,
     /// bn-2pcb: answers judged so far (the next one's hop number) and the
     /// first logged-out one.
     judged: Mutex<(usize, Option<logged_out::LoggedOut>)>,
@@ -810,7 +828,20 @@ impl HopSession for Applied {
         let Who::Named(name) = &self.who else {
             return;
         };
-        let stored = csrf::learn(&self.sessions, name, request, response, body, destination);
+        // bn-20g8: a send of an older login generation, or of a session
+        // removed since, teaches no token (decided under the registry lock).
+        let Some(at) = self.stamp else {
+            return;
+        };
+        let stored = csrf::learn(
+            &self.sessions,
+            name,
+            request,
+            response,
+            body,
+            destination,
+            at,
+        );
         self.csrf.learned(stored);
     }
 
@@ -818,12 +849,13 @@ impl HopSession for Applied {
         self.name.as_deref()
     }
 
-    fn judge(&self, answer: &crate::replay::HopAnswer<'_>) {
+    fn judge(&self, answer: &crate::replay::HopAnswer<'_>) -> bool {
         // bn-2pcb: the logged-out rule, per hop (`logged_out.rs`).
         let Who::Named(name) = &self.who else {
-            return;
+            return false;
         };
         let matched = logged_out::judge(&self.sessions, name, answer);
+        let is_out = matched.is_some();
         let mut judged = self.judged.lock().unwrap_or_else(PoisonError::into_inner);
         let hop = judged.0;
         judged.0 += 1;
@@ -838,6 +870,7 @@ impl HopSession for Applied {
                 status: answer.response.status(),
             });
         }
+        is_out
     }
 }
 
@@ -1163,6 +1196,13 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             Who::Anon { .. } => Some(ANON.to_owned()),
             Who::Named(name) => Some(name.as_str().to_owned()),
         };
+        let stamp = match &who {
+            Who::Named(name) => options.learn_stamp.or_else(|| {
+                let generation = self.logins.generation(&self.sessions, name);
+                self.sessions.stamp(name, generation)
+            }),
+            _ => None,
+        };
         let applied = Arc::new(Applied {
             sessions: self.sessions.clone(),
             who,
@@ -1173,6 +1213,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             withheld: Mutex::default(),
             learned: Mutex::default(),
             csrf: csrf::PerSend::new(&options.set_by_caller),
+            stamp,
             judged: Mutex::default(),
         });
         send.session = Some(SessionHook(Arc::clone(&applied) as Arc<dyn HopSession>));

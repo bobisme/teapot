@@ -668,7 +668,11 @@ async fn capture_header(
                     if current.origins() != previous_origins {
                         return Err(origins_changed(&stored.name));
                     }
-                    store::save(conn, &stored).map_err(|e| store_error(&e))
+                    // bn-20g8: a capture over an existing session is a new
+                    // life of it, whatever the captured bytes.
+                    store::save_new_life(conn, &stored)
+                        .map(|_| ())
+                        .map_err(|e| store_error(&e))
                 } else {
                     store::create(conn, &stored).map_err(|e| store_error(&e))
                 }
@@ -956,7 +960,9 @@ async fn capture_flow(
                     if current.origins() != previous_origins {
                         return Err(origins_changed(&stored.name));
                     }
-                    store::save(conn, &stored).map_err(|e| store_error(&e))?;
+                    // bn-20g8: a capture over an existing session is a new
+                    // life of it, whatever the captured bytes.
+                    store::save_new_life(conn, &stored).map_err(|e| store_error(&e))?;
                 } else {
                     store::create(conn, &stored).map_err(|e| store_error(&e))?;
                 }

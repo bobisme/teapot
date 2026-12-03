@@ -111,6 +111,10 @@ fn refused(code: &'static str, text: &str) -> StageOutcome {
     StageOutcome::Refuse(LocalReply::text(403, "Forbidden", text), code.to_owned())
 }
 
+/// bn-20g8: the tag a listener's request carries when its session has logged
+/// in: `login-gen:<incarnation>:<generation>`.
+const GENERATION_TAG: &str = "login-gen:";
+
 /// bn-3pp4: the refusal code of a request to the session's origins after
 /// the origin rejected the session's headers.
 pub const HEADER_REJECTED: &str = "session-header-rejected";
@@ -154,6 +158,17 @@ impl Stage for SessionStage {
         let Some((sessions, binding)) = self.binding(edit.facts().listener_addr) else {
             return StageOutcome::Continue;
         };
+        // bn-20g8: the session's life and login generation the exchange went
+        // with, kept on the flow so its answer teaches no token once the
+        // session has moved on or been removed.
+        if let SessionRef::Named(name) = &binding.session
+            && let Some(at) = sessions.stamp_now(name)
+        {
+            edit.tag(&format!(
+                "{GENERATION_TAG}{}:{}",
+                at.incarnation, at.generation
+            ));
+        }
         if binding.use_ == ListenerUse::LearnOnly {
             return StageOutcome::Continue;
         }
@@ -213,15 +228,6 @@ impl Stage for SessionStage {
             let target = registry::target_of(edit.request()).to_vec();
             let destination = destination.clone();
             sessions.learn(name, &target, edit.response(), &destination);
-            // bn-1143: CSRF tokens in the response head (no body here).
-            super::csrf::learn(
-                sessions,
-                name,
-                edit.request(),
-                edit.response(),
-                &[],
-                &destination,
-            );
             // bn-11yf: a document answer (a page the browser loads) is judged
             // with the session's logged-out rule; a challenged one never is.
             let challenged = edit
@@ -239,6 +245,7 @@ impl Stage for SessionStage {
                 let url = shown_url(&destination, &target);
                 sessions.listener_header_rejected(listener, &url, 401);
             }
+            let mut judged_out = false;
             if is_document(edit.request())
                 && !challenged
                 && let Some(listener) = edit.facts().listener_addr
@@ -251,8 +258,34 @@ impl Stage for SessionStage {
                     &destination,
                 )
             {
+                judged_out = true;
                 let url = shown_url(&destination, &target);
                 sessions.listener_saw_logged_out(listener, &url, edit.response().status(), &rule);
+            }
+            // bn-1143: CSRF tokens in the response head (no body here).
+            // bn-20g8: never from an answer judged logged out.
+            // A flow with no (or a garbled) tag teaches nothing.
+            let sent_at = edit
+                .tags
+                .iter()
+                .find_map(|t| t.strip_prefix(GENERATION_TAG))
+                .and_then(|g| g.split_once(':'))
+                .and_then(|(i, g)| {
+                    Some(super::registry::Stamp {
+                        incarnation: i.parse().ok()?,
+                        generation: g.parse().ok()?,
+                    })
+                });
+            if !judged_out && let Some(at) = sent_at {
+                super::csrf::learn(
+                    sessions,
+                    name,
+                    edit.request(),
+                    edit.response(),
+                    &[],
+                    &destination,
+                    at,
+                );
             }
         }
         StageOutcome::Continue
@@ -284,5 +317,282 @@ fn shown_url(destination: &teapot_core::flow::Destination, target: &[u8]) -> Str
         )
     } else {
         target.into_owned()
+    }
+}
+
+/// bn-20g8: the job listener's token learning is one registry operation with
+/// the generation check. A hook pauses between the answer and the storage,
+/// and a login completes there (or the session is removed and made again):
+/// nothing is learned.
+#[cfg(test)]
+mod generation_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use teapot_core::flow::{
+        ConnectionFacts, Destination, Headers, HttpVersion, Request, RequestLine, Response, Scheme,
+        StatusLine, Timing, WireBytes,
+    };
+    use teapot_core::session::{OriginPattern, Session};
+
+    use super::*;
+    use crate::clock::SystemClock;
+    use crate::pipeline::stage::SentBody;
+
+    const LISTENER: &str = "127.0.0.1:9999";
+
+    fn now() -> time::OffsetDateTime {
+        time::OffsetDateTime::from_unix_timestamp(1_790_000_000).expect("time")
+    }
+
+    fn alice() -> Session {
+        let mut s = Session::new(SessionName::new("alice").expect("name"), now());
+        s.set_origins(vec![
+            OriginPattern::parse("http://app.example.test").expect("origin"),
+        ])
+        .expect("origins");
+        s
+    }
+
+    fn setup() -> (SessionStage, Sessions, SessionName) {
+        let sessions = Sessions::new(SystemClock::shared());
+        sessions.load([alice()]);
+        let name = SessionName::new("alice").expect("name");
+        sessions.bind_listener(
+            LISTENER.parse().expect("addr"),
+            SessionRef::Named(name.clone()),
+            ListenerUse::LearnOnly,
+        );
+        (SessionStage::new(sessions.clone()), sessions, name)
+    }
+
+    fn request() -> Request {
+        let mut headers = Headers::default();
+        headers.push("Host", "app.example.test");
+        Request {
+            line: Some(RequestLine {
+                method: WireBytes::from("GET"),
+                target: WireBytes::from("/app/profile"),
+                version: HttpVersion::Http11,
+            }),
+            headers,
+            body: None,
+            trailers: None,
+            raw_head: WireBytes(Vec::new()),
+            anomalies: Vec::new(),
+            timing: Timing::starting(now()),
+        }
+    }
+
+    fn response() -> Response {
+        let mut headers = Headers::default();
+        headers.push("X-CSRF-Token", "csrf-from-the-answer");
+        Response {
+            line: Some(StatusLine {
+                version: HttpVersion::Http11,
+                status: 200,
+                reason: WireBytes::from("OK"),
+            }),
+            headers,
+            body: None,
+            trailers: None,
+            raw_head: WireBytes(Vec::new()),
+            anomalies: Vec::new(),
+            timing: Timing::starting(now()),
+        }
+    }
+
+    /// One exchange through the stage: the request phase, then `between`
+    /// (what happens while the answer is on its way), then the response
+    /// phase. The tags the request phase left are the flow's.
+    fn exchange(
+        stage: &SessionStage,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+        sessions: &Sessions,
+    ) {
+        let facts = ConnectionFacts {
+            listener_addr: Some(LISTENER.parse().expect("addr")),
+            ..ConnectionFacts::default()
+        };
+        let destination = Destination {
+            scheme: Scheme::Http,
+            host: "app.example.test".to_owned(),
+            port: 80,
+        };
+        let mut req = request();
+        let mut tags = Vec::new();
+        let mut at = destination.clone();
+        let mut edit = RequestEdit {
+            request: &mut req,
+            body: None,
+            destination: &mut at,
+            original: &destination,
+            tags: &mut tags,
+            stream: None,
+            facts: &facts,
+            clearance: None,
+        };
+        assert_eq!(stage.request_headers(&mut edit), StageOutcome::Continue);
+        sessions.set_before_learn_hook(hook);
+        let mut res = response();
+        let mut edit = ResponseEdit {
+            request: &req,
+            request_body: SentBody::Absent,
+            response: &mut res,
+            body: None,
+            tags: &mut tags,
+            stream: None,
+            facts: &facts,
+            destination: Some(&destination),
+            prefix: None,
+            challenge: None,
+        };
+        assert_eq!(stage.response_headers(&mut edit), StageOutcome::Continue);
+    }
+
+    fn holds_token(sessions: &Sessions, name: &SessionName) -> bool {
+        sessions
+            .with(name, |s| s.csrf.fresh("csrftoken").is_some())
+            .expect("alice")
+    }
+
+    #[test]
+    fn an_answer_is_learned_when_nothing_moved() {
+        let (stage, sessions, name) = setup();
+        exchange(&stage, None, &sessions);
+        assert!(holds_token(&sessions, &name));
+    }
+
+    #[test]
+    fn a_login_completing_before_the_storage_means_nothing_is_learned() {
+        let (stage, sessions, name) = setup();
+        let (s, n) = (sessions.clone(), name.clone());
+        let fired = Arc::new(AtomicBool::new(false));
+        let f = Arc::clone(&fired);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            f.store(true, Ordering::SeqCst);
+            assert!(s.login_completed(&n, 1));
+        });
+        exchange(&stage, Some(hook), &sessions);
+        assert!(fired.load(Ordering::SeqCst), "the pause was reached");
+        assert!(
+            !holds_token(&sessions, &name),
+            "the old answer taught nothing"
+        );
+    }
+
+    #[test]
+    fn an_answer_of_a_removed_and_recreated_session_is_not_learned() {
+        let (stage, sessions, name) = setup();
+        let s = sessions.clone();
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            assert!(s.remove(&alice().name));
+            s.insert(alice());
+        });
+        exchange(&stage, Some(hook), &sessions);
+        assert!(!holds_token(&sessions, &name));
+    }
+
+    /// A store row the engine reads again (`invalidate`).
+    struct Row(std::sync::Mutex<Option<Session>>);
+
+    impl super::super::Persist for Row {
+        fn save(&self, _: &Session, _: bool) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn learned(
+            &self,
+            _: &SessionName,
+            _: &[super::super::JarChange],
+            _: Option<time::OffsetDateTime>,
+        ) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn remove(&self, _: &SessionName) -> Result<(), String> {
+            Ok(())
+        }
+        fn load(&self, _: &SessionName) -> Result<Option<Session>, String> {
+            Ok(self.0.lock().expect("row").clone())
+        }
+        fn default_session(&self) -> Result<Option<SessionRef>, String> {
+            Ok(None)
+        }
+    }
+
+    fn with_row(sessions: &Sessions, name: &SessionName, edit: impl FnOnce(&mut Session)) {
+        let mut row = sessions.with(name, Clone::clone).expect("alice");
+        edit(&mut row);
+        sessions.persist_with(Arc::new(Row(std::sync::Mutex::new(Some(row)))));
+    }
+
+    fn new_key(session: &mut Session) {
+        session
+            .set_header(
+                teapot_core::session::ExtraHeader::new(
+                    "X-Api-Key",
+                    teapot_core::session::Secret::new("k2"),
+                )
+                .expect("header"),
+            )
+            .expect("set");
+    }
+
+    /// bn-20g8: a header-session replacement from outside (capture
+    /// `--replace`, an edit) is a new life: an answer on its way across it
+    /// teaches nothing.
+    #[test]
+    fn listener_traffic_across_a_replacement_learns_nothing() {
+        let (stage, sessions, name) = setup();
+        with_row(&sessions, &name, new_key);
+        let (s, n) = (sessions.clone(), name.clone());
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || s.invalidate(Some(&n)));
+        exchange(&stage, Some(hook), &sessions);
+        assert!(!holds_token(&sessions, &name));
+        // The replacement is in force, and the next exchange learns again.
+        exchange(&stage, None, &sessions);
+        assert!(holds_token(&sessions, &name));
+    }
+
+    /// bn-20g8: tokens held before a replacement are spent by it.
+    #[test]
+    fn a_replacement_spends_every_token_and_discards_unsaved_ones() {
+        let (stage, sessions, name) = setup();
+        exchange(&stage, None, &sessions);
+        assert!(holds_token(&sessions, &name), "learned, not written yet");
+        with_row(&sessions, &name, |row| {
+            new_key(row);
+            row.csrf = teapot_core::session::CsrfState::default();
+        });
+        sessions.invalidate(Some(&name));
+        assert!(!holds_token(&sessions, &name), "not merged back fresh");
+    }
+
+    /// bn-20g8: the engine's own cookie learning is not a replacement: the
+    /// row read again has the credentials the engine wrote, and the tokens
+    /// stay fresh (no extra fetch).
+    #[test]
+    fn the_engines_own_cookie_learning_spends_no_token() {
+        let (stage, sessions, name) = setup();
+        exchange(&stage, None, &sessions);
+        // The row, as the engine last wrote it: no cookie yet.
+        with_row(&sessions, &name, |_| {});
+        let mut headers = Headers::default();
+        headers.push("Set-Cookie", "sid=1; Path=/");
+        let mut cookie = response();
+        cookie.headers = headers;
+        let destination = Destination {
+            scheme: Scheme::Http,
+            host: "app.example.test".to_owned(),
+            port: 80,
+        };
+        let report = sessions.learn(&name, b"/app/login", &cookie, &destination);
+        assert_eq!(report.stored, 1, "the cookie was learned, not written");
+        sessions.invalidate(Some(&name));
+        assert!(holds_token(&sessions, &name), "nothing was spent");
+        assert_eq!(
+            sessions.with(&name, |s| s.jar.iter().count()),
+            Some(1),
+            "and the learned cookie is kept"
+        );
     }
 }

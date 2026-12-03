@@ -23,6 +23,7 @@ use teapot_core::cookie::{Cookie, CookieRequest, Jar};
 use teapot_core::flow::{Destination, Headers, Request, Response, Scheme};
 use teapot_core::session::{CsrfState, Secret, Session, SessionName, SessionRef};
 use teapot_store::budget::CaptureHandle;
+use teapot_store::sessions::RowLife;
 use time::OffsetDateTime;
 
 use crate::clock::SharedClock;
@@ -49,6 +50,39 @@ impl JarChange {
 }
 
 type CookieKey = (String, String, String);
+
+/// bn-20g8: the credentials of `session` (extra headers and cookies, never
+/// its CSRF tokens), apart from the cookies in `skip`, as sorted text.
+fn credentials(session: &Session, skip: &BTreeSet<CookieKey>) -> Vec<String> {
+    let mut out: Vec<String> = session
+        .headers()
+        .iter()
+        .map(|h| {
+            format!(
+                "h\0{}\0{}",
+                h.name().to_ascii_lowercase(),
+                h.value().expose_secret()
+            )
+        })
+        .collect();
+    out.extend(
+        session
+            .jar
+            .iter()
+            .filter(|c| !skip.contains(&key(c)))
+            .map(|c| {
+                format!(
+                    "c\0{}\0{}\0{}\0{}",
+                    c.name,
+                    c.domain,
+                    c.path,
+                    c.value.expose_secret()
+                )
+            }),
+    );
+    out.sort();
+    out
+}
 
 fn key(cookie: &Cookie) -> CookieKey {
     (
@@ -96,6 +130,10 @@ pub trait Persist: Send + Sync {
     /// Writes `session` whole: adding the row when `create`, else only
     /// when it exists. `Ok(false)` when there was no row to change.
     ///
+    /// bn-20g8: the engine's store writes an existing row only while it is
+    /// the life `session` was taken from (`teapot_store::sessions::RowLife`),
+    /// and answers `Ok(false)` otherwise.
+    ///
     /// # Errors
     ///
     /// Why nothing was written, with no value in it; the change stays
@@ -122,17 +160,24 @@ pub trait Persist: Send + Sync {
     /// changed by sends, so the whole set is the newest). The default
     /// writes the cookies only.
     ///
+    /// bn-20g8: `life` is the row life the change was taken from. The store
+    /// writes nothing, and answers `Ok(false)`, when the stored row is
+    /// another life (re-created, or a new life written from outside the
+    /// engine): a write queued before a capture never puts the old jar or a
+    /// token of the old life back. The default ignores it.
+    ///
     /// # Errors
     ///
     /// As [`Persist::save`].
     fn learned_with_csrf(
         &self,
         name: &SessionName,
+        life: RowLife,
         changes: &[JarChange],
         csrf: Option<&CsrfState>,
         last_used: Option<OffsetDateTime>,
     ) -> Result<bool, String> {
-        let _ = csrf;
+        let _ = (csrf, life);
         self.learned(name, changes, last_used)
     }
 
@@ -196,12 +241,9 @@ impl Persist for WriterPersist {
         let session = session.clone();
         self.capture
             .run_on_writer(move |conn, _, _, _| {
-                teapot_store::writer::WriterJobOutcome::no_flow_change(if create {
-                    teapot_store::sessions::save(conn, &session).map(|()| true)
-                } else {
-                    let name = session.name.clone();
-                    teapot_store::sessions::update(conn, &name, |row| *row = session)
-                })
+                teapot_store::writer::WriterJobOutcome::no_flow_change(
+                    teapot_store::sessions::save_behind(conn, &session, create),
+                )
             })
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
@@ -213,12 +255,27 @@ impl Persist for WriterPersist {
         changes: &[JarChange],
         last_used: Option<OffsetDateTime>,
     ) -> Result<bool, String> {
-        self.learned_with_csrf(name, changes, None, last_used)
+        let name = name.clone();
+        let changes = changes.to_vec();
+        self.capture
+            .run_on_writer(move |conn, _, _, _| {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(
+                    teapot_store::sessions::update(conn, &name, |row| {
+                        row.jar = merge_jar(&row.jar, &changes);
+                        if last_used > row.last_used_at {
+                            row.last_used_at = last_used;
+                        }
+                    }),
+                )
+            })
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
     }
 
     fn learned_with_csrf(
         &self,
         name: &SessionName,
+        life: RowLife,
         changes: &[JarChange],
         csrf: Option<&CsrfState>,
         last_used: Option<OffsetDateTime>,
@@ -229,7 +286,7 @@ impl Persist for WriterPersist {
         self.capture
             .run_on_writer(move |conn, _, _, _| {
                 teapot_store::writer::WriterJobOutcome::no_flow_change(
-                    teapot_store::sessions::update(conn, &name, |row| {
+                    teapot_store::sessions::update_behind(conn, &name, life, |row| {
                         row.jar = merge_jar(&row.jar, &changes);
                         if let Some(csrf) = csrf {
                             row.csrf = csrf;
@@ -440,11 +497,26 @@ struct Entry {
     whole: Option<bool>,
     /// bn-1143: the CSRF tokens changed since they were last written.
     csrf: bool,
+    /// bn-20g8: which life of the name this is: a session removed and made
+    /// again under the same name gets another.
+    incarnation: u64,
+}
+
+/// bn-20g8: what a send knows of its session when it is prepared.
+///
+/// The life of the name and the login generation. CSRF tokens are learned
+/// from its answers only while both still hold
+/// ([`Sessions::learn_csrf_if_generation`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub(crate) incarnation: u64,
+    pub(crate) generation: u64,
 }
 
 impl Entry {
-    const fn loaded(session: Session) -> Self {
+    const fn loaded(session: Session, incarnation: u64) -> Self {
         Self {
+            incarnation,
             session,
             version: 0,
             saved: 0,
@@ -489,6 +561,8 @@ enum Write {
     },
     Learned {
         name: SessionName,
+        /// bn-20g8: the row life the change was taken from.
+        life: RowLife,
         changes: Vec<JarChange>,
         /// bn-1143: the CSRF tokens, when they changed.
         csrf: Option<CsrfState>,
@@ -539,9 +613,17 @@ struct State {
     stopping: bool,
     writes: u64,
     failures: u64,
+    /// Lives of session names given out so far.
+    incarnations: u64,
 }
 
 impl State {
+    /// The next [`Entry::incarnation`] (per registry, so runs repeat).
+    const fn next_incarnation(&mut self) -> u64 {
+        self.incarnations += 1;
+        self.incarnations
+    }
+
     fn has_work(&self) -> bool {
         !self.removed.is_empty() || self.sessions.values().any(Entry::dirty)
     }
@@ -614,6 +696,8 @@ struct Inner {
     /// "Lock order"): the turn is not re-entrant, so a task that asks for a
     /// turn it holds would wait for itself.
     csrf_holders: Mutex<BTreeMap<SessionName, asupersync::types::TaskId>>,
+    /// bn-20g8: see [`Sessions::set_before_learn_hook`].
+    before_learn: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// bn-2pcb: compiled logged-out rules and logged-out events, per
     /// session (`super::logged_out`).
     logged_out: super::logged_out::Tracker,
@@ -664,6 +748,7 @@ impl Sessions {
                 bound: AtomicUsize::new(0),
                 csrf_turns: Mutex::new(BTreeMap::new()),
                 csrf_holders: Mutex::new(BTreeMap::new()),
+                before_learn: Mutex::new(None),
                 logged_out: super::logged_out::Tracker::default(),
             }),
         }
@@ -696,7 +781,10 @@ impl Sessions {
         for session in sessions {
             state.claim(&session);
             let name = session.name.clone();
-            state.sessions.insert(name.clone(), Entry::loaded(session));
+            let incarnation = state.next_incarnation();
+            state
+                .sessions
+                .insert(name.clone(), Entry::loaded(session, incarnation));
             state.note_tokens(&name);
         }
     }
@@ -760,13 +848,16 @@ impl Sessions {
         let name = session.name.clone();
         let version = state.sessions.get(&name).map_or(0, |e| e.version);
         let saved = state.sessions.get(&name).map_or(0, |e| e.saved);
+        // A replacement is the same life of the name.
+        let existing = state.sessions.get(&name).map(|e| e.incarnation);
+        let incarnation = existing.unwrap_or_else(|| state.next_incarnation());
         state.sessions.insert(
             name.clone(),
             Entry {
                 version: version + 1,
                 saved,
                 whole: Some(true),
-                ..Entry::loaded(session)
+                ..Entry::loaded(session, incarnation)
             },
         );
         state.note_tokens(&name);
@@ -848,10 +939,33 @@ impl Sessions {
         match read {
             Ok(Some(mut session)) => {
                 state.claim(&session);
+                // bn-20g8: a row whose credentials (headers, cookies) differ
+                // from what the engine has, apart from the cookies it learned
+                // and has not written yet, was replaced from outside (capture,
+                // `--replace`, an edit, an import): a new life of the session.
+                // A row whose login generation moved past the engine's was
+                // written as a new life (`teapot_store::sessions::save_new_life`:
+                // a capture or import), even with the same credential bytes.
+                let replaced = state.sessions.get(name).is_some_and(|entry| {
+                    let pending: BTreeSet<CookieKey> = entry.pending.keys().cloned().collect();
+                    session.login_generation > entry.session.login_generation
+                        || credentials(&session, &pending) != credentials(&entry.session, &pending)
+                });
+                let life = replaced.then(|| state.next_incarnation());
                 if let Some(entry) = state.sessions.get_mut(name) {
                     session.jar = merge_jar(&session.jar, &entry.changes());
-                    // bn-1143: tokens learned and not written yet win too.
-                    if entry.csrf {
+                    // The login generation never goes back: stamps hold it.
+                    session.login_generation =
+                        session.login_generation.max(entry.session.login_generation);
+                    if let Some(life) = life {
+                        // New life: every token is spent, and the tokens
+                        // learned and not written yet are not merged in.
+                        session.csrf.spend_all();
+                        entry.incarnation = life;
+                        entry.csrf = true;
+                        entry.version += 1;
+                    } else if entry.csrf {
+                        // bn-1143: tokens learned and not written yet win too.
                         session.csrf = entry.session.csrf.clone();
                     }
                     if entry.session.last_used_at > session.last_used_at {
@@ -860,10 +974,16 @@ impl Sessions {
                     entry.session = session;
                     entry.whole = None;
                 } else {
-                    state.sessions.insert(name.clone(), Entry::loaded(session));
+                    let incarnation = state.next_incarnation();
+                    state
+                        .sessions
+                        .insert(name.clone(), Entry::loaded(session, incarnation));
                 }
                 state.note_tokens(name);
                 drop(state);
+                if replaced {
+                    self.inner.wake.notify_all();
+                }
             }
             Ok(None) => {
                 state.sessions.remove(name);
@@ -1292,6 +1412,106 @@ impl Sessions {
         report
     }
 
+    /// bn-20g8: what a send prepared now at login generation `generation`
+    /// knows of `name`; `None` when there is no such session.
+    pub(crate) fn stamp(&self, name: &SessionName, generation: u64) -> Option<Stamp> {
+        self.lock().sessions.get(name).map(|e| Stamp {
+            incarnation: e.incarnation,
+            generation,
+        })
+    }
+
+    /// bn-20g8: [`Stamp`] of `name` as it is now, with its stored login
+    /// generation (what a job listener's exchange goes with).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn stamp_now(&self, name: &SessionName) -> Option<Stamp> {
+        self.lock().sessions.get(name).map(|e| Stamp {
+            incarnation: e.incarnation,
+            generation: e.session.login_generation,
+        })
+    }
+
+    /// bn-20g8: the one way tokens are learned. Under one registry lock:
+    /// the session still exists, is the life of the name `at` was taken
+    /// from, and is still at login generation `at.generation`; only then is
+    /// `edit` applied (as [`Self::csrf`]). `None` when any of that fails
+    /// (an answer of an older generation, or of a removed or recreated
+    /// session, teaches nothing). A login's [`Self::login_completed`] takes
+    /// the same lock, so the two cannot interleave.
+    pub(crate) fn learn_csrf_if_generation<T>(
+        &self,
+        name: &SessionName,
+        at: Stamp,
+        edit: impl FnOnce(&mut Session, OffsetDateTime) -> (T, bool),
+    ) -> Option<T> {
+        let hook = self
+            .inner
+            .before_learn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        let now = self.now();
+        let mut state = self.lock();
+        let entry = state.sessions.get_mut(name)?;
+        if entry.incarnation != at.incarnation || entry.session.login_generation != at.generation {
+            return None;
+        }
+        let (out, changed) = edit(&mut entry.session, now);
+        if changed {
+            entry.csrf = true;
+            entry.session.updated_at = now;
+            entry.version += 1;
+            state.held = false;
+        }
+        drop(state);
+        if changed {
+            self.inner.wake.notify_all();
+        }
+        Some(out)
+    }
+
+    /// A hook run before every token learning takes the registry lock: a
+    /// test pauses there, between an answer and its storage, to complete a
+    /// login. Never set in production.
+    #[doc(hidden)]
+    pub fn set_before_learn_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .inner
+            .before_learn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    /// bn-20g8: a login finished: the session's login generation is
+    /// `generation` and every token it holds is spent, in one registry
+    /// operation (no answer of an older generation is learned between the
+    /// two). `false` when there is no such session.
+    #[doc(hidden)]
+    #[must_use = "false means there was no such session"]
+    pub fn login_completed(&self, name: &SessionName, generation: u64) -> bool {
+        let mut state = self.lock();
+        let now = self.now();
+        let Some(entry) = state.sessions.get_mut(name) else {
+            return false;
+        };
+        entry.session.login_generation = generation;
+        entry.session.csrf.spend_all();
+        entry.session.updated_at = now;
+        entry.version += 1;
+        entry.csrf = true;
+        entry.whole = Some(entry.whole == Some(true));
+        let session = entry.session.clone();
+        state.claim(&session);
+        state.held = false;
+        drop(state);
+        self.inner.wake.notify_all();
+        true
+    }
+
     /// bn-1143: runs `edit` on `name` under the lock (pure and short; it
     /// changes nothing but `csrf`) with the time now. When it says it
     /// changed the tokens they are written behind the send path, as learned
@@ -1433,6 +1653,7 @@ impl Sessions {
                     },
                     None => Write::Learned {
                         name: e.session.name.clone(),
+                        life: RowLife::of(&e.session),
                         changes: changes_of(&pending),
                         csrf: csrf.then(|| e.session.csrf.clone()),
                         last_used: e.session.last_used_at,
@@ -1491,10 +1712,11 @@ impl Sessions {
                 Write::Whole { session, create } => persist.save(session, *create),
                 Write::Learned {
                     name,
+                    life,
                     changes,
                     csrf,
                     last_used,
-                } => persist.learned_with_csrf(name, changes, csrf.as_ref(), *last_used),
+                } => persist.learned_with_csrf(name, *life, changes, csrf.as_ref(), *last_used),
             };
             match result {
                 Ok(found) => {
@@ -1520,7 +1742,7 @@ impl Sessions {
                 Some(false) => {
                     if entry.whole != Some(true) {
                         state.sessions.remove(&name);
-                        tracing::info!(session = %name, "sessions: the session's row is gone; it leaves memory");
+                        tracing::info!(session = %name, "sessions: the session's row is gone or is another life (bn-20g8); it leaves memory");
                     }
                 }
                 None => entry.restore(item.pending, item.whole, item.csrf),

@@ -728,6 +728,12 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             if handled.action == RELOGGED_IN {
                 state.generation += 1;
                 state.fresh = true;
+                // bn-20g8: the stored generation moves and every token is
+                // spent in one registry operation: an answer of an older
+                // generation read after it teaches nothing
+                // (`Sessions::learn_csrf_if_generation`).
+                // (`false`: the session is gone; nothing is left to spend.)
+                let _ = sessions.login_completed(name, state.generation);
             } else if handled.paused {
                 state.fresh = false;
             }
@@ -735,9 +741,6 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             state.generation
         };
         drop(guard);
-        if handled.action == RELOGGED_IN {
-            sessions.update(name, |s| s.login_generation = generation);
-        }
         Handled {
             generation,
             ..handled

@@ -284,6 +284,8 @@ fn alice() -> Session {
 struct Ctl {
     sender: SessionSend<ScriptedResolver, VirtualNet>,
     sessions: Sessions,
+    /// The project store's writer, for a command's own write (bn-20g8).
+    capture: CaptureHandle,
     jobs: Jobs,
     gate: Gate,
     net: VirtualNet,
@@ -386,7 +388,7 @@ where
                 gate: gate.clone(),
                 window,
                 allocator,
-                capture: Some(capture),
+                capture: Some(capture.clone()),
                 bus: EventBus::new(BusConfig::default(), Counters::shared()),
                 clock: clock.clone(),
                 settings: ReplaySettings::new(TIME),
@@ -396,6 +398,7 @@ where
             let ctl = Ctl {
                 sender,
                 sessions: sessions.clone(),
+                capture,
                 jobs,
                 gate: gate.clone(),
                 net: net.clone(),
@@ -542,6 +545,9 @@ url = "http://{APP}/app/profile"
 /// alice's origins, the login leaves no token of hers behind: the source
 /// page recorded before it is still the one to fetch.
 const FORM_ON_OTHER: &str = "login-form-other";
+/// bn-20g8: As [`FORM_ON_OTHER`], with the form on the app itself: the
+/// login leaves alice the sign-in form's token, learned from `/app/login`.
+const FORM_ON_APP: &str = "login-form-app";
 /// As [`FORM_ON_OTHER`], with the form on [`SSO`].
 const FORM_ON_SSO: &str = "login-form-sso";
 
@@ -587,6 +593,7 @@ fn attach_sso(sender: &SessionSend<ScriptedResolver, VirtualNet>, jobs: &Jobs, c
             csrf_login(),
             form_login(FORM_ON_OTHER, OTHER),
             form_login(FORM_ON_SSO, SSO),
+            form_login(FORM_ON_APP, APP),
         ],
         Password,
         jobs.clone(),
@@ -1783,8 +1790,14 @@ fn a_logged_out_source_page_is_logged_in_again_outside_the_sessions_turn() {
             .as_ref()
             .and_then(|r| r.line.as_ref())
             .map(|l| l.status),
-        Some(302),
-        "the source page's answer was logged out"
+        Some(200),
+        "Y's last fetch: after the relogin, signed in (bn-20g8)"
+    );
+    assert!(
+        source_flows(&ran.flows)
+            .iter()
+            .any(|f| answer_status(f) == Some(302)),
+        "a source page's answer was logged out"
     );
     assert!(
         *z_done < Duration::from_secs(10) && *y_done < Duration::from_secs(10),
@@ -2101,4 +2114,782 @@ fn a_main_request_refused_after_the_source_fetch_reports_what_was_written() {
         ran.flows.iter().any(|f| tags(f).contains(&SOURCE_TAG)),
         "the source page was fetched"
     );
+}
+
+// ---- bn-20g8: tokens and the login generation ----------------------------------------
+
+/// alice on both hosts, logged out on a `401` (`/app/api/me` answers it, and
+/// answers `200` JSON, no token, once she is signed in), with the login
+/// macro `login`.
+fn logged_out_on_401(ctl: &Ctl, login: &str) {
+    logged_out_only_on(ctl, login, APP);
+    ctl.sessions
+        .update(&alice_name(), |s| {
+            s.logged_out = Some(LoggedOutRule::new("status:401").expect("rule"));
+        })
+        .expect("alice");
+}
+
+/// A token alice learned before any login: a value the app no longer takes,
+/// read from the profile page (the page to fetch a new one from).
+fn seed_old_token(ctl: &Ctl) {
+    ctl.sessions
+        .update(&alice_name(), |s| {
+            s.csrf
+                .set(
+                    "csrftoken",
+                    teapot_core::session::CsrfToken {
+                        value: Secret::new("csrf-old"),
+                        source: "form:csrf_token".to_owned(),
+                        seen_at: fixed_time(),
+                        url: format!("http://{APP}/app/profile"),
+                        spent: false,
+                    },
+                )
+                .expect("set");
+        })
+        .expect("alice");
+}
+
+async fn get_me(cx: &Cx, ctl: &Ctl) -> SessionSent {
+    ctl.sender
+        .send(
+            cx,
+            SessionRequest::new(send(APP, "GET", "/app/api/me", &[], None), as_alice()),
+        )
+        .await
+        .expect("me")
+}
+
+async fn profile_post(cx: &Cx, ctl: &Ctl) -> SessionSent {
+    ctl.sender
+        .send(
+            cx,
+            SessionRequest::new(recorded_post(APP, true), as_alice()),
+        )
+        .await
+        .expect("profile POST")
+}
+
+fn spent(ctl: &Ctl) -> bool {
+    ctl.sessions
+        .with(&alice_name(), |s| s.csrf.fresh("csrftoken").is_none())
+        .expect("alice")
+}
+
+/// A login macro that leaves no token of alice's behind runs on the first
+/// send. The token she had before it is not trusted after it: the next POST
+/// fetches its source page once and carries what that gave. Before bn-20g8
+/// the old value went out (`403`, no fetch).
+#[test]
+fn a_token_learned_before_a_login_is_spent_when_the_login_completes() {
+    let _turn = crate::testbed_spa::turn();
+    let before = counters();
+    let ran = run(31, |cx, ctl| async move {
+        logged_out_on_401(&ctl, FORM_ON_OTHER);
+        seed_old_token(&ctl);
+        let me = get_me(&cx, &ctl).await;
+        let spent_after_login = spent(&ctl);
+        let post = profile_post(&cx, &ctl).await;
+        (me, spent_after_login, post)
+    });
+    let after = counters();
+    let (me, spent_after_login, post) = &ran.out;
+    assert_eq!(
+        me.relogin.as_ref().map(|r| r.action.as_str()),
+        Some(login::RELOGGED_IN)
+    );
+    assert!(*spent_after_login, "the login spent the old token");
+    assert_eq!(status(post), Some(303), "{post:?}");
+    assert_eq!(post.csrf.note, None, "{post:?}");
+    assert_eq!(
+        source_flows(&ran.flows).len(),
+        1,
+        "exactly one source fetch"
+    );
+    assert_eq!(post.csrf.fetched, Some(source_flows(&ran.flows)[0].id));
+    assert_eq!(after.0 - before.0, 1, "the profile was updated");
+    assert_eq!(after.1 - before.1, 0, "no token was refused");
+}
+
+/// A relogin in the middle of a session: she signed in, her token is good,
+/// the app ends her session, a relogin makes a new one. The token she holds
+/// belongs to the old session; the POST after the relogin fetches again.
+#[test]
+fn a_relogin_mid_session_spends_the_token_and_the_next_post_refetches() {
+    let _turn = crate::testbed_spa::turn();
+    let before = counters();
+    let ran = run(32, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        logged_out_on_401(&ctl, FORM_ON_OTHER);
+        let good = ctl
+            .sessions
+            .with(&alice_name(), |s| s.csrf.fresh("csrftoken").is_some())
+            .expect("alice");
+        let ended = ctl
+            .sender
+            .send(
+                &cx,
+                SessionRequest::new(
+                    send(APP, "POST", "/app/_expire?all=1", &[], None),
+                    as_alice(),
+                ),
+            )
+            .await
+            .expect("expire");
+        let me = get_me(&cx, &ctl).await;
+        let spent_after_relogin = spent(&ctl);
+        let post = profile_post(&cx, &ctl).await;
+        (good, status(&ended), me, spent_after_relogin, post)
+    });
+    let after = counters();
+    let (good, ended, me, spent_after_relogin, post) = &ran.out;
+    assert!(*good, "her token was fresh before");
+    assert_eq!(*ended, Some(200));
+    assert_eq!(
+        me.relogin.as_ref().map(|r| r.action.as_str()),
+        Some(login::RELOGGED_IN)
+    );
+    assert!(*spent_after_relogin);
+    assert_eq!(status(post), Some(303), "{post:?}");
+    assert_eq!(source_flows(&ran.flows).len(), 1, "one source fetch");
+    assert_eq!(after.0 - before.0, 1);
+    assert_eq!(after.1 - before.1, 0, "the stale token never went out");
+}
+
+/// A token learned after the login is fresh: nothing is fetched for it.
+/// The send that triggers the login is a page that mints her token once she
+/// is signed in, and it is sent again after the login.
+#[test]
+fn a_token_learned_after_the_login_is_not_fetched_again() {
+    let _turn = crate::testbed_spa::turn();
+    let before = counters();
+    let ran = run(33, |cx, ctl| async move {
+        logged_out_only_on(&ctl, FORM_ON_OTHER, APP);
+        let page = ctl
+            .sender
+            .send(
+                &cx,
+                SessionRequest::new(send(APP, "GET", "/app/profile", &[], None), as_alice()),
+            )
+            .await
+            .expect("profile page");
+        let post = profile_post(&cx, &ctl).await;
+        (page, post)
+    });
+    let after = counters();
+    let (page, post) = &ran.out;
+    assert_eq!(
+        page.relogin.as_ref().map(|r| r.action.as_str()),
+        Some(login::RELOGGED_IN),
+        "{page:?}"
+    );
+    assert_eq!(status(page), Some(200), "the page, signed in");
+    assert_eq!(status(post), Some(303), "{post:?}");
+    assert!(source_flows(&ran.flows).is_empty(), "no source fetch");
+    assert_eq!(after.0 - before.0, 1);
+    assert_eq!(after.1 - before.1, 0);
+}
+
+/// A token with no login in sight is not fetched for needlessly.
+#[test]
+fn a_fresh_token_with_no_login_change_is_sent_without_a_fetch() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(34, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        let me = get_me(&cx, &ctl).await;
+        let post = profile_post(&cx, &ctl).await;
+        (status(&me), status(&post))
+    });
+    assert_eq!(ran.out, (Some(200), Some(303)));
+    assert!(source_flows(&ran.flows).is_empty(), "no source fetch");
+}
+
+/// A source answer the logged-out rule judges logged out gives no token.
+/// `/app/messages` answers `200` with the sign-in page, which carries a
+/// sign-in form token. The rule is its marker text. The token from that page
+/// is never learned or sent: the session logs in, and the source is fetched
+/// again, signed in.
+#[test]
+fn a_token_from_a_logged_out_source_answer_is_never_learned() {
+    let _turn = crate::testbed_spa::turn();
+    let before = counters();
+    let ran = run(35, |cx, ctl| async move {
+        logged_out_only_on(&ctl, FORM_ON_OTHER, APP);
+        ctl.sessions
+            .update(&alice_name(), |s| {
+                s.logged_out =
+                    Some(LoggedOutRule::new("res.body:\"Please sign in\"").expect("rule"));
+                s.csrf
+                    .set(
+                        "csrftoken",
+                        teapot_core::session::CsrfToken {
+                            value: Secret::new("csrf-old"),
+                            source: "form:csrf_token".to_owned(),
+                            seen_at: fixed_time(),
+                            url: format!("http://{APP}/app/messages"),
+                            spent: true,
+                        },
+                    )
+                    .expect("set");
+            })
+            .expect("alice");
+        let logins = state::counter("login_ok");
+        let post = profile_post(&cx, &ctl).await;
+        (post, state::counter("login_ok") - logins)
+    });
+    let after = counters();
+    let (post, logins) = &ran.out;
+    assert_eq!(post.csrf.relogin, Some(login::RELOGGED_IN), "{post:?}");
+    assert_eq!(*logins, 1);
+    let sources = source_flows(&ran.flows);
+    let statuses: Vec<_> = sources.iter().map(|f| answer_status(f)).collect();
+    assert_eq!(
+        statuses,
+        vec![Some(200), Some(200)],
+        "the logged-out fetch, then one signed in"
+    );
+    assert_eq!(post.csrf.fetched, Some(sources[1].id));
+    assert_eq!(status(post), Some(303), "{post:?}");
+    assert_eq!(after.0 - before.0, 1);
+    assert_eq!(
+        after.1 - before.1,
+        0,
+        "the sign-in form's token never went out"
+    );
+}
+
+/// bn-20g8: a send prepared at login generation N whose answer is read after
+/// a relogin to N+1 teaches nothing. The page it fetched is the sign-in form,
+/// which carries a token of its own, and still it is not learned: the next
+/// POST fetches its source. Without the generation check that token would be
+/// learned fresh and no fetch would be made.
+#[test]
+fn an_answer_of_an_older_login_generation_teaches_no_token() {
+    let _turn = crate::testbed_spa::turn();
+    let before = counters();
+    let ran = run(36, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        logged_out_on_401(&ctl, FORM_ON_OTHER);
+        // Prepared at generation 0.
+        let old = ctl
+            .sender
+            .prepare(
+                &cx,
+                SessionRequest::new(send(APP, "GET", "/app/login", &[], None), as_alice()),
+            )
+            .await
+            .expect("prepare");
+        // The app ends her session; a relogin moves her to generation 1.
+        ctl.sender
+            .send(
+                &cx,
+                SessionRequest::new(
+                    send(APP, "POST", "/app/_expire?all=1", &[], None),
+                    as_alice(),
+                ),
+            )
+            .await
+            .expect("expire");
+        let me = get_me(&cx, &ctl).await;
+        let old = ctl.sender.send_prepared(&cx, old).await.expect("old send");
+        let learned_by_old = old.csrf.learned;
+        let post = profile_post(&cx, &ctl).await;
+        (me, status(&old), learned_by_old, post)
+    });
+    let after = counters();
+    let (me, old_status, learned, post) = &ran.out;
+    assert_eq!(
+        me.relogin.as_ref().map(|r| r.action.as_str()),
+        Some(login::RELOGGED_IN)
+    );
+    assert_eq!(*old_status, Some(200), "the old send's page had a token");
+    assert_eq!(*learned, 0, "an older generation teaches nothing");
+    assert_eq!(status(post), Some(303), "{post:?}");
+    assert_eq!(source_flows(&ran.flows).len(), 1, "the POST fetched");
+    assert_eq!(after.1 - before.1, 0, "no stale token went out");
+}
+
+/// bn-20g8: a retry carries its first send's whole stamp (the sender sets
+/// `learn_stamp` on every retry; `learn_as` sets it the same way). A send
+/// that learns as generation 0 after a relogin to 1 learns nothing; the same
+/// send as the current stamp does.
+#[test]
+fn a_retry_across_a_relogin_learns_nothing_and_a_current_send_does() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(37, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        logged_out_on_401(&ctl, FORM_ON_OTHER);
+        // The first send's stamp, taken before the relogin.
+        let first = ctl.sessions.stamp_now(&alice_name()).expect("stamp");
+        ctl.sender
+            .send(
+                &cx,
+                SessionRequest::new(
+                    send(APP, "POST", "/app/_expire?all=1", &[], None),
+                    as_alice(),
+                ),
+            )
+            .await
+            .expect("expire");
+        let me = get_me(&cx, &ctl).await;
+        let retry = ctl
+            .sender
+            .send(
+                &cx,
+                SessionRequest::new(send(APP, "GET", "/app/profile", &[], None), as_alice())
+                    .with_options(SendOptions::default().learn_as(first)),
+            )
+            .await
+            .expect("retry");
+        let current = ctl
+            .sender
+            .send(
+                &cx,
+                SessionRequest::new(send(APP, "GET", "/app/profile", &[], None), as_alice()),
+            )
+            .await
+            .expect("current");
+        (me, retry.csrf.learned, current.csrf.learned)
+    });
+    let (me, retry, current) = &ran.out;
+    assert!(me.relogin.is_some());
+    assert_eq!(*retry, 0);
+    assert!(*current > 0);
+}
+
+/// bn-20g8: the generation check and the storing of a token are one registry
+/// operation. A hook pauses between the answer (read, carrying a token) and
+/// its storage, and a login completes there: the old answer is not stored
+/// fresh after the login spent every token, and the next POST refetches.
+#[test]
+fn a_login_completing_between_an_answer_and_its_storage_means_nothing_is_stored() {
+    let _turn = crate::testbed_spa::turn();
+    let before = counters();
+    let ran = run(38, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        let old = ctl
+            .sender
+            .prepare(
+                &cx,
+                SessionRequest::new(send(APP, "GET", "/app/profile", &[], None), as_alice()),
+            )
+            .await
+            .expect("prepare");
+        let fired = Arc::new(AtomicBool::new(false));
+        let (sessions, f) = (ctl.sessions.clone(), Arc::clone(&fired));
+        ctl.sessions.set_before_learn_hook(Some(Arc::new(move || {
+            // Once: the login completes while the answer waits.
+            if !f.swap(true, Ordering::SeqCst) {
+                assert!(sessions.login_completed(&alice_name(), 1));
+            }
+        })));
+        let old = ctl.sender.send_prepared(&cx, old).await.expect("old send");
+        ctl.sessions.set_before_learn_hook(None);
+        let paused = fired.load(Ordering::SeqCst);
+        let held = !spent(&ctl);
+        let post = profile_post(&cx, &ctl).await;
+        (paused, status(&old), old.csrf.learned, held, post)
+    });
+    let after = counters();
+    let (paused, old_status, learned, held, post) = &ran.out;
+    assert!(*paused, "the pause was reached");
+    assert_eq!(*old_status, Some(200), "the answer carried a token");
+    assert_eq!(*learned, 0);
+    assert!(!*held, "no token was stored fresh after the login");
+    assert_eq!(status(post), Some(303), "{post:?}");
+    assert_eq!(source_flows(&ran.flows).len(), 1, "the POST fetched");
+    assert_eq!(after.1 - before.1, 0, "no stale token went out");
+}
+
+/// bn-20g8: an answer for a session that was removed and made again under
+/// its name is not learned (it fails closed).
+#[test]
+fn an_answer_of_a_recreated_session_is_not_learned() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(39, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        let old = ctl
+            .sender
+            .prepare(
+                &cx,
+                SessionRequest::new(send(APP, "GET", "/app/profile", &[], None), as_alice()),
+            )
+            .await
+            .expect("prepare");
+        let sessions = ctl.sessions.clone();
+        ctl.sessions.set_before_learn_hook(Some(Arc::new(move || {
+            if sessions.remove(&alice_name()) {
+                sessions.insert(alice());
+            }
+        })));
+        let old = ctl.sender.send_prepared(&cx, old).await.expect("old send");
+        ctl.sessions.set_before_learn_hook(None);
+        let any = ctl
+            .sessions
+            .with(&alice_name(), |s| s.csrf.fresh("csrftoken").is_some())
+            .expect("alice again");
+        (status(&old), old.csrf.learned, any)
+    });
+    assert_eq!(ran.out, (Some(200), 0, false));
+}
+
+/// bn-20g8: a retry carries the first send's whole stamp, incarnation
+/// included. The first send's stamp is taken, the session is removed and
+/// made again, and the retry (sent as that stamp, as the sender sends every
+/// retry) teaches the new session nothing. The stamp builder drives this,
+/// not a real retry: an unknown-outcome retry that crosses a removal cannot
+/// be made deterministic on the peer fault API.
+#[test]
+fn a_retry_across_a_removed_and_recreated_session_learns_nothing() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(40, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        let first = ctl.sessions.stamp_now(&alice_name()).expect("stamp");
+        assert!(ctl.sessions.remove(&alice_name()));
+        ctl.sessions.insert(alice());
+        let retry = ctl
+            .sender
+            .send(
+                &cx,
+                SessionRequest::new(send(APP, "GET", "/app/login", &[], None), as_alice())
+                    .with_options(SendOptions::default().learn_as(first)),
+            )
+            .await
+            .expect("retry");
+        let held = ctl
+            .sessions
+            .with(&alice_name(), |s| s.csrf.fresh("csrftoken").is_some())
+            .expect("alice again");
+        (status(&retry), retry.csrf.learned, held)
+    });
+    assert_eq!(ran.out, (Some(200), 0, false));
+}
+
+// ---- bn-20g8: a replacement from outside is a new life ----------------------------
+
+/// The store row as a command left it (`sessions capture NAME --replace`):
+/// what the engine reads again at `invalidate`.
+struct Row(std::sync::Mutex<Option<Session>>);
+
+impl teapot_engine::sessions::Persist for Row {
+    fn save(&self, _: &Session, _: bool) -> Result<bool, String> {
+        Ok(true)
+    }
+    fn learned(
+        &self,
+        _: &SessionName,
+        _: &[teapot_engine::sessions::JarChange],
+        _: Option<OffsetDateTime>,
+    ) -> Result<bool, String> {
+        Ok(true)
+    }
+    fn remove(&self, _: &SessionName) -> Result<(), String> {
+        Ok(())
+    }
+    fn load(&self, _: &SessionName) -> Result<Option<Session>, String> {
+        Ok(self.0.lock().expect("row").clone())
+    }
+    fn default_session(&self) -> Result<Option<SessionRef>, String> {
+        Ok(None)
+    }
+}
+
+/// A command replaces alice's credentials in the store (a header, or a
+/// cookie that is not the app's sign-in) and says so.
+fn replace_from_outside(sessions: &Sessions, with_header: bool) {
+    let mut row = sessions.with(&alice_name(), Clone::clone).expect("alice");
+    if with_header {
+        row.set_header(
+            teapot_core::session::ExtraHeader::new("X-Api-Key", Secret::new("k2")).expect("header"),
+        )
+        .expect("set");
+    } else {
+        let at = teapot_core::cookie::CookieRequest::new("http", APP.as_bytes(), b"/")
+            .expect("cookie request");
+        row.jar
+            .set_cookie(b"theme=dark; Path=/", &at, fixed_time())
+            .expect("cookie");
+    }
+    sessions.persist_with(Arc::new(Row(std::sync::Mutex::new(Some(row)))));
+    sessions.invalidate(Some(&alice_name()));
+}
+
+/// A fresh token, then `sessions capture --replace` (a new header): the
+/// token is spent, and the next POST fetches its source page.
+#[test]
+fn a_replacement_from_outside_spends_the_token_and_the_next_post_refetches() {
+    let _turn = crate::testbed_spa::turn();
+    let before = counters();
+    let ran = run(41, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        let fresh = !spent(&ctl);
+        replace_from_outside(&ctl.sessions, true);
+        let after = spent(&ctl);
+        let post = profile_post(&cx, &ctl).await;
+        (fresh, after, post)
+    });
+    let after = counters();
+    let (fresh, spent_after, post) = &ran.out;
+    assert!(*fresh && *spent_after);
+    assert_eq!(status(post), Some(303), "{post:?}");
+    assert_eq!(source_flows(&ran.flows).len(), 1, "one source fetch");
+    assert_eq!(after.1 - before.1, 0);
+}
+
+/// `sessions capture --replace` that captured the very same credential bytes:
+/// the row is written as a new life (`save_new_life` moves its login
+/// generation past the engine's), nothing else differs.
+fn recapture_same_bytes(sessions: &Sessions) {
+    let mut row = sessions.with(&alice_name(), Clone::clone).expect("alice");
+    let stored = row.login_generation;
+    teapot_store::sessions::begin_new_life(&mut row, stored);
+    sessions.persist_with(Arc::new(Row(std::sync::Mutex::new(Some(row)))));
+    sessions.invalidate(Some(&alice_name()));
+}
+
+/// The same recapture made while no engine held the session (offline, or a
+/// cold start): the session leaves memory, the row is written as a new life,
+/// and the engine loads it as written, with no entry to compare against.
+fn recapture_cold(sessions: &Sessions, change_credentials: bool) {
+    let mut row = sessions.with(&alice_name(), Clone::clone).expect("alice");
+    sessions.persist_with(Arc::new(Row(std::sync::Mutex::new(None))));
+    sessions.invalidate(Some(&alice_name()));
+    assert!(
+        sessions.with(&alice_name(), |_| ()).is_none(),
+        "alice left memory"
+    );
+    if change_credentials {
+        row.set_header(
+            teapot_core::session::ExtraHeader::new("X-Api-Key", Secret::new("k3")).expect("header"),
+        )
+        .expect("set");
+    }
+    let stored = row.login_generation;
+    teapot_store::sessions::begin_new_life(&mut row, stored);
+    sessions.persist_with(Arc::new(Row(std::sync::Mutex::new(Some(row)))));
+    sessions.invalidate(Some(&alice_name()));
+}
+
+/// A command's capture of alice (bn-20g8), written straight to the store as
+/// `sessions capture` writes it, while the engine's write-behind of her row
+/// still waits: the same bytes as stored, a new life. Its generation.
+fn capture_behind_the_engine(ctl: &Ctl) -> u64 {
+    ctl.capture
+        .run_on_writer(|conn, _, _, _| {
+            let row = teapot_store::sessions::load(conn, &alice_name())
+                .expect("load")
+                .expect("alice's row");
+            teapot_store::writer::WriterJobOutcome::no_flow_change(
+                teapot_store::sessions::save_new_life(conn, &row).expect("new life"),
+            )
+        })
+        .expect("writer")
+}
+
+/// alice's row as a cold start would load it.
+fn stored_alice(ctl: &Ctl) -> Session {
+    ctl.capture
+        .run_on_writer(|conn, _, _, _| {
+            teapot_store::writer::WriterJobOutcome::no_flow_change(
+                teapot_store::sessions::load(conn, &alice_name())
+                    .expect("load")
+                    .expect("alice's row"),
+            )
+        })
+        .expect("writer")
+}
+
+/// The reviewer's ordering (bn-20g8 round 5): the engine holds a fresh token
+/// in a write it has not made yet; a capture commits a new life in the
+/// store; then the delayed write runs; then the engine stops before any
+/// repair. The delayed write is of the old life, so the store refuses it:
+/// the row a restart loads keeps the new life and no fresh token, and the
+/// stale copy leaves memory. Both write kinds: the write that follows the
+/// login, and a learned-token write over a row already flushed.
+#[test]
+fn a_write_queued_before_a_capture_never_lands_on_the_new_life() {
+    for (seed, flushed_first) in [(48, false), (49, true)] {
+        let _turn = crate::testbed_spa::turn();
+        let ran = run(seed, move |cx, ctl| async move {
+            login(&cx, &ctl).await;
+            if flushed_first {
+                // The login's row is written; a later page teaches a new
+                // token, which waits as a learned-token write.
+                ctl.sessions.flush();
+                let page = ctl
+                    .sender
+                    .send(
+                        &cx,
+                        SessionRequest::new(
+                            send(APP, "GET", "/app/profile", &[], None),
+                            as_alice(),
+                        ),
+                    )
+                    .await
+                    .expect("profile page");
+                assert_eq!(status(&page), Some(200));
+            }
+            let fresh_in_memory = !spent(&ctl);
+            let generation = capture_behind_the_engine(&ctl);
+            // The delayed write-behind, after the capture committed.
+            ctl.sessions.flush();
+            let left_memory = ctl.sessions.with(&alice_name(), |_| ()).is_none();
+            // A restart here, before any repair flush, loads this.
+            let row = stored_alice(&ctl);
+            (fresh_in_memory, generation, left_memory, row)
+        });
+        let (fresh_in_memory, generation, left_memory, row) = &ran.out;
+        assert!(
+            *fresh_in_memory,
+            "flushed first {flushed_first}: the engine held a fresh token"
+        );
+        assert!(
+            *left_memory,
+            "flushed first {flushed_first}: the stale copy left memory"
+        );
+        assert_eq!(
+            row.login_generation, *generation,
+            "flushed first {flushed_first}"
+        );
+        assert!(
+            row.csrf.fresh("csrftoken").is_none(),
+            "flushed first {flushed_first}: the old life's token came back"
+        );
+        // And the teardown wrote nothing of the old life either.
+        let end = ran
+            .sessions
+            .iter()
+            .find(|s| s.name == alice_name())
+            .expect("alice at the end");
+        assert_eq!(
+            end.login_generation, *generation,
+            "flushed first {flushed_first}"
+        );
+        assert!(
+            end.csrf.fresh("csrftoken").is_none(),
+            "flushed first {flushed_first}"
+        );
+    }
+}
+
+/// A recapture the engine did not see happen (offline or before a start),
+/// with the same or changed credentials: the row it loads holds no fresh
+/// token of the old life, so the first POST fetches its source.
+#[test]
+fn a_cold_recapture_leaves_no_fresh_token_and_the_first_post_refetches() {
+    for (seed, change) in [(46, false), (47, true)] {
+        let _turn = crate::testbed_spa::turn();
+        let ran = run(seed, move |cx, ctl| async move {
+            login(&cx, &ctl).await;
+            let fresh = !spent(&ctl);
+            recapture_cold(&ctl.sessions, change);
+            let after = spent(&ctl);
+            let post = profile_post(&cx, &ctl).await;
+            (fresh, after, post)
+        });
+        let (fresh, spent_after, post) = &ran.out;
+        assert!(*fresh && *spent_after, "change {change}");
+        assert_eq!(status(post), Some(303), "change {change}: {post:?}");
+        assert_eq!(
+            source_flows(&ran.flows).len(),
+            1,
+            "change {change}: one source fetch"
+        );
+    }
+}
+
+/// A recapture with identical credentials is a new life too: the fresh
+/// token is spent and the next POST fetches its source page.
+#[test]
+fn a_recapture_with_the_same_credentials_spends_the_token_and_the_next_post_refetches() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(44, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        let fresh = !spent(&ctl);
+        recapture_same_bytes(&ctl.sessions);
+        let after = spent(&ctl);
+        let post = profile_post(&cx, &ctl).await;
+        (fresh, after, post)
+    });
+    let (fresh, spent_after, post) = &ran.out;
+    assert!(*fresh && *spent_after);
+    assert_eq!(status(post), Some(303), "{post:?}");
+    assert_eq!(source_flows(&ran.flows).len(), 1, "one source fetch");
+}
+
+/// An answer on its way across a same-bytes recapture learns nothing.
+#[test]
+fn an_answer_paused_across_a_same_bytes_recapture_learns_nothing() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(45, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        let old = ctl
+            .sender
+            .prepare(
+                &cx,
+                SessionRequest::new(send(APP, "GET", "/app/profile", &[], None), as_alice()),
+            )
+            .await
+            .expect("prepare");
+        let sessions = ctl.sessions.clone();
+        ctl.sessions.set_before_learn_hook(Some(Arc::new(move || {
+            recapture_same_bytes(&sessions);
+        })));
+        let old = ctl.sender.send_prepared(&cx, old).await.expect("old send");
+        ctl.sessions.set_before_learn_hook(None);
+        let held = !spent(&ctl);
+        (status(&old), old.csrf.learned, held)
+    });
+    let (old_status, learned, held) = &ran.out;
+    assert_eq!(*old_status, Some(200));
+    assert_eq!(*learned, 0);
+    assert!(!*held);
+}
+
+/// A replacement of the cookies alone counts too.
+#[test]
+fn a_cookie_replacement_from_outside_spends_the_token_too() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(42, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        replace_from_outside(&ctl.sessions, false);
+        profile_post(&cx, &ctl).await
+    });
+    let post = &ran.out;
+    assert_eq!(status(post), Some(303), "{post:?}");
+    assert_eq!(source_flows(&ran.flows).len(), 1, "one source fetch");
+}
+
+/// An answer on its way across the replacement learns nothing; the next POST
+/// fetches.
+#[test]
+fn an_answer_paused_across_a_replacement_learns_nothing() {
+    let _turn = crate::testbed_spa::turn();
+    let ran = run(43, |cx, ctl| async move {
+        login(&cx, &ctl).await;
+        let old = ctl
+            .sender
+            .prepare(
+                &cx,
+                SessionRequest::new(send(APP, "GET", "/app/profile", &[], None), as_alice()),
+            )
+            .await
+            .expect("prepare");
+        let sessions = ctl.sessions.clone();
+        ctl.sessions.set_before_learn_hook(Some(Arc::new(move || {
+            replace_from_outside(&sessions, true);
+        })));
+        let old = ctl.sender.send_prepared(&cx, old).await.expect("old send");
+        ctl.sessions.set_before_learn_hook(None);
+        let held = !spent(&ctl);
+        let post = profile_post(&cx, &ctl).await;
+        (status(&old), old.csrf.learned, held, post)
+    });
+    let (old_status, learned, held, post) = &ran.out;
+    assert_eq!(*old_status, Some(200));
+    assert_eq!(*learned, 0);
+    assert!(!*held);
+    assert_eq!(status(post), Some(303), "{post:?}");
+    assert_eq!(source_flows(&ran.flows).len(), 1);
 }

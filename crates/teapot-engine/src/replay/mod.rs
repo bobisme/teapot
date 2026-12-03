@@ -343,9 +343,12 @@ pub trait HopSession: std::marker::Send + Sync {
     fn name(&self) -> Option<&str>;
     /// bn-2pcb: judges a hop's answer once it is read and classified (the
     /// logged-out rule, `crate::sessions::logged_out`). Synchronous and
-    /// short, like the others. Does nothing by default.
-    fn judge(&self, answer: &HopAnswer<'_>) {
+    /// short, like the others. Returns true when the answer was judged
+    /// logged out (bn-20g8: no CSRF token is learned from it). Does nothing
+    /// and returns false by default.
+    fn judge(&self, answer: &HopAnswer<'_>) -> bool {
         let _ = answer;
+        false
     }
 }
 

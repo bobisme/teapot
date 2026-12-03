@@ -413,3 +413,95 @@ fn a_corrupt_row_is_an_error_that_quotes_no_value() {
         save(&mut conn, &session).expect("restore");
     }
 }
+
+/// bn-20g8: a write from outside the engine is a new life of the row: its
+/// login generation moves past both the stored one and the caller's, even
+/// when the credentials are byte for byte the same.
+#[test]
+fn a_write_behind_copy_lands_only_on_the_life_it_was_taken_from() {
+    // bn-20g8 round 5: the engine's queued copy of a row must never put the
+    // old life back after a capture, an import or a re-creation.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_dir, _lock, mut conn) = project(tmp.path());
+    let session = full_session();
+    save(&mut conn, &session).expect("save");
+    let copy = load(&conn, &session.name).expect("load").expect("row");
+    let life = RowLife::of(&copy);
+
+    // The same life: both write kinds land.
+    assert!(save_behind(&mut conn, &copy, false).expect("whole"));
+    assert!(
+        update_behind(&mut conn, &copy.name, life, |row| row.last_used_at = None).expect("learned")
+    );
+
+    // A new life written from outside: the old copy is refused, whole or learned.
+    let generation = save_new_life(&mut conn, &copy).expect("new life");
+    assert!(!save_behind(&mut conn, &copy, false).expect("whole"));
+    assert!(!save_behind(&mut conn, &copy, true).expect("whole, create"));
+    let mut touched = false;
+    assert!(!update_behind(&mut conn, &copy.name, life, |_| touched = true).expect("learned"));
+    assert!(!touched, "the edit never runs on another life");
+    assert_eq!(
+        load(&conn, &session.name)
+            .expect("load")
+            .expect("row")
+            .login_generation,
+        generation
+    );
+
+    // Removed and re-created (a fresh created_at), even at a lower
+    // generation than the copy: another life, refused.
+    remove(&mut conn, &session.name).expect("remove");
+    let mut again = session.clone();
+    again.created_at = session.created_at + Duration::seconds(1);
+    again.login_generation = 0;
+    save(&mut conn, &again).expect("re-create");
+    let mut ahead = copy.clone();
+    ahead.login_generation = 99;
+    assert!(!save_behind(&mut conn, &ahead, true).expect("whole"));
+    assert!(!update_behind(&mut conn, &ahead.name, RowLife::of(&ahead), |_| ()).expect("learned"));
+    assert_eq!(load(&conn, &session.name).expect("load").expect("row"), {
+        let mut stored = again.clone();
+        stored.login = None;
+        stored.logged_out = None;
+        stored.probe = None;
+        stored
+    });
+
+    // Gone: nothing written, and a create inserts.
+    remove(&mut conn, &session.name).expect("remove");
+    assert!(!update_behind(&mut conn, &copy.name, life, |_| ()).expect("learned"));
+    assert!(!save_behind(&mut conn, &copy, false).expect("whole"));
+    assert!(save_behind(&mut conn, &copy, true).expect("create"));
+}
+
+#[test]
+fn a_new_life_write_moves_the_login_generation_past_both_sides() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_dir, _lock, mut conn) = project(tmp.path());
+    let mut session = full_session();
+    session.login_generation = 4;
+    save(&mut conn, &session).expect("save");
+
+    // The same bytes, from a caller that built the session afresh (generation 0).
+    let mut afresh = session.clone();
+    afresh.login_generation = 0;
+    assert_eq!(save_new_life(&mut conn, &afresh).expect("new life"), 5);
+    assert_eq!(
+        load(&conn, &session.name)
+            .expect("load")
+            .expect("row")
+            .login_generation,
+        5
+    );
+
+    // A caller ahead of the row wins, plus one.
+    afresh.login_generation = 9;
+    assert_eq!(save_new_life(&mut conn, &afresh).expect("new life"), 10);
+
+    // No row yet: the first life is the caller's generation plus one.
+    let mut new = full_session();
+    new.name = name("bob");
+    new.login_generation = 0;
+    assert_eq!(save_new_life(&mut conn, &new).expect("insert"), 1);
+}

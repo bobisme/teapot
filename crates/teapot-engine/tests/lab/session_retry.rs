@@ -856,13 +856,21 @@ fn a_logged_out_csrf_source_attributes_login_only_when_the_outer_send_has_a_run(
     assert!(sent.csrf.fetched.is_some(), "a real CSRF source fetch ran");
     assert_eq!(logins, 1, "the logged-out source caused one login");
     // bn-30ze: the relogin runs outside the session's CSRF turn, and the
-    // send looks again before one more fetch: the login's form left a fresh
-    // token, so the source page is not fetched again.
+    // send looks again before one more fetch. bn-20g8: the login spent the
+    // token its form left, whose source page is the sign-in form: it is
+    // fetched once more (a third `/app/login`).
     assert_eq!(sent.csrf.relogin, Some(login::RELOGGED_IN), "{sent:?}");
     assert_eq!(on(&grouped.flows, "/app/api/me"), 1, "the source only");
-    assert_eq!(on(&grouped.flows, "/app/login"), 2, "login macro steps");
+    assert_eq!(
+        on(&grouped.flows, "/app/login"),
+        3,
+        "login macro steps, and the token's source page after them"
+    );
     assert_eq!(on(&grouped.flows, "/app/api/basket"), 1, "outer send");
-    assert_eq!(grouped.units, 4, "source, login steps and outer send");
+    assert_eq!(
+        grouped.units, 5,
+        "source, login steps, the source after them and outer send"
+    );
     assert_eq!(jobs.len(), 1, "only the login-turn winner owns a job");
     let winner = &jobs[0];
     assert_eq!(winner.job.kind, login::JOB_KIND);
@@ -895,7 +903,7 @@ fn a_logged_out_csrf_source_attributes_login_only_when_the_outer_send_has_a_run(
     assert!(sent.csrf.fetched.is_some());
     assert_eq!(sent.csrf.relogin, Some(login::RELOGGED_IN), "{sent:?}");
     assert_eq!(logins, 1);
-    assert_eq!(shared.units, 4);
+    assert_eq!(shared.units, 5);
     assert_eq!(jobs.len(), 1);
     let login = &jobs[0];
     assert_eq!(login.job.kind, teapot_engine::sessions::login::JOB_KIND);

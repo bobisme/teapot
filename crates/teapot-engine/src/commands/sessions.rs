@@ -204,7 +204,9 @@ fn fill_session(conn: &mut Connection, fill: &SessionFill) -> Result<(), Command
             })?;
         }
         session.updated_at = fill.now;
-        store::save(conn, &session).map_err(|e| store_error(&e))?;
+        // bn-20g8: credentials written from outside the engine are a new
+        // life of the session, whatever their bytes.
+        store::save_new_life(conn, &session).map_err(|e| store_error(&e))?;
     }
     for secret in &fill.secrets {
         let name = SecretName::new(&secret.name).map_err(|e| session_error(&e))?;

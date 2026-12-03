@@ -100,6 +100,8 @@ pub(super) struct Again {
     request: SessionRequest,
     name: Option<SessionName>,
     generation: u64,
+    /// bn-20g8: the first send's stamp, carried whole by every retry.
+    stamp: Option<super::registry::Stamp>,
     /// The job's unknown-outcome retry applies.
     unknown: bool,
     /// An eligible job challenge may make one audited backend decision.
@@ -369,12 +371,16 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         let generation = name
             .as_ref()
             .map_or(0, |n| self.logins.generation(&self.sessions, n));
+        let stamp = name
+            .as_ref()
+            .and_then(|n| self.sessions.stamp(n, generation));
         let mut request = request.clone();
         request.send.session = None;
         Some(Again {
             request,
             name,
             generation,
+            stamp,
             unknown,
             challenge,
             challenge_retry,
@@ -456,6 +462,8 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         let parent = first_flow(&first);
         let mut request = again.request.clone();
         request.options.retry_unknown_once = false;
+        // bn-20g8: a retry teaches nothing the first send could not.
+        request.options.learn_stamp = again.stamp;
         request.send.parent = parent;
         request
             .send
@@ -558,6 +566,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         let mut request = again.request.clone();
         request.options.retry_unknown_once = false;
         request.options.clearance_record = Some(clearance.record_id);
+        request.options.learn_stamp = again.stamp;
         request.send.parent = hop.flow;
         request
             .send
@@ -649,6 +658,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         let first = sent.replayed.hops.last().and_then(|h| h.flow);
         let mut request = again.request.clone();
         request.options.retry_unknown_once = false;
+        request.options.learn_stamp = again.stamp;
         if first.is_some() {
             request.send.parent = first;
         }
