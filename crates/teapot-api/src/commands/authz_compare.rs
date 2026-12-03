@@ -10,7 +10,7 @@
 //! | Class | What it means |
 //! |---|---|
 //! | `same` | the candidate got what the reference got: an IDOR when it should not have. Marked, when the candidate is another session, with the code `authz matrix` shows for the cell (`surprise`: `public` when anonymous got the same too, `seen-only-as` when the site map saw it only in other sessions' traffic, else `check`) |
-//! | `own-data` | the answers differ only in each session's own identity (a profile page that names who asks, or a "Signed in as" banner around another user's data: masking cannot tell whose the rest is). A hint for review, never a pass: marked `own-data` (`surprise`) like a `same` (`similarity`: before the identities were masked). See "Identity" below |
+//! | `own-data` | the answers differ only in each session's own identity (a profile page that names who asks, or a "Signed in as" banner around another user's data: masking cannot tell whose the rest is). A hint for review, never a pass: marked `own-data` (`surprise`) like a `same` (`similarity`: before the identities were masked). Cleared only by structured owner evidence (reason `owner-evidence`, `owner`; bn-2xgm). See "Identity" below |
 //! | `different` | answered, not the same (`similarity`) |
 //! | `denied` | refused (`reason`: `unauthorized`, `forbidden`, `not-found`, `redirect`, `soft-denial`, `logged-out`) |
 //! | `blocked` | not judged: a challenge or a refused send (`challenge`, `reference-challenge`, `egress-blocked`, or the refusal's own reason) |
@@ -76,6 +76,31 @@
 //!   `blocked` class with the reason `other-identity` in place of its own
 //!   (only the class promotion needs equal status classes);
 //! - otherwise the class is the one without masking.
+//!
+//! bn-2xgm: only structured owner evidence clears a cell
+//! (`teapot_core::authz::owner`). Where the class would be `same` or
+//! `own-data` and each answer names its own session (and neither the
+//! other), every answer must be whole JSON with exactly one object outside
+//! a top-level viewer envelope (`user`, `viewer`, `me`, `session`,
+//! `account`, ...) whose fields hold the candidate's own declared value in
+//! its answer and the reference's at the same path in every reference
+//! answer (a derived value never proves an owner: `identity-derived`),
+//! and at least two protected fields (leaves strictly outside the envelope
+//! and the whole owner object, not named as an id or a clock, not a flag
+//! such as a boolean or
+//! a role, the same in every reference answer) must differ. Then the cell is `own-data` with the reason
+//! `owner-evidence`, not surprising, no finding and no control; its row's
+//! `owner` holds the owner object's path, its following fields' paths and
+//! the counts of protected fields compared and changed. Otherwise `owner`
+//! says why there is no evidence (`envelope-only`, `identity-derived`,
+//! `protected-unchanged`, `few-changes`, `owner-not-object`, `owner-is-root`,
+//! `container-collision`, `duplicate-member`, `identity-outside-owner`,
+//! `not-json`, `several-owner-paths`,
+//! `identity-truncated`, `ambiguous`, ...) and the cell keeps its class and its review signal. Paths and
+//! counts only, never a value and never a key: a path shows only the
+//! structure, every object key as `[key]` (`$.data.owner` is
+//! `$[key][key]`), an identity key as `["{identity}"]`, array indices as
+//! they are. The store keeps the reason only.
 //!
 //! A binary answer is never masked: a binary second or further reference
 //! is left out of the identity check, and a binary reference or candidate
@@ -203,6 +228,11 @@ pub mod reasons {
     /// cr-uxh733 of bn-28z2). Every `own-data` cell is surprising, with
     /// this reason or without it (an older run).
     pub const DECLARED_IDENTITY: &str = teapot_core::authz::OWN_DATA_PROOF;
+    /// On an `own-data` cell: structured owner evidence cleared it
+    /// (bn-2xgm). The row's `owner` says which owner object followed the
+    /// identity and how many protected fields changed. Such a cell is not
+    /// surprising.
+    pub const OWNER_EVIDENCE: &str = teapot_core::authz::OWNER_EVIDENCE;
     /// On a `same` or `different` cell: own data nothing declared proves.
     ///
     /// The answers differ only in each
@@ -329,6 +359,17 @@ pub struct CompareRow {
     /// `identity-partial`, `public`, `seen-only-as` or `check`, the word `authz matrix` shows for the same
     /// cell (bn-32pm); null when it is not.
     pub surprise: Option<teapot_core::authz::Surprise>,
+    /// bn-2xgm: on a cell whose class would be `same` or `own-data` and
+    /// whose answers each name their own session: the structured owner
+    /// evidence (`evidence: found`, the owner object's `path`, its
+    /// following `fields`, and how many `protected` fields were compared
+    /// and `changed`: the cell is `own-data` with the reason
+    /// `owner-evidence`, and cleared) or why there is none (`evidence:
+    /// missing` and a `reason` code: the cell keeps its class and its
+    /// review signal). Paths and counts only, never a value; null when the
+    /// question did not arise or the row was not judged in this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<teapot_core::authz::OwnerCheck>,
 }
 
 /// Cells per class.
@@ -432,6 +473,9 @@ impl Command for AuthzCompare {
          What varies between the two references (a timestamp, a request id) is masked first, and so is each session's own identity \
          (from its tokens, its login macro and its own who-am-I answers; never shown): one user's identity in the other's answer \
          stays same or different with the reason other-identity, and is marked other-identity (a leak) whatever its class. \
+         An own-data cell is a hint for review unless structured owner evidence clears it (reason owner-evidence: one owner \
+         object outside a viewer envelope follows each declared identity in JSON and protected fields outside the envelope and \
+         the owner object, other than flags, changed; the row's owner shows the paths and counts, or why there is none). \
          By default only GET and HEAD go out and nothing asks for a confirmation: the level-2 line below is about `--methods all` only, \
          which sends state-changing requests again (off a terminal it needs --yes; the confirmation says how many are sent per session). Each flow costs 2 units plus one per session; --dry-run prints that count beside the \
          units left and sends nothing; --max-requests is the job's budget. \

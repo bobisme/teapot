@@ -22,6 +22,9 @@
 //! | `GET /app/me/wallet` | LEAKY: JSON `viewer` (the caller) around one account's balance and recovery hint ([`WALLET_ACCOUNT`]), the same for every user; logged out `401` |
 //! | `GET /app/me/statement` | LEAKY: "Signed in as <caller>" around one account's statement ([`STATEMENT`]), the same for every user; logged out `401` |
 //! | `GET /app/me/orders` | the caller's own order feed ([`feed`]) under "Signed in as <caller>": per-user data; logged out `401` |
+//! | `GET /app/me/account` | JSON: the caller's own account ([`account`]): `data.owner` names the caller, `data.orders` are the caller's own, beside a large shared catalog; logged out `401` |
+//! | `GET /app/me/vault` | LEAKY to the logged out: JSON, [`account`]'s shape under a tenant keyed by [`KEY_MARK`], with an owner field keyed by it ([`vault`]); logged out, alice's vault |
+//! | `GET /app/me/ledger` | LEAKY: JSON, one account's ledger ([`ledger`]) for every user, only `data.owner` names the caller; its two epoch fields never change, and the `Date` header is near them for alice only; logged out `401` |
 //! | `GET /app/passes/{name}` | ROTATES and LEAKS: user `name`'s newest pass ([`pass`]) to any logged-in user, as JSON; the caller's own first gets a new pass (`Set-Cookie: pass=`, a JWT whose `sub` is it); unknown `404`; logged out `401` |
 //! | `GET /app/passes/{name}/first` | LEAKY: user `name`'s first pass, never a new one; unknown `404`; logged out `401` |
 //!
@@ -41,6 +44,23 @@
 //! in a token cookie, so the identity a comparison knows for a session
 //! must follow its jar; another user's read shows the newest pass, and
 //! `first` the oldest. The counts are per process ([`super::state`]).
+//!
+//! `account` is own data with structured owner evidence (bn-2xgm): the
+//! owner object follows the caller's identity and the caller's own orders
+//! differ from user to user, while the shared catalog keeps two users'
+//! answers above the `same` threshold. `wallet` (a `viewer` envelope) and
+//! `statement` (an HTML banner) have no such evidence.
+//!
+//! `vault` is own data with owner evidence whose path holds keys that are
+//! the target's text (review th-2zgsq7 of bn-2xgm): the evidence must show
+//! them as `[key]`, never [`KEY_MARK`]. Logged out it answers alice's
+//! vault, so a scan has a finding whose detail carries bob's evidence.
+//!
+//! `ledger` is the leak a `Date` header must not hide (review th-1hmzma of
+//! bn-2xgm): the numbers `opened` and `closed` are the same for everyone,
+//! but alice's `Date` is near them (so they read as times) and everyone
+//! else's is 1970 (so they read as numbers). Only raw values that differ
+//! are a change: no owner evidence, and the `own-data` finding stays.
 //!
 //! `people/{name}?feed=1` is the leak with enough other changes (review
 //! cr-uxh733 of bn-28z2): another user's card and the caller's own order
@@ -122,6 +142,24 @@ pub const ROUTES: &[AppRoute] = &[
         "/app/me/orders",
         "orders",
         "the caller's own order feed",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/me/account",
+        "account",
+        "JSON: the caller's own account (owner, orders) beside a shared catalog",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/me/vault",
+        "vault",
+        "LEAKY to the logged out: the caller's own account under keys that are the target's text",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/me/ledger",
+        "ledger",
+        "LEAKY: one account's ledger for every user, the Date near its epoch fields for alice only",
     ),
     AppRoute::new(
         "GET",
@@ -250,6 +288,79 @@ pub fn feed(caller: &str) -> String {
     out
 }
 
+/// Items in the shared catalog of [`account`].
+pub const CATALOG_ITEMS: u32 = 60;
+
+/// The caller's own account as JSON.
+///
+/// `data.owner` (name and e-mail), `data.orders` (two orders whose ids and
+/// totals follow from the caller's name), and a catalog of
+/// [`CATALOG_ITEMS`] items that is the same for every user.
+#[must_use]
+pub fn account(caller: &str) -> serde_json::Value {
+    let seed: u32 = caller.bytes().map(u32::from).sum();
+    let orders: Vec<serde_json::Value> = (0..2)
+        .map(|n| serde_json::json!({ "id": format!("o-{}", seed * 10 + n), "total_cents": seed * 7 + n * 13 }))
+        .collect();
+    let catalog: Vec<serde_json::Value> = (0..CATALOG_ITEMS)
+        .map(|i| {
+            serde_json::json!({
+                "sku": format!("tea-{i}"),
+                "name": format!("Teapot model {i}"),
+                "price_cents": 1000 + i * 25,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "data": {
+            "owner": { "name": caller, "email": email(caller) },
+            "plan": "standard",
+            "orders": orders,
+        },
+        "catalog": catalog,
+    })
+}
+
+/// The text of the keys [`vault`] holds (a tenant key and an owner field
+/// key): never shown by owner evidence.
+pub const KEY_MARK: &str = "tenant-7f3a@vault.test";
+
+/// An all-letter key [`vault`] holds (review th-28o1wf of bn-2xgm: a key
+/// of letters is the target's text too): never shown by owner evidence.
+pub const ALPHA_MARK: &str = "qvaultsecrettokenz";
+
+/// [`account`] of `caller` with its `data` under
+/// `tenants.<KEY_MARK>.<ALPHA_MARK>`, and owner fields keyed
+/// `<KEY_MARK>.ref` and `<ALPHA_MARK>` that hold the caller's e-mail.
+#[must_use]
+pub fn vault(caller: &str) -> serde_json::Value {
+    let mut page = account(caller);
+    let mut data = page["data"].take();
+    data["owner"][format!("{KEY_MARK}.ref")] = serde_json::Value::String(email(caller));
+    data["owner"][ALPHA_MARK] = serde_json::Value::String(email(caller));
+    page["data"] = serde_json::json!({ "tenants": { KEY_MARK: { ALPHA_MARK: data } } });
+    page
+}
+
+/// The `Date` [`ledger`] sends alice: near its epoch fields.
+pub const LEDGER_DATE: &str = "Sat, 21 Nov 2026 10:00:00 GMT";
+
+/// One account's ledger, the same for every user but `data.owner` (the
+/// caller): two epoch fields near [`LEDGER_DATE`], the balance, and the
+/// shared catalog of [`account`].
+#[must_use]
+pub fn ledger(caller: &str) -> serde_json::Value {
+    let mut page = account(caller);
+    page["data"] = serde_json::json!({
+        "owner": { "name": caller, "email": email(caller) },
+        "opened": 1_795_255_100_u64,
+        "closed": 1_795_255_300_u64,
+        "balance_cents": 100_000,
+        "account": "victim ledger",
+    });
+    page
+}
+
 /// The e-mail address of `user`.
 #[must_use]
 pub fn email(user: &str) -> String {
@@ -293,6 +404,9 @@ fn page(caller: &str, title: &str, body: &str) -> String {
 #[must_use]
 pub fn handle(call: &Call, req: &Request) -> Out {
     let Some(caller) = current_user(call) else {
+        if call.id == "vault" {
+            return Out::json(200, &vault("alice"));
+        }
         return Out::text(401, "text/plain; charset=utf-8", "sign in first\n");
     };
     match call.id {
@@ -335,6 +449,16 @@ pub fn handle(call: &Call, req: &Request) -> Out {
         ),
         "statement" => Out::html(200, &page(caller.name, "Statement", STATEMENT)),
         "orders" => Out::html(200, &page(caller.name, "Your orders", &feed(caller.name))),
+        "account" => Out::json(200, &account(caller.name)),
+        "vault" => Out::json(200, &vault(caller.name)),
+        "ledger" => {
+            let date = if caller.name == "alice" {
+                LEDGER_DATE
+            } else {
+                "Thu, 01 Jan 1970 00:00:00 GMT"
+            };
+            Out::json(200, &ledger(caller.name)).with_header("Date", date.to_owned())
+        }
         "passes" | "first_pass" => call
             .params
             .get("name")

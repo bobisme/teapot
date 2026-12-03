@@ -345,7 +345,8 @@ pub struct ShapeCursor<'a> {
 pub struct ShapeQuery<'a> {
     /// The sessions shown (`None`: every session). A shape is listed when
     /// one of them has a result for it; it is surprising when the latest
-    /// result of one of them is `same` or `own-data`, has the reason
+    /// result of one of them is `same` or `own-data` (not one cleared by
+    /// owner evidence, bn-2xgm), has the reason
     /// `other-identity`, or is flagged `identity_partial`.
     pub sessions: Option<&'a [String]>,
     /// Only shapes whose site-map host is this host or below it (`host:`
@@ -396,7 +397,9 @@ pub struct MatrixShape {
     /// the reason `other-identity` whatever its class (bn-28z2:
     /// `teapot_core::authz::surprise`), or is `own-data` (with its reason
     /// `declared-identity` or without it: masking explains a cell, it never
-    /// clears one, review cr-uxh733), or had its identity check cut
+    /// clears one, review cr-uxh733; only the reason `owner-evidence`,
+    /// structured owner evidence, clears it: bn-2xgm), or had its identity
+    /// check cut
     /// whatever its class (the flag `identity_partial`, or the reason
     /// `identity-partial` an earlier build stored: a cut identity pass
     /// clears nothing).
@@ -431,7 +434,9 @@ const MATRIX_SQL: &str = "WITH latest AS ( \
                              WHERE fr.id = r.flow AND fr.error LIKE ?10) \
          ), shapes AS ( \
            SELECT shape_key, \
-                  max((class IN ('same', 'own-data') OR identity_partial = 1 \
+                  max((class = 'same' \
+                       OR (class = 'own-data' AND coalesce(reason, '') <> ?13) \
+                       OR identity_partial = 1 \
                        OR coalesce(reason IN (?11, ?12), 0)) \
                       AND NOT superseded) \
                   AS surprising \
@@ -503,6 +508,7 @@ pub fn matrix_shapes(
             format!("{}%", teapot_core::filter::fields::REFUSED_PREFIX),
             teapot_core::authz::Surprise::OtherIdentity.as_str(),
             teapot_core::authz::Surprise::IdentityPartial.as_str(),
+            teapot_core::authz::OWNER_EVIDENCE,
         ],
         |r| {
             let host: Option<String> = r.get(3)?;
@@ -929,6 +935,13 @@ mod tests {
                 ),
                 row("s9-same", "same", 0.92, None),
                 row("s9-different", "different", 0.97, None),
+                // bn-2xgm: cleared by structured owner evidence.
+                row(
+                    "s9-owner",
+                    "own-data",
+                    0.97,
+                    Some(teapot_core::authz::OWNER_EVIDENCE),
+                ),
             ],
         )
         .expect("insert");
@@ -944,10 +957,12 @@ mod tests {
         for key in ["s9-legacy", "s9-declared", "s9-same"] {
             assert!(flagged.contains(&(key, true)), "{key}: {flagged:?}");
         }
-        assert!(
-            !flagged.iter().any(|(k, _)| *k == "s9-different"),
-            "{flagged:?}"
-        );
+        for key in ["s9-different", "s9-owner"] {
+            assert!(
+                !flagged.iter().any(|(k, _)| *k == key),
+                "{key}: {flagged:?}"
+            );
+        }
         let rows = by_job(&conn, 7, 0).expect("rows");
         let read = |key: &str| {
             rows.iter()

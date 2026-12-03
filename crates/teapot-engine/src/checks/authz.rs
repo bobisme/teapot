@@ -48,7 +48,9 @@
 //! small difference) or `own-data` (the same once each viewer's identity is
 //! masked: that explains the cell, it never clears it, so it is reported as
 //! a `same` is, with `detail.reason` `own-data` and `detail.why` saying
-//! what is not proven; review cr-uxh733 of bn-28z2), and only when a
+//! what is not proven; review cr-uxh733 of bn-28z2; an `own-data` cell
+//! that structured owner evidence cleared, reason `owner-evidence`, is no
+//! finding and no control: bn-2xgm), and only when a
 //! control holds: the anonymous cell, or another named session's, is
 //! `denied` or `different` (never `own-data`, never a cell with the reason
 //! `other-identity`). A cell whose identity pass was cut
@@ -62,7 +64,10 @@
 //! flagged `identity_partial` is a finding only when the rules above make
 //! it one; a finding whose cell or control is flagged says so
 //! (`detail.identity_partial`, and `detail.identity_note` what it means): a
-//! flag for review, never a leak claim. When the
+//! flag for review, never a leak claim. Each cell in `detail.cells`
+//! carries its `owner` check (bn-2xgm: the evidence's paths and counts, or
+//! why there is none), and `detail.owner_gap` says why the finding's own
+//! cell has no owner evidence, when the question arose. When the
 //! anonymous answer is the same too, the endpoint is public by design and
 //! nothing is reported. A challenged, refused or skipped answer is never
 //! evidence (`blocked` and `skipped` cells are not `same`). One finding per
@@ -580,6 +585,8 @@ fn facts(cell: &Cell) -> Value {
         "status": cell.status,
         "length": cell.length,
         "similarity": cell.similarity,
+        // bn-2xgm: the owner evidence (paths and counts) or why none.
+        "owner": cell.owner,
     })
 }
 
@@ -624,7 +631,12 @@ fn reports(
     let owner = owner.as_str();
     let mut out = Vec::new();
     for (cell, word) in flow.cells.iter().zip(words) {
-        let own_data = cell.class == "own-data";
+        // bn-2xgm: an `own-data` cell with structured owner evidence is
+        // cleared: no finding (and never a control: it is not `denied` or
+        // `different`).
+        let cleared = cell.reason.as_deref()
+            == Some(teapot_api::commands::authz_compare::reasons::OWNER_EVIDENCE);
+        let own_data = cell.class == "own-data" && !cleared;
         // Review cr-uxh733: the reference session's identity in this
         // answer reached another session (anonymous too), whatever the
         // class: a finding with or without a control.
@@ -633,12 +645,17 @@ fn reports(
         if !leak
             && (!(cell.class == "same" || own_data) || cell.session == teapot_core::session::ANON)
         {
+            // A cleared `own-data` cell lands here too.
             continue;
         }
         let control = control(&flow.cells, cell);
         if control.is_none() && !leak {
             continue;
         }
+        let owner_gap = cell
+            .owner
+            .as_ref()
+            .and_then(teapot_core::authz::OwnerCheck::gap);
         let (reason, why) = if leak {
             (
                 Some(teapot_api::commands::authz_compare::reasons::OTHER_IDENTITY),
@@ -676,6 +693,9 @@ fn reports(
             "why": why,
             "identity_partial": partial,
             "identity_note": partial.then_some(teapot_core::authz::IDENTITY_PARTIAL_NOTE),
+            // bn-2xgm: why no owner evidence cleared the cell, when the
+            // question arose.
+            "owner_gap": owner_gap,
             "status": cell.status,
             "length": cell.length,
             "masked": cell.masked,
@@ -744,6 +764,7 @@ mod tests {
             similarity: None,
             masked: true,
             identity_partial: false,
+            owner: None,
             candidate: Some(FlowId(7)),
         }
     }

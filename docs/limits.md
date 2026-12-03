@@ -189,13 +189,82 @@ first challenge prints the command that does. See
   before reporting a defect. Baseline variation is handled by `bn-bwr2`
   (`97e2b88a`). Each session's own identity (user name, e-mail, long user
   id) is masked first (`bn-28z2`). A page that differs only in whose name
-  it shows is `own-data`, not `same`. `own-data` is a hint for review,
-  never a pass: equal answers around each viewer's name do not prove the
-  rest is the viewer's own (a `{"viewer": ...}` envelope or a "Signed in
-  as" banner around another user's data reads the same way). So an
-  `own-data` cell is surprising like `same` (reason `own-data`, kept under
-  `authz matrix --surprising`, a finding of the scan's `authz.idor` like
-  `same`) and never a control. The scan masks identities as the compare
+  it shows is `own-data`, not `same`. Masking alone makes `own-data` a
+  hint for review, never a pass: equal answers around each viewer's name
+  do not prove the rest is the viewer's own (a `{"viewer": ...}` envelope
+  or a "Signed in as" banner around another user's data reads the same
+  way). So such an `own-data` cell is surprising like `same` (reason
+  `own-data`, kept under `authz matrix --surprising`, a finding of the
+  scan's `authz.idor` like `same`) and never a control. Only structured
+  owner evidence clears a cell as `own-data` (`bn-2xgm`): every answer
+  is whole JSON with no object that names one member twice, at any depth
+  (a parser keeps one of the two but both were delivered: the reason
+  `duplicate-member`); exactly one JSON object (on every side; a record object
+  inside an array qualifies, an array never does, a root array included:
+  a members or viewers list names who may see the data, not whose it is,
+  the reason `owner-not-object`) outside a top-level envelope key
+  (`user`, `viewer`, `me`, `session`, `account`, `currentuser`,
+  `loggedinuser`, `principal`, `whoami`) has fields whose whole value is
+  the candidate's own *declared* identity value in its answer and the
+  reference's own declared value at the same path in every reference
+  answer (a derived value, from a token, the login macro or a "who am I"
+  answer, is what the target can set: it never proves an owner, the
+  reason `identity-derived`); every leaf whose whole value is an
+  identity value, outside the envelope, is under that object, on every
+  side read on its own (a second owner only the references hold, an
+  extra identity leaf only the candidate holds or one it lacks: the
+  reason `identity-outside-owner`); and at least two protected fields changed
+  between the reference and the candidate. Protected fields are the JSON
+  leaves strictly outside both the envelope and the owner object (every
+  leaf under the owner object, not only its identity fields, is the
+  owner's: a display name, a greeting or a nested profile beside the
+  e-mail never counts), present on every side (a leaf one side has and
+  another lacks is never a change), no identity value on any side,
+  not named as ids or clocks, not a flag on any
+  side that has them (a reference string the candidate answers as `true`
+  or `null` is no change), not read as a time or a date in any answer
+  (each answer's own `Date` header, the target's text, decides which
+  epoch-shaped numbers are times, so such a leaf is never evidence), and
+  the same in every reference answer, compared raw with identities
+  masked: a change is a raw difference, never one that normalisation
+  made. Each of these facts is read on every side at the masked path: a
+  key masked as an identity can be a reserved envelope key (a declared
+  identity `user`) or a volatile name on one side only, and a leaf that
+  any side disqualifies is never an owner field nor a protected change.
+  A flag is a
+  boolean, a null, or a leaf named (or under a key named) as a role, a
+  permission or a flag (`role`, `permissions`, `access`, `scope`, an
+  `is_`, `has_` or `can_` prefix, a name ending in `enabled`): what an
+  application varies per viewer around the same data. One changed field
+  is too few (`few-changes`). An owner object at the document root
+  leaves no leaf outside it, so it gives no evidence (`owner-is-root`). Then the cell is `own-data` with the
+  reason `owner-evidence`, is not surprising (`authz matrix` marks it
+  `Oe`), is no finding and is no control. The compare's row (`owner`)
+  and the scan's finding detail (each cell's `owner`, and `owner_gap`)
+  show the owner object's path, its following fields' paths and the
+  counts of protected fields compared and changed, never a value and
+  never a key (a key is the target's text whatever its shape, all letters
+  too: a path shows only the structure, every object key as `[key]`, an
+  identity key as `["{identity}"]`, and array indices as they are, so
+  `$.data.tenants["a@b.test"].owner` is shown as
+  `$[key][key][key][key]`; what a field means is told by the counts); the
+  store keeps only the reason. Anything else gives no evidence, and the
+  cell keeps its class and its review signal, with the reason why
+  (`owner.reason`): `identity-truncated`, `identity-partial`,
+  `ambiguous`, `cut-body`, `not-json`, `unparseable`, `too-large` (more
+  than 50,000 leaves, or the step budget), `unmasked` (one reference
+  answer), `crossed-identity`, `no-owner-path`, `several-owner-paths`
+  (fields of two objects follow the identity, also two items of a list),
+  `envelope-only`, `identity-derived`, `protected-unchanged` (the same
+  data seen by two viewers), `few-changes`, `owner-not-object`,
+  `owner-is-root`, `duplicate-member`, `identity-outside-owner` or
+  `container-collision` (on some side, two objects or
+  arrays, or one and a leaf, reach one path once identity values in keys
+  are masked, as `{"alice": {...}, "alice@x.test": {...}}` does: that
+  path names no one container, so the whole document gives no evidence,
+  whatever path the owner would have been). Owner evidence only clears; a cell that would be `different`
+  is not looked at. A resource id bound to the viewer by its own earlier
+  traffic is not used as evidence yet. The scan masks identities as the compare
   does, from each named session's declared identity and the values
   derived from what the project holds (token claims, the login macro's
   literals, stored "who am I" answers); it sends no extra request for
@@ -293,8 +362,13 @@ first challenge prints the command that does. See
   still the scan's control, so a truncated owner identity never turns a
   finding off. A row an earlier build stored with the reason
   `identity-partial` reads as flagged. Limit: masking cannot tell whose the rest of
-  a page is, which is why `own-data` stays surprising; there is no
-  structured owner evidence yet. See [M4 exit](../notes/m4-exit.md#8-left-out-of-m4-and-where-it-went).
+  a page is, which is why `own-data` without owner evidence stays
+  surprising. Owner evidence trusts the target's structure: an answer
+  whose owner field names the viewer's declared identity and whose other
+  fields carry two or more per-viewer changes that are not named as
+  flags (two free-text fields) around another user's data would be
+  cleared; such a cell still shows its evidence in the row.
+  See [M4 exit](../notes/m4-exit.md#8-left-out-of-m4-and-where-it-went).
 - Macro correlation is heuristic and can miss values created client-side.
   Use `macros check` to review unexplained values and `macros verify` only
   where repeating the sequence is authorized and safe. The two commands

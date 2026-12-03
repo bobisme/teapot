@@ -83,7 +83,7 @@ use asupersync::Cx;
 use teapot_api::commands::authz_compare::{MAX_FLOWS, MAX_SCANNED, Methods, TAG, reasons};
 use teapot_api::commands::flows_replay::FlowsReplayArgs;
 use teapot_api::registry::CommandError;
-use teapot_core::authz::{Class, Context, MAX_COMPARE_BODY, Reply, classify};
+use teapot_core::authz::{Class, Context, MAX_COMPARE_BODY, OwnerCheck, Reply, classify};
 use teapot_core::challenge::Matcher;
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
 use teapot_core::filter::Filter;
@@ -566,6 +566,12 @@ pub struct Cell {
     /// flag beside the class and the reason: it only ever adds a review
     /// signal, never removes a finding or a control.
     pub identity_partial: bool,
+    /// bn-2xgm: the structured owner evidence of a cell whose class would
+    /// be `same` or `own-data` (`teapot_core::authz::owner`): found (the
+    /// cell is `own-data`, reason `owner-evidence`, and cleared) or why
+    /// not (the cell keeps its class and its review signal). In memory
+    /// only: shown in the compare's rows and the scan's finding detail.
+    pub owner: Option<teapot_core::authz::OwnerCheck>,
     /// The candidate flow.
     pub candidate: Option<FlowId>,
 }
@@ -585,6 +591,7 @@ impl Cell {
             similarity: None,
             masked: false,
             identity_partial: false,
+            owner: None,
             candidate: None,
         }
     }
@@ -824,6 +831,7 @@ fn judged(session: String, refs: &[Answer], candidate: &Answer, judge: Judge<'_>
         similarity: None,
         masked: false,
         identity_partial: false,
+        owner: None,
         candidate: candidate.flow,
     };
     // bn-28z2: both sessions' own identity values are masked first (`anon`
@@ -870,8 +878,19 @@ fn judged(session: String, refs: &[Answer], candidate: &Answer, judge: Judge<'_>
         Class::OwnData { similarity } => {
             cell.class = "own-data";
             cell.similarity = Some(similarity.clamp(0.0, 1.0));
-            // The stored row's provenance (review cr-uxh733).
-            Some(reasons::DECLARED_IDENTITY)
+            // The stored row's provenance (review cr-uxh733): structured
+            // owner evidence (bn-2xgm, the cell is cleared) or the
+            // declared identities (a hint for review).
+            if verdict
+                .owner
+                .as_ref()
+                .and_then(OwnerCheck::evidence)
+                .is_some()
+            {
+                Some(reasons::OWNER_EVIDENCE)
+            } else {
+                Some(reasons::DECLARED_IDENTITY)
+            }
         }
         // Review cr-uxh733: the class keeps the denial or the block
         // visible; the identity pass's word, when it has one, is the
@@ -888,6 +907,7 @@ fn judged(session: String, refs: &[Answer], candidate: &Answer, judge: Judge<'_>
     let own = own.or_else(|| undeclared.then_some(reasons::IDENTITY_UNDECLARED));
     cell.reason = stored_reason(pass, own);
     cell.identity_partial = pass.partial;
+    cell.owner = verdict.owner;
     cell
 }
 
@@ -1191,6 +1211,7 @@ pub fn notes(
                 seen_in,
                 other_identity: c.reason.as_deref() == Some(reasons::OTHER_IDENTITY),
                 identity_partial: c.identity_partial,
+                owner_evidence: c.reason.as_deref() == Some(reasons::OWNER_EVIDENCE),
             })
         })
         .collect()
@@ -1420,6 +1441,7 @@ mod tests {
             similarity: None,
             masked: true,
             identity_partial: false,
+            owner: None,
             candidate: None,
         }
     }

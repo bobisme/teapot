@@ -1017,10 +1017,42 @@ fn authz_declare(lab: &Lab) {
 /// The scan's finding for `path` as alice, with declared identities: the
 /// cells, the findings reported, and the stored finding text.
 fn authz_identity_scan(path: &str) -> (Vec<String>, u64, String, Option<String>) {
+    let s = authz_identity_scanned(path);
+    (s.cells, s.reported, s.text, s.reason)
+}
+
+/// What [`authz_identity_scanned`] read back.
+struct Scanned {
+    cells: Vec<String>,
+    reported: u64,
+    text: String,
+    /// The authz finding's `detail.reason`.
+    reason: Option<String>,
+    /// bn-2xgm: the authz finding's `detail.owner_gap`.
+    owner_gap: Option<String>,
+    /// Each stored row's reason and session (`owner-evidencebob`).
+    rows: String,
+}
+
+/// [`authz_identity_scan`], with the owner gap and the stored rows.
+fn authz_identity_scanned(path: &str) -> Scanned {
+    authz_identity_scanned_with(path, true)
+}
+
+/// [`authz_identity_scanned`]; with `declare` false nothing is declared,
+/// and each session's identity is derived from its own "who am I" answer
+/// (`/app/api/me`, sent as it first): values the target vouches for.
+fn authz_identity_scanned_with(path: &str, declare: bool) -> Scanned {
     let _turn = crate::testbed_spa::turn();
     let lab = Lab::start(&[("lab", CHECKS)]);
     let sids = lab.authz_sessions();
-    authz_declare(&lab);
+    if declare {
+        authz_declare(&lab);
+    } else {
+        for user in ["alice", "bob"] {
+            lab.send_as(user, "/app/api/me");
+        }
+    }
     let flow = lab.send_as("alice", path);
     let (_, envelope, _) = lab.authz_scan(flow);
     let report = envelope.value;
@@ -1033,6 +1065,12 @@ fn authz_identity_scan(path: &str) -> (Vec<String>, u64, String, Option<String>)
         // The authz finding (the scan's header checks report too).
         lab.text(
             "SELECT coalesce(json_extract(detail, '$.reason'), 'none') FROM findings \
+             WHERE json_extract(detail, '$.as') IS NOT NULL",
+        )
+    });
+    let owner_gap = (reported > 0).then(|| {
+        lab.text(
+            "SELECT coalesce(json_extract(detail, '$.owner_gap'), 'none') FROM findings \
              WHERE json_extract(detail, '$.as') IS NOT NULL",
         )
     });
@@ -1054,27 +1092,107 @@ fn authz_identity_scan(path: &str) -> (Vec<String>, u64, String, Option<String>)
         }
     }
     lab.stop();
-    (cells, reported, text, reason)
+    Scanned {
+        cells,
+        reported,
+        text,
+        reason,
+        owner_gap,
+        rows,
+    }
 }
 
 /// Review cr-uxh733 of bn-28z2, through the scan: a viewer envelope around
 /// one account's data (the same for every user) is `own-data` once the
-/// declared identities are masked, and a finding.
+/// declared identities are masked, and a finding. bn-2xgm: no owner
+/// evidence clears it (the only fields that follow the identity are in
+/// the envelope), and the finding says so.
 #[test]
 fn authz_a_viewer_envelope_around_one_accounts_data_is_an_own_data_finding() {
-    let (cells, reported, text, reason) = authz_identity_scan("/app/me/wallet");
-    assert_eq!(cells, ["anon denied", "bob own-data"]);
-    assert_eq!(reported, 1);
-    assert_eq!(reason.as_deref(), Some("own-data"), "{text}");
+    let s = authz_identity_scanned("/app/me/wallet");
+    assert_eq!(s.cells, ["anon denied", "bob own-data"]);
+    assert_eq!(s.reported, 1);
+    assert_eq!(s.reason.as_deref(), Some("own-data"), "{}", s.text);
+    assert_eq!(s.owner_gap.as_deref(), Some("envelope-only"), "{}", s.text);
+    assert!(!s.rows.contains("owner-evidence"), "{}", s.rows);
 }
 
-/// The same for a "Signed in as" banner around one account's statement.
+/// The same for a "Signed in as" banner around one account's statement
+/// (bn-2xgm: not JSON, so no owner evidence).
 #[test]
 fn authz_a_signed_in_as_banner_around_one_statement_is_a_finding() {
-    let (cells, reported, text, reason) = authz_identity_scan("/app/me/statement");
-    assert_eq!(cells, ["anon denied", "bob own-data"]);
-    assert_eq!(reported, 1);
-    assert_eq!(reason.as_deref(), Some("own-data"), "{text}");
+    let s = authz_identity_scanned("/app/me/statement");
+    assert_eq!(s.cells, ["anon denied", "bob own-data"]);
+    assert_eq!(s.reported, 1);
+    assert_eq!(s.reason.as_deref(), Some("own-data"), "{}", s.text);
+    assert_eq!(s.owner_gap.as_deref(), Some("not-json"), "{}", s.text);
+}
+
+/// bn-2xgm, through the scan: each caller's own account, whose owner
+/// object follows the declared identity and whose own orders differ
+/// beside a large shared catalog, is `own-data` cleared by owner evidence:
+/// no finding, and the stored row says why. Before bn-2xgm the same
+/// answers were `same` and a finding.
+#[test]
+fn authz_own_data_with_owner_evidence_is_cleared_and_no_finding() {
+    let s = authz_identity_scanned("/app/me/account");
+    assert_eq!(s.cells, ["anon denied", "bob own-data"], "{}", s.rows);
+    assert_eq!(s.reported, 0, "{}", s.text);
+    assert!(s.rows.contains("owner-evidencebob"), "{}", s.rows);
+}
+
+/// Review cr-2jh1ud of bn-2xgm: the same account page with identities only
+/// derived (each session's own "who am I" answer, the target's word) is
+/// never cleared: the cell stays `same` and a finding, and the finding says
+/// why there is no owner evidence.
+#[test]
+fn authz_derived_identities_never_clear_own_data_and_the_finding_stays() {
+    let s = authz_identity_scanned_with("/app/me/account", false);
+    assert_eq!(s.cells, ["anon denied", "bob same"], "{}", s.rows);
+    assert_eq!(s.reported, 1, "{}", s.text);
+    assert!(!s.rows.contains("owner-evidence"), "{}", s.rows);
+    assert_eq!(
+        s.owner_gap.as_deref(),
+        Some("identity-derived"),
+        "{}",
+        s.text
+    );
+}
+
+/// Review th-2zgsq7 of bn-2xgm: logged out, the vault answers alice's
+/// (a finding), and the finding's detail carries bob's owner evidence,
+/// whose path runs through keys that are the target's text: shown as
+/// `[key]`, never the key.
+#[test]
+fn authz_owner_evidence_in_a_finding_never_shows_the_targets_keys() {
+    use teapot_testbed::endpoints::app::identity::{ALPHA_MARK, KEY_MARK};
+    let s = authz_identity_scanned("/app/me/vault");
+    assert_eq!(s.cells, ["anon same", "bob own-data"], "{}", s.rows);
+    assert_eq!(s.reported, 1, "{}", s.text);
+    assert!(s.text.contains("$[key][key][key][key][key]"), "{}", s.text);
+    assert!(!s.text.contains(KEY_MARK), "{}", s.text);
+    assert!(!s.text.contains("7f3a"), "{}", s.text);
+    assert!(!s.text.contains(ALPHA_MARK), "{}", s.text);
+}
+
+/// Review th-1hmzma of bn-2xgm, through the scan: one account's ledger
+/// for every user, whose two unchanged epoch fields read as times under
+/// alice's `Date` and as numbers under bob's. No owner evidence (the raw
+/// values never changed): the cell stays `own-data` with the reason
+/// `declared-identity`, not cleared, and the IDOR is reported.
+#[test]
+fn authz_a_date_header_never_hides_an_idor_behind_owner_evidence() {
+    let s = authz_identity_scanned("/app/me/ledger");
+    assert_eq!(s.cells, ["anon denied", "bob own-data"], "{}", s.rows);
+    assert_eq!(s.reported, 1, "{}", s.text);
+    assert!(!s.rows.contains("owner-evidence"), "{}", s.rows);
+    assert!(s.rows.contains("declared-identitybob"), "{}", s.rows);
+    assert_eq!(
+        s.owner_gap.as_deref(),
+        Some("protected-unchanged"),
+        "{}",
+        s.text
+    );
 }
 
 /// A correct page with per-user data (each caller's own order feed) is

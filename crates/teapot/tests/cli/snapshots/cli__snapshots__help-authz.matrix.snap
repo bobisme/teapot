@@ -49,14 +49,16 @@ Reads the results `authz compare` stored and lays them out: one row per endpoint
 shape, one column per session (--sessions, or every session with a result, anon
 last; at most 8), each cell the latest result: same, different, own-data (the
 same once each session's own identity is masked: a hint for review, never a
-pass), denied, blocked, skipped (with its reason), reference (the session the
+pass, unless structured owner evidence cleared it: reason owner-evidence, mark
+Oe), denied, blocked, skipped (with its reason), reference (the session the
 requests were compared against) or untested.
 
-Every same or own-data cell is surprising, as the compare marks it, and so is a
-cell with the reason other-identity whatever its class (mark L: one session's
-identity in the other's answer, a leak); the reason says why: other-identity,
-own-data, public (anonymous gets it too), seen-only-as (the site map saw the
-endpoint only in other sessions' own traffic) or check.
+Every same or own-data cell (but one cleared by owner evidence) is surprising,
+as the compare marks it, and so is a cell with the reason other-identity
+whatever its class (mark L: one session's identity in the other's answer, a
+leak); the reason says why: other-identity, own-data, public (anonymous gets it
+too), seen-only-as (the site map saw the endpoint only in other sessions' own
+traffic) or check.
 
 Surprising rows come first, across pages: --limit rows (default 50, at most
 1000), then `Next:` with --after. FILTER takes host:, path: (a template prefix),

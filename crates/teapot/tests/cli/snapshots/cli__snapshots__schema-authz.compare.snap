@@ -556,6 +556,17 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "owner": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OwnerCheck"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "bn-2xgm: on a cell whose class would be `same` or `own-data` and\nwhose answers each name their own session: the structured owner\nevidence (`evidence: found`, the owner object's `path`, its\nfollowing `fields`, and how many `protected` fields were compared\nand `changed`: the cell is `own-data` with the reason\n`owner-evidence`, and cleared) or why there is none (`evidence:\nmissing` and a `reason` code: the cell keeps its class and its\nreview signal). Paths and counts only, never a value; null when the\nquestion did not arise or the row was not judged in this run."
+          },
           "path": {
             "description": "The path and query (escaped, at most 200 characters).",
             "type": "string"
@@ -648,8 +659,192 @@ expression: pretty(schema)
           }
         ]
       },
+      "OwnerCheck": {
+        "description": "The owner check of one cell: evidence found, or why not.",
+        "oneOf": [
+          {
+            "$ref": "#/$defs/OwnerEvidence",
+            "description": "The answer is the candidate's own data: the cell is cleared.",
+            "properties": {
+              "evidence": {
+                "const": "found",
+                "type": "string"
+              }
+            },
+            "required": [
+              "evidence"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No evidence: the cell keeps its class and its review signal.",
+            "properties": {
+              "evidence": {
+                "const": "missing",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/OwnerGap",
+                "description": "Why."
+              }
+            },
+            "required": [
+              "evidence",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "OwnerEvidence": {
+        "description": "The structured evidence that the candidate's answer is its own data\n(module doc). Paths and counts only, never a value.",
+        "properties": {
+          "changed": {
+            "description": "Of them (with those only the candidate has), how many differ between\nthe reference and the candidate: at least [`MIN_CHANGED`].",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fields": {
+            "description": "Its fields that follow each session's identity, by path (at most\n[`MAX_SHOWN_FIELDS`]).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "following": {
+            "description": "How many fields follow the identity (all of them, also past the\nones listed).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "The owner object's path as shown: structure only, every key `[key]`\n(`$.data.owner` is `$[key][key]`: module doc, \"What is shown\").",
+            "type": "string"
+          },
+          "protected": {
+            "description": "The protected fields compared: JSON leaves outside the envelope and\nthe whole owner object, not named as ids or clocks, not flags, the\nsame in every reference answer.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "fields",
+          "following",
+          "protected",
+          "changed"
+        ],
+        "type": "object"
+      },
+      "OwnerGap": {
+        "description": "Why there is no owner evidence: a stable kebab-case code.",
+        "oneOf": [
+          {
+            "const": "identity-truncated",
+            "description": "A session's identity was cut while it was made: a value it lacks\nmay be the one that names the owner.",
+            "type": "string"
+          },
+          {
+            "const": "identity-partial",
+            "description": "The identity pass was cut (a match cap, the step budget, no free\nsentinel, the masked comparison cut).",
+            "type": "string"
+          },
+          {
+            "const": "ambiguous",
+            "description": "A byte form stands for values of both sessions: whose it is cannot\nbe told.",
+            "type": "string"
+          },
+          {
+            "const": "cut-body",
+            "description": "An answer is cut (past the read limit, not captured or decoded\nwhole).",
+            "type": "string"
+          },
+          {
+            "const": "not-json",
+            "description": "An answer is not JSON (an HTML banner, text, binary).",
+            "type": "string"
+          },
+          {
+            "const": "unparseable",
+            "description": "An answer looks like JSON but does not parse (or nests too deep).",
+            "type": "string"
+          },
+          {
+            "const": "too-large",
+            "description": "An answer holds more than [`MAX_LEAVES`] leaves, or the step budget\ncould not cover it.",
+            "type": "string"
+          },
+          {
+            "const": "unmasked",
+            "description": "Only one reference answer: what varies on its own is unknown.",
+            "type": "string"
+          },
+          {
+            "const": "crossed-identity",
+            "description": "A field holds the other session's identity value.",
+            "type": "string"
+          },
+          {
+            "const": "no-owner-path",
+            "description": "No field follows the identity.",
+            "type": "string"
+          },
+          {
+            "const": "several-owner-paths",
+            "description": "Fields of more than one object follow the identity: competing\nowners.",
+            "type": "string"
+          },
+          {
+            "const": "envelope-only",
+            "description": "The only fields that follow the identity are inside a viewer\nenvelope ([`ENVELOPE_KEYS`]).",
+            "type": "string"
+          },
+          {
+            "const": "protected-unchanged",
+            "description": "No protected field differs: the same data seen by two viewers.",
+            "type": "string"
+          },
+          {
+            "const": "identity-derived",
+            "description": "Review cr-2jh1ud of bn-2xgm: a field that follows the identity\nmatched a value derived for its session (a token's claims, a login\nmacro's literal, a \"who am I\" answer: what the target can set), on\nsome side, not one its session declared.",
+            "type": "string"
+          },
+          {
+            "const": "few-changes",
+            "description": "Review cr-2jh1ud of bn-2xgm: fewer than [`MIN_CHANGED`] protected\nfields (flags left out) differ: one per-viewer field around the same\ndata is not own data.",
+            "type": "string"
+          },
+          {
+            "const": "owner-is-root",
+            "description": "Review cr-2jh1ud of bn-2xgm (th-1q6ybl): the owner object is the\ndocument root, so no leaf is outside the owner and nothing is\nprotected.",
+            "type": "string"
+          },
+          {
+            "const": "owner-not-object",
+            "description": "Review cr-2jh1ud of bn-2xgm (th-29xdd4): the fields that follow the\nidentity sit in an array (a members or viewers list, a root array),\nnot in a JSON object, on some side: a list that names the viewer\nsays who may see the data, not whose it is.",
+            "type": "string"
+          },
+          {
+            "const": "container-collision",
+            "description": "Review cr-2jh1ud of bn-2xgm (th-233e2r): on some side, two objects\nor arrays (or one and a leaf) reach the same path once identity\nvalues in keys are masked (`{\"alice\":{..},\"alice@x\":{..}}`): the\npath no longer names one container, so the document gives no\nevidence.",
+            "type": "string"
+          },
+          {
+            "const": "duplicate-member",
+            "description": "Review cr-2jh1ud of bn-2xgm (th-1y0naj): an object names one member\ntwice, at any depth, on some side. A parser keeps one of the two;\nthe other was still delivered, so the structure proves nothing.",
+            "type": "string"
+          },
+          {
+            "const": "identity-outside-owner",
+            "description": "Review cr-2jh1ud of bn-2xgm (th-3riji1): on some side, a leaf whose\nwhole value is an identity value lies outside the owner object (and\noutside the envelope): a second owner, or an identity that would\ncount as a change.",
+            "type": "string"
+          }
+        ]
+      },
       "Surprise": {
-        "description": "Why a cell is surprising: a stable kebab-case code.\n\nEvery `same` or `own-data` cell of a session other than the reference\nis surprising (`authz compare` marks it with this code too: bn-32pm),\nand so is every cell whose answer holds the other session's identity,\nwhatever its class or status (bn-28z2: a leak with enough other changes\nreads `different`), and every cell whose identity pass was cut (the\nreason `identity-partial`); the code says what makes it so, the first that\nholds:\n\n0. [`Surprise::OtherIdentity`]: the cell's reason is `other-identity`\n   (one session's identity value in the other's answer,\n   [`Verdict::other_identity`]). Else an `own-data` cell is\n   [`Surprise::OwnData`] (masking explains a cell, it never clears one:\n   review cr-uxh733). Else a cell that is not `same` and whose reason\n   is `identity-partial` is [`Surprise::IdentityPartial`] (a cut\n   identity pass clears nothing; a `same` one takes the codes below).\n1. [`Surprise::Public`]: anonymous got the same answer too.\n2. [`Surprise::SeenOnlyAs`]: the endpoint was seen only in other named\n   sessions' own traffic (the site map's sessions seen), never in this\n   session's and never anonymously.\n3. [`Surprise::Check`]: another session got the same answer as the\n   reference, and nothing more is known (no sessions-seen data, or the\n   session was seen there too).",
+        "description": "Why a cell is surprising: a stable kebab-case code.\n\nEvery `same` or `own-data` cell of a session other than the reference\nis surprising (`authz compare` marks it with this code too: bn-32pm),\nand so is every cell whose answer holds the other session's identity,\nwhatever its class or status (bn-28z2: a leak with enough other changes\nreads `different`), and every cell whose identity pass was cut (the\nreason `identity-partial`); the code says what makes it so, the first that\nholds:\n\n0. [`Surprise::OtherIdentity`]: the cell's reason is `other-identity`\n   (one session's identity value in the other's answer,\n   [`Verdict::other_identity`]). Else an `own-data` cell is\n   [`Surprise::OwnData`] (masking explains a cell, it never clears one:\n   review cr-uxh733), unless structured owner evidence cleared it\n   (bn-2xgm: its reason is `owner-evidence`, [`owner`]): then it is not\n   surprising. Else a cell that is not `same` and whose reason\n   is `identity-partial` is [`Surprise::IdentityPartial`] (a cut\n   identity pass clears nothing; a `same` one takes the codes below).\n1. [`Surprise::Public`]: anonymous got the same answer too.\n2. [`Surprise::SeenOnlyAs`]: the endpoint was seen only in other named\n   sessions' own traffic (the site map's sessions seen), never in this\n   session's and never anonymously.\n3. [`Surprise::Check`]: another session got the same answer as the\n   reference, and nothing more is known (no sessions-seen data, or the\n   session was seen there too).",
         "oneOf": [
           {
             "const": "other-identity",
@@ -658,7 +853,7 @@ expression: pretty(schema)
           },
           {
             "const": "own-data",
-            "description": "An `own-data` cell: the answers match once each viewer's own\nidentity is masked, but nothing proves the rest is the viewer's own\n(a hint for review, never a pass).",
+            "description": "An `own-data` cell: the answers match once each viewer's own\nidentity is masked, but nothing proves the rest is the viewer's own\n(a hint for review, never a pass). An `own-data` cell with\nstructured owner evidence (reason `owner-evidence`) is not\nsurprising.",
             "type": "string"
           },
           {

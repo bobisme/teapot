@@ -88,6 +88,12 @@ and its own who-am-I answers; never shown): one user's identity in the other's
 answer stays same or different with the reason other-identity, and is marked
 other-identity (a leak) whatever its class.
 
+An own-data cell is a hint for review unless structured owner evidence clears it
+(reason owner-evidence: one owner object outside a viewer envelope follows each
+declared identity in JSON and protected fields outside the envelope and the
+owner object, other than flags, changed; the row's owner shows the paths and
+counts, or why there is none).
+
 By default only GET and HEAD go out and nothing asks for a confirmation: the
 level-2 line below is about `--methods all` only, which sends state-changing
 requests again (off a terminal it needs --yes; the confirmation says how many

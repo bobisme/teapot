@@ -740,6 +740,65 @@ impl Masker {
         out.extend_from_slice(body.get(from..).unwrap_or_default());
         (out, replaced)
     }
+
+    /// One short text of a structured answer (a JSON key or a leaf value,
+    /// bn-2xgm) read once, as [`Masker::scan`] reads a body (the same
+    /// budget, the same matches): the text with every value replaced by
+    /// `sentinel`, what it holds, and whose value the whole text is when it
+    /// is exactly one value (ASCII case ignored) and nothing else. Never a
+    /// value.
+    pub fn field(&self, text: &[u8], sentinel: &[u8], budget: &mut Budget) -> Field {
+        let scan = self.scan(text, budget);
+        let pattern = match scan.taken.as_slice() {
+            [(0, end, id)] if *end == text.len() => self.patterns.get(*id),
+            _ => None,
+        };
+        let whole = pattern.map(|p| match p.owner {
+            Owner::Reference => Whose::Reference,
+            Owner::Candidate => Whose::Candidate,
+            Owner::Shared => Whose::Shared,
+            Owner::Ambiguous => Whose::Ambiguous,
+        });
+        Field {
+            masked: self.mask(text, &scan, sentinel),
+            hits: scan.hits(),
+            whole,
+            // Review cr-2jh1ud of bn-2xgm: whether the operator declared
+            // the whole value (a derived one is the target's word).
+            declared: pattern.is_some_and(|p| p.declared),
+        }
+    }
+}
+
+/// Whose value a whole field is ([`Masker::field`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whose {
+    /// A value only the reference session has.
+    Reference,
+    /// A value only the candidate session has.
+    Candidate,
+    /// A value both sessions have.
+    Shared,
+    /// A byte form of values of both sessions (module doc).
+    Ambiguous,
+}
+
+/// One field read by [`Masker::field`]. No `Debug` of a value: the masked
+/// text holds none.
+#[derive(Debug, Clone)]
+pub struct Field {
+    /// The text with every value replaced by the sentinel.
+    pub masked: Vec<u8>,
+    /// What the text holds.
+    pub hits: Hits,
+    /// Whose value the whole text is, when it is exactly one value.
+    pub whole: Option<Whose>,
+    /// The whole value was declared by the operator for its session
+    /// (review cr-2jh1ud of bn-2xgm): `false` for a derived value (a
+    /// token's claims, a login macro's literal, a "who am I" answer: what
+    /// the target can set), a shared or an ambiguous one, and when
+    /// `whole` is `None`.
+    pub declared: bool,
 }
 
 #[cfg(test)]

@@ -48,7 +48,7 @@ use super::jobs::{challenge_error, challenge_result};
 use super::session_flag::choose;
 use crate::authz::identity::{self, Derived, Live, MacroFields};
 use crate::authz::{
-    CompareEnv, RunOutcome, SelectOptions, Selection, StoreSink, Target, notes, run, select,
+    Cell, CompareEnv, RunOutcome, SelectOptions, Selection, StoreSink, Target, notes, run, select,
 };
 use crate::discovery::{SITEMAP_WAIT, behind_notice};
 use crate::engine::EngineCtx;
@@ -377,7 +377,7 @@ fn rows(
                 first_check = Some(d.clone());
             }
             if out.len() < MAX_ROWS {
-                out.push(row(target, record, cell.masked, mark, diff));
+                out.push(row(target, record, cell, mark, diff));
             }
         }
     }
@@ -387,10 +387,11 @@ fn rows(
 fn row(
     target: &Target,
     record: ResultRow,
-    masked: bool,
+    cell: &Cell,
     surprise: Option<teapot_core::authz::Surprise>,
     diff: Option<CommandLine>,
 ) -> CompareRow {
+    let masked = cell.masked;
     CompareRow {
         flow: record.flow.unwrap_or(target.flow.0),
         shape_key: record.shape_key,
@@ -410,6 +411,7 @@ fn row(
         diff,
         note: surprise.map(|mark| mark.compare_note().to_owned()),
         surprise,
+        owner: cell.owner.clone(),
     }
 }
 
@@ -528,7 +530,16 @@ fn finished(
         ));
     }
     // Review cr-uxh733: masking explains a cell, it never clears one.
-    if out.counts.own_data > 0 {
+    // bn-2xgm: owner evidence does; the advice is for the rest (and for
+    // rows past the listed ones, which this reply does not show).
+    let c = &out.counts;
+    let cells = c.same + c.own_data + c.different + c.denied + c.blocked + c.skipped;
+    let unproven = out
+        .rows
+        .iter()
+        .any(|r| r.surprise == Some(teapot_core::authz::Surprise::OwnData))
+        || (out.rows.len() as u64) < cells;
+    if out.counts.own_data > 0 && unproven {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,
             "own-data",

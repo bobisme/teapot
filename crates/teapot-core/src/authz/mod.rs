@@ -65,7 +65,8 @@
 //!
 //! 4. **Identity** (bn-28z2), when [`Context::identities`] is given: see
 //!    "Identity" below. When the status classes are equal it can turn Same
-//!    or Different into [`Class::OwnData`], or Different into Same. It sets
+//!    or Different into [`Class::OwnData`] (by masking, or by owner
+//!    evidence: [`Verdict::owner`], bn-2xgm), or Different into Same. It sets
 //!    [`Verdict::other_identity`] and [`Verdict::identity_partial`]
 //!    whatever the status classes: a 500 that names another user is a
 //!    leak too (review cr-uxh733). Every earlier return (Blocked, a
@@ -154,9 +155,19 @@
 //! without the reference's name reads as `OwnData`: the masking cannot tell
 //! whose the rest of the page is (`{"viewer":"alice","secret":"victim"}`
 //! and `{"viewer":"bob","secret":"victim"}`, or a "Signed in as" banner
-//! around the same payload). So `OwnData` explains a cell, it never clears
-//! one: it is surprising ([`Surprise::OwnData`]) and goes to review like
-//! Same (lead decision on review cr-uxh733).
+//! around the same payload). So `OwnData` by masking explains a cell, it
+//! never clears one: it is surprising ([`Surprise::OwnData`]) and goes to
+//! review like Same (lead decision on review cr-uxh733).
+//!
+//! bn-2xgm: only structured owner evidence ([`owner`]) clears a cell.
+//! Where the class would be Same or `OwnData` and the pass was whole, each
+//! side named itself and neither the other, [`owner`] looks for one owner
+//! object outside a viewer envelope whose fields follow each session's
+//! identity, and for protected fields that changed. With it the class is
+//! `OwnData` and [`Verdict::owner`] holds the evidence (the cell is
+//! cleared: reason [`OWNER_EVIDENCE`]); without it the class stays as
+//! above and [`Verdict::owner`] says why ([`OwnerGap`]). A partial pass
+//! gives the gap of its cause and never looks.
 //!
 //! # Hostile input
 //!
@@ -180,7 +191,9 @@ use crate::filter::eval::is_binary_body;
 use crate::flow::Headers;
 
 pub mod identity;
+pub mod owner;
 pub use identity::{Added, Hits, Identity, Masker, Side};
+pub use owner::{OWNER_EVIDENCE, OwnerCheck, OwnerEvidence, OwnerGap};
 
 #[cfg(test)]
 mod tests;
@@ -403,6 +416,14 @@ pub struct Verdict {
     /// class is the one without masking.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub identity_undeclared: bool,
+    /// bn-2xgm: on a cell the identity pass found each session naming
+    /// itself, whose class would be `same` or `own-data`: the structured
+    /// owner evidence ([`owner`]), or why there is none. With evidence the
+    /// class is [`Class::OwnData`] and the cell is cleared; without it the
+    /// class and every review signal stay as they were. `None` when the
+    /// question did not arise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<OwnerCheck>,
 }
 
 impl Verdict {
@@ -415,6 +436,7 @@ impl Verdict {
             other_identity: false,
             identity_partial: false,
             identity_undeclared: false,
+            owner: None,
         }
     }
 }
@@ -540,57 +562,93 @@ pub fn classify(reference: Reply<'_>, candidate: Reply<'_>, ctx: &Context<'_>) -
             other_identity: pass.other,
             identity_partial: pass.partial,
             identity_undeclared: false,
+            owner: None,
         };
     }
     let one_class = reference.status.map(|s| s / 100) == candidate.status.map(|s| s / 100);
-    let mut class = if one_class && similar() {
+    let same = one_class && similar();
+    let class = if same {
         Class::Same
     } else {
         Class::Different {
             similarity: compared.value,
         }
     };
-    let mut other_identity = false;
-    let mut identity_partial = false;
-    let mut identity_undeclared = false;
-    if let Some(ids) = ctx.identities
-        && let Some(seen) = identity(reference, candidate, ctx, ids, &mut budget)
-    {
-        let masked_same = seen.similarity >= threshold;
-        if !one_class {
-            // The status classes differ: no class is promoted, but one
-            // user's identity in the other's answer is a leak whatever the
-            // status (a 500 that dumps alice's record to bob).
-            other_identity = seen.other;
-            identity_partial = seen.partial;
-        } else if seen.partial {
-            // An incomplete mask decides no class: the unmasked one stays.
-            // A leak found before the cut is still a leak.
-            identity_partial = true;
-            other_identity = seen.other;
-        } else if seen.other {
-            // One user's identity in the other's answer: never own data.
-            // Same when only who asks differs.
-            other_identity = true;
-            if masked_same {
-                class = Class::Same;
-            }
-        } else if seen.own && seen.identical {
-            class = Class::OwnData {
-                similarity: compared.value,
-            };
-        } else if seen.own && seen.undeclared {
-            identity_undeclared = true;
-        }
-    }
-    Verdict {
+    let mut verdict = Verdict {
         class,
         masked: compared.masked,
         partial: compared.partial,
-        steps: budget.steps,
-        other_identity,
-        identity_partial,
-        identity_undeclared,
+        steps: 0,
+        other_identity: false,
+        identity_partial: false,
+        identity_undeclared: false,
+        owner: None,
+    };
+    if let Some(ids) = ctx.identities {
+        // bn-2xgm: the owner check runs where the class would be `same` (or
+        // `own-data`, decided inside the pass).
+        let seen = identity(reference, candidate, ctx, ids, &mut budget, same);
+        if let Some(seen) = seen {
+            apply_identity(
+                &mut verdict,
+                seen,
+                one_class,
+                same,
+                threshold,
+                compared.value,
+            );
+        }
+    }
+    verdict.steps = budget.steps;
+    verdict
+}
+
+/// Step 4 of the module doc: what the identity pass `seen` does to
+/// `verdict` (its class from the status and the similarity).
+fn apply_identity(
+    verdict: &mut Verdict,
+    seen: Seen,
+    one_class: bool,
+    same: bool,
+    threshold: f64,
+    similarity: f64,
+) {
+    if !one_class {
+        // The status classes differ: no class is promoted, but one user's
+        // identity in the other's answer is a leak whatever the status (a
+        // 500 that dumps alice's record to bob).
+        verdict.other_identity = seen.other;
+        verdict.identity_partial = seen.partial;
+    } else if seen.partial {
+        // An incomplete mask decides no class: the unmasked one stays. A
+        // leak found before the cut is still a leak. No owner evidence
+        // either (bn-2xgm): the cause says why.
+        verdict.identity_partial = true;
+        verdict.other_identity = seen.other;
+        if seen.own && !seen.other && same {
+            verdict.owner = Some(OwnerCheck::Missing {
+                reason: seen.cause.unwrap_or(OwnerGap::IdentityPartial),
+            });
+        }
+    } else if seen.other {
+        // One user's identity in the other's answer: never own data. Same
+        // when only who asks differs.
+        verdict.other_identity = true;
+        if seen.similarity >= threshold {
+            verdict.class = Class::Same;
+        }
+    } else if seen.own {
+        if seen.identical {
+            verdict.class = Class::OwnData { similarity };
+        } else if seen.undeclared {
+            verdict.identity_undeclared = true;
+        }
+        // bn-2xgm: only structured owner evidence clears the cell.
+        if matches!(seen.owner, Some(OwnerCheck::Found(_))) {
+            verdict.class = Class::OwnData { similarity };
+            verdict.identity_undeclared = false;
+        }
+        verdict.owner = seen.owner;
     }
 }
 
@@ -628,7 +686,7 @@ fn pass(
     budget: &mut Budget,
 ) -> IdentityPass {
     ctx.identities
-        .and_then(|ids| identity(reference, candidate, ctx, ids, budget))
+        .and_then(|ids| identity(reference, candidate, ctx, ids, budget, false))
         .map_or_else(IdentityPass::default, |seen| IdentityPass {
             other: seen.other,
             partial: seen.partial,
@@ -705,14 +763,11 @@ fn unjudged(
         .filter(|r| !binary(r.body))
         .fold(identity::Hits::default(), |all, r| all.or(hits(&r)));
     let cand = (!binary(candidate.body)).then(|| hits(&candidate));
-    Seen {
-        similarity: 0.0,
-        identical: false,
-        undeclared: false,
-        own: false,
-        other: refs.candidate || cand.is_some_and(|c| c.reference),
-        partial: true,
-    }
+    Seen::cut(
+        OwnerGap::NotJson,
+        false,
+        refs.candidate || cand.is_some_and(|c| c.reference),
+    )
 }
 
 /// What masking the identities found ([`identity`]).
@@ -737,6 +792,27 @@ struct Seen {
     other: bool,
     /// A mask reached its cap or the masked comparison was cut.
     partial: bool,
+    /// bn-2xgm: why the pass is partial, as an owner gap.
+    cause: Option<OwnerGap>,
+    /// bn-2xgm: the owner check, when the caller asked for it and the pass
+    /// was whole, each side named itself and neither the other.
+    owner: Option<OwnerCheck>,
+}
+
+impl Seen {
+    /// A pass that decides no class, partial for `cause`.
+    const fn cut(cause: OwnerGap, own: bool, other: bool) -> Self {
+        Self {
+            similarity: 0.0,
+            identical: false,
+            undeclared: false,
+            own,
+            other,
+            partial: true,
+            cause: Some(cause),
+            owner: None,
+        }
+    }
 }
 
 /// Every answer's one identity scan (review cr-2htawl of bn-28z2): each
@@ -801,23 +877,21 @@ fn identity(
     ctx: &Context<'_>,
     ids: Identities<'_>,
     budget: &mut Budget,
+    same: bool,
 ) -> Option<Seen> {
     let truncated = ids.reference.truncated() || ids.candidate.truncated();
-    let seen = masked_identity(reference, candidate, ctx, ids, budget);
+    // A truncated identity gives no owner evidence: do not look for it.
+    let seen = masked_identity(reference, candidate, ctx, ids, budget, same && !truncated);
     if !truncated {
         return seen;
     }
+    let cause = Some(OwnerGap::IdentityTruncated);
     Some(seen.map_or(
-        Seen {
-            similarity: 0.0,
-            identical: false,
-            undeclared: false,
-            own: false,
-            other: false,
-            partial: true,
-        },
+        Seen::cut(OwnerGap::IdentityTruncated, false, false),
         |seen| Seen {
             partial: true,
+            cause,
+            owner: None,
             ..seen
         },
     ))
@@ -834,6 +908,7 @@ fn masked_identity(
     ctx: &Context<'_>,
     ids: Identities<'_>,
     budget: &mut Budget,
+    want_owner: bool,
 ) -> Option<Seen> {
     let masker = Masker::new(ids.reference, ids.candidate)?;
     let (second_reference, more_references) = text_references(ctx);
@@ -851,14 +926,10 @@ fn masked_identity(
         ));
     }
     let bodies = [Some(reference), second_reference, Some(candidate)];
+    let mut bodies = bodies.iter().flatten().chain(&more_references);
     // A body cut here, or by the caller, hides what follows the cut: the
     // pass may still find a leak, but decides no class.
-    let cut = ctx.incomplete
-        || bodies
-            .iter()
-            .flatten()
-            .chain(&more_references)
-            .any(|r| r.body.len() > MAX_COMPARE_BODY);
+    let cut = ctx.incomplete || bodies.any(|r| r.body.len() > MAX_COMPARE_BODY);
     let scans = Scans::of(
         &masker,
         [reference, candidate],
@@ -873,14 +944,12 @@ fn masked_identity(
         // Nothing in the part read; past a cut (or a scan the budget did
         // not cover) a value was never looked for, so the pass says so
         // (review cr-uxh733).
-        return (cut || refs.partial || cand.partial).then_some(Seen {
-            similarity: 0.0,
-            identical: false,
-            undeclared: false,
-            own: false,
-            other: false,
-            partial: true,
-        });
+        let cause = if cut {
+            OwnerGap::CutBody
+        } else {
+            OwnerGap::IdentityPartial
+        };
+        return (cut || refs.partial || cand.partial).then_some(Seen::cut(cause, false, false));
     }
     // One sentinel no answer holds, for text and numbers alike: a target's
     // own bytes never pass for a masked value. With none free the pass
@@ -900,14 +969,7 @@ fn masked_identity(
     let other = cand.reference || refs.candidate;
     let own = refs.reference && cand.candidate;
     if free.is_none() {
-        return Some(Seen {
-            similarity: 0.0,
-            identical: false,
-            undeclared: false,
-            own,
-            other,
-            partial: true,
-        });
+        return Some(Seen::cut(OwnerGap::IdentityPartial, own, other));
     }
     let more_replies: Vec<Reply<'_>> = more.iter().map(|(r, b)| masked_reply(*r, b)).collect();
     let masked_ctx = Context {
@@ -944,20 +1006,34 @@ fn masked_identity(
             masker.mask_own_any(r_body, reference_scan, &sentinel, Side::Reference),
             masker.mask_own_any(c_body, candidate_scan, &sentinel, Side::Candidate),
         );
+    // Review cr-2htawl of bn-28z2: a byte form of both sessions' values
+    // is no leak on its own, and never clean.
+    let cause = if cut {
+        Some(OwnerGap::CutBody)
+    } else if refs.ambiguous || cand.ambiguous {
+        Some(OwnerGap::Ambiguous)
+    } else if refs.partial || cand.partial || compared.partial {
+        Some(OwnerGap::IdentityPartial)
+    } else {
+        None
+    };
+    // bn-2xgm: the structured owner evidence, only where it can clear a
+    // cell: a whole pass in which each side names itself and neither the
+    // other, on answers that are `same` or own data by masking.
+    let owner = (cause.is_none() && own && !other && (want_owner || identical)).then(|| {
+        let refs = [Some(reference), second_reference].into_iter().flatten();
+        let refs: Vec<Reply<'_>> = refs.chain(more_references).collect();
+        OwnerCheck::from(owner::check(&masker, &refs, candidate, budget))
+    });
     Some(Seen {
         similarity: compared.value,
         identical,
         undeclared,
         own,
         other,
-        // Review cr-2htawl of bn-28z2: a byte form of both sessions'
-        // values is no leak on its own, and never clean.
-        partial: cut
-            || refs.partial
-            || cand.partial
-            || refs.ambiguous
-            || cand.ambiguous
-            || compared.partial,
+        partial: cause.is_some(),
+        cause,
+        owner,
     })
 }
 
@@ -1062,7 +1138,9 @@ fn compare(
 ///    (one session's identity value in the other's answer,
 ///    [`Verdict::other_identity`]). Else an `own-data` cell is
 ///    [`Surprise::OwnData`] (masking explains a cell, it never clears one:
-///    review cr-uxh733). Else a cell that is not `same` and whose reason
+///    review cr-uxh733), unless structured owner evidence cleared it
+///    (bn-2xgm: its reason is `owner-evidence`, [`owner`]): then it is not
+///    surprising. Else a cell that is not `same` and whose reason
 ///    is `identity-partial` is [`Surprise::IdentityPartial`] (a cut
 ///    identity pass clears nothing; a `same` one takes the codes below).
 /// 1. [`Surprise::Public`]: anonymous got the same answer too.
@@ -1080,7 +1158,9 @@ pub enum Surprise {
     OtherIdentity,
     /// An `own-data` cell: the answers match once each viewer's own
     /// identity is masked, but nothing proves the rest is the viewer's own
-    /// (a hint for review, never a pass).
+    /// (a hint for review, never a pass). An `own-data` cell with
+    /// structured owner evidence (reason `owner-evidence`) is not
+    /// surprising.
     OwnData,
     /// The identity pass was cut (a cap, a cut or partial body) on a cell
     /// that is not `same`: what it did not read may hold a leak, so the
@@ -1136,7 +1216,8 @@ impl Surprise {
 ///
 /// It explains the cell, it never clears it: every `own-data` row, with
 /// this reason or without it (an older run), is surprising
-/// ([`Surprise::OwnData`]).
+/// ([`Surprise::OwnData`]). Only the reason [`OWNER_EVIDENCE`] (bn-2xgm:
+/// structured owner evidence, [`owner`]) clears an `own-data` row.
 pub const OWN_DATA_PROOF: &str = "declared-identity";
 
 /// What an `own-data` cell means, as `authz compare` notes it and a
@@ -1152,6 +1233,10 @@ pub const IDENTITY_PARTIAL_NOTE: &str = "identity-partial: the identity check wa
 
 /// One cell, as far as [`surprise`] needs it.
 #[derive(Debug, Clone, Copy)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one cell, each read on its own"
+)]
 pub struct CellFacts<'a> {
     /// The cell's session (`anon` for no credentials).
     pub session: &'a str,
@@ -1171,6 +1256,9 @@ pub struct CellFacts<'a> {
     /// The cell's reason is `identity-partial`
     /// ([`Surprise::IdentityPartial`]).
     pub identity_partial: bool,
+    /// bn-2xgm: an `own-data` cell cleared by structured owner evidence
+    /// (its reason is [`OWNER_EVIDENCE`]).
+    pub owner_evidence: bool,
 }
 
 /// Whether a cell is surprising, and why (see [`Surprise`]); `None` when it
@@ -1183,8 +1271,13 @@ pub fn surprise(cell: &CellFacts<'_>) -> Option<Surprise> {
     if cell.other_identity {
         return Some(Surprise::OtherIdentity);
     }
-    // Masking explains a cell, it never clears one (review cr-uxh733).
+    // Masking explains a cell, it never clears one (review cr-uxh733);
+    // structured owner evidence does (bn-2xgm), unless the identity pass
+    // was cut.
     if cell.class == "own-data" {
+        if cell.owner_evidence {
+            return cell.identity_partial.then_some(Surprise::IdentityPartial);
+        }
         return Some(Surprise::OwnData);
     }
     if cell.class != "same" {

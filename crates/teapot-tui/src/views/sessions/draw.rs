@@ -122,6 +122,11 @@ fn state_words(row: &MatrixRow, cell: &MatrixCell) -> String {
     match cell.state.as_str() {
         "same" => format!("same: got what {reference} got"),
         "different" => format!("different from what {reference} got"),
+        // bn-2xgm: structured owner evidence cleared it.
+        "own-data" if cell.surprise.is_none() => format!(
+            "own data: an owner field follows each viewer's identity and the protected fields \
+             changed from what {reference} got"
+        ),
         // Review cr-uxh733: masking explains a cell, it never clears one.
         "own-data" => format!(
             "own data?: got what {reference} got once each viewer's identity is masked; review it"
@@ -908,7 +913,14 @@ impl SessionsView {
                         Role::Leak,
                     );
                 }
-                let out = GridCell::new(text, state_role(&cell.state));
+                // bn-2xgm: a cleared `own-data` cell is coloured as a
+                // `different` one.
+                let state = if cell.state == "own-data" && cell.surprise.is_none() {
+                    "different"
+                } else {
+                    cell.state.as_str()
+                };
+                let out = GridCell::new(text, state_role(state));
                 // bn-8j9s: one surprise marker per cell. The `S!` mark is
                 // already the marker; the grid's own `!` would double it
                 // (`!S! 200`), so that cell is only drawn in the warning

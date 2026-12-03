@@ -605,7 +605,7 @@ pub struct Flat {
     pub arrays: BTreeMap<Box<str>, usize>,
 }
 
-fn is_volatile_key(key: &str) -> bool {
+pub fn is_volatile_key(key: &str) -> bool {
     let squashed: String = key
         .chars()
         .filter(|c| !matches!(c, '_' | '-' | '.'))
@@ -615,7 +615,7 @@ fn is_volatile_key(key: &str) -> bool {
     VOLATILE_KEYS.contains(&squashed.as_str())
 }
 
-fn render_key(path: &mut String, key: &str) {
+pub fn render_key(path: &mut String, key: &str) {
     let plain = !key.is_empty()
         && key.len() <= 64
         && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -644,7 +644,7 @@ fn render_key(path: &mut String, key: &str) {
 
 /// The map key for a rendered path: the path itself, or when it is over
 /// [`MAX_PATH_BYTES`] its start and a hash of the whole.
-fn path_key(path: &str) -> Box<str> {
+pub fn path_key(path: &str) -> Box<str> {
     if path.len() <= MAX_PATH_BYTES {
         return path.into();
     }

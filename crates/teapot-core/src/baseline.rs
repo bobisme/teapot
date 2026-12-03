@@ -126,6 +126,8 @@
 
 pub mod classes;
 mod model;
+/// The JSON path helpers authz's owner evidence shares (bn-2xgm).
+pub(crate) use model::{is_volatile_key, path_key, render_key};
 
 #[cfg(test)]
 mod tests;

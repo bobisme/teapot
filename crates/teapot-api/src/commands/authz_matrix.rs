@@ -14,6 +14,7 @@
 //! | `same` | `S` + why | the session got what the reference got (always surprising, see below) |
 //! | `different` | `D` | answered, not the same |
 //! | `own-data` | `O` | the answers are the same once each session's own declared identity is masked (a profile that names who asks, or a "Signed in as" banner around another user's data; bn-28z2). A hint for review, never a pass: surprising (reason `own-data`) and kept under `--surprising`, with the reason `declared-identity` or without it (an older run) |
+//! | `own-data`, reason `owner-evidence` | `Oe` | bn-2xgm: cleared by structured owner evidence: one owner object outside a viewer envelope follows each session's declared identity and protected fields other than flags changed (`authz compare` shows the paths and counts). Not surprising |
 //! | any, with reason `other-identity` | `L` | a leak: one session's identity is in the other's answer, whatever the class (always surprising, see below) |
 //! | not `same`, flagged `identity_partial` (or with the reason `identity-partial` an earlier build stored) | `I` | the identity check was cut (a cap, a body cut or not captured whole, or a session identity cut while it was derived), whatever the class; the class and reason stand: what it did not read may name another session. A flag for review, not a leak claim (always surprising, see below) |
 //! | `denied` | `N` | refused (`reason`: `forbidden`, `not-found`, ...) |
@@ -28,7 +29,8 @@
 //! applies for its notes (by the same codes: bn-32pm), so the two never disagree:
 //! every `same` or `own-data` cell is surprising (each stored row is a
 //! candidate of its own comparison, never its reference; masking explains
-//! an `own-data` cell, it never clears it), and so is every cell with the
+//! an `own-data` cell, it never clears it; only structured owner evidence,
+//! the reason `owner-evidence`, does: bn-2xgm), and so is every cell with the
 //! reason `other-identity` or flagged `identity_partial` whatever its class (a
 //! leak with enough other changes reads `different`; bn-28z2; a cut
 //! identity pass clears nothing: review cr-uxh733), with the first reason
@@ -276,8 +278,8 @@ impl Command for AuthzMatrixCommand {
         "Reads the results `authz compare` stored and lays them out: one row per endpoint shape, one column per \
          session (--sessions, or every session with a result, anon last; at most 8), each cell the latest result: \
          same, different, own-data (the same once each session's own identity is masked: a hint for review, never \
-         a pass), denied, blocked, \
-         skipped (with its reason), reference (the session the requests were compared against) or untested. Every same or own-data cell is surprising, as the compare marks it, and so is \
+         a pass, unless structured owner evidence cleared it: reason owner-evidence, mark Oe), denied, blocked, \
+         skipped (with its reason), reference (the session the requests were compared against) or untested. Every same or own-data cell (but one cleared by owner evidence) is surprising, as the compare marks it, and so is \
          a cell with the reason other-identity whatever its class (mark L: one session's identity in the other's \
          answer, a leak); the reason says why: other-identity, own-data, public (anonymous gets it too), seen-only-as (the \
          site map saw the endpoint only in other sessions' own traffic) or check. Surprising rows come first, across pages: --limit rows (default 50, at \

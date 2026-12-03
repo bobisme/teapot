@@ -1206,6 +1206,118 @@ fn own_identity_is_own_data_and_another_users_profile_is_still_flagged() {
     w.assert_audit_no_value();
 }
 
+/// bn-2xgm: only structured owner evidence clears an `own-data` cell. Each
+/// caller's own account (`/app/me/account`: `data.owner` follows the
+/// declared identity, the caller's own orders differ, a large catalog is
+/// shared) is `own-data` with the reason `owner-evidence`, the evidence in
+/// the row (paths and counts), not surprising, and `Oe` in the matrix. The
+/// wallet (a `viewer` envelope around one account's data) and the
+/// statement (a "Signed in as" banner) stay surprising `own-data`, each
+/// with why there is no evidence. No identity value in any output.
+#[test]
+fn only_structured_owner_evidence_clears_an_own_data_cell() {
+    let w = World::new();
+    let account = w.record("alice", "/app/me/account");
+    let wallet = w.record("alice", "/app/me/wallet");
+    let statement = w.record("alice", "/app/me/statement");
+    w.declare("alice");
+    w.declare("bob");
+
+    let (exit, value) = w.compare(&["path:/app/me/", "--sessions", "bob,anon", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    let mine = cell(&got, account, "bob");
+    assert_eq!(mine["class"], "own-data", "{mine:#}");
+    assert_eq!(mine["reason"], "owner-evidence", "{mine:#}");
+    assert!(mine["surprise"].is_null(), "cleared: {mine:#}");
+    assert!(mine["note"].is_null(), "{mine:#}");
+    let owner = &mine["owner"];
+    assert_eq!(owner["evidence"], "found", "{mine:#}");
+    assert_eq!(owner["path"], "$[key][key]", "{mine:#}");
+    assert_eq!(
+        owner["fields"],
+        serde_json::json!(["$[key][key][key]", "$[key][key][key]"]),
+        "{mine:#}"
+    );
+    // The two orders' ids and totals.
+    assert_eq!(owner["changed"], 4, "{mine:#}");
+    assert!(owner["protected"].as_u64() > Some(100), "{mine:#}");
+
+    let envelope = cell(&got, wallet, "bob");
+    assert_eq!(envelope["class"], "own-data", "{envelope:#}");
+    assert_eq!(envelope["reason"], "declared-identity", "{envelope:#}");
+    assert_eq!(envelope["surprise"], "own-data", "{envelope:#}");
+    assert_eq!(envelope["owner"]["evidence"], "missing", "{envelope:#}");
+    assert_eq!(envelope["owner"]["reason"], "envelope-only", "{envelope:#}");
+    let banner = cell(&got, statement, "bob");
+    assert_eq!(banner["class"], "own-data", "{banner:#}");
+    assert_eq!(banner["surprise"], "own-data", "{banner:#}");
+    assert_eq!(banner["owner"]["reason"], "not-json", "{banner:#}");
+
+    // The matrix: `Oe`, not surprising; the others stay `O` and flagged.
+    let (exit, matrix) = w.checked(&["authz", "matrix", "path:/app/me/account"]);
+    assert_eq!(exit, 0, "{matrix:#}");
+    let shown = matrix.to_string();
+    assert!(shown.contains("\"mark\":\"Oe\""), "{matrix:#}");
+    assert!(!shown.contains("\"surprise\":\"own-data\""), "{matrix:#}");
+    let (exit, flagged) = w.checked(&["authz", "matrix", "path:/app/me/", "--surprising"]);
+    assert_eq!(exit, 0, "{flagged:#}");
+    let flagged_text = flagged.to_string();
+    assert!(flagged_text.contains("/app/me/wallet"), "{flagged:#}");
+    assert!(!flagged_text.contains("/app/me/account"), "{flagged:#}");
+
+    for (what, output) in [("json", value.to_string()), ("matrix", shown)] {
+        for user in ["alice", "bob"] {
+            let mail = teapot_testbed::endpoints::app::identity::email(user);
+            assert!(!output.contains(&mail), "{mail} in {what}: {output}");
+        }
+        w.assert_no_value(what, &output);
+    }
+}
+
+/// Review th-2zgsq7 of bn-2xgm: the vault's evidence path runs through a
+/// tenant key and an owner field key that are the target's text. The
+/// compare shows them as `[key]`, in JSON and in text, never the key.
+#[test]
+fn owner_evidence_paths_never_show_the_targets_keys() {
+    use teapot_testbed::endpoints::app::identity::{ALPHA_MARK, KEY_MARK};
+    let w = World::new();
+    let vault = w.record("alice", "/app/me/vault");
+    w.declare("alice");
+    w.declare("bob");
+    let args = ["path:/app/me/vault", "--sessions", "bob,anon", "--wait"];
+    let (exit, value) = w.compare(&args);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    let mine = cell(&got, vault, "bob");
+    assert_eq!(mine["reason"], "owner-evidence", "{mine:#}");
+    // tenants, the e-mail-like key, the all-letter key, owner.
+    assert_eq!(
+        mine["owner"]["path"], "$[key][key][key][key][key]",
+        "{mine:#}"
+    );
+    let fields = mine["owner"]["fields"].as_array().expect("fields");
+    assert_eq!(fields.len(), 4, "{mine:#}");
+    assert!(
+        fields
+            .iter()
+            .all(|f| f == "$[key][key][key][key][key][key]"),
+        "{mine:#}"
+    );
+    let mut all = vec!["authz", "compare"];
+    all.extend_from_slice(&args);
+    let out = w.run(&all);
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    for (what, output) in [("json", value.to_string()), ("text", text)] {
+        assert!(!output.contains(KEY_MARK), "{KEY_MARK} in {what}: {output}");
+        assert!(!output.contains("7f3a"), "the key in {what}: {output}");
+        assert!(
+            !output.contains(ALPHA_MARK),
+            "{ALPHA_MARK} in {what}: {output}"
+        );
+    }
+}
+
 /// Review cr-uxh733 of bn-28z2: values only the target vouches for (each
 /// session's "who am I" answer) never prove own data. The profile that is
 /// own data with declared identities stays `same`, the cell says

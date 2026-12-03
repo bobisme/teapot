@@ -58,6 +58,7 @@ fn facts<'a>(
         seen_in,
         other_identity: false,
         identity_partial: false,
+        owner_evidence: false,
     }
 }
 
@@ -1626,4 +1627,1228 @@ fn a_truncated_identity_makes_the_pass_partial_and_keeps_a_leak() {
     let own = judge(200, reference, &bob);
     assert!(!matches!(own.class, Class::OwnData { .. }), "{own:?}");
     assert!(own.identity_partial, "{own:?}");
+}
+
+// ---- bn-2xgm: structured owner evidence -----------------------------------------------------
+
+/// A JSON account page as `user` (e-mail `mail`) gets it: the owner object
+/// `data.owner`, the user's own `orders`, a large shared catalog, and a
+/// request id and a clock that change on every answer. `extra` goes into
+/// `data` as it is (a JSON fragment that starts with a comma, or empty).
+fn account(user: &str, mail: &str, orders: &[(u32, u32)], n: u32, extra: &str) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut catalog = String::new();
+    for i in 0..60 {
+        if i > 0 {
+            catalog.push(',');
+        }
+        let _ = write!(
+            catalog,
+            r#"{{"sku":"tea-{i}","name":"Teapot model {i}","price_cents":{}}}"#,
+            1000 + i * 25
+        );
+    }
+    let orders: Vec<String> = orders
+        .iter()
+        .map(|(id, total)| format!(r#"{{"id":"o-{id}","total_cents":{total}}}"#))
+        .collect();
+    format!(
+        r#"{{"request_id":"req-{n:04}","fetched_at":"2026-11-21T10:00:{n:02}Z","data":{{"owner":{{"name":"{user}","email":"{mail}"}},"plan":"gold","orders":[{}]{extra}}},"catalog":[{catalog}]}}"#,
+        orders.join(",")
+    )
+    .into_bytes()
+}
+
+/// Classifies `candidate` against two reference answers with identities.
+fn owner_judge(
+    h: &Headers,
+    ids: Option<Identities<'_>>,
+    references: [&[u8]; 2],
+    candidate: &[u8],
+) -> Verdict {
+    classify(
+        reply(200, h, references[0]),
+        reply(200, h, candidate),
+        &Context {
+            second_reference: Some(reply(200, h, references[1])),
+            identities: ids,
+            ..Context::default()
+        },
+    )
+}
+
+fn gap(v: &Verdict) -> Option<OwnerGap> {
+    v.owner.as_ref().and_then(OwnerCheck::gap)
+}
+
+/// No identity value in a verdict as JSON.
+fn assert_no_value(v: &Verdict, values: &[&str]) {
+    let shown = serde_json::to_string(v).expect("json");
+    for value in values {
+        assert!(!shown.contains(value), "{value} in {shown}");
+    }
+}
+
+/// bn-2xgm: a true own-data answer. The owner object `data.owner` follows
+/// each session's identity, and the protected fields (bob's own orders)
+/// differ from alice's: the cell is cleared as `own-data`, with the owner
+/// path and the counts as evidence. Without the owner evidence the same
+/// answers are `same` (the large shared catalog keeps them above the
+/// threshold), a cell the compare flags for review.
+#[test]
+fn an_owner_path_that_follows_the_identity_with_changed_protected_fields_clears_the_cell() {
+    let h = headers(&[("content-type", "application/json")]);
+    let alice = declared(["alice", "alice@shop.test"]);
+    let bob = declared(["bob", "bob@shop.test"]);
+    let ids = Identities {
+        reference: &alice,
+        candidate: &bob,
+    };
+    let r1 = account("alice", "alice@shop.test", &[(1001, 4598)], 1, "");
+    let r2 = account("alice", "alice@shop.test", &[(1001, 4598)], 2, "");
+    let mine = account("bob", "bob@shop.test", &[(2002, 1299)], 3, "");
+    // Without identities (as before bn-28z2): `same`.
+    let before = owner_judge(&h, None, [&r1, &r2], &mine);
+    assert_eq!(before.class, Class::Same, "{before:?}");
+    assert_eq!(before.owner, None);
+
+    let v = owner_judge(&h, Some(ids), [&r1, &r2], &mine);
+    assert!(matches!(v.class, Class::OwnData { .. }), "{v:?}");
+    assert!(!v.other_identity && !v.identity_partial, "{v:?}");
+    let evidence = v
+        .owner
+        .as_ref()
+        .and_then(OwnerCheck::evidence)
+        .expect("owner evidence");
+    assert_eq!(evidence.path, "$[key][key]", "{evidence:?}");
+    assert_eq!(
+        evidence.fields,
+        ["$[key][key][key]", "$[key][key][key]"],
+        "{evidence:?}"
+    );
+    assert_eq!(evidence.following, 2);
+    // The order id and total; the request id and the clock are left out.
+    assert_eq!(evidence.changed, 2, "{evidence:?}");
+    assert!(evidence.protected > 100, "{evidence:?}");
+    let json = serde_json::to_value(&v).expect("json");
+    assert_eq!(json["owner"]["evidence"], "found", "{json}");
+    assert_eq!(json["owner"]["path"], "$[key][key]", "{json}");
+    assert_no_value(&v, &["alice", "bob"]);
+    // Cleared: not surprising, unlike every other `own-data` cell.
+    let cleared = CellFacts {
+        owner_evidence: true,
+        ..facts("bob", "own-data", false, None)
+    };
+    assert_eq!(surprise(&cleared), None);
+    assert_eq!(
+        surprise(&facts("bob", "own-data", false, None)),
+        Some(Surprise::OwnData)
+    );
+    // A cut identity pass still flags it.
+    let cut = CellFacts {
+        identity_partial: true,
+        ..cleared
+    };
+    assert_eq!(surprise(&cut), Some(Surprise::IdentityPartial));
+}
+
+/// bn-2xgm: a top-level `viewer` envelope (bob's own e-mail) around a
+/// record whose protected fields are the reference's is not own data: the
+/// only fields that follow the identity are in the envelope. The cell
+/// stays `own-data` (masking explains it) and surprising, and says why.
+/// With a field outside the envelope that names the viewer too, the
+/// protected fields are still the reference's: not cleared either.
+#[test]
+fn a_viewer_envelope_around_another_users_record_is_never_cleared() {
+    let h = headers(&[("content-type", "application/json")]);
+    let alice = declared(["alice", "alice@shop.test"]);
+    let bob = declared(["bob", "bob@shop.test"]);
+    let ids = Some(Identities {
+        reference: &alice,
+        candidate: &bob,
+    });
+    let wallet = |mail: &str| {
+        format!(
+            r#"{{"viewer":{{"email":"{mail}"}},"record":{{"holder":"carol","account":"4111-0001","balance_cents":100000}}}}"#
+        )
+        .into_bytes()
+    };
+    let (r, mine) = (wallet("alice@shop.test"), wallet("bob@shop.test"));
+    let v = owner_judge(&h, ids, [&r, &r], &mine);
+    assert!(matches!(v.class, Class::OwnData { .. }), "{v:?}");
+    assert_eq!(gap(&v), Some(OwnerGap::EnvelopeOnly), "{v:?}");
+    assert_eq!(
+        surprise(&facts("bob", "own-data", false, None)),
+        Some(Surprise::OwnData)
+    );
+    let json = serde_json::to_value(&v).expect("json");
+    assert_eq!(json["owner"]["evidence"], "missing", "{json}");
+    assert_eq!(json["owner"]["reason"], "envelope-only", "{json}");
+    assert_no_value(&v, &["alice", "bob"]);
+
+    // The viewer also written into the record's owner field: one owner
+    // outside the envelope, but the protected fields did not change.
+    let copied = |mail: &str| {
+        format!(
+            r#"{{"viewer":{{"email":"{mail}"}},"record":{{"owner":"{mail}","account":"4111-0001","balance_cents":100000}}}}"#
+        )
+        .into_bytes()
+    };
+    let (r, mine) = (copied("alice@shop.test"), copied("bob@shop.test"));
+    let v = owner_judge(&h, ids, [&r, &r], &mine);
+    assert!(matches!(v.class, Class::OwnData { .. }), "{v:?}");
+    assert_eq!(gap(&v), Some(OwnerGap::ProtectedUnchanged), "{v:?}");
+
+    // An envelope with protected fields that change, beside a large
+    // shared catalog: `same`, and the envelope still proves nothing.
+    let changed = |mail: &str, balance: u32| {
+        let page = account("x", "x", &[(1, 1)], 1, "");
+        let text = String::from_utf8(page).expect("utf-8");
+        let text = text.replacen(
+            r#""data":{"owner":{"name":"x","email":"x"},"#,
+            &format!(r#""viewer":{{"email":"{mail}"}},"data":{{"balance":{balance},"#),
+            1,
+        );
+        text.into_bytes()
+    };
+    let r = changed("alice@shop.test", 100);
+    let mine = changed("bob@shop.test", 250);
+    let v = owner_judge(&h, ids, [&r, &r], &mine);
+    assert_eq!(v.class, Class::Same, "{v:?}");
+    assert_eq!(gap(&v), Some(OwnerGap::EnvelopeOnly), "{v:?}");
+}
+
+/// bn-2xgm: a "Signed in as" banner around another user's data is not a
+/// structured answer: no owner evidence (`not-json`), the cell stays
+/// `own-data` and surprising.
+#[test]
+fn a_signed_in_as_banner_is_never_cleared() {
+    let h = headers(&[("content-type", "text/html")]);
+    let jim = declared(["jim", "jim@shop.test"]);
+    let bender = declared(["bender", "bender@shop.test"]);
+    let ids = Some(Identities {
+        reference: &jim,
+        candidate: &bender,
+    });
+    let page = |who: &str| {
+        format!(
+            "<p>Signed in as {who}</p><p>Account 4111-0001: balance 1000.00; recovery hint: first pet Biscuit</p>"
+        )
+        .into_bytes()
+    };
+    let (r, mine) = (page("jim"), page("bender"));
+    let v = owner_judge(&h, ids, [&r, &r], &mine);
+    assert!(matches!(v.class, Class::OwnData { .. }), "{v:?}");
+    assert_eq!(gap(&v), Some(OwnerGap::NotJson), "{v:?}");
+    assert_no_value(&v, &["jim", "bender"]);
+}
+
+/// bn-2xgm: what keeps the owner check from reading everything gives no
+/// evidence: the cell keeps its class (`same` here) and says why. A
+/// truncated identity, an ambiguous byte form, two competing owner
+/// objects, a cut body, and a single reference answer.
+#[test]
+fn a_bounded_or_ambiguous_owner_check_never_clears_and_says_why() {
+    let h = headers(&[("content-type", "application/json")]);
+    let alice = declared(["alice", "alice@shop.test"]);
+    let bob = declared(["bob", "bob@shop.test"]);
+    let r1 = account("alice", "alice@shop.test", &[(1001, 4598)], 1, "");
+    let r2 = account("alice", "alice@shop.test", &[(1001, 4598)], 2, "");
+    let mine = account("bob", "bob@shop.test", &[(2002, 1299)], 3, "");
+    let not_cleared = |v: &Verdict, why: OwnerGap, what: &str| {
+        assert_eq!(v.class, Class::Same, "{what}: {v:?}");
+        assert_eq!(gap(v), Some(why), "{what}: {v:?}");
+    };
+
+    // The owner path inside a truncated identity.
+    let mut cut_bob = bob.clone();
+    cut_bob.mark_truncated();
+    let v = owner_judge(
+        &h,
+        Some(Identities {
+            reference: &alice,
+            candidate: &cut_bob,
+        }),
+        [&r1, &r2],
+        &mine,
+    );
+    not_cleared(&v, OwnerGap::IdentityTruncated, "truncated");
+    assert!(v.identity_partial, "{v:?}");
+
+    // An ambiguous byte form: alice's `a@b.test` is also matched as
+    // `a%40b.test`, bob's literal value, and the answers hold it.
+    let alice_ab = declared(["alice", "alice@shop.test", "a@b.test"]);
+    let bob_ab = declared(["bob", "bob@shop.test", "a%40b.test"]);
+    let contact = r#","contact":"a%40b.test""#;
+    let r1_ambiguous = account("alice", "alice@shop.test", &[(1001, 4598)], 1, contact);
+    let r2_ambiguous = account("alice", "alice@shop.test", &[(1001, 4598)], 2, contact);
+    let mine_ambiguous = account("bob", "bob@shop.test", &[(2002, 1299)], 3, contact);
+    let v = owner_judge(
+        &h,
+        Some(Identities {
+            reference: &alice_ab,
+            candidate: &bob_ab,
+        }),
+        [&r1_ambiguous, &r2_ambiguous],
+        &mine_ambiguous,
+    );
+    not_cleared(&v, OwnerGap::Ambiguous, "ambiguous");
+
+    // Two competing owner objects: the order's creator follows the
+    // identity too.
+    let ids = Some(Identities {
+        reference: &alice,
+        candidate: &bob,
+    });
+    let creator = |mail: &str| format!(r#","creator":{{"email":"{mail}"}}"#);
+    let r1_competing = account(
+        "alice",
+        "alice@shop.test",
+        &[(1001, 4598)],
+        1,
+        &creator("alice@shop.test"),
+    );
+    let r2_competing = account(
+        "alice",
+        "alice@shop.test",
+        &[(1001, 4598)],
+        2,
+        &creator("alice@shop.test"),
+    );
+    let mine_competing = account(
+        "bob",
+        "bob@shop.test",
+        &[(2002, 1299)],
+        3,
+        &creator("bob@shop.test"),
+    );
+    let v = owner_judge(&h, ids, [&r1_competing, &r2_competing], &mine_competing);
+    not_cleared(&v, OwnerGap::SeveralOwnerPaths, "competing");
+
+    // A body the capture did not hold whole.
+    let v = classify(
+        reply(200, &h, &r1),
+        reply(200, &h, &mine),
+        &Context {
+            second_reference: Some(reply(200, &h, &r2)),
+            identities: ids,
+            incomplete: true,
+            ..Context::default()
+        },
+    );
+    not_cleared(&v, OwnerGap::CutBody, "cut");
+
+    // One reference answer: what varies on its own is unknown.
+    let v = classify(
+        reply(200, &h, &r1),
+        reply(200, &h, &mine),
+        &Context {
+            identities: ids,
+            ..Context::default()
+        },
+    );
+    not_cleared(&v, OwnerGap::Unmasked, "one reference");
+
+    // A body that looks like JSON and does not parse.
+    let mut broken = mine.clone();
+    broken.pop();
+    let v = owner_judge(&h, ids, [&r1, &r2], &broken);
+    not_cleared(&v, OwnerGap::Unparseable, "unparseable");
+
+    // The whole set again with the identities whole: evidence.
+    let v = owner_judge(&h, ids, [&r1, &r2], &mine);
+    assert!(
+        v.owner.as_ref().and_then(OwnerCheck::evidence).is_some(),
+        "{v:?}"
+    );
+}
+
+/// bn-2xgm: an owner field that follows the identity proves nothing when
+/// only what varies on its own changed (a clock the references agreed on,
+/// a request id): the protected fields are the same data.
+#[test]
+fn only_volatile_fields_changing_is_not_owner_evidence() {
+    let h = headers(&[("content-type", "application/json")]);
+    let alice = declared(["alice", "alice@shop.test"]);
+    let bob = declared(["bob", "bob@shop.test"]);
+    let ids = Some(Identities {
+        reference: &alice,
+        candidate: &bob,
+    });
+    let r = account("alice", "alice@shop.test", &[(1001, 4598)], 1, "");
+    let mine = account("bob", "bob@shop.test", &[(1001, 4598)], 7, "");
+    let v = owner_judge(&h, ids, [&r, &r], &mine);
+    assert_eq!(gap(&v), Some(OwnerGap::ProtectedUnchanged), "{v:?}");
+    assert!(!matches!(v.class, Class::OwnData { .. }), "{v:?}");
+}
+
+/// Values the target vouches for (derived: a token's claims, a login
+/// macro's literal, a "who am I" answer), none declared.
+fn derived<I: IntoIterator<Item = &'static str>>(values: I) -> Identity {
+    Identity::of(Vec::<&str>::new(), values)
+}
+
+fn cleared(v: &Verdict) -> bool {
+    matches!(v.class, Class::OwnData { .. })
+        && v.owner.as_ref().and_then(OwnerCheck::evidence).is_some()
+}
+
+/// Review cr-2jh1ud of bn-2xgm: owner evidence counts only declared
+/// values. With identities only derived on both sides, or declared on one
+/// side and derived on the other, or an owner object that holds a derived
+/// field beside a declared one, the account page that clears with declared
+/// identities keeps its class (`same`) and says why.
+#[test]
+fn a_derived_identity_value_never_proves_an_owner() {
+    let h = headers(&[("content-type", "application/json")]);
+    let r1 = account("alice", "alice@shop.test", &[(1001, 4598)], 1, "");
+    let r2 = account("alice", "alice@shop.test", &[(1001, 4598)], 2, "");
+    let mine = account("bob", "bob@shop.test", &[(2002, 1299)], 3, "");
+    let judge = |reference: &Identity, candidate: &Identity| {
+        owner_judge(
+            &h,
+            Some(Identities {
+                reference,
+                candidate,
+            }),
+            [&r1, &r2],
+            &mine,
+        )
+    };
+    let (alice, bob) = (
+        declared(["alice", "alice@shop.test"]),
+        declared(["bob", "bob@shop.test"]),
+    );
+    let (alice_d, bob_d) = (
+        derived(["alice", "alice@shop.test"]),
+        derived(["bob", "bob@shop.test"]),
+    );
+    // Declared on both sides: cleared (the bn-2xgm case).
+    assert!(cleared(&judge(&alice, &bob)));
+    // An owner object with a derived field beside a declared one.
+    let (alice_m, bob_m) = (
+        Identity::of(["alice@shop.test"], ["alice"]),
+        Identity::of(["bob@shop.test"], ["bob"]),
+    );
+    for (what, reference, candidate) in [
+        ("derived on both sides", &alice_d, &bob_d),
+        ("candidate derived", &alice, &bob_d),
+        ("reference derived", &alice_d, &bob),
+        ("a derived field in the owner", &alice_m, &bob_m),
+    ] {
+        let v = judge(reference, candidate);
+        assert!(!cleared(&v), "{what}: {v:?}");
+        assert_eq!(v.class, Class::Same, "{what}: {v:?}");
+        assert_eq!(gap(&v), Some(OwnerGap::IdentityDerived), "{what}: {v:?}");
+    }
+}
+
+/// Review cr-2jh1ud of bn-2xgm: around another user's unchanged data, an
+/// owner field that names each viewer (declared) and one per-viewer field
+/// that changes is not own data. A flag (a boolean, a null, a field named
+/// as a permission or a role) never counts as a change, and one changed
+/// field is too few.
+#[test]
+fn one_per_viewer_field_around_unchanged_data_is_not_owner_evidence() {
+    let h = headers(&[("content-type", "application/json")]);
+    let ids = Identities {
+        reference: &declared(["alice", "alice@shop.test"]),
+        candidate: &declared(["bob", "bob@shop.test"]),
+    };
+    // The victim's one order, as both read it.
+    let page = |user: &str, mail: &str, n: u32, extra: &str| {
+        account(user, mail, &[(1001, 4598)], n, extra)
+    };
+    for (what, theirs, mine, why) in [
+        (
+            "a boolean",
+            r#","can_edit":true"#,
+            r#","can_edit":false"#,
+            OwnerGap::ProtectedUnchanged,
+        ),
+        (
+            "a role",
+            r#","role":"owner""#,
+            r#","role":"reader""#,
+            OwnerGap::ProtectedUnchanged,
+        ),
+        (
+            "a permissions object",
+            r#","permissions":{"level":"write"}"#,
+            r#","permissions":{"level":"read"}"#,
+            OwnerGap::ProtectedUnchanged,
+        ),
+        (
+            "one other field",
+            r#","greeting":"good morning""#,
+            r#","greeting":"good evening""#,
+            OwnerGap::FewChanges,
+        ),
+    ] {
+        let r1 = page("alice", "alice@shop.test", 1, theirs);
+        let r2 = page("alice", "alice@shop.test", 2, theirs);
+        let c = page("bob", "bob@shop.test", 3, mine);
+        let v = owner_judge(&h, Some(ids), [&r1, &r2], &c);
+        assert!(!cleared(&v), "{what}: {v:?}");
+        assert_eq!(gap(&v), Some(why), "{what}: {v:?}");
+    }
+}
+
+/// A JSON page around `top` (top-level fields, each followed by a comma)
+/// and `data`: a request id and a clock that change on every answer and a
+/// large shared catalog, so that answers that differ only in a few fields
+/// stay `same`.
+fn shaped(top: &str, data: &str, n: u32) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut catalog = String::new();
+    for i in 0..60 {
+        if i > 0 {
+            catalog.push(',');
+        }
+        let _ = write!(
+            catalog,
+            r#"{{"sku":"tea-{i}","name":"Teapot model {i}","price_cents":{}}}"#,
+            1000 + i * 25
+        );
+    }
+    format!(
+        r#"{{{top}"request_id":"req-{n:04}","fetched_at":"2026-11-21T10:00:{n:02}Z","data":{data},"catalog":[{catalog}]}}"#
+    )
+    .into_bytes()
+}
+
+/// Review cr-2jh1ud of bn-2xgm (th-1q6ybl): every leaf under the selected
+/// owner object is left out of the protected fields, not only the fields
+/// that follow the identity. Two per-viewer siblings inside the owner
+/// (a display name, a greeting; nested in a profile object; in the one
+/// record of an array of owner records) around the victim's unchanged
+/// secret are not own data. The same answers with two changed leaves
+/// outside the owner are.
+#[test]
+fn changes_inside_the_owner_object_are_never_protected_changes() {
+    let h = headers(&[("content-type", "application/json")]);
+    let ids = Identities {
+        reference: &declared(["alice@shop.test"]),
+        candidate: &declared(["bob@shop.test"]),
+    };
+    let judge = |data: &dyn Fn(&str, &str, &str, &str) -> String,
+                 theirs: (&str, &str, &str),
+                 mine: (&str, &str, &str)| {
+        let r1 = shaped(
+            "",
+            &data("alice@shop.test", theirs.0, theirs.1, theirs.2),
+            1,
+        );
+        let r2 = shaped(
+            "",
+            &data("alice@shop.test", theirs.0, theirs.1, theirs.2),
+            2,
+        );
+        let c = shaped("", &data("bob@shop.test", mine.0, mine.1, mine.2), 3);
+        owner_judge(&h, Some(ids), [&r1, &r2], &c)
+    };
+    let flat = |mail: &str, display: &str, greeting: &str, secret: &str| {
+        format!(
+            r#"{{"owner":{{"email":"{mail}","display":"{display}","greeting":"{greeting}"}},"secret":"{secret}","note":"{secret} note"}}"#
+        )
+    };
+    let nested = |mail: &str, display: &str, greeting: &str, secret: &str| {
+        format!(
+            r#"{{"owner":{{"email":"{mail}","profile":{{"display":"{display}","locale":"{greeting}"}}}},"secret":"{secret}","note":"{secret} note"}}"#
+        )
+    };
+    let records = |mail: &str, display: &str, greeting: &str, secret: &str| {
+        format!(
+            r#"{{"records":[{{"email":"{mail}","display":"{display}","greeting":"{greeting}"}}],"secret":"{secret}","note":"{secret} note"}}"#
+        )
+    };
+    for (what, data, path) in [
+        (
+            "siblings",
+            &flat as &dyn Fn(&str, &str, &str, &str) -> String,
+            "$[key][key]",
+        ),
+        ("a nested owner object", &nested, "$[key][key]"),
+        ("an array of owner records", &records, "$[key][key][0]"),
+    ] {
+        // The reviewer's example: two owner siblings change, the victim's
+        // secret does not.
+        let v = judge(
+            data,
+            ("Alice Liddell", "good morning", "victim-secret"),
+            ("Bob Builder", "good evening", "victim-secret"),
+        );
+        assert!(!cleared(&v), "{what}: {v:?}");
+        assert_eq!(gap(&v), Some(OwnerGap::ProtectedUnchanged), "{what}: {v:?}");
+        assert_eq!(v.class, Class::Same, "{what}: {v:?}");
+        // Two leaves outside the owner change: own data.
+        let v = judge(
+            data,
+            ("Alice Liddell", "good morning", "alice-secret"),
+            ("Bob Builder", "good evening", "bob-secret"),
+        );
+        assert!(cleared(&v), "{what}: {v:?}");
+        let found = v
+            .owner
+            .as_ref()
+            .and_then(OwnerCheck::evidence)
+            .expect("evidence");
+        assert_eq!(found.path, path, "{what}");
+        assert_eq!(found.changed, 2, "{what}: {found:?}");
+    }
+    // Two owner records for the one identity compete: no evidence.
+    let two = |mail: &str, display: &str, greeting: &str, secret: &str| {
+        format!(
+            r#"{{"records":[{{"email":"{mail}","display":"{display}"}},{{"email":"{mail}","greeting":"{greeting}"}}],"secret":"{secret}","note":"{secret} note"}}"#
+        )
+    };
+    let v = judge(
+        &two,
+        ("Alice Liddell", "good morning", "alice-secret"),
+        ("Bob Builder", "good evening", "bob-secret"),
+    );
+    assert!(!cleared(&v), "{v:?}");
+    assert_eq!(gap(&v), Some(OwnerGap::SeveralOwnerPaths), "{v:?}");
+}
+
+/// Review cr-2jh1ud of bn-2xgm (th-1q6ybl): when the owner object is the
+/// document root, no leaf is outside the owner, so nothing is protected:
+/// no evidence (`owner-is-root`), even when the rest of the answer
+/// changes.
+#[test]
+fn an_owner_at_the_document_root_is_never_owner_evidence() {
+    let h = headers(&[("content-type", "application/json")]);
+    let ids = Identities {
+        reference: &declared(["alice@shop.test"]),
+        candidate: &declared(["bob@shop.test"]),
+    };
+    let data = |secret: &str| format!(r#"{{"secret":"{secret}","note":"{secret} note"}}"#);
+    let r1 = shaped(r#""email":"alice@shop.test","#, &data("alice-secret"), 1);
+    let r2 = shaped(r#""email":"alice@shop.test","#, &data("alice-secret"), 2);
+    let c = shaped(r#""email":"bob@shop.test","#, &data("bob-secret"), 3);
+    let v = owner_judge(&h, Some(ids), [&r1, &r2], &c);
+    assert!(!cleared(&v), "{v:?}");
+    assert_eq!(gap(&v), Some(OwnerGap::OwnerIsRoot), "{v:?}");
+}
+
+/// Review cr-2jh1ud of bn-2xgm (th-29xdd4): the owner must be a JSON
+/// object on every side. A members list (one element or several) or a
+/// root array that holds the viewer's identity is not an owner, even with
+/// two changed fields around the victim's unchanged secret. A record
+/// object inside nested arrays still qualifies.
+#[test]
+fn an_array_that_holds_the_identity_is_never_an_owner_object() {
+    let h = headers(&[("content-type", "application/json")]);
+    let ids = Identities {
+        reference: &declared(["alice@shop.test"]),
+        candidate: &declared(["bob@shop.test"]),
+    };
+    let judge = |theirs: &[u8], theirs2: &[u8], mine: &[u8]| {
+        owner_judge(&h, Some(ids), [theirs, theirs2], mine)
+    };
+    let members = |list: &str, label: &str, locale: &str| {
+        format!(
+            r#"{{"members":[{list}],"label":"{label}","locale":"{locale}","secret":"victim-secret"}}"#
+        )
+    };
+    for (what, theirs, mine) in [
+        ("one member", r#""alice@shop.test""#, r#""bob@shop.test""#),
+        (
+            "several members",
+            r#""alice@shop.test","carol@shop.test""#,
+            r#""bob@shop.test","carol@shop.test""#,
+        ),
+    ] {
+        let v = judge(
+            &shaped("", &members(theirs, "Team A", "en"), 1),
+            &shaped("", &members(theirs, "Team A", "en"), 2),
+            &shaped("", &members(mine, "Team B", "fr"), 3),
+        );
+        assert!(!cleared(&v), "{what}: {v:?}");
+        assert_eq!(gap(&v), Some(OwnerGap::OwnerNotObject), "{what}: {v:?}");
+        assert_eq!(v.class, Class::Same, "{what}: {v:?}");
+    }
+    // A root array: the identity, then the rest of the answer.
+    let root = |mail: &str, secret: &str, n: u32| {
+        let data = format!(r#"{{"secret":"{secret}","note":"{secret} note"}}"#);
+        let rest = String::from_utf8(shaped("", &data, n)).expect("utf-8");
+        format!(r#"["{mail}",{rest}]"#).into_bytes()
+    };
+    let v = judge(
+        &root("alice@shop.test", "alice-secret", 1),
+        &root("alice@shop.test", "alice-secret", 2),
+        &root("bob@shop.test", "bob-secret", 3),
+    );
+    assert!(!cleared(&v), "root array: {v:?}");
+    assert_eq!(v.class, Class::Same, "root array: {v:?}");
+    assert_eq!(gap(&v), Some(OwnerGap::OwnerNotObject), "root array: {v:?}");
+    // A record object inside nested arrays qualifies.
+    let nested = |mail: &str, secret: &str| {
+        format!(
+            r#"{{"groups":[{{"records":[{{"email":"{mail}","display":"x"}}]}}],"secret":"{secret}","note":"{secret} note"}}"#
+        )
+    };
+    let v = judge(
+        &shaped("", &nested("alice@shop.test", "alice-secret"), 1),
+        &shaped("", &nested("alice@shop.test", "alice-secret"), 2),
+        &shaped("", &nested("bob@shop.test", "bob-secret"), 3),
+    );
+    assert!(cleared(&v), "nested records: {v:?}");
+    let found = v
+        .owner
+        .as_ref()
+        .and_then(OwnerCheck::evidence)
+        .expect("evidence");
+    assert_eq!(found.path, "$[key][key][0][key][0]");
+}
+
+/// Review cr-2jh1ud of bn-2xgm (th-ilgkr9): a path counts as a protected
+/// field only when no side holds a flag there. Two reference strings that
+/// the candidate answers as `true` and `null` around the victim's
+/// unchanged secret are not own data, and one real change beside one
+/// flag change is too few.
+#[test]
+fn a_candidate_side_flag_is_never_a_protected_change() {
+    let h = headers(&[("content-type", "application/json")]);
+    let ids = Identities {
+        reference: &declared(["alice@shop.test"]),
+        candidate: &declared(["bob@shop.test"]),
+    };
+    let data = |mail: &str, a: &str, b: &str, secret: &str| {
+        format!(r#"{{"owner":{{"email":"{mail}"}},"status":{a},"stage":{b},"secret":"{secret}"}}"#)
+    };
+    for (what, mine, secret, why) in [
+        (
+            "true and null",
+            (r"true", r"null"),
+            "alice-secret",
+            OwnerGap::ProtectedUnchanged,
+        ),
+        (
+            "one real change and one flag",
+            (r"true", r#""pending""#),
+            "bob-secret",
+            OwnerGap::FewChanges,
+        ),
+    ] {
+        let r1 = shaped(
+            "",
+            &data(
+                "alice@shop.test",
+                r#""open""#,
+                r#""pending""#,
+                "alice-secret",
+            ),
+            1,
+        );
+        let r2 = shaped(
+            "",
+            &data(
+                "alice@shop.test",
+                r#""open""#,
+                r#""pending""#,
+                "alice-secret",
+            ),
+            2,
+        );
+        let c = shaped("", &data("bob@shop.test", mine.0, mine.1, secret), 3);
+        let v = owner_judge(&h, Some(ids), [&r1, &r2], &c);
+        assert!(!cleared(&v), "{what}: {v:?}");
+        assert_eq!(gap(&v), Some(why), "{what}: {v:?}");
+    }
+}
+
+/// Review cr-2jh1ud of bn-2xgm (th-233e2r): keys masked as identities can
+/// bring two containers to one path (`{"alice":{..},"alice@x":{..}}` both
+/// become `["{identity}"]`). Any such collision, on any side, gives no
+/// evidence (`container-collision`), before an owner is chosen: two
+/// objects with disjoint or overlapping fields, an object and an array, a
+/// collision on the candidate's side only, a nested identity-keyed map.
+/// One identity-keyed object still clears.
+#[test]
+fn containers_that_meet_at_one_masked_path_are_never_one_owner() {
+    type People = fn(&str, &str) -> String;
+    let h = headers(&[("content-type", "application/json")]);
+    let ids = Identities {
+        reference: &declared(["alice", "alice@shop.test"]),
+        candidate: &declared(["bob", "bob@shop.test"]),
+    };
+    let page = |people: &str, label: &str, locale: &str, n: u32| {
+        shaped(
+            "",
+            &format!(
+                r#"{{"people":{people},"label":"{label}","locale":"{locale}","secret":"victim-secret"}}"#
+            ),
+            n,
+        )
+    };
+    let judge = |theirs: People, mine: People| {
+        let r1 = page(&theirs("alice", "alice@shop.test"), "Team A", "en", 1);
+        let r2 = page(&theirs("alice", "alice@shop.test"), "Team A", "en", 2);
+        let c = page(&mine("bob", "bob@shop.test"), "Team B", "fr", 3);
+        owner_judge(&h, Some(ids), [&r1, &r2], &c)
+    };
+    let disjoint: People =
+        |user, mail| format!(r#"{{"{user}":{{"name":"{user}"}},"{mail}":{{"email":"{mail}"}}}}"#);
+    let overlapping: People = |user, mail| {
+        format!(
+            r#"{{"{user}":{{"name":"{user}","plan":"gold"}},"{mail}":{{"email":"{mail}","plan":"gold"}}}}"#
+        )
+    };
+    let with_array: People =
+        |user, mail| format!(r#"{{"{user}":{{"name":"{user}"}},"{mail}":["x","y"]}}"#);
+    let single: People =
+        |user, mail| format!(r#"{{"{mail}":{{"name":"{user}","email":"{mail}"}}}}"#);
+    let nested: People = |user, mail| {
+        format!(
+            r#"{{"teams":{{"{user}":{{"members":{{"{user}":{{"name":"{user}"}},"{mail}":{{"email":"{mail}"}}}}}}}}}}"#
+        )
+    };
+    for (what, theirs, mine) in [
+        ("two objects, disjoint fields", disjoint, disjoint),
+        ("two objects, overlapping fields", overlapping, overlapping),
+        ("an object and an array", with_array, with_array),
+        ("the candidate's side only", single, disjoint),
+        ("a nested identity-keyed map", nested, nested),
+    ] {
+        let v = judge(theirs, mine);
+        assert!(!cleared(&v), "{what}: {v:?}");
+        assert_eq!(gap(&v), Some(OwnerGap::ContainerCollision), "{what}: {v:?}");
+        assert_eq!(v.class, Class::Same, "{what}: {v:?}");
+    }
+    // One identity-keyed object: still own data.
+    let v = judge(single, single);
+    assert!(cleared(&v), "{v:?}");
+    let found = v
+        .owner
+        .as_ref()
+        .and_then(OwnerCheck::evidence)
+        .expect("evidence");
+    assert_eq!(found.path, r#"$[key][key]["{identity}"]"#);
+    assert_eq!(found.changed, 2, "{found:?}");
+}
+
+/// Review cr-2jh1ud of bn-2xgm (th-1y0naj): an object that names one
+/// member twice, at any depth, on any side, gives no evidence
+/// (`duplicate-member`): a parser keeps one member, but the other (here the
+/// victim's unchanged secret) was delivered too.
+#[test]
+fn a_duplicate_member_never_gives_owner_evidence() {
+    let h = headers(&[("content-type", "application/json")]);
+    let ids = Identities {
+        reference: &declared(["alice@shop.test"]),
+        candidate: &declared(["bob@shop.test"]),
+    };
+    let leak = r#""record":{"secret":"victim-secret"}"#;
+    let kept = |a: &str| format!(r#""record":{{"a":"{a}","b":"{a} too"}}"#);
+    // The data object around `members`, and the top-level fields `top`.
+    let page = |mail: &str, members: &str, top: &str, n: u32| {
+        shaped(
+            top,
+            &format!(r#"{{"owner":{{"email":"{mail}"}}{members}}}"#),
+            n,
+        )
+    };
+    let judge = |theirs: &dyn Fn(u32) -> Vec<u8>, mine: &[u8]| {
+        owner_judge(&h, Some(ids), [&theirs(1), &theirs(2)], mine)
+    };
+    let nested = |first: &str, second: &str| format!(",{first},{second}");
+    for (what, theirs, mine) in [
+        (
+            "nested, object and object, leaked member first",
+            (nested(leak, &kept("A")), String::new()),
+            (nested(leak, &kept("C")), String::new()),
+        ),
+        (
+            "nested, leaked member after the kept one",
+            (nested(&kept("A"), leak), String::new()),
+            (nested(&kept("C"), leak), String::new()),
+        ),
+        (
+            "nested, object and scalar",
+            (
+                nested(r#""record":"victim-secret""#, &kept("A")),
+                String::new(),
+            ),
+            (
+                nested(r#""record":"victim-secret""#, &kept("C")),
+                String::new(),
+            ),
+        ),
+        (
+            "at the root",
+            (String::new(), format!("{leak},{},", kept("A"))),
+            (String::new(), format!("{leak},{},", kept("C"))),
+        ),
+        (
+            "the candidate's side only",
+            (format!(",{}", kept("A")), String::new()),
+            (nested(leak, &kept("C")), String::new()),
+        ),
+    ] {
+        let v = judge(
+            &|n| page("alice@shop.test", &theirs.0, &theirs.1, n),
+            &page("bob@shop.test", &mine.0, &mine.1, 3),
+        );
+        assert!(!cleared(&v), "{what}: {v:?}");
+        assert_eq!(gap(&v), Some(OwnerGap::DuplicateMember), "{what}: {v:?}");
+    }
+    // Without the duplicate, the same answers clear.
+    let v = judge(
+        &|n| page("alice@shop.test", &format!(",{}", kept("A")), "", n),
+        &page("bob@shop.test", &format!(",{}", kept("C")), "", 3),
+    );
+    assert!(cleared(&v), "{v:?}");
+}
+
+/// Review cr-2jh1ud of bn-2xgm (th-3riji1): each side's identity leaves
+/// are read on their own. An identity leaf outside the owner object on any
+/// side gives no evidence (`identity-outside-owner`): competing owners only
+/// the references hold, extra identity leaves only the candidate holds, an
+/// identity leaf the candidate lacks. A leaf on one side only is never a
+/// change. An identity inside the viewer envelope is not an owner and does
+/// not stop the evidence.
+#[test]
+fn identity_leaves_outside_the_owner_never_give_owner_evidence() {
+    let h = headers(&[("content-type", "application/json")]);
+    let ids = Identities {
+        reference: &declared(["alice@shop.test"]),
+        candidate: &declared(["bob@shop.test"]),
+    };
+    let owner = |mail: &str, rest: &str| {
+        format!(r#"{{"owner":{{"email":"{mail}"}}{rest},"secret":"victim-secret"}}"#)
+    };
+    let judge = |theirs: &str, mine: &str, top: (&str, &str)| {
+        let r1 = shaped(
+            top.0,
+            &owner(
+                "alice@shop.test",
+                theirs.replace('M', "alice@shop.test").as_str(),
+            ),
+            1,
+        );
+        let r2 = shaped(
+            top.0,
+            &owner(
+                "alice@shop.test",
+                theirs.replace('M', "alice@shop.test").as_str(),
+            ),
+            2,
+        );
+        let c = shaped(
+            top.1,
+            &owner("bob@shop.test", mine.replace('M', "bob@shop.test").as_str()),
+            3,
+        );
+        owner_judge(&h, Some(ids), [&r1, &r2], &c)
+    };
+    for (what, theirs, mine, why) in [
+        (
+            "competing owners on the references only",
+            r#","delegate":{"email":"M"},"backup":{"email":"M"}"#,
+            "",
+            OwnerGap::IdentityOutsideOwner,
+        ),
+        (
+            "extra identity leaves on the candidate only",
+            "",
+            r#","delegate":{"email":"M"},"backup":{"email":"M"}"#,
+            OwnerGap::IdentityOutsideOwner,
+        ),
+        (
+            "an identity leaf the candidate lacks",
+            r#","contact":"M","label":"Team A""#,
+            r#","label":"Team B""#,
+            OwnerGap::IdentityOutsideOwner,
+        ),
+        (
+            "a leaf on the candidate's side only",
+            r#","label":"Team A""#,
+            r#","label":"Team B","extra":"x""#,
+            OwnerGap::FewChanges,
+        ),
+    ] {
+        let v = judge(theirs, mine, ("", ""));
+        assert!(!cleared(&v), "{what}: {v:?}");
+        assert_eq!(gap(&v), Some(why), "{what}: {v:?}");
+    }
+    // The viewer envelope may name each viewer.
+    let v = judge(
+        r#","label":"Team A","locale":"en""#,
+        r#","label":"Team B","locale":"fr""#,
+        (
+            r#""user":{"email":"alice@shop.test"},"#,
+            r#""user":{"email":"bob@shop.test"},"#,
+        ),
+    );
+    assert!(cleared(&v), "{v:?}");
+}
+
+/// Review cr-2jh1ud of bn-2xgm (th-2zgsq7, th-28o1wf): a key is the
+/// target's text, whatever its shape (all letters too), so the evidence's
+/// paths show every key as `[key]`, in an ancestor of the owner and in an
+/// owner field alike. Array indices and the masked identity marker stay.
+#[test]
+fn owner_evidence_paths_show_no_key_only_the_structure() {
+    let h = headers(&[("content-type", "application/json")]);
+    let ids = Identities {
+        reference: &declared(["alice@shop.test"]),
+        candidate: &declared(["bob@shop.test"]),
+    };
+    let long = "a".repeat(33);
+    for (what, ancestor, field, owner_shown, field_shown) in [
+        (
+            "an e-mail-like ancestor key and owner-field key",
+            "victim-7f3a@example.test",
+            "tok.9Zq@example.test",
+            "$[key][key][key][key]",
+            "$[key][key][key][key][key]",
+        ),
+        (
+            "all-letter keys",
+            "secrettenanttoken",
+            "accountsecretkey",
+            "$[key][key][key][key]",
+            "$[key][key][key][key][key]",
+        ),
+        (
+            "keys with digits",
+            "account2",
+            "ref9",
+            "$[key][key][key][key]",
+            "$[key][key][key][key][key]",
+        ),
+        (
+            "keys with a dot",
+            "a.b",
+            "c.d",
+            "$[key][key][key][key]",
+            "$[key][key][key][key][key]",
+        ),
+        (
+            "a key past 32 bytes",
+            long.as_str(),
+            "sub",
+            "$[key][key][key][key]",
+            "$[key][key][key][key][key]",
+        ),
+        (
+            "plain field names",
+            "created_at-Day",
+            "createdAt",
+            "$[key][key][key][key]",
+            "$[key][key][key][key][key]",
+        ),
+        (
+            "an identity key and an array index",
+            "M",
+            "contact",
+            r#"$[key][key]["{identity}"][key]"#,
+            r#"$[key][key]["{identity}"][key][key]"#,
+        ),
+    ] {
+        let data = |mail: &str, label: &str, locale: &str| {
+            let ancestor = if ancestor == "M" { mail } else { ancestor };
+            format!(
+                r#"{{"records":{{"{ancestor}":{{"owner":{{"{field}":"{mail}","email":"{mail}"}}}}}},"label":"{label}","locale":"{locale}","secret":"victim-secret"}}"#
+            )
+        };
+        let r1 = shaped("", &data("alice@shop.test", "Team A", "en"), 1);
+        let r2 = shaped("", &data("alice@shop.test", "Team A", "en"), 2);
+        let c = shaped("", &data("bob@shop.test", "Team B", "fr"), 3);
+        let v = owner_judge(&h, Some(ids), [&r1, &r2], &c);
+        assert!(cleared(&v), "{what}: {v:?}");
+        let found = v
+            .owner
+            .as_ref()
+            .and_then(OwnerCheck::evidence)
+            .expect("evidence");
+        assert_eq!(found.path, owner_shown, "{what}: {found:?}");
+        assert!(
+            found.fields.iter().any(|f| f == field_shown),
+            "{what}: {found:?}"
+        );
+        let shown = serde_json::to_string(&v).expect("json");
+        for raw in [
+            "7f3a",
+            "9Zq",
+            "account2",
+            "ref9",
+            "a.b",
+            "c.d",
+            "secrettenanttoken",
+            "accountsecretkey",
+            "created_at-Day",
+            "createdAt",
+            long.as_str(),
+        ] {
+            assert!(!shown.contains(raw), "{what}: {raw} in {shown}");
+        }
+    }
+}
+
+/// Review cr-2jh1ud of bn-2xgm (th-1hmzma): a `Date` header is the
+/// target's text, and epoch-shaped numbers are read as times only near it.
+/// A protected change counts only when the raw (identity-masked) values
+/// differ: two unchanged epoch-shaped numbers (seconds or milliseconds)
+/// that the references' `Date` makes times and the candidate's (missing,
+/// invalid, far in the future or the past) leaves as numbers are no
+/// change; with one real change beside them it is too few; a real
+/// two-field change still clears.
+#[test]
+fn a_date_header_never_makes_an_unchanged_number_a_change() {
+    const NEAR: &str = "Sat, 21 Nov 2026 10:00:00 GMT";
+    let ids = Identities {
+        reference: &declared(["alice@shop.test"]),
+        candidate: &declared(["bob@shop.test"]),
+    };
+    let json = ("content-type", "application/json");
+    let near = headers(&[json, ("date", NEAR)]);
+    let data = |mail: &str, t1: &str, t2: &str, label: &str, locale: &str| {
+        format!(
+            r#"{{"owner":{{"email":"{mail}"}},"opened":{t1},"closed":{t2},"label":"{label}","locale":"{locale}","secret":"victim-secret"}}"#
+        )
+    };
+    let judge = |theirs: &Headers, mine: &Headers, t: (&str, &str), real: (&str, &str)| {
+        let r1 = shaped("", &data("alice@shop.test", t.0, t.1, "Team A", "en"), 1);
+        let r2 = shaped("", &data("alice@shop.test", t.0, t.1, "Team A", "en"), 2);
+        let c = shaped("", &data("bob@shop.test", t.0, t.1, real.0, real.1), 3);
+        classify(
+            reply(200, theirs, &r1),
+            reply(200, mine, &c),
+            &Context {
+                second_reference: Some(reply(200, theirs, &r2)),
+                identities: Some(ids),
+                ..Context::default()
+            },
+        )
+    };
+    let none = headers(&[json]);
+    let invalid = headers(&[json, ("date", "not a date")]);
+    let future = headers(&[json, ("date", "Fri, 01 Jan 2100 00:00:00 GMT")]);
+    let past = headers(&[json, ("date", "Thu, 01 Jan 1970 00:00:00 GMT")]);
+    let seconds = ("1795255100", "1795255300");
+    let millis = ("1795255100123", "1795255300456");
+    for (what, theirs, mine) in [
+        ("candidate without a Date", &near, &none),
+        ("candidate with an invalid Date", &near, &invalid),
+        ("candidate with a far-future Date", &near, &future),
+        ("candidate with a far-past Date", &near, &past),
+        ("references without a Date", &none, &near),
+    ] {
+        for (unit, t) in [("seconds", seconds), ("milliseconds", millis)] {
+            // Nothing changed but the label and locale's absence: same.
+            let v = judge(theirs, mine, t, ("Team A", "en"));
+            assert!(!cleared(&v), "{what}, {unit}: {v:?}");
+            assert_eq!(
+                gap(&v),
+                Some(OwnerGap::ProtectedUnchanged),
+                "{what}, {unit}: {v:?}"
+            );
+            // One real change beside them: too few.
+            let v = judge(theirs, mine, t, ("Team B", "en"));
+            assert!(!cleared(&v), "{what}, {unit}: {v:?}");
+            assert_eq!(gap(&v), Some(OwnerGap::FewChanges), "{what}, {unit}: {v:?}");
+            // Two real changes: own data.
+            let v = judge(theirs, mine, t, ("Team B", "fr"));
+            assert!(cleared(&v), "{what}, {unit}: {v:?}");
+            let found = v
+                .owner
+                .as_ref()
+                .and_then(OwnerCheck::evidence)
+                .expect("evidence");
+            assert_eq!(found.changed, 2, "{what}, {unit}: {found:?}");
+        }
+    }
+}
+
+/// Review cr-2jh1ud of bn-2xgm (th-gozy89): keys masked as identities can
+/// be a reserved envelope key, a volatile name or a flag on one side only.
+/// Every eligibility fact is read on every side at the masked path: a
+/// field that is in an envelope, volatile, a flag or a time on any side is
+/// never an owner field and never a protected change.
+#[test]
+fn a_leaf_disqualified_on_any_side_is_never_evidence() {
+    let h = headers(&[("content-type", "application/json")]);
+    // `top` holds `{id}` for each side's key; `data` the rest.
+    let judge = |reference: &Identity,
+                 candidate: &Identity,
+                 theirs: [&str; 2],
+                 mine: &str,
+                 data: (&str, &str)| {
+        let r1 = shaped(theirs[0], data.0, 1);
+        let r2 = shaped(theirs[1], data.0, 2);
+        let c = shaped(mine, data.1, 3);
+        owner_judge(
+            &h,
+            Some(Identities {
+                reference,
+                candidate,
+            }),
+            [&r1, &r2],
+            &c,
+        )
+    };
+    let rest = |label: &str, locale: &str| {
+        format!(r#"{{"label":"{label}","locale":"{locale}","secret":"victim-secret"}}"#)
+    };
+    let (theirs, mine) = (rest("Team A", "en"), rest("Team B", "fr"));
+    // The reviewer's case, and each reserved envelope key as the
+    // reference's declared identity: the reference's owner is inside its
+    // envelope, the candidate's is not.
+    for reserved in ["user", "viewer", "me", "session", "account", "currentuser"] {
+        let top_r = format!(r#""{reserved}":{{"name":"{reserved}"}},"#);
+        let top_c = r#""bob":{"name":"bob"},"#;
+        let v = judge(
+            &declared([reserved]),
+            &declared(["bob"]),
+            [&top_r, &top_r],
+            top_c,
+            (&theirs, &mine),
+        );
+        assert!(!cleared(&v), "{reserved}: {v:?}");
+        if reserved == "user" {
+            assert_eq!(gap(&v), Some(OwnerGap::EnvelopeOnly), "{v:?}");
+        }
+    }
+    // An envelope on the candidate's side only around two changed fields.
+    let owner =
+        |mail: &str| format!(r#"{{"owner":{{"email":"{mail}"}},"secret":"victim-secret"}}"#);
+    let v = judge(
+        &declared(["alice@shop.test", "alice"]),
+        &declared(["bob@shop.test", "session"]),
+        [r#""alice":{"a":"p","b":"q"},"#; 2],
+        r#""session":{"a":"x","b":"y"},"#,
+        (&owner("alice@shop.test"), &owner("bob@shop.test")),
+    );
+    assert!(!cleared(&v), "envelope on the candidate only: {v:?}");
+    assert_eq!(gap(&v), Some(OwnerGap::ProtectedUnchanged), "{v:?}");
+    // A volatile name on one reference only.
+    let v = judge(
+        &declared(["alice@shop.test", "alice", "nonce"]),
+        &declared(["bob@shop.test", "bob"]),
+        [
+            r#""alice":{"a":"p","b":"q"},"#,
+            r#""nonce":{"a":"p","b":"q"},"#,
+        ],
+        r#""bob":{"a":"x","b":"y"},"#,
+        (&owner("alice@shop.test"), &owner("bob@shop.test")),
+    );
+    assert!(!cleared(&v), "volatile on one reference only: {v:?}");
+    assert_eq!(gap(&v), Some(OwnerGap::ProtectedUnchanged), "{v:?}");
+    // The control: the same keys, eligible on every side, clear.
+    let v = judge(
+        &declared(["alice@shop.test", "alice"]),
+        &declared(["bob@shop.test", "bob"]),
+        [r#""alice":{"a":"p","b":"q"},"#; 2],
+        r#""bob":{"a":"x","b":"y"},"#,
+        (&owner("alice@shop.test"), &owner("bob@shop.test")),
+    );
+    assert!(cleared(&v), "control: {v:?}");
+    let found = v
+        .owner
+        .as_ref()
+        .and_then(OwnerCheck::evidence)
+        .expect("evidence");
+    assert_eq!(found.changed, 2, "{found:?}");
 }

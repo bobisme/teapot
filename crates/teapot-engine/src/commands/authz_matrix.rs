@@ -364,6 +364,8 @@ fn mark(state: &str, why: Option<Surprise>) -> String {
         ("same", Some(Surprise::SeenOnlyAs)) => "So",
         ("same", _) => "S!",
         ("different", _) => "D",
+        // bn-2xgm: cleared by structured owner evidence (not surprising).
+        ("own-data", None) => "Oe",
         ("own-data", _) => "O",
         ("denied", _) => "N",
         ("blocked", _) => "B",
@@ -395,6 +397,7 @@ pub fn legend() -> Vec<LegendEntry> {
             "O",
             "own data?: same once each viewer's identity is masked; review it",
         ),
+        ("Oe", "own data, cleared by owner evidence (owner-evidence)"),
         (
             "I",
             "identity check cut (identity-partial): a cap or a cut body; review it",
@@ -524,6 +527,10 @@ fn row_of(
                 // Review cr-2htawl: the stored flag (a row an earlier build
                 // stored with the reason reads as flagged too).
                 identity_partial: stored.is_some_and(|r| r.identity_partial),
+                // bn-2xgm: an `own-data` row cleared by owner evidence.
+                owner_evidence: stored.is_some_and(|r| {
+                    r.reason.as_deref() == Some(teapot_core::authz::OWNER_EVIDENCE)
+                }),
             };
             cell_of(session, stored, &facts, is_ref)
         })
