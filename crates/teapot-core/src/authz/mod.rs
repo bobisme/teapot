@@ -63,6 +63,18 @@
 //!    anything else is `Different { similarity }`. A candidate 304 against a
 //!    2xx reference is Different (it carries no body, so it proves nothing).
 //!
+//! 4. **Identity** (bn-28z2), when [`Context::identities`] is given: see
+//!    "Identity" below. When the status classes are equal it can turn Same
+//!    or Different into [`Class::OwnData`], or Different into Same. It sets
+//!    [`Verdict::other_identity`] and [`Verdict::identity_partial`]
+//!    whatever the status classes: a 500 that names another user is a
+//!    leak too (review cr-uxh733). Every earlier return (Blocked, a
+//!    logged-out or other Denied) runs the same bounded pass and keeps
+//!    its class: it sets [`Verdict::other_identity`] (a 403 that names the
+//!    reference user is a leak) and [`Verdict::identity_partial`] (a pass
+//!    a cap or a cut body stopped early) as step 4 does. No caller reduces
+//!    the pass to one of the two ([`IdentityPass`]).
+//!
 //! A reference that is not 2xx (403, 404, 500, ...) takes no part in the
 //! status-based denial tests: a 403 candidate against a 403 reference is
 //! `Same` if the bodies match. The caller should skip such references (an
@@ -88,6 +100,64 @@
 //! verdict says `masked: false`: the caller states lower confidence.
 //! Binary bodies are compared by their bytes and never masked.
 //!
+//! # Identity
+//!
+//! A page that names who asks (a profile, a "signed in as" header) differs
+//! between two users in that name only. With [`Context::identities`] (each
+//! session's own values: [`identity`]), both users' values are masked with
+//! one sentinel in every answer (one per comparison, found in none of the
+//! compared bodies, so the target's own bytes never pass for a masked
+//! value) and the bodies compared again under the same threshold:
+//!
+//! - a value only the reference has is in the candidate's answer, or one
+//!   only the candidate has is in a reference answer: one user's identity
+//!   in the other's answer. [`Verdict::other_identity`] is set, and the
+//!   class is Same when the masked bodies are similar (the answers differ
+//!   only in who asks), else as without masking. Never `OwnData`.
+//! - else, the reference answers hold the reference's own values, the
+//!   candidate's its own, and the reference and the candidate are byte for
+//!   byte the same once each side's own values are replaced by the one
+//!   sentinel ([`Masker::mask_own`]: in the reference only the values the
+//!   candidate does not have, in the candidate only those the reference
+//!   does not have; a value both share stays as it is, and nothing else is
+//!   normalised), with at least one replaced on each side:
+//!   [`Class::OwnData`], with the similarity before masking. A shared
+//!   value proves nothing, so it must sit at the same place on both
+//!   sides. No similarity of the rest can prove an
+//!   identity value stayed in its place (`{"user_id":12345,"slot":0}` and
+//!   `{"user_id":0,"slot":67890}` mask to the same bag of tokens), so an
+//!   answer with anything else that differs keeps its class.
+//! - else the class is the one without masking.
+//!
+//! A binary answer is never masked: binary bodies are compared by their
+//! bytes. A binary optional reference (the second or a further one) is
+//! left out of the pass, as the comparison leaves it out; it never turns
+//! the pass off (review cr-2htawl). A binary reference or candidate leaves
+//! the pass unable to judge: it is partial ([`Verdict::identity_partial`]),
+//! and one session's value in the other's text answer still sets
+//! [`Verdict::other_identity`]. When a mask reaches
+//! [`identity::MAX_HITS`] in any answer, an answer is longer than
+//! [`MAX_COMPARE_BODY`] or not whole ([`Context::incomplete`]: the capture
+//! or the decoding stopped early), the answers hold every sentinel tried
+//! ([`identity::MAX_SENTINELS`]), the comparison's [`Budget`] cannot
+//! cover a body's identity scan (each body is read once for every value,
+//! [`identity::scan_steps`] of it: review cr-2htawl), or the masked
+//! comparison is cut, the pass decides nothing: the class is the one without masking,
+//! [`Verdict::identity_partial`] says so, and a cross-identity value found
+//! before the cut still sets [`Verdict::other_identity`]. A body that is
+//! cut is partial even when no value is in the part read: a value past the
+//! cut was never looked for (review cr-uxh733).
+//!
+//! A session with no known value (anonymous, a cookie-only session nothing
+//! is known of) masks nothing of its own, so it is never `OwnData`. A page
+//! that shows the candidate's name in a header beside the reference's data
+//! without the reference's name reads as `OwnData`: the masking cannot tell
+//! whose the rest of the page is (`{"viewer":"alice","secret":"victim"}`
+//! and `{"viewer":"bob","secret":"victim"}`, or a "Signed in as" banner
+//! around the same payload). So `OwnData` explains a cell, it never clears
+//! one: it is surprising ([`Surprise::OwnData`]) and goes to review like
+//! Same (lead decision on review cr-uxh733).
+//!
 //! # Hostile input
 //!
 //! Everything compared is attacker-controlled. Bodies are cut at
@@ -108,6 +178,9 @@ use crate::diff::similarity::token_similarity;
 use crate::diff::{Budget, DiffLimits};
 use crate::filter::eval::is_binary_body;
 use crate::flow::Headers;
+
+pub mod identity;
+pub use identity::{Added, Hits, Identity, Masker, Side};
 
 #[cfg(test)]
 mod tests;
@@ -162,6 +235,22 @@ pub struct Context<'a> {
     pub same_similarity: f64,
     /// Limits on the comparison work.
     pub limits: DiffLimits,
+    /// bn-28z2: what is known of the reference's and the candidate's own
+    /// identity (module doc, "Identity"); `None` masks nothing.
+    pub identities: Option<Identities<'a>>,
+    /// A body given here is not the whole answer: the capture or the
+    /// content decoding stopped early (lead review of bn-28z2). The identity
+    /// pass then decides no class (module doc, "Identity").
+    pub incomplete: bool,
+}
+
+/// The two sessions' identities ([`Context::identities`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Identities<'a> {
+    /// The reference session's.
+    pub reference: &'a Identity,
+    /// The candidate session's.
+    pub candidate: &'a Identity,
 }
 
 impl Default for Context<'_> {
@@ -174,6 +263,8 @@ impl Default for Context<'_> {
             more_references: &[],
             same_similarity: DEFAULT_SAME_SIMILARITY,
             limits: DiffLimits::default(),
+            identities: None,
+            incomplete: false,
         }
     }
 }
@@ -256,6 +347,13 @@ pub enum Class {
         /// Body similarity, 0..=1 (after masking when `masked`).
         similarity: f64,
     },
+    /// bn-28z2: the answers differ only in each session's own identity
+    /// values (a profile that names who asks): what correct access control
+    /// looks like, not the reference's answer.
+    OwnData {
+        /// Body similarity before the identity values were masked, 0..=1.
+        similarity: f64,
+    },
     /// Refused: the candidate could not read it.
     Denied {
         /// The deciding test.
@@ -270,6 +368,10 @@ pub enum Class {
 
 /// A [`Class`] and how it was reached.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one verdict, each its own JSON field"
+)]
 pub struct Verdict {
     /// The class.
     #[serde(flatten)]
@@ -282,6 +384,25 @@ pub struct Verdict {
     /// Steps of counted work (tokens), for tests and for the caller's
     /// budget; at most `DiffLimits::step_bound` of the bytes compared.
     pub steps: u64,
+    /// bn-28z2: the candidate's answer holds a value only the reference
+    /// session has, or a reference answer one only the candidate has: one
+    /// user's identity in the other's answer (module doc, "Identity"),
+    /// whatever the class: a denial or a block too (review cr-uxh733).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_identity: bool,
+    /// The identity check was incomplete: a mask reached
+    /// `identity::MAX_HITS`, an answer was cut or not whole, or the masked
+    /// comparison was cut; whatever the class, a denial or a block too
+    /// (review cr-uxh733). No class came from it (never `OwnData`); a leak
+    /// found before the cut still sets `other_identity`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identity_partial: bool,
+    /// The answers differ only in each session's own values, but some of
+    /// those values are derived (a token's claims, a "who am I" answer),
+    /// not declared, so nothing proves `OwnData` (review cr-uxh733): the
+    /// class is the one without masking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identity_undeclared: bool,
 }
 
 impl Verdict {
@@ -291,6 +412,9 @@ impl Verdict {
             masked: false,
             partial: false,
             steps: 0,
+            other_identity: false,
+            identity_partial: false,
+            identity_undeclared: false,
         }
     }
 }
@@ -360,27 +484,39 @@ fn denial(
 /// decisions, the masking and the bounds.
 #[must_use]
 pub fn classify(reference: Reply<'_>, candidate: Reply<'_>, ctx: &Context<'_>) -> Verdict {
+    // Review cr-uxh733 of bn-28z2: every early class still looks for one
+    // session's identity in the other's answer (a 403 that names the
+    // reference user is a leak); the class is never promoted.
+    let early = |class: Class| {
+        let mut budget = Budget::new(ctx.limits.max_steps);
+        let mut v = Verdict::early(class);
+        let pass = pass(reference, candidate, ctx, &mut budget);
+        v.other_identity = pass.other;
+        v.identity_partial = pass.partial;
+        v.steps = budget.steps;
+        v
+    };
     if ctx.egress_blocked {
-        return Verdict::early(Class::Blocked {
+        return early(Class::Blocked {
             why: why(Reason::EgressBlocked, reference, candidate),
         });
     }
     let matcher = ctx.challenge.unwrap_or_else(|| Matcher::bundled());
     let challenge_of = |r: Reply<'_>| matcher.classify(r.status.unwrap_or(0), r.headers, r.body);
     if let Some(found) = challenge_of(candidate) {
-        return Verdict::early(Class::Blocked {
+        return early(Class::Blocked {
             why: challenged(why(Reason::Challenge, reference, candidate), found),
         });
     }
     if let Some(found) = challenge_of(reference) {
-        return Verdict::early(Class::Blocked {
+        return early(Class::Blocked {
             why: challenged(why(Reason::ReferenceChallenge, reference, candidate), found),
         });
     }
     if let Some(rule) = ctx.logged_out {
         let mut w = why(Reason::LoggedOut, reference, candidate);
         w.rule = Some(rule.to_owned());
-        return Verdict::early(Class::Denied { why: w });
+        return early(Class::Denied { why: w });
     }
 
     let threshold = if (0.0..=1.0).contains(&ctx.same_similarity) {
@@ -393,6 +529,7 @@ pub fn classify(reference: Reply<'_>, candidate: Reply<'_>, ctx: &Context<'_>) -
     let similar = || compared.value >= threshold;
 
     if let Some(reason) = denial(reference, candidate, &similar) {
+        let pass = pass(reference, candidate, ctx, &mut budget);
         return Verdict {
             class: Class::Denied {
                 why: why(reason, reference, candidate),
@@ -400,22 +537,428 @@ pub fn classify(reference: Reply<'_>, candidate: Reply<'_>, ctx: &Context<'_>) -
             masked: compared.masked,
             partial: compared.partial,
             steps: budget.steps,
+            other_identity: pass.other,
+            identity_partial: pass.partial,
+            identity_undeclared: false,
         };
     }
-    let class =
-        if reference.status.map(|s| s / 100) == candidate.status.map(|s| s / 100) && similar() {
-            Class::Same
-        } else {
-            Class::Different {
-                similarity: compared.value,
+    let one_class = reference.status.map(|s| s / 100) == candidate.status.map(|s| s / 100);
+    let mut class = if one_class && similar() {
+        Class::Same
+    } else {
+        Class::Different {
+            similarity: compared.value,
+        }
+    };
+    let mut other_identity = false;
+    let mut identity_partial = false;
+    let mut identity_undeclared = false;
+    if let Some(ids) = ctx.identities
+        && let Some(seen) = identity(reference, candidate, ctx, ids, &mut budget)
+    {
+        let masked_same = seen.similarity >= threshold;
+        if !one_class {
+            // The status classes differ: no class is promoted, but one
+            // user's identity in the other's answer is a leak whatever the
+            // status (a 500 that dumps alice's record to bob).
+            other_identity = seen.other;
+            identity_partial = seen.partial;
+        } else if seen.partial {
+            // An incomplete mask decides no class: the unmasked one stays.
+            // A leak found before the cut is still a leak.
+            identity_partial = true;
+            other_identity = seen.other;
+        } else if seen.other {
+            // One user's identity in the other's answer: never own data.
+            // Same when only who asks differs.
+            other_identity = true;
+            if masked_same {
+                class = Class::Same;
             }
-        };
+        } else if seen.own && seen.identical {
+            class = Class::OwnData {
+                similarity: compared.value,
+            };
+        } else if seen.own && seen.undeclared {
+            identity_undeclared = true;
+        }
+    }
     Verdict {
         class,
         masked: compared.masked,
         partial: compared.partial,
         steps: budget.steps,
+        other_identity,
+        identity_partial,
+        identity_undeclared,
     }
+}
+
+/// What the bounded identity pass found, both halves together: no caller
+/// keeps one and drops the other (review cr-uxh733 of bn-28z2: a pass a
+/// cap stopped before it reached a leak must still say so).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdentityPass {
+    /// One session's identity is in the other's answer
+    /// ([`Verdict::other_identity`]).
+    pub other: bool,
+    /// The pass was cut: a mask reached [`identity::MAX_HITS`], an answer
+    /// was cut or not whole, or no sentinel was free
+    /// ([`Verdict::identity_partial`]).
+    pub partial: bool,
+}
+
+impl Verdict {
+    /// The identity pass's two findings.
+    #[must_use]
+    pub const fn identity(&self) -> IdentityPass {
+        IdentityPass {
+            other: self.other_identity,
+            partial: self.identity_partial,
+        }
+    }
+}
+
+/// The identity pass of an early return (module doc, step 4), bounded as
+/// in [`classify`]; nothing found without [`Context::identities`].
+fn pass(
+    reference: Reply<'_>,
+    candidate: Reply<'_>,
+    ctx: &Context<'_>,
+    budget: &mut Budget,
+) -> IdentityPass {
+    ctx.identities
+        .and_then(|ids| identity(reference, candidate, ctx, ids, budget))
+        .map_or_else(IdentityPass::default, |seen| IdentityPass {
+            other: seen.other,
+            partial: seen.partial,
+        })
+}
+
+/// The identity pass for an answer the caller decided without
+/// [`classify`] (a challenge the pipeline judged): the bounded pass of
+/// [`classify`], nothing else, with both of its findings.
+#[must_use]
+pub fn identity_pass(
+    reference: Reply<'_>,
+    candidate: Reply<'_>,
+    ctx: &Context<'_>,
+) -> IdentityPass {
+    pass(
+        reference,
+        candidate,
+        ctx,
+        &mut Budget::new(ctx.limits.max_steps),
+    )
+}
+
+/// `r` with `body` in place of its own.
+const fn masked_reply<'a>(r: Reply<'a>, body: &'a [u8]) -> Reply<'a> {
+    Reply {
+        status: r.status,
+        headers: r.headers,
+        body,
+    }
+}
+
+/// Whether an answer is binary (compared by its bytes, never masked).
+fn binary_answer(body: &[u8]) -> bool {
+    is_binary_body(
+        body.get(..crate::challenge::MAX_BODY_PREFIX + 1)
+            .unwrap_or(body),
+    )
+}
+
+/// The optional references the identity pass reads: a binary one (the
+/// second or a further one) is left out, as `compare` leaves it out; it
+/// never turns the pass off (review cr-2htawl of bn-28z2).
+fn text_references<'a>(ctx: &Context<'a>) -> (Option<Reply<'a>>, Vec<Reply<'a>>) {
+    let second = ctx.second_reference.filter(|s| !binary_answer(s.body));
+    let more = ctx
+        .more_references
+        .iter()
+        .filter(|m| !binary_answer(m.body))
+        .copied()
+        .collect();
+    (second, more)
+}
+
+/// The identity pass when the reference or the candidate is binary
+/// (review cr-2htawl of bn-28z2): never masked, so no class comes from it
+/// and it is partial; a value of one session in the other's text answer is
+/// still a leak.
+fn unjudged(
+    masker: &Masker,
+    reference: Reply<'_>,
+    candidate: Reply<'_>,
+    second_reference: Option<Reply<'_>>,
+    more_references: &[Reply<'_>],
+    budget: &mut Budget,
+) -> Seen {
+    let binary = binary_answer;
+    // Only what was found matters: nothing is masked or compared.
+    let mut hits = |r: &Reply<'_>| masker.scan(capped(r.body), budget).hits();
+    let refs = [Some(reference), second_reference]
+        .into_iter()
+        .flatten()
+        .chain(more_references.iter().copied())
+        .filter(|r| !binary(r.body))
+        .fold(identity::Hits::default(), |all, r| all.or(hits(&r)));
+    let cand = (!binary(candidate.body)).then(|| hits(&candidate));
+    Seen {
+        similarity: 0.0,
+        identical: false,
+        undeclared: false,
+        own: false,
+        other: refs.candidate || cand.is_some_and(|c| c.reference),
+        partial: true,
+    }
+}
+
+/// What masking the identities found ([`identity`]).
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent findings of one pass, not a state"
+)]
+struct Seen {
+    /// The similarity of the masked bodies.
+    similarity: f64,
+    /// The reference and candidate are byte for byte the same once each
+    /// side's own declared values (not the shared or derived ones) are
+    /// masked, with at least one masked on each side ([`Masker::mask_own`]).
+    identical: bool,
+    /// Not `identical`, but it would be with the derived values too
+    /// ([`Masker::mask_own_any`]): own data no declaration proves.
+    undeclared: bool,
+    /// Each answer names its own session: a reference answer a value only
+    /// the reference has, and the candidate's one only the candidate has.
+    own: bool,
+    /// One session's value in the other's answer.
+    other: bool,
+    /// A mask reached its cap or the masked comparison was cut.
+    partial: bool,
+}
+
+/// Every answer's one identity scan (review cr-2htawl of bn-28z2): each
+/// body is read once, for every value and the sentinels, charged to the
+/// comparison's budget; every mask reuses its scan. A scan the budget
+/// cannot cover is partial.
+struct Scans {
+    reference: identity::Scan,
+    second: Option<identity::Scan>,
+    more: Vec<identity::Scan>,
+    candidate: identity::Scan,
+}
+
+impl Scans {
+    fn of(
+        masker: &Masker,
+        [reference, candidate]: [Reply<'_>; 2],
+        second: Option<Reply<'_>>,
+        more: &[Reply<'_>],
+        budget: &mut Budget,
+    ) -> Self {
+        Self {
+            reference: masker.scan(capped(reference.body), budget),
+            second: second.map(|s| masker.scan(capped(s.body), budget)),
+            more: more
+                .iter()
+                .map(|m| masker.scan(capped(m.body), budget))
+                .collect(),
+            candidate: masker.scan(capped(candidate.body), budget),
+        }
+    }
+
+    /// What the reference answers hold together.
+    fn references(&self) -> identity::Hits {
+        std::iter::once(&self.reference)
+            .chain(&self.second)
+            .chain(&self.more)
+            .fold(identity::Hits::default(), |all, s| all.or(s.hits()))
+    }
+
+    fn all(&self) -> Vec<&identity::Scan> {
+        std::iter::once(&self.reference)
+            .chain(&self.second)
+            .chain(&self.more)
+            .chain(std::iter::once(&self.candidate))
+            .collect()
+    }
+}
+
+/// The part of a body the identity pass reads.
+fn capped(body: &[u8]) -> &[u8] {
+    body.get(..MAX_COMPARE_BODY).unwrap_or(body)
+}
+
+/// The identity pass ([`masked_identity`]), partial whenever either
+/// session's identity is truncated (review cr-2htawl of bn-28z2: a value
+/// past a cap or a size bound may be the one that names the user, so the
+/// pass is never clean, and a leak it finds is still a leak).
+fn identity(
+    reference: Reply<'_>,
+    candidate: Reply<'_>,
+    ctx: &Context<'_>,
+    ids: Identities<'_>,
+    budget: &mut Budget,
+) -> Option<Seen> {
+    let truncated = ids.reference.truncated() || ids.candidate.truncated();
+    let seen = masked_identity(reference, candidate, ctx, ids, budget);
+    if !truncated {
+        return seen;
+    }
+    Some(seen.map_or(
+        Seen {
+            similarity: 0.0,
+            identical: false,
+            undeclared: false,
+            own: false,
+            other: false,
+            partial: true,
+        },
+        |seen| Seen {
+            partial: true,
+            ..seen
+        },
+    ))
+}
+
+/// Masks both sessions' identity values in every answer and compares
+/// again (module doc, "Identity"); `None` only when no value is known, or
+/// none is in any answer read whole. A binary optional reference is left
+/// out; a binary reference or candidate gives a partial pass
+/// ([`unjudged`]).
+fn masked_identity(
+    reference: Reply<'_>,
+    candidate: Reply<'_>,
+    ctx: &Context<'_>,
+    ids: Identities<'_>,
+    budget: &mut Budget,
+) -> Option<Seen> {
+    let masker = Masker::new(ids.reference, ids.candidate)?;
+    let (second_reference, more_references) = text_references(ctx);
+    // The answers the pass needs: binary ones are compared by their bytes
+    // and never masked, so the pass cannot judge; what the text it has
+    // shows is still a leak, and the pass says it was cut.
+    if binary_answer(reference.body) || binary_answer(candidate.body) {
+        return Some(unjudged(
+            &masker,
+            reference,
+            candidate,
+            second_reference,
+            &more_references,
+            budget,
+        ));
+    }
+    let bodies = [Some(reference), second_reference, Some(candidate)];
+    // A body cut here, or by the caller, hides what follows the cut: the
+    // pass may still find a leak, but decides no class.
+    let cut = ctx.incomplete
+        || bodies
+            .iter()
+            .flatten()
+            .chain(&more_references)
+            .any(|r| r.body.len() > MAX_COMPARE_BODY);
+    let scans = Scans::of(
+        &masker,
+        [reference, candidate],
+        second_reference,
+        &more_references,
+        budget,
+    );
+    let (reference_scan, candidate_scan) = (&scans.reference, &scans.candidate);
+    let refs = scans.references();
+    let cand = candidate_scan.hits();
+    if !refs.any() && !cand.any() {
+        // Nothing in the part read; past a cut (or a scan the budget did
+        // not cover) a value was never looked for, so the pass says so
+        // (review cr-uxh733).
+        return (cut || refs.partial || cand.partial).then_some(Seen {
+            similarity: 0.0,
+            identical: false,
+            undeclared: false,
+            own: false,
+            other: false,
+            partial: true,
+        });
+    }
+    // One sentinel no answer holds, for text and numbers alike: a target's
+    // own bytes never pass for a masked value. With none free the pass
+    // still looks for a leak but decides no class.
+    let free = identity::free_sentinel(&scans.all());
+    let sentinel = free.clone().unwrap_or_else(|| identity::sentinel(0));
+    let first = masker.mask(capped(reference.body), reference_scan, &sentinel);
+    let second = second_reference
+        .zip(scans.second.as_ref())
+        .map(|(s, scan)| (s, masker.mask(capped(s.body), scan, &sentinel)));
+    let more: Vec<(Reply<'_>, Vec<u8>)> = more_references
+        .iter()
+        .zip(&scans.more)
+        .map(|(m, scan)| (*m, masker.mask(capped(m.body), scan, &sentinel)))
+        .collect();
+    let theirs = masker.mask(capped(candidate.body), candidate_scan, &sentinel);
+    let other = cand.reference || refs.candidate;
+    let own = refs.reference && cand.candidate;
+    if free.is_none() {
+        return Some(Seen {
+            similarity: 0.0,
+            identical: false,
+            undeclared: false,
+            own,
+            other,
+            partial: true,
+        });
+    }
+    let more_replies: Vec<Reply<'_>> = more.iter().map(|(r, b)| masked_reply(*r, b)).collect();
+    let masked_ctx = Context {
+        second_reference: second.as_ref().map(|(s, b)| masked_reply(*s, b)),
+        more_references: &more_replies,
+        identities: None,
+        ..*ctx
+    };
+    let compared = compare(
+        masked_reply(reference, &first),
+        masked_reply(candidate, &theirs),
+        &masked_ctx,
+        budget,
+    );
+    // `own-data` needs the answers to be the same bytes once each side's
+    // own values (never a shared one) are masked: no similarity of the rest
+    // proves an identity value stayed in its place, and a shared value
+    // proves nothing (lead decisions on review cr-uxh733). The sentinel is
+    // in no original body, so equal bytes put a reference-only value and a
+    // candidate-only value at each sentinel, and every shared value at the
+    // same place on both sides. At least one own value must be replaced.
+    // Only declared values prove it: a derived one may be the target's
+    // word (a token cookie it set, its own "who am I" answer).
+    // The masks reuse the two scans: the count of sentinels in a masked
+    // body is the count replaced.
+    let same = |(r, nr): (Vec<u8>, usize), (c, nc): (Vec<u8>, usize)| nr > 0 && nr == nc && r == c;
+    let (r_body, c_body) = (capped(reference.body), capped(candidate.body));
+    let identical = same(
+        masker.mask_own(r_body, reference_scan, &sentinel, Side::Reference),
+        masker.mask_own(c_body, candidate_scan, &sentinel, Side::Candidate),
+    );
+    let undeclared = !identical
+        && same(
+            masker.mask_own_any(r_body, reference_scan, &sentinel, Side::Reference),
+            masker.mask_own_any(c_body, candidate_scan, &sentinel, Side::Candidate),
+        );
+    Some(Seen {
+        similarity: compared.value,
+        identical,
+        undeclared,
+        own,
+        other,
+        // Review cr-2htawl of bn-28z2: a byte form of both sessions'
+        // values is no leak on its own, and never clean.
+        partial: cut
+            || refs.partial
+            || cand.partial
+            || refs.ambiguous
+            || cand.ambiguous
+            || compared.partial,
+    })
 }
 
 struct Compared {
@@ -507,10 +1050,21 @@ fn compare(
 
 /// Why a cell is surprising: a stable kebab-case code.
 ///
-/// Every `same` cell of a session other than the reference is surprising
-/// (`authz compare` marks it with this code too: bn-32pm); the code says
-/// what makes it so, the first that holds:
+/// Every `same` or `own-data` cell of a session other than the reference
+/// is surprising (`authz compare` marks it with this code too: bn-32pm),
+/// and so is every cell whose answer holds the other session's identity,
+/// whatever its class or status (bn-28z2: a leak with enough other changes
+/// reads `different`), and every cell whose identity pass was cut (the
+/// reason `identity-partial`); the code says what makes it so, the first that
+/// holds:
 ///
+/// 0. [`Surprise::OtherIdentity`]: the cell's reason is `other-identity`
+///    (one session's identity value in the other's answer,
+///    [`Verdict::other_identity`]). Else an `own-data` cell is
+///    [`Surprise::OwnData`] (masking explains a cell, it never clears one:
+///    review cr-uxh733). Else a cell that is not `same` and whose reason
+///    is `identity-partial` is [`Surprise::IdentityPartial`] (a cut
+///    identity pass clears nothing; a `same` one takes the codes below).
 /// 1. [`Surprise::Public`]: anonymous got the same answer too.
 /// 2. [`Surprise::SeenOnlyAs`]: the endpoint was seen only in other named
 ///    sessions' own traffic (the site map's sessions seen), never in this
@@ -521,6 +1075,18 @@ fn compare(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Surprise {
+    /// One session's identity is in the other's answer (a leak, whatever
+    /// the class). The cell's reason code is this code too.
+    OtherIdentity,
+    /// An `own-data` cell: the answers match once each viewer's own
+    /// identity is masked, but nothing proves the rest is the viewer's own
+    /// (a hint for review, never a pass).
+    OwnData,
+    /// The identity pass was cut (a cap, a cut or partial body) on a cell
+    /// that is not `same`: what it did not read may hold a leak, so the
+    /// cell is not cleared (a hint for review, never a leak claim). The
+    /// cell's reason code is this code too.
+    IdentityPartial,
     /// Anonymous gets the same answer as the reference.
     Public,
     /// The endpoint was seen only in other sessions' traffic, and this
@@ -535,6 +1101,9 @@ impl Surprise {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::OtherIdentity => "other-identity",
+            Self::OwnData => "own-data",
+            Self::IdentityPartial => "identity-partial",
             Self::Public => "public",
             Self::SeenOnlyAs => "seen-only-as",
             Self::Check => "check",
@@ -547,6 +1116,11 @@ impl Surprise {
     #[must_use]
     pub const fn compare_note(self) -> &'static str {
         match self {
+            Self::OtherIdentity => {
+                "other-identity: one session's identity is in the other's answer (a leak)"
+            }
+            Self::OwnData => OWN_DATA_NOTE,
+            Self::IdentityPartial => IDENTITY_PARTIAL_NOTE,
             Self::Public => "public: anonymous got the same answer too",
             Self::SeenOnlyAs => {
                 "seen-only-as: the site map saw it only in other sessions' traffic, and this \
@@ -556,6 +1130,25 @@ impl Surprise {
         }
     }
 }
+
+/// The reason code an `own-data` result is stored with: declared
+/// identities explained it (review cr-uxh733 of bn-28z2).
+///
+/// It explains the cell, it never clears it: every `own-data` row, with
+/// this reason or without it (an older run), is surprising
+/// ([`Surprise::OwnData`]).
+pub const OWN_DATA_PROOF: &str = "declared-identity";
+
+/// What an `own-data` cell means, as `authz compare` notes it and a
+/// finding says it.
+pub const OWN_DATA_NOTE: &str = "own-data: the answers match once each viewer's own identity is \
+     masked; that the rest is the viewer's own is not proven (review it)";
+
+/// What an `identity-partial` cell means, as `authz compare` notes it and
+/// a finding says it.
+pub const IDENTITY_PARTIAL_NOTE: &str = "identity-partial: the identity check was cut (a cap, a \
+     cut body, or a session identity cut while it was derived), so what it did not read may name \
+     another session (review it)";
 
 /// One cell, as far as [`surprise`] needs it.
 #[derive(Debug, Clone, Copy)]
@@ -573,14 +1166,30 @@ pub struct CellFacts<'a> {
     /// The sessions the endpoint was seen in (the site map's sessions seen);
     /// `None` when unknown (no site-map node, or the caller has none).
     pub seen_in: Option<&'a [String]>,
+    /// The cell's reason is `other-identity` ([`Surprise::OtherIdentity`]).
+    pub other_identity: bool,
+    /// The cell's reason is `identity-partial`
+    /// ([`Surprise::IdentityPartial`]).
+    pub identity_partial: bool,
 }
 
 /// Whether a cell is surprising, and why (see [`Surprise`]); `None` when it
 /// is not.
 #[must_use]
 pub fn surprise(cell: &CellFacts<'_>) -> Option<Surprise> {
-    if cell.class != "same" || cell.reference == Some(cell.session) {
+    if cell.reference == Some(cell.session) {
         return None;
+    }
+    if cell.other_identity {
+        return Some(Surprise::OtherIdentity);
+    }
+    // Masking explains a cell, it never clears one (review cr-uxh733).
+    if cell.class == "own-data" {
+        return Some(Surprise::OwnData);
+    }
+    if cell.class != "same" {
+        // A cut identity pass cannot clear a cell (review cr-uxh733).
+        return cell.identity_partial.then_some(Surprise::IdentityPartial);
     }
     if cell.anon_same {
         return Some(Surprise::Public);

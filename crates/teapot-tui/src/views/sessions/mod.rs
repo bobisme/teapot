@@ -29,11 +29,13 @@
 //!   lines (an active one lists its origins).
 //! - **Matrix** (`authz matrix`): rows are endpoint shapes, columns the
 //!   sessions (the model's abbreviations), a cell its mark (`Sp` public,
-//!   `So` seen only as, `S!` check, `D` different, `N` denied, `B` blocked,
-//!   `K` skipped, `R` reference, `.` untested) and the status. The mark is
-//!   the meaning; the colour follows the class, and a surprising cell is
-//!   bold in the warning colour and starts with `!`, so it reads without
-//!   colour. The first column (method and path) stays while the columns
+//!   `So` seen only as, `S!` check, `L` leak (another session's identity
+//!   in the answer, whatever the class), `D` different, `O` own data, `N`
+//!   denied, `B` blocked, `K` skipped, `R` reference, `.` untested) and the
+//!   status. The mark is the meaning; the colour follows the class, and a
+//!   surprising cell is bold in the warning colour and starts with `!`, so
+//!   it reads without colour. A leak cell starts with `!` too, in its own
+//!   colour (`Role::Leak`), and its words under the grid say `LEAK`. The first column (method and path) stays while the columns
 //!   scroll. Under the grid the selected cell in words (class, reason,
 //!   status, when, seen in) and the model's legend. Enter on a cell opens
 //!   the diff overlay on the cell's first reference flow and its candidate

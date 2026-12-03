@@ -388,16 +388,27 @@ pub fn bearer_token(headers: &Headers) -> Option<&[u8]> {
     bearer_value(headers.get(b"authorization")?)
 }
 
-/// The token of one `Authorization` value `Bearer <token>`, as
-/// [`bearer_token`] reads it.
+/// What follows the scheme of one value `Bearer <rest>`, trimmed.
+///
+/// The scheme is compared without case (HTTP schemes have none), then at
+/// least one space. No rule on the rest's size or bytes: a caller
+/// that needs one applies its own ([`bearer_value`]). `None` for another
+/// scheme or no rest.
 #[must_use]
-pub fn bearer_value(value: &[u8]) -> Option<&[u8]> {
+pub fn bearer_rest(value: &[u8]) -> Option<&[u8]> {
     let value = value.trim_ascii();
     let (scheme, rest) = value.split_at_checked(6)?;
     if !scheme.eq_ignore_ascii_case(b"bearer") || rest.first().is_none_or(|b| *b != b' ') {
         return None;
     }
-    let token = rest.trim_ascii();
+    Some(rest.trim_ascii())
+}
+
+/// The token of one `Authorization` value `Bearer <token>`, as
+/// [`bearer_token`] reads it: [`bearer_rest`], then the token's shape.
+#[must_use]
+pub fn bearer_value(value: &[u8]) -> Option<&[u8]> {
+    let token = bearer_rest(value)?;
     let placeholder = [&b"undefined"[..], b"null", b"nullnull", b"[object Object]"]
         .iter()
         .any(|p| token.eq_ignore_ascii_case(p));

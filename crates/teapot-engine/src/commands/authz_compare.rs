@@ -23,6 +23,7 @@
 //! Engine-only: it sends. The sending is `crate::authz`'s; this file only
 //! starts and reports it.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use asupersync::Cx;
@@ -30,7 +31,7 @@ use asupersync::channel::oneshot;
 use serde_json::json;
 use teapot_api::commands::authz_compare::{
     AuthzCompare, AuthzCompareArgs, AuthzCompared, ClassCounts, CompareRow, JOB_KIND, MAX_ROWS,
-    MAX_SESSIONS, Methods,
+    MAX_SESSIONS, Methods, reasons,
 };
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
@@ -44,6 +45,7 @@ use teapot_store::config::authz::Authz;
 use super::flows::{filter_error, open_reader, written};
 use super::jobs::{challenge_error, challenge_result};
 use super::session_flag::choose;
+use crate::authz::identity::{self, Derived, Live, MacroFields};
 use crate::authz::{
     CompareEnv, RunOutcome, SelectOptions, Selection, StoreSink, Target, notes, run, select,
 };
@@ -156,8 +158,20 @@ fn plan(ctx: &EngineCtx, args: &AuthzCompareArgs) -> Result<Planned, CommandErro
 }
 
 fn summary(c: &ClassCounts) -> String {
+    // bn-28z2: `own-data` is named when there is one.
+    let own = if c.own_data > 0 {
+        format!("{} own-data, ", c.own_data)
+    } else {
+        String::new()
+    };
+    // Review cr-2htawl: a partial identity check is named too.
+    let partial = if c.identity_partial > 0 {
+        format!(" ({} identity-partial)", c.identity_partial)
+    } else {
+        String::new()
+    };
     format!(
-        "{} same, {} different, {} denied, {} blocked, {} skipped",
+        "{} same, {own}{} different, {} denied, {} blocked, {} skipped{partial}",
         c.same, c.different, c.denied, c.blocked, c.skipped
     )
 }
@@ -316,10 +330,14 @@ fn counts(run: &RunOutcome) -> ClassCounts {
     for cell in run.flows.iter().flat_map(|flow| &flow.cells) {
         match cell.class {
             "same" => counts.same += 1,
+            "own-data" => counts.own_data += 1,
             "different" => counts.different += 1,
             "denied" => counts.denied += 1,
             "blocked" => counts.blocked += 1,
             _ => counts.skipped += 1,
+        }
+        if cell.identity_partial {
+            counts.identity_partial += 1;
         }
     }
     counts
@@ -348,7 +366,7 @@ fn rows(
                 record.reference_flows.first(),
                 record.candidate_flow,
             ) {
-                ("same" | "different", Some(r), Some(c)) => {
+                ("same" | "different" | "own-data", Some(r), Some(c)) => {
                     Some(format!("teapot flows diff {r} {c}"))
                 }
                 _ => None,
@@ -383,6 +401,7 @@ fn row(
         session: record.session,
         class: record.class,
         reason: record.reason,
+        identity_partial: record.identity_partial,
         status: record.status,
         length: record.length,
         similarity: record.similarity,
@@ -509,7 +528,119 @@ fn finished(
             "a `same` marked public, seen-only-as or check (the word authz matrix shows for the cell) means another session got the reference's answer: read the diff, then decide",
         ));
     }
+    // Review cr-uxh733: masking explains a cell, it never clears one.
+    if out.counts.own_data > 0 {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "own-data",
+            "an `own-data` cell got the reference's answer once each viewer's own identity is masked; that the rest is the viewer's own is not proven: read the diff, then decide",
+        ));
+    }
+    // Review cr-2htawl: a partial identity check clears nothing.
+    if out.counts.identity_partial > 0 {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "identity-partial",
+            "an `identity_partial` cell's identity check was cut (a cap, a cut answer, or a session identity cut while it was derived): what it did not read may name another user, so review it; its class and reason still stand; declare the values that matter with `teapot sessions set NAME --identity VALUES`",
+        ));
+    }
     Ok(reply.next(first_check.unwrap_or_else(|| "teapot jobs list".to_owned())))
+}
+
+/// Review cr-uxh733 of bn-28z2: once per session with no declared
+/// identity, when a cell was own data that only derived values (a token, a
+/// "who am I" answer, the login macro's literals) showed, or when its login
+/// macro sends a literal user-name field (th-15oyzi), the reply says what
+/// proves it. Session and field names only, never a value; at most
+/// `identity::MAX_NOTICE_FIELDS` field names, then a count (th-254jsq).
+fn undeclared_notice(
+    mut reply: Reply<AuthzCompared>,
+    undeclared: &[String],
+    macro_fields: &BTreeMap<String, MacroFields>,
+) -> Reply<AuthzCompared> {
+    let mut named: Vec<&str> = undeclared
+        .iter()
+        .filter(|u| macro_fields.contains_key(u.as_str()))
+        .map(String::as_str)
+        .collect();
+    for row in &reply.value.rows {
+        if row.reason.as_deref() != Some(reasons::IDENTITY_UNDECLARED) {
+            continue;
+        }
+        for name in [row.reference.as_deref(), Some(row.session.as_str())]
+            .into_iter()
+            .flatten()
+        {
+            if undeclared.iter().any(|u| u == name) && !named.contains(&name) {
+                named.push(name);
+            }
+        }
+    }
+    let advice: Vec<Advice> = named
+        .iter()
+        .map(|name| {
+            let message = macro_fields
+                .get(*name)
+                .and_then(fields_words)
+                .map_or_else(
+                    || format!(
+                        "own-data needs a declared identity for {name}: `teapot sessions set {name} --identity NAME,EMAIL,ID` (until then such a page keeps its class)"
+                    ),
+                    |(fields, one)| {
+                        let (it, values) = if one {
+                            ("it", "<value>")
+                        } else {
+                            ("them", "<value>,<value>")
+                        };
+                        format!(
+                            "own-data needs a declared identity for {name}: the login macro sends {fields}: declare {it} with `teapot sessions set {name} --identity {values}` (until then such a page keeps its class)"
+                        )
+                    },
+                );
+            Advice::new(AdviceLevel::Info, "identity-undeclared", message)
+        })
+        .collect();
+    reply.advice.extend(advice);
+    reply
+}
+
+/// Past this many, the notice's count reads `many`.
+const MAX_SHOWN_COUNT: usize = 999;
+
+/// The words for a login macro's user-name fields in the notice, and
+/// whether it is one field; `None` with none. At most
+/// `identity::MAX_NOTICE_FIELDS` names, then `and N more` (`many` past
+/// [`MAX_SHOWN_COUNT`]).
+fn fields_words(fields: &MacroFields) -> Option<(String, bool)> {
+    let count = |n: usize| {
+        if n > MAX_SHOWN_COUNT {
+            "many".to_owned()
+        } else {
+            n.to_string()
+        }
+    };
+    let mut names = String::new();
+    for (i, name) in fields.names.iter().enumerate() {
+        if i > 0 {
+            names.push_str(", ");
+        }
+        names.push('`');
+        names.push_str(name);
+        names.push('`');
+    }
+    match (fields.names.len(), fields.more) {
+        (0, 0) => None,
+        (1, 0) => Some((format!("a user-name field {names}"), true)),
+        (0, more) => Some((
+            format!("{} user-name fields whose names are not shown", count(more)),
+            false,
+        )),
+        (_, 0) => Some((format!("the user-name fields {names}"), false)),
+        (_, more) => Some((
+            format!("the user-name fields {names} and {} more", count(more)),
+            false,
+        )),
+    }
 }
 
 /// `--dry-run`: the count beside what is left.
@@ -570,6 +701,17 @@ async fn compare(
         ..
     } = planned;
     let targets = selection.targets;
+    let Derived {
+        identities,
+        live,
+        macro_user_fields,
+    } = identities(ctx, &targets, &candidates);
+    // Review cr-uxh733: the sessions nothing declared proves own data for.
+    let undeclared: Vec<String> = identities
+        .iter()
+        .filter(|(_, id)| id.declared() == 0)
+        .map(|(name, _)| name.clone())
+        .collect();
     let (completion, mut finished_run) = oneshot::channel();
     let id = in_background(
         ctx,
@@ -577,7 +719,10 @@ async fn compare(
         job_spec,
         targets,
         candidates,
-        threshold,
+        Judging {
+            threshold,
+            identities: live,
+        },
         args.wait.then_some(completion),
     )
     .await?;
@@ -612,7 +757,8 @@ async fn compare(
                 &end,
                 || read_rows(ctx, id, run.stored),
                 [late, notice],
-            ),
+            )
+            .map(|reply| undeclared_notice(reply, &undeclared, &macro_user_fields)),
         );
     }
     out.job = Some(id);
@@ -655,6 +801,33 @@ fn preflight(ctx: &EngineCtx, planned: &Planned) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// bn-28z2: the identities of every session the run sends as, references
+/// included (`crate::authz::identity`). Never shown.
+fn identities(ctx: &EngineCtx, targets: &[Target], candidates: &[SessionRef]) -> Derived {
+    let mut sessions: Vec<SessionRef> = candidates.to_vec();
+    for t in targets {
+        if let Some(r) = &t.reference
+            && !sessions.contains(r)
+        {
+            sessions.push(r.clone());
+        }
+    }
+    let reader = open_reader(ctx).ok();
+    identity::derive(
+        ctx.sessions.sessions(),
+        &ctx.project,
+        reader.as_ref(),
+        &sessions,
+    )
+}
+
+/// How the run judges: `[authz] same-similarity` and the identities, kept
+/// in step with each session (review cr-2htawl of bn-28z2).
+struct Judging {
+    threshold: f64,
+    identities: std::sync::Arc<Live>,
+}
+
 struct Completed {
     targets: Vec<Target>,
     run: RunOutcome,
@@ -669,7 +842,7 @@ async fn in_background(
     job_spec: JobSpec,
     targets: Vec<Target>,
     candidates: Vec<SessionRef>,
-    threshold: f64,
+    judging: Judging,
     completion: Option<oneshot::Sender<Completed>>,
 ) -> Result<u64, CommandError> {
     let (tx, mut rx) = oneshot::channel::<Result<u64, CommandError>>();
@@ -690,7 +863,8 @@ async fn in_background(
         let env = CompareEnv {
             sender: &sender,
             matcher,
-            same_similarity: threshold,
+            same_similarity: judging.threshold,
+            identities: judging.identities,
         };
         let done = Box::pin(run(
             &tcx,
@@ -899,5 +1073,56 @@ mod tests {
         )
         .expect("a reply");
         assert!(!kinds(&reply.advice).contains(&"sitemap-behind".to_owned()));
+    }
+
+    /// th-15oyzi: a session with nothing declared whose login macro sends a
+    /// literal user-name field gets the notice naming the field, even when
+    /// no cell needed it; a declared session gets none. Only names reach
+    /// the notice: it is given no value.
+    #[test]
+    fn a_macro_only_session_is_told_which_field_to_declare() {
+        let named = |names: &[&str], more: usize| MacroFields {
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+            more,
+        };
+        let fields: BTreeMap<String, MacroFields> = [
+            ("alice".to_owned(), named(&["login_hint"], 0)),
+            ("carol".to_owned(), named(&["username", "email"], 0)),
+            ("bob".to_owned(), named(&["username"], 0)),
+            (
+                "erin".to_owned(),
+                named(&["user0", "user1", "user2", "user3"], 19_996),
+            ),
+            ("frank".to_owned(), named(&["login"], 12)),
+            ("gina".to_owned(), named(&[], 3)),
+        ]
+        .into();
+        // bob declared an identity: not in the undeclared list.
+        let undeclared = [
+            "alice".to_owned(),
+            "carol".to_owned(),
+            "dave".to_owned(),
+            "erin".to_owned(),
+            "frank".to_owned(),
+            "gina".to_owned(),
+        ];
+        let reply = undeclared_notice(Reply::new(compared()), &undeclared, &fields);
+        let notices: Vec<&str> = reply
+            .advice
+            .iter()
+            .filter(|a| a.kind == "identity-undeclared")
+            .map(|a| a.message.as_str())
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                "own-data needs a declared identity for alice: the login macro sends a user-name field `login_hint`: declare it with `teapot sessions set alice --identity <value>` (until then such a page keeps its class)",
+                "own-data needs a declared identity for carol: the login macro sends the user-name fields `username`, `email`: declare them with `teapot sessions set carol --identity <value>,<value>` (until then such a page keeps its class)",
+                "own-data needs a declared identity for erin: the login macro sends the user-name fields `user0`, `user1`, `user2`, `user3` and many more: declare them with `teapot sessions set erin --identity <value>,<value>` (until then such a page keeps its class)",
+                "own-data needs a declared identity for frank: the login macro sends the user-name fields `login` and 12 more: declare them with `teapot sessions set frank --identity <value>,<value>` (until then such a page keeps its class)",
+                "own-data needs a declared identity for gina: the login macro sends 3 user-name fields whose names are not shown: declare them with `teapot sessions set gina --identity <value>,<value>` (until then such a page keeps its class)",
+            ],
+            "{notices:#?}"
+        );
     }
 }

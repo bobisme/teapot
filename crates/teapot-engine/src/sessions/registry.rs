@@ -11,7 +11,7 @@
 //! second lock (the I/O gate) orders the flusher's writes against
 //! [`Sessions::invalidate`]'s re-reads. Owner: bn-wef0.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -384,6 +384,45 @@ pub struct Binding {
     pub use_: ListenerUse,
 }
 
+/// Token versions kept per session ([`Sessions::tokens_since`]); an older
+/// one is dropped, and a reader that had not read it is told so.
+pub const MAX_TOKEN_HISTORY: usize = 32;
+
+/// Review cr-2htawl of bn-28z2 (round 20): every token version a session
+/// has had, so `authz compare` reads each token even when a later one
+/// replaced it in the jar before it looked. Kept per session name, across
+/// a removal and a read back: the version of a name never goes back and
+/// is never given twice. Removing a session (round 21) purges its token
+/// values (each `Secret` is zeroed as it is dropped) and keeps only the
+/// count: every version it held counts as dropped, so a reader that had
+/// not read one is told it was lost.
+#[derive(Default)]
+struct TokenHistory {
+    /// The last version given (0: none yet).
+    version: u64,
+    /// The newest versions, oldest first: each with the token-bearing
+    /// header and cookie values the session had then (header values
+    /// first, as they are sent).
+    entries: VecDeque<(u64, Vec<Secret>)>,
+    /// The newest version dropped to keep [`MAX_TOKEN_HISTORY`] (0: none).
+    dropped: u64,
+}
+
+/// What a session's token history holds past a version
+/// ([`Sessions::tokens_since`]).
+#[derive(Debug, Default)]
+pub struct TokensSince {
+    /// The newest version of the name (the one to ask past next time).
+    pub version: u64,
+    /// Each version's token values past the one asked, oldest first.
+    pub tokens: Vec<Vec<Secret>>,
+    /// A version past the one asked was dropped to keep the bound: what it
+    /// held is not known.
+    pub lost: bool,
+    /// The session is in memory now.
+    pub present: bool,
+}
+
 /// One session and what of it waits to be written.
 struct Entry {
     session: Session,
@@ -478,6 +517,9 @@ struct Taken {
 #[derive(Default)]
 struct State {
     sessions: BTreeMap<SessionName, Entry>,
+    /// Each session name's token versions ([`TokenHistory`]); kept when the
+    /// session leaves memory.
+    tokens: BTreeMap<SessionName, TokenHistory>,
     /// Rows to delete, in order, before any save.
     removed: Vec<SessionName>,
     /// Extra header names any session sends or declares, lower case:
@@ -507,6 +549,43 @@ impl State {
     fn claim(&mut self, session: &Session) {
         for header in session.headers() {
             self.declared.insert(header.name().to_ascii_lowercase());
+        }
+    }
+
+    /// Appends `name`'s token values as a new version when they differ
+    /// from its last one (review cr-2htawl of bn-28z2): called under the
+    /// lock by every change of a session in memory, so no token version is
+    /// ever missed between two reads.
+    /// Purges `name`'s token values (module doc of [`TokenHistory`]): the
+    /// session left memory because it was removed. The count stays, and
+    /// every version given so far counts as dropped.
+    fn purge_tokens(&mut self, name: &SessionName) {
+        if let Some(history) = self.tokens.get_mut(name) {
+            history.entries.clear();
+            history.entries.shrink_to_fit();
+            history.dropped = history.version;
+        }
+    }
+
+    fn note_tokens(&mut self, name: &SessionName) {
+        let Some(entry) = self.sessions.get(name) else {
+            return;
+        };
+        let values = crate::authz::identity::token_values(&entry.session);
+        let history = self.tokens.entry(name.clone()).or_default();
+        let last = history
+            .entries
+            .back()
+            .map_or(&[][..], |(_, v)| v.as_slice());
+        if last == values.as_slice() {
+            return;
+        }
+        history.version += 1;
+        history.entries.push_back((history.version, values));
+        while history.entries.len() > MAX_TOKEN_HISTORY {
+            if let Some((version, _)) = history.entries.pop_front() {
+                history.dropped = version;
+            }
         }
     }
 
@@ -616,9 +695,9 @@ impl Sessions {
         let mut state = self.lock();
         for session in sessions {
             state.claim(&session);
-            state
-                .sessions
-                .insert(session.name.clone(), Entry::loaded(session));
+            let name = session.name.clone();
+            state.sessions.insert(name.clone(), Entry::loaded(session));
+            state.note_tokens(&name);
         }
     }
 
@@ -636,6 +715,10 @@ impl Sessions {
             if let Err(e) = declared.apply_to(&mut entry.session) {
                 tracing::warn!(session = %entry.session.name, error = %e, "sessions: the declaration was not applied");
             }
+        }
+        let names: Vec<SessionName> = state.sessions.keys().cloned().collect();
+        for name in &names {
+            state.note_tokens(name);
         }
     }
 
@@ -678,7 +761,7 @@ impl Sessions {
         let version = state.sessions.get(&name).map_or(0, |e| e.version);
         let saved = state.sessions.get(&name).map_or(0, |e| e.saved);
         state.sessions.insert(
-            name,
+            name.clone(),
             Entry {
                 version: version + 1,
                 saved,
@@ -686,6 +769,7 @@ impl Sessions {
                 ..Entry::loaded(session)
             },
         );
+        state.note_tokens(&name);
         state.held = false;
         drop(state);
         self.inner.wake.notify_all();
@@ -704,6 +788,7 @@ impl Sessions {
         entry.whole = Some(entry.whole == Some(true));
         let session = entry.session.clone();
         state.claim(&session);
+        state.note_tokens(name);
         state.held = false;
         drop(state);
         self.inner.wake.notify_all();
@@ -720,6 +805,7 @@ impl Sessions {
             state.removed.push(name.clone());
             state.held = false;
         }
+        state.purge_tokens(name);
         drop(state);
         self.inner.wake.notify_all();
         had
@@ -776,11 +862,14 @@ impl Sessions {
                 } else {
                     state.sessions.insert(name.clone(), Entry::loaded(session));
                 }
+                state.note_tokens(name);
                 drop(state);
             }
             Ok(None) => {
                 state.sessions.remove(name);
                 state.removed.retain(|n| n != name);
+                // Deleted from the store (`sessions remove`): its tokens go.
+                state.purge_tokens(name);
                 drop(state);
             }
             Err(why) => {
@@ -795,6 +884,55 @@ impl Sessions {
     /// Reads `name` with `read`; `None` when there is no such session.
     pub fn with<T>(&self, name: &SessionName, read: impl FnOnce(&Session) -> T) -> Option<T> {
         self.lock().sessions.get(name).map(|e| read(&e.session))
+    }
+
+    /// [`Self::with`], and the token version of what `read` saw (under the
+    /// same lock: the two always agree; [`Self::tokens_since`]).
+    pub fn with_token_version<T>(
+        &self,
+        name: &SessionName,
+        read: impl FnOnce(&Session) -> T,
+    ) -> Option<(T, u64)> {
+        let state = self.lock();
+        let version = state.tokens.get(name).map_or(0, |h| h.version);
+        state
+            .sessions
+            .get(name)
+            .map(|e| (read(&e.session), version))
+    }
+
+    /// `name`'s token versions past `since` (review cr-2htawl of bn-28z2,
+    /// round 20). A session's token version is its own count: a new one
+    /// each time a change of the session in memory (a learned or removed
+    /// cookie, a login, a write that replaced it, a read back from the
+    /// store) changes its token-bearing header or cookie values, appended
+    /// with those values under the same lock as the change. The count goes
+    /// on across a removal and a read back; it never goes back. At most
+    /// [`MAX_TOKEN_HISTORY`] versions are kept; [`TokensSince::lost`] says
+    /// one past `since` was dropped. A removal (or a read back that finds
+    /// the row deleted) purges every value: none is returned after it, and
+    /// every version given before it counts as dropped.
+    #[must_use]
+    pub fn tokens_since(&self, name: &SessionName, since: u64) -> TokensSince {
+        let state = self.lock();
+        let present = state.sessions.contains_key(name);
+        state.tokens.get(name).map_or_else(
+            || TokensSince {
+                present,
+                ..TokensSince::default()
+            },
+            |history| TokensSince {
+                version: history.version,
+                tokens: history
+                    .entries
+                    .iter()
+                    .filter(|(v, _)| *v > since)
+                    .map(|(_, values)| values.clone())
+                    .collect(),
+                lost: history.dropped > since,
+                present,
+            },
+        )
     }
 
     /// The session names, in order.
@@ -1144,6 +1282,7 @@ impl Sessions {
             }
             entry.session.updated_at = now;
             entry.version += 1;
+            state.note_tokens(name);
             state.held = false;
         }
         drop(state);

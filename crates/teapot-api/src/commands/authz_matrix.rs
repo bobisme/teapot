@@ -13,6 +13,9 @@
 //! |---|---|---|
 //! | `same` | `S` + why | the session got what the reference got (always surprising, see below) |
 //! | `different` | `D` | answered, not the same |
+//! | `own-data` | `O` | the answers are the same once each session's own declared identity is masked (a profile that names who asks, or a "Signed in as" banner around another user's data; bn-28z2). A hint for review, never a pass: surprising (reason `own-data`) and kept under `--surprising`, with the reason `declared-identity` or without it (an older run) |
+//! | any, with reason `other-identity` | `L` | a leak: one session's identity is in the other's answer, whatever the class (always surprising, see below) |
+//! | not `same`, flagged `identity_partial` (or with the reason `identity-partial` an earlier build stored) | `I` | the identity check was cut (a cap, a body cut or not captured whole, or a session identity cut while it was derived), whatever the class; the class and reason stand: what it did not read may name another session. A flag for review, not a leak claim (always surprising, see below) |
 //! | `denied` | `N` | refused (`reason`: `forbidden`, `not-found`, ...) |
 //! | `blocked` | `B` | not judged: a challenge or a refused send |
 //! | `skipped` | `K` | nothing sent (`reason`: `session-paused`, `session-origin`, ...) |
@@ -23,9 +26,14 @@
 //!
 //! The rule is `teapot_core::authz::surprise`, the one `authz compare`
 //! applies for its notes (by the same codes: bn-32pm), so the two never disagree:
-//! every `same` cell is surprising (each stored row is a candidate of its
-//! own comparison, never its reference), with the first reason that holds:
-//! `public` (anonymous gets `same` too), `seen-only-as` (the site map saw
+//! every `same` or `own-data` cell is surprising (each stored row is a
+//! candidate of its own comparison, never its reference; masking explains
+//! an `own-data` cell, it never clears it), and so is every cell with the
+//! reason `other-identity` or flagged `identity_partial` whatever its class (a
+//! leak with enough other changes reads `different`; bn-28z2; a cut
+//! identity pass clears nothing: review cr-uxh733), with the first reason
+//! that holds: `other-identity` (mark `L`), `own-data`, `identity-partial`
+//! (mark `I`, a cell that is not `same`), `public` (anonymous gets `same` too), `seen-only-as` (the site map saw
 //! the shape only in other named sessions' own traffic; `seen_in`), or
 //! `check`. A shape with no sessions-seen data is never `seen-only-as`; its
 //! `seen_in` is null and the text says `seen in: unknown`. The sessions
@@ -133,8 +141,8 @@ impl Default for AuthzMatrixArgs {
 pub struct MatrixCell {
     /// The session (`anon` for no credentials).
     pub session: String,
-    /// `same`, `different`, `denied`, `blocked`, `skipped`, `reference` or
-    /// `untested`.
+    /// `same`, `different`, `own-data`, `denied`, `blocked`, `skipped`,
+    /// `reference` or `untested`.
     pub state: String,
     /// The class as stored; null for `reference` and `untested`.
     pub class: Option<String>,
@@ -170,7 +178,8 @@ pub struct MatrixCell {
     pub diff: Option<String>,
     /// The cell is surprising.
     pub surprising: bool,
-    /// Why: `public`, `seen-only-as` or `check`; null when not surprising.
+    /// Why: `other-identity`, `public`, `seen-only-as` or `check`; null
+    /// when not surprising.
     pub surprise: Option<Surprise>,
 }
 
@@ -197,7 +206,7 @@ pub struct MatrixRow {
     /// A cell of the row is surprising.
     pub surprising: bool,
     /// The reasons of its surprising cells, each once, in the order
-    /// `public`, `seen-only-as`, `check`.
+    /// `other-identity`, `public`, `seen-only-as`, `check`.
     pub reasons: Vec<Surprise>,
     /// One cell per column, in the column order.
     pub cells: Vec<MatrixCell>,
@@ -266,10 +275,12 @@ impl Command for AuthzMatrixCommand {
     .about(
         "Reads the results `authz compare` stored and lays them out: one row per endpoint shape, one column per \
          session (--sessions, or every session with a result, anon last; at most 8), each cell the latest result: \
-         same, different, denied, blocked, skipped (with its reason), reference (the session the requests were \
-         compared against) or untested. Every same cell is surprising, as the compare marks it `check`; the reason \
-         says why: public (anonymous gets it too), seen-only-as (the site map saw the endpoint only in other \
-         sessions' own traffic) or check. Surprising rows come first, across pages: --limit rows (default 50, at \
+         same, different, own-data (the same once each session's own identity is masked: a hint for review, never \
+         a pass), denied, blocked, \
+         skipped (with its reason), reference (the session the requests were compared against) or untested. Every same or own-data cell is surprising, as the compare marks it, and so is \
+         a cell with the reason other-identity whatever its class (mark L: one session's identity in the other's \
+         answer, a leak); the reason says why: other-identity, own-data, public (anonymous gets it too), seen-only-as (the \
+         site map saw the endpoint only in other sessions' own traffic) or check. Surprising rows come first, across pages: --limit rows (default 50, at \
          most 1000), then `Next:` with --after. FILTER takes host:, path: (a template prefix), method: and shape: \
          terms, answered from the site map without reading flows; other terms are refused. The text grid fits 80 \
          columns, with abbreviated session names and a legend; --json has every cell's class, reason, status, \

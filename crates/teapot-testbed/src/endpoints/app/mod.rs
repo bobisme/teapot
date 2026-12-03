@@ -15,6 +15,7 @@
 //! | `active.rs` | planted active issues, their controls and fix switches (M5) | bn-1pp7 |
 //! | `race.rs` | the coupon race, the jittery and sleeping endpoints (M5) | bn-22hg |
 //! | `bearer.rs` | the bearer area: pages and an API that accept only `Authorization: Bearer` (M5) | bn-3pp4 |
+//! | `identity.rs` | the caller's own profile and a leaky page showing any user's | bn-28z2 |
 //!
 //! bn-11nm owns this file and the hook into `crate::routes`. M4,
 //! notes/m4-layout.md (bn-1d7b wrote this list); M5 rows bn-2qw2,
@@ -35,3 +36,5 @@ pub mod challenge;
 pub mod demo;
 // bn-35jk: fixtures for the third-party validation gaps G5 to G8.
 pub mod gaps;
+// bn-28z2: pages that name a user (own profile, a leaky one).
+pub mod identity;

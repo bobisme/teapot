@@ -32,8 +32,9 @@
 //!
 //! The surprising rule is `teapot_core::authz::surprise`, which `authz
 //! compare` uses for its notes; the SQL flag (a column's latest result is
-//! `same`) is exactly the set of rows where that rule marks a cell, because
-//! every stored row is a candidate of its own comparison.
+//! `same`, or has the reason `other-identity` whatever its class) is
+//! exactly the set of rows where that rule marks a cell, because every
+//! stored row is a candidate of its own comparison.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -343,10 +344,15 @@ fn cursor(text: &str) -> Result<(bool, String), CommandError> {
 /// The text mark of a cell.
 fn mark(state: &str, why: Option<Surprise>) -> String {
     match (state, why) {
+        // bn-28z2: a leak of another session's identity, whatever the class.
+        (_, Some(Surprise::OtherIdentity)) => "L",
+        // Review cr-uxh733: a cut identity pass clears nothing.
+        (_, Some(Surprise::IdentityPartial)) => "I",
         ("same", Some(Surprise::Public)) => "Sp",
         ("same", Some(Surprise::SeenOnlyAs)) => "So",
         ("same", _) => "S!",
         ("different", _) => "D",
+        ("own-data", _) => "O",
         ("denied", _) => "N",
         ("blocked", _) => "B",
         ("skipped", _) => "K",
@@ -362,6 +368,10 @@ fn mark(state: &str, why: Option<Surprise>) -> String {
 pub fn legend() -> Vec<LegendEntry> {
     [
         ("*", "a surprising row"),
+        (
+            "L",
+            "leak: another session's identity in this answer (other-identity)",
+        ),
         ("Sp", "same, surprising: public (anonymous gets it too)"),
         (
             "So",
@@ -369,6 +379,14 @@ pub fn legend() -> Vec<LegendEntry> {
         ),
         ("S!", "same, surprising: check (another session got it)"),
         ("D", "different"),
+        (
+            "O",
+            "own data?: same once each viewer's identity is masked; review it",
+        ),
+        (
+            "I",
+            "identity check cut (identity-partial): a cap or a cut body; review it",
+        ),
         ("N", "denied"),
         ("B", "blocked"),
         ("K", "skipped (the reason is on the note line)"),
@@ -428,7 +446,7 @@ fn cell_of(
     let why = surprise(facts);
     let known = matches!(
         row.class.as_str(),
-        "same" | "different" | "denied" | "blocked" | "skipped"
+        "same" | "different" | "own-data" | "denied" | "blocked" | "skipped"
     );
     let state = if known { row.class.as_str() } else { "unknown" };
     let mut evidence = row.reference_flows.clone();
@@ -488,12 +506,24 @@ fn row_of(
                 reference: stored.and_then(|r| r.reference.as_deref()),
                 anon_same,
                 seen_in: seen_in.as_deref(),
+                other_identity: stored
+                    .is_some_and(|r| r.reason.as_deref() == Some(Surprise::OtherIdentity.as_str())),
+                // Review cr-2htawl: the stored flag (a row an earlier build
+                // stored with the reason reads as flagged too).
+                identity_partial: stored.is_some_and(|r| r.identity_partial),
             };
             cell_of(session, stored, &facts, is_ref)
         })
         .collect();
     let mut reasons = Vec::new();
-    for why in [Surprise::Public, Surprise::SeenOnlyAs, Surprise::Check] {
+    for why in [
+        Surprise::OtherIdentity,
+        Surprise::OwnData,
+        Surprise::IdentityPartial,
+        Surprise::Public,
+        Surprise::SeenOnlyAs,
+        Surprise::Check,
+    ] {
         if cells.iter().any(|c| c.surprise == Some(why)) {
             reasons.push(why);
         }
@@ -691,17 +721,26 @@ fn reply_of(matrix: AuthzMatrix, args: &AuthzMatrixArgs) -> Reply<AuthzMatrix> {
     reply
 }
 
-/// The surprising cell the `Next:` line diffs: the first `check` in row
-/// order, else the first `seen-only-as`, else the first `public` (a
-/// catalogue anyone may read is the least likely finding).
+/// The surprising cell the `Next:` line diffs: the first `other-identity`
+/// (a leak) in row order, else the first `check`, else the first
+/// `own-data`, else the first `identity-partial`, else the first
+/// `seen-only-as`, else the first `public` (a catalogue anyone may read is
+/// the least likely finding).
 fn first_surprise(rows: &[MatrixRow]) -> Option<&MatrixCell> {
-    [Surprise::Check, Surprise::SeenOnlyAs, Surprise::Public]
-        .into_iter()
-        .find_map(|why| {
-            rows.iter()
-                .flat_map(|r| &r.cells)
-                .find(|c| c.surprise == Some(why))
-        })
+    [
+        Surprise::OtherIdentity,
+        Surprise::Check,
+        Surprise::OwnData,
+        Surprise::IdentityPartial,
+        Surprise::SeenOnlyAs,
+        Surprise::Public,
+    ]
+    .into_iter()
+    .find_map(|why| {
+        rows.iter()
+            .flat_map(|r| &r.cells)
+            .find(|c| c.surprise == Some(why))
+    })
 }
 
 /// The command for the page after this one: the same filter, columns and

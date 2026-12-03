@@ -1001,6 +1001,162 @@ fn authz_a_public_page_is_the_same_for_anonymous_and_no_finding() {
     lab.stop();
 }
 
+/// Review cr-uxh733 of bn-28z2: alice and bob declare who they are
+/// (`sessions set NAME --identity`), so the scan masks their identities as
+/// `authz compare` does.
+fn authz_declare(lab: &Lab) {
+    for user in ["alice", "bob"] {
+        let values = format!(
+            "{user},{}",
+            teapot_testbed::endpoints::app::identity::email(user)
+        );
+        lab.ok("sessions.set", &json!({"name": user, "identity": values}));
+    }
+}
+
+/// The scan's finding for `path` as alice, with declared identities: the
+/// cells, the findings reported, and the stored finding text.
+fn authz_identity_scan(path: &str) -> (Vec<String>, u64, String, Option<String>) {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let sids = lab.authz_sessions();
+    authz_declare(&lab);
+    let flow = lab.send_as("alice", path);
+    let (_, envelope, _) = lab.authz_scan(flow);
+    let report = envelope.value;
+    assert_eq!(envelope.exit, Exit::Success, "{report}");
+    let job = report["job"].as_u64().expect("job");
+    let cells = lab.cells(job);
+    let reported = report["findings"]["reported"].as_u64().expect("reported");
+    let text = lab.finding_text();
+    let reason = (reported > 0).then(|| {
+        // The authz finding (the scan's header checks report too).
+        lab.text(
+            "SELECT coalesce(json_extract(detail, '$.reason'), 'none') FROM findings \
+             WHERE json_extract(detail, '$.as') IS NOT NULL",
+        )
+    });
+    // No identity value, credential or page content anywhere.
+    let rows =
+        lab.text("SELECT group_concat(coalesce(reason, '') || session, ' ') FROM authz_results");
+    let status = lab.ok("scan.status", &json!({"job": job})).to_string();
+    for shown in [&text, &report.to_string(), &rows, &status] {
+        for user in ["alice", "bob"] {
+            let mail = teapot_testbed::endpoints::app::identity::email(user);
+            assert!(!shown.contains(&mail), "{mail} in {shown}");
+        }
+        for secret in sids
+            .iter()
+            .map(String::as_str)
+            .chain([AUTHZ_MARK, "Biscuit", "4111-0001"])
+        {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+    }
+    lab.stop();
+    (cells, reported, text, reason)
+}
+
+/// Review cr-uxh733 of bn-28z2, through the scan: a viewer envelope around
+/// one account's data (the same for every user) is `own-data` once the
+/// declared identities are masked, and a finding.
+#[test]
+fn authz_a_viewer_envelope_around_one_accounts_data_is_an_own_data_finding() {
+    let (cells, reported, text, reason) = authz_identity_scan("/app/me/wallet");
+    assert_eq!(cells, ["anon denied", "bob own-data"]);
+    assert_eq!(reported, 1);
+    assert_eq!(reason.as_deref(), Some("own-data"), "{text}");
+}
+
+/// The same for a "Signed in as" banner around one account's statement.
+#[test]
+fn authz_a_signed_in_as_banner_around_one_statement_is_a_finding() {
+    let (cells, reported, text, reason) = authz_identity_scan("/app/me/statement");
+    assert_eq!(cells, ["anon denied", "bob own-data"]);
+    assert_eq!(reported, 1);
+    assert_eq!(reason.as_deref(), Some("own-data"), "{text}");
+}
+
+/// A correct page with per-user data (each caller's own order feed) is
+/// `different`: no finding.
+#[test]
+fn authz_a_page_of_per_user_data_is_no_finding() {
+    let (cells, reported, _, _) = authz_identity_scan("/app/me/orders");
+    assert_eq!(cells, ["anon denied", "bob different"]);
+    assert_eq!(reported, 0);
+}
+
+/// alice's profile card read by bob (under bob's own banner) holds alice's
+/// declared identity: `other-identity`, a finding.
+#[test]
+fn authz_another_users_identity_in_the_answer_is_an_other_identity_finding() {
+    let (cells, reported, text, reason) = authz_identity_scan("/app/people/alice");
+    assert_eq!(cells, ["anon denied", "bob same"]);
+    assert_eq!(reported, 1);
+    assert_eq!(reason.as_deref(), Some("other-identity"), "{text}");
+}
+
+/// Review cr-2htawl of bn-28z2 (decision 2), through the real engine:
+/// every read of alice's own pass board issues her a new pass in a token
+/// cookie, so her identity changes during the scan. bob's answer shows her
+/// newest pass, which only the identity re-derived after her sends knows:
+/// `other-identity`, a finding. No pass value is shown.
+#[test]
+fn authz_a_reference_whose_sends_rotate_its_token_is_still_an_other_identity_finding() {
+    let (cells, reported, text, reason) = authz_identity_scan("/app/passes/alice");
+    assert_eq!(cells, ["anon denied", "bob same"]);
+    assert_eq!(reported, 1);
+    assert_eq!(reason.as_deref(), Some("other-identity"), "{text}");
+    assert!(!text.contains("tkt-"), "a pass value in a finding");
+}
+
+/// Review cr-2htawl of bn-28z2 (round 20, decision 2), through the real
+/// engine: two endpoints of alice's pass board (each read of her own board
+/// issues her a new pass in the same token cookie) are compared by
+/// pipelines that run at once, so one pipeline's new pass can replace the
+/// other's in her jar before either reads her identity again. Every pass
+/// version is read from the session's token history: bob's answer on each
+/// endpoint shows a pass she held, `other-identity`, a finding each.
+#[test]
+fn authz_concurrent_pipelines_that_rotate_the_owners_token_still_find_each_leak() {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let sids = lab.authz_sessions();
+    authz_declare(&lab);
+    lab.send_as("alice", "/app/passes/alice?a=1");
+    lab.send_as("alice", "/app/passes/alice?b=1");
+    let report = lab.ok(
+        "scan.start",
+        &json!({"target": "host:127.0.0.1", "checks": "authz.idor",
+                "sessions": "alice,bob", "wait": true}),
+    );
+    assert_eq!(report["plan"]["endpoints"], 2, "{report}");
+    let job = report["job"].as_u64().expect("job");
+    assert_eq!(
+        lab.cells(job),
+        ["anon denied", "anon denied", "bob same", "bob same"],
+        "{report}"
+    );
+    assert_eq!(report["findings"]["reported"], 2, "{report}");
+    assert_eq!(
+        lab.query(
+            "SELECT count(*) FROM findings WHERE json_extract(detail, '$.reason') = 'other-identity'"
+        ),
+        2,
+        "{report}"
+    );
+    let text = lab.finding_text();
+    let rows =
+        lab.text("SELECT group_concat(coalesce(reason, '') || session, ' ') FROM authz_results");
+    for shown in [&text, &report.to_string(), &rows] {
+        assert!(!shown.contains("tkt-"), "a pass value is shown");
+        for secret in &sids {
+            assert!(!shown.contains(secret.as_str()), "a credential is shown");
+        }
+    }
+    lab.stop();
+}
+
 fn assert_mixed_authz_skip(lab: &Lab, reason: &str) {
     let report = lab.ok(
         "scan.start",

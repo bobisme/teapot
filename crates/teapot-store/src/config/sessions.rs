@@ -12,7 +12,15 @@
 //! logged-out = "status:401 or res.header:location=*/login*"
 //! probe = "https://app.example.test/account"  # the page `sessions check` asks
 //! headers = ["Authorization", "X-Api-Key"]   # names only; values in project.db
+//! identity = ["alice", "alice@example.test"] # who the session is (authz)
 //! ```
+//!
+//! `identity` (bn-28z2, `sessions set NAME --identity`): the user names,
+//! e-mail addresses and ids the operator declares the session to be. They
+//! are not credentials; `authz compare` takes only them as proof that a
+//! page is the session's own data, never a value the target could set or
+//! shape (a token's claims, the login macro's literals). Commands print
+//! their number, never the values.
 //!
 //! Nothing declared here sends anything by itself: a declared header is
 //! sent only with its value from `project.db`, and only to a destination
@@ -64,6 +72,9 @@ pub struct Declared {
     /// Names of the extra headers the session sends (values in project.db).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<String>,
+    /// Who the session is: user names, e-mail addresses, ids (bn-28z2).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub identity: Vec<String>,
 }
 
 /// The checked form of [`Declared`].
@@ -77,6 +88,8 @@ pub struct Resolved {
     pub probe: Option<String>,
     /// Extra header names.
     pub headers: Vec<String>,
+    /// The declared identity values.
+    pub identity: Vec<String>,
 }
 
 impl Declared {
@@ -114,13 +127,38 @@ impl Declared {
                 });
             }
         }
+        check_identity(&self.identity)?;
         Ok(Resolved {
             login,
             logged_out,
             probe: self.probe.clone(),
             headers: self.headers.clone(),
+            identity: self.identity.clone(),
         })
     }
+}
+
+/// Checks a declared identity list: at most
+/// `teapot_core::authz::identity::MAX_VALUES` values, each usable
+/// (`teapot_core::authz::Identity::usable`). The error names a position,
+/// never a value.
+///
+/// # Errors
+///
+/// [`SessionError::TooMany`] or [`SessionError::BadIdentity`].
+pub fn check_identity(values: &[String]) -> Result<(), SessionError> {
+    if values.len() > teapot_core::authz::identity::MAX_VALUES {
+        return Err(SessionError::TooMany {
+            what: "identity values per session",
+            bound: teapot_core::authz::identity::MAX_VALUES,
+        });
+    }
+    for (i, v) in values.iter().enumerate() {
+        if !teapot_core::authz::Identity::usable(v.trim()) {
+            return Err(SessionError::BadIdentity { position: i + 1 });
+        }
+    }
+    Ok(())
 }
 
 /// Section `sessions` as written in `config.toml`.
@@ -177,6 +215,14 @@ impl Section for Sessions {
             AtStart,
             "Names of extra headers the session sends; their values are kept in project.db, never here",
         ),
+        KeyInfo::new(
+            "sessions.<name>.identity",
+            "string-list",
+            Some("[]"),
+            AtStart,
+            "Who the session is (user names, e-mail addresses, ids): the only values authz compare takes as proof of own data; set it with `sessions set NAME --identity`",
+        )
+        .change_with("sessions set"),
     ];
 
     fn check_range(&self) -> Result<(), String> {
@@ -249,7 +295,14 @@ impl Sessions {
     /// header names (no values), for writing back with
     /// `Config::set_section`.
     pub fn declare(&mut self, session: &Session) {
+        // The identity is declared only here, never held by the session:
+        // keep it.
+        let identity = self
+            .named
+            .get(session.name.as_str())
+            .map_or_else(Vec::new, |d| d.identity.clone());
         let declared = Declared {
+            identity,
             login: session.login.as_ref().map(|m| m.as_str().to_owned()),
             logged_out: session.logged_out.as_ref().map(|r| r.as_str().to_owned()),
             probe: session.probe.clone(),

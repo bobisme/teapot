@@ -66,6 +66,9 @@ pub struct NewResult {
     pub similarity: Option<f64>,
     /// Why denied, blocked or skipped: a code.
     pub reason: Option<String>,
+    /// Review cr-2htawl of bn-28z2: the identity check was partial (a
+    /// review flag beside the class and the reason, never in their place).
+    pub identity_partial: bool,
     /// The candidate flow sent.
     pub candidate_flow: Option<u64>,
     /// The reference flows sent.
@@ -97,6 +100,10 @@ pub struct ResultRow {
     pub similarity: Option<f64>,
     /// The reason code.
     pub reason: Option<String>,
+    /// The identity check was partial (schema version 12; older rows read
+    /// false, and a row an earlier build stored with the reason
+    /// `identity-partial` reads true).
+    pub identity_partial: bool,
     /// The candidate flow; `None` once deleted or never recorded.
     pub candidate_flow: Option<u64>,
     /// The reference flows (ids as written; a deleted flow keeps its id
@@ -178,9 +185,9 @@ pub fn insert(conn: &mut Connection, rows: &[NewResult]) -> Result<usize, Insert
         let length = row.length.map(|n| int("length", n)).transpose()?;
         tx.execute(
             "INSERT INTO authz_results (job, shape_key, flow, session, class, status, length, \
-             similarity, reason, candidate_flow, reference_flows, at) \
+             similarity, reason, candidate_flow, reference_flows, at, identity_partial) \
              VALUES (?1, ?2, (SELECT id FROM flows WHERE id = ?3), ?4, ?5, ?6, ?7, ?8, ?9, \
-             (SELECT id FROM flows WHERE id = ?10), ?11, ?12)",
+             (SELECT id FROM flows WHERE id = ?10), ?11, ?12, ?13)",
             params![
                 job,
                 row.shape_key,
@@ -194,6 +201,7 @@ pub fn insert(conn: &mut Connection, rows: &[NewResult]) -> Result<usize, Insert
                 candidate,
                 serde_json::to_string(&row.reference_flows)?,
                 nanos(row.at),
+                i64::from(row.identity_partial),
             ],
         )?;
     }
@@ -231,7 +239,8 @@ macro_rules! reference_sql {
 const COLUMNS: &str = concat!(
     "r.id, r.job, r.shape_key, r.flow, r.session, r.class, r.status, r.length, r.similarity, \
      r.reason, r.candidate_flow, r.reference_flows, r.at, ",
-    reference_sql!()
+    reference_sql!(),
+    ", r.identity_partial"
 );
 
 fn row(r: &Row<'_>) -> rusqlite::Result<ResultRow> {
@@ -240,17 +249,25 @@ fn row(r: &Row<'_>) -> rusqlite::Result<ResultRow> {
     let reference_flows = serde_json::from_str::<Vec<u64>>(&refs).unwrap_or_default();
     let at: i64 = r.get(12)?;
     let status: Option<i64> = r.get(6)?;
+    // Every class reads as written, under the threshold its run had: none
+    // is rebuilt from a stored similarity (review cr-uxh733 of bn-28z2).
+    let class: String = r.get(5)?;
+    let reason: Option<String> = r.get(9)?;
+    let similarity: Option<f64> = r.get(8)?;
+    let identity_partial = r.get::<_, i64>(14)? != 0
+        || reason.as_deref() == Some(teapot_core::authz::Surprise::IdentityPartial.as_str());
     Ok(ResultRow {
         id: r.get(0)?,
         job: uint(r.get(1)?),
         shape_key: r.get(2)?,
         flow: uint(r.get(3)?),
         session: r.get(4)?,
-        class: r.get(5)?,
+        class,
         status: status.and_then(|s| u16::try_from(s).ok()),
         length: uint(r.get(7)?),
-        similarity: r.get(8)?,
-        reason: r.get(9)?,
+        similarity,
+        reason,
+        identity_partial,
         candidate_flow: uint(r.get(10)?),
         reference_flows,
         at: OffsetDateTime::from_unix_timestamp_nanos(i128::from(at))
@@ -328,7 +345,8 @@ pub struct ShapeCursor<'a> {
 pub struct ShapeQuery<'a> {
     /// The sessions shown (`None`: every session). A shape is listed when
     /// one of them has a result for it; it is surprising when the latest
-    /// result of one of them is `same`.
+    /// result of one of them is `same` or `own-data`, has the reason
+    /// `other-identity`, or is flagged `identity_partial`.
     pub sessions: Option<&'a [String]>,
     /// Only shapes whose site-map host is this host or below it (`host:`
     /// without wildcards: ASCII case ignored, a label boundary).
@@ -374,12 +392,72 @@ pub struct ShapeNode {
 pub struct MatrixShape {
     /// The shape key.
     pub shape_key: String,
-    /// The latest result of one of the sessions asked for is `same`.
+    /// The latest result of one of the sessions asked for is `same`, or has
+    /// the reason `other-identity` whatever its class (bn-28z2:
+    /// `teapot_core::authz::surprise`), or is `own-data` (with its reason
+    /// `declared-identity` or without it: masking explains a cell, it never
+    /// clears one, review cr-uxh733), or had its identity check cut
+    /// whatever its class (the flag `identity_partial`, or the reason
+    /// `identity-partial` an earlier build stored: a cut identity pass
+    /// clears nothing).
     pub surprising: bool,
     /// Its site-map node; `None` when the site map has none (not folded
     /// yet, or rebuilt since).
     pub node: Option<ShapeNode>,
 }
+
+/// The page query of [`matrix_shapes`]. The sort key, as one row value:
+/// (not surprising, no node, host, template, method, shape key); the
+/// cursor's is computed the same way from its shape key's node.
+const MATRIX_SQL: &str = "WITH latest AS ( \
+           SELECT r.shape_key AS shape_key, \
+                  r.class AS class, \
+                  r.reason AS reason, \
+                  r.identity_partial AS identity_partial, \
+                  coalesce(r.session = (SELECT coalesce(CASE json_type(j3.settings, '$.reference') \
+                                  WHEN 'text' THEN json_extract(j3.settings, '$.reference') END, \
+                                  CAST(f3.session AS TEXT)) \
+                   FROM authz_results AS r3 \
+                   LEFT JOIN jobs AS j3 ON j3.id = r3.job \
+                   LEFT JOIN flows AS f3 ON f3.id = r3.flow \
+                   WHERE r3.shape_key = r.shape_key \
+                   ORDER BY r3.at DESC, r3.id DESC LIMIT 1), 0) AS superseded \
+           FROM authz_results AS r \
+           WHERE r.id = (SELECT r2.id FROM authz_results AS r2 \
+                         WHERE r2.shape_key = r.shape_key AND r2.session = r.session \
+                         ORDER BY r2.at DESC, r2.id DESC LIMIT 1) \
+             AND (?1 IS NULL OR r.session IN (SELECT value FROM json_each(?1))) \
+             AND NOT EXISTS (SELECT 1 FROM flows AS fr \
+                             WHERE fr.id = r.flow AND fr.error LIKE ?10) \
+         ), shapes AS ( \
+           SELECT shape_key, \
+                  max((class IN ('same', 'own-data') OR identity_partial = 1 \
+                       OR coalesce(reason IN (?11, ?12), 0)) \
+                      AND NOT superseded) \
+                  AS surprising \
+           FROM latest GROUP BY shape_key \
+         ), keyed AS ( \
+           SELECT s.shape_key AS shape_key, s.surprising AS surprising, \
+                  1 - s.surprising AS k0, n.id IS NULL AS k1, \
+                  coalesce(n.host, '') AS k2, coalesce(n.template, '') AS k3, \
+                  coalesce(n.method, '') AS k4, \
+                  n.scheme, n.host, n.port, n.method, n.template, n.operation, n.sessions \
+           FROM shapes AS s LEFT JOIN sitemap_nodes AS n ON n.shape_key = s.shape_key \
+         ) \
+         SELECT shape_key, surprising, scheme, host, port, method, template, operation, sessions \
+         FROM keyed \
+         WHERE (?2 IS NULL OR lower(host) = ?2 \
+                OR (length(host) > length(?2) \
+                    AND lower(substr(host, length(host) - length(?2))) = '.' || ?2)) \
+           AND (?3 IS NULL OR template = ?3 OR substr(template, 1, length(?3) + 1) = ?3 || '/') \
+           AND (?4 IS NULL OR method = ?4) \
+           AND (?5 IS NULL OR shape_key = ?5) \
+           AND (?6 = 0 OR surprising = 1) \
+           AND (?7 IS NULL OR (k0, k1, k2, k3, k4, shape_key) > \
+                (SELECT 1 - ?7, n.id IS NULL, coalesce(n.host, ''), coalesce(n.template, ''), \
+                        coalesce(n.method, ''), ?8 \
+                 FROM (SELECT 1) LEFT JOIN sitemap_nodes AS n ON n.shape_key = ?8)) \
+         ORDER BY k0, k1, k2, k3, k4, shape_key LIMIT ?9";
 
 /// The shapes that have results, one page, surprising first.
 ///
@@ -410,52 +488,7 @@ pub fn matrix_shapes(
         .after
         .map(|c| (i64::from(c.surprising), c.shape_key))
         .unzip();
-    // The sort key, as one row value: (not surprising, no node, host,
-    // template, method, shape key). The cursor's is computed the same way
-    // from its shape key's node.
-    let sql = "WITH latest AS ( \
-           SELECT r.shape_key AS shape_key, r.class AS class, \
-                  coalesce(r.session = (SELECT coalesce(CASE json_type(j3.settings, '$.reference') \
-                                  WHEN 'text' THEN json_extract(j3.settings, '$.reference') END, \
-                                  CAST(f3.session AS TEXT)) \
-                   FROM authz_results AS r3 \
-                   LEFT JOIN jobs AS j3 ON j3.id = r3.job \
-                   LEFT JOIN flows AS f3 ON f3.id = r3.flow \
-                   WHERE r3.shape_key = r.shape_key \
-                   ORDER BY r3.at DESC, r3.id DESC LIMIT 1), 0) AS superseded \
-           FROM authz_results AS r \
-           WHERE r.id = (SELECT r2.id FROM authz_results AS r2 \
-                         WHERE r2.shape_key = r.shape_key AND r2.session = r.session \
-                         ORDER BY r2.at DESC, r2.id DESC LIMIT 1) \
-             AND (?1 IS NULL OR r.session IN (SELECT value FROM json_each(?1))) \
-             AND NOT EXISTS (SELECT 1 FROM flows AS fr \
-                             WHERE fr.id = r.flow AND fr.error LIKE ?10) \
-         ), shapes AS ( \
-           SELECT shape_key, max(class = 'same' AND NOT superseded) AS surprising \
-           FROM latest GROUP BY shape_key \
-         ), keyed AS ( \
-           SELECT s.shape_key AS shape_key, s.surprising AS surprising, \
-                  1 - s.surprising AS k0, n.id IS NULL AS k1, \
-                  coalesce(n.host, '') AS k2, coalesce(n.template, '') AS k3, \
-                  coalesce(n.method, '') AS k4, \
-                  n.scheme, n.host, n.port, n.method, n.template, n.operation, n.sessions \
-           FROM shapes AS s LEFT JOIN sitemap_nodes AS n ON n.shape_key = s.shape_key \
-         ) \
-         SELECT shape_key, surprising, scheme, host, port, method, template, operation, sessions \
-         FROM keyed \
-         WHERE (?2 IS NULL OR lower(host) = ?2 \
-                OR (length(host) > length(?2) \
-                    AND lower(substr(host, length(host) - length(?2))) = '.' || ?2)) \
-           AND (?3 IS NULL OR template = ?3 OR substr(template, 1, length(?3) + 1) = ?3 || '/') \
-           AND (?4 IS NULL OR method = ?4) \
-           AND (?5 IS NULL OR shape_key = ?5) \
-           AND (?6 = 0 OR surprising = 1) \
-           AND (?7 IS NULL OR (k0, k1, k2, k3, k4, shape_key) > \
-                (SELECT 1 - ?7, n.id IS NULL, coalesce(n.host, ''), coalesce(n.template, ''), \
-                        coalesce(n.method, ''), ?8 \
-                 FROM (SELECT 1) LEFT JOIN sitemap_nodes AS n ON n.shape_key = ?8)) \
-         ORDER BY k0, k1, k2, k3, k4, shape_key LIMIT ?9";
-    let mut stmt = conn.prepare_cached(sql)?;
+    let mut stmt = conn.prepare_cached(MATRIX_SQL)?;
     let rows = stmt.query_map(
         params![
             sessions,
@@ -467,7 +500,9 @@ pub fn matrix_shapes(
             after_flag,
             after_key,
             i64::try_from(limit).unwrap_or(i64::MAX),
-            format!("{}%", teapot_core::filter::fields::REFUSED_PREFIX)
+            format!("{}%", teapot_core::filter::fields::REFUSED_PREFIX),
+            teapot_core::authz::Surprise::OtherIdentity.as_str(),
+            teapot_core::authz::Surprise::IdentityPartial.as_str(),
         ],
         |r| {
             let host: Option<String> = r.get(3)?;
@@ -647,6 +682,7 @@ mod tests {
             length: Some(12),
             similarity: Some(1.0),
             reason: None,
+            identity_partial: false,
             candidate_flow: Some(2),
             reference_flows: vec![3, 4],
             at: datetime!(2030-01-01 00:00:00 UTC) + time::Duration::minutes(i64::from(minute)),
@@ -815,6 +851,115 @@ mod tests {
             vec!["anon".to_owned(), "bob".to_owned()]
         );
         assert!(any_result(&conn).expect("any"));
+    }
+
+    /// bn-28z2 (review cr-uxh733): a `different` with the reason
+    /// `other-identity` is surprising: in the surprising part of the order,
+    /// kept by `--surprising`, and paged with the same cursor. So is a
+    /// `denied` whose identity check was partial (review cr-2htawl: the flag
+    /// beside its own reason; a cut identity pass clears nothing).
+    #[test]
+    fn another_sessions_identity_is_surprising_whatever_the_class() {
+        let mut conn = matrix_conn();
+        let mut leak = result("s1-c", "carol", "different", 4);
+        leak.reason = Some("other-identity".to_owned());
+        let mut partial = result("s1-0", "carol", "denied", 4);
+        partial.reason = Some("forbidden".to_owned());
+        partial.identity_partial = true;
+        insert(&mut conn, &[leak, partial]).expect("insert");
+        let all = matrix_shapes(&conn, &ShapeQuery::default()).expect("all");
+        assert_eq!(
+            keys(&all),
+            vec![
+                ("s1-b", true),
+                ("s1-a", true),
+                ("s1-c", true),
+                ("s1-0", true),
+                ("s1-z", true),
+            ]
+        );
+        let flagged = matrix_shapes(
+            &conn,
+            &ShapeQuery {
+                surprising_only: true,
+                ..ShapeQuery::default()
+            },
+        )
+        .expect("surprising");
+        assert_eq!(keys(&flagged), keys(&all));
+        let after = matrix_shapes(
+            &conn,
+            &ShapeQuery {
+                surprising_only: true,
+                after: Some(ShapeCursor {
+                    surprising: true,
+                    shape_key: "s1-c",
+                }),
+                ..ShapeQuery::default()
+            },
+        )
+        .expect("page");
+        assert_eq!(keys(&after), vec![("s1-0", true), ("s1-z", true)]);
+    }
+
+    /// Review cr-uxh733 of bn-28z2: masking explains a cell, it never
+    /// clears one. Every `own-data` row, from an older run (no reason) or
+    /// with `declared-identity`, is surprising in the matrix flag (SQL) and
+    /// reads `own-data` as written (Rust). No class is rebuilt from a
+    /// similarity: `same` at 0.92 (written under a 0.90 threshold) stays
+    /// `same`, `different` at 0.97 stays `different`.
+    #[test]
+    fn every_own_data_row_is_surprising_and_no_class_is_rebuilt_from_a_score() {
+        let mut conn = matrix_conn();
+        let row = |shape: &str, class: &str, similarity: f64, reason: Option<&str>| {
+            let mut r = result(shape, "carol", class, 4);
+            r.similarity = Some(similarity);
+            r.reason = reason.map(str::to_owned);
+            r
+        };
+        insert(
+            &mut conn,
+            &[
+                row("s9-legacy", "own-data", 0.92, None),
+                row(
+                    "s9-declared",
+                    "own-data",
+                    0.99,
+                    Some(teapot_core::authz::OWN_DATA_PROOF),
+                ),
+                row("s9-same", "same", 0.92, None),
+                row("s9-different", "different", 0.97, None),
+            ],
+        )
+        .expect("insert");
+        let flagged = matrix_shapes(
+            &conn,
+            &ShapeQuery {
+                surprising_only: true,
+                ..ShapeQuery::default()
+            },
+        )
+        .expect("surprising");
+        let flagged = keys(&flagged);
+        for key in ["s9-legacy", "s9-declared", "s9-same"] {
+            assert!(flagged.contains(&(key, true)), "{key}: {flagged:?}");
+        }
+        assert!(
+            !flagged.iter().any(|(k, _)| *k == "s9-different"),
+            "{flagged:?}"
+        );
+        let rows = by_job(&conn, 7, 0).expect("rows");
+        let read = |key: &str| {
+            rows.iter()
+                .rev()
+                .find(|r| r.shape_key == key && r.session == "carol")
+                .map(|r| (r.class.clone(), r.reason.clone()))
+                .expect("a row")
+        };
+        assert_eq!(read("s9-legacy"), ("own-data".to_owned(), None));
+        assert_eq!(read("s9-declared").0, "own-data");
+        assert_eq!(read("s9-same"), ("same".to_owned(), None));
+        assert_eq!(read("s9-different"), ("different".to_owned(), None));
     }
 
     #[test]

@@ -55,7 +55,7 @@ fn has_index(conn: &Connection, index: &str) -> bool {
 
 #[test]
 fn version_eleven_is_the_append_only_run_group_migration() {
-    assert_eq!(LATEST, 11);
+    const { assert!(LATEST >= 11) };
     assert_eq!(MIGRATIONS[10].version, 11);
     assert_eq!(
         MIGRATIONS[10].sql,
@@ -70,13 +70,16 @@ fn a_populated_v10_database_upgrades_and_keeps_its_rows() {
         schema::check(&conn),
         Err(SchemaError::NeedsMigration {
             found: 10,
-            latest: 11
+            latest: LATEST
         })
     ));
 
     assert_eq!(
         schema::migrate(&mut conn).expect("v11"),
-        Migrated { from: 10, to: 11 }
+        Migrated {
+            from: 10,
+            to: LATEST
+        }
     );
     schema::check(&conn).expect("upgraded schema matches fresh latest");
     let send: (String, String, Option<String>) = conn
@@ -117,7 +120,10 @@ fn a_populated_v10_database_upgrades_and_keeps_its_rows() {
 
     assert_eq!(
         schema::migrate(&mut conn).expect("idempotent"),
-        Migrated { from: 11, to: 11 }
+        Migrated {
+            from: LATEST,
+            to: LATEST
+        }
     );
 }
 
@@ -142,7 +148,10 @@ fn a_failed_v11_rolls_back_whole_and_can_be_retried() {
         .expect("clear fault");
     assert_eq!(
         schema::migrate(&mut conn).expect("retry"),
-        Migrated { from: 10, to: 11 }
+        Migrated {
+            from: 10,
+            to: LATEST
+        }
     );
     schema::check(&conn).expect("retried schema");
 }

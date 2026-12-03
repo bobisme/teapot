@@ -28,6 +28,9 @@
 //! rebuilt URL index, preserving the body index.
 //! Version 11 is `sql/v11_run_groups.sql` (bn-u4h5): caller run grouping on
 //! referenced sends and jobs.
+//! Version 12 is `sql/v12_authz_identity_partial.sql` (bn-28z2, review
+//! cr-2htawl): the `authz_results.identity_partial` review flag (0 for the
+//! rows already stored).
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -121,6 +124,11 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 11,
         sql: &[include_str!("../sql/v11_run_groups.sql")],
+    },
+    // bn-28z2 (review cr-2htawl): authz_results.identity_partial.
+    Migration {
+        version: 12,
+        sql: &[include_str!("../sql/v12_authz_identity_partial.sql")],
     },
 ];
 

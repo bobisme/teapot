@@ -691,6 +691,12 @@ pub struct SessionsSetArgs {
     /// The logged-out rule, or `none` to clear it.
     #[serde(default)]
     pub logged_out: Option<String>,
+    /// Who the session is, comma-separated: user names, e-mail addresses,
+    /// ids (`none` clears it). `authz compare` takes only these as proof
+    /// that a page is the session's own data (not the login macro's
+    /// literals). Never printed back.
+    #[serde(default)]
+    pub identity: Option<String>,
     /// Check and show the change without storing it.
     #[serde(default)]
     pub dry_run: bool,
@@ -705,16 +711,19 @@ impl Command for SessionsSet {
     type Output = SessionWritten;
     const SPEC: CommandSpec = CommandSpec::new(
         "sessions.set",
-        "Change a session's origins, login or rule",
+        "Change a session's origins, login, rule or declared identity",
         "session",
     )
     .about(
         "Changes where a session's headers and secrets may go (--origin replaces \
                  the list, --add-origin and --remove-origin edit it), the macro that logs \
                  it in (--login MACRO, or `--login none`) and its logged-out rule \
-                 (--logged-out FILTER, or `none`). It never touches cookies, header values \
-                 or secrets. Taking away every origin of a session that has a header or \
-                 secret is refused, because those values could then never be sent.",
+                 (--logged-out FILTER, or `none`) and who the session is (--identity \
+                 NAME,EMAIL,ID, or `none`: the only values `authz compare` takes as proof \
+                 that a page is the session's own data; never printed back). It never \
+                 touches cookies, header values or secrets. Taking away every origin of a \
+                 session that has a header or secret is refused, because those values \
+                 could then never be sent.",
     )
     .mutating()
     .offline()
@@ -731,6 +740,9 @@ impl Command for SessionsSet {
             .value_name("ORIGIN"),
         ArgHint::flag("login").value_name("MACRO|none"),
         ArgHint::flag("logged_out").value_name("FILTER|none"),
+        ArgHint::flag("identity")
+            .redact(Redaction::Body)
+            .value_name("VALUES|none"),
     ])
     .examples(&[
         Example::new(
@@ -740,6 +752,10 @@ impl Command for SessionsSet {
         Example::new(
             "Stop using a login macro",
             "teapot sessions set alice --login none",
+        ),
+        Example::new(
+            "Declare who the session is (for authz compare's own-data)",
+            "teapot sessions set alice --identity alice,alice@example.test",
         ),
     ])
     .workflow(&[

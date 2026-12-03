@@ -104,6 +104,8 @@ use crate::stop::WorkKind;
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
 
+pub mod identity;
+
 /// The longest a path is shown (characters).
 const PATH_SHOWN: usize = 200;
 
@@ -444,6 +446,10 @@ pub struct CompareEnv<'a, R, D: Dial> {
     pub matcher: Arc<Matcher>,
     /// `[authz] same-similarity`.
     pub same_similarity: f64,
+    /// bn-28z2: each session's own identity values ([`identity::derive`]),
+    /// kept in step with each session (review cr-2htawl: a send that
+    /// learns a cookie or logs in again changes it); empty masks nothing.
+    pub identities: Arc<identity::Live>,
 }
 
 /// One answer, as far as the comparison needs it.
@@ -455,6 +461,10 @@ struct Answer {
     headers: Headers,
     /// The decoded body, at most [`MAX_COMPARE_BODY`] bytes.
     body: Vec<u8>,
+    /// `body` is the whole answer: captured whole and decoded whole within
+    /// [`MAX_COMPARE_BODY`] (lead review of bn-28z2: the identity pass
+    /// decides no class on a part).
+    complete: bool,
     blocked: Option<Blocked>,
     /// The candidate session's logged-out rule, when the engine judged the
     /// answer logged out.
@@ -551,6 +561,11 @@ pub struct Cell {
     pub similarity: Option<f64>,
     /// The references' variation was masked.
     pub masked: bool,
+    /// Review cr-2htawl of bn-28z2: the identity check was partial (a cap,
+    /// a cut answer, a session identity cut while it was made). A review
+    /// flag beside the class and the reason: it only ever adds a review
+    /// signal, never removes a finding or a control.
+    pub identity_partial: bool,
     /// The candidate flow.
     pub candidate: Option<FlowId>,
 }
@@ -569,6 +584,7 @@ impl Cell {
             length: None,
             similarity: None,
             masked: false,
+            identity_partial: false,
             candidate: None,
         }
     }
@@ -590,14 +606,23 @@ pub struct FlowOutcome {
     pub confirmed: bool,
 }
 
-fn decoded(headers: &Headers, wire: &[u8]) -> Vec<u8> {
+/// The decoded body, at most [`MAX_COMPARE_BODY`] bytes, and whether it is
+/// the whole decoded body (a coding that did not decode is never whole).
+fn decoded(headers: &Headers, wire: &[u8]) -> (Vec<u8>, bool) {
     let limits = DecodeLimits {
         max_output: MAX_COMPARE_BODY,
         ..DecodeLimits::default()
     };
     match decode_body(headers, wire, &limits) {
-        Ok(d) if !d.codings.is_empty() => d.data,
-        _ => wire.get(..MAX_COMPARE_BODY).unwrap_or(wire).to_vec(),
+        Ok(d) if !d.codings.is_empty() => {
+            let whole = d.is_complete();
+            (d.data, whole)
+        }
+        Ok(_) => (
+            wire.get(..MAX_COMPARE_BODY).unwrap_or(wire).to_vec(),
+            wire.len() <= MAX_COMPARE_BODY,
+        ),
+        Err(_) => (wire.get(..MAX_COMPARE_BODY).unwrap_or(wire).to_vec(), false),
     }
 }
 
@@ -662,7 +687,13 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     let options = SendOptions::default().in_job(job.clone());
     let request = SessionRequest::new(send, Some(session.clone())).with_options(options);
     // Boxed: a send's future is large (clippy large_futures).
-    let answered = match Box::pin(env.sender.send(cx, request)).await {
+    let result = Box::pin(env.sender.send(cx, request)).await;
+    // Review cr-2htawl of bn-28z2: the send (its answer, a login in it) may
+    // have changed the session; what its new tokens name is known from now.
+    if let SessionRef::Named(name) = session {
+        env.identities.refresh(env.sender.sessions(), name.as_str());
+    }
+    let answered = match result {
         Ok(answered) => answered,
         Err(error) => {
             let e = CommandError::from(&error);
@@ -706,15 +737,20 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     let answer = hop.answer.as_deref();
     let response = answer.and_then(|a| a.response.as_ref());
     let headers = response.map_or_else(Headers::default, |r| r.headers.clone());
-    let body = answer
+    // Fail closed: whole only when the capture says so and the decoding
+    // ended within its cap.
+    let captured =
+        answer.is_some_and(|a| a.response_complete == teapot_core::flow::Completeness::Complete);
+    let (body, decoded_whole) = answer
         .and_then(|a| a.response_body.as_deref())
-        .map_or_else(Vec::new, |wire| decoded(&headers, wire));
+        .map_or_else(|| (Vec::new(), true), |wire| decoded(&headers, wire));
     Sent::Answer(Box::new(Answer {
         flow: hop.flow,
         status: hop.status,
         length: hop.length,
         headers,
         body,
+        complete: captured && decoded_whole,
         blocked,
         logged_out,
     }))
@@ -761,15 +797,20 @@ const fn reply(a: &Answer) -> Reply<'_> {
     }
 }
 
+/// How [`judged`] judges: the challenge signatures, the threshold, and the
+/// identities of the reference session and of every candidate.
+#[derive(Clone, Copy)]
+struct Judge<'a> {
+    matcher: &'a Matcher,
+    same_similarity: f64,
+    identities: &'a identity::Identities,
+    /// The reference session's name.
+    reference: &'a str,
+}
+
 /// The classification of one answered candidate against the reference
 /// answers `refs` (at least two: the caller checked).
-fn judged(
-    session: String,
-    refs: &[Answer],
-    candidate: &Answer,
-    env_matcher: &Matcher,
-    same_similarity: f64,
-) -> Cell {
+fn judged(session: String, refs: &[Answer], candidate: &Answer, judge: Judge<'_>) -> Cell {
     let (Some(reference), Some(second)) = (refs.first(), refs.get(1)) else {
         return Cell::skipped(session, reasons::REFERENCE_NOT_OK);
     };
@@ -782,43 +823,86 @@ fn judged(
         length: candidate.length,
         similarity: None,
         masked: false,
+        identity_partial: false,
         candidate: candidate.flow,
     };
-    // The pipeline's verdict decides a challenge (bn-175c).
+    // bn-28z2: both sessions' own identity values are masked first (`anon`
+    // has none).
+    let none = teapot_core::authz::Identity::default();
+    let own = |name: &str| judge.identities.get(name).unwrap_or(&none);
+    let identities = teapot_core::authz::Identities {
+        reference: own(judge.reference),
+        candidate: own(&cell.session),
+    };
+    let ctx = Context {
+        logged_out: candidate.logged_out.as_deref(),
+        egress_blocked: false,
+        challenge: Some(judge.matcher),
+        second_reference: Some(reply(second)),
+        more_references: &more,
+        same_similarity: judge.same_similarity,
+        identities: Some(identities),
+        incomplete: !(candidate.complete && refs.iter().all(|r| r.complete)),
+        ..Context::default()
+    };
+    // The pipeline's verdict decides a challenge (bn-175c). Review
+    // cr-uxh733: the identity pass still runs; the class stays `blocked`.
     if let Some(blocked) = &candidate.blocked {
-        cell.reason = Some(blocked.reason().to_owned());
+        let pass = teapot_core::authz::identity_pass(reply(reference), reply(candidate), &ctx);
+        cell.reason = stored_reason(pass, Some(blocked.reason()));
+        cell.identity_partial = pass.partial;
         return cell;
     }
-    let verdict = classify(
-        reply(reference),
-        reply(candidate),
-        &Context {
-            logged_out: candidate.logged_out.as_deref(),
-            egress_blocked: false,
-            challenge: Some(env_matcher),
-            second_reference: Some(reply(second)),
-            more_references: &more,
-            same_similarity,
-            ..Context::default()
-        },
-    );
+    let verdict = classify(reply(reference), reply(candidate), &ctx);
     cell.masked = verdict.masked;
-    match verdict.class {
-        Class::Same => cell.class = "same",
+    let pass = verdict.identity();
+    let undeclared = verdict.identity_undeclared;
+    let own = match verdict.class {
+        Class::Same => {
+            cell.class = "same";
+            None
+        }
         Class::Different { similarity } => {
             cell.class = "different";
             cell.similarity = Some(similarity.clamp(0.0, 1.0));
+            None
         }
+        Class::OwnData { similarity } => {
+            cell.class = "own-data";
+            cell.similarity = Some(similarity.clamp(0.0, 1.0));
+            // The stored row's provenance (review cr-uxh733).
+            Some(reasons::DECLARED_IDENTITY)
+        }
+        // Review cr-uxh733: the class keeps the denial or the block
+        // visible; the identity pass's word, when it has one, is the
+        // reason.
         Class::Denied { why } => {
             cell.class = "denied";
-            cell.reason = Some(why.reason.as_str().to_owned());
+            Some(why.reason.as_str())
         }
         Class::Blocked { why } => {
             cell.class = "blocked";
-            cell.reason = Some(why.reason.as_str().to_owned());
+            Some(why.reason.as_str())
         }
-    }
+    };
+    let own = own.or_else(|| undeclared.then_some(reasons::IDENTITY_UNDECLARED));
+    cell.reason = stored_reason(pass, own);
+    cell.identity_partial = pass.partial;
     cell
+}
+
+/// The reason a judged cell is stored with, for every path that ran the
+/// identity pass (review cr-uxh733 of bn-28z2: no path keeps one half of
+/// the pass and drops the other): `other-identity` when the pass found
+/// one session's identity in the other's answer; else the path's own
+/// reason. A cut pass never replaces it (review cr-2htawl): it is
+/// [`Cell::identity_partial`], a review flag beside the reason.
+fn stored_reason(pass: teapot_core::authz::IdentityPass, own: Option<&str>) -> Option<String> {
+    if pass.other {
+        Some(reasons::OTHER_IDENTITY.to_owned())
+    } else {
+        own.map(str::to_owned)
+    }
 }
 
 /// Whether a `different` candidate is one more reference sample may
@@ -866,13 +950,12 @@ fn judge_all(
     out: &mut FlowOutcome,
     answered: &[(usize, Answer)],
     refs: &[Answer],
-    env_matcher: &Matcher,
-    same_similarity: f64,
+    judge: Judge<'_>,
 ) {
     for (at, answer) in answered {
         if let Some(cell) = out.cells.get_mut(*at) {
             let session = std::mem::take(&mut cell.session);
-            *cell = judged(session, refs, answer, env_matcher, same_similarity);
+            *cell = judged(session, refs, answer, judge);
         }
     }
 }
@@ -1008,13 +1091,22 @@ pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
         };
         out.cells.push(cell);
     }
-    judge_all(
-        &mut out,
-        &answered,
-        &answers,
-        &env.matcher,
-        env.same_similarity,
-    );
+    // Review cr-2htawl of bn-28z2: each session's identity as it is now.
+    let names: Vec<&str> = std::iter::once(reference.as_str())
+        .chain(
+            answered
+                .iter()
+                .filter_map(|(at, _)| out.cells.get(*at).map(|c| c.session.as_str())),
+        )
+        .collect();
+    let identities = env.identities.current(env.sender.sessions(), names);
+    let judge = Judge {
+        matcher: &env.matcher,
+        same_similarity: env.same_similarity,
+        identities: &identities,
+        reference: reference.as_str(),
+    };
+    judge_all(&mut out, &answered, &answers, judge);
     let doubtful = answered.iter().any(|(at, a)| {
         out.cells.get(*at).is_some_and(|c| c.class == "different")
             && small_difference(&answers, a, &env.matcher)
@@ -1038,12 +1130,22 @@ pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
                 if a.blocked.is_none() && is_success(a.status) {
                     answers.push(*a);
                     out.confirmed = true;
+                    // The confirming send may have changed the reference.
+                    let names: Vec<&str> =
+                        std::iter::once(reference.as_str())
+                            .chain(answered.iter().filter_map(|(at, _)| {
+                                out.cells.get(*at).map(|c| c.session.as_str())
+                            }))
+                            .collect();
+                    let identities = env.identities.current(env.sender.sessions(), names);
                     judge_all(
                         &mut out,
                         &answered,
                         &answers,
-                        &env.matcher,
-                        env.same_similarity,
+                        Judge {
+                            identities: &identities,
+                            ..judge
+                        },
                     );
                 }
             }
@@ -1056,11 +1158,13 @@ pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
     out
 }
 
-/// The mark on each cell of one flow: `public`, `seen-only-as` or `check`.
+/// The mark on each cell of one flow: `other-identity`, `public`,
+/// `seen-only-as` or `check`.
 ///
 /// A `same` of a session other than the reference is marked (module docs
 /// of `teapot_api::commands::authz_compare`); when anonymous got the same
-/// answer too, every such cell is `public`.
+/// answer too, every such cell is `public`. A cell with the reason
+/// `other-identity` is marked so whatever its class (bn-28z2).
 ///
 /// bn-10kq: the rule is `teapot_core::authz::surprise`, which `authz
 /// matrix` applies for its `surprising` flag, so the two never disagree on
@@ -1085,6 +1189,8 @@ pub fn notes(
                 reference: reference.map(SessionRef::as_str),
                 anon_same,
                 seen_in,
+                other_identity: c.reason.as_deref() == Some(reasons::OTHER_IDENTITY),
+                identity_partial: c.identity_partial,
             })
         })
         .collect()
@@ -1187,6 +1293,7 @@ pub(crate) fn rows_of(
             length: c.length,
             similarity: c.similarity,
             reason: c.reason.clone(),
+            identity_partial: c.identity_partial,
             candidate_flow: c.candidate.map(|f| f.0),
             reference_flows: flow.references.iter().map(|f| f.0).collect(),
             at,
@@ -1251,6 +1358,54 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
     out
 }
 
+/// One judged cell from answers given as (status, content type, body):
+/// the owner `alice`'s references and `bob`'s candidate, with `identities`
+/// (for the scan's tests, review cr-2htawl of bn-28z2).
+#[cfg(test)]
+pub(crate) fn judged_for_test(
+    references: &[(u16, &str, &[u8])],
+    candidate: (u16, &str, &[u8]),
+    identities: &identity::Identities,
+) -> Cell {
+    judged_as_for_test("bob", references, candidate, identities)
+}
+
+/// [`judged_for_test`] with the candidate session `session`.
+#[cfg(test)]
+pub(crate) fn judged_as_for_test(
+    session: &str,
+    references: &[(u16, &str, &[u8])],
+    candidate: (u16, &str, &[u8]),
+    identities: &identity::Identities,
+) -> Cell {
+    let answer = |(status, kind, body): (u16, &str, &[u8])| {
+        let mut headers = Headers::default();
+        headers.push("content-type", kind);
+        Answer {
+            flow: None,
+            status: Some(status),
+            length: Some(body.len() as u64),
+            headers,
+            body: body.to_vec(),
+            complete: true,
+            blocked: None,
+            logged_out: None,
+        }
+    };
+    let refs: Vec<Answer> = references.iter().copied().map(answer).collect();
+    judged(
+        session.to_owned(),
+        &refs,
+        &answer(candidate),
+        Judge {
+            matcher: Matcher::bundled(),
+            same_similarity: teapot_core::authz::DEFAULT_SAME_SIMILARITY,
+            identities,
+            reference: "alice",
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1264,6 +1419,7 @@ mod tests {
             length: Some(10),
             similarity: None,
             masked: true,
+            identity_partial: false,
             candidate: None,
         }
     }
@@ -1289,6 +1445,11 @@ mod tests {
             Some(&seen),
         );
         assert!(public.iter().all(|n| *n == Some(Surprise::Public)));
+        // bn-28z2: another session's identity in a `different` answer.
+        let mut leak = cell("admin", "different");
+        leak.reason = Some(reasons::OTHER_IDENTITY.to_owned());
+        let marked = notes(Some(&bob), &[leak], None);
+        assert_eq!(marked, vec![Some(Surprise::OtherIdentity)]);
     }
 
     #[test]
@@ -1329,6 +1490,7 @@ mod tests {
             length: Some(body.len() as u64),
             headers,
             body,
+            complete: true,
             blocked: None,
             logged_out: None,
         }
@@ -1359,22 +1521,153 @@ mod tests {
         // The judge with the confirming answer: same for alice, not for bob.
         let mut four = refs;
         four.push(record_answer("alice", 4, 200));
+        let none = identity::Identities::default();
+        let judge = Judge {
+            matcher,
+            same_similarity: 0.95,
+            identities: &none,
+            reference: "alice",
+        };
         let same = judged(
             "bob".to_owned(),
             &four,
             &record_answer("alice", 3, 200),
-            matcher,
-            0.95,
+            judge,
         );
         assert_eq!(same.class, "same");
         let other = judged(
             "bob".to_owned(),
             &four,
             &record_answer("bob", 3, 200),
-            matcher,
-            0.95,
+            judge,
         );
         assert_eq!(other.class, "different");
+    }
+
+    /// A JSON answer with `body`, for the identity tests.
+    fn json_answer(status: u16, body: Vec<u8>, complete: bool, blocked: Option<Blocked>) -> Answer {
+        let mut headers = Headers::default();
+        headers.push("content-type", "application/json");
+        Answer {
+            flow: None,
+            status: Some(status),
+            length: Some(body.len() as u64),
+            headers,
+            body,
+            complete,
+            blocked,
+            logged_out: None,
+        }
+    }
+
+    /// Review cr-uxh733 of bn-28z2: every judged path stores the whole
+    /// identity pass. A challenge the pipeline judged, and a 403, whose
+    /// body fills the match cap with bob's longer value before alice's are
+    /// flagged `identity_partial` (the cap hid the leak) beside their own
+    /// reason, as is a denial whose capture was cut; a leak in the part read
+    /// is `other-identity`. The class stays, and each is surprising.
+    #[test]
+    fn a_cut_identity_pass_is_stored_on_a_challenge_and_a_denial() {
+        use teapot_core::authz::{Identity, Surprise};
+        let answer = json_answer;
+        let reference = br#"{"email":"alice@shop.test","orders":[1001,1002]}"#.to_vec();
+        let refs: Vec<Answer> = (0..2)
+            .map(|_| answer(200, reference.clone(), true, None))
+            .collect();
+        let ids: identity::Identities = Arc::new(BTreeMap::from([
+            (
+                "alice".to_owned(),
+                Identity::of(["alice@shop.test"], Vec::<&str>::new()),
+            ),
+            (
+                "bob".to_owned(),
+                Identity::of(["bobby.tables@shop.test"], Vec::<&str>::new()),
+            ),
+        ]));
+        let judge = Judge {
+            matcher: Matcher::bundled(),
+            same_similarity: 0.95,
+            identities: &ids,
+            reference: "alice",
+        };
+        let challenge = || {
+            Some(Blocked::Challenge {
+                vendor: "cloudflare".to_owned(),
+                signature: "test".to_owned(),
+            })
+        };
+        let mut capped = String::from(r#"{"error":"forbidden","seen":""#);
+        capped.push_str(&"bobby.tables@shop.test ".repeat(teapot_core::authz::identity::MAX_HITS));
+        capped.push_str(r#"","owner":"alice@shop.test"}"#);
+        let capped = capped.into_bytes();
+        let leaky = br#"{"error":"forbidden","owner":"alice@shop.test"}"#.to_vec();
+        let plain = br#"{"error":"forbidden"}"#.to_vec();
+        let owner = SessionRef::parse("alice").expect("name");
+        // Review cr-2htawl (round 20): a cut pass keeps the path's own
+        // reason and sets the flag beside it.
+        for (what, candidate, class, reason, partial) in [
+            (
+                "capped challenge",
+                answer(403, capped.clone(), true, challenge()),
+                "blocked",
+                "challenge",
+                true,
+            ),
+            (
+                "capped 403",
+                answer(403, capped, true, None),
+                "denied",
+                "forbidden",
+                true,
+            ),
+            (
+                "cut 403",
+                answer(403, plain.clone(), false, None),
+                "denied",
+                "forbidden",
+                true,
+            ),
+            (
+                "cut 403 with a leak read",
+                answer(403, leaky.clone(), false, None),
+                "denied",
+                reasons::OTHER_IDENTITY,
+                true,
+            ),
+            (
+                "leaky challenge",
+                answer(403, leaky, true, challenge()),
+                "blocked",
+                reasons::OTHER_IDENTITY,
+                false,
+            ),
+        ] {
+            let cell = judged("bob".to_owned(), &refs, &candidate, judge);
+            assert_eq!(cell.class, class, "{what}");
+            assert_eq!(cell.reason.as_deref(), Some(reason), "{what}");
+            assert_eq!(cell.identity_partial, partial, "{what}");
+            let flagged = notes(Some(&owner), std::slice::from_ref(&cell), None);
+            let expected = if reason == reasons::OTHER_IDENTITY {
+                Surprise::OtherIdentity
+            } else {
+                Surprise::IdentityPartial
+            };
+            assert_eq!(flagged, vec![Some(expected)], "{what}");
+        }
+        // The controls: a whole challenge and a whole 403 with no identity
+        // keep their own reasons and are not surprising.
+        for (candidate, class, reason) in [
+            (
+                answer(403, plain.clone(), true, challenge()),
+                "blocked",
+                "challenge",
+            ),
+            (answer(403, plain, true, None), "denied", "forbidden"),
+        ] {
+            let cell = judged("bob".to_owned(), &refs, &candidate, judge);
+            assert_eq!((cell.class, cell.reason.as_deref()), (class, Some(reason)));
+            assert_eq!(notes(Some(&owner), &[cell], None), vec![None]);
+        }
     }
 
     #[test]

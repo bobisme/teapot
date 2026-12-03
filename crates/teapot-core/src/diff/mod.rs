@@ -123,6 +123,17 @@ impl Budget {
         self.steps = self.steps.saturating_add(1);
         self.steps <= self.max
     }
+
+    /// Count `n` steps when the budget covers them all; false, and nothing
+    /// counted, when it does not (the caller then does not do the work).
+    pub const fn spend(&mut self, n: u64) -> bool {
+        let after = self.steps.saturating_add(n);
+        if after > self.max {
+            return false;
+        }
+        self.steps = after;
+        true
+    }
 }
 
 /// Limits on one body comparison. The defaults are the product's.

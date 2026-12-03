@@ -787,7 +787,7 @@ expression: pretty(&listing)
       "effect": "mutating",
       "name": "sessions.set",
       "streaming": false,
-      "summary": "Change a session's origins, login or rule"
+      "summary": "Change a session's origins, login, rule or declared identity"
     },
     {
       "command": "sessions use",

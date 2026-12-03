@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-Change a session's origins, login or rule
+Change a session's origins, login, rule or declared identity
 
 Usage: teapot sessions set [OPTIONS] <NAME>
 
@@ -12,6 +12,11 @@ Arguments:
 Options:
       --add-origin <ORIGIN>
           Add an origin. Repeatable.
+      --identity <VALUES|none>
+          Who the session is, comma-separated: user names, e-mail addresses,
+          ids (`none` clears it). `authz compare` takes only these as proof
+          that a page is the session's own data (not the login macro's
+          literals). Never printed back.
       --logged-out <FILTER|none>
           The logged-out rule, or `none` to clear it.
       --login <MACRO|none>
@@ -49,10 +54,13 @@ Global options:
 Changes where a session's headers and secrets may go (--origin replaces the
 list, --add-origin and --remove-origin edit it), the macro that logs it in
 (--login MACRO, or `--login none`) and its logged-out rule (--logged-out FILTER,
-or `none`). It never touches cookies, header values or secrets.
+or `none`) and who the session is (--identity NAME,EMAIL,ID, or `none`: the only
+values `authz compare` takes as proof that a page is the session's own data;
+never printed back).
 
-Taking away every origin of a session that has a header or secret is refused,
-because those values could then never be sent.
+It never touches cookies, header values or secrets. Taking away every origin of
+a session that has a header or secret is refused, because those values could
+then never be sent.
 
 Examples:
   # Add an origin
@@ -60,6 +68,9 @@ Examples:
 
   # Stop using a login macro
   teapot sessions set alice --login none
+
+  # Declare who the session is (for authz compare's own-data)
+  teapot sessions set alice --identity alice,alice@example.test
 
 Agent workflow:
   # See the origins now

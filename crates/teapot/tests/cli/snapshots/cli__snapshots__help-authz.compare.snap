@@ -75,13 +75,18 @@ and Authorization and applies the session's own (its CSRF tokens too), under
 each session's origins.
 
 Each answer is classified against the two references: same (the candidate got
-what the reference got: an IDOR when it should not), different, denied (401,
-403, 404, a redirect away, a short refusal, logged out), blocked (a challenge, a
-refused send) or skipped (a paused session, a destination outside the session's
-origins, a reference that did not answer 2xx).
+what the reference got: an IDOR when it should not), own-data (the answers
+differ only in each session's own declared user name, e-mail or id:
+`sessions set NAME --identity`), different, denied (401, 403, 404, a redirect
+away, a short refusal, logged out), blocked (a challenge, a refused send) or
+skipped (a paused session, a destination outside the session's origins, a
+reference that did not answer 2xx).
 
 What varies between the two references (a timestamp, a request id) is masked
-first.
+first, and so is each session's own identity (from its tokens, its login macro
+and its own who-am-I answers; never shown): one user's identity in the other's
+answer stays same or different with the reason other-identity, and is marked
+other-identity (a leak) whatever its class.
 
 By default only GET and HEAD go out and nothing asks for a confirmation: the
 level-2 line below is about `--methods all` only, which sends state-changing

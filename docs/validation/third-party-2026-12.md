@@ -344,6 +344,12 @@ These are concrete changes for bn-a86r and bn-36jp. None was made here.
    user is the opposite of an IDOR. The similarity threshold could exclude
    differences that contain a session's own identity
    (`sessions capture` records it as `login_identity`).
+   Fixed by bn-28z2: each session's identity values are masked first, and
+   such a cell is `own-data` when the identity is declared
+   (`sessions set NAME --identity`; a token claim or a login macro literal
+   is the target's word and does not prove it); one user's identity in the other's answer
+   stays `same` (or `different`) with the reason `other-identity`, and the
+   matrix marks it `L` and lists it under `--surprising` whatever its class.
 
 Not a bug, but a trap for scripts: under a deep `XDG_RUNTIME_DIR` (here a
 workspace `target/`) the control socket path passes 107 bytes and the engine

@@ -86,6 +86,41 @@ fn parse_key(key: &str) -> Result<Vec<String>, CommandError> {
     Ok(parts.into_iter().map(str::to_owned).collect())
 }
 
+/// Whether `path` is a session's declared identity
+/// (`sessions.<name>.identity`): user names, e-mail addresses and ids that
+/// are never printed back (review cr-uxh733 of bn-28z2).
+fn is_identity_list<S: AsRef<str>>(path: &[S]) -> bool {
+    matches!(path, [section, _, key] if section.as_ref() == "sessions" && key.as_ref() == "identity")
+}
+
+/// What is shown in place of a declared identity: a marker and a count.
+fn identity_marker(value: &Json) -> Json {
+    let n = value.as_array().map_or(1, Vec::len);
+    let plural = if n == 1 { "" } else { "s" };
+    Json::String(format!("<redacted: {n} identity value{plural}>"))
+}
+
+/// `value`, read at `path`, with every declared identity in it replaced
+/// by [`identity_marker`].
+fn redacted(path: &[String], mut value: Json) -> Json {
+    fn walk(path: &mut Vec<String>, value: &mut Json) {
+        if is_identity_list(path) {
+            *value = identity_marker(value);
+            return;
+        }
+        if let Json::Object(map) = value {
+            for (key, inner) in map.iter_mut() {
+                path.push(key.clone());
+                walk(path, inner);
+                path.pop();
+            }
+        }
+    }
+    let mut at = path.to_vec();
+    walk(&mut at, &mut value);
+    value
+}
+
 /// Whether the key's name says it holds a credential.
 fn names_a_secret(parts: &[String]) -> bool {
     let words: Vec<String> = parts
@@ -279,6 +314,14 @@ fn set_error(
     value: &str,
     asked: Asked<'_>,
 ) -> CommandError {
+    if is_identity_list(parts) {
+        // The section's message may quote a value: name the key only.
+        return CommandError::usage(
+            "invalid-value",
+            format!("`{key}`: not a list of identity values (the value is not shown)"),
+        )
+        .with_fix("teapot sessions set NAME --identity NAME,EMAIL,ID");
+    }
     if let ConfigError::Section { message, .. } = error
         && unknown_field(message).is_none()
         && let Some(message) = replace_word(message, value, "<value>")
@@ -528,6 +571,10 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<Setting>>, CommandError> {
     let config = load(ctx, SECTIONS, false)?;
     let mut out = Vec::new();
     flatten("", config.document().as_table(), &mut out);
+    for setting in &mut out {
+        let path: Vec<String> = setting.key.split('.').map(str::to_owned).collect();
+        setting.value = redacted(&path, std::mem::take(&mut setting.value));
+    }
     let none = out.is_empty();
     let reply = Reply::new(out);
     Ok(if none {
@@ -557,7 +604,7 @@ pub(crate) fn get(
     if let Some(item) = lookup(&config, &parts) {
         return Ok(Reply::new(SettingValue {
             key: args.key.clone(),
-            value: Some(to_json(item)),
+            value: Some(redacted(&parts, to_json(item))),
             set: true,
         }));
     }
@@ -641,8 +688,8 @@ pub(crate) fn set(
     let saved = changed && !args.dry_run;
     let reply = Reply::new(SettingChange {
         key: key.to_owned(),
-        value,
-        previous,
+        value: value.map(|v| redacted(&parts, v)),
+        previous: previous.map(|v| redacted(&parts, v)),
         saved,
         path: config.path().to_string_lossy().into_owned(),
     });
@@ -685,7 +732,7 @@ pub(crate) fn unset(
     let reply = Reply::new(SettingChange {
         key: key.to_owned(),
         value: None,
-        previous,
+        previous: previous.map(|v| redacted(&parts, v)),
         saved,
         path: config.path().to_string_lossy().into_owned(),
     });

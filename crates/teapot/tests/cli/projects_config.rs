@@ -329,3 +329,99 @@ fn mutating_commands_leave_audit_rows_and_reads_do_not() {
     assert_eq!(rows[1].client, "cli");
     assert_eq!(rows[1].exit_code, 0);
 }
+
+/// Review cr-uxh733 of bn-28z2: a session's declared identity
+/// (`sessions.<name>.identity`) is never printed back by the generic config
+/// commands. `config list`, `get` (of the key, its session, the section)
+/// and `unset` (its previous value) show a marker and the count, in JSON
+/// and in text; `config set` refuses the key without echoing the value.
+#[test]
+fn a_declared_identity_is_redacted_in_every_config_output() {
+    const MARKERS: [&str; 3] = ["tp-ident-7f3a1", "tp-mail-9c2e", "tp-new-4d8b0"];
+    let (tmp, dir) = setup();
+    run(&dir, tmp.path(), &["projects", "init"]);
+    let file = dir.join(".teapot/config.toml");
+    let mut text = std::fs::read_to_string(&file).expect("config");
+    text.push_str(
+        "\n[sessions.alice]\nidentity = [\"tp-ident-7f3a1\", \"tp-mail-9c2e@ident.test\"]\n",
+    );
+    std::fs::write(&file, text).expect("write");
+    let text_of = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_teapot"))
+            .args(args)
+            .arg("--project")
+            .arg(&dir)
+            .env("HOME", tmp.path())
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("TEAPOT_FORMAT")
+            .env_remove("FORMAT")
+            .env("TERM", "xterm")
+            .stdin(Stdio::null())
+            .output()
+            .expect("teapot runs")
+    };
+    let clean = |what: &str, out: &Output| {
+        let all = format!("{}{}", stdout(out), stderr(out));
+        for marker in MARKERS {
+            assert!(!all.contains(marker), "{marker} in {what}: {all}");
+        }
+        all
+    };
+    let marker = "<redacted: 2 identity values>";
+    for args in [
+        &["config", "list"][..],
+        &["config", "get", "sessions.alice.identity"],
+        &["config", "get", "sessions.alice"],
+        &["config", "get", "sessions"],
+        &["config", "unset", "sessions.alice.identity", "--dry-run"],
+    ] {
+        let what = args.join(" ");
+        let out = run(&dir, tmp.path(), args);
+        assert_eq!(code(&out), 0, "{what}: {}", stderr(&out));
+        let all = clean(&format!("{what} --json"), &out);
+        assert!(all.contains(marker), "{what} --json: {all}");
+        let out = text_of(args);
+        assert_eq!(code(&out), 0, "{what}: {}", stderr(&out));
+        let all = clean(&what, &out);
+        assert!(all.contains(marker), "{what}: {all}");
+    }
+    let got = json(&run(
+        &dir,
+        tmp.path(),
+        &["config", "get", "sessions.alice.identity"],
+    ));
+    assert_eq!(got["setting"]["value"], marker);
+    // `config set` refuses the section (secret-in-config) and echoes no value.
+    let out = run(
+        &dir,
+        tmp.path(),
+        &[
+            "config",
+            "set",
+            "sessions.alice.identity",
+            "[\"tp-new-4d8b0\"]",
+        ],
+    );
+    assert_eq!(code(&out), 1, "{}", stdout(&out));
+    clean("config set --json", &out);
+    let out = text_of(&["config", "set", "sessions.alice.identity", "tp-new-4d8b0"]);
+    assert_eq!(code(&out), 1, "{}", stdout(&out));
+    clean("config set", &out);
+    // The real unset: its previous value is the marker.
+    let out = run(
+        &dir,
+        tmp.path(),
+        &["config", "unset", "sessions.alice.identity"],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let all = clean("config unset --json", &out);
+    assert!(all.contains(marker), "{all}");
+    assert_eq!(json(&out)["setting"]["previous"], marker);
+    let db = std::fs::read(dir.join(".teapot/project.db")).expect("db");
+    for marker in MARKERS {
+        assert!(
+            !db.windows(marker.len()).any(|w| w == marker.as_bytes()),
+            "{marker} reached the database"
+        );
+    }
+}

@@ -128,8 +128,19 @@ pub const ANON: &str = "anon";
 ///
 /// `Debug` prints no part of it, and it has no `Display` and no
 /// `Serialize`: the value is read only through [`Self::expose_secret`].
+/// Its bytes are overwritten with zeros when it is dropped (review
+/// cr-2htawl of bn-28z2: a removed session's tokens do not stay readable
+/// in the process's memory).
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Secret(String);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for Secret {}
 
 impl Secret {
     /// Wraps a value.
@@ -844,6 +855,16 @@ pub enum SessionError {
         /// The bound.
         bound: usize,
     },
+    /// A declared identity value (`[sessions.<name>] identity`, bn-28z2)
+    /// is not usable: 3 to 256 bytes, no control character, a letter or
+    /// digit, 5 digits when all digits. The value is never shown.
+    #[error(
+        "identity value {position} is not usable: 3 to 256 bytes with a letter or digit, no control character, at least 5 digits when it is a number"
+    )]
+    BadIdentity {
+        /// Its position in the list, from 1.
+        position: usize,
+    },
     /// A CSRF token name, source or value is not valid.
     #[error("CSRF token {name:?} is not valid: {why}")]
     BadToken {
@@ -1475,6 +1496,19 @@ mod tests {
     use time::macros::datetime;
 
     use super::*;
+
+    /// Review cr-2htawl of bn-28z2 (round 21): a secret zeroes its bytes
+    /// when it is dropped, and its clone is a value of its own.
+    #[test]
+    fn a_secret_is_zeroed_on_drop() {
+        const fn zeroed_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        zeroed_on_drop::<Secret>();
+        let mut kept = Secret::new("token-value");
+        let copy = kept.clone();
+        zeroize::Zeroize::zeroize(&mut kept.0);
+        assert!(kept.is_empty());
+        assert_eq!(copy.expose_secret(), "token-value");
+    }
 
     #[test]
     fn names() {

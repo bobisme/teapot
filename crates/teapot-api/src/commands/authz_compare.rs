@@ -10,6 +10,7 @@
 //! | Class | What it means |
 //! |---|---|
 //! | `same` | the candidate got what the reference got: an IDOR when it should not have. Marked, when the candidate is another session, with the code `authz matrix` shows for the cell (`surprise`: `public` when anonymous got the same too, `seen-only-as` when the site map saw it only in other sessions' traffic, else `check`) |
+//! | `own-data` | the answers differ only in each session's own identity (a profile page that names who asks, or a "Signed in as" banner around another user's data: masking cannot tell whose the rest is). A hint for review, never a pass: marked `own-data` (`surprise`) like a `same` (`similarity`: before the identities were masked). See "Identity" below |
 //! | `different` | answered, not the same (`similarity`) |
 //! | `denied` | refused (`reason`: `unauthorized`, `forbidden`, `not-found`, `redirect`, `soft-denial`, `logged-out`) |
 //! | `blocked` | not judged: a challenge or a refused send (`challenge`, `reference-challenge`, `egress-blocked`, or the refusal's own reason) |
@@ -26,6 +27,73 @@
 //! `GET` and `HEAD` are sent unless `--methods all` (level 2: the
 //! confirmation says how many state-changing requests go out per session);
 //! the flows skipped are counted (`skipped_state_changing`).
+//!
+//! # Identity
+//!
+//! bn-28z2: before the answers are compared, each session's own identity
+//! values (user names, e-mail addresses, long user ids) are masked in
+//! every answer, both users' values with one sentinel that no compared
+//! answer holds (`teapot_core::authz::identity`). Each value is declared
+//! (the session's `identity` list, `sessions set NAME --identity`: what the
+//! operator asserted, and nothing else) or derived (the JWT claims of the
+//! tokens it sends, decoded but never verified, its own "who am I" answers
+//! and the literal user-name fields of its login macro, whose body can come
+//! from a captured login form the target shaped: what the target could
+//! set; `teapot-engine::authz::identity`). Then:
+//!
+//! - the answers differ only in each user's own declared values:
+//!   `own-data`, stored with the reason `declared-identity`. It explains the
+//!   cell, it never clears it: equal answers around each viewer's name do
+//!   not prove the rest is the viewer's own (`{"viewer":"alice",
+//!   "secret":"victim"}` as alice and `{"viewer":"bob","secret":"victim"}`
+//!   as bob), so an `own-data` cell is surprising (`surprise` `own-data`,
+//!   kept under `authz matrix --surprising`, a finding of the authz scan
+//!   check like `same`) and never a control. The answers
+//!   must be byte for byte the same once each user's own declared values
+//!   (not the values both share, which must sit at the same place, nor a
+//!   derived value) are replaced by one sentinel, nothing else normalised;
+//!   anything else that differs leaves the ordinary class. When derived
+//!   values would have made it own data, the cell keeps its class with the
+//!   reason `identity-undeclared`, and the reply says once per session
+//!   without a declared identity what to declare, naming the login macro's
+//!   literal user-name fields when it has any (names only, never a value;
+//!   at most four names, then `and N more`, `many` past 999). A stored
+//!   `own-data` row without `declared-identity` (an older run) reads as
+//!   written and is surprising too; no stored class is rebuilt from a
+//!   similarity;
+//! - one user's value is in the other's answer (the candidate's answer
+//!   names the reference user, or the reference's answer the candidate):
+//!   the cell stays `same` (or `different`) with the reason
+//!   `other-identity`, and is `same` when the answers differ only in who
+//!   asks. Derived values count here (a conservative leak signal); a value
+//!   one session declared and the other only derived is the declaring
+//!   session's. Such a cell is surprising whatever its class (`surprise`
+//!   `other-identity`; `authz matrix` marks it `L` and keeps it under
+//!   `--surprising`). This is looked for whatever the status and the
+//!   class: a 500 candidate that holds the reference's identity is
+//!   `different` with `other-identity`, and a 401, 403, 404, redirect,
+//!   logged-out or challenged answer that does keeps its `denied` or
+//!   `blocked` class with the reason `other-identity` in place of its own
+//!   (only the class promotion needs equal status classes);
+//! - otherwise the class is the one without masking.
+//!
+//! A binary answer is never masked: a binary second or further reference
+//! is left out of the identity check, and a binary reference or candidate
+//! makes it partial (or `other-identity` when the other
+//! session's value is in a text answer). When the masking or the masked
+//! comparison is incomplete (a cap, a body longer than the 1 MiB read, a
+//! body not captured or not decoded whole, answers that hold every
+//! sentinel tried), the cell keeps its class
+//! without masking and is flagged `identity_partial`, beside its own
+//! reason (`other-identity` when a leak was found before the cut),
+//! whatever its class: a denied, logged-out or challenged answer whose
+//! pass was cut keeps its own reason (review cr-2htawl of bn-28z2: the
+//! flag only adds a review signal), and is surprising (a cut pass clears
+//! nothing; review cr-uxh733). So is a cell with a session whose identity
+//! was cut while it was derived.
+//!
+//! A session with no known value is judged as before. No value is ever
+//! shown, stored or logged.
 //!
 //! # Units
 //!
@@ -116,6 +184,33 @@ pub mod reasons {
     /// The flow cannot be sent again (no destination, no request line, a
     /// body that is not stored whole).
     pub const UNSENDABLE: &str = "unsendable";
+    /// On a `same` or `different` cell: one user's identity is in the
+    /// other's answer (bn-28z2).
+    ///
+    /// The candidate's answer holds the reference session's own user name,
+    /// e-mail address or id, or a reference answer the candidate's. Such a
+    /// cell is surprising whatever its class (the code
+    /// `teapot_core::authz::Surprise::OtherIdentity`, the same word).
+    pub const OTHER_IDENTITY: &str = teapot_core::authz::Surprise::OtherIdentity.as_str();
+    /// On a `same` or `different` cell: the identity check was incomplete.
+    ///
+    /// A mask reached its cap in some answer, an answer was longer than the
+    /// 1 MiB read or not captured or decoded whole, or the masked comparison
+    /// was cut, so the cell keeps its class without masking (never `own-data`).
+    /// `other-identity` wins when a leak was found before the cut.
+    pub const IDENTITY_PARTIAL: &str = "identity-partial";
+    /// On an `own-data` cell: declared identities explained it (review
+    /// cr-uxh733 of bn-28z2). Every `own-data` cell is surprising, with
+    /// this reason or without it (an older run).
+    pub const DECLARED_IDENTITY: &str = teapot_core::authz::OWN_DATA_PROOF;
+    /// On a `same` or `different` cell: own data nothing declared proves.
+    ///
+    /// The answers differ only in each
+    /// session's own values, but some of those values were derived (a
+    /// token's claims, a "who am I" answer), not declared, so nothing
+    /// proves `own-data`. Declare the identities with `sessions set NAME
+    /// --identity`.
+    pub const IDENTITY_UNDECLARED: &str = "identity-undeclared";
 }
 
 /// Which methods are sent.
@@ -197,15 +292,23 @@ pub struct CompareRow {
     pub reference: Option<String>,
     /// The candidate session (`anon` for no credentials).
     pub session: String,
-    /// `same`, `different`, `denied`, `blocked` or `skipped`.
+    /// `same`, `own-data`, `different`, `denied`, `blocked` or `skipped`.
     pub class: String,
-    /// Why denied, blocked or skipped: a code; null otherwise.
+    /// Why denied, blocked or skipped: a code; whatever the class,
+    /// `other-identity` when one user's identity is in the other's answer;
+    /// null otherwise.
     pub reason: Option<String>,
+    /// The identity check was incomplete (a cap, a cut answer, a session
+    /// identity cut while it was derived): a review flag beside the class
+    /// and the reason, never in their place (review cr-2htawl of bn-28z2).
+    #[serde(default)]
+    pub identity_partial: bool,
     /// The candidate's status; null without an answer.
     pub status: Option<u16>,
     /// The candidate's body length in bytes; null without an answer.
     pub length: Option<u64>,
-    /// The body similarity, 0 to 1, for `different`; null otherwise.
+    /// The body similarity, 0 to 1, for `different` and `own-data`; null
+    /// otherwise.
     pub similarity: Option<f64>,
     /// True when what varies between the two references was masked first.
     pub masked: bool,
@@ -214,16 +317,17 @@ pub struct CompareRow {
     /// The candidate flow sent; null when nothing was sent or capture is
     /// off.
     pub candidate: Option<u64>,
-    /// For `same` and `different`: the command that shows the difference
-    /// (`teapot flows diff <reference> <candidate>`).
+    /// For `same`, `own-data` and `different`: the command that shows the
+    /// difference (`teapot flows diff <reference> <candidate>`).
     pub diff: Option<String>,
-    /// On a `same` of a session other than the reference: the code of
-    /// `surprise`, then what it means (`check: another session got the same
-    /// answer`); null otherwise.
+    /// On a `same` of a session other than the reference, a cell with the
+    /// reason `other-identity`, or one flagged `identity_partial`: the code of `surprise`, then what it
+    /// means (`check: another session got the same answer`); null
+    /// otherwise.
     pub note: Option<String>,
-    /// Why the cell is surprising: `public`, `seen-only-as` or `check`, the
-    /// word `authz matrix` shows for the same cell (bn-32pm); null when it
-    /// is not.
+    /// Why the cell is surprising: `other-identity`, `own-data`,
+    /// `identity-partial`, `public`, `seen-only-as` or `check`, the word `authz matrix` shows for the same
+    /// cell (bn-32pm); null when it is not.
     pub surprise: Option<teapot_core::authz::Surprise>,
 }
 
@@ -232,6 +336,9 @@ pub struct CompareRow {
 pub struct ClassCounts {
     /// `same`.
     pub same: u64,
+    /// `own-data`.
+    #[serde(default)]
+    pub own_data: u64,
     /// `different`.
     pub different: u64,
     /// `denied`.
@@ -240,6 +347,12 @@ pub struct ClassCounts {
     pub blocked: u64,
     /// `skipped`.
     pub skipped: u64,
+    /// Cells of any class whose identity check was partial
+    /// (`identity_partial`: a cap, a cut answer, or a session's identity cut
+    /// while it was derived); each needs a review (review cr-2htawl of
+    /// bn-28z2).
+    #[serde(default)]
+    pub identity_partial: u64,
 }
 
 /// What `authz compare` did, or with `--dry-run` would do.
@@ -314,9 +427,11 @@ impl Command for AuthzCompare {
          then once as each session of --sessions (`anon`: no credentials) through the session sender, which removes the recorded \
          Cookie and Authorization and applies the session's own (its CSRF tokens too), under each session's origins. \
          Each answer is classified against the two references: same (the candidate got what the reference got: an IDOR when it should not), \
-         different, denied (401, 403, 404, a redirect away, a short refusal, logged out), blocked (a challenge, a refused send) or skipped \
+         own-data (the answers differ only in each session's own declared user name, e-mail or id: `sessions set NAME --identity`), different, denied (401, 403, 404, a redirect away, a short refusal, logged out), blocked (a challenge, a refused send) or skipped \
          (a paused session, a destination outside the session's origins, a reference that did not answer 2xx). \
-         What varies between the two references (a timestamp, a request id) is masked first. \
+         What varies between the two references (a timestamp, a request id) is masked first, and so is each session's own identity \
+         (from its tokens, its login macro and its own who-am-I answers; never shown): one user's identity in the other's answer \
+         stays same or different with the reason other-identity, and is marked other-identity (a leak) whatever its class. \
          By default only GET and HEAD go out and nothing asks for a confirmation: the level-2 line below is about `--methods all` only, \
          which sends state-changing requests again (off a terminal it needs --yes; the confirmation says how many are sent per session). Each flow costs 2 units plus one per session; --dry-run prints that count beside the \
          units left and sends nothing; --max-requests is the job's budget. \

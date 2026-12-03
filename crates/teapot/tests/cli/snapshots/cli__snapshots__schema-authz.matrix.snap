@@ -448,7 +448,7 @@ expression: pretty(schema)
             ]
           },
           "state": {
-            "description": "`same`, `different`, `denied`, `blocked`, `skipped`, `reference` or\n`untested`.",
+            "description": "`same`, `different`, `own-data`, `denied`, `blocked`, `skipped`,\n`reference` or `untested`.",
             "type": "string"
           },
           "status": {
@@ -470,7 +470,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "Why: `public`, `seen-only-as` or `check`; null when not surprising."
+            "description": "Why: `other-identity`, `public`, `seen-only-as` or `check`; null\nwhen not surprising."
           },
           "surprising": {
             "description": "The cell is surprising.",
@@ -530,7 +530,7 @@ expression: pretty(schema)
             ]
           },
           "reasons": {
-            "description": "The reasons of its surprising cells, each once, in the order\n`public`, `seen-only-as`, `check`.",
+            "description": "The reasons of its surprising cells, each once, in the order\n`other-identity`, `public`, `seen-only-as`, `check`.",
             "items": {
               "$ref": "#/$defs/Surprise"
             },
@@ -572,8 +572,23 @@ expression: pretty(schema)
         "type": "object"
       },
       "Surprise": {
-        "description": "Why a cell is surprising: a stable kebab-case code.\n\nEvery `same` cell of a session other than the reference is surprising\n(`authz compare` marks it with this code too: bn-32pm); the code says\nwhat makes it so, the first that holds:\n\n1. [`Surprise::Public`]: anonymous got the same answer too.\n2. [`Surprise::SeenOnlyAs`]: the endpoint was seen only in other named\n   sessions' own traffic (the site map's sessions seen), never in this\n   session's and never anonymously.\n3. [`Surprise::Check`]: another session got the same answer as the\n   reference, and nothing more is known (no sessions-seen data, or the\n   session was seen there too).",
+        "description": "Why a cell is surprising: a stable kebab-case code.\n\nEvery `same` or `own-data` cell of a session other than the reference\nis surprising (`authz compare` marks it with this code too: bn-32pm),\nand so is every cell whose answer holds the other session's identity,\nwhatever its class or status (bn-28z2: a leak with enough other changes\nreads `different`), and every cell whose identity pass was cut (the\nreason `identity-partial`); the code says what makes it so, the first that\nholds:\n\n0. [`Surprise::OtherIdentity`]: the cell's reason is `other-identity`\n   (one session's identity value in the other's answer,\n   [`Verdict::other_identity`]). Else an `own-data` cell is\n   [`Surprise::OwnData`] (masking explains a cell, it never clears one:\n   review cr-uxh733). Else a cell that is not `same` and whose reason\n   is `identity-partial` is [`Surprise::IdentityPartial`] (a cut\n   identity pass clears nothing; a `same` one takes the codes below).\n1. [`Surprise::Public`]: anonymous got the same answer too.\n2. [`Surprise::SeenOnlyAs`]: the endpoint was seen only in other named\n   sessions' own traffic (the site map's sessions seen), never in this\n   session's and never anonymously.\n3. [`Surprise::Check`]: another session got the same answer as the\n   reference, and nothing more is known (no sessions-seen data, or the\n   session was seen there too).",
         "oneOf": [
+          {
+            "const": "other-identity",
+            "description": "One session's identity is in the other's answer (a leak, whatever\nthe class). The cell's reason code is this code too.",
+            "type": "string"
+          },
+          {
+            "const": "own-data",
+            "description": "An `own-data` cell: the answers match once each viewer's own\nidentity is masked, but nothing proves the rest is the viewer's own\n(a hint for review, never a pass).",
+            "type": "string"
+          },
+          {
+            "const": "identity-partial",
+            "description": "The identity pass was cut (a cap, a cut or partial body) on a cell\nthat is not `same`: what it did not read may hold a leak, so the\ncell is not cleared (a hint for review, never a leak claim). The\ncell's reason code is this code too.",
+            "type": "string"
+          },
           {
             "const": "public",
             "description": "Anonymous gets the same answer as the reference.",

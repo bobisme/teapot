@@ -21,6 +21,14 @@ expression: pretty(schema)
             "description": "Check and show the change without storing it.",
             "type": "boolean"
           },
+          "identity": {
+            "default": null,
+            "description": "Who the session is, comma-separated: user names, e-mail addresses,\nids (`none` clears it). `authz compare` takes only these as proof\nthat a page is the session's own data (not the login macro's\nliterals). Never printed back.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "logged_out": {
             "default": null,
             "description": "The logged-out rule, or `none` to clear it.",
@@ -324,5 +332,5 @@ expression: pretty(schema)
     "type": "object"
   },
   "streaming": false,
-  "summary": "Change a session's origins, login or rule"
+  "summary": "Change a session's origins, login, rule or declared identity"
 }

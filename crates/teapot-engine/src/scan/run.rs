@@ -817,6 +817,9 @@ struct Pipeline {
     session: Option<SessionRef>,
     /// `--sessions` names, for the built-in authorization check.
     named: Vec<String>,
+    /// Their identities, derived once per scan (review cr-uxh733), then
+    /// kept in step with each session (review cr-2htawl).
+    identities: crate::checks::authz::ScanIdentities,
     profile: Profile,
     /// The scan's one token seed and one token-number sequence (bn-1b46):
     /// this endpoint's set has its own table and draws from the scan's
@@ -851,6 +854,7 @@ impl Pipeline {
             checks,
             session,
             named,
+            identities,
             profile,
             seed,
             ordinals,
@@ -1045,7 +1049,15 @@ impl Pipeline {
             // as a script.
             let builtin = crate::checks::authz::is_builtin(check);
             let outcome = if builtin {
-                match Box::pin(crate::checks::authz::run(&cx, &engine, &run, &named)).await {
+                match Box::pin(crate::checks::authz::run(
+                    &cx,
+                    &engine,
+                    &run,
+                    &named,
+                    &identities,
+                ))
+                .await
+                {
                     Ok(outcome) => outcome,
                     Err(reason) => {
                         // `authz::run` documents these as pre-send skips,
@@ -1169,6 +1181,9 @@ struct Scheduler<'a> {
     session: Option<SessionRef>,
     /// `--sessions` names, for the built-in authorization check.
     named: Vec<String>,
+    /// Their identities, derived once per scan (review cr-uxh733), then
+    /// kept in step with each session (review cr-2htawl).
+    identities: crate::checks::authz::ScanIdentities,
     /// The job's one marker seed and one token-number sequence
     /// ([`Ordinals`]): each endpoint's set draws from it, so no token is
     /// issued twice in the scan.
@@ -1298,6 +1313,7 @@ impl Scheduler<'_> {
             checks: Arc::clone(&self.checks),
             session: self.session.clone(),
             named: self.named.clone(),
+            identities: Arc::clone(&self.identities),
             profile: self.plan.profile,
             seed: self.seed,
             ordinals: self.ordinals.clone(),
@@ -1551,6 +1567,7 @@ pub async fn run_in_job(
             targets: &targets,
             session: session.clone(),
             named: p.report.settings.sessions.clone(),
+            identities: crate::checks::authz::ScanIdentities::default(),
             seed: seed(),
             ordinals: Ordinals::new(),
             width: pipeline_width(job, engine, plan.endpoints.len()),

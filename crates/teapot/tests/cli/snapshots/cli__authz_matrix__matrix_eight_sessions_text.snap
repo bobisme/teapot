@@ -18,9 +18,13 @@ https://shop.example.test
 Sessions: adm1=administrator-of-billing adm2=administrator-of-support
           alic=alice-the-auditor bob=bob caro=carol-from-accounting dave=dave
           eve-=eve-external-contractor anon=anon
-Legend: * a surprising row. Sp same, surprising: public (anonymous gets it too).
+Legend: * a surprising row.
+        L leak: another session's identity in this answer (other-identity).
+        Sp same, surprising: public (anonymous gets it too).
         So same, surprising: seen only as other sessions (seen-only-as).
         S! same, surprising: check (another session got it). D different.
+        O own data?: same once each viewer's identity is masked; review it.
+        I identity check cut (identity-partial): a cap or a cut body; review it.
         N denied. B blocked. K skipped (the reason is on the note line).
         R reference (the newest; another cell's own is on the note line).
         . untested. ? a class this build does not know.

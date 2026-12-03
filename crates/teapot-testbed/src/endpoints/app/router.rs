@@ -375,6 +375,8 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         super::demo::ROUTES,
         // bn-35jk: Fixtures for the third-party validation gaps G5 to G8.
         super::gaps::ROUTES,
+        // bn-28z2: pages that name a user.
+        super::identity::ROUTES,
     ]
 }
 
@@ -483,6 +485,10 @@ where
     // bn-35jk: Fixtures for the third-party validation gaps G5 to G8.
     if let Some(call) = miss.find(req, super::gaps::ROUTES) {
         return super::gaps::serve(conn, req, &call).await;
+    }
+    // bn-28z2: pages that name a user.
+    if let Some(call) = miss.find(req, super::identity::ROUTES) {
+        return super::identity::serve(conn, req, &call).await;
     }
 
     if miss.allow.is_empty() {

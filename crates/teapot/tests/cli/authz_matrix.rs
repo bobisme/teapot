@@ -143,6 +143,7 @@ fn result(job: u64, shape: &str, session: &str, class: &str, reason: Option<&str
         length: (class != "skipped").then_some(if denied { 21 } else { 131 }),
         similarity: (class == "same").then_some(1.0),
         reason: reason.map(str::to_owned),
+        identity_partial: false,
         candidate_flow: None,
         reference_flows: if class == "skipped" {
             vec![]
@@ -513,6 +514,66 @@ const EIGHT: [&str; 8] = [
     "eve-external-contractor",
     "anon",
 ];
+
+/// Review cr-uxh733 of bn-28z2: with `authz.same-similarity` at 0.90, an
+/// older run stored an `own-data` row at similarity 0.92 with no reason,
+/// and a newer run a `same` row at 0.92. Every `own-data` row is surprising
+/// (masking explains a cell, it never clears one) and reads as written, and
+/// both stay under `--surprising` at 0.90 and after the threshold changes
+/// to 0.95: no stored class is rebuilt from a similarity.
+#[test]
+fn a_legacy_own_data_row_and_a_same_row_stay_surprising_whatever_the_threshold() {
+    let lab = Lab::new();
+    let set = |value: &str| {
+        let out = lab.run(&["config", "set", "authz.same-similarity", value]);
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    };
+    set("0.90");
+    lab.write(|conn| {
+        job(conn, 1, Some("alice"));
+        node(
+            conn,
+            "s1-legacy",
+            "shop.example.test",
+            "GET",
+            "/api/me/orders",
+            &["alice"],
+        );
+        node(
+            conn,
+            "s1-newer",
+            "shop.example.test",
+            "GET",
+            "/api/me/invoices",
+            &["alice"],
+        );
+        let mut legacy = result(1, "s1-legacy", "bob", "own-data", None);
+        legacy.similarity = Some(0.92);
+        let mut newer = result(1, "s1-newer", "bob", "same", None);
+        newer.similarity = Some(0.92);
+        insert(conn, &[legacy, newer]);
+    });
+    for threshold in ["0.90", "0.95"] {
+        set(threshold);
+        let (exit, matrix) = lab.json(&["authz", "matrix", "--surprising"]);
+        assert_eq!(exit, 0, "{matrix:#}");
+        let legacy = row(&matrix, "/api/me/orders");
+        assert_eq!(legacy["surprising"], true, "{threshold}: {legacy:#}");
+        let bob = cell(legacy, "bob");
+        assert_eq!(bob["state"], "own-data", "{threshold}: {bob:#}");
+        assert_eq!(bob["surprise"], "own-data", "{threshold}: {bob:#}");
+        let newer = row(&matrix, "/api/me/invoices");
+        assert_eq!(newer["surprising"], true, "{threshold}: {newer:#}");
+        assert_eq!(
+            cell(newer, "bob")["state"],
+            "same",
+            "{threshold}: {newer:#}"
+        );
+        let text = stdout(&lab.run(&["authz", "matrix", "--surprising"]));
+        assert!(text.contains("/api/me/orders"), "{threshold}: {text}");
+        assert!(text.contains("/api/me/invoices"), "{threshold}: {text}");
+    }
+}
 
 /// The 80-column grid with eight sessions, long names and a long path: a
 /// snapshot, and every line fits.

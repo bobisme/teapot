@@ -1022,6 +1022,41 @@ fn change_origins(
     session.set_origins(origins).map_err(|e| session_error(&e))
 }
 
+/// `sessions set` with no change named is refused.
+fn something_to_change(args: &SessionsSetArgs, edits_origins: bool) -> Result<(), CommandError> {
+    if edits_origins || args.login.is_some() || args.logged_out.is_some() || args.identity.is_some()
+    {
+        return Ok(());
+    }
+    Err(CommandError::usage(
+        "nothing-to-change",
+        "name what to change: --origin, --add-origin, --remove-origin, --login, --logged-out or --identity",
+    )
+    .with_fix("teapot sessions set --help"))
+}
+
+/// `--identity a,b,c` (or `none`): the values, trimmed, each checked
+/// (`teapot_store::config::sessions::check_identity`). An error names a
+/// position, never a value.
+fn identity_list(text: &str) -> Result<Vec<String>, CommandError> {
+    if text.trim() == NONE_WORD {
+        return Ok(Vec::new());
+    }
+    let values: Vec<String> = text
+        .split(',')
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if values.is_empty() {
+        return Err(CommandError::usage(
+            "invalid-session",
+            "--identity takes values separated by commas, or `none`",
+        ));
+    }
+    teapot_store::config::sessions::check_identity(&values).map_err(|e| session_error(&e))?;
+    Ok(values)
+}
+
 async fn set(
     ctx: &impl SessionHost,
     args: &SessionsSetArgs,
@@ -1031,13 +1066,7 @@ async fn set(
     let add = parse_origins(&args.add_origin)?;
     let remove = parse_origins(&args.remove_origin)?;
     let edits_origins = !(replace.is_empty() && add.is_empty() && remove.is_empty());
-    if !edits_origins && args.login.is_none() && args.logged_out.is_none() {
-        return Err(CommandError::usage(
-            "nothing-to-change",
-            "name what to change: --origin, --add-origin, --remove-origin, --login or --logged-out",
-        )
-        .with_fix("teapot sessions set --help"));
-    }
+    something_to_change(args, edits_origins)?;
     let config = load_config(ctx)?;
     let sessions = declared(&config)?;
     let conn = reader(ctx)?;
@@ -1070,6 +1099,8 @@ async fn set(
             .then(|| checked_rule(rule))
             .transpose()?;
     }
+    // bn-28z2: who the session is, checked; never echoed.
+    let identity = args.identity.as_deref().map(identity_list).transpose()?;
 
     if !args.dry_run {
         let login = args
@@ -1098,7 +1129,7 @@ async fn set(
                     store::save(conn, &stored).map_err(|e| store_error(&e))
                 })??;
             }
-            let saved = if login.is_some() || logged_out.is_some() {
+            let saved = if login.is_some() || logged_out.is_some() || identity.is_some() {
                 edit_declarations(ctx, |sessions| {
                     let mut table: Declared = sessions.get(&changed).cloned().unwrap_or_default();
                     if let Some(login) = login {
@@ -1106,6 +1137,9 @@ async fn set(
                     }
                     if let Some(logged_out) = logged_out {
                         table.logged_out = logged_out;
+                    }
+                    if let Some(identity) = identity {
+                        table.identity = identity;
                     }
                     if table == Declared::default() {
                         sessions.remove(&changed);

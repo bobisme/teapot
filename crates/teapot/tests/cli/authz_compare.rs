@@ -345,6 +345,17 @@ impl World {
         value["sent"]["flow"].as_u64().expect("a flow")
     }
 
+    /// `sessions set USER --identity USER,USER@...`: the testbed user's
+    /// name and e-mail, declared (bn-28z2).
+    pub fn declare(&self, user: &str) {
+        let values = format!(
+            "{user},{}",
+            teapot_testbed::endpoints::app::identity::email(user)
+        );
+        let (exit, value) = self.json(&["sessions", "set", user, "--identity", &values]);
+        assert_eq!(exit, 0, "{value:#}");
+    }
+
     /// `authz compare <args> --wait` as JSON, checked.
     pub fn compare(&self, args: &[&str]) -> (i32, Value) {
         let mut all = vec!["authz", "compare"];
@@ -1080,6 +1091,798 @@ fn a_candidate_expired_before_the_compare_is_logged_in_once_and_its_cell_is_its_
     assert!(nemo.to_string().contains("paused"), "{nemo:#}");
     w.assert_no_value("the comparison", &value.to_string());
     assert!(!value.to_string().contains(&sid), "alicia's cookie shown");
+}
+
+/// bn-28z2 (bug 8 of docs/validation/third-party-2026-12.md): a page that
+/// differs between two users only in each one's own name and e-mail is
+/// `own-data`, not `same`; a page that shows alice's profile to bob is
+/// still `same`, with the reason `other-identity`. Each session's identity
+/// comes from its own "who am I" answer (`/app/api/me`), recorded as it.
+/// No identity value is in any output.
+#[test]
+fn own_identity_is_own_data_and_another_users_profile_is_still_flagged() {
+    let w = World::new();
+    // Their own answers say who they are.
+    w.record("alice", "/app/api/me");
+    w.record("bob", "/app/api/me");
+    let own = w.record("alice", "/app/me/profile");
+    let leak = w.record("alice", "/app/people/alice");
+    // Review cr-uxh733: only declared values prove own data.
+    w.declare("alice");
+    w.declare("bob");
+
+    let (exit, value) = w.compare(&["path:/app/me/", "--sessions", "bob,anon", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    let mine = cell(&got, own, "bob");
+    assert_eq!(mine["class"], "own-data", "{mine:#}");
+    // Review cr-uxh733: masking explains a cell, it never clears one.
+    assert_eq!(mine["surprise"], "own-data", "surprising: {mine:#}");
+    assert!(
+        mine["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("not proven")),
+        "{mine:#}"
+    );
+    assert!(
+        value["advice"]
+            .to_string()
+            .contains("\"type\":\"own-data\""),
+        "{value:#}"
+    );
+    // The stored row's proof marker.
+    assert_eq!(mine["reason"], "declared-identity", "{mine:#}");
+    assert!(
+        !value["advice"].to_string().contains("identity-undeclared"),
+        "{value:#}"
+    );
+    // Unmasked, one name and one e-mail apart is above the threshold.
+    let similarity = mine["similarity"].as_f64().expect("a similarity");
+    assert!((0.95..1.0).contains(&similarity), "{mine:#}");
+    let diff = mine["diff"].as_str().expect("a diff command");
+    assert!(diff.starts_with("teapot flows diff "), "{diff}");
+    assert_eq!(cell(&got, own, "anon")["class"], "denied");
+    let c = &value["comparison"];
+    assert_eq!(c["counts"]["own_data"], 1, "{value:#}");
+    assert_eq!(c["counts"]["same"], 0, "{value:#}");
+    assert!(
+        c["summary"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("0 same, 1 own-data, 0 different")),
+        "{value:#}"
+    );
+
+    // alice's profile as bob: bob's name in the header, alice's card.
+    let (exit, leaked) = w.compare(&["path:/app/people/", "--sessions", "bob", "--wait"]);
+    assert_eq!(exit, 0, "{leaked:#}");
+    let got = rows(&leaked);
+    let other = cell(&got, leak, "bob");
+    assert_eq!(other["class"], "same", "{other:#}");
+    assert_eq!(other["reason"], "other-identity", "{other:#}");
+    assert!(other["surprise"].is_string(), "{other:#}");
+
+    // The text names the class; the matrix shows it as `O`.
+    let out = w.run(&[
+        "authz",
+        "compare",
+        "path:/app/me/",
+        "--sessions",
+        "bob",
+        "--wait",
+    ]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("own-data"), "{text}");
+    let (exit, matrix) = w.checked(&["authz", "matrix", "path:/app/me/"]);
+    assert_eq!(exit, 0, "{matrix:#}");
+    let shown = matrix.to_string();
+    assert!(shown.contains("\"state\":\"own-data\""), "{matrix:#}");
+    assert!(shown.contains("\"mark\":\"O\""), "{matrix:#}");
+    // Kept under --surprising (review cr-uxh733).
+    let (exit, flagged) = w.checked(&["authz", "matrix", "path:/app/me/", "--surprising"]);
+    assert_eq!(exit, 0, "{flagged:#}");
+    assert!(
+        flagged.to_string().contains("\"surprise\":\"own-data\""),
+        "{flagged:#}"
+    );
+    let grid = stdout(&w.run(&["authz", "matrix", "path:/app/me/"]));
+    assert!(grid.contains("own data"), "the legend: {grid}");
+
+    // No identity value anywhere: the e-mail addresses are only in the
+    // pages (the session names are names, not values).
+    for (what, output) in [
+        ("json", value.to_string()),
+        ("leak", leaked.to_string()),
+        ("text", text),
+        ("matrix", shown),
+        ("grid", grid),
+    ] {
+        for user in ["alice", "bob"] {
+            let mail = teapot_testbed::endpoints::app::identity::email(user);
+            assert!(!output.contains(&mail), "{mail} in {what}: {output}");
+        }
+        w.assert_no_value(what, &output);
+    }
+    w.assert_audit_no_value();
+}
+
+/// Review cr-uxh733 of bn-28z2: values only the target vouches for (each
+/// session's "who am I" answer) never prove own data. The profile that is
+/// own data with declared identities stays `same`, the cell says
+/// `identity-undeclared`, and the compare says once per session what to
+/// declare, naming no value.
+#[test]
+fn a_session_without_a_declared_identity_is_never_own_data_and_the_compare_says_so() {
+    let w = World::new();
+    w.record("alice", "/app/api/me");
+    w.record("bob", "/app/api/me");
+    let own = w.record("alice", "/app/me/profile");
+    let (exit, value) = w.compare(&["path:/app/me/", "--sessions", "bob", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    let mine = cell(&got, own, "bob");
+    assert_eq!(mine["class"], "same", "{mine:#}");
+    assert_eq!(mine["reason"], "identity-undeclared", "{mine:#}");
+    assert_eq!(value["comparison"]["counts"]["own_data"], 0, "{value:#}");
+    let notices: Vec<&str> = value["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .filter(|a| a["type"] == "identity-undeclared")
+        .filter_map(|a| a["message"].as_str())
+        .collect();
+    for user in ["alice", "bob"] {
+        let named = format!("own-data needs a declared identity for {user}");
+        assert_eq!(
+            notices.iter().filter(|n| n.starts_with(&named)).count(),
+            1,
+            "{notices:?}"
+        );
+    }
+    let text = stdout(&w.run(&[
+        "authz",
+        "compare",
+        "path:/app/me/profile",
+        "--sessions",
+        "bob",
+        "--wait",
+    ]));
+    assert!(
+        text.contains("own-data needs a declared identity for bob"),
+        "{text}"
+    );
+    for (what, output) in [("json", value.to_string()), ("text", text)] {
+        for user in ["alice", "bob"] {
+            let mail = teapot_testbed::endpoints::app::identity::email(user);
+            assert!(!output.contains(&mail), "{mail} in {what}: {output}");
+        }
+        w.assert_no_value(what, &output);
+    }
+}
+
+/// A login macro for `user` that posts a user name and an e-mail field as
+/// literals (a hidden field of the target's form, kept with
+/// `--keep-literals`), the testbed at `at`.
+fn literal_login(at: SocketAddr, user: &str) -> String {
+    let mail = teapot_testbed::endpoints::app::identity::email(user).replace('@', "%40");
+    format!(
+        r#"format = 1
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://{at}/app/login"
+headers = [
+    ["Content-Type", "application/x-www-form-urlencoded"],
+]
+body = {{ text = "username={user}&email={mail}&next=/app/account" }}
+"#
+    )
+}
+
+/// Review cr-uxh733 of bn-28z2 (th-15oyzi): a login macro's literal
+/// user-name fields can come from the target's own form (a hidden field), so
+/// they never prove own data. A session with only those gets the notice
+/// naming the fields, never a value; declared with `--identity`, the same
+/// page is own data.
+#[test]
+fn a_login_macros_literal_fields_never_prove_own_data_and_the_notice_names_the_fields() {
+    let w = World::new();
+    let dir = w.project().join(".teapot/macros");
+    fs::create_dir_all(&dir).expect("macros dir");
+    for user in ["alice", "bob"] {
+        let name = format!("login-{user}");
+        fs::write(
+            dir.join(format!("{name}.toml")),
+            literal_login(w.testbed.http_addr(), user),
+        )
+        .expect("macro");
+        let (exit, set) = w.json(&["sessions", "set", user, "--login", &name]);
+        assert_eq!(exit, 0, "{set:#}");
+    }
+    let own = w.record("alice", "/app/me/profile");
+    let (exit, value) = w.compare(&["path:/app/me/profile", "--sessions", "bob", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    let mine = cell(&got, own, "bob");
+    assert_eq!(mine["class"], "same", "the ordinary class: {mine:#}");
+    assert_eq!(mine["reason"], "identity-undeclared", "{mine:#}");
+    assert_eq!(value["comparison"]["counts"]["own_data"], 0, "{value:#}");
+    let notices: Vec<&str> = value["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .filter(|a| a["type"] == "identity-undeclared")
+        .filter_map(|a| a["message"].as_str())
+        .collect();
+    for user in ["alice", "bob"] {
+        let named = format!(
+            "own-data needs a declared identity for {user}: the login macro sends the user-name fields `username`, `email`: declare them with `teapot sessions set {user} --identity <value>,<value>"
+        );
+        assert_eq!(
+            notices.iter().filter(|n| n.starts_with(&named)).count(),
+            1,
+            "{notices:?}"
+        );
+    }
+    let text = stdout(&w.run(&[
+        "authz",
+        "compare",
+        "path:/app/me/profile",
+        "--sessions",
+        "bob",
+        "--wait",
+    ]));
+    assert!(
+        text.contains("the login macro sends the user-name fields `username`, `email`"),
+        "{text}"
+    );
+
+    // Declared with --identity: the same page is own data, no notice.
+    w.declare("alice");
+    w.declare("bob");
+    let (exit, declared) = w.compare(&["path:/app/me/profile", "--sessions", "bob", "--wait"]);
+    assert_eq!(exit, 0, "{declared:#}");
+    let got = rows(&declared);
+    let mine = cell(&got, own, "bob");
+    assert_eq!(mine["class"], "own-data", "{mine:#}");
+    assert_eq!(mine["reason"], "declared-identity", "{mine:#}");
+    assert!(
+        !declared["advice"]
+            .to_string()
+            .contains("identity-undeclared"),
+        "{declared:#}"
+    );
+    for (what, output) in [
+        ("json", value.to_string()),
+        ("text", text),
+        ("declared", declared.to_string()),
+    ] {
+        for user in ["alice", "bob"] {
+            let mail = teapot_testbed::endpoints::app::identity::email(user);
+            assert!(!output.contains(&mail), "{mail} in {what}: {output}");
+            let encoded = mail.replace('@', "%40");
+            assert!(!output.contains(&encoded), "{encoded} in {what}: {output}");
+        }
+        w.assert_no_value(what, &output);
+    }
+}
+
+/// Review cr-uxh733 of bn-28z2 (th-254jsq): a captured login body with
+/// 20,000 user-like fields whose values are unusable, and 5,000 more that
+/// repeat the user's name. The compare stays quick, and the notice names at
+/// most four fields and counts the rest.
+#[test]
+fn a_login_macro_with_twenty_thousand_user_fields_keeps_the_compare_quick_and_the_notice_short() {
+    use std::fmt::Write as _;
+    let w = World::new();
+    let dir = w.project().join(".teapot/macros");
+    fs::create_dir_all(&dir).expect("macros dir");
+    for user in ["alice", "bob"] {
+        let mut body = String::new();
+        for i in 0..20_000 {
+            write!(body, "&user{i}=x").expect("a string");
+        }
+        for i in 0..5_000 {
+            write!(body, "&login{i}={user}").expect("a string");
+        }
+        let name = format!("login-{user}");
+        let text = literal_login(w.testbed.http_addr(), user)
+            .replace("&next=/app/account", &format!("{body}&next=/app/account"));
+        fs::write(dir.join(format!("{name}.toml")), text).expect("macro");
+        let (exit, set) = w.json(&["sessions", "set", user, "--login", &name]);
+        assert_eq!(exit, 0, "{set:#}");
+    }
+    let own = w.record("alice", "/app/me/profile");
+    let started = std::time::Instant::now();
+    let (exit, value) = w.compare(&["path:/app/me/profile", "--sessions", "bob", "--wait"]);
+    let took = started.elapsed();
+    assert_eq!(exit, 0, "{value:#}");
+    // Generous: the compare itself is well under a second.
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let got = rows(&value);
+    assert_eq!(cell(&got, own, "bob")["reason"], "identity-undeclared");
+    let notices: Vec<&str> = value["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .filter(|a| a["type"] == "identity-undeclared")
+        .filter_map(|a| a["message"].as_str())
+        .collect();
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    for user in ["alice", "bob"] {
+        let named = format!(
+            "own-data needs a declared identity for {user}: the login macro sends the user-name fields `username`, `email`, `login0`, `login1` and many more: declare them with `teapot sessions set {user} --identity <value>,<value>"
+        );
+        assert_eq!(
+            notices.iter().filter(|n| n.starts_with(&named)).count(),
+            1,
+            "{notices:?}"
+        );
+    }
+    let all = value.to_string();
+    assert!(!all.contains("`login2`"), "{all}");
+    assert!(!all.contains("`user0`"), "{all}");
+    for user in ["alice", "bob"] {
+        let mail = teapot_testbed::endpoints::app::identity::email(user);
+        assert!(!all.contains(&mail), "{mail}: {all}");
+    }
+    w.assert_no_value("json", &all);
+}
+
+/// Review cr-uxh733 of bn-28z2 (th-2mu6t8): the target sets bob a token
+/// cookie naming a victim, and answers bob with the victim's note. bob's
+/// token is the target's word, not bob's identity: the cell is not own
+/// data. When the victim is alice's declared id, bob's answer holds it: a
+/// leak, surprising.
+#[test]
+fn a_token_cookie_the_target_set_never_proves_own_data() {
+    use teapot_testbed::endpoints::app::identity::VICTIM;
+    let w = World::new();
+    w.record("alice", "/app/api/me");
+    w.record("bob", "/app/api/me");
+    // bob learns the badge cookie from the target.
+    w.record("bob", "/app/me/badge");
+    let note = w.record("alice", "/app/me/note");
+    w.declare("alice");
+    w.declare("bob");
+    let (exit, value) = w.compare(&["path:/app/me/note", "--sessions", "bob", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    let bob = cell(&got, note, "bob");
+    assert_ne!(bob["class"], "own-data", "{bob:#}");
+    assert_eq!(bob["class"], "same", "the ordinary class: {bob:#}");
+    assert!(bob["surprise"].is_string(), "{bob:#}");
+    assert_eq!(value["comparison"]["counts"]["own_data"], 0, "{value:#}");
+    // The victim is alice's own id: bob's answer naming it is a leak.
+    let values = format!("alice,{VICTIM}");
+    let (exit, set) = w.json(&["sessions", "set", "alice", "--identity", &values]);
+    assert_eq!(exit, 0, "{set:#}");
+    let (exit, again) = w.compare(&["path:/app/me/note", "--sessions", "bob", "--wait"]);
+    assert_eq!(exit, 0, "{again:#}");
+    let got = rows(&again);
+    let bob = cell(&got, note, "bob");
+    assert_eq!(bob["reason"], "other-identity", "{bob:#}");
+    assert_eq!(bob["surprise"], "other-identity", "{bob:#}");
+    for (what, output) in [("first", value.to_string()), ("second", again.to_string())] {
+        assert!(!output.contains(VICTIM), "{VICTIM} in {what}: {output}");
+        w.assert_no_value(what, &output);
+    }
+}
+
+/// Review cr-uxh733 of bn-28z2: another user's identity in an answer with
+/// enough other changes to read `different` is still a finding: the
+/// compare marks it `other-identity`, and the matrix keeps it under
+/// `--surprising` with its own mark `L` (text and JSON).
+#[test]
+fn a_different_answer_with_another_users_identity_is_a_surprising_leak() {
+    let w = World::new();
+    w.record("alice", "/app/api/me");
+    w.record("bob", "/app/api/me");
+    let leak = w.record("alice", "/app/people/alice?feed=1");
+    let (exit, value) = w.compare(&["path:/app/people/", "--sessions", "bob", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    let bob = cell(&got, leak, "bob");
+    assert_eq!(bob["class"], "different", "{bob:#}");
+    assert_eq!(bob["reason"], "other-identity", "{bob:#}");
+    assert_eq!(bob["surprise"], "other-identity", "{bob:#}");
+    assert!(
+        bob["note"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("other-identity:")),
+        "{bob:#}"
+    );
+
+    let (exit, matrix) = w.checked(&["authz", "matrix", "path:/app/people/", "--surprising"]);
+    assert_eq!(exit, 0, "{matrix:#}");
+    let rows = matrix["matrix"]["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "{matrix:#}");
+    let row = &rows[0];
+    assert_eq!(row["surprising"], true, "{row:#}");
+    assert_eq!(
+        row["reasons"],
+        serde_json::json!(["other-identity"]),
+        "{row:#}"
+    );
+    let shown = row["cells"]
+        .as_array()
+        .and_then(|cells| cells.iter().find(|c| c["session"] == "bob"))
+        .expect("bob's cell");
+    assert_eq!(shown["state"], "different", "{shown:#}");
+    assert_eq!(shown["mark"], "L", "{shown:#}");
+    assert_eq!(shown["reason"], "other-identity", "{shown:#}");
+    assert_eq!(shown["surprise"], "other-identity", "{shown:#}");
+    assert_eq!(matrix["matrix"]["surprising"], 1, "{matrix:#}");
+    let out = w.run(&["authz", "matrix", "path:/app/people/", "--surprising"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let grid = stdout(&out);
+    assert!(grid.contains("1 surprising"), "{grid}");
+    assert!(
+        grid.lines()
+            .any(|l| l.starts_with("* GET") && l.split_whitespace().any(|t| t == "L")),
+        "the mark: {grid}"
+    );
+    assert!(grid.contains("other-identity"), "the note line: {grid}");
+    assert!(grid.contains("L leak:"), "the legend: {grid}");
+
+    for (what, output) in [
+        ("json", value.to_string()),
+        ("matrix", matrix.to_string()),
+        ("grid", grid),
+    ] {
+        for user in ["alice", "bob"] {
+            let mail = teapot_testbed::endpoints::app::identity::email(user);
+            assert!(!output.contains(&mail), "{mail} in {what}: {output}");
+        }
+        w.assert_no_value(what, &output);
+    }
+}
+
+/// Lead review of bn-28z2: the compare reads the first MiB of an answer.
+/// A page whose first MiB differs only in the caller's own identity and
+/// that shows every user's card after it (plain and gzip-coded) is never
+/// `own-data`: the identity check was incomplete, and the cell says so
+/// (the flag `identity_partial`, beside its own reason: review cr-2htawl).
+#[test]
+fn an_answer_past_the_read_limit_is_never_own_data() {
+    let w = World::new();
+    w.record("alice", "/app/me/identity");
+    w.record("bob", "/app/me/identity");
+    let plain = w.record("alice", "/app/me/directory");
+    let coded = w.record("alice", "/app/me/directory?enc=gzip");
+    let (exit, value) = w.compare(&[
+        "path:/app/me/directory",
+        "--all",
+        "--sessions",
+        "bob",
+        "--wait",
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    for flow in [plain, coded] {
+        let row = cell(&got, flow, "bob");
+        assert_ne!(row["class"], "own-data", "{row:#}");
+        assert!(
+            matches!(row["class"].as_str(), Some("same" | "different")),
+            "{row:#}"
+        );
+        assert_eq!(row["identity_partial"], true, "{row:#}");
+        assert_ne!(row["reason"], "identity-partial", "{row:#}");
+    }
+    assert_eq!(value["comparison"]["counts"]["own_data"], 0, "{value:#}");
+}
+
+/// Review cr-2htawl of bn-28z2: a session whose token holds more
+/// identity-named claims than the identity keeps (16) has a truncated
+/// identity: its cell is flagged `identity_partial`, counted and named in the
+/// summary, with advice, and never a silent clean. No value is shown.
+#[test]
+fn a_session_token_past_the_identity_cap_makes_its_cells_identity_partial() {
+    let w = World::new();
+    let claims = serde_json::json!({
+        "a": {"email": "a@decoy.test", "username": "a-user", "login": "a-login", "upn": "a-upn", "nickname": "a-nick"},
+        "b": {"email": "b@decoy.test", "username": "b-user", "login": "b-login", "upn": "b-upn", "nickname": "b-nick"},
+        "c": {"email": "c@decoy.test", "username": "c-user", "login": "c-login", "upn": "c-upn", "nickname": "c-nick"},
+        "d": {"email": "d@decoy.test", "username": "d-user", "login": "d-login", "upn": "d-upn", "nickname": "d-nick"},
+        "zz": {"email": "real.bob@shop.test"},
+    });
+    let token = teapot_testbed::endpoints::app::passive::jwt("none", &claims);
+    // bob's own cookie, plus the token in a header of its own.
+    let sid_file = w.root().join("crowd-sid.txt");
+    fs::write(&sid_file, format!("{}\n", w.sids[2])).expect("sid file");
+    fs::set_permissions(&sid_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let cookie = format!("sid=@{}", sid_file.display());
+    let origin = w.origin();
+    let out = w.run_with(
+        &[
+            "sessions",
+            "create",
+            "crowd",
+            "--origin",
+            &origin,
+            "--domain",
+            "127.0.0.1",
+            "--cookie",
+            &cookie,
+            "--header",
+            "X-Token: -",
+            "--json",
+        ],
+        Some(&format!("BEARER {token}\n")),
+    );
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let flow = w.record("alice", "/app/me/wallet");
+    let (exit, value) = w.compare(&[
+        "path:/app/me/wallet",
+        "--all",
+        "--sessions",
+        "crowd",
+        "--wait",
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    let row = cell(&got, flow, "crowd");
+    assert_eq!(row["identity_partial"], true, "{row:#}");
+    assert_ne!(row["reason"], "identity-partial", "{row:#}");
+    assert!(
+        value["comparison"]["counts"]["identity_partial"].as_u64() >= Some(1),
+        "{value:#}"
+    );
+    let advice = |kind: &str| {
+        value["advice"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["type"] == kind))
+            .and_then(|x| x["message"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert!(
+        advice("compared").contains("(1 identity-partial)"),
+        "{value:#}"
+    );
+    assert!(
+        advice("identity-partial").contains("review it"),
+        "{value:#}"
+    );
+    let shown = value.to_string();
+    for secret in [
+        "real.bob@shop.test",
+        "a@decoy.test",
+        token.as_str(),
+        w.sids[2].as_str(),
+    ] {
+        assert!(!shown.contains(secret), "a value is shown");
+    }
+}
+
+/// Review cr-2htawl of bn-28z2 (decision 1): a session whose token holds
+/// its e-mail one object past the depth limit has a truncated identity
+/// (the value it did not read may be the one that names the user): its
+/// cell is flagged `identity_partial` and counted, never a silent clean.
+#[test]
+fn a_session_token_value_past_the_depth_limit_makes_its_cells_identity_partial() {
+    let w = World::new();
+    let claims = serde_json::json!({"a": {"b": {"c": {"email": "real.bob@shop.test"}}}});
+    let token = teapot_testbed::endpoints::app::passive::jwt("none", &claims);
+    let sid_file = w.root().join("deep-sid.txt");
+    fs::write(&sid_file, format!("{}\n", w.sids[2])).expect("sid file");
+    fs::set_permissions(&sid_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let cookie = format!("sid=@{}", sid_file.display());
+    let origin = w.origin();
+    let out = w.run_with(
+        &[
+            "sessions",
+            "create",
+            "deep",
+            "--origin",
+            &origin,
+            "--domain",
+            "127.0.0.1",
+            "--cookie",
+            &cookie,
+            "--header",
+            "X-Token: -",
+            "--json",
+        ],
+        Some(&format!("Bearer {token}\n")),
+    );
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let flow = w.record("alice", "/app/me/wallet");
+    let (exit, value) = w.compare(&[
+        "path:/app/me/wallet",
+        "--all",
+        "--sessions",
+        "deep",
+        "--wait",
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    let row = cell(&got, flow, "deep");
+    assert_eq!(row["identity_partial"], true, "{row:#}");
+    assert_ne!(row["reason"], "identity-partial", "{row:#}");
+    assert_eq!(
+        value["comparison"]["counts"]["identity_partial"], 1,
+        "{value:#}"
+    );
+    let shown = value.to_string();
+    for secret in ["real.bob@shop.test", token.as_str(), w.sids[2].as_str()] {
+        assert!(!shown.contains(secret), "a value is shown");
+    }
+}
+
+// ---- review cr-2htawl of bn-28z2: identities follow the session --------------------------------
+
+/// The testbed's pass boards (`/app/passes/...`) count per process: one
+/// test at a time reads them.
+static PASSES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn passes_turn() -> std::sync::MutexGuard<'static, ()> {
+    PASSES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// No pass value is in `text`.
+fn assert_no_pass(what: &str, text: &str) {
+    assert!(!text.contains("tkt-"), "a pass value in {what}");
+}
+
+/// Review cr-2htawl of bn-28z2 (decision 2): every read of alice's own
+/// board issues her a new pass in a token cookie. Her references during
+/// the run rotate it twice; bob's answer shows the newest, which only the
+/// re-derived identity knows: `other-identity`. A leak of the pass she had
+/// before the run (her first) is still caught: the identity is the union.
+#[test]
+fn a_reference_whose_sends_rotate_its_token_has_its_new_and_old_subjects_caught() {
+    let _turn = passes_turn();
+    let w = World::new();
+    // Recorded as alice: her board (her first pass, learned into her jar),
+    // then her first pass's page.
+    let board = w.record("alice", "/app/passes/alice");
+    let first = w.record("alice", "/app/passes/alice/first");
+    let (exit, value) = w.compare(&["path:/app/passes/", "--all", "--sessions", "bob", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    for flow in [board, first] {
+        let row = cell(&got, flow, "bob");
+        assert_eq!(row["reason"], "other-identity", "{row:#}");
+    }
+    w.assert_no_value("the comparison", &value.to_string());
+    assert_no_pass("the comparison", &value.to_string());
+}
+
+/// Review cr-2htawl (decision 2): bob's own read of his board issues his
+/// first pass during the run (a `Set-Cookie` on the candidate's answer);
+/// the next flow's references (alice reading bob's first pass) show it:
+/// `other-identity`, which the identity derived before the run (no pass)
+/// cannot see.
+#[test]
+fn a_candidates_new_token_subject_in_a_later_reference_answer_is_caught() {
+    let _turn = passes_turn();
+    let w = World::new();
+    // The compare goes newest flow first: the board (bob's read issues
+    // his first pass), then the first pass's page.
+    let first = w.record("alice", "/app/passes/bob/first");
+    let board = w.record("alice", "/app/passes/bob");
+    let (exit, value) = w.compare(&["path:/app/passes/", "--all", "--sessions", "bob", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    assert!(cell(&got, board, "bob")["candidate"].is_u64(), "{value:#}");
+    let row = cell(&got, first, "bob");
+    assert_eq!(row["reason"], "other-identity", "{row:#}");
+    w.assert_no_value("the comparison", &value.to_string());
+    assert_no_pass("the comparison", &value.to_string());
+}
+
+/// `alicia`'s login macro of the pass boards: the form as alice, then her
+/// own board, which issues her a pass in a token cookie.
+const ALICIA_PASS_LOGIN: &str = r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/app/login"
+
+[[steps.extract]]
+name = "login_csrf"
+from = "css_selector"
+expr = "input[name=csrf_token]"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://TB/app/login"
+headers = [
+    ["Content-Type", "application/x-www-form-urlencoded"],
+]
+body = { text = "username=alice&password={{secret:alicia.password}}&csrf_token={{login_csrf}}&next=/app/account" }
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/app/passes/alice"
+"#;
+
+/// Review cr-2htawl (decision 2): alicia's jar holds a session cookie and
+/// no token (no identity), and it expired at the peer. Her first reference
+/// is logged out, her login runs and gets her first pass in a token
+/// cookie; bob's answer shows that pass: `other-identity`, from the
+/// identity re-derived after the login.
+#[test]
+fn a_reference_that_logs_in_again_has_its_new_token_subject_caught() {
+    let _turn = passes_turn();
+    let _reads = order_reads();
+    let w = World::new();
+    let at = w.testbed.http_addr();
+    let dir = w.project().join(".teapot/macros");
+    fs::create_dir_all(&dir).expect("macros dir");
+    fs::write(
+        dir.join("login-alicia.toml"),
+        ALICIA_PASS_LOGIN.replace("TB", &format!("{at}")),
+    )
+    .expect("macro");
+    let sid = log_in(at, "alice", "alice-pass-1");
+    let sid_file = w.root().join("alicia-sid.txt");
+    fs::write(&sid_file, format!("{sid}\n")).expect("sid file");
+    fs::set_permissions(&sid_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let password_file = w.root().join("alicia-password.txt");
+    fs::write(&password_file, "alice-pass-1").expect("password file");
+    fs::set_permissions(&password_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let cookie = format!("sid=@{}", sid_file.display());
+    let secret = format!("password=@{}", password_file.display());
+    let origin = w.origin();
+    let (exit, created) = w.json(&[
+        "sessions",
+        "create",
+        "alicia",
+        "--origin",
+        &origin,
+        "--domain",
+        "127.0.0.1",
+        "--cookie",
+        &cookie,
+        "--secret",
+        &secret,
+        "--login",
+        "login-alicia",
+        "--logged-out",
+        RULE,
+    ]);
+    assert_eq!(exit, 0, "{created:#}");
+    // Recorded while her cookie works: alice has no pass yet.
+    let first = w.record("alicia", "/app/passes/alice/first");
+    let expired = exchange(
+        at,
+        &format!(
+            "POST /app/_expire HTTP/1.1\r\nHost: {at}\r\nCookie: sid={sid}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(expired.starts_with("HTTP/1.1 200"), "{expired}");
+    let logins = logins_at(&w.testbed);
+    let (exit, value) = w.compare(&[
+        "path:/app/passes/",
+        "--all",
+        "--sessions",
+        "alicia,bob",
+        "--wait",
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(logins_at(&w.testbed), logins + 1, "one login: {value:#}");
+    let got = rows(&value);
+    let row = cell(&got, first, "bob");
+    assert_eq!(row["reason"], "other-identity", "{row:#}");
+    w.assert_no_value("the comparison", &value.to_string());
+    assert!(!value.to_string().contains(&sid), "alicia's cookie shown");
+    assert_no_pass("the comparison", &value.to_string());
 }
 
 /// bn-3a33 (third-party validation, bug 6): teapot's own active flows

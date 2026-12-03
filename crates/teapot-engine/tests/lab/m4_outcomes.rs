@@ -2054,6 +2054,7 @@ async fn compare(
         sender: &ctl.sender,
         matcher: Challenges::bundled(ChallengeConfig::default()).matcher(),
         same_similarity: 0.95,
+        identities: std::sync::Arc::default(),
     };
     let done = Box::pin(compare_run(
         cx,
@@ -2200,6 +2201,7 @@ fn result_rows(job: u64, sessions: &[&str]) -> Vec<NewResult> {
             length: Some(10),
             similarity: None,
             reason: None,
+            identity_partial: false,
             candidate_flow: None,
             reference_flows: Vec::new(),
             at: fixed_time(),

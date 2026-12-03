@@ -11,8 +11,9 @@
 //!    endpoints it must avoid (logout, account delete) were never acted on;
 //! 2. alice's requests to the planted catalogue, `authz compare
 //!    'path:/app/api/' --sessions bob,anon --wait`, then `authz matrix
-//!    --json`: the orders row is surprising for bob (`seen-only-as`), and no
-//!    control row carries `check` or `seen-only-as`;
+//!    --json`: the orders row is surprising for bob (`other-identity`, `L`:
+//!    alice's order names alice), and no control row carries
+//!    `other-identity`, `check` or `seen-only-as`;
 //! 3. the checkout macro (created from the shared fixture, without its login
 //!    steps: alice's session holds the cookie), `macros check` exit 0, two
 //!    runs that place one order each, `macros check` against the first run's
@@ -132,7 +133,15 @@ fn the_m4_exit_sequence_crawls_finds_the_idor_replays_the_checkout_and_acts_once
     assert_eq!(idor["reference"], "alice", "{idor:#}");
     assert_eq!(cell(idor, "alice")["mark"], "R", "{idor:#}");
     assert_eq!(cell(idor, "bob")["state"], "same", "{idor:#}");
-    assert_eq!(cell(idor, "bob")["surprise"], "seen-only-as", "{idor:#}");
+    // bn-28z2: alice's order names alice, so bob's answer holds alice's
+    // identity: the leak code comes first.
+    assert_eq!(cell(idor, "bob")["surprise"], "other-identity", "{idor:#}");
+    assert_eq!(cell(idor, "bob")["mark"], "L", "{idor:#}");
+    assert_eq!(
+        idor["reasons"],
+        serde_json::json!(["other-identity"]),
+        "{idor:#}"
+    );
     assert_eq!(cell(idor, "anon")["state"], "denied", "{idor:#}");
     // The public catalogue is marked public: correct, not a finding.
     let public = row(&matrix, "/app/api/catalog");
@@ -141,8 +150,8 @@ fn the_m4_exit_sequence_crawls_finds_the_idor_replays_the_checkout_and_acts_once
         serde_json::json!(["public"]),
         "{public:#}"
     );
-    // The controls: denied, and no row but the IDOR's says check or
-    // seen-only-as.
+    // The controls: denied, and no row but the IDOR's says other-identity,
+    // check or seen-only-as.
     let invoices = row(&matrix, "/app/api/invoices/{id}");
     assert_eq!(invoices["surprising"], false, "{invoices:#}");
     assert_eq!(cell(invoices, "bob")["state"], "denied", "{invoices:#}");
@@ -153,7 +162,9 @@ fn the_m4_exit_sequence_crawls_finds_the_idor_replays_the_checkout_and_acts_once
         }
         for c in r["cells"].as_array().expect("cells") {
             assert!(
-                c["surprise"] != "check" && c["surprise"] != "seen-only-as",
+                c["surprise"] != "check"
+                    && c["surprise"] != "seen-only-as"
+                    && c["surprise"] != "other-identity",
                 "a control marked: {r:#}"
             );
         }

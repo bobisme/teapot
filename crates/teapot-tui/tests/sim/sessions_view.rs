@@ -671,6 +671,43 @@ fn every_matrix_cell_has_one_surprise_marker_across_statuses() {
 }
 
 #[test]
+fn a_leak_cell_has_its_own_mark_words_and_colour_whatever_its_class() {
+    // bn-28z2 (review cr-uxh733): another session's identity in a
+    // `different` answer is a leak: `!L`, the leak colour, `LEAK` in words.
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        e.matrix_rows[0]["cells"][1] = cell(
+            "bob",
+            "different",
+            "L",
+            Some(200),
+            &[57],
+            Some(59),
+            Some("other-identity"),
+            Some("other-identity"),
+        );
+    });
+    let (mut sim, _feed) = opened(&fake);
+    to_matrix(&mut sim);
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    let (x, y) = screen
+        .find("!L 200")
+        .unwrap_or_else(|| panic!("{}", screen.text()));
+    let style = screen.style_at(x, y).expect("a cell");
+    assert_eq!(style.fg, Role::Leak.style().fg);
+    assert_ne!(style.fg, Role::Error.style().fg);
+    assert_ne!(style.fg, Role::Warning.style().fg);
+    key(&mut sim, KeyCode::Right);
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(
+        words.contains("LEAK, different: this answer holds another session's identity"),
+        "{words}"
+    );
+    assert!(words.contains("SURPRISING, leak:"), "{words}");
+}
+
+#[test]
 fn a_cell_from_an_older_compare_names_its_own_reference() {
     // bn-2p5n: the row's reference is alice (the newest compare), bob's
     // cell is from a compare against carol.

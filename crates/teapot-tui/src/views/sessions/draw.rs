@@ -65,6 +65,9 @@ fn reason_words(code: &str) -> Cow<'static, str> {
 
 fn surprise_words(surprise: Surprise, row: &MatrixRow) -> String {
     match surprise {
+        Surprise::OtherIdentity => {
+            "leak: another session's identity is in this answer (other-identity)".to_owned()
+        }
         Surprise::Public => "public: anonymous gets the same answer".to_owned(),
         Surprise::SeenOnlyAs => {
             let seen = row.seen_in.as_ref().map_or_default(|s| s.join(", "));
@@ -74,6 +77,14 @@ fn surprise_words(surprise: Surprise, row: &MatrixRow) -> String {
             )
         }
         Surprise::Check => "check: this session got what the reference got".to_owned(),
+        Surprise::OwnData => {
+            "own data?: the same once each viewer's identity is masked; whose the rest is, is not proven"
+                .to_owned()
+        }
+        Surprise::IdentityPartial => {
+            "identity check cut: a cap or a cut body; what was not read may name another session"
+                .to_owned()
+        }
     }
 }
 
@@ -90,6 +101,15 @@ fn endpoint(row: &MatrixRow) -> String {
 /// The cell's state in words.
 fn state_words(row: &MatrixRow, cell: &MatrixCell) -> String {
     let reason = cell.reason.as_deref().map(reason_words);
+    // bn-28z2: a leak reads as one whatever the class.
+    if cell.surprise == Some(Surprise::OtherIdentity) {
+        let class = match cell.state.as_str() {
+            "same" => "same",
+            "different" => "different",
+            _ => "judged",
+        };
+        return format!("LEAK, {class}: this answer holds another session's identity");
+    }
     // bn-2p5n: the cell's own comparison's reference, which an older cell
     // can have different from the row's.
     let reference = words(
@@ -102,6 +122,10 @@ fn state_words(row: &MatrixRow, cell: &MatrixCell) -> String {
     match cell.state.as_str() {
         "same" => format!("same: got what {reference} got"),
         "different" => format!("different from what {reference} got"),
+        // Review cr-uxh733: masking explains a cell, it never clears one.
+        "own-data" => format!(
+            "own data?: got what {reference} got once each viewer's identity is masked; review it"
+        ),
         "denied" => format!("denied{}", reason.map_or_default(|r| format!(" ({r})"))),
         "blocked" => format!(
             "blocked, not judged{}",
@@ -191,7 +215,7 @@ fn to_the_second(at: &str) -> String {
 /// colours it.
 fn state_role(state: &str) -> Role {
     match state {
-        "same" => Role::Error,
+        "same" | "own-data" => Role::Error,
         "different" => Role::Accent,
         "denied" => Role::Success,
         "blocked" => Role::Warning,
@@ -876,6 +900,14 @@ impl SessionsView {
                 let text = cell
                     .status
                     .map_or_else(|| cell.mark.clone(), |s| format!("{} {s}", cell.mark));
+                // bn-28z2: a leak has its own colour, and the surprise
+                // marker so it reads without colour too.
+                if cell.surprise == Some(Surprise::OtherIdentity) {
+                    return GridCell::new(
+                        format!("{}{text}", crate::render_backend::grid::SURPRISE_MARK),
+                        Role::Leak,
+                    );
+                }
                 let out = GridCell::new(text, state_role(&cell.state));
                 // bn-8j9s: one surprise marker per cell. The `S!` mark is
                 // already the marker; the grid's own `!` would double it

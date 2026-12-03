@@ -181,7 +181,114 @@ first challenge prints the command that does. See
   review. Shared data can legitimately read `same`, including on public
   endpoints. Inspect the response diff and the application's access policy
   before reporting a defect. Baseline variation is handled by `bn-bwr2`
-  (`97e2b88a`). See [M4 exit](../notes/m4-exit.md#8-left-out-of-m4-and-where-it-went).
+  (`97e2b88a`). Each session's own identity (user name, e-mail, long user
+  id) is masked first (`bn-28z2`). A page that differs only in whose name
+  it shows is `own-data`, not `same`. `own-data` is a hint for review,
+  never a pass: equal answers around each viewer's name do not prove the
+  rest is the viewer's own (a `{"viewer": ...}` envelope or a "Signed in
+  as" banner around another user's data reads the same way). So an
+  `own-data` cell is surprising like `same` (reason `own-data`, kept under
+  `authz matrix --surprising`, a finding of the scan's `authz.idor` like
+  `same`) and never a control. The scan masks identities as the compare
+  does, from each named session's declared identity and the values
+  derived from what the project holds (token claims, the login macro's
+  literals, stored "who am I" answers); it sends no extra request for
+  them. A cell is `own-data` only when the two
+  answers are byte for byte identical apart from each user's own
+  *declared* values:
+  the session's `identity` list (`sessions set NAME --identity
+  NAME,EMAIL,ID`), and nothing else. Values the target can set or shape
+  (JWT claims of any cookie or header, "who am I" answers, the literal
+  user-name fields of the login macro, which can come from a captured
+  login form with a hidden or script-made field) never prove `own-data`;
+  they still flag a leak. A session with nothing declared never gets
+  `own-data`: such a cell keeps its class with the reason
+  `identity-undeclared`, and the compare says once per session what to
+  declare. When the login macro sends a literal user-name field whose
+  value the session keeps, the notice names the field
+  (`` the login macro sends a user-name field `username` ``), never its
+  value: at most four names, then `and N more` (`many` past 999).
+  `own-data` rows are stored with the reason `declared-identity`; every
+  `own-data` row, with it or without it (an older run), reads as written
+  and is surprising; no stored class is ever rebuilt from a similarity. A
+  value both users share (a tenant, a company name) is not masked for this and must
+  sit in the same place in both answers. Anything else that differs (a
+  timestamp, a request id, an id or shared value moved to another field)
+  leaves the ordinary `same` or `different`. One user's identity in another's
+  answer is still `same` (or `different`) with the reason
+  `other-identity`, and is surprising whatever its class: `authz matrix`
+  marks it `L` and keeps it under `--surprising`. This is looked for
+  whatever the status and the class: a 500 that holds another user's
+  identity is `different` with `other-identity`, and a 401, 403, 404,
+  redirect or logged-out answer that does is `denied` with the reason
+  `other-identity` (the denial's own reason gives way). In the scan, such
+  a cell is an `authz.idor` finding whatever its class, anonymous
+  included. A value one session
+  declared and the other only derived counts as the declaring session's.
+  Each comparison replaces the values with one sentinel that no compared
+  answer holds. A byte form that stands for values of both sessions
+  without being one value both have (one's e-mail `a@b.test`, also
+  matched as `a%40b.test`, and the other's literal value `a%40b.test`)
+  is ambiguous: its match is neither session's, gives no
+  `other-identity` on its own, and makes the check partial. The derived values come from the session's JWT claims
+  (decoded, never verified) and its own "who am I" answers (`/me`,
+  `/whoami`, `/userinfo`, `/profile`); a session with no value at all is
+  judged as before. A binary answer is not masked: a binary second or
+  further owner sample is left out of the identity check (it never turns
+  the check off), and a binary owner reference or candidate answer makes
+  the check partial (or `other-identity` when the other
+  session's value is in a text answer). An incomplete mask
+  (a cap; the comparison's step budget, which each answer's one identity
+  scan is charged to, running out; an answer past the 1 MiB read, or not captured or decoded whole;
+  answers that hold every sentinel tried) decides nothing, and so does a
+  session identity that was cut while it was made. Every bound that
+  stops reading a possible source makes the identity truncated (the
+  value not read may be the one that names the user): a usable value
+  past the 16 a session keeps (its declared values first, and they
+  always survive); a token over the 16 KiB decode limit; an object
+  past the third level of a token, a "who am I" answer or a login
+  macro's JSON body that holds an identity-named value the session
+  does not already have (arrays are not read at any depth); a "who am
+  I" answer cut at 64 KiB, not captured whole or unreadable; a ninth
+  "who am I" answer that names a new value (answers that only repeat
+  known values do not count), or answers past 1 MiB read; and a window
+  of the session's newest 500 2xx JSON flows that is full, so older
+  answers were not looked at. A duplicate or an unusable value never
+  does. Every cell with a truncated session, as reference or as
+  candidate, is partial. A session's identity also follows the session
+  during a run. The session registry gives each session its own token
+  version count and keeps a history of its last 32 token versions: every
+  change in memory (a learned `Set-Cookie` or cookie removal, a login run
+  again, a write, a read back from the store) that changes the session's
+  token-bearing header or cookie values appends them, under the same
+  lock as the change. After each send as the session, and before a
+  flow's cells are judged, every version past the one last read is read
+  and the identity is the union of all of them, so a token that one
+  send learned and another replaced before the read is still in it, and
+  a leak of any of them is caught. The count goes on across a removal
+  and a read back, and never gives a version twice. Removing a session
+  (`sessions remove`, or a read back that finds its row deleted) purges
+  its token values from the history, each zeroed in memory as it is
+  dropped, and keeps only the count: a reader that had not read every
+  version before the removal is truncated, also once the same name is
+  made again. A version the
+  history dropped before it was read (more than 32 changes between two
+  reads) makes the identity truncated; a session not in memory makes its
+  cells partial. Partial is a flag beside the class and the reason
+  (`identity_partial` in `authz compare` rows and in the stored result,
+  schema version 12), never in their place: a 403, redirect, logged-out
+  or challenged answer whose pass was cut keeps its own reason, and the
+  scan's controls and findings follow the class and the reason alone.
+  The flag only adds a review signal: such a cell is surprising (`authz
+  matrix` marks it `I` and keeps it under `--surprising`), because what
+  the pass did not read may name another user, and a finding whose cell
+  or control is partial carries `identity_partial` and the note
+  `identity_note` in its detail. A partial `denied` or `different` cell is
+  still the scan's control, so a truncated owner identity never turns a
+  finding off. A row an earlier build stored with the reason
+  `identity-partial` reads as flagged. Limit: masking cannot tell whose the rest of
+  a page is, which is why `own-data` stays surprising; there is no
+  structured owner evidence yet. See [M4 exit](../notes/m4-exit.md#8-left-out-of-m4-and-where-it-went).
 - Macro correlation is heuristic and can miss values created client-side.
   Use `macros check` to review unexplained values and `macros verify` only
   where repeating the sequence is authorized and safe. The two commands

@@ -12,6 +12,8 @@ workspace = true
 # Sans-io: nothing here may pull in asupersync, frankentui, rusqlite or any
 # I/O runtime. Owners per dependency: notes/m1-layout.md.
 [dependencies]
+# bn-28z2 (review cr-2htawl): one scan per body for every identity pattern.
+aho-corasick.workspace = true
 base64.workspace = true
 # bn-2xvu (M5): finding fingerprints and lead merge keys (core/findings) are
 # BLAKE3, stored and compared across runs; teapot-store already uses it.
@@ -36,6 +38,8 @@ sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
 url.workspace = true
+# bn-28z2 (review cr-2htawl): `session::Secret` zeroes its bytes on drop.
+zeroize.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]

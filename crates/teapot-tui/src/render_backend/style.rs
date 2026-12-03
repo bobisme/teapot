@@ -205,6 +205,9 @@ pub enum Role {
     Error,
     /// Something that worked.
     Success,
+    /// A leak: another user's identity in an answer (an authz cell with the
+    /// reason `other-identity`). Its own colour, apart from `same`'s error.
+    Leak,
 }
 
 impl Role {
@@ -221,6 +224,7 @@ impl Role {
             Self::Warning => Style::new().fg(Color::YELLOW).bold(),
             Self::Error => Style::new().fg(Color::RED).bold(),
             Self::Success => Style::new().fg(Color::GREEN),
+            Self::Leak => Style::new().fg(Color::MAGENTA).bold(),
         }
     }
 }

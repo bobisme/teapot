@@ -45,8 +45,24 @@
 //! For each named session other than the owner whose cell is `same` (the
 //! comparison `authz compare` makes: references masked by the baseline of
 //! [`REFERENCES`] answers, ids and clocks by name, a confirming answer on a
-//! small difference), and only when a control holds: the anonymous cell,
-//! or another named session's, is `denied` or `different`. When the
+//! small difference) or `own-data` (the same once each viewer's identity is
+//! masked: that explains the cell, it never clears it, so it is reported as
+//! a `same` is, with `detail.reason` `own-data` and `detail.why` saying
+//! what is not proven; review cr-uxh733 of bn-28z2), and only when a
+//! control holds: the anonymous cell, or another named session's, is
+//! `denied` or `different` (never `own-data`, never a cell with the reason
+//! `other-identity`). A cell whose identity pass was cut
+//! (`identity_partial`, review cr-2htawl of bn-28z2) is still a control:
+//! the flag is an annotation beside the class, never in its place, so a
+//! truncated owner identity never turns a finding off. A cell with the reason
+//! `other-identity` (the owner's identity in another session's answer,
+//! anonymous too, whatever its class: a `denied` 403 that names the owner)
+//! is a finding with or without a control, `detail.reason`
+//! `other-identity`; its `detail.control` is null when none holds. A cell
+//! flagged `identity_partial` is a finding only when the rules above make
+//! it one; a finding whose cell or control is flagged says so
+//! (`detail.identity_partial`, and `detail.identity_note` what it means): a
+//! flag for review, never a leak claim. When the
 //! anonymous answer is the same too, the endpoint is public by design and
 //! nothing is reported. A challenged, refused or skipped answer is never
 //! evidence (`blocked` and `skipped` cells are not `same`). One finding per
@@ -72,6 +88,22 @@
 //! --verify` then judges the replay against the recorded answer of the other
 //! session's flow and answers `reproduces` or `changed`, never `fixed`.
 //!
+//! # Identities
+//!
+//! Review cr-uxh733 of bn-28z2: the scan masks each session's identity as
+//! `authz compare` does, with the same derivation
+//! (`crate::authz::identity::derive`, [`identities_of`]): each named
+//! session's declared identity (`sessions set NAME --identity`), then the
+//! values derived from what the project already holds (the JWT claims of
+//! its tokens, its login macro's literal user-name fields, its stored
+//! "who am I" answers). The derivation sends nothing: no "who am I" page is
+//! fetched for the scan. It runs once per scan, with its own caps; then
+//! each session's identity follows the session (review cr-2htawl of
+//! bn-28z2: a send that learns a cookie or logs in again has its tokens
+//! read again, and the identity is the union of old and new,
+//! `crate::authz::identity::Live`). No value reaches a finding, a result
+//! row or a log.
+//!
 //! # Cells
 //!
 //! Every cell (owner excluded) is stored in `authz_results` under the scan's
@@ -81,7 +113,7 @@
 //! Owner: bn-3twn (M5, notes/m5-layout.md).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use asupersync::Cx;
 use serde_json::{Value, json};
@@ -99,6 +131,7 @@ use teapot_lua::ops::JobId;
 use teapot_store::config::Config;
 use teapot_store::config::authz::Authz;
 
+use crate::authz::identity::Live;
 use crate::authz::{Cell, CompareEnv, FlowOutcome, Sending, StoreSink, Target, compare_flow_with};
 use crate::engine::EngineCtx;
 use crate::findings::{CheckInfo, CheckReport};
@@ -390,9 +423,42 @@ fn sessions_of(
     Ok((owner, candidates))
 }
 
-/// One work item of the scan: the comparison at one endpoint (module
-/// docs). `named` is `--sessions` (the report's settings). `Err` is the
-/// skip word of an endpoint skipped before anything was sent.
+/// The identities of a scan's named sessions, derived once per scan and
+/// then kept in step with each session ([`identities_of`]).
+pub type ScanIdentities = Arc<OnceLock<Arc<Live>>>;
+
+/// Review cr-uxh733 of bn-28z2: the identities `authz.idor` masks, as
+/// `authz compare` derives them (`crate::authz::identity::derive`): each
+/// named session's declared identity, then what is derived from what the
+/// project already holds (its tokens, its login macro's literals, its
+/// stored "who am I" answers). The derivation sends nothing. Derived once
+/// per scan (`cache`), with the derivation's own caps, then kept in step
+/// with each session's generation (review cr-2htawl of bn-28z2: a send
+/// that learns a cookie or logs in again changes a session; `Live`);
+/// never shown.
+fn identities_of(engine: &EngineCtx, named: &[String], cache: &OnceLock<Arc<Live>>) -> Arc<Live> {
+    Arc::clone(cache.get_or_init(|| {
+        let sessions: Vec<SessionRef> = named
+            .iter()
+            .filter_map(|n| SessionRef::parse(n).ok())
+            .filter(|s| matches!(s, SessionRef::Named(_)))
+            .collect();
+        let reader = crate::commands::flows::open_reader(engine).ok();
+        crate::authz::identity::derive(
+            engine.sessions.sessions(),
+            &engine.project,
+            reader.as_ref(),
+            &sessions,
+        )
+        .live
+    }))
+}
+
+/// One work item of the scan: the comparison at one endpoint (module docs).
+///
+/// `named` is `--sessions` (the report's settings); `identities` the
+/// scan's [`ScanIdentities`]. `Err` is the skip word of an endpoint skipped
+/// before anything was sent.
 ///
 /// # Errors
 ///
@@ -402,6 +468,7 @@ pub async fn run(
     engine: &Arc<EngineCtx>,
     run: &ActiveRun,
     named: &[String],
+    identities: &OnceLock<Arc<Live>>,
 ) -> Result<ActiveOutcome, &'static str> {
     let active = &run.target;
     let (owner, candidates) = sessions_of(active.flow.flow.annotations.session.as_deref(), named)?;
@@ -428,6 +495,8 @@ pub async fn run(
         sender: &engine.sessions,
         matcher: engine.challenges.matcher(),
         same_similarity: same_similarity(engine),
+        // Review cr-uxh733 of bn-28z2: the compare's identities.
+        identities: identities_of(engine, named, identities),
     };
     let how = Sending {
         origin: Origin::Scan,
@@ -505,6 +574,7 @@ fn facts(cell: &Cell) -> Value {
         "session": cell.session,
         "class": cell.class,
         "reason": cell.reason,
+        "identity_partial": cell.identity_partial,
         "status": cell.status,
         "length": cell.length,
         "similarity": cell.similarity,
@@ -512,11 +582,20 @@ fn facts(cell: &Cell) -> Value {
 }
 
 /// The control of `other`'s `same`: the anonymous cell, else another named
-/// session's, that is `denied` or `different`. `None` when no control
-/// holds (anonymous got the same answer too: public by design; or no
-/// control was judged).
+/// session's, that is `denied` or `different` and holds no other session's
+/// identity. `None` when no control holds (anonymous got the same answer
+/// too: public by design; or no control was judged).
 fn control<'a>(cells: &'a [Cell], other: &Cell) -> Option<&'a Cell> {
-    let refused_or_other = |c: &&Cell| c.class == "denied" || c.class == "different";
+    // Review cr-uxh733 of bn-28z2: `own-data` is never a control (masking
+    // explains a cell, it never clears one), and neither is a cell that
+    // holds another session's identity (a leak, whatever its class). Review
+    // cr-2htawl: a cell whose identity check was partial still is: the
+    // flag only adds a review signal, and an owner whose identity the
+    // target cut must not turn every control off.
+    let refused_or_other = |c: &&Cell| {
+        use teapot_api::commands::authz_compare::reasons::OTHER_IDENTITY;
+        matches!(c.class, "denied" | "different") && c.reason.as_deref() != Some(OTHER_IDENTITY)
+    };
     let anon = cells
         .iter()
         .find(|c| c.session == teapot_core::session::ANON);
@@ -543,12 +622,34 @@ fn reports(
     let owner = owner.as_str();
     let mut out = Vec::new();
     for (cell, word) in flow.cells.iter().zip(words) {
-        if cell.class != "same" || cell.session == teapot_core::session::ANON {
+        let own_data = cell.class == "own-data";
+        // Review cr-uxh733: the reference session's identity in this
+        // answer reached another session (anonymous too), whatever the
+        // class: a finding with or without a control.
+        let leak = cell.reason.as_deref()
+            == Some(teapot_api::commands::authz_compare::reasons::OTHER_IDENTITY);
+        if !leak
+            && (!(cell.class == "same" || own_data) || cell.session == teapot_core::session::ANON)
+        {
             continue;
         }
-        let Some(control) = control(&flow.cells, cell) else {
+        let control = control(&flow.cells, cell);
+        if control.is_none() && !leak {
             continue;
+        }
+        let (reason, why) = if leak {
+            (
+                Some(teapot_api::commands::authz_compare::reasons::OTHER_IDENTITY),
+                Some(teapot_core::authz::Surprise::OtherIdentity.compare_note()),
+            )
+        } else if own_data {
+            (Some("own-data"), Some(teapot_core::authz::OWN_DATA_NOTE))
+        } else {
+            (None, None)
         };
+        // Review cr-2htawl: a partial identity check is a note beside the
+        // finding (the cell's own or its control's), never in its place.
+        let partial = cell.identity_partial || control.is_some_and(|c| c.identity_partial);
         let mut report = CheckReport::new(endpoint.clone());
         report.point = Some(PointRef {
             id: format!("sessions:{owner}:{}", cell.session),
@@ -569,12 +670,16 @@ fn reports(
             "as": cell.session,
             "class": cell.class,
             "note": word.map(teapot_core::authz::Surprise::as_str),
+            "reason": reason,
+            "why": why,
+            "identity_partial": partial,
+            "identity_note": partial.then_some(teapot_core::authz::IDENTITY_PARTIAL_NOTE),
             "status": cell.status,
             "length": cell.length,
             "masked": cell.masked,
             "references": flow.references.len(),
             "confirmed": flow.confirmed,
-            "control": facts(control),
+            "control": control.map(facts),
             "cells": flow.cells.iter().map(facts).collect::<Vec<_>>(),
             "retest": "no response rule: the proof is two sessions' answers compared, so findings \
                        repro --verify judges the replay against this session's recorded answer \
@@ -592,7 +697,9 @@ fn reports(
         for id in &flow.references {
             evidence.push(evidence_of(*id, EvidenceRole::Baseline, owner, "reference"));
         }
-        if let Some(id) = control.candidate {
+        if let Some(control) = control
+            && let Some(id) = control.candidate
+        {
             evidence.push(evidence_of(
                 id,
                 EvidenceRole::Control,
@@ -634,6 +741,7 @@ mod tests {
             length: Some(10),
             similarity: None,
             masked: true,
+            identity_partial: false,
             candidate: Some(FlowId(7)),
         }
     }
@@ -762,6 +870,402 @@ mod tests {
         let found = reports(&alice(), &unrelated, &endpoint(), 9);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].detail["control"]["session"], "carol");
+    }
+
+    /// Review cr-uxh733 of bn-28z2: masking explains a cell, it never
+    /// clears one. Two `own-data` cases (a viewer envelope around another
+    /// user's balance and secret, an HTML "Signed in as" banner around a
+    /// constant payload) are classified `own-data` with declared
+    /// identities, and each is a finding as a `same` would be, with the
+    /// reason `own-data`. An `own-data` cell is never a control.
+    #[test]
+    fn own_data_is_a_finding_like_same_and_never_a_control() {
+        use teapot_core::authz::{Identities, Identity};
+        fn at<'a>(headers: &'a Headers, body: &'a str) -> Reply<'a> {
+            Reply {
+                status: Some(200),
+                headers,
+                body: body.as_bytes(),
+            }
+        }
+        let declared = |v: &str| Identity::of([v], Vec::<&str>::new());
+        let (alice_id, bob_id) = (declared("alice"), declared("bobby"));
+        let json =
+            |viewer: &str| format!(r#"{{"viewer":"{viewer}","balance":100000,"secret":"victim"}}"#);
+        let html = |viewer: &str| {
+            format!(
+                "<html><body><p>Signed in as {viewer}</p><h1>Account 4111</h1>\
+                 <p>Balance 100000, secret victim</p></body></html>"
+            )
+        };
+        for (kind, body) in [
+            ("application/json", &json as &dyn Fn(&str) -> String),
+            ("text/html", &html),
+        ] {
+            let mut h = Headers::default();
+            h.push("content-type", kind);
+            let (r, c) = (body("alice"), body("bobby"));
+            let verdict = classify(
+                at(&h, &r),
+                at(&h, &c),
+                &Context {
+                    second_reference: Some(at(&h, &r)),
+                    identities: Some(Identities {
+                        reference: &alice_id,
+                        candidate: &bob_id,
+                    }),
+                    ..Context::default()
+                },
+            );
+            assert!(
+                matches!(verdict.class, Class::OwnData { .. }),
+                "{kind}: {verdict:?}"
+            );
+            let flow = outcome(vec![cell("bob", "own-data"), cell("anon", "denied")]);
+            let found = reports(&alice(), &flow, &endpoint(), 9);
+            assert_eq!(found.len(), 1, "{kind}: a finding");
+            assert_eq!(found[0].detail["reason"], "own-data");
+            assert_eq!(found[0].detail["note"], "own-data");
+            assert!(
+                found[0].detail["why"]
+                    .as_str()
+                    .is_some_and(|w| w.contains("not proven")),
+                "{:?}",
+                found[0].detail
+            );
+        }
+        // An `own-data` cell is no control for another session's `same`
+        // (nor a `same` for it): no control holds, nothing is reported.
+        let flow = outcome(vec![cell("bob", "same"), cell("carol", "own-data")]);
+        assert!(reports(&alice(), &flow, &endpoint(), 9).is_empty());
+    }
+
+    /// Review cr-uxh733 of bn-28z2: a cell whose answer holds the owner's
+    /// identity is a finding whatever its class (a `denied` 403 that names
+    /// alice), anonymous too, with or without a control.
+    #[test]
+    fn another_sessions_identity_is_a_finding_whatever_the_class() {
+        let leak = |session: &str, class: &'static str| {
+            let mut c = cell(session, class);
+            c.reason =
+                Some(teapot_api::commands::authz_compare::reasons::OTHER_IDENTITY.to_owned());
+            c
+        };
+        let flow = outcome(vec![leak("bob", "denied"), leak("anon", "different")]);
+        let found = reports(&alice(), &flow, &endpoint(), 9);
+        let ids: Vec<&str> = found
+            .iter()
+            .filter_map(|r| r.point.as_ref().map(|p| p.id.as_str()))
+            .collect();
+        assert_eq!(ids, ["sessions:alice:bob", "sessions:alice:anon"]);
+        for f in &found {
+            assert_eq!(f.detail["reason"], "other-identity", "{:?}", f.detail);
+            assert!(f.detail["control"].is_null(), "no control: {:?}", f.detail);
+        }
+        // The same classes without the leak are no finding.
+        let flow = outcome(vec![cell("bob", "denied"), cell("anon", "different")]);
+        assert!(reports(&alice(), &flow, &endpoint(), 9).is_empty());
+    }
+
+    /// Review cr-2htawl of bn-28z2 (round 20): a cut identity pass is an
+    /// annotation beside the class, never in its place. A cut `denied` anon
+    /// is still the control of bob's `same`; the finding is reported with
+    /// the partial note. A cut cell is no finding of its own.
+    #[test]
+    fn a_cut_identity_pass_is_a_note_beside_the_class_never_in_its_place() {
+        let partial = |session: &str, class: &'static str| {
+            let mut c = cell(session, class);
+            c.identity_partial = true;
+            c
+        };
+        let flow = outcome(vec![cell("bob", "same"), partial("anon", "denied")]);
+        let found = reports(&alice(), &flow, &endpoint(), 9);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].detail["control"]["session"], "anon");
+        assert_eq!(found[0].detail["identity_partial"], true);
+        assert_eq!(
+            found[0].detail["identity_note"],
+            teapot_core::authz::IDENTITY_PARTIAL_NOTE
+        );
+        assert!(found[0].detail["reason"].is_null(), "{:?}", found[0].detail);
+        let flow = outcome(vec![partial("bob", "denied"), partial("anon", "different")]);
+        assert!(reports(&alice(), &flow, &endpoint(), 9).is_empty());
+        // A cut `same` with a whole control is a finding with the note.
+        let flow = outcome(vec![partial("bob", "same"), cell("anon", "denied")]);
+        let found = reports(&alice(), &flow, &endpoint(), 9);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].detail["identity_partial"], true);
+        assert!(found[0].detail["reason"].is_null(), "{:?}", found[0].detail);
+        // Whole on both sides: no note.
+        let flow = outcome(vec![cell("bob", "same"), cell("anon", "denied")]);
+        let found = reports(&alice(), &flow, &endpoint(), 9);
+        assert_eq!(found[0].detail["identity_partial"], false);
+        assert!(found[0].detail["identity_note"].is_null());
+    }
+
+    /// Review cr-2htawl of bn-28z2: a binary owner sample (the third, or
+    /// the second) never turns the identity pass off. bob's text answer
+    /// that holds alice's identity, declared or derived, denied or
+    /// different, is `other-identity` and an `authz.idor` finding. A binary
+    /// candidate is flagged `identity_partial`: never a silent drop.
+    #[test]
+    fn a_binary_owner_sample_never_hides_a_leak_from_the_scan() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use teapot_api::commands::authz_compare::reasons::OTHER_IDENTITY;
+        use teapot_core::authz::Identity;
+        let json = "application/json";
+        let octets = "application/octet-stream";
+        let text: &[u8] = br#"{"email":"alice@shop.test","orders":[1001,1002],"total_cents":2500}"#;
+        let mut octet_body = vec![0_u8, 1, 2, 0, 0, 7];
+        octet_body.extend_from_slice(b"alice@shop.test");
+        octet_body.extend_from_slice(&[0, 9, 0, 0]);
+        let denied: &[u8] = br#"{"error":"not yours","owner":"alice@shop.test"}"#;
+        let different: &[u8] = br#"{"kind":"audit","entries":[{"by":"alice@shop.test","at":"x"},{"by":"system","at":"y"}],"page":3,"of":9}"#;
+        let bob = Identity::of(["bobby@shop.test"], Vec::<&str>::new());
+        let declared = Identity::of(["alice@shop.test"], Vec::<&str>::new());
+        let derived = Identity::of(Vec::<&str>::new(), ["alice@shop.test"]);
+        for (who, owner) in [("declared", declared), ("derived", derived)] {
+            let ids: crate::authz::identity::Identities = Arc::new(BTreeMap::from([
+                ("alice".to_owned(), owner),
+                ("bob".to_owned(), bob.clone()),
+            ]));
+            for (status, body, class) in [(403, denied, "denied"), (200, different, "different")] {
+                for (where_, refs) in [
+                    (
+                        "third",
+                        [
+                            (200, json, text),
+                            (200, json, text),
+                            (200, octets, &octet_body[..]),
+                        ],
+                    ),
+                    (
+                        "second",
+                        [
+                            (200, json, text),
+                            (200, octets, &octet_body[..]),
+                            (200, json, text),
+                        ],
+                    ),
+                ] {
+                    let what = format!("{who} {class} binary {where_}");
+                    let leak = crate::authz::judged_for_test(&refs, (status, json, body), &ids);
+                    assert_eq!(leak.class, class, "{what}");
+                    assert_eq!(leak.reason.as_deref(), Some(OTHER_IDENTITY), "{what}");
+                    let flow = outcome(vec![leak, cell("anon", "denied")]);
+                    let found = reports(&alice(), &flow, &endpoint(), 9);
+                    assert_eq!(found.len(), 1, "{what}");
+                    assert_eq!(found[0].detail["reason"], "other-identity", "{what}");
+                }
+            }
+            // A binary candidate cannot be judged: partial, never nothing.
+            let refs = [(200, json, text), (200, json, text), (200, json, text)];
+            let cut = crate::authz::judged_for_test(&refs, (200, octets, &octet_body), &ids);
+            assert_eq!(cut.class, "different", "{who}");
+            assert!(cut.identity_partial, "{who}");
+            assert_eq!(cut.reason, None, "{who}");
+        }
+    }
+
+    /// Review cr-2htawl of bn-28z2: a cell that involves a session whose
+    /// identity is truncated (here only the candidate's: a token's claims
+    /// past the cap) is flagged `identity_partial` beside its own reason and
+    /// is review-worthy, whether its class is `different` or `denied`; a
+    /// `same` one is a finding as `same` is, with the partial note.
+    #[test]
+    fn a_truncated_identity_makes_the_cell_partial_and_review_worthy() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use teapot_api::commands::authz_compare::reasons::OTHER_IDENTITY;
+        use teapot_core::authz::{Added, Identity, Surprise};
+        let json = "application/json";
+        let text: &[u8] = br#"{"email":"alice@shop.test","orders":[1001,1002],"total_cents":2500}"#;
+        let mut crowded = Identity::new(
+            (0..teapot_core::authz::identity::MAX_VALUES).map(|n| format!("decoy-{n}@x.test")),
+        );
+        assert_eq!(crowded.push("bobby@shop.test"), Added::Capped);
+        let ids: crate::authz::identity::Identities = Arc::new(BTreeMap::from([
+            (
+                "alice".to_owned(),
+                Identity::of(["alice@shop.test"], Vec::<&str>::new()),
+            ),
+            ("bob".to_owned(), crowded),
+        ]));
+        let refs = [(200, json, text), (200, json, text), (200, json, text)];
+        let owner = alice();
+        for (status, body, class) in [
+            (
+                200,
+                &br#"{"orders":[7,8],"note":"nothing to see"}"#[..],
+                "different",
+            ),
+            (403, &br#"{"error":"forbidden"}"#[..], "denied"),
+        ] {
+            let got = crate::authz::judged_for_test(&refs, (status, json, body), &ids);
+            assert_eq!(got.class, class);
+            assert!(got.identity_partial, "{class}");
+            assert_ne!(got.reason.as_deref(), Some(OTHER_IDENTITY), "{class}");
+            assert_eq!(
+                crate::authz::notes(Some(&owner), std::slice::from_ref(&got), None),
+                vec![Some(Surprise::IdentityPartial)],
+                "{class}"
+            );
+        }
+        // A `same` answer that names nobody: the truncated identity still
+        // makes it partial, and it is a finding as `same` is.
+        let plain: &[u8] = br#"{"orders":[1001,1002],"total_cents":2500}"#;
+        let refs = [(200, json, plain), (200, json, plain), (200, json, plain)];
+        let same = crate::authz::judged_for_test(&refs, (200, json, plain), &ids);
+        assert_eq!(same.class, "same");
+        assert!(same.identity_partial);
+        assert_eq!(same.reason, None);
+        let flow = outcome(vec![same, cell("anon", "denied")]);
+        let found = reports(&alice(), &flow, &endpoint(), 9);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].detail["reason"].is_null());
+        assert_eq!(found[0].detail["identity_partial"], true);
+        assert_eq!(
+            found[0].detail["identity_note"],
+            teapot_core::authz::IDENTITY_PARTIAL_NOTE
+        );
+    }
+
+    /// Review cr-2htawl of bn-28z2 (decision 1): bob's token holds his
+    /// e-mail one object past the depth limit, so his identity is
+    /// truncated; a `denied` cell with him is flagged `identity_partial`
+    /// and review-worthy, and keeps its class and reason.
+    #[test]
+    fn a_value_past_the_depth_limit_makes_the_scans_cell_partial() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use teapot_api::commands::authz_compare::reasons::OTHER_IDENTITY;
+        use teapot_core::authz::{Identity, Surprise};
+        let deep = crate::authz::identity::derived_from_token_for_test(
+            &serde_json::json!({"a": {"b": {"c": {"email": "bobby@shop.test"}}}}),
+        );
+        assert!(deep.truncated() && deep.is_empty(), "{deep:?}");
+        let ids: crate::authz::identity::Identities = Arc::new(BTreeMap::from([
+            (
+                "alice".to_owned(),
+                Identity::of(["alice@shop.test"], Vec::<&str>::new()),
+            ),
+            ("bob".to_owned(), deep),
+        ]));
+        let json = "application/json";
+        let text: &[u8] = br#"{"orders":[1001,1002],"total_cents":2500}"#;
+        let refs = [(200, json, text), (200, json, text), (200, json, text)];
+        let got = crate::authz::judged_for_test(&refs, (403, json, br#"{"error":"no"}"#), &ids);
+        assert_eq!(got.class, "denied");
+        assert!(got.identity_partial);
+        assert_ne!(got.reason.as_deref(), Some(OTHER_IDENTITY));
+        assert_eq!(
+            crate::authz::notes(Some(&alice()), std::slice::from_ref(&got), None),
+            vec![Some(Surprise::IdentityPartial)]
+        );
+    }
+
+    /// Review cr-2htawl of bn-28z2 (round 20, decision 1): the owner
+    /// alice's identity is truncated, by each bound that stops reading a
+    /// source; bob gets her answer (`same`) and anonymous is `denied`. Both
+    /// cells are flagged partial, neither loses its class: anon is still
+    /// the control, and bob's `same` is an `authz.idor` finding with the
+    /// partial note. Some kinds leave alice no value at all.
+    #[test]
+    fn an_owner_whose_identity_is_truncated_still_has_a_control_and_a_finding() {
+        use crate::authz::identity::{derived_from_token_for_test, whoami_for_test};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use teapot_core::authz::Identity;
+        // 20 identity-named decoy claims, the real e-mail last.
+        let decoys = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|p| {
+                let decoy = json!({
+                    "email": format!("{p}-1@decoy.test"),
+                    "username": format!("{p}-user"),
+                    "login": format!("{p}-login"),
+                    "upn": format!("{p}-upn"),
+                    "nickname": format!("{p}-nick"),
+                });
+                (p.to_owned(), decoy)
+            })
+            .chain([("zz".to_owned(), json!({"email": "alice@shop.test"}))])
+            .collect::<serde_json::Map<_, _>>();
+        let answer = br#"{"email":"alice@shop.test"}"#;
+        let kinds: [(&str, Identity, bool); 6] = [
+            (
+                "value cap",
+                derived_from_token_for_test(&serde_json::Value::Object(decoys)),
+                false,
+            ),
+            (
+                "depth limit",
+                derived_from_token_for_test(
+                    &json!({"a": {"b": {"c": {"email": "alice@shop.test"}}}}),
+                ),
+                true,
+            ),
+            (
+                "oversized token",
+                derived_from_token_for_test(&json!({
+                    "email": "alice@shop.test",
+                    "pad": "x".repeat(crate::authz::identity::MAX_TOKEN),
+                })),
+                true,
+            ),
+            ("unread who-am-I", whoami_for_test(&[None], false), true),
+            (
+                "cut who-am-I",
+                whoami_for_test(&[Some((&answer[..], false))], false),
+                true,
+            ),
+            (
+                "full window",
+                whoami_for_test(&[Some((&answer[..], true))], true),
+                false,
+            ),
+        ];
+        let json = "application/json";
+        let text: &[u8] = br#"{"orders":[1001,1002],"total_cents":2500}"#;
+        let refs = [(200, json, text), (200, json, text), (200, json, text)];
+        for (kind, owner, empty) in kinds {
+            assert!(owner.truncated(), "{kind}: {owner:?}");
+            assert_eq!(owner.is_empty(), empty, "{kind}: {owner:?}");
+            let ids: crate::authz::identity::Identities = Arc::new(BTreeMap::from([
+                ("alice".to_owned(), owner),
+                (
+                    "bob".to_owned(),
+                    Identity::of(["bobby@shop.test"], Vec::<&str>::new()),
+                ),
+            ]));
+            let bob = crate::authz::judged_for_test(&refs, (200, json, text), &ids);
+            assert_eq!(bob.class, "same", "{kind}");
+            assert!(bob.identity_partial, "{kind}");
+            assert_eq!(bob.reason, None, "{kind}");
+            let anon = crate::authz::judged_as_for_test(
+                "anon",
+                &refs,
+                (403, json, br#"{"error":"login first"}"#),
+                &ids,
+            );
+            assert_eq!(anon.class, "denied", "{kind}");
+            assert!(anon.identity_partial, "{kind}");
+            let flow = outcome(vec![bob, anon]);
+            let found = reports(&alice(), &flow, &endpoint(), 9);
+            assert_eq!(found.len(), 1, "{kind}");
+            let detail = &found[0].detail;
+            assert_eq!(detail["as"], "bob", "{kind}");
+            assert_eq!(detail["class"], "same", "{kind}");
+            assert_eq!(detail["control"]["session"], "anon", "{kind}");
+            assert_eq!(detail["control"]["class"], "denied", "{kind}");
+            assert_eq!(detail["identity_partial"], true, "{kind}");
+            assert_eq!(
+                detail["identity_note"],
+                teapot_core::authz::IDENTITY_PARTIAL_NOTE,
+                "{kind}"
+            );
+        }
     }
 
     #[test]
