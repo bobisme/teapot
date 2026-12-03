@@ -399,26 +399,44 @@ impl World {
         )
     }
 
+    /// bn-d200: what the world's browser looks like to the test, for a
+    /// failure message: the pids that name the profile directory and the
+    /// start of each one's command line.
+    fn browser_diagnosis(&self) -> String {
+        let mut out = format!(
+            "live_profile_pids {:?}, live_browser_proxy {:?}\n",
+            self.live_profile_pids(),
+            self.live_browser_proxy()
+        );
+        for pid in self.live_profile_pids() {
+            if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
+                let text = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+                let _ = writeln!(
+                    out,
+                    "pid {pid}: {}",
+                    text.chars().take(300).collect::<String>()
+                );
+            }
+        }
+        out
+    }
+
     /// bn-1nnn: the browser process of this world's profile and the port of
     /// its private solve listener. Of the processes [`World::live_profile_pids`]
     /// finds, only the browser process itself carries `--proxy-server`; its
     /// helpers (zygote, GPU, renderers, `--type=...`) name the profile too, and
     /// the first PID in `/proc` order is often one of them.
+    ///
+    /// bn-d200: Chromium rewrites its own argument area a moment after it
+    /// starts, so `/proc/PID/cmdline` of the browser process then holds one
+    /// string with spaces and no NUL bytes. A split on NUL alone saw the
+    /// flags only in that first moment: alone the test read it in time, in a
+    /// batch of browsers the read came late and never saw the proxy flag. The
+    /// split is on NUL and on space (the two flags the test looks for hold no space).
     fn live_browser_proxy(&self) -> Option<(u32, u16)> {
         self.live_profile_pids().into_iter().find_map(|pid| {
             let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-            let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
-            if args.iter().any(|arg| arg.starts_with(b"--type=")) {
-                return None;
-            }
-            let port = args.iter().find_map(|arg| {
-                std::str::from_utf8(arg)
-                    .ok()?
-                    .strip_prefix("--proxy-server=http://127.0.0.1:")?
-                    .parse()
-                    .ok()
-            })?;
-            Some((pid, port))
+            Some((pid, browser_proxy_port(&cmdline)?))
         })
     }
 
@@ -456,6 +474,40 @@ impl Drop for World {
     fn drop(&mut self) {
         let _ = self.run(&["proxy", "stop", "--timeout", "10"]);
     }
+}
+
+/// bn-d200: the solve-listener port in a browser process's
+/// `/proc/PID/cmdline`, or `None` for a helper process (`--type=...`) or a
+/// command line without the flag. Chromium rewrites its argument area soon
+/// after it starts, so the bytes are either NUL-separated or one string with
+/// spaces: split on both.
+fn browser_proxy_port(cmdline: &[u8]) -> Option<u16> {
+    let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0 || *byte == b' ').collect();
+    if args.iter().any(|arg| arg.starts_with(b"--type=")) {
+        return None;
+    }
+    args.iter().find_map(|arg| {
+        std::str::from_utf8(arg)
+            .ok()?
+            .strip_prefix("--proxy-server=http://127.0.0.1:")?
+            .parse()
+            .ok()
+    })
+}
+
+#[test]
+fn the_browser_proxy_port_is_read_from_a_nul_split_or_a_space_rewritten_command_line() {
+    let nul = b"/x/chrome\0--remote-debugging-pipe\0--proxy-server=http://127.0.0.1:4242\0--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\0about:blank\0";
+    assert_eq!(browser_proxy_port(nul), Some(4242));
+    // What Chromium leaves after it rewrites its argument area.
+    let rewritten = b"/x/chrome --remote-debugging-pipe --proxy-server=http://127.0.0.1:4242 --host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 about:blank";
+    assert_eq!(browser_proxy_port(rewritten), Some(4242));
+    let helper = b"/x/chrome --type=zygote --proxy-server=http://127.0.0.1:4242";
+    assert_eq!(browser_proxy_port(helper), None);
+    assert_eq!(
+        browser_proxy_port(b"/x/chrome_crashpad_handler --database=/p"),
+        None
+    );
 }
 
 fn gone(pid: u32) -> bool {
@@ -817,8 +869,13 @@ fn real_chromium_teapot_stop_during_clearance_solve_reaps_browser_and_closes_pri
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let (pid, port) =
-        browser.unwrap_or_else(|| panic!("clearance browser did not start: {}", w.engine_logs()));
+    let (pid, port) = browser.unwrap_or_else(|| {
+        panic!(
+            "clearance browser did not start: {}\n{}",
+            w.browser_diagnosis(),
+            w.engine_logs()
+        )
+    });
     TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_secs(1),
