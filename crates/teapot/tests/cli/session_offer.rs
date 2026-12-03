@@ -164,16 +164,20 @@ fn a_login_and_a_token_are_offered_once_until_saved_and_the_saved_session_tells_
     outputs.push(text);
 
     // The offered command saves the login, and says how it will tell it
-    // expired: the login's redirect target, a 401 or a redirect to sign in.
+    // expired: the login's redirect target, a 401 of that page or a redirect to sign in.
     let args: Vec<&str> = login_command.split(' ').skip(1).collect();
     let (made, all) = world.json(&args, 0);
     outputs.push(all);
     let c = &made["capture"];
     assert_eq!(c["probe"], format!("{base}/app/account"), "{made}");
     assert_eq!(c["probe_from"], "login-redirect");
+    // Bound to the origin of the 2xx proof (bn-39fr).
+    let port = origin.port();
     assert_eq!(
         c["logged_out"],
-        "status:401 or (status:3xx and res.header:location=\"/app/login\")"
+        format!(
+            "(status:401 and method:GET and scheme:http and host~/^127\\.0\\.0\\.1$/ and port:{port} and path~/^\\/app\\/account$/) or (status:3xx and res.header:location=\"/app/login\")"
+        )
     );
     assert_eq!(c["logged_out_from"], "login-page");
     assert!(
@@ -218,7 +222,9 @@ fn a_login_and_a_token_are_offered_once_until_saved_and_the_saved_session_tells_
     // the probe.
     assert_eq!(c["probe"], Value::Null, "{made}");
     assert_eq!(c["probe_from"], Value::Null, "{made}");
-    assert_eq!(c["logged_out"], "status:401");
+    // bn-39fr: no probe page, so no 401 rule (a 401 of any other URL is no
+    // sign of a logout).
+    assert_eq!(c["logged_out"], Value::Null, "{made}");
     let (listed, _) = world.json(&["flows", "list"], 0);
     assert!(offers(&listed).is_empty(), "{listed}");
 
@@ -252,7 +258,8 @@ fn a_login_and_a_token_are_offered_once_until_saved_and_the_saved_session_tells_
         0,
     );
     outputs.push(all);
-    assert_eq!(checked["check"]["state"], "logged-in", "{checked}");
+    assert_eq!(checked["check"]["state"], "unknown", "{checked}");
+    assert_eq!(checked["check"]["reason"], "no-rule", "{checked}");
 
     for (i, out) in outputs.iter().enumerate() {
         for marker in [TOKEN, sid.as_str(), first.as_str(), PASSWORD] {
@@ -668,8 +675,9 @@ fn a_short_cookie_value_withholds_every_proposed_path() {
         let c = &made["capture"];
         assert_eq!(c["probe"], Value::Null, "{marker}: {made}");
         assert_eq!(c["probe_from"], Value::Null, "{marker}: {made}");
-        assert_eq!(c["logged_out"], "status:401", "{marker}: {made}");
-        assert_eq!(c["logged_out_from"], "status-401", "{marker}: {made}");
+        // bn-39fr: no page to scope a 401 to, so no rule.
+        assert_eq!(c["logged_out"], Value::Null, "{marker}: {made}");
+        assert_eq!(c["logged_out_from"], Value::Null, "{marker}: {made}");
         assert!(
             made["advice"]
                 .as_array()
@@ -691,10 +699,7 @@ fn a_short_cookie_value_withholds_every_proposed_path() {
         let config =
             std::fs::read_to_string(world.project().join(".teapot/config.toml")).expect("config");
         assert!(!config.contains("probe ="), "{marker}: {config}");
-        assert!(
-            config.contains("logged-out = \"status:401\""),
-            "{marker}: {config}"
-        );
+        assert!(!config.contains("logged-out"), "{marker}: {config}");
         outputs.push(config);
 
         for (i, out) in outputs.iter().enumerate() {
@@ -757,7 +762,7 @@ fn a_short_or_weak_cookie_value_never_reaches_the_probe() {
     wait_for("two flows", || world.flow_count() == 2);
     let (made, all) = world.json(&["sessions", "capture", "alice", "--from", "1"], 0);
     assert_eq!(made["capture"]["probe"], Value::Null, "{made}");
-    assert_eq!(made["capture"]["logged_out"], "status:401", "{made}");
+    assert_eq!(made["capture"]["logged_out"], Value::Null, "{made}");
     let config =
         std::fs::read_to_string(world.project().join(".teapot/config.toml")).expect("config");
     for out in [&all, &config] {

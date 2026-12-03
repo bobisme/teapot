@@ -52,7 +52,8 @@ use std::path::{Path, PathBuf};
 
 pub use literal::{
     MIN_SECRET_LEN, SecretValue, contains_secret, decoded_forms, disclosure_safe, find_literal,
-    forms_hold, literal_forms, literal_holds, overlaps, sanitize,
+    forms_hold, literal_forms, literal_holds, macro_text_holds, mask_exempt, overlaps, sanitize,
+    text_view,
 };
 pub use teapot_core::macros::{DIGEST_PREFIX, MAX_FILE_BYTES, check_name};
 use teapot_core::macros::{Macro, Problem, Site, Verified};
@@ -501,7 +502,7 @@ impl MacroDir {
         let text = to_file_text(&clean)?;
         let values: Vec<&[u8]> = secrets.iter().map(|s| s.value.as_slice()).collect();
         // bn-oy72: a short value too, as a whole word of what is sent.
-        if contains_secret(text.as_bytes(), secrets) || literal_holds(&clean, &values) {
+        if macro_text_holds(&clean, &text, secrets) || literal_holds(&clean, &values, secrets) {
             return Err(MacroError::LiteralSecret {
                 path,
                 site: Site {

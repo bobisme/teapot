@@ -144,7 +144,9 @@ fn the_login_redirect_target_is_the_probe_and_the_login_page_the_rule() {
     assert_eq!(probe.flow, Some(FlowId(5)));
     assert_eq!(
         got.rule.as_deref(),
-        Some("status:401 or (status:3xx and res.header:location=\"/app/login\")")
+        Some(
+            "(status:401 and method:GET and scheme:http and host~/^app\\.example\\.test$/ and port:8000 and path~/^\\/app\\/account$/) or (status:3xx and res.header:location=\"/app/login\")"
+        )
     );
     assert_eq!(got.rule_from, Some(RuleFrom::LoginPage));
 
@@ -170,6 +172,55 @@ fn the_login_redirect_target_is_the_probe_and_the_login_page_the_rule() {
             known: &[],
         });
         assert_eq!(got.probe.map(|p| p.path).as_deref(), want, "{location}");
+    }
+}
+
+/// bn-39fr: a login redirect that is only a query or a fragment is the login
+/// page itself, never its directory: no `/app/` probe, no `/app/` rule.
+#[test]
+fn a_query_or_fragment_only_login_redirect_never_proposes_the_directory() {
+    for location in ["?next=1", "#done", "", "?next=1#done"] {
+        for later in [vec![], vec![authed(5, "/app/account")]] {
+            let login = self::login(302, Some(location));
+            let marks = self::marks(&login);
+            let got = run(Input {
+                flow: &login,
+                marks: &marks,
+                login_page: Some("/app/login"),
+                earlier: &[],
+                later: &later,
+                known: &[],
+            });
+            let probe = got.probe.as_ref().map(|p| p.path.as_str());
+            assert_ne!(probe, Some("/app/"), "{location:?}");
+            assert_ne!(probe, Some("/app/login"), "{location:?}: the login page");
+            if later.is_empty() {
+                assert_eq!(probe, None, "{location:?}");
+            } else {
+                assert_eq!(probe, Some("/app/account"), "{location:?}");
+            }
+            let rule = got.rule.as_deref().unwrap_or_default();
+            assert!(!rule.contains("/app/\""), "{location:?}: {rule}");
+            assert!(!rule.contains("\\/app\\/$"), "{location:?}: {rule}");
+            assert!(rule.contains("/app/login"), "{location:?}: {rule}");
+        }
+    }
+    // The resolver itself, from the login page.
+    for (location, want) in [
+        ("?next=1", "/app/login"),
+        ("#done", "/app/login"),
+        ("", "/app/login"),
+    ] {
+        let d = Destination {
+            scheme: Scheme::Http,
+            host: "app.example.test".to_owned(),
+            port: 8000,
+        };
+        assert_eq!(
+            redirect_path(location.as_bytes(), &d, "/app/login").as_deref(),
+            Some(want),
+            "{location:?}"
+        );
     }
 }
 
@@ -289,6 +340,12 @@ fn a_relative_location_is_resolved_against_the_page_asked() {
         ("..", "/a/b/login", Some("/a/")),
         ("/abs", "/dvwa/login.php", Some("/abs")),
         ("https://other.test/x", "/dvwa/login.php", None),
+        // bn-39fr: the page itself, never its directory.
+        ("?next=1", "/app/login", Some("/app/login")),
+        ("#done", "/app/login?old=1", Some("/app/login")),
+        ("", "/app/login", Some("/app/login")),
+        ("?next=1", "/", Some("/")),
+        ("x", "/app/", Some("/app/x")),
     ] {
         assert_eq!(
             redirect_path(location.as_bytes(), &d, base).as_deref(),
@@ -364,7 +421,13 @@ fn a_header_session_probes_its_own_page_and_a_generated_login_path_is_no_literal
     let probe = got.probe.expect("a probe");
     assert_eq!(probe.url, "http://app.example.test:8000/app/api/bearer/me");
     assert_eq!(probe.from, ProbeFrom::FirstAuthenticatedGet);
-    assert_eq!(got.rule.as_deref(), Some("status:401"));
+    // bn-39fr: a 401 only for the page the session was answered 2xx at.
+    assert_eq!(
+        got.rule.as_deref(),
+        Some(
+            "status:401 and method:GET and scheme:http and host~/^app\\.example\\.test$/ and port:8000 and path~/^\\/app\\/api\\/bearer\\/me$/"
+        )
+    );
     assert_eq!(got.rule_from, Some(RuleFrom::Status401));
 
     // The absolute form a proxy is sent is the same page.
@@ -383,7 +446,7 @@ fn a_header_session_probes_its_own_page_and_a_generated_login_path_is_no_literal
     assert_eq!(got.probe.map(|p| p.url), Some(probe.url));
 
     // bn-oy72: a token that holds a segment of the path (`bearer`) keeps
-    // the page from being the probe; the rule stays `status:401`.
+    // the page from being the probe; with no page there is no 401 rule.
     let held = "Bearer testbed-bearer-alice-1";
     let mut sent = proxied;
     sent.flow.request.headers = headers(&[("Authorization", held)]);
@@ -400,7 +463,8 @@ fn a_header_session_probes_its_own_page_and_a_generated_login_path_is_no_literal
         known: &[],
     });
     assert!(got.probe.is_none(), "{:?}", got.probe);
-    assert_eq!(got.rule.as_deref(), Some("status:401"));
+    assert_eq!(got.rule, None);
+    assert_eq!(got.rule_from, None);
     assert_eq!(path_of(b"HTTP://h:1?x=1").as_deref(), Some("/"));
     assert_eq!(path_of(b"https://h/a/b?c#d").as_deref(), Some("/a/b"));
     assert_eq!(path_of(b"*"), None);
@@ -479,7 +543,7 @@ fn a_candidate_path_that_may_carry_a_credential_is_passed_over() {
         },
         |_| None,
     );
-    assert_eq!(got.rule.as_deref(), Some("status:401"));
+    assert_eq!(got.rule, None);
 }
 
 #[test]
@@ -541,7 +605,7 @@ fn a_path_is_safe_only_with_no_known_value_and_nothing_credential_like() {
 /// bn-oy72 re-review: a captured value of 1 to 3 bytes is never dropped. It
 /// cannot be looked for as a substring, so nothing that holds a path is
 /// proposed (fail closed): no probe from the redirect, a later page or
-/// anywhere, and the path-free `status:401`, whatever the path holds.
+/// anywhere, and no rule that holds a path, whatever the path holds.
 #[test]
 fn a_short_captured_value_withholds_every_path() {
     for marker in ["Z", "Zq", "Zqx"] {
@@ -622,13 +686,93 @@ fn a_short_captured_value_withholds_every_path() {
             );
             assert_eq!(got.probe, None, "{marker} {redirect}");
             assert!(got.probe_withheld, "{marker} {redirect}");
-            assert_eq!(
-                got.rule.as_deref(),
-                Some("status:401"),
-                "{marker} {redirect}"
-            );
-            assert_eq!(got.rule_from, Some(RuleFrom::Status401));
+            assert_eq!(got.rule, None, "{marker} {redirect}");
+            assert_eq!(got.rule_from, None);
             assert_eq!(got.anon_flow, None);
         }
     }
+}
+
+/// bn-39fr: a 401 rule is for the probe page, and only when the session was
+/// answered 2xx there. A login redirect with no stored answer to its target
+/// gives the login-page rule alone; with neither, no rule.
+#[test]
+fn a_401_rule_needs_a_probe_page_the_session_was_answered_2xx_at() {
+    let login = login(302, Some("/app/account"));
+    let marks = marks(&login);
+    let none = |page: Option<&'static str>, later: &[Flow]| {
+        run(Input {
+            flow: &login,
+            marks: &marks,
+            login_page: page,
+            earlier: &[],
+            later,
+            known: &[],
+        })
+    };
+    // No stored answer to the probe page: no 401 of any URL is a sign.
+    let got = none(Some("/app/login"), &[]);
+    assert_eq!(
+        got.rule.as_deref(),
+        Some("status:3xx and res.header:location=\"/app/login\"")
+    );
+    assert_eq!(got.rule_from, Some(RuleFrom::LoginPage));
+    let got = none(None, &[]);
+    assert_eq!((got.rule, got.rule_from), (None, None));
+    // With the 2xx answer, the 401 is scoped to that page.
+    let later = [authed(5, "/app/account")];
+    let got = none(None, &later);
+    assert_eq!(
+        got.rule.as_deref(),
+        Some(
+            "status:401 and method:GET and scheme:http and host~/^app\\.example\\.test$/ and port:8000 and path~/^\\/app\\/account$/"
+        )
+    );
+    assert_eq!(got.rule_from, Some(RuleFrom::Status401));
+}
+
+/// bn-39fr: DVWA's password is `password`, a word of the page too. A rule
+/// that would carry it is refused, and the proposal falls back to one with
+/// no value; the word is never printed in a rule.
+#[test]
+fn a_rule_that_would_carry_a_word_password_is_refused_and_falls_back() {
+    let known = [Secret::new("password")];
+    let values = known_values(&known, &Marks::default());
+    for rule in [
+        "res.body:\"Please log in with your password\"",
+        "res.body:\"password\"",
+        "status:3xx and res.header:location=\"/app/password\"",
+    ] {
+        assert!(!rule_is_safe(rule, &values), "{rule}");
+    }
+    assert!(rule_is_safe(
+        "status:3xx and res.header:location=\"/dvwa/login.php\"",
+        &values
+    ));
+    let login = login(302, Some("/app/account"));
+    let marks = marks(&login);
+    // Before the login the account page asked for a password in its body.
+    let before = [loaded(
+        flow(
+            1,
+            "GET",
+            "/app/account",
+            &[],
+            200,
+            &[("Content-Type", "text/html")],
+        ),
+        "<p>Please log in with your password</p>",
+    )];
+    let later = [authed(5, "/app/account")];
+    let got = run(Input {
+        flow: &login,
+        marks: &marks,
+        login_page: Some("/app/login"),
+        earlier: &before,
+        later: &later,
+        known: &known,
+    });
+    let rule = got.rule.expect("a fallback rule");
+    assert!(!rule.contains("password"), "{rule}");
+    assert_ne!(got.rule_from, Some(RuleFrom::AnonAnswer));
 }

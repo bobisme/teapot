@@ -680,7 +680,7 @@ fn literal_holds_reads_every_literal_byte_a_macro_sends() {
             }],
         )
     };
-    let hit = |mac: &Macro, v: &str| literal_holds(mac, &[v.as_bytes()]);
+    let hit = |mac: &Macro, v: &str| literal_holds(mac, &[v.as_bytes()], &[]);
     for (url, header, body) in [
         ("https://a.test/login/Zq", "x", "a=b"),
         ("https://a.test/login/%2FZq", "x", "a=b"),
@@ -716,7 +716,377 @@ fn literal_holds_reads_every_literal_byte_a_macro_sends() {
     assert!(hit(&long, "s3cret-pw"));
     // A short value that holds a separator cannot be told apart.
     assert!(hit(&one("https://a.test/", "x", "a=b"), "a-"));
-    assert!(!literal_holds(&one("https://a.test/", "x", "a=b"), &[b""]));
+    assert!(!literal_holds(
+        &one("https://a.test/", "x", "a=b"),
+        &[b""],
+        &[]
+    ));
+}
+
+/// A one-step macro for the exempt-name tests. A body that starts with `{`
+/// is sent as `application/json`, any other as a form.
+fn post(url: &str, header: &str, body: Option<&str>) -> Macro {
+    let ct = match body {
+        Some(b) if b.trim_start().starts_with('{') => "application/json",
+        Some(_) => "application/x-www-form-urlencoded",
+        None => "text/plain",
+    };
+    post_typed(url, header, body, &[ct])
+}
+
+/// [`post`] with the `Content-Type` headers given (none, one or several).
+fn post_typed(url: &str, header: &str, body: Option<&str>, content_types: &[&str]) -> Macro {
+    let mut headers = vec![HeaderLine(
+        "X-Note".into(),
+        Template::parse(header).expect("header"),
+    )];
+    for ct in content_types {
+        headers.push(HeaderLine(
+            "Content-Type".into(),
+            Template::parse(ct).expect("content type"),
+        ));
+    }
+    Macro::new(
+        "m",
+        vec![Step {
+            state_changing: true,
+            compute: None,
+            request: StepRequest {
+                http_version: None,
+                method: "POST".into(),
+                url: Template::parse(url).expect("url"),
+                headers,
+                body: body.map(|b| Body::Text(Template::parse(b).expect("body"))),
+            },
+            extract: vec![],
+            substitute: vec![],
+        }],
+    )
+}
+
+/// bn-39fr review: a body name is exempt only for the media type that gives
+/// it that meaning, read from the step's one `Content-Type`.
+#[test]
+fn a_body_name_is_exempt_only_under_the_content_type_that_reads_it() {
+    let hit = |mac: &Macro| literal_holds(mac, &[b"password".as_slice()], &password_secret());
+    let url = "https://a.test/dvwa/login.php";
+    let form = format!("username=admin&password={REF}&Login=Login");
+    let json = format!(r#"{{"user":"a","password":"{REF}"}}"#);
+    let form_ct = "application/x-www-form-urlencoded";
+    let held = |body: &str, cts: &[&str]| hit(&post_typed(url, "x", Some(body), cts));
+    // Accepted.
+    assert!(!held(&form, &[form_ct]));
+    assert!(!held(
+        &form,
+        &["Application/X-WWW-Form-Urlencoded; charset=UTF-8"]
+    ));
+    assert!(!held(&json, &["application/json"]));
+    assert!(!held(&json, &["application/json; charset=utf-8"]));
+    assert!(!held(&json, &["application/vnd.api+json"]));
+    // Refused: no type, text/plain, the other type, many, odd.
+    assert!(held(&form, &[]));
+    assert!(held(&form, &["text/plain"]));
+    assert!(held(&form, &["application/json"]));
+    assert!(held(&json, &[form_ct]));
+    assert!(held(&json, &[]));
+    assert!(held(&json, &["text/plain"]));
+    assert!(held(&form, &[form_ct, form_ct]));
+    assert!(held(&form, &[form_ct, "text/plain"]));
+    assert!(held(&json, &["application/json", "application/json"]));
+    assert!(held(&form, &["multipart/form-data; boundary=x"]));
+    assert!(held(&form, &["application/x-www-form-urlencoded-x"]));
+    assert!(held(&form, &["{{secret:s.password}}"]));
+    assert!(held(&json, &["application/+json"]));
+    for bad in [
+        "application/foo/bar+json",
+        "text/plain,application/vnd+json",
+        "application/ json",
+        "application/json;",
+        "application/json; charset",
+        "application/json; charset=",
+        "application/json charset=utf-8",
+        "",
+        "application",
+        "/json",
+        "application/",
+        "application/json; =utf-8",
+        "application/json; charset=\"utf-8",
+        "application/json, text/plain",
+    ] {
+        assert!(held(&json, &[bad]), "{bad:?}");
+    }
+    assert!(!held(&json, &["application/json; charset=\"utf-8\""]));
+    assert!(!held(&json, &["APPLICATION/VND.API+JSON ; Charset=UTF-8"]));
+    assert!(!held(
+        &form,
+        &["application/x-www-form-urlencoded;charset=utf-8"]
+    ));
+    // A query name does not depend on the body type.
+    let query = post_typed(&format!("{url}?password={REF}"), "x", None, &[]);
+    assert!(!hit(&query));
+    // `sanitize` reads the body the same way: with no type the field name is
+    // not exempt, so it is rewritten and nothing in clear is written.
+    let untyped = post_typed(url, "x", Some(&form), &[]);
+    let clean = sanitize(&untyped, &Redactor::standard(), &password_secret());
+    assert!(!literal_holds(
+        &clean,
+        &[b"password".as_slice()],
+        &password_secret()
+    ));
+    assert_ne!(clean, untyped);
+}
+
+/// The stored secret `s.password`, whose value is the word `password`.
+fn password_secret() -> Vec<SecretValue> {
+    vec![SecretValue {
+        session: "s".into(),
+        name: "password".into(),
+        value: b"password".to_vec(),
+    }]
+}
+
+const REF: &str = "{{secret:s.password}}";
+
+/// bn-39fr: a password that is also the name of the field that carries it
+/// (DVWA: admin / `password`) is not held by a macro that names the field
+/// and sends the value by reference. Judged by the macro's structure: the
+/// name of a pair or member whose value is exactly one secret reference is
+/// the only exempt place. Every other copy is held and the write refuses it.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one table of leaks, read three ways")]
+fn a_password_that_names_its_field_is_held_only_where_it_is_sent() {
+    let hit = |mac: &Macro| literal_holds(mac, &[b"password".as_slice()], &password_secret());
+    let form = format!("username=admin&password={REF}&Login=Login");
+    let ok_url = "https://a.test/dvwa/login.php";
+    // Accepted: the DVWA shape, in a body, a query and a JSON member.
+    assert!(!hit(&post(ok_url, "x", Some(&form))));
+    assert!(!hit(&post(&format!("{ok_url}?password={REF}"), "x", None)));
+    let json = format!(r#"{{"email":"a","password":"{REF}"}}"#);
+    assert!(!hit(&post(ok_url, "x", Some(&json))));
+    // Refused: the word anywhere else.
+    let leaks: Vec<(String, String, Option<String>)> = vec![
+        // a path segment, with and without a trailing `=`
+        (
+            format!("https://a.test/leak/password=?password={REF}"),
+            "x".into(),
+            None,
+        ),
+        (
+            "https://a.test/leak/password=".to_owned(),
+            "x".into(),
+            Some(form.clone()),
+        ),
+        (
+            "https://a.test/password".into(),
+            "x".into(),
+            Some(form.clone()),
+        ),
+        // a value, also `note=password=`
+        (
+            ok_url.into(),
+            "x".into(),
+            Some(format!("password={REF}&note=password=")),
+        ),
+        (
+            ok_url.into(),
+            "x".into(),
+            Some(format!("password={REF}&note=password")),
+        ),
+        // a literal-valued key
+        (format!("{ok_url}?password=password"), "x".into(), None),
+        (ok_url.into(), "x".into(), Some("password=password".into())),
+        (
+            ok_url.into(),
+            "x".into(),
+            Some(format!("password=password&password={REF}")),
+        ),
+        // a header
+        (ok_url.into(), "password=".into(), Some(form.clone())),
+        (ok_url.into(), "password".into(), Some(form.clone())),
+        // JSON: a literal member value, a literal-valued key
+        (
+            ok_url.into(),
+            "x".into(),
+            Some(format!(r#"{{"password":"{REF}","memo":"password"}}"#)),
+        ),
+        (
+            ok_url.into(),
+            "x".into(),
+            Some(format!(
+                r#"{{"password":"{REF}","password2":{{"password":"password"}}}}"#
+            )),
+        ),
+        // a body the parsers do not read: nothing is exempt
+        (
+            ok_url.into(),
+            "x".into(),
+            Some(format!("password={REF}&password")),
+        ),
+        (
+            ok_url.into(),
+            "x".into(),
+            Some(format!(r#"{{"password":"{REF}""#)),
+        ),
+        (
+            ok_url.into(),
+            "x".into(),
+            Some(format!(r#"{{"password":"{REF}"}} password"#)),
+        ),
+    ];
+    for (url, header, body) in &leaks {
+        assert!(
+            hit(&post(url, header, body.as_deref())),
+            "{url} {header} {body:?}"
+        );
+    }
+    // The text check and the write agree.
+    let secret = |v: &str| {
+        vec![SecretValue {
+            session: "s".into(),
+            name: "password".into(),
+            value: v.as_bytes().to_vec(),
+        }]
+    };
+    let good = post(ok_url, "x", Some(&form));
+    let text = to_file_text(&good).expect("text");
+    assert!(!macro_text_holds(&good, &text, &secret("password")));
+    for (url, header, body) in &leaks {
+        let bad = post(url, header, body.as_deref());
+        let text = to_file_text(&bad).expect("text");
+        assert!(
+            macro_text_holds(&bad, &text, &secret("password")),
+            "{url} {header} {body:?}"
+        );
+    }
+    // `sanitize` rewrites every copy that is not the field name.
+    let mixed = post(
+        "https://a.test/leak/password",
+        "x",
+        Some(&format!("password={REF}&note=password")),
+    );
+    let clean = sanitize(&mixed, &rules(), &secret("password"));
+    assert!(!hit(&clean));
+    assert!(
+        literal_forms(&mask_exempt(&clean, b"password", &password_secret()))
+            .iter()
+            .all(|f| !f.windows(8).any(|w| w == b"password")),
+        "{clean:?}"
+    );
+    let Some(Body::Text(t)) = &clean.steps[0].request.body else {
+        panic!("body");
+    };
+    assert!(t.to_string().starts_with("password="), "{t}");
+}
+
+proptest! {
+    /// bn-39fr invariant: for macros built from parts that hold the value
+    /// at random places, the value is held exactly when some part outside
+    /// an exempt name span holds it, and a macro that passes `sanitize`
+    /// holds it nowhere but at exempt names.
+    #[test]
+    fn the_value_survives_only_at_exempt_name_spans(
+        path in prop_oneof![Just("/a"), Just("/password"), Just("/x/password=")],
+        header in prop_oneof![Just("n"), Just("password"), Just("password=")],
+        pairs in proptest::collection::vec(
+            (
+                prop_oneof![Just("password"), Just("note"), Just("a")],
+                prop_oneof![Just("{{secret:s.password}}"), Just("password"), Just("v"), Just("password=")],
+            ),
+            0..4,
+        ),
+        json in any::<bool>(),
+    ) {
+        let url = format!("https://a.test{path}");
+        let body = if json {
+            let members: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| {
+                    let v = v.replace('=', "");
+                    format!(r#""{k}":"{v}""#)
+                })
+                .collect();
+            format!("{{{}}}", members.join(","))
+        } else {
+            pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")
+        };
+        let mac = post(&url, header, Some(&body));
+        // The oracle: held when the path or header holds the word, or any
+        // pair other than `password=<one reference>` does.
+        let word = |t: &str| t.contains("password");
+        let pair_leaks = pairs.iter().any(|(k, v)| {
+            let v = if json { v.replace('=', "") } else { (*v).to_owned() };
+            let exempt = *k == "password" && v == REF;
+            let held = word(k) || word(&v.replace(REF, ""));
+            if exempt { false } else { held }
+        });
+        let expect = word(path) || word(header) || pair_leaks;
+        let got = literal_holds(&mac, &[b"password".as_slice()], &password_secret());
+        prop_assert_eq!(got, expect, "{} | {} | {}", url, header, body);
+        // After `sanitize`, no copy is left outside an exempt name.
+        let secret = vec![SecretValue {
+            session: "s".into(),
+            name: "password".into(),
+            value: b"password".to_vec(),
+        }];
+        let clean = sanitize(&mac, &rules(), &secret);
+        prop_assert!(
+            !literal_holds(&clean, &[b"password".as_slice()], &password_secret()),
+            "{:?}",
+            clean
+        );
+    }
+}
+
+/// bn-39fr review: only a reference to a secret that holds this value makes a
+/// name exempt. A variable, a session cookie or header, a secret that holds
+/// another value, in a form, a query or a JSON member, gives none.
+#[test]
+fn only_a_reference_to_the_secret_that_holds_the_value_makes_a_name_exempt() {
+    let secrets = vec![
+        SecretValue {
+            session: "s".into(),
+            name: "password".into(),
+            value: b"hunter2".to_vec(),
+        },
+        SecretValue {
+            session: "s".into(),
+            name: "other".into(),
+            value: b"unrelated".to_vec(),
+        },
+    ];
+    let hit = |mac: &Macro| literal_holds(mac, &[b"hunter2".as_slice()], &secrets);
+    let ok_url = "https://a.test/login";
+    // The one exemption: a reference to the secret that holds `hunter2`.
+    let own = "{{secret:s.password}}";
+    assert!(!hit(&post(ok_url, "x", Some(&format!("hunter2={own}")))));
+    assert!(!hit(&post(&format!("{ok_url}?hunter2={own}"), "x", None)));
+    assert!(!hit(&post(
+        ok_url,
+        "x",
+        Some(&format!(r#"{{"hunter2":"{own}"}}"#))
+    )));
+    // Every other kind of reference, and a secret that holds another value.
+    for other in [
+        "{{x}}",
+        "{{session.cookie.sid}}",
+        "{{session.header.X-Token}}",
+        "{{secret:s.other}}",
+        "{{secret:t.password}}",
+        "{{secret:s.missing}}",
+    ] {
+        for mac in [
+            post(ok_url, "x", Some(&format!("hunter2={other}"))),
+            post(&format!("{ok_url}?hunter2={other}"), "x", None),
+            post(ok_url, "x", Some(&format!(r#"{{"hunter2":"{other}"}}"#))),
+        ] {
+            assert!(hit(&mac), "{other}: {mac:?}");
+            let text = to_file_text(&mac).expect("text");
+            assert!(macro_text_holds(&mac, &text, &secrets), "{other}");
+            // `sanitize` rewrites the name, since it is a copy of the value.
+            let clean = sanitize(&mac, &rules(), &secrets);
+            assert!(!hit(&clean), "{other}: {clean:?}");
+        }
+    }
 }
 
 /// bn-oy72: the disclosure gate reads every decoded form, whole and by

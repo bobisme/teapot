@@ -2344,13 +2344,12 @@ fn resolve_location(
             return None;
         }
         // Same origin: an absolute or a relative path.
+        // The one RFC 3986 5.2 resolver: a query-only reference keeps the
+        // page, a dot segment is removed (bn-39fr).
         let target = if location.starts_with('/') {
             location.to_owned()
         } else {
-            let path = current.split(['?', '#']).next().unwrap_or("/");
-            let dir = path.rfind('/').map_or("/", |at| &path[..=at]);
-            let dir = if dir.starts_with('/') { dir } else { "/" };
-            format!("{dir}{location}")
+            teapot_core::session::logged_out::resolve_location(location, current)?
         };
         return Some((destination.clone(), target));
     };
@@ -2594,6 +2593,10 @@ mod tests {
             ),
             ("/abs", here.clone(), "/abs"),
             ("rel?x", here.clone(), "/a/rel?x"),
+            // The page itself, not its directory (RFC 3986 5.2).
+            ("?next=1", here.clone(), "/a/b?next=1"),
+            ("#done", here.clone(), "/a/b?y"),
+            ("../z", here.clone(), "/z"),
             (
                 "http://h.example?only",
                 dest(Scheme::Http, "h.example", 80),

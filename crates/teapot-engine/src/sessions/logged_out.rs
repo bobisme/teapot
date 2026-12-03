@@ -87,7 +87,7 @@ use serde::Serialize;
 use teapot_api::commands::sessions_check::{CHECK_UNITS, SessionCheck};
 use teapot_api::registry::CommandError;
 use teapot_core::flow::{Destination, FlowId, Origin, Response, Scheme};
-use teapot_core::session::logged_out::{Answer, infer};
+use teapot_core::session::logged_out::{Answer, RequestAt, infer};
 use teapot_core::session::{MAX_SESSIONS, SessionName, SessionRef};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -304,7 +304,7 @@ pub fn rule_of(sessions: &Sessions, name: &SessionName) -> Option<Compiled> {
         }
         Seen::Cached(compiled) => Some(compiled),
         Seen::Changed(text) => {
-            let compiled = Arc::new(CompiledRule::parse(&text));
+            let compiled = Arc::new(CompiledRule::parse_session(&text));
             if let Err(error) = compiled.as_ref() {
                 tracing::warn!(session = %name, %error, "sessions: the logged-out rule cannot be used, so no answer of this session is judged logged-out");
             }
@@ -332,7 +332,14 @@ pub(crate) fn judge(
         } else {
             Cow::Borrowed(&[][..])
         };
-        rule.matches(answer.response, &body, answer.has_body)
+        let request = answer.request.line.as_ref().and_then(|l| {
+            Some(RequestAt {
+                method: std::str::from_utf8(l.method.as_bytes()).ok()?,
+                target: l.target.as_str()?,
+                origin: Some(answer.destination),
+            })
+        });
+        rule.matches_at(answer.response, request, &body, answer.has_body)
             .then(|| rule.text().to_owned())
     });
     let good = if matched.is_none()
@@ -724,10 +731,15 @@ fn report(
     if let (Some(rule), Some((response, body, has_body))) = (usable, &anon.answer)
         && anon.blocked.is_none()
     {
-        out.rule_matches_anon = Some(rule.matches(response, body, *has_body));
+        out.rule_matches_anon = Some(rule.matches_at(
+            response,
+            Some(RequestAt::get(&planned.url_text)),
+            body,
+            *has_body,
+        ));
     }
     if infer_asked || usable.is_none() {
-        propose(&mut out, &mine, &anon);
+        propose(&mut out, &planned.url_text, &mine, &anon);
     }
     if let Some(Err(error)) = planned.rule.as_deref() {
         let head = format!("the rule cannot be used: {error}");
@@ -745,7 +757,7 @@ fn report(
 
 /// Compares the two answers and puts the proposed rule, or why there is
 /// none, in `out`.
-fn propose(out: &mut SessionCheck, mine: &Probed, anon: &Probed) {
+fn propose(out: &mut SessionCheck, url: &str, mine: &Probed, anon: &Probed) {
     {
         let proposal = match (&mine.answer, &anon.answer) {
             _ if mine.blocked.is_some() || anon.blocked.is_some() => {
@@ -763,6 +775,7 @@ fn propose(out: &mut SessionCheck, mine: &Probed, anon: &Probed) {
                         body: ab,
                         has_body: *ah,
                     },
+                    Some(url),
                 );
                 out.body_similarity = Some(inferred.compared.body_similarity);
                 inferred.proposal
@@ -785,3 +798,6 @@ fn propose(out: &mut SessionCheck, mine: &Probed, anon: &Probed) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

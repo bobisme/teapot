@@ -73,7 +73,7 @@ use teapot_core::session::Secret;
 use teapot_core::session::login::{Answer, Field, Login, Role, is_session_cookie_name, recognise};
 use teapot_core::shape::{self, Input, Location, Param, Part};
 use teapot_store::export::redact::Redactor;
-use teapot_store::macros::{MIN_SECRET_LEN, literal_holds};
+use teapot_store::macros::{MIN_SECRET_LEN, SecretValue, canonical_toml, literal_holds, text_view};
 use time::OffsetDateTime;
 
 pub use teapot_api::commands::sessions_capture::MAX_EARLIER_FLOWS;
@@ -298,6 +298,8 @@ pub struct Capture {
     /// bn-y9m6: who the login logs in as, when a field says so plainly.
     pub identity: Option<LoginIdentity>,
     learn: Vec<(Headers, CookieRequest)>,
+    /// The session the macro's secret references name.
+    session: String,
     forbidden: Vec<Secret>,
     /// bn-oy72: every value the capture parsed or learned that is not
     /// empty, with no filter by length or correlation strength: each
@@ -358,10 +360,30 @@ impl Capture {
             .iter()
             .map(|v| v.expose_secret().as_bytes())
             .collect();
+        // The secrets the macro's references name: a name is exempt only
+        // when its value is a reference to the secret that holds this value.
+        let known: Vec<SecretValue> = self
+            .secrets
+            .iter()
+            .map(|s| SecretValue {
+                session: self.session.clone(),
+                name: s.name.clone(),
+                value: s.value.expose_secret().as_bytes().to_vec(),
+            })
+            .collect();
+        // bn-39fr: the one place a value may stand (the name of a field the
+        // macro sets by reference, DVWA's `password=`) is set aside, by
+        // the macro's structure (`mask_exempt`), never by text pattern.
         self.forbidden.iter().any(|v| {
             let v = v.expose_secret().as_bytes();
-            !v.is_empty() && text.windows(v.len()).any(|w| w == v)
-        }) || literal_holds(mac, &values)
+            if v.is_empty() {
+                return false;
+            }
+            let own = canonical_toml(&text_view(mac, v, &known));
+            // Not writable as text: nothing is exempt.
+            let text = own.as_ref().map_or(text, |t| t.as_bytes());
+            text.windows(v.len()).any(|w| w == v)
+        }) || literal_holds(mac, &values, &known)
     }
 }
 
@@ -942,6 +964,7 @@ pub fn build(
             clear_identity(i, &values)
         }),
         learn,
+        session: options.session.to_owned(),
         forbidden,
         seen,
         credentials,

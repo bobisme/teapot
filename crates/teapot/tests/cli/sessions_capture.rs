@@ -1226,3 +1226,57 @@ fn capture_with_no_candidate_explains_eligibility_and_names_the_skipped_flow() {
     let v = run(&[plain_login()]);
     assert!(advice_text(&v).is_none(), "{v}");
 }
+
+/// bn-39fr: DVWA's admin password is `password`, also the name of the
+/// field that carries it. The capture succeeds (it was refused as
+/// `capture-leak`), the macro stores the value as a secret by field name and
+/// writes it nowhere, and the output holds no value.
+#[test]
+fn a_password_that_is_also_a_field_name_is_captured_and_written_nowhere() {
+    let mut flow = plain_login();
+    flow.request.line.as_mut().expect("line").target = teapot_core::flow::WireBytes(
+        b"/dvwa/login.php?username=admin&password=password&Login=Login".to_vec(),
+    );
+    let (_tmp, root) = crate::flows::store_flows(&[flow]);
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+            .args(["sessions", "capture", "dvwa", "--from", "1"])
+            .args(args)
+            .args(["--project"])
+            .arg(&root)
+            .args(["--format", "json"])
+            .env("HOME", &root)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("TEAPOT_FORMAT")
+            .env("NO_COLOR", "1")
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .output()
+            .expect("teapot runs");
+        (code(&out), stdout(&out), stderr(&out))
+    };
+    let (exit, out, err) = run(&["--dry-run"]);
+    assert_eq!(exit, 0, "{out}{err}");
+    let v: Value = serde_json::from_str(out.trim()).expect("json");
+    // The field's name is also the value: the output hides it (the gate).
+    assert_eq!(
+        v["capture"]["secrets"].as_array().map(Vec::len),
+        Some(1),
+        "{v}"
+    );
+    assert!(!out.contains("password=password"), "{out}");
+    let (exit, out, err) = run(&[]);
+    assert_eq!(exit, 0, "{out}{err}");
+    let macro_text =
+        fs::read_to_string(root.join(".teapot/macros/login-dvwa.toml")).expect("macro");
+    assert!(!macro_text.contains("password=password"), "{macro_text}");
+    assert!(!macro_text.contains("=password&"), "{macro_text}");
+    // Nothing the capture wrote holds it as a sent value (the store keeps
+    // the recorded flow itself, which is not new).
+    for (path, text) in files(&root.join(".teapot")) {
+        if path.to_string_lossy().contains("project.db") {
+            continue;
+        }
+        assert!(!text.contains("password=password"), "{}", path.display());
+    }
+}

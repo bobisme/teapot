@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9f337a3295226291df98dbabb90041baf793df3554cb17f46dea6e0afe197fb2 # shrinks to path = "/a", header = "n", pairs = [("password", "{{secret:s.password}}")], json = false

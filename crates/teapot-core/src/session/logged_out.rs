@@ -14,9 +14,21 @@
 //!
 //! Only terms about the response: `status:`, `res.header:`, `res.body:`
 //! (plain or `~/regex/`) and `type:` (the response `Content-Type`), joined
-//! with `and`, `or`, `not`, `-` and parentheses. Everything else is refused
+//! with `and`, `or`, `not`, `-` and parentheses. A session's own rule
+//! ([`CompiledRule::compile_session`]) may also name the page asked:
+//! `path:` (a segment prefix, as in every filter) and `method:`, so it can
+//! hold for one page only. It is judged where the request is known
+//! ([`CompiledRule::matches_at`]); with no request the whole rule fails
+//! closed, `not path:/x` included. Every other rule ([`CompiledRule::parse`]:
+//! finding reproduction, fuzz success, race, minimise) is response-only and
+//! refuses those terms when it is compiled.
+//!
+//! A relative `Location` (`login.php`) is made a path against the request
+//! URL before a rule reads it ([`resolve_location`]), so
+//! `res.header:location="/app/login.php"` matches `Location: login.php`
+//! from `/app/index.php`. It is still a contains match on that path. Everything else is refused
 //! with the reason ([`RuleError::NotAResponseTerm`]): a term about the
-//! request (`method:`, `host:`, `path:`, `url:`, `port:`, `scheme:`,
+//! request (`method:`, `host:`, `url:`, `port:`, `scheme:`,
 //! `req.header:`, `req.body:`, `req.size:`), a term that reads the request too
 //! (`header:`, `body:` and a bare word: write `res.header:` or `res.body:`),
 //! and a term about the flow rather than the response (`is:`, `has:`,
@@ -42,10 +54,15 @@
 //! diff (`crate::diff`) and tries, in this order, keeping the first that
 //! matches the `anon` answer and NOT the authenticated one:
 //!
-//! 1. `status:401`, when only the `anon` answer is a 401;
+//! 1. `status:401 and method:GET and scheme:S and host~/^H$/ and port:P and path~/^<url path>$/` (the exact page of the origin proved,
+//!    never a prefix), when only the `anon` answer is a 401 and the
+//!    authenticated answer is a `2xx` (an endpoint that always answers 401
+//!    gives no rule); needs the request URL;
 //! 2. `status:3xx and res.header:location="<path>"`, when the `anon` answer
 //!    redirects: the path of its `Location` without query or fragment, cut
-//!    before the first segment that looks generated;
+//!    before the first segment that looks generated (a cut path ends in
+//!    `/` and holds for every path under it; a whole one holds for that
+//!    path only);
 //! 3. `res.body:"<marker>"`: a phrase of the `anon` body that names signing
 //!    in, logging in, a password, an expired session or a refusal
 //!    (`unauthorized`), and is not in the authenticated body.
@@ -59,7 +76,8 @@
 //! control byte and no quote. Nothing is proposed when no candidate holds;
 //! the answer says why.
 //!
-//! Owner: bn-2pcb (M4, notes/m4-layout.md).
+//! Owner: bn-2pcb (M4, notes/m4-layout.md); relative `Location`, `path:` and
+//! the 401 scope: bn-39fr.
 
 use std::borrow::Cow;
 
@@ -67,8 +85,8 @@ use crate::diff::{DiffOptions, NoStore, diff_response};
 use crate::filter::ast::{Expr, ExprKind, Side, StrField, Term};
 use crate::filter::eval::{BodySide, BodyText, FlowContext, Matcher, is_binary_body};
 use crate::flow::{
-    Annotations, Body, ConnectionFacts, Flow, FlowId, FlowState, Headers, Origin, Provenance,
-    Request, Response, Timing, WireBytes,
+    Annotations, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
+    Origin, Provenance, Request, RequestLine, Response, Scheme, Timing, WireBytes,
 };
 use crate::session::LoggedOutRule;
 
@@ -140,7 +158,46 @@ pub struct CompiledRule {
     text: String,
     matcher: Matcher,
     needs_body: bool,
+    /// True when a term reads the request (`path:`, `method:`): such a rule
+    /// is judged only where the request is known ([`CompiledRule::matches_at`]).
+    needs_request: bool,
+    /// True when a `res.header:location=/path` term was lowered to a path
+    /// comparison ([`LOCATION_PATH`]).
+    location_path: bool,
 }
+
+/// The request a response answers, for the terms that read it.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestAt<'a> {
+    /// The method.
+    pub method: &'a str,
+    /// The URL or request target.
+    pub target: &'a str,
+    /// Where it was sent. `None` reads the origin from an absolute `target`;
+    /// with neither, a rule that names an origin does not match.
+    pub origin: Option<&'a Destination>,
+}
+
+impl<'a> RequestAt<'a> {
+    /// A `GET` of `target`.
+    #[must_use]
+    pub const fn get(target: &'a str) -> Self {
+        Self {
+            method: "GET",
+            target,
+            origin: None,
+        }
+    }
+}
+
+/// The name of the header a path comparison on `Location` reads: the
+/// `Location` path between two control bytes, so a value `/a` matches the
+/// path `/a` and no longer path (`/a.bak`). A response's own header of this
+/// name is dropped before the real one is set.
+const LOCATION_PATH: &str = "x-teapot-location-path";
+
+/// Delimits a path in [`LOCATION_PATH`].
+const PATH_MARK: char = '\u{1}';
 
 impl CompiledRule {
     /// Compiles a declared rule.
@@ -150,28 +207,74 @@ impl CompiledRule {
     /// [`RuleError`]: not a filter expression, or a term that is not about
     /// the response (module docs).
     pub fn compile(rule: &LoggedOutRule) -> Result<Self, RuleError> {
+        Self::compile_with(rule, false)
+    }
+
+    /// Compiles a session's logged-out rule: as [`Self::compile`], and it
+    /// may also read the request it answers (`path:`, `method:`), so it
+    /// holds for one page only. Judge it with [`Self::matches_at`]; with no
+    /// request it never matches.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::compile`], but for those two terms.
+    pub fn compile_session(rule: &LoggedOutRule) -> Result<Self, RuleError> {
+        Self::compile_with(rule, true)
+    }
+
+    fn compile_with(rule: &LoggedOutRule, session: bool) -> Result<Self, RuleError> {
         let text = rule.as_str();
-        let filter = crate::filter::parse(text).map_err(|e| RuleError::Parse(e.to_string()))?;
+        let mut filter = crate::filter::parse(text).map_err(|e| RuleError::Parse(e.to_string()))?;
         let root = filter.root.as_ref().ok_or(RuleError::Empty)?;
         let mut needs_body = false;
-        check(root, text, &mut needs_body)?;
+        let mut needs_request = false;
+        let mut scope = Scope {
+            session,
+            needs_body: &mut needs_body,
+            needs_request: &mut needs_request,
+        };
+        check(root, text, &mut scope)?;
+        let mut location_path = false;
+        if let Some(root) = filter.root.as_mut() {
+            lower_locations(root, &mut location_path);
+        }
         Ok(Self {
             text: text.to_owned(),
             matcher: Matcher::new(&filter),
             needs_body,
+            needs_request,
+            location_path,
         })
     }
 
-    /// Checks `text` as a rule and compiles it.
+    /// Checks `text` as a response-only rule and compiles it.
     ///
     /// # Errors
     ///
     /// [`RuleError::Length`], or as [`Self::compile`].
     pub fn parse(text: &str) -> Result<Self, RuleError> {
-        let rule = LoggedOutRule::new(text).map_err(|_| RuleError::Length {
+        Self::compile(&Self::declared(text)?)
+    }
+
+    /// Checks `text` as a session's logged-out rule and compiles it.
+    ///
+    /// # Errors
+    ///
+    /// [`RuleError::Length`], or as [`Self::compile_session`].
+    pub fn parse_session(text: &str) -> Result<Self, RuleError> {
+        Self::compile_session(&Self::declared(text)?)
+    }
+
+    fn declared(text: &str) -> Result<LoggedOutRule, RuleError> {
+        LoggedOutRule::new(text).map_err(|_| RuleError::Length {
             bound: crate::session::MAX_RULE_LEN,
-        })?;
-        Self::compile(&rule)
+        })
+    }
+
+    /// True when a term reads the request (`path:`, `method:`).
+    #[must_use]
+    pub const fn needs_request(&self) -> bool {
+        self.needs_request
     }
 
     /// The rule text.
@@ -194,7 +297,35 @@ impl CompiledRule {
     /// response: it is never logged-out.
     #[must_use]
     pub fn matches(&self, response: &Response, body: &[u8], has_body: bool) -> bool {
-        let flow = view(response);
+        self.matches_at(response, None, body, has_body)
+    }
+
+    /// As [`Self::matches`], for a response to `request`: a relative
+    /// `Location` is made a path against its target ([`resolve_location`])
+    /// and `path:` and `method:` terms read it. A rule with such a term
+    /// never matches without a request (it fails closed as a whole, so
+    /// `not path:/x` is no way round it).
+    #[must_use]
+    pub fn matches_at(
+        &self,
+        response: &Response,
+        request: Option<RequestAt<'_>>,
+        body: &[u8],
+        has_body: bool,
+    ) -> bool {
+        if self.needs_request && request.is_none() {
+            return false;
+        }
+        let base = request.map(|r| r.target);
+        let response = base.map_or(Cow::Borrowed(response), |b| {
+            with_resolved_location(response, b)
+        });
+        let response = if self.location_path {
+            Cow::Owned(with_location_path(&response, base))
+        } else {
+            response
+        };
+        let flow = view(&response, request);
         let body = body.get(..MAX_BODY_PREFIX).unwrap_or(body);
         let context = Prefix {
             body: (self.needs_body && has_body).then_some(body),
@@ -203,8 +334,81 @@ impl CompiledRule {
     }
 }
 
+/// Makes a `res.header:location=<path>` term (a value that starts with `/`
+/// and holds no query, fragment or control byte) compare paths: it reads
+/// [`LOCATION_PATH`] for `<path>` between marks, so it holds when the
+/// `Location` names that path, not when its text merely holds it. A `<path>`
+/// that ends in `/` holds for every path under it.
+fn lower_locations(expr: &mut Expr, lowered: &mut bool) {
+    match &mut expr.kind {
+        ExprKind::And(children) | ExprKind::Or(children) => {
+            for child in children {
+                lower_locations(child, lowered);
+            }
+        }
+        ExprKind::Not(child) => lower_locations(child, lowered),
+        ExprKind::Term(Term::Header(h)) => {
+            if h.side == Side::Response
+                && h.name == "location"
+                && let Some(value) = h.value.as_deref()
+                && value.starts_with('/')
+                && !value.contains(['?', '#'])
+                && !value.chars().any(char::is_control)
+                && let Some(path) = resolve_location(value, "/")
+            {
+                LOCATION_PATH.clone_into(&mut h.name);
+                // A value that ends in `/` is a prefix: no closing mark.
+                let end = if path.ends_with('/') { "" } else { "\u{1}" };
+                h.value = Some(format!("{PATH_MARK}{path}{end}"));
+                *lowered = true;
+            }
+        }
+        ExprKind::Term(_) => {}
+    }
+}
+
+/// The path a `Location` value names, query and fragment dropped and dot
+/// segments removed; a relative one is resolved against `base`, and with no
+/// `base` it names none.
+fn location_target_path(location: &str, base: Option<&str>) -> Option<String> {
+    let location = location.trim();
+    let resolved = match location_kind(location) {
+        LocationKind::Absolute | LocationKind::NetworkPath => url_path_query(location)?,
+        LocationKind::AbsolutePath => resolve_location(location, "/")?,
+        LocationKind::Relative => resolve_location(location, base?)?,
+    };
+    let path = resolved.split('?').next().unwrap_or_default();
+    (!path.chars().any(char::is_control)).then(|| path.to_owned())
+}
+
+/// `response` with [`LOCATION_PATH`] set from its `Location`.
+fn with_location_path(response: &Response, base: Option<&str>) -> Response {
+    let mut out = response.clone();
+    out.headers.remove_all(LOCATION_PATH.as_bytes());
+    if let Some(path) = response
+        .headers
+        .get(b"location")
+        .and_then(|l| std::str::from_utf8(l).ok())
+        .and_then(|l| location_target_path(l, base))
+    {
+        out.headers.set(
+            LOCATION_PATH.as_bytes(),
+            format!("{PATH_MARK}{path}{PATH_MARK}"),
+        );
+    }
+    out
+}
+
 /// Checks every term of `expr` (module docs, "What a rule may say").
-fn check(expr: &Expr, source: &str, needs_body: &mut bool) -> Result<(), RuleError> {
+/// What [`check`] knows and learns about a rule.
+struct Scope<'a> {
+    /// True for a session's rule: it may read the request's path and method.
+    session: bool,
+    needs_body: &'a mut bool,
+    needs_request: &'a mut bool,
+}
+
+fn check(expr: &Expr, source: &str, scope: &mut Scope<'_>) -> Result<(), RuleError> {
     let refuse = |why: &'static str| RuleError::NotAResponseTerm {
         term: expr.span.slice(source).chars().take(64).collect(),
         why,
@@ -212,14 +416,25 @@ fn check(expr: &Expr, source: &str, needs_body: &mut bool) -> Result<(), RuleErr
     match &expr.kind {
         ExprKind::And(children) | ExprKind::Or(children) => {
             for child in children {
-                check(child, source, needs_body)?;
+                check(child, source, scope)?;
             }
             Ok(())
         }
-        ExprKind::Not(child) => check(child, source, needs_body),
+        ExprKind::Not(child) => check(child, source, scope),
         ExprKind::Term(term) => match term {
             Term::Status(_) => Ok(()),
             Term::Str(s) if s.field == StrField::ContentType => Ok(()),
+            Term::Str(s)
+                if matches!(s.field, StrField::Path | StrField::Host | StrField::Scheme)
+                    && scope.session =>
+            {
+                *scope.needs_request = true;
+                Ok(())
+            }
+            Term::Method(_) | Term::Port(_) if scope.session => {
+                *scope.needs_request = true;
+                Ok(())
+            }
             Term::Header(h) => match h.side {
                 Side::Response => Ok(()),
                 Side::Request => Err(refuse("it reads the request; a rule reads the response")),
@@ -229,7 +444,7 @@ fn check(expr: &Expr, source: &str, needs_body: &mut bool) -> Result<(), RuleErr
             },
             Term::Body(b) => match b.side {
                 Side::Response => {
-                    *needs_body = true;
+                    *scope.needs_body = true;
                     Ok(())
                 }
                 Side::Request => Err(refuse("it reads the request; a rule reads the response")),
@@ -239,7 +454,9 @@ fn check(expr: &Expr, source: &str, needs_body: &mut bool) -> Result<(), RuleErr
                 "a bare word searches the URL and the request too; write `res.body:\"...\"`",
             )),
             Term::Str(_) | Term::Method(_) | Term::Port(_) | Term::Shape(_) | Term::Graphql(_) => {
-                Err(refuse("it is about the request; a rule reads the response"))
+                Err(refuse(
+                    "it is about the request; a rule reads the response (only a session's logged-out rule may use `path:`, `method:`, `host:`, `scheme:` and `port:`)",
+                ))
             }
             Term::Size(_) => Err(refuse(
                 "the size of a body is not known while it is read; use `res.body:` or `res.header:content-length=`",
@@ -259,9 +476,9 @@ fn check(expr: &Expr, source: &str, needs_body: &mut bool) -> Result<(), RuleErr
     }
 }
 
-/// The flow a rule sees: the response's status line and headers, nothing of
-/// the request (no rule term reads it).
-fn view(response: &Response) -> Flow {
+/// The flow a rule sees: the response's status line and headers, and of the
+/// request only its target, when `base` is given (the `path:` term).
+fn view(response: &Response, request: Option<RequestAt<'_>>) -> Flow {
     let timing = Timing::starting(response.timing.start);
     Flow {
         http_version: None,
@@ -271,10 +488,19 @@ fn view(response: &Response) -> Flow {
         origin: Origin::Replay,
         parent: None,
         provenance: Provenance::Originated,
-        destination: None,
+        destination: request
+            .and_then(|r| destination_of_url(r.target).or_else(|| r.origin.cloned())),
         connection: ConnectionFacts::default(),
         request: Request {
-            line: None,
+            // A target with no path (`*`, `host:443`, text) gives no request
+            // line: a path term cannot match it.
+            line: request.and_then(|r| {
+                Some(RequestLine {
+                    method: WireBytes::new(r.method.as_bytes().to_vec()),
+                    target: WireBytes::new(request_target(r.target)?.into_bytes()),
+                    version: HttpVersion::Http11,
+                })
+            }),
             headers: Headers::new(),
             body: None,
             trailers: None,
@@ -321,6 +547,177 @@ impl FlowContext for Prefix<'_> {
     }
 }
 
+// ---- relative Location -----------------------------------------------------------
+
+/// The rest of `text` after a leading `<scheme>://`, when `text` starts with
+/// an RFC 3986 scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`) and
+/// `://`; else `None`. Never a search: a `://` further in is not a scheme.
+fn after_scheme(text: &str) -> Option<&str> {
+    let end = text.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))?;
+    let rest = text[end..].strip_prefix("://")?;
+    text.as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        .then_some(rest)
+}
+
+/// The origin an absolute `http` or `https` URL names, as a [`Destination`].
+///
+/// The host is in canonical form (lower case, no brackets) and the port is
+/// the scheme's default when the URL writes none. `None` for anything else.
+#[must_use]
+pub fn destination_of_url(url: &str) -> Option<Destination> {
+    let url = url::Url::parse(url.trim()).ok()?;
+    let scheme = match url.scheme() {
+        "http" => Scheme::Http,
+        "https" => Scheme::Https,
+        _ => return None,
+    };
+    let host = url
+        .host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    Some(Destination {
+        scheme,
+        host: host.to_ascii_lowercase(),
+        port: url.port_or_known_default()?,
+    })
+}
+
+/// The origin-form target (`/a/b?q`) a request target or URL names, read by
+/// its grammar (RFC 9112 3.2), never by looking for text inside it (bn-39fr).
+///
+/// - Origin-form starts with `/`: the target itself, fragment dropped.
+/// - Absolute-form starts with a scheme and `://` and has a host: its path
+///   and query, by the URL parser.
+/// - Anything else (`*`, `host:443`, a relative reference, text) names no
+///   path: `None`, so a rule about the path does not match.
+///
+/// This is the one reader of a request target here: the request a rule
+/// sees ([`CompiledRule::matches_at`]), the base of [`resolve_location`],
+/// and the page a 401 rule is made for.
+fn request_target(base: &str) -> Option<String> {
+    let base = base.trim();
+    if base.starts_with('/') {
+        return Some(base.split('#').next().unwrap_or_default().to_owned());
+    }
+    after_scheme(base)?;
+    url_path_query(base)
+}
+
+/// What kind of reference a `Location` value is (RFC 3986 4.2). Read once,
+/// before the value is resolved, so that a URL is never resolved against the
+/// request (bn-39fr).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocationKind {
+    /// Starts with a scheme and `:` (`https://h/p`, `mailto:x`).
+    Absolute,
+    /// Starts with `//` (`//h/p`).
+    NetworkPath,
+    /// Starts with a single `/` (`/p?q`).
+    AbsolutePath,
+    /// Anything else (`p`, `../p`, `?q`, `#f`, the empty string).
+    Relative,
+}
+
+/// The [`LocationKind`] of `location`.
+#[must_use]
+pub fn location_kind(location: &str) -> LocationKind {
+    let location = location.trim();
+    let scheme =
+        location.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')));
+    if location.starts_with("//") {
+        LocationKind::NetworkPath
+    } else if location.starts_with('/') {
+        LocationKind::AbsolutePath
+    } else if scheme.is_some_and(|end| {
+        end > 0 && location[end..].starts_with(':') && location.as_bytes()[0].is_ascii_alphabetic()
+    }) {
+        LocationKind::Absolute
+    } else {
+        LocationKind::Relative
+    }
+}
+
+/// The path and query of an absolute or network-path reference.
+///
+/// Read as a URL on its own: a missing path is `/`, the fragment is dropped,
+/// and the request is never a base. `None` for any other reference and for a
+/// URL with no host.
+#[must_use]
+pub fn url_path_query(location: &str) -> Option<String> {
+    let location = location.trim();
+    let url = match location_kind(location) {
+        LocationKind::Absolute => url::Url::parse(location).ok()?,
+        LocationKind::NetworkPath => url::Url::parse(&format!("http:{location}")).ok()?,
+        _ => return None,
+    };
+    url.has_host().then(|| {
+        let mut out = if url.path().is_empty() {
+            "/".to_owned()
+        } else {
+            url.path().to_owned()
+        };
+        if let Some(query) = url.query() {
+            out.push('?');
+            out.push_str(query);
+        }
+        out
+    })
+}
+
+/// A relative or absolute-path `Location` (`login.php`, `../a`, `?x`, `#f`,
+/// `/a`) made a path with its query.
+///
+/// The one resolver of a `Location` against the page asked, `base` (RFC
+/// 3986 5.2, by [`url::Url::join`]): dot segments are removed, a query-only
+/// reference keeps the base path with the new query, a fragment-only or
+/// empty one is the base itself. `None` for a `Location` that is a URL
+/// (with a scheme or `//host`). The fragment is dropped.
+#[must_use]
+pub fn resolve_location(location: &str, base: &str) -> Option<String> {
+    let location = location.trim();
+    let head = location.split(['/', '?', '#']).next().unwrap_or_default();
+    if matches!(
+        location_kind(location),
+        LocationKind::Absolute | LocationKind::NetworkPath
+    ) || head.contains(':')
+    {
+        return None;
+    }
+    let target = request_target(base)?;
+    let url = url::Url::parse(&format!("http://base.invalid{target}"))
+        .ok()?
+        .join(location)
+        .ok()?;
+    let mut resolved = url.path().to_owned();
+    if let Some(query) = url.query() {
+        resolved.push('?');
+        resolved.push_str(query);
+    }
+    Some(resolved)
+}
+
+/// `response` with a `Location` that is not a URL made a path against
+/// `base` ([`resolve_location`]); any other response is borrowed.
+fn with_resolved_location<'r>(response: &'r Response, base: &str) -> Cow<'r, Response> {
+    let Some(location) = response.headers.get(b"location") else {
+        return Cow::Borrowed(response);
+    };
+    let Some(resolved) = std::str::from_utf8(location)
+        .ok()
+        .and_then(|l| resolve_location(l, base))
+    else {
+        return Cow::Borrowed(response);
+    };
+    if resolved.as_bytes() == location {
+        return Cow::Borrowed(response);
+    }
+    let mut out = response.clone();
+    out.headers.set(b"location", resolved);
+    Cow::Owned(out)
+}
+
 // ---- inference -------------------------------------------------------------------
 
 /// One answer to the probe: the response head and the start of its decoded
@@ -336,10 +733,6 @@ pub struct Answer<'a> {
 }
 
 impl Answer<'_> {
-    fn matches(&self, rule: &CompiledRule) -> bool {
-        rule.matches(self.response, self.body, self.has_body)
-    }
-
     fn status(&self) -> Option<u16> {
         self.response.status()
     }
@@ -412,7 +805,23 @@ pub struct Inferred {
 /// Proposes a logged-out rule from the answers to one GET sent as the
 /// session (`session`) and as `anon` (module docs, "Inference").
 #[must_use]
-pub fn infer(session: Answer<'_>, anon: Answer<'_>) -> Inferred {
+pub fn infer(session: Answer<'_>, anon: Answer<'_>, request_url: Option<&str>) -> Inferred {
+    let resolve = |a: Answer<'_>| -> Option<Response> {
+        let base = request_url?;
+        match with_resolved_location(a.response, base) {
+            Cow::Owned(r) => Some(r),
+            Cow::Borrowed(_) => None,
+        }
+    };
+    let (session_head, anon_head) = (resolve(session), resolve(anon));
+    let session = Answer {
+        response: session_head.as_ref().unwrap_or(session.response),
+        ..session
+    };
+    let anon = Answer {
+        response: anon_head.as_ref().unwrap_or(anon.response),
+        ..anon
+    };
     let diff = diff_response(
         &with_prefix(session),
         &with_prefix(anon),
@@ -425,7 +834,7 @@ pub fn infer(session: Answer<'_>, anon: Answer<'_>) -> Inferred {
         body_similarity: diff.body.similarity,
         same: diff.is_empty(),
     };
-    let proposal = propose(session, anon, compared);
+    let proposal = propose(session, anon, compared, request_url);
     Inferred { compared, proposal }
 }
 
@@ -450,21 +859,43 @@ fn status_text(status: Option<u16>) -> String {
     status.map_or_else(|| "no status".to_owned(), |s| s.to_string())
 }
 
-fn propose(session: Answer<'_>, anon: Answer<'_>, compared: Compared) -> Result<Proposal, String> {
+fn propose(
+    session: Answer<'_>,
+    anon: Answer<'_>,
+    compared: Compared,
+    request_url: Option<&str>,
+) -> Result<Proposal, String> {
     if anon.status().is_none() || session.status().is_none() {
         return Err("one of the two answers has no status line".to_owned());
     }
-    let holds = |rule: &CompiledRule| anon.matches(rule) && !session.matches(rule);
+    let holds = |rule: &CompiledRule| {
+        let at = |a: &Answer<'_>| {
+            rule.matches_at(
+                a.response,
+                request_url.map(RequestAt::get),
+                a.body,
+                a.has_body,
+            )
+        };
+        at(&anon) && !at(&session)
+    };
     let session_said = status_text(session.status());
-    // 1. A 401 only as anon.
+    // 1. A 401 only as anon, for this URL, and only when the session is
+    // answered 2xx: a URL that always answers 401 says nothing of a login.
     if anon.status() == Some(401)
-        && let Ok(rule) = CompiledRule::parse("status:401")
+        && session.status().is_some_and(|s| (200..300).contains(&s))
+        && let Some(url) = request_url
+        && let Some(target) = request_target(url)
+        && let path = target.split('?').next().unwrap_or("/").to_owned()
+        && path_literal(&path)
+        && let Some(origin) = destination_of_url(url)
+        && let Ok(rule) = CompiledRule::parse_session(&exact_page_rule(&path, &origin))
         && holds(&rule)
     {
         return Ok(Proposal {
             rule,
             basis: Basis::Status,
-            why: format!("as anon the URL answers 401, as the session {session_said}"),
+            why: format!("as anon {path} answers 401, as the session {session_said}"),
         });
     }
     // 2. A redirect as anon, keyed on where it goes.
@@ -524,6 +955,47 @@ fn propose(session: Answer<'_>, anon: Answer<'_>, compared: Compared) -> Result<
     })
 }
 
+/// The 401 rule for one page, exactly (bn-39fr).
+///
+/// It reads `status:401 and method:GET and scheme:<scheme> and
+/// host~/^<host>$/ and port:<port> and path~/^<path>$/`: bound to the
+/// origin of the 2xx proof, so a 401 of the same path at another allowed
+/// origin (or scheme, or port) does not match. The filter
+/// language's plain `path:` is a segment prefix, which would also take
+/// `/api/me/child`. `path` is plain bytes ([`path_literal`]): only `/` and
+/// `.` need escaping.
+#[must_use]
+pub fn exact_page_rule(path: &str, origin: &Destination) -> String {
+    let escaped: String = path
+        .chars()
+        .flat_map(|c| match c {
+            '/' | '.' => vec!['\\', c],
+            c => vec![c],
+        })
+        .collect();
+    let host: String = origin
+        .host
+        .chars()
+        .flat_map(|c| if c == '.' { vec!['\\', c] } else { vec![c] })
+        .collect();
+    format!(
+        "status:401 and method:GET and scheme:{} and host~/^{host}$/ and port:{} and path~/^{escaped}$/",
+        origin.scheme, origin.port
+    )
+}
+
+/// True when `path` may be written in a rule as a literal: plain bytes,
+/// no segment that looks generated or holds a digit run.
+fn path_literal(path: &str) -> bool {
+    path.len() <= MAX_LOCATION_LEN
+        && path.starts_with('/')
+        && path.split('/').skip(1).all(|segment| {
+            segment.bytes().all(path_byte)
+                && !segment.bytes().any(|b| b.is_ascii_digit())
+                && !generated(segment)
+        })
+}
+
 /// A path byte a proposed literal may hold.
 const fn path_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-')
@@ -534,16 +1006,20 @@ const fn path_byte(b: u8) -> bool {
 /// nothing is left.
 fn location_path(value: &[u8]) -> Option<String> {
     let value = std::str::from_utf8(value).ok()?.trim();
-    let path = match value.find("://") {
-        Some(at) => {
-            let rest = &value[at + 3..];
-            &rest[rest.find('/')?..]
+    // An absolute URL or `//host/path`, by its start; a target that starts
+    // with `/` is a path whatever it holds (bn-39fr).
+    let url_path;
+    let path = match location_kind(value) {
+        LocationKind::Absolute | LocationKind::NetworkPath => {
+            url_path = url_path_query(value)?;
+            url_path.as_str()
         }
-        None => value,
+        _ => value,
     };
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let path = path.strip_prefix('/')?;
     let mut kept: Vec<&str> = Vec::new();
+    let total = path.split('/').count();
     for segment in path.split('/') {
         if segment.is_empty()
             || !segment.bytes().all(path_byte)
@@ -554,7 +1030,10 @@ fn location_path(value: &[u8]) -> Option<String> {
         }
         kept.push(segment);
     }
-    let out = format!("/{}", kept.join("/"));
+    // A path cut short is a prefix, written with a trailing `/` (the rule
+    // reads it as one: [`lower_locations`]); a whole path is exact.
+    let cut = if kept.len() == total { "" } else { "/" };
+    let out = format!("/{}{cut}", kept.join("/"));
     (!kept.is_empty() && out.len() <= MAX_LOCATION_LEN).then_some(out)
 }
 
@@ -674,7 +1153,7 @@ mod tests {
         }
         for (bad, word) in [
             ("method:get", "request"),
-            ("status:401 or path:/login", "request"),
+            ("status:401 or url:/login", "request"),
             ("header:location=/login", "res.header"),
             ("body:\"sign in\"", "res.body"),
             ("login", "bare word"),
@@ -745,6 +1224,7 @@ mod tests {
         let got = infer(
             answer(&auth, "<p>Signed in as alice</p>"),
             answer(&anon, ""),
+            None,
         );
         let p = got.proposal.expect("proposal");
         assert_eq!(p.basis, Basis::Redirect);
@@ -760,9 +1240,16 @@ mod tests {
         let got = infer(
             answer(&auth, r#"{"user":"alice"}"#),
             answer(&anon, r#"{"error":"unauthorized"}"#),
+            Some("http://h.example/api/me"),
         );
         let p = got.proposal.expect("proposal");
-        assert_eq!((p.basis, p.rule.text()), (Basis::Status, "status:401"));
+        assert_eq!(
+            (p.basis, p.rule.text()),
+            (
+                Basis::Status,
+                "status:401 and method:GET and scheme:http and host~/^h\\.example$/ and port:80 and path~/^\\/api\\/me$/"
+            )
+        );
         // 200 with the sign-in page.
         let auth = response(200, &[("Content-Type", "text/html")]);
         let anon = response(200, &[("Content-Type", "text/html")]);
@@ -770,6 +1257,7 @@ mod tests {
         let got = infer(
             answer(&auth, "<h1>Messages</h1><p>Signed in as alice</p>"),
             answer(&anon, page),
+            None,
         );
         let p = got.proposal.expect("proposal");
         assert_eq!(p.basis, Basis::Marker);
@@ -785,20 +1273,32 @@ mod tests {
             302,
             &[("Location", "https://idp.example/sso/Zk3q9XbL2mVt8RwQ/x")],
         );
-        let got = infer(answer(&auth, "ok"), answer(&anon, ""));
+        let got = infer(answer(&auth, "ok"), answer(&anon, ""), None);
         let p = got.proposal.expect("proposal");
-        assert_eq!(p.rule.text(), "status:3xx and res.header:location=\"/sso\"");
+        assert_eq!(
+            p.rule.text(),
+            "status:3xx and res.header:location=\"/sso/\""
+        );
+        // A cut path is a prefix of whole segments.
+        let at = |l: &str| {
+            p.rule
+                .matches(&response(302, &[("Location", l)]), b"", false)
+        };
+        assert!(at("https://idp.example/sso/Zk3q9XbL2mVt8RwQ/x"));
+        assert!(at("/sso/other"));
+        assert!(!at("/sso"));
+        assert!(!at("/ssox/y"));
         // Every segment generated: no redirect rule.
         let anon = response(302, &[("Location", "/Zk3q9XbL2mVt8RwQ")]);
         assert!(
-            infer(answer(&auth, "ok"), answer(&anon, ""))
+            infer(answer(&auth, "ok"), answer(&anon, ""), None)
                 .proposal
                 .is_err()
         );
         // The same redirect as the session: not a rule.
         let both = response(302, &[("Location", "/app/login")]);
         assert!(
-            infer(answer(&both, ""), answer(&both, ""))
+            infer(answer(&both, ""), answer(&both, ""), None)
                 .proposal
                 .is_err()
         );
@@ -809,13 +1309,400 @@ mod tests {
         let got = infer(
             answer(&auth, "<a>Log in</a> welcome back"),
             answer(&anon, "<a>Log in</a><p>Login attempt 3 failed</p>"),
+            None,
         );
         assert!(got.proposal.is_err(), "{:?}", got.proposal);
         // A 401 for both is not a rule either.
         let both = response(401, &[]);
-        let got = infer(answer(&both, "x"), answer(&both, "x"));
+        let got = infer(answer(&both, "x"), answer(&both, "x"), None);
         assert!(got.compared.same);
         assert!(got.proposal.expect_err("none").contains("the same"));
+    }
+
+    #[test]
+    fn a_relative_location_is_resolved_against_the_request_url() {
+        // bn-39fr: DVWA answers `Location: login.php` from /dvwa/index.php.
+        let auth = response(200, &[("Content-Type", "text/html")]);
+        let anon = response(302, &[("Location", "login.php")]);
+        let url = Some("http://h.example/dvwa/index.php");
+        let p = infer(answer(&auth, "<p>Welcome</p>"), answer(&anon, ""), url)
+            .proposal
+            .expect("proposal");
+        assert_eq!(
+            p.rule.text(),
+            "status:3xx and res.header:location=\"/dvwa/login.php\""
+        );
+        // Without the URL a relative Location gives no rule.
+        assert!(
+            infer(answer(&auth, "<p>Welcome</p>"), answer(&anon, ""), None)
+                .proposal
+                .is_err()
+        );
+        // The rule, read where the request is known, matches the relative
+        // form and an absolute one; it is still not a substring match.
+        let rule = &p.rule;
+        let on = |location: &str, at: &str| {
+            rule.matches_at(
+                &response(302, &[("Location", location)]),
+                Some(RequestAt::get(at)),
+                b"",
+                false,
+            )
+        };
+        assert!(on("login.php", "http://h.example/dvwa/index.php"));
+        assert!(on("login.php?x=1", "/dvwa/index.php?y=2"));
+        assert!(on("../login.php", "/dvwa/sub/index.php"));
+        assert!(on("/dvwa/login.php", "/dvwa/index.php"));
+        assert!(on("http://h.example/dvwa/login.php", "/dvwa/index.php"));
+        assert!(!on("login.php", "/other/index.php"));
+        assert!(!on("login.php.bak", "/dvwa/index.php"));
+        assert!(!on("relogin.php", "/dvwa/index.php"));
+        assert!(!rule.matches(&response(302, &[("Location", "login.php")]), b"", false));
+        // Query-only and dot references.
+        assert_eq!(
+            resolve_location("?a=1", "/p/q?z").as_deref(),
+            Some("/p/q?a=1")
+        );
+        assert_eq!(resolve_location("", "/p/q").as_deref(), Some("/p/q"));
+        assert_eq!(resolve_location("./", "/p/q").as_deref(), Some("/p/"));
+        assert_eq!(resolve_location("//evil/x", "/p"), None);
+        assert_eq!(resolve_location("javascript:x", "/p"), None);
+    }
+
+    #[test]
+    fn a_401_is_proposed_only_for_a_url_the_session_got_2xx_from() {
+        // bn-39fr: an endpoint that always answers 401 is not a logged-out signal.
+        let url = Some("http://h.example/api/me");
+        let ok = response(200, &[]);
+        let unauthorised = response(401, &[]);
+        let p = infer(answer(&ok, "{}"), answer(&unauthorised, "no"), url)
+            .proposal
+            .expect("proposal");
+        assert_eq!(
+            p.rule.text(),
+            "status:401 and method:GET and scheme:http and host~/^h\\.example$/ and port:80 and path~/^\\/api\\/me$/"
+        );
+        // The rule is for that URL: another path's 401 does not match.
+        assert!(
+            p.rule
+                .matches_at(&unauthorised, url.map(RequestAt::get), b"", false)
+        );
+        // Exactly that page: no descendant, trailing slash, longer name,
+        // other method, or encoded separator.
+        let h = destination_of_url("http://h.example/").expect("origin");
+        let on = |method: &str, target: &str| {
+            p.rule.matches_at(
+                &unauthorised,
+                Some(RequestAt {
+                    method,
+                    target,
+                    origin: Some(&h),
+                }),
+                b"",
+                false,
+            )
+        };
+        assert!(on("GET", "/api/me"));
+        assert!(on("GET", "http://h.example/api/me?x=1"));
+        for (method, target) in [
+            ("GET", "/api/me/child"),
+            ("GET", "/api/me/"),
+            ("GET", "/api/mex"),
+            ("GET", "/api/other"),
+            ("GET", "/x/api/me"),
+            ("GET", "/api%2Fme"),
+            ("GET", "/apixme"),
+            ("POST", "/api/me"),
+        ] {
+            assert!(!on(method, target), "{method} {target}");
+        }
+        assert!(!p.rule.matches(&unauthorised, b"", false));
+        // The root path is an exact match too.
+        let root = infer(
+            answer(&ok, "{}"),
+            answer(&unauthorised, "no"),
+            Some("http://h.example/"),
+        )
+        .proposal
+        .expect("root");
+        let at = |target: &str| {
+            root.rule.matches_at(
+                &unauthorised,
+                Some(RequestAt {
+                    method: "GET",
+                    target,
+                    origin: Some(&h),
+                }),
+                b"",
+                false,
+            )
+        };
+        assert!(at("/") && at("/?q=1"));
+        assert!(!at("/a") && !at("//"));
+        // 401 as the session too (always-401), a 3xx or a 5xx as the
+        // session, or no URL: nothing for 401.
+        for session in [response(401, &[]), response(302, &[]), response(500, &[])] {
+            let got = infer(answer(&session, "x"), answer(&unauthorised, "y"), url);
+            assert!(got.proposal.is_err(), "{:?}", got.proposal);
+        }
+        let got = infer(answer(&ok, "{}"), answer(&unauthorised, "no"), None);
+        assert!(got.proposal.is_err(), "{:?}", got.proposal);
+    }
+
+    /// bn-39fr: `path:` and `method:` are for a session's rule only. A
+    /// response-only rule refuses them when it is compiled, and a session
+    /// rule with one never matches where no request is known, `not` or
+    /// `or` included.
+    #[test]
+    fn request_terms_belong_to_a_session_rule_and_fail_closed_without_a_request() {
+        for text in [
+            "path:/admin",
+            "not path:/admin",
+            "status:200 or not path:/admin",
+            "method:GET and status:200",
+            "path~/^\\/a$/",
+        ] {
+            let e = CompiledRule::parse(text).expect_err(text);
+            assert!(e.to_string().contains("request"), "{text}: {e}");
+            let rule = CompiledRule::parse_session(text).expect(text);
+            assert!(rule.needs_request(), "{text}");
+            let ok = response(200, &[]);
+            // No request: the whole rule is false.
+            assert!(!rule.matches(&ok, b"", false), "{text}");
+            assert!(!rule.matches_at(&ok, None, b"", false), "{text}");
+        }
+        let ok = response(200, &[]);
+        let at = |rule: &str, method: &str, target: &str| {
+            CompiledRule::parse_session(rule).expect(rule).matches_at(
+                &ok,
+                Some(RequestAt {
+                    method,
+                    target,
+                    origin: None,
+                }),
+                b"",
+                false,
+            )
+        };
+        assert!(at("path:/admin", "GET", "/admin/x"));
+        assert!(!at("path:/admin", "GET", "/other"));
+        assert!(!at("not path:/admin", "GET", "/admin"));
+        assert!(at("not path:/admin", "GET", "/other"));
+        assert!(at("status:200 or not path:/admin", "GET", "/admin"));
+        assert!(at("method:POST", "POST", "/a"));
+        assert!(!at("method:POST", "GET", "/a"));
+        // A rule with no request term is the same either way.
+        let plain = CompiledRule::parse("status:200").expect("rule");
+        assert!(!plain.needs_request());
+        assert!(plain.matches(&ok, b"", false));
+    }
+
+    /// bn-39fr review: a request target is read by its grammar. An
+    /// origin-form target that holds `://` is a path, never a URL.
+    #[test]
+    fn a_request_target_is_read_by_its_grammar_not_by_searching_it() {
+        let ok = response(200, &[]);
+        let unauthorised = response(401, &[]);
+        let rule = infer(
+            answer(&ok, "{}"),
+            answer(&unauthorised, "no"),
+            Some("http://h.example/path"),
+        )
+        .proposal
+        .expect("proposal")
+        .rule;
+        let h = destination_of_url("http://h.example/").expect("origin");
+        let on = |target: &str| {
+            rule.matches_at(
+                &unauthorised,
+                Some(RequestAt {
+                    method: "GET",
+                    target,
+                    origin: Some(&h),
+                }),
+                b"",
+                false,
+            )
+        };
+        for yes in [
+            "/path",
+            "/path?x=1",
+            "http://h.example/path",
+            "HTTP://H.example:80/path?q",
+        ] {
+            assert!(on(yes), "{yes}");
+        }
+        for no in [
+            "/relay/http://example.test/path",
+            "/a/b://c/path",
+            "/x?u=http://h/path",
+            "http://h.example/relay/http://h2/path",
+            "/relay/http://h2/path",
+            "/x/http://h/http://h/path",
+            "*",
+            "h:443",
+            "path",
+            "",
+            "http:/path",
+            "1http://h/path",
+            "http://h/path",
+            "https://h.example/path",
+            "http://h.example:8080/path",
+        ] {
+            assert!(!on(no), "{no}");
+        }
+        assert_eq!(
+            request_target("http://h/relay/http://h2/path").as_deref(),
+            Some("/relay/http://h2/path")
+        );
+        assert_eq!(request_target("http://h").as_deref(), Some("/"));
+        assert_eq!(request_target("*"), None);
+        assert_eq!(request_target("h:443"), None);
+        // A redirect of an origin-form path that holds `://` is not an
+        // absolute redirect, and a `Location` is resolved against a base
+        // read the same way.
+        assert_eq!(
+            resolve_location("login", "/relay/http://h/page").as_deref(),
+            Some("/relay/http://h/login")
+        );
+        assert_eq!(resolve_location("login", "*"), None);
+        assert_eq!(
+            location_path(b"/relay/http://h/login").as_deref(),
+            Some("/relay/")
+        );
+        assert_eq!(
+            location_path(b"http://h/app/login").as_deref(),
+            Some("/app/login")
+        );
+    }
+
+    /// bn-39fr review: a Location is classified before it is resolved; a URL
+    /// never takes the request as its base.
+    #[test]
+    fn a_location_url_never_inherits_the_request_path() {
+        let path = |l: &str| location_target_path(l, Some("/admin"));
+        for url in [
+            "https://other.test?x",
+            "//other.test#f",
+            "https://other.test",
+            "//other.test",
+            "https://other.test#f",
+        ] {
+            assert_eq!(path(url).as_deref(), Some("/"), "{url}");
+        }
+        for same in ["?x", "#f", "", "./admin"] {
+            assert_eq!(path(same).as_deref(), Some("/admin"), "{same}");
+        }
+        assert_eq!(path("https://h/admin").as_deref(), Some("/admin"));
+        assert_eq!(location_path(b"https://other.test?x"), None);
+        assert_eq!(location_kind("https://h"), LocationKind::Absolute);
+        assert_eq!(location_kind("//h"), LocationKind::NetworkPath);
+        assert_eq!(location_kind("/h"), LocationKind::AbsolutePath);
+        assert_eq!(location_kind("a:b"), LocationKind::Absolute);
+        assert_eq!(location_kind("h/a:b"), LocationKind::Relative);
+        // A rule for `/admin` does not hold for a redirect to another site.
+        let ok = response(200, &[]);
+        let redirect = response(302, &[("location", "https://other.test?x")]);
+        let rule = infer(
+            answer(&ok, "{}"),
+            answer(&redirect, ""),
+            Some("http://h.example/admin"),
+        );
+        if let Ok(p) = rule.proposal {
+            assert!(
+                !p.rule
+                    .matches_at(&redirect, Some(RequestAt::get("/admin")), b"", false)
+            );
+        }
+    }
+
+    /// bn-39fr review: a relative reference resolves by RFC 3986 5.2; a
+    /// query-only or fragment-only one keeps the page, never its directory.
+    #[test]
+    fn relative_locations_resolve_by_the_rfc() {
+        let r = |l: &str, b: &str| resolve_location(l, b);
+        let base = "/app/login?old=1";
+        assert_eq!(r("?next=1", base).as_deref(), Some("/app/login?next=1"));
+        assert_eq!(r("#done", base).as_deref(), Some("/app/login?old=1"));
+        assert_eq!(r("", base).as_deref(), Some("/app/login?old=1"));
+        assert_eq!(r("x", base).as_deref(), Some("/app/x"));
+        assert_eq!(r("../y", base).as_deref(), Some("/y"));
+        assert_eq!(r("?q", "/").as_deref(), Some("/?q"));
+        assert_eq!(r("#f", "/").as_deref(), Some("/"));
+        assert_eq!(r("x", "/").as_deref(), Some("/x"));
+        assert_eq!(r("?q", "/app/").as_deref(), Some("/app/?q"));
+        assert_eq!(r("#f", "/app/").as_deref(), Some("/app/"));
+        assert_eq!(r("x", "/app/").as_deref(), Some("/app/x"));
+        assert_eq!(r("../y", "/app/").as_deref(), Some("/y"));
+        for l in ["?next=1", "#done", ""] {
+            assert_eq!(
+                location_target_path(l, Some("/app/login")).as_deref(),
+                Some("/app/login"),
+                "{l}"
+            );
+        }
+    }
+
+    /// bn-39fr review: a generated 401 rule is bound to the origin of its 2xx
+    /// proof. The same method and path at another origin, scheme or port does
+    /// not match; the proved origin does.
+    #[test]
+    fn a_generated_401_rule_is_bound_to_the_origin_it_was_proved_at() {
+        let ok = response(200, &[]);
+        let unauthorised = response(401, &[]);
+        let rule = infer(
+            answer(&ok, "{}"),
+            answer(&unauthorised, "no"),
+            Some("https://a.example/account"),
+        )
+        .proposal
+        .expect("proposal")
+        .rule;
+        let at = |origin: &str, target: &str| {
+            let d = destination_of_url(origin).expect(origin);
+            rule.matches_at(
+                &unauthorised,
+                Some(RequestAt {
+                    method: "GET",
+                    target,
+                    origin: Some(&d),
+                }),
+                b"",
+                false,
+            )
+        };
+        assert!(at("https://a.example/", "/account"));
+        assert!(at("https://A.example:443/", "/account"));
+        for other in [
+            "https://b.example/",
+            "http://a.example/",
+            "https://a.example:8443/",
+            "https://sub.a.example/",
+            "https://aXexample/",
+            "https://xa.example/",
+        ] {
+            assert!(!at(other, "/account"), "{other}");
+        }
+        // No origin at all: a bound rule does not match.
+        assert!(!rule.matches_at(&unauthorised, Some(RequestAt::get("/account")), b"", false));
+        // An absolute target carries its own origin.
+        let abs = |u: &str| rule.matches_at(&unauthorised, Some(RequestAt::get(u)), b"", false);
+        assert!(abs("https://a.example/account"));
+        assert!(!abs("https://b.example/account"));
+        // A rule written by hand, with no origin, keeps its meaning.
+        let hand = CompiledRule::parse_session("status:401 and method:GET and path~/^\\/account$/")
+            .expect("hand rule");
+        let d = destination_of_url("https://b.example/").expect("origin");
+        assert!(hand.matches_at(
+            &unauthorised,
+            Some(RequestAt {
+                method: "GET",
+                target: "/account",
+                origin: Some(&d)
+            }),
+            b"",
+            false
+        ));
     }
 
     #[test]
@@ -843,6 +1730,39 @@ mod tests {
     }
 
     proptest! {
+        /// bn-39fr: an origin-form target that holds `://` is read whole,
+        /// whatever comes before or after it.
+        #[test]
+        fn an_origin_form_target_is_never_reduced(
+            parts in proptest::collection::vec("[a-z0-9]{0,4}", 1..4),
+            scheme in "[a-z]{1,5}",
+            tail in "[a-z/]{0,6}",
+            query in proptest::option::of("[a-z=:/]{0,6}"),
+        ) {
+            let mut target = format!("/{}/{scheme}://{}/{tail}", parts.join("/"), parts.join("/"));
+            if let Some(q) = &query {
+                target.push('?');
+                target.push_str(q);
+            }
+            prop_assert_eq!(request_target(&target), Some(target.clone()));
+            let ok = response(200, &[]);
+            let unauthorised = response(401, &[]);
+            let rule = infer(
+                answer(&ok, "{}"),
+                answer(&unauthorised, "no"),
+                Some("http://h.example/page"),
+            )
+            .proposal
+            .expect("proposal")
+            .rule;
+            prop_assert!(!rule.matches_at(
+                &unauthorised,
+                Some(RequestAt::get(&target)),
+                b"",
+                false
+            ));
+        }
+
         /// Hostile answers: inference never panics, a proposal always matches
         /// the anon answer and never the authenticated one, and its text has
         /// no control byte.
@@ -858,10 +1778,11 @@ mod tests {
             };
             let session = mk(sa, sl.as_deref());
             let anon = mk(aa, al.as_deref());
-            let got = infer(answer(&session, &sb), answer(&anon, &ab));
+            let url = Some("http://h.example/app/page");
+            let got = infer(answer(&session, &sb), answer(&anon, &ab), url);
             if let Ok(p) = got.proposal {
-                prop_assert!(p.rule.matches(&anon, ab.as_bytes(), true));
-                prop_assert!(!p.rule.matches(&session, sb.as_bytes(), true));
+                prop_assert!(p.rule.matches_at(&anon, url.map(RequestAt::get), ab.as_bytes(), true));
+                prop_assert!(!p.rule.matches_at(&session, url.map(RequestAt::get), sb.as_bytes(), true));
                 prop_assert!(p.rule.text().bytes().all(|b| (b' '..=b'~').contains(&b)));
             }
         }

@@ -28,7 +28,7 @@
 //!
 //! Fail closed: a captured value shorter than [`MIN_KNOWN`] bytes cannot
 //! be told apart from ordinary text, so when there is one, no path is
-//! proposed at all: no probe, and the rule is the path-free `status:401`.
+//! proposed at all: no probe, and no rule that holds a path.
 //!
 //! # The rule
 //!
@@ -37,24 +37,29 @@
 //! too, the two answers are compared as `sessions check --infer` compares
 //! them (`teapot_core::session::logged_out::infer`):
 //! [`RuleFrom::AnonAnswer`]. Otherwise a rule from the login itself:
-//! `status:401 or (status:3xx and res.header:location="<login page>")`
-//! ([`RuleFrom::LoginPage`]) for a login with a page whose path is plain
-//! enough to be a literal and that passes [`path_is_safe`], else
-//! `status:401` ([`RuleFrom::Status401`]). Every rule passes
-//! [`rule_is_safe`] (no known value; with a short one, no literal at all)
-//! and compiles, else it is `status:401`. Nothing here is written: the
+//! `status:3xx and res.header:location="<login page>"` for a login with a
+//! page whose path is plain enough to be a literal and that passes
+//! [`path_is_safe`] ([`RuleFrom::LoginPage`]), joined with
+//! `status:401 and method:GET and <the probe origin> and path~/^<probe page>$/` (the page only) when the session was answered 2xx
+//! at the probe page ([`RuleFrom::Status401`] when that is all). A 401 is
+//! never proposed for any other URL: an endpoint that always answers 401
+//! says nothing of a logout (bn-39fr). With neither, no rule. Every rule
+//! passes [`rule_is_safe`] (no known value; with a short one, no literal at
+//! all) and compiles, else there is none: a rule that would carry a value
+//! (a password that is also a page word) is never printed. Nothing here is written: the
 //! handler sets the rule and probe only on a session that has none, after
 //! the same checks ([`url_is_safe`], [`rule_is_safe`]) once more.
 //!
 //! Owner: bn-oy72.
 
-use std::borrow::Cow;
-
 use teapot_core::cookie::parse_set_cookie;
 use teapot_core::flow::{Destination, Flow, FlowId, Headers, Response};
 use teapot_core::redact::Redactor;
 use teapot_core::session::Secret;
-use teapot_core::session::logged_out::{Answer, CompiledRule, MAX_BODY_PREFIX, infer};
+use teapot_core::session::logged_out::{
+    Answer, CompiledRule, LocationKind, MAX_BODY_PREFIX, exact_page_rule, infer, location_kind,
+    resolve_location, url_path_query,
+};
 
 use super::capture::{Loaded, origin_text};
 
@@ -453,63 +458,21 @@ fn redirect_path(location: &[u8], destination: &Destination, base: &str) -> Opti
         &destination.host,
         destination.port,
     );
-    let rest = if let Some(rest) = location.strip_prefix(&origin) {
-        if rest.is_empty() { "/" } else { rest }
-    } else if location.contains("://") || location.starts_with("//") {
-        return None;
-    } else {
-        location
-    };
-    if rest.starts_with('/') {
-        return path_of(rest.as_bytes());
-    }
-    // A relative path: next to the page asked (RFC 3986 5.2), with `.` and
-    // `..` segments removed.
-    let dir = &base[..=base.rfind('/')?];
-    let joined = path_of(format!("{dir}{rest}").as_bytes())?;
-    let mut segments: Vec<&str> = Vec::new();
-    let parts: Vec<&str> = joined.split('/').skip(1).collect();
-    for (i, segment) in parts.iter().enumerate() {
-        let last = i + 1 == parts.len();
-        match *segment {
-            "." => {}
-            ".." => {
-                segments.pop();
+    // Classified before it is read (RFC 3986 4.2): a URL is judged on its own
+    // and never resolved against the page asked; every other reference goes
+    // through the one resolver (RFC 3986 5.2).
+    let resolved = match location_kind(location) {
+        LocationKind::Absolute => {
+            let rest = location.strip_prefix(&origin)?;
+            if !(rest.is_empty() || rest.starts_with(['/', '?', '#'])) {
+                return None;
             }
-            s => segments.push(s),
+            url_path_query(location)?
         }
-        if last && matches!(*segment, "." | "..") {
-            segments.push("");
-        }
-    }
-    Some(format!("/{}", segments.join("/")))
-}
-
-/// `response` with a relative `Location` (`login.php`) made a path
-/// against `request_path`, the page that was asked (`/app/login.php`), so
-/// the comparison sees the page it sends to (bn-39fr's relative Location,
-/// for the rule a capture proposes). Any other `Location` is kept.
-fn absolute_location<'r>(
-    response: &'r Response,
-    destination: &Destination,
-    request_path: &str,
-) -> Cow<'r, Response> {
-    let Some(location) = response.headers.get(b"location") else {
-        return Cow::Borrowed(response);
+        LocationKind::NetworkPath => return None,
+        LocationKind::AbsolutePath | LocationKind::Relative => resolve_location(location, base)?,
     };
-    let text = String::from_utf8_lossy(location);
-    let text = text.trim();
-    if text.is_empty() || text.starts_with('/') || text.contains("://") {
-        return Cow::Borrowed(response);
-    }
-    let Some(path) = redirect_path(location, destination, request_path) else {
-        return Cow::Borrowed(response);
-    };
-    // The query is kept: the comparison drops it itself.
-    let query = text.find(['?', '#']).map_or("", |at| &text[at..]);
-    let mut resolved = response.clone();
-    resolved.headers.set(b"location", format!("{path}{query}"));
-    Cow::Owned(resolved)
+    path_of(resolved.as_bytes())
 }
 
 fn probe_url(destination: &Destination, path: &str) -> String {
@@ -546,7 +509,7 @@ fn plain_page(path: &str) -> bool {
 }
 
 fn compiles(rule: &str) -> bool {
-    CompiledRule::parse(rule).is_ok()
+    CompiledRule::parse_session(rule).is_ok()
 }
 
 /// The rule from comparing the probe page's stored answers with and
@@ -573,7 +536,7 @@ fn compared_rule(
             && target_path(&e.flow).as_deref() == Some(p.path.as_str())
     })?;
     let a = authed.response.as_ref()?;
-    let b = &absolute_location(anon.flow.response.as_ref()?, destination, &p.path);
+    let b = anon.flow.response.as_ref()?;
     let cut = |v: &[u8]| {
         v.get(..MAX_BODY_PREFIX.min(v.len()))
             .unwrap_or_default()
@@ -591,25 +554,34 @@ fn compared_rule(
             body: &bb,
             has_body: !bb.is_empty(),
         },
+        Some(&p.url),
     );
     let proposal = inferred.proposal.ok()?;
     Some((proposal.rule.text().to_owned(), anon.id()))
 }
 
-/// A 401, or a redirect to the login page when its path is plain and
-/// carries no credential; a 401 alone otherwise.
-fn fallback_rule(login_page: Option<&str>, values: &[Vec<u8>]) -> (String, RuleFrom) {
-    login_page
-        .filter(|p| plain_page(p) && path_is_safe(p, values))
-        .map_or_else(
-            || ("status:401".to_owned(), RuleFrom::Status401),
-            |page| {
-                (
-                    format!("status:401 or (status:3xx and res.header:location=\"{page}\")"),
-                    RuleFrom::LoginPage,
-                )
-            },
-        )
+/// A 401 for the probe page, when the session was answered 2xx there
+/// (`ok_path`); and a redirect to the login page when its path is plain
+/// and carries no credential. `None` when neither holds: a 401 of any
+/// other URL says nothing (bn-39fr), so there is no rule to propose.
+fn fallback_rule(
+    destination: &Destination,
+    login_page: Option<&str>,
+    ok_path: Option<&str>,
+    values: &[Vec<u8>],
+) -> Option<(String, RuleFrom)> {
+    let page = login_page.filter(|p| plain_page(p) && path_is_safe(p, values));
+    let ok = ok_path.filter(|p| plain_page(p) && path_is_safe(p, values));
+    let redirect = page.map(|p| format!("status:3xx and res.header:location=\"{p}\""));
+    match (ok, redirect) {
+        (Some(path), Some(redirect)) => Some((
+            format!("({}) or ({redirect})", exact_page_rule(path, destination)),
+            RuleFrom::LoginPage,
+        )),
+        (Some(path), None) => Some((exact_page_rule(path, destination), RuleFrom::Status401)),
+        (None, Some(redirect)) => Some((redirect, RuleFrom::LoginPage)),
+        (None, None) => None,
+    }
 }
 
 /// Proposes a probe page and a logged-out rule (module docs). `body` reads
@@ -702,10 +674,15 @@ pub fn propose(input: Input<'_>, body: impl FnOnce(&Flow) -> Option<Vec<u8>>) ->
     let anon_flow = compared.as_ref().map(|(_, id)| *id);
     let rule = compared
         .map(|(text, _)| (text, RuleFrom::AnonAnswer))
-        .or_else(|| Some(fallback_rule(input.login_page, &values)));
-    let rule = rule
-        .filter(|(text, _)| compiles(text) && rule_is_safe(text, &values))
-        .or_else(|| Some(("status:401".to_owned(), RuleFrom::Status401)));
+        .or_else(|| {
+            // A 401 only for a probe page the session was answered 2xx at.
+            let ok_path = probe
+                .as_ref()
+                .filter(|p| p.flow.is_some())
+                .map(|p| p.path.as_str());
+            fallback_rule(destination, input.login_page, ok_path, &values)
+        });
+    let rule = rule.filter(|(text, _)| compiles(text) && rule_is_safe(text, &values));
     Proposal {
         // A short captured value withholds every path, found or not.
         probe_withheld: probe.is_none() && (withheld || any_short(&values)),

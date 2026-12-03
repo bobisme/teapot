@@ -394,7 +394,10 @@ fn each_logged_out_shape_gives_a_rule_that_matches_anon_and_not_the_logged_in_an
         .map(|(p, _)| p.proposed.as_deref().unwrap_or_default())
         .collect();
     assert_eq!(rules[0], REDIRECT_RULE);
-    assert_eq!(rules[1], "status:401");
+    assert_eq!(
+        rules[1],
+        "status:401 and method:GET and scheme:http and host~/^app\\.example\\.test$/ and port:80 and path~/^\\/app\\/api\\/me$/"
+    );
     assert!(rules[2].starts_with("res.body:"), "{}", rules[2]);
     assert!(
         rules[2].to_ascii_lowercase().contains("sign in"),

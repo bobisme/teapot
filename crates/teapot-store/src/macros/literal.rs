@@ -19,7 +19,7 @@ use std::fmt;
 
 use teapot_core::flow::Headers;
 use teapot_core::macros::{
-    Body, HeaderLine, Macro, Piece, Reference, Site, Step, Sub, Template, decode_base64,
+    Body, HeaderLine, Macro, Piece, Reference, Site, Step, Sub, SubAt, Template, decode_base64,
 };
 
 use crate::export::redact::{MASK, Redactor};
@@ -293,10 +293,11 @@ pub fn sanitize(mac: &Macro, rules: &Redactor, secrets: &[SecretValue]) -> Macro
     secrets.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
     let mut out = mac.clone();
     for step in &mut out.steps {
+        let body = body_type(step);
         let req = &mut step.request;
-        req.url = replace_secrets(&req.url, &secrets);
+        req.url = replace_secrets(&req.url, Kind::Url, body, &secrets);
         for HeaderLine(name, value) in &mut req.headers {
-            let mut v = replace_secrets(value, &secrets);
+            let mut v = replace_secrets(value, Kind::Plain, body, &secrets);
             if is(name, "cookie") {
                 v = cookie_references(&v);
             } else if is_authorization(name) {
@@ -312,10 +313,10 @@ pub fn sanitize(mac: &Macro, rules: &Redactor, secrets: &[SecretValue]) -> Macro
             *value = v;
         }
         if let Some(Body::Text(t)) = &mut req.body {
-            *t = replace_secrets(t, &secrets);
+            *t = replace_secrets(t, Kind::Body, body, &secrets);
         }
         for sub in &mut step.substitute {
-            sub.value = replace_secrets(&sub.value, &secrets);
+            sub.value = replace_secrets(&sub.value, Kind::Plain, body, &secrets);
         }
     }
     out
@@ -326,12 +327,26 @@ fn session_header(name: &str) -> Template {
 }
 
 /// Replaces each secret value found in the literal parts of `t`.
-fn replace_secrets(t: &Template, secrets: &[(&SecretValue, &str)]) -> Template {
+///
+/// The one place each value may stand (a field name set by reference,
+/// [`mask_exempt`]) is left as it is; every other copy is replaced.
+fn replace_secrets(
+    t: &Template,
+    kind: Kind,
+    body: BodyType,
+    secrets: &[(&SecretValue, &str)],
+) -> Template {
     if secrets.is_empty() {
         return t.clone();
     }
-    let mut pieces = t.pieces().to_vec();
+    let mut t = t.clone();
     for (secret, value) in secrets {
+        let ok = |r: &Reference| {
+            matches!(r, Reference::Secret { session, name }
+                if secrets.iter().any(|(o, v)| v == value && &o.session == session && &o.name == name))
+        };
+        let masked = mask_template(&t, kind, body, value, &ok);
+        let pieces = masked.pieces().to_vec();
         let reference = Reference::Secret {
             session: secret.session.clone(),
             name: secret.name.clone(),
@@ -351,9 +366,9 @@ fn replace_secrets(t: &Template, secrets: &[(&SecretValue, &str)]) -> Template {
                 other => next.push(other),
             }
         }
-        pieces = next;
+        t = unmask_template(&Template::from_pieces(next), value);
     }
-    Template::from_pieces(pieces)
+    t
 }
 
 /// A `Cookie` value with every literal cookie value replaced by
@@ -432,6 +447,473 @@ pub fn contains_secret(text: &[u8], secrets: &[SecretValue]) -> bool {
     secrets.iter().any(|s| {
         s.value.len() >= MIN_SECRET_LEN && text.windows(s.value.len()).any(|w| w == s.value)
     })
+}
+
+/// As [`contains_secret`] on the file text of `mac` (bn-39fr).
+///
+/// The one place each secret may stand is set aside ([`mask_exempt`]).
+/// Nothing else is exempt: the text is the macro as a whole, not a search
+/// for names.
+#[must_use]
+pub fn macro_text_holds(mac: &Macro, text: &str, secrets: &[SecretValue]) -> bool {
+    secrets.iter().any(|s| {
+        if s.value.len() < MIN_SECRET_LEN {
+            return false;
+        }
+        let view = text_view(mac, &s.value, secrets);
+        let own = super::to_file_text(&view);
+        // Not writable as text: nothing is exempt.
+        let text = own.as_deref().unwrap_or(text);
+        text.as_bytes().windows(s.value.len()).any(|w| w == s.value)
+    })
+}
+
+/// `mac` as the text checks read it (bn-39fr): [`mask_exempt`], and each
+/// reference written as `{{r}}`, since a reference's name (`s.password`)
+/// is not a value the macro sends.
+#[must_use]
+pub fn text_view(mac: &Macro, value: &[u8], secrets: &[SecretValue]) -> Macro {
+    let mut out = mask_exempt(mac, value, secrets);
+    let plain = |t: &Template| {
+        Template::from_pieces(
+            t.pieces()
+                .iter()
+                .map(|p| match p {
+                    Piece::Ref(_) => Piece::Ref(Reference::Var("r".to_owned())),
+                    lit @ Piece::Literal(_) => lit.clone(),
+                })
+                .collect(),
+        )
+    };
+    for step in &mut out.steps {
+        let req = &mut step.request;
+        req.url = plain(&req.url);
+        for HeaderLine(_, value) in &mut req.headers {
+            *value = plain(value);
+        }
+        if let Some(Body::Text(t)) = &mut req.body {
+            *t = plain(t);
+        }
+        for sub in &mut step.substitute {
+            sub.value = plain(&sub.value);
+        }
+    }
+    out
+}
+
+// ---- the one place a credential may stand ----------------------------------------
+
+/// What stands for an exempt name in a masked template: a byte no macro
+/// holds as text. A macro that already holds it is not masked.
+const EXEMPT_MARK: char = '\u{1}';
+
+/// One character, or one reference, of a template.
+#[derive(Clone, PartialEq, Eq)]
+enum Item {
+    Ch(char),
+    Ref(Reference),
+}
+
+fn flatten(t: &Template) -> Vec<Item> {
+    let mut out = Vec::new();
+    for piece in t.pieces() {
+        match piece {
+            Piece::Literal(s) => out.extend(s.chars().map(Item::Ch)),
+            Piece::Ref(r) => out.push(Item::Ref(r.clone())),
+        }
+    }
+    out
+}
+
+fn rebuild(items: &[Item]) -> Template {
+    let mut pieces = Vec::new();
+    let mut text = String::new();
+    for item in items {
+        match item {
+            Item::Ch(c) => text.push(*c),
+            Item::Ref(r) => {
+                if !text.is_empty() {
+                    pieces.push(Piece::Literal(std::mem::take(&mut text)));
+                }
+                pieces.push(Piece::Ref(r.clone()));
+            }
+        }
+    }
+    if !text.is_empty() {
+        pieces.push(Piece::Literal(text));
+    }
+    Template::from_pieces(pieces)
+}
+
+/// Which parser reads a template.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A URL: its query is a form.
+    Url,
+    /// A body: JSON when it starts with `{`, else a form.
+    Body,
+    /// Anything else: no field names.
+    Plain,
+}
+
+/// True when `pair` is exactly `<name>=<one reference>` and `ok` takes the
+/// reference (a secret whose value is the credential: bn-39fr).
+fn is_exempt_pair(pair: &[Item], name: &[char], ok: &dyn Fn(&Reference) -> bool) -> bool {
+    let n = name.len();
+    pair.len() == n + 2
+        && pair[..n].iter().zip(name).all(|(i, c)| *i == Item::Ch(*c))
+        && pair[n] == Item::Ch('=')
+        && matches!(&pair[n + 1], Item::Ref(r) if ok(r))
+}
+
+/// Masks the exempt names of a form (`a=1&name={{secret}}`) in `items`. A
+/// form with a pair that has no `=` is malformed: nothing is exempt.
+fn mask_form(items: &[Item], name: &[char], ok: &dyn Fn(&Reference) -> bool) -> Vec<Item> {
+    let pairs: Vec<&[Item]> = items.split(|i| *i == Item::Ch('&')).collect();
+    if pairs
+        .iter()
+        .any(|p| !p.is_empty() && !p.contains(&Item::Ch('=')))
+    {
+        return items.to_vec();
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (n, pair) in pairs.iter().enumerate() {
+        if n > 0 {
+            out.push(Item::Ch('&'));
+        }
+        if is_exempt_pair(pair, name, ok) {
+            out.push(Item::Ch(EXEMPT_MARK));
+            out.extend_from_slice(&pair[name.len()..]);
+        } else {
+            out.extend_from_slice(pair);
+        }
+    }
+    out
+}
+
+/// Masks the exempt names of a JSON object body: a member whose key is
+/// exactly `name` and whose value is exactly one secret reference as a
+/// string. A body that is not a JSON object (references read as strings)
+/// masks nothing.
+fn mask_json(items: &[Item], name: &[char], ok: &dyn Fn(&Reference) -> bool) -> Vec<Item> {
+    // A private-use character: valid inside a JSON string.
+    const REF: char = '\u{E000}';
+    if items.contains(&Item::Ch(REF)) || items.contains(&Item::Ch(EXEMPT_MARK)) {
+        return items.to_vec();
+    }
+    let chars: Vec<char> = items
+        .iter()
+        .map(|i| match i {
+            Item::Ch(c) => *c,
+            Item::Ref(_) => REF,
+        })
+        .collect();
+    let text: String = chars.iter().collect();
+    if !matches!(
+        serde_json::from_str::<serde_json::Value>(&text),
+        Ok(serde_json::Value::Object(_))
+    ) {
+        return items.to_vec();
+    }
+    // The strings, as (open quote, close quote) positions.
+    let mut strings: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at] == '"' {
+            let mut end = at + 1;
+            while end < chars.len() && chars[end] != '"' {
+                end += if chars[end] == '\\' { 2 } else { 1 };
+            }
+            strings.push((at, end));
+            at = end;
+        }
+        at += 1;
+    }
+    let skip = |mut i: usize| {
+        while i < chars.len() && chars[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut out = items.to_vec();
+    let mut masked: Vec<(usize, usize)> = Vec::new();
+    for (n, &(open, close)) in strings.iter().enumerate() {
+        let colon = skip(close + 1);
+        if chars.get(colon) != Some(&':') {
+            continue;
+        }
+        let value = skip(colon + 1);
+        let Some(&(vo, vc)) = strings.get(n + 1) else {
+            continue;
+        };
+        if vo != value || vc != vo + 2 || !matches!(&items[vo + 1], Item::Ref(r) if ok(r)) {
+            continue;
+        }
+        if chars[open + 1..close] == *name {
+            masked.push((open + 1, close));
+        }
+    }
+    // Back to front, so earlier positions stay.
+    for (from, to) in masked.into_iter().rev() {
+        out.splice(from..to, [Item::Ch(EXEMPT_MARK)]);
+    }
+    out
+}
+
+/// How a step's body is read for a field name: by its effective
+/// `Content-Type` (bn-39fr), never by how it looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyType {
+    /// `application/x-www-form-urlencoded`: names of form pairs.
+    Form,
+    /// `application/json` or `+json`: names of JSON object members.
+    Json,
+    /// Anything else, including no `Content-Type`, a repeated one and one
+    /// that is not a plain literal: no body name is exempt.
+    Other,
+}
+
+/// The [`BodyType`] of `step`: exactly one `Content-Type` header (name
+/// compared without case) whose value is literal text; its media type,
+/// parameters dropped and case ignored, decides.
+fn body_type(step: &Step) -> BodyType {
+    let mut found = step
+        .request
+        .headers
+        .iter()
+        .filter(|HeaderLine(name, _)| is(name, "content-type"));
+    let (Some(HeaderLine(_, value)), None) = (found.next(), found.next()) else {
+        return BodyType::Other;
+    };
+    if value.has_references() {
+        return BodyType::Other;
+    }
+    media_body_type(&value.masked(MASK_STR))
+}
+
+/// True for an RFC 9110 `tchar`.
+const fn tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// The length of the token that starts `s`.
+fn token_len(s: &[u8]) -> usize {
+    s.iter().take_while(|b| tchar(**b)).count()
+}
+
+/// The length of the quoted-string that starts `s` (RFC 9110 5.6.4), or
+/// `None` when it is not one.
+fn quoted_len(s: &[u8]) -> Option<usize> {
+    if s.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while let Some(&b) = s.get(i) {
+        match b {
+            b'"' => return Some(i + 1),
+            b'\\' => {
+                let next = *s.get(i + 1)?;
+                if (next < b' ' && next != b'\t') || next == 0x7f {
+                    return None;
+                }
+                i += 2;
+            }
+            b'\t' | b' ' | 0x21 | 0x23..=0x5b | 0x5d..=0x7e | 0x80..=0xff => i += 1,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Leading spaces and tabs (OWS) of `s`.
+fn ows(s: &[u8]) -> usize {
+    s.iter().take_while(|c| matches!(c, b' ' | b'\t')).count()
+}
+
+/// The [`BodyType`] of one `Content-Type` value, by the media-type grammar
+/// of RFC 9110 8.3.1: `type "/" subtype *( OWS ";" OWS parameter )`, each
+/// of type and subtype a non-empty token, a parameter `token "="
+/// ( token / quoted-string )`. Anything that is not exactly that (a comma,
+/// a second slash, an empty token, a parameter with no `=`, a trailing
+/// `;`) is [`BodyType::Other`]. Compared without case.
+fn media_body_type(text: &str) -> BodyType {
+    let text = text.trim_matches([' ', '\t']);
+    let b = text.as_bytes();
+    let ty = token_len(b);
+    if ty == 0 || b.get(ty) != Some(&b'/') {
+        return BodyType::Other;
+    }
+    let sub = token_len(&b[ty + 1..]);
+    if sub == 0 {
+        return BodyType::Other;
+    }
+    let essence_end = ty + 1 + sub;
+    let mut rest = &b[essence_end..];
+    while !rest.is_empty() {
+        let Some(after) = rest[ows(rest)..].strip_prefix(b";") else {
+            return BodyType::Other;
+        };
+        let after = &after[ows(after)..];
+        let name = token_len(after);
+        if name == 0 || after.get(name) != Some(&b'=') {
+            return BodyType::Other;
+        }
+        let value = &after[name + 1..];
+        let len = quoted_len(value).unwrap_or_else(|| token_len(value));
+        if len == 0 {
+            return BodyType::Other;
+        }
+        rest = &value[len..];
+    }
+    let essence = text[..essence_end].to_ascii_lowercase();
+    if essence == "application/x-www-form-urlencoded" {
+        BodyType::Form
+    } else if essence == "application/json"
+        || essence
+            .split_once('/')
+            .and_then(|(_, sub)| sub.strip_suffix("+json"))
+            .is_some_and(|prefix| !prefix.is_empty())
+    {
+        BodyType::Json
+    } else {
+        BodyType::Other
+    }
+}
+
+/// `t` with each exempt occurrence of `name` replaced by [`EXEMPT_MARK`].
+fn mask_template(
+    t: &Template,
+    kind: Kind,
+    body: BodyType,
+    name: &str,
+    ok: &dyn Fn(&Reference) -> bool,
+) -> Template {
+    let name: Vec<char> = name.chars().collect();
+    if name.is_empty() || kind == Kind::Plain || !t.has_references() {
+        return t.clone();
+    }
+    let items = flatten(t);
+    if items.contains(&Item::Ch(EXEMPT_MARK)) {
+        return t.clone();
+    }
+    let masked = match kind {
+        Kind::Plain => return t.clone(),
+        Kind::Url => {
+            let Some(q) = items.iter().position(|i| *i == Item::Ch('?')) else {
+                return t.clone();
+            };
+            let end = items[q..]
+                .iter()
+                .position(|i| *i == Item::Ch('#'))
+                .map_or(items.len(), |p| q + p);
+            let mut out = items[..=q].to_vec();
+            out.extend(mask_form(&items[q + 1..end], &name, ok));
+            out.extend_from_slice(&items[end..]);
+            out
+        }
+        Kind::Body => {
+            let first = items
+                .iter()
+                .find(|i| !matches!(i, Item::Ch(c) if c.is_ascii_whitespace()));
+            let braced = first == Some(&Item::Ch('{'));
+            match body {
+                BodyType::Json if braced => mask_json(&items, &name, ok),
+                BodyType::Form if !braced => mask_form(&items, &name, ok),
+                _ => return t.clone(),
+            }
+        }
+    };
+    rebuild(&masked)
+}
+
+/// `t` with [`EXEMPT_MARK`] written back as `name`.
+fn unmask_template(t: &Template, name: &str) -> Template {
+    let pieces = t
+        .pieces()
+        .iter()
+        .map(|p| match p {
+            Piece::Literal(s) => Piece::Literal(s.replace(EXEMPT_MARK, name)),
+            r @ Piece::Ref(_) => r.clone(),
+        })
+        .collect();
+    Template::from_pieces(pieces)
+}
+
+/// `mac` with the one place `value` may stand set aside (bn-39fr).
+///
+/// A credential is exempt only as the NAME of a pair of a URL query or a
+/// form body, or of a member of a JSON object body (a body is read as the
+/// one `Content-Type` of the step says: a form for
+/// `application/x-www-form-urlencoded`, JSON for `application/json` or
+/// `+json`, nothing for a missing, repeated or other type), whose value is exactly
+/// one `{{secret:...}}` reference, and as the matching `at` of a
+/// substitution whose value is one such reference (`query:name`,
+/// `form:name`, `json:name`). Those spans are replaced by a mark. Every
+/// other occurrence stays and is a leak: a path segment, a value (also
+/// `note=password=`), a header name or value, a key with a literal value,
+/// the method, text the parsers do not read. A form with a pair that has
+/// no `=`, and a body that starts with `{` and is not a JSON object, mask
+/// nothing. A non-UTF-8 `value` masks nothing.
+#[must_use]
+pub fn mask_exempt(mac: &Macro, value: &[u8], secrets: &[SecretValue]) -> Macro {
+    let Ok(name) = std::str::from_utf8(value) else {
+        return mac.clone();
+    };
+    let ok = |r: &Reference| names_secret(secrets, value, r);
+    let mut out = mac.clone();
+    for step in &mut out.steps {
+        let body = body_type(step);
+        let req = &mut step.request;
+        req.url = mask_template(&req.url, Kind::Url, body, name, &ok);
+        if let Some(Body::Text(t)) = &mut req.body {
+            *t = mask_template(t, Kind::Body, body, name, &ok);
+        }
+        for sub in &mut step.substitute {
+            let one_secret = matches!(sub.value.pieces(), [Piece::Ref(r)] if ok(r));
+            if !one_secret {
+                continue;
+            }
+            for kind in ["query", "form", "json"] {
+                let allowed = match kind {
+                    "form" => body == BodyType::Form,
+                    "json" => body == BodyType::Json,
+                    _ => true,
+                };
+                if allowed
+                    && sub.at.as_str() == format!("{kind}:{name}")
+                    && let Ok(at) = SubAt::parse(&format!("{kind}:_"))
+                {
+                    sub.at = at;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// True when `r` is a secret reference to a secret of `secrets` whose value
+/// is `value`: the only reference that makes a name exempt. A variable, a
+/// session cookie or header, or a secret that holds another value is not.
+fn names_secret(secrets: &[SecretValue], value: &[u8], r: &Reference) -> bool {
+    matches!(r, Reference::Secret { session, name }
+        if secrets.iter().any(|s| s.value == value && &s.session == session && &s.name == name))
 }
 
 /// What stands for a reference in [`literal_forms`]: a byte no token holds
@@ -552,12 +1034,12 @@ pub fn overlaps(text: &[u8], values: &[&[u8]]) -> bool {
 /// equal to the value is a hit; a short value that holds such a byte cannot
 /// be told apart that way, and is always a hit.
 #[must_use]
-pub fn literal_holds(mac: &Macro, values: &[&[u8]]) -> bool {
-    if values.iter().all(|v| v.is_empty()) {
-        return false;
-    }
-    let forms = literal_forms(mac);
-    values.iter().any(|v| forms_hold(&forms, v))
+pub fn literal_holds(mac: &Macro, values: &[&[u8]], secrets: &[SecretValue]) -> bool {
+    values.iter().filter(|v| !v.is_empty()).any(|v| {
+        // bn-39fr: the one place the value may stand is set aside.
+        let forms = literal_forms(&mask_exempt(mac, v, secrets));
+        forms_hold(&forms, v)
+    })
 }
 
 /// True when a piece of text a feature derives from a captured flow may be

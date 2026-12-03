@@ -335,7 +335,7 @@ pub(super) fn session_error(error: &SessionError) -> CommandError {
 /// is about the response (`teapot_core::session::logged_out`).
 fn checked_rule(text: &str) -> Result<LoggedOutRule, CommandError> {
     let rule = LoggedOutRule::new(text).map_err(|e| session_error(&e))?;
-    teapot_core::session::logged_out::CompiledRule::compile(&rule)
+    teapot_core::session::logged_out::CompiledRule::compile_session(&rule)
         .map_err(|e| CommandError::usage("invalid-rule", e.to_string()))?;
     Ok(rule)
 }
