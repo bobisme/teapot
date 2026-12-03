@@ -66,9 +66,13 @@ fn the_test_base64_is_standard() {
 
 struct World {
     tmp: tempfile::TempDir,
-    /// The port the origin is said to be on (nothing listens: the proxy
-    /// plays the origin inside the tunnel).
+    /// The port the origin is said to be on. Nobody accepts on it: the
+    /// proxy plays the origin inside the tunnel. The socket stays bound for
+    /// the whole test so no other process can get this port, above all the
+    /// engine's own ephemeral listener, which would make the origin teapot's
+    /// own address (`loop-detected`).
     origin: u16,
+    _origin_holder: TcpListener,
     proxy: TcpListener,
     proxy_port: u16,
 }
@@ -85,12 +89,12 @@ impl World {
             .expect("chmod");
         let origin = TcpListener::bind("127.0.0.1:0").expect("bind");
         let origin_port = origin.local_addr().expect("addr").port();
-        drop(origin);
         let proxy = TcpListener::bind("127.0.0.1:0").expect("bind");
         let proxy_port = proxy.local_addr().expect("addr").port();
         let world = Self {
             tmp,
             origin: origin_port,
+            _origin_holder: origin,
             proxy,
             proxy_port,
         };

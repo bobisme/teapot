@@ -1368,6 +1368,11 @@ fn committed_control_job_notifies_and_rolled_back_job_does_not() {
     let tx = writer.sender();
     let id = tx.start_flow_blocking(start()).expect("flow");
     committed(&tx);
+    // The writer publishes the commit mark, then tells the watchers about
+    // the flows of that batch. The mark alone does not say the second step
+    // is over: a watch added now could still get the start flow's own
+    // notification. A job runs only after the writer finished the batch.
+    writer_finished_the_batch(&writer);
     let watch = Arc::new(ChangedFlows {
         dir,
         seen: std::sync::Mutex::new(Vec::new()),
@@ -1841,6 +1846,23 @@ fn chunk(flow: FlowId, kind: MessageKind, bytes: &[u8]) -> Record {
         kind,
         bytes: bytes.to_vec(),
     })
+}
+
+/// Returns when the writer thread has run a control job, so it is past
+/// everything it did for the batches before: the commit mark, and the
+/// notifications to the watchers after it.
+fn writer_finished_the_batch(writer: &Writer) {
+    let (done, on_done) = std::sync::mpsc::sync_channel(1);
+    writer
+        .request_job(WriterJob::new(move |_, _| {
+            done.send(()).expect("done");
+            WriterJobOutcome::no_flow_change(())
+        }))
+        .map_err(|(error, _)| error)
+        .expect("job");
+    on_done
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the writer ran the job");
 }
 
 /// Waits until everything sent on `tx` so far is committed.
