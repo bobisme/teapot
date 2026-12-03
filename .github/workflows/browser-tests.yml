@@ -48,6 +48,30 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # bn-36dx: the nightlies of 2026-11-28, 11-29 and 11-30 were killed ("The
+      # runner has received a shutdown signal", exit 143) 1 to 2 minutes after
+      # `Compiling teapot-engine` started. The runner is 2 vCPU and 7.7 GiB (CI
+      # run 45171217225, notes/build-speed.md), not 4 vCPU and 16 GB. One
+      # linker or rustc in this build peaks at about 2.7 GB (measured, 2 jobs),
+      # so two of them, plus Chromium's libraries and the page cache, are close
+      # to the limit, and the kernel does not leave a trace in the job log.
+      # So: one compiler job at a time, a swap file as a margin, and the size
+      # of the machine in the log (this step, a sample every 30 s during the
+      # build, and a step after it), so the next failure can be read.
+      - name: Runner size, swap
+        run: |
+          nproc
+          grep -m1 'model name' /proc/cpuinfo
+          free -m
+          df -h / /mnt /home/runner 2>/dev/null || df -h
+          swap=/mnt/teapot-swap
+          [ -d /mnt ] || swap=/teapot-swap
+          sudo fallocate -l 6G "$swap"
+          sudo chmod 600 "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
+          free -m
+
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0 (the branch; it sets the toolchain itself)
 
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
@@ -105,9 +129,33 @@ jobs:
 
       # No playpen on a hosted runner: that one test is reported "cannot run
       # here" and accepted. Every other test must run and pass.
-      - run: just browser-tests
+      # A sampler prints memory, swap and disk every 30 s into this step's log
+      # while the build runs, so a shutdown shows the last reading before it.
+      # The step after it prints the kernel's OOM lines, if the runner left any.
+      - name: just browser-tests
+        run: |
+          ( while sleep 30; do
+              echo "watch $(date +%T) $(free -m | awk '/Mem:/ {printf "mem-used-mb=%s avail-mb=%s ", $3, $7} /Swap:/ {printf "swap-used-mb=%s ", $3}') disk-free=$(df -h --output=avail / | tail -1 | tr -d ' ')"
+            done ) &
+          sampler=$!
+          # The step shell runs with -e: catch the status, or a failure would
+          # leave the sampler running.
+          status=0
+          just browser-tests || status=$?
+          kill "$sampler" 2>/dev/null || true
+          exit "$status"
         env:
           BROWSER_TESTS_ALLOW_UNSUPPORTED: "1"
+          # One compiler job at a time (bn-36dx). The release workflow does the same.
+          CARGO_BUILD_JOBS: "1"
+
+      - name: Memory and disk after the run
+        if: always()
+        run: |
+          free -m
+          df -h /
+          du -sh target 2>/dev/null || true
+          sudo dmesg 2>/dev/null | grep -i -E 'out of memory|oom-kill|killed process' | tail -n 10 || true
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
