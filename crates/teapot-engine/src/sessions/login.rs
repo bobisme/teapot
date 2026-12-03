@@ -95,6 +95,7 @@ use hallpass::Digest;
 use serde_json::json;
 use teapot_api::registry::{CommandError, ErrorClass, Failure as _};
 use teapot_core::flow::FlowId;
+use teapot_core::html::Url;
 use teapot_core::macros::Macro;
 use teapot_core::session::{
     MAX_EVIDENCE, MAX_SESSIONS, MacroName, SessionName, SessionRef, SessionState,
@@ -492,6 +493,40 @@ fn is_paused(sessions: &Sessions, name: &SessionName) -> bool {
 }
 
 impl<R, D: Dial> Logins<R, D> {
+    /// bn-1898: whether `page` is a sign-in form page of the session's login
+    /// macro: a `GET` step before the macro's first state-changing step, with
+    /// a URL that has no macro variable, at the same origin and path as
+    /// `page` (a query is not compared: `?next=` varies). `false` when the
+    /// session has no login macro, none is attached, or it cannot be read.
+    pub(super) fn is_sign_in_page(
+        &self,
+        sessions: &Sessions,
+        name: &SessionName,
+        page: &Url,
+    ) -> bool {
+        let Some(login) = sessions.with(name, |s| s.login.clone()).flatten() else {
+            return false;
+        };
+        let Some(hook) = self.hook.get() else {
+            return false;
+        };
+        let Ok(mac) = hook.load(&login) else {
+            return false;
+        };
+        mac.steps
+            .iter()
+            .take_while(|s| !s.state_changing)
+            .filter(|s| s.request.method.eq_ignore_ascii_case("GET"))
+            .filter(|s| !s.request.url.has_references())
+            .filter_map(|s| Url::parse(s.request.url.as_str()).ok())
+            .any(|form| {
+                form.scheme() == page.scheme()
+                    && form.host_str() == page.host_str()
+                    && form.port_or_known_default() == page.port_or_known_default()
+                    && form.path() == page.path()
+            })
+    }
+
     pub(super) fn attach(&self, login: Arc<dyn Login<R, D>>) {
         if self.hook.set(login).is_err() {
             tracing::warn!("sessions: a login hook was attached twice; the first is kept");

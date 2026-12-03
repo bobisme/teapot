@@ -69,7 +69,9 @@ use teapot_engine::obs::counters::Counters;
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::loop_guard::OwnListeners;
 use teapot_engine::replay::{Message, ReplayClient, ReplayParts, ReplaySettings, Send as Replay};
-use teapot_engine::sessions::csrf::{NOT_REFRESHED, SOURCE_LOGGED_OUT, SOURCE_TAG, UNKNOWN_SOURCE};
+use teapot_engine::sessions::csrf::{
+    NOT_REFRESHED, SIGN_IN_SOURCE, SOURCE_LOGGED_OUT, SOURCE_TAG, UNKNOWN_SOURCE,
+};
 use teapot_engine::sessions::login::{self, MacroLogin};
 use teapot_engine::sessions::{
     CsrfEdit, SendOptions, SessionRequest, SessionSend, SessionSent, Sessions, WriterPersist,
@@ -2210,6 +2212,92 @@ fn a_token_learned_before_a_login_is_spent_when_the_login_completes() {
     assert_eq!(post.csrf.fetched, Some(source_flows(&ran.flows)[0].id));
     assert_eq!(after.0 - before.0, 1, "the profile was updated");
     assert_eq!(after.1 - before.1, 0, "no token was refused");
+}
+
+/// A token alice learned from the sign-in form: the sign-in page is its
+/// source (a fixture value, never a real one).
+fn seed_sign_in_token(ctl: &Ctl) {
+    ctl.sessions
+        .update(&alice_name(), |s| {
+            s.csrf
+                .set(
+                    "csrftoken",
+                    teapot_core::session::CsrfToken {
+                        value: Secret::new("csrf-sign-in-old"),
+                        source: "form:csrf_token".to_owned(),
+                        seen_at: fixed_time(),
+                        url: format!("http://{APP}/app/login"),
+                        spent: false,
+                    },
+                )
+                .expect("set");
+        })
+        .expect("alice");
+}
+
+/// bn-1898: the token came from the sign-in form and the login spent it.
+/// The testbed shows the sign-in form to a signed-in session too, and a
+/// token from it is not the session's token. The POST's Referer is the
+/// signed-in page that carried its form: the refetch goes there, not to
+/// `/app/login`, and the POST succeeds. Before bn-1898 it went to the
+/// sign-in page and was refused (403).
+#[test]
+fn a_token_from_the_sign_in_form_is_refreshed_from_the_page_that_carried_the_form() {
+    let _turn = crate::testbed_spa::turn();
+    let before = counters();
+    let ran = run(34, |cx, ctl| async move {
+        logged_out_on_401(&ctl, FORM_ON_APP);
+        seed_sign_in_token(&ctl);
+        let me = get_me(&cx, &ctl).await;
+        let post = profile_post(&cx, &ctl).await;
+        (me, post)
+    });
+    let after = counters();
+    let (me, post) = &ran.out;
+    assert_eq!(
+        me.relogin.as_ref().map(|r| r.action.as_str()),
+        Some(login::RELOGGED_IN)
+    );
+    let sources = source_flows(&ran.flows);
+    assert_eq!(sources.len(), 1, "one source fetch");
+    assert_eq!(target(sources[0]), "/app/profile", "the signed-in page");
+    assert_eq!(post.csrf.fetched, Some(sources[0].id));
+    assert_eq!(post.csrf.reason, None, "{post:?}");
+    assert_eq!(post.csrf.note, None, "{post:?}");
+    assert_eq!(status(post), Some(303), "{post:?}");
+    assert_eq!(after.0 - before.0, 1, "the profile was updated");
+    assert_eq!(after.1 - before.1, 0, "no token was refused");
+}
+
+/// bn-1898: with no signed-in page to refresh from (no Referer), the
+/// sign-in page is fetched as before and the result says so: no silent
+/// failure. The app shows the form when signed in, so the POST is refused.
+#[test]
+fn a_sign_in_source_with_no_referer_is_fetched_and_the_result_says_so() {
+    let _turn = crate::testbed_spa::turn();
+    let before = counters();
+    let ran = run(35, |cx, ctl| async move {
+        logged_out_on_401(&ctl, FORM_ON_APP);
+        seed_sign_in_token(&ctl);
+        let me = get_me(&cx, &ctl).await;
+        let post = ctl
+            .sender
+            .send(
+                &cx,
+                SessionRequest::new(recorded_post(APP, false), as_alice()),
+            )
+            .await
+            .expect("profile POST");
+        (me, post)
+    });
+    let after = counters();
+    let (_, post) = &ran.out;
+    let sources = source_flows(&ran.flows);
+    assert_eq!(sources.len(), 1, "one source fetch");
+    assert_eq!(target(sources[0]), "/app/login", "the old source");
+    assert_eq!(post.csrf.reason, Some(SIGN_IN_SOURCE), "{post:?}");
+    assert_eq!(status(post), Some(403), "{post:?}");
+    assert_eq!(after.1 - before.1, 1, "the sign-in token was refused");
 }
 
 /// A relogin in the middle of a session: she signed in, her token is good,

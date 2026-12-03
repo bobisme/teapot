@@ -86,7 +86,14 @@
 //! `csrf-source`, at most once per send and never recursively (the fetch
 //! itself never fetches). The page: the token's recorded source URL, else
 //! the request's `Referer` when it has the request's own origin, else none
-//! and the result says `csrf: unknown-source`. In a job the fetch is
+//! and the result says `csrf: unknown-source`. A recorded source that is the
+//! sign-in form page of the session's login macro (a `GET` step before its
+//! first state-changing step, same origin and path) is not used when the
+//! request has a `Referer` of its own origin on another page (bn-1898): that
+//! page carried the form being submitted and is signed in, while an app may
+//! show the sign-in form, with a sign-in token, to a signed-in session. With
+//! no such `Referer` the sign-in page is fetched and the result says
+//! `reason: sign-in-source`. In a job the fetch is
 //! admitted through `JobRef::admit` first (`SendOptions::job`), settled as
 //! sent or refused like any request. When the fetch is refused, fails, or
 //! gives no fresh value, the original request is still sent as it is and
@@ -187,6 +194,14 @@ pub const SOURCE_LOGGED_OUT: &str = "source-logged-out";
 /// bn-30ze: why a token was not refreshed: the send's own task held the
 /// session's turn already (a bug; module docs, "Lock order").
 pub const TURN_HELD: &str = "csrf-turn-held";
+/// bn-1898: the sign-in page was fetched as the token's source.
+///
+/// The token's source page is a sign-in form page of the session's login
+/// macro, and the request names no signed-in page to refresh from (no
+/// `Referer` of the request's own origin, other than the sign-in page). On an app that shows the form when signed in
+/// that gives a sign-in token, and the send can still be refused. Set with
+/// no `note` when the fetch gave a value, with `not-refreshed` when not.
+pub const SIGN_IN_SOURCE: &str = "sign-in-source";
 
 /// Longest label of a source fetch on the stop path.
 const MAX_LABEL: usize = 200;
@@ -638,9 +653,28 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
                 ..Before::default()
             };
         }
-        let source = page
-            .and_then(|p| Url::parse(&p).ok())
-            .or_else(|| referer(req, destination));
+        let recorded = page.and_then(|p| Url::parse(&p).ok());
+        // bn-1898: a token learned from the sign-in form records that form.
+        // After the login spent it, the sign-in page may give another
+        // sign-in token; the page that carried the form being submitted (the
+        // request's Referer) is a signed-in source. Only when there is none
+        // is the sign-in page fetched, and the result says so.
+        let sign_in = recorded
+            .as_ref()
+            .is_some_and(|r| sender.logins.is_sign_in_page(sessions, name, r));
+        let source = if sign_in {
+            let better = referer(req, destination).filter(|r| {
+                !recorded
+                    .as_ref()
+                    .is_some_and(|old| old.origin() == r.origin() && old.path() == r.path())
+            });
+            if better.is_none() {
+                reason = Some(SIGN_IN_SOURCE);
+            }
+            better.or(recorded)
+        } else {
+            recorded.or_else(|| referer(req, destination))
+        };
         let Some(source) = source else {
             return Before {
                 _turn: turn,
@@ -712,7 +746,7 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
             _turn: turn,
             fetched,
             note: still.then_some(NOT_REFRESHED),
-            reason: reason.filter(|_| still),
+            reason: reason.filter(|r| still || *r == SIGN_IN_SOURCE),
             relogin,
             helper_writes: writes,
         };

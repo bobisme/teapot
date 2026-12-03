@@ -857,14 +857,19 @@ fn a_logged_out_csrf_source_attributes_login_only_when_the_outer_send_has_a_run(
     assert_eq!(logins, 1, "the logged-out source caused one login");
     // bn-30ze: the relogin runs outside the session's CSRF turn, and the
     // send looks again before one more fetch. bn-20g8: the login spent the
-    // token its form left, whose source page is the sign-in form: it is
-    // fetched once more (a third `/app/login`).
+    // token its form left, whose source page is the sign-in form. bn-1898:
+    // that source is not fetched again when the request names a signed-in
+    // page (its Referer, `/app/api/me`): that page is fetched once more.
     assert_eq!(sent.csrf.relogin, Some(login::RELOGGED_IN), "{sent:?}");
-    assert_eq!(on(&grouped.flows, "/app/api/me"), 1, "the source only");
+    assert_eq!(
+        on(&grouped.flows, "/app/api/me"),
+        2,
+        "the source, and the Referer after the login"
+    );
     assert_eq!(
         on(&grouped.flows, "/app/login"),
-        3,
-        "login macro steps, and the token's source page after them"
+        2,
+        "login macro steps only"
     );
     assert_eq!(on(&grouped.flows, "/app/api/basket"), 1, "outer send");
     assert_eq!(

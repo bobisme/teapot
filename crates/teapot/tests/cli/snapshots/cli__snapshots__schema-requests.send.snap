@@ -341,7 +341,7 @@ expression: pretty(schema)
             ]
           },
           "reason": {
-            "description": "With `not-refreshed`, why, when it is known: `source-logged-out`\n(the source page's answer was logged out), `turn-wait-expired` (no\nturn on the source page's host in time) or `csrf-turn-held`. Absent\notherwise.",
+            "description": "With `not-refreshed`, why, when it is known: `source-logged-out`\n(the source page's answer was logged out), `turn-wait-expired` (no\nturn on the source page's host in time) or `csrf-turn-held`. Alone,\nwithout `not-refreshed`: `sign-in-source` (the token's source is the\nsign-in form and the request had no signed-in `Referer`, so the sign-in\npage was fetched). Absent otherwise.",
             "type": [
               "string",
               "null"

@@ -143,8 +143,10 @@ pub struct CsrfUsed {
     pub note: Option<String>,
     /// With `not-refreshed`, why, when it is known: `source-logged-out`
     /// (the source page's answer was logged out), `turn-wait-expired` (no
-    /// turn on the source page's host in time) or `csrf-turn-held`. Absent
-    /// otherwise.
+    /// turn on the source page's host in time) or `csrf-turn-held`. Alone,
+    /// without `not-refreshed`: `sign-in-source` (the token's source is the
+    /// sign-in form and the request had no signed-in `Referer`, so the sign-in
+    /// page was fetched). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// What the relogin after a logged-out source answer did (the login's

@@ -54,6 +54,14 @@ in again, then looks for a fresh token once more. If the token is still not
 fresh, the result shows `csrf: not-refreshed` with the reason
 `source-logged-out`, and `relogin` names what the login did.
 
+A token learned from the sign-in form has that form as its source page. When
+the login macro's form page is the source, the next send refreshes from the
+request's `Referer` instead (the signed-in page that carried the form), when
+it has one on the same origin. With no `Referer` the sign-in page is fetched
+and the result shows `reason: sign-in-source`: an app that shows the sign-in
+form to a signed-in user then gives a sign-in token, and the send can still be
+refused. Send a `Referer`, or record the POST from its form page.
+
 CSRF tokens are never learned from an answer the session's logged-out rule
 judges logged out (a sign-in page has its own token). When a login or relogin
 completes, every token the session holds is marked spent, because apps rotate
