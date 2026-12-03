@@ -586,11 +586,7 @@ fn demo_accepts_a_pass_and_the_gate_judges_the_loopback_practice_app() {
     assert_eq!(exit, 0, "{first}");
     let guard = guard.expect("guard");
     let url = first["demo"]["url"].as_str().expect("url").to_owned();
-    let port: u16 = url
-        .strip_prefix("http://127.0.0.1:")
-        .and_then(|rest| rest.split('/').next())
-        .and_then(|port| port.parse().ok())
-        .expect("port");
+    let port = url_port(&url);
     stop_and_wait(home, &first);
     drop(guard);
 
@@ -638,18 +634,21 @@ fn demo_accepts_a_pass_and_the_gate_judges_the_loopback_practice_app() {
     assert_eq!(exit, 0, "{second}");
     let _guard = guard.expect("guard");
     assert_eq!(second["demo"]["resumed"], true, "{second}");
+    // The resumed demo keeps its port, so the pass covers it. Under load
+    // another process can take that port first (bn-245u): the demo then
+    // moves and says so, and the pass (naming the old port) is not judged.
+    let new_url = second["demo"]["url"].as_str().expect("url");
+    let running_port = url_port(new_url);
+    // The pass advice names the port the practice app runs on now (bn-2ffv:
+    // not the old one when the demo had to move).
     let note = advice_of(&second, "demo-pass").expect("pass advice");
     assert!(
         note["message"]
             .as_str()
             .expect("message")
-            .contains(&port.to_string()),
+            .contains(&running_port.to_string()),
         "{note}"
     );
-    // The resumed demo keeps its port, so the pass covers it. Under load
-    // another process can take that port first (bn-245u): the demo then
-    // moves and says so, and the pass (naming the old port) is not judged.
-    let new_url = second["demo"]["url"].as_str().expect("url");
     if moved_and_said_so(&second, &url, new_url) {
         return stop_and_wait(home, &second);
     }
@@ -698,16 +697,18 @@ fn a_resumed_demo_whose_port_is_taken_moves_and_says_so() {
     let guard = guard.expect("guard");
     assert!(advice_of(&first, "demo-port-changed").is_none(), "{first}");
     let url = first["demo"]["url"].as_str().expect("url").to_owned();
-    let port: u16 = url
-        .strip_prefix("http://127.0.0.1:")
-        .and_then(|rest| rest.split('/').next())
-        .and_then(|port| port.parse().ok())
-        .expect("port");
+    let port = url_port(&url);
     stop_and_wait(home, &first);
     drop(guard);
 
-    // Something else holds the port now.
-    let _holder = std::net::TcpListener::bind(("127.0.0.1", port)).expect("hold the old port");
+    // Something else holds the port the project remembers. Releasing the
+    // demo's port and binding it again races parallel tests (bn-2ffv), so hold
+    // a port of our own from the start and point the stopped project's scope
+    // at it: the listener is never released.
+    let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("hold a port");
+    let held = holder.local_addr().expect("held address").port();
+    retarget_demo_port(&first, port, held);
+    let url = url.replace(&format!("127.0.0.1:{port}"), &format!("127.0.0.1:{held}"));
     let (exit, second, guard) = start_detached(home, &[]);
     assert_eq!(exit, 0, "{second}");
     let _guard = guard.expect("guard");
@@ -716,6 +717,25 @@ fn a_resumed_demo_whose_port_is_taken_moves_and_says_so() {
     assert_ne!(new_url, url, "the held port cannot be reused");
     assert_moved_and_said_so(&second, &url, new_url);
     stop_and_wait(home, &second);
+}
+
+/// The port in a `http://127.0.0.1:<port>/...` practice-app URL.
+fn url_port(url: &str) -> u16 {
+    url.strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|port| port.parse().ok())
+        .expect("port")
+}
+
+/// Points a stopped demo project's remembered scope port at `to` instead of
+/// `from`, so a test can hold `to` without releasing and rebinding a port.
+fn retarget_demo_port(started: &Value, from: u16, to: u16) {
+    let config = std::path::Path::new(started["demo"]["project"].as_str().expect("project"))
+        .join(".teapot/config.toml");
+    let text = fs::read_to_string(&config).expect("project config");
+    let needle = format!("port = {from}\n");
+    assert!(text.contains(&needle), "{text}");
+    fs::write(&config, text.replace(&needle, &format!("port = {to}\n"))).expect("config");
 }
 
 /// A demo whose practice app moved from `old` to `new` says so: a
