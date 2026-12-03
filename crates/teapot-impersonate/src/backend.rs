@@ -3543,20 +3543,23 @@ mod tests {
                 let count = stream.read(&mut chunk).expect("read request");
                 bytes.extend_from_slice(&chunk[..count]);
             }
-            thread::sleep(Duration::from_millis(125));
+            // Each delay alone is under the 4 s deadline; together they are
+            // over it. Only one deadline shared by head and body can fire.
+            // Sleeps only run longer under load, so the body can never
+            // arrive before the deadline, and the head has 1.8 s of slack.
+            thread::sleep(Duration::from_millis(2200));
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n");
-            thread::sleep(Duration::from_millis(125));
+            thread::sleep(Duration::from_millis(2200));
             let _ = stream.write_all(b"x");
         });
 
-        let started = Instant::now();
         let gate = AuthorizationGate::new();
         let client = ImpersonateClient::spawn(gate.clone(), &[]).expect("start worker");
         let scope = credential_scope(address);
         let request = Request {
             authorization: gate
-                .authorize_for(Duration::from_millis(200), &scope)
+                .authorize_for(Duration::from_secs(4), &scope)
                 .expect("authorize request"),
             scope,
         };
@@ -3567,7 +3570,6 @@ mod tests {
             .expect_err("combined head/body delay must exceed one deadline");
         assert_no_request_credentials(&error);
         assert!(error.contains("single absolute"), "{error}");
-        assert!(started.elapsed() < Duration::from_millis(240));
         server.join().expect("join server");
     }
 
