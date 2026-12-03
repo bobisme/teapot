@@ -241,42 +241,61 @@ pub struct Peer {
 
 impl Peer {
     fn start() -> Self {
-        Self::start_with(Duration::ZERO, false, None, 1.0)
+        Self::start_with(Duration::ZERO, false, None, 1.0, None)
     }
 
     /// bn-36jp: a peer that sleeps `scale` times the `SLEEP(n)` a request
     /// holds (a screen of `SLEEP(2)` at 0.1 answers in 200 ms: fast).
     pub fn start_scaled(scale: f64) -> Self {
-        Self::start_with(Duration::ZERO, false, None, scale)
+        Self::start_with(Duration::ZERO, false, None, scale, None)
     }
 
     /// bn-1ii1: like `start_scaled`, and every request also takes at least
     /// `hold`, so ordinary requests of a concurrent scan overlap for sure
     /// instead of by luck of scheduling.
     pub fn start_scaled_holding(scale: f64, hold: Duration) -> Self {
-        Self::start_with(hold, false, None, scale)
+        Self::start_with(hold, false, None, scale, None)
     }
 
     /// A peer that answers every request after `delay` (bn-1b46: the scan's
     /// endpoints take long enough to overlap, read in accept order).
     pub fn start_with_delay(delay: Duration) -> Self {
-        Self::start_with(delay, false, None, 1.0)
+        Self::start_with(delay, false, None, 1.0, None)
     }
 
     /// bn-3m6r: a peer that stops listening for good once it has accepted
     /// `after` connections (its process died): later connects are refused.
     pub fn start_dying(after: usize) -> Self {
-        Self::start_with(Duration::ZERO, false, Some(after), 1.0)
+        Self::start_with(Duration::ZERO, false, Some(after), 1.0, None)
     }
 
     /// A peer that answers every request after `delay` with the
     /// bot-protection challenge (bn-1b46: a host that challenges from the
     /// first request, so the scan's three blocked answers in a row stop it).
     pub fn start_challenging(delay: Duration) -> Self {
-        Self::start_with(delay, true, None, 1.0)
+        Self::start_with(delay, true, None, 1.0, None)
     }
 
-    fn start_with(delay: Duration, challenge: bool, die_after: Option<usize>, scale: f64) -> Self {
+    /// bn-8ejx: like `start_scaled`, and every answer is also late by a
+    /// seeded amount of 0 to `max_ms` ms (the same seed gives the same
+    /// lateness for the same arrival number).
+    pub fn start_jittered(scale: f64, seed: u64, max_ms: u64) -> Self {
+        Self::start_with(
+            Duration::ZERO,
+            false,
+            None,
+            scale,
+            Some(Jitter { seed, max_ms }),
+        )
+    }
+
+    fn start_with(
+        delay: Duration,
+        challenge: bool,
+        die_after: Option<usize>,
+        scale: f64,
+        jitter: Option<Jitter>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let log = Arc::new(Mutex::new(Log::default()));
@@ -303,7 +322,9 @@ impl Peer {
                     (log.conns.len() - 1, during)
                 };
                 let l = Arc::clone(&l);
-                std::thread::spawn(move || serve(stream, &l, conn, delay, challenge, scale));
+                std::thread::spawn(move || {
+                    serve(stream, &l, conn, delay, challenge, scale, jitter);
+                });
                 accepted += 1;
                 if die_after.is_some_and(|n| accepted >= n) {
                     // The listener is dropped here: the port refuses.
@@ -385,6 +406,28 @@ fn sleep_of(q: &str) -> Duration {
         .map_or(Duration::ZERO, |s| Duration::from_secs_f64(s.min(10.0)))
 }
 
+/// bn-8ejx: a seeded lateness for each answer of a peer.
+#[derive(Clone, Copy)]
+struct Jitter {
+    seed: u64,
+    max_ms: u64,
+}
+
+impl Jitter {
+    /// The lateness of arrival `n`: splitmix64 of the seed and `n`.
+    const fn late(self, n: usize) -> Duration {
+        let mut z = self.seed.wrapping_add(
+            (n as u64)
+                .wrapping_add(1)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        Duration::from_millis(z % (self.max_ms + 1))
+    }
+}
+
 /// The peer is done with connection `conn`: it is over, and its watch
 /// handle goes before the thread's own stream, so the close is real.
 struct Finished<'a>(&'a Mutex<Log>, usize);
@@ -404,6 +447,7 @@ fn serve(
     delay: Duration,
     challenge: bool,
     scale: f64,
+    jitter: Option<Jitter>,
 ) {
     let _finished = Finished(log, conn);
     let _ = stream.set_read_timeout(Some(GUARD));
@@ -471,7 +515,8 @@ fn serve(
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc");
         return;
     }
-    std::thread::sleep(delay.max(sleep_of(&q).mul_f64(scale)));
+    let late = jitter.map_or(Duration::ZERO, |j| j.late(at));
+    std::thread::sleep(delay.max(sleep_of(&q).mul_f64(scale)) + late);
     answered();
     over();
     if challenge {
@@ -990,6 +1035,8 @@ fn the_testbed_sleeper_confirms_alone_the_jitter_does_not_and_every_probe_is_a_c
             session: None,
             name_restricted: false,
             error_answer: false,
+            send_dir: None,
+            send_context: None,
         },
         extraction: extract(&Parts::of(request, b""), &points::Options::default()),
     };
@@ -1305,4 +1352,55 @@ fn a_stop_a_cancelled_scan_and_a_refusal_each_let_the_host_go() {
     assert_eq!(run.counters.units, 0);
     drop(peer);
     lab.stop();
+}
+
+// ---- bn-8ejx: answers that vary in time ------------------------------------------------
+
+/// A peer that answers each request late by a seeded 0 to 100 ms (more than
+/// the least tolerance, under a quarter of the shorter delay): a peer that
+/// holds `SLEEP(n)` still goes from the screen through the measurement to a
+/// firm confirmation, alone at the peer.
+#[test]
+fn answers_that_vary_in_time_still_confirm_a_real_delay() {
+    for seed in [11_u64, 12] {
+        let lab = Lab::start(&[("lab", CHECKS)]);
+        let peer = Peer::start_jittered(1.0, seed, 100);
+        let flow = lab.base(peer.addr, "/peer?q=1");
+        let run = lab.run(vec![Ask::q(flow, "lab.screened")]);
+        let out = value(run.outcomes[0].as_ref());
+        assert_eq!(out["verdict"], "confirmed", "seed {seed}: {out}");
+        assert_eq!(out["confidence"], "firm", "seed {seed}: {out}");
+        assert_alone(&peer.visits(), is_timed);
+        drop(peer);
+        lab.stop();
+    }
+}
+
+/// The same jitter at a peer that does not hold the delay: the screen is
+/// fast (one request, nothing measured) and a measurement does not confirm,
+/// whatever the seed: no false positive.
+#[test]
+fn answers_that_vary_in_time_never_confirm_a_delay_the_peer_does_not_hold() {
+    // A lab for each seed: one lab with a new peer for each seed refuses
+    // the screen of the fourth (`screen-refused`, not chased here: bn-8ejx
+    // follow-up in its report).
+    for seed in [11_u64, 12, 13, 14, 15] {
+        let lab = Lab::start(&[("lab", CHECKS)]);
+        let peer = Peer::start_jittered(0.0, seed, 100);
+        let flow = lab.base(peer.addr, "/peer?q=1");
+        let mark = peer.visits().len();
+        let run = lab.run(vec![Ask::q(flow, "lab.screened")]);
+        let out = value(run.outcomes[0].as_ref());
+        assert_eq!(out["verdict"], "not-suspected", "seed {seed}: {out}");
+        assert_eq!(out["reason"], "screen-fast", "seed {seed}: {out}");
+        assert_eq!(peer.visits()[mark..].len(), 1, "seed {seed}: one screen");
+        let mark = peer.visits().len();
+        let run = lab.run(vec![Ask::q(flow, "lab.timing")]);
+        let out = value(run.outcomes[0].as_ref());
+        assert_ne!(out["verdict"], "confirmed", "seed {seed}: {out}");
+        assert!(out["finding"].is_null(), "seed {seed}: {out}");
+        assert!(peer.visits()[mark..].len() <= PROBES as usize);
+        drop(peer);
+        lab.stop();
+    }
 }

@@ -374,6 +374,8 @@ fn macro_endpoint(
             name_restricted: ctx.gate.host_names_restricted(&dest.host, dest.port),
             // bn-36jp: a macro step has no recorded answer to judge.
             error_answer: false,
+            send_dir: send_dir_of(request),
+            send_context: send_context_of(&planned),
         },
         extraction,
     };
@@ -587,6 +589,10 @@ fn select(
                     .as_ref()
                     .and_then(|r| r.line.as_ref())
                     .is_some_and(|l| l.status >= 400),
+                // bn-8ejx: `load` fills both from the loaded target, whose
+                // body is the one the check sends.
+                send_dir: None,
+                send_context: None,
             },
         });
     }
@@ -644,8 +650,15 @@ fn load(
     }
     let inputs = flows
         .into_iter()
-        .map(|f| {
+        .map(|mut f| {
             let extraction = extractions.get(&f.meta.id).cloned().unwrap_or_default();
+            // bn-8ejx: a representative's directory and kept request bytes,
+            // from the request and body its checks send. Another flow has
+            // neither: it never claims a directory.
+            if let Some(target) = targets.get(&f.meta.id) {
+                f.meta.send_dir = send_dir_of(&target.request);
+                f.meta.send_context = send_context_of(target);
+            }
             FlowInput {
                 meta: f.meta,
                 extraction,
@@ -775,25 +788,71 @@ fn thorough_command(args: &ScanStartArgs, plan: &ScanPlan) -> Option<CommandLine
     .map(|line| line.with_tail("--yes"))
 }
 
+/// bn-8ejx: the time one serialized timing screen holds its host, in
+/// milliseconds: one round trip, the least a screen takes. (A screen that
+/// goes on into a measurement holds the host for the delays too, which the
+/// estimate does not know: they come on top.) A run may screen once per
+/// payload (`ctx:timing{screen = true}` spends one), so the estimate counts
+/// a screen for each payload of a timing check's work item.
+const SCREEN_ROUND_TRIP_MS: u64 = 200;
+
 /// bn-36jp: the plan's wall time at `rate` requests a second per host: the
 /// busiest host's requests (hosts are paced side by side), under the
 /// request budget, divided by the rate.
+///
+/// bn-8ejx: a timing screen runs alone on its host's timing lane, so the
+/// screens of one host are not overlapped by the pacing: each screen adds
+/// one round trip ([`SCREEN_ROUND_TRIP_MS`]) to its own host and to no
+/// other. A screen is one payload, and a run may screen at every payload,
+/// so a work item of a timing check counts as many screens as its payload
+/// ceiling for the profile (at least one), in both figures: when nothing
+/// reacts every payload of a check that does not wait is sent, and each
+/// may be a screen. The checks that wait for a probe reaction send no
+/// screen when nothing reacts.
 fn wall_of(plan: &ScanPlan, rate: u32, max_requests: u64) -> ScanWall {
-    let mut by_host: BTreeMap<(&str, &str, u16), (u64, u64)> = BTreeMap::new();
+    // Requests (silent, at most) and serialized screens (silent, at most).
+    type Load = ((u64, u64), (u64, u64));
+    let mut by_host: BTreeMap<(&str, &str, u16), Load> = BTreeMap::new();
     for e in &plan.endpoints {
         let total = e.requests.total();
         let host = by_host
             .entry((e.scheme.as_str(), e.host.as_str(), e.port))
             .or_default();
-        host.0 = host.0.saturating_add(total.exact_if_silent);
-        host.1 = host.1.saturating_add(total.at_most);
+        host.0.0 = host.0.0.saturating_add(total.exact_if_silent);
+        host.0.1 = host.0.1.saturating_add(total.at_most);
+    }
+    for w in plan.work().filter(|w| w.check.timing > 0) {
+        let e = w.endpoint;
+        let host = by_host
+            .entry((e.scheme.as_str(), e.host.as_str(), e.port))
+            .or_default();
+        let screens = u64::from(w.payloads.max(1));
+        host.1.1 = host.1.1.saturating_add(screens);
+        if !w.gated {
+            host.1.0 = host.1.0.saturating_add(screens);
+        }
     }
     let rate = rate.max(1);
-    let secs = |n: u64| n.min(max_requests).div_ceil(u64::from(rate));
+    let secs = |requests: u64, screens: u64| {
+        let millis = requests
+            .min(max_requests)
+            .saturating_mul(1000)
+            .div_ceil(u64::from(rate))
+            .saturating_add(screens.saturating_mul(SCREEN_ROUND_TRIP_MS));
+        millis.div_ceil(1000)
+    };
     ScanWall {
         rate,
-        secs_if_silent: secs(by_host.values().map(|h| h.0).max().unwrap_or(0)),
-        secs_at_most: secs(by_host.values().map(|h| h.1).max().unwrap_or(0)),
+        secs_if_silent: by_host
+            .values()
+            .map(|h| secs(h.0.0, h.1.0))
+            .max()
+            .unwrap_or(0),
+        secs_at_most: by_host
+            .values()
+            .map(|h| secs(h.0.1, h.1.1))
+            .max()
+            .unwrap_or(0),
     }
 }
 
@@ -1275,8 +1334,9 @@ fn wall_advice(report: &ScanReport) -> Option<Advice> {
     let wall = report.plan.wall?;
     let mut text = format!(
         "at {} request(s) a second per host the plan takes about {} if nothing reacts and at \
-         most {} (the busiest host's requests divided by the rate; timing delays and slow \
-         answers add to it)",
+         most {} (the busiest host's requests divided by the rate, and one round trip for \
+         each timing screen of the host, which run one at a time, counted as one for each \
+         payload of a timing check; timing delays and slow answers add to it)",
         wall.rate,
         duration_words(wall.secs_if_silent),
         duration_words(wall.secs_at_most)
@@ -2113,9 +2173,148 @@ impl Handler<Offline> for ScanStatus {
     }
 }
 
+/// bn-8ejx: the directory a last-segment check sends to from `request`.
+fn send_dir_of(request: &teapot_core::flow::Request) -> Option<String> {
+    let line = request.line.as_ref()?;
+    teapot_core::scan::send_directory(line.method.as_bytes(), line.target.as_bytes())
+}
+
+/// bn-8ejx: every byte of `target`'s request that a last-segment check keeps
+/// ([`teapot_core::scan::send_context`]): the start line but the path, the
+/// headers, the trailers, and the body the sends carry (none when the
+/// request has no body section). `None` with no request line (which has
+/// no directory either) or past `MAX_SEND_CONTEXT`.
+fn send_context_of(target: &ActiveTarget) -> Option<Vec<u8>> {
+    use teapot_core::scan::SendBody;
+    let request = &target.request;
+    let line = request.line.as_ref()?;
+    let body = if matches!(
+        target.flow.request_body,
+        teapot_lua::handoff::BodyState::None
+    ) {
+        SendBody::Absent
+    } else {
+        SendBody::Kept {
+            decoded: &target.body,
+            raw: target.raw_body.as_deref(),
+        }
+    };
+    teapot_core::scan::send_context(line, &request.headers, request.trailers.as_ref(), body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A planned scan of `GET` flows on `hosts`, each with `per_host`
+    /// endpoints of one query point, and a check of `payloads` payloads that
+    /// declares a timing confirmation of `timing` requests (0: none).
+    fn wall_plan(hosts: &[&str], per_host: usize, timing: u32, payloads: u32) -> ScanPlan {
+        use teapot_core::flow::Headers;
+        use teapot_core::scan::{Options, Payloads};
+        let mut flows = Vec::new();
+        let mut id = 0;
+        for host in hosts {
+            for n in 0..per_host {
+                id += 1;
+                let target = format!("/item{n}?q=1");
+                let headers = Headers::new();
+                let shape = Shape::of(
+                    &Input::new(b"GET", "http", host, 80, target.as_bytes()).with_headers(&headers),
+                );
+                let extraction = points::extract(
+                    &Parts {
+                        method: b"GET",
+                        target: target.as_bytes(),
+                        headers: &headers,
+                        body: b"",
+                    },
+                    &points::Options::default(),
+                );
+                flows.push(FlowInput {
+                    meta: FlowMeta {
+                        id,
+                        shape,
+                        answered: true,
+                        in_scope: true,
+                        session: None,
+                        name_restricted: false,
+                        error_answer: false,
+                        send_dir: teapot_core::scan::send_directory(b"GET", target.as_bytes()),
+                        send_context: Some(Vec::new()),
+                    },
+                    extraction,
+                });
+            }
+        }
+        let check = CheckSpec {
+            classes: vec![PointClass::Query],
+            timing,
+            ..CheckSpec::new("lab.timed", Payloads::flat(payloads))
+        };
+        ScanPlan::build(&flows, &[check], &Options::default())
+    }
+
+    /// bn-8ejx: the screens of one host run one at a time: a timing check
+    /// at many points of one host adds a round trip for each point to that
+    /// host's wall time; hosts are not serialized together; a check with no
+    /// timing adds nothing.
+    #[test]
+    fn the_wall_estimate_serializes_timing_screens_per_host() {
+        // So fast that the requests themselves take no whole second.
+        let rate = 1_000_000;
+        // Whole seconds of `n` round trips.
+        let trips = |n: u64| (n * SCREEN_ROUND_TRIP_MS).div_ceil(1000);
+        let untimed = wall_of(&wall_plan(&["a.test"], 100, 0, 1), rate, 1_000_000);
+        let timed = wall_of(&wall_plan(&["a.test"], 100, 12, 1), rate, 1_000_000);
+        assert_eq!(timed.rate, rate);
+        // 100 points, one screen each: 100 round trips more.
+        assert_eq!(
+            timed.secs_if_silent - untimed.secs_if_silent,
+            trips(100),
+            "{timed:?} vs {untimed:?}"
+        );
+        assert_eq!(
+            timed.secs_at_most - untimed.secs_at_most,
+            trips(100),
+            "{timed:?} vs {untimed:?}"
+        );
+        // The same 100 points over ten hosts: ten screens a host.
+        let hosts = [
+            "a.test", "b.test", "c.test", "d.test", "e.test", "f.test", "g.test", "h.test",
+            "i.test", "j.test",
+        ];
+        let spread = wall_of(&wall_plan(&hosts, 10, 12, 1), rate, 1_000_000);
+        let spread_untimed = wall_of(&wall_plan(&hosts, 10, 0, 1), rate, 1_000_000);
+        assert_eq!(
+            spread.secs_at_most - spread_untimed.secs_at_most,
+            trips(10),
+            "hosts are not serialized together: {spread:?}"
+        );
+        assert!(spread.secs_at_most < timed.secs_at_most);
+    }
+
+    /// bn-8ejx: a run may call `ctx:timing{screen = true}` once per
+    /// payload, each screen alone on the host's lane: a timing check of 5
+    /// payloads at 100 points of one host counts 500 screens, not 100, in
+    /// both figures.
+    #[test]
+    fn the_wall_estimate_counts_a_screen_per_timing_payload() {
+        let rate = 1_000_000;
+        let trips = |n: u64| (n * SCREEN_ROUND_TRIP_MS).div_ceil(1000);
+        let untimed = wall_of(&wall_plan(&["a.test"], 100, 0, 5), rate, 1_000_000);
+        let timed = wall_of(&wall_plan(&["a.test"], 100, 12, 5), rate, 1_000_000);
+        assert_eq!(
+            timed.secs_at_most - untimed.secs_at_most,
+            trips(500),
+            "{timed:?} vs {untimed:?}"
+        );
+        assert_eq!(
+            timed.secs_if_silent - untimed.secs_if_silent,
+            trips(500),
+            "{timed:?} vs {untimed:?}"
+        );
+    }
 
     #[test]
     fn start_status_and_stop_all_use_the_retained_challenge_notice_seam() {

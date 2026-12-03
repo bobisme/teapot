@@ -7,7 +7,7 @@ state      completed
 stage      done
 complete   true
 session    name=-, source=none
-plan       endpoints=2, flows=2, methods_all_adds=(at_most=0, exact_if_silent=0), notes=-, points=16, requests=(at_most=3734, exact_if_silent=360), skipped=((count=4, reason=no-check); (count=2, reason=authz-no-sessions)), stages=(baselines=(at_most=158, exact_if_silent=6), payloads=(at_most=472, exact_if_silent=306), probes=(at_most=48, exact_if_silent=48), reproductions=(at_most=2816, exact_if_silent=0), timing=(at_most=240, exact_if_silent=0)), state_changing=(at_most=0, exact_if_silent=0), units=1500, units_left=-, wall=(rate=1000, secs_at_most=2, secs_if_silent=1), work=88
+plan       endpoints=2, flows=2, methods_all_adds=(at_most=0, exact_if_silent=0), notes=-, points=16, requests=(at_most=3734, exact_if_silent=360), skipped=((count=4, reason=no-check); (count=2, reason=authz-no-sessions)), stages=(baselines=(at_most=158, exact_if_silent=6), payloads=(at_most=472, exact_if_silent=306), probes=(at_most=48, exact_if_silent=48), reproductions=(at_most=2816, exact_if_silent=0), timing=(at_most=240, exact_if_silent=0)), state_changing=(at_most=0, exact_if_silent=0), units=1500, units_left=-, wall=(rate=1000, secs_at_most=6, secs_if_silent=5), work=88
 endpoints  (flow=<flow-1>, method=GET, origin=http://TESTBED, points=8, ran=44,
              state=done, template=/app/vuln/files/read, work=44)
            (flow=<flow-2>, method=GET, origin=http://TESTBED, points=8, ran=44,

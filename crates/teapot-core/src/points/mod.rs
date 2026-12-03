@@ -157,6 +157,9 @@
 //! Owner: bn-2ovj. M5, notes/m5-layout.md (bn-2qw2 wrote the module list).
 
 mod extract;
+/// The path bounds of point extraction (bn-8ejx: a directory claim needs
+/// the last point to be the last segment).
+pub(crate) use extract::{MAX_PATH as MAX_POINT_PATH, MAX_SEGMENTS as MAX_POINT_SEGMENTS};
 mod id;
 pub mod nested;
 pub mod spec;

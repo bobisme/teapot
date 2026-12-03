@@ -1241,6 +1241,7 @@ mod health_tests {
                 needs_reaction: false,
                 foreign_host: false,
                 last_segment: false,
+                per_directory: false,
                 line: Some(12),
             }],
             ..Registrations::default()

@@ -22,6 +22,12 @@
 //!   a new scan of the fixed site reports nothing.)
 //! - `the_quick_profile_asks_for_eight_names_and_two_random_ones`.
 //!
+//! - `several_endpoints_in_one_directory_send_the_file_list_once` (bn-8ejx):
+//!   the planner plans the check once per directory of an origin: three
+//!   pages of `/app/vuln/` and one of `/app/vuln/clean/` ask for the first
+//!   random name (the start of each run) twice at the peer, the planted
+//!   files are found once each, and the plan lists the covered points.
+//!
 //! The testbed's fix switches are process-wide, so the tests of this file
 //! take [`SERIAL`] (nextest runs one process per test and needs no lock).
 
@@ -416,5 +422,62 @@ fn the_quick_profile_asks_for_eight_names_and_two_random_ones() {
         .checked_sub(3 + 3 * 3 + repro)
         .expect("the baseline and the probes were sent");
     assert!(own <= 10, "the check sent {own}: {report}");
+    lab.stop();
+}
+
+/// Requests of the first random name `exposed.files` asks for: the start of
+/// each of its runs, as the testbed recorded them (the first 64 requests of
+/// a connection are kept).
+fn runs_at_peer(lab: &Lab) -> usize {
+    lab.testbed
+        .recorder()
+        .connections()
+        .iter()
+        .flat_map(|c| c.targets.iter())
+        .filter(|t| t.starts_with("GET ") && t.contains("tpt-nf-4f9a2c7e"))
+        .count()
+}
+
+#[test]
+fn several_endpoints_in_one_directory_send_the_file_list_once() {
+    let _g = serial();
+    let lab = Lab::start();
+    // Three pages in /app/vuln/ (two do not exist: a 404 is an answer) and
+    // one in /app/vuln/clean/.
+    lab.base("/app/vuln/index");
+    lab.base("/app/vuln/page-a");
+    lab.base("/app/vuln/page-b");
+    lab.base("/app/vuln/clean/index");
+    let before = runs_at_peer(&lab);
+    let report = lab
+        .call(
+            "scan.start",
+            &json!({"target": "host:127.0.0.1", "checks": CHECK,
+                    "profile": "quick", "wait": true}),
+        )
+        .unwrap_or_else(|e| panic!("scan: {e:?}"))
+        .value;
+    assert_eq!(report["state"], "completed", "{report}");
+    // One run per directory: two, not four.
+    assert_eq!(runs_at_peer(&lab) - before, 2, "{report}");
+    // The planted files are found once each, not once per page.
+    let found = named(&lab.findings());
+    assert_eq!(
+        found.iter().filter(|(n, _)| n == ".git/HEAD").count(),
+        1,
+        "{found:?}"
+    );
+    assert_eq!(
+        found.iter().filter(|(n, _)| n == ".env").count(),
+        1,
+        "{found:?}"
+    );
+    let covered = report["plan"]["skipped"].as_array().map_or(0, |rows| {
+        rows.iter()
+            .filter(|r| r["reason"] == "directory-covered")
+            .filter_map(|r| r["count"].as_u64())
+            .sum::<u64>()
+    });
+    assert_eq!(covered, 2, "{report}");
     lab.stop();
 }

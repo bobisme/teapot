@@ -198,6 +198,7 @@ pub fn registration() -> CheckReg {
         needs_reaction: false,
         foreign_host: false,
         last_segment: false,
+        per_directory: false,
         line: None,
     }
 }
@@ -226,6 +227,7 @@ pub fn spec(sessions: u32) -> CheckSpec {
         timing: 0,
         foreign_host: false,
         last_segment: false,
+        per_directory: false,
     }
 }
 

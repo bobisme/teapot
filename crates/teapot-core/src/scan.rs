@@ -57,7 +57,15 @@
 //! endpoint.
 //!
 //! A check with [`CheckSpec::last_segment`] (bn-36jp) is planned only at
-//! the endpoint's last path segment, the one point where it acts.
+//! the endpoint's last path segment, the one point where it acts. With
+//! [`CheckSpec::per_directory`] it is also planned once per directory of an
+//! origin, session and exact kept request bytes ([`send_context`]: the
+//! target outside its path, the version, the headers, the trailers and the
+//! body): a later `GET` endpoint with the same of all four skips it
+//! [`SkipReason::DirectoryCovered`] (bn-8ejx), naming the endpoint that
+//! covers it. A path that is not plain (a `;` parameter, an empty, `.` or
+//! `..` segment, past the point bounds, a directory that is not valid
+//! UTF-8) neither claims a directory nor is covered.
 //!
 //! A check with [`CheckSpec::foreign_host`] is skipped
 //! [`SkipReason::ForeignHost`] on a flow whose destination the pass names by
@@ -295,6 +303,10 @@ pub enum Target {
 /// registry (module doc). Plain data, so the registry, a Lua `t.check` and
 /// a test give it the same way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "plain data: one flag per boolean key of the check registration"
+)]
 pub struct CheckSpec {
     /// The check id (`xss.reflected`).
     pub id: String,
@@ -329,6 +341,15 @@ pub struct CheckSpec {
     /// segments where it would send nothing.
     #[serde(default)]
     pub last_segment: bool,
+    /// bn-8ejx: with `last_segment`, the check's run depends only on the
+    /// directory it writes in (`exposed.files`: the same list in every
+    /// endpoint of a directory), so it is planned once per origin, session,
+    /// kept request bytes ([`send_context`]) and concrete send directory;
+    /// later endpoints are `directory-covered`.
+    /// Opt-in: a `last_segment` check without it runs at every endpoint, as
+    /// its run may read the endpoint's own name, query or headers.
+    #[serde(default)]
+    pub per_directory: bool,
 }
 
 impl CheckSpec {
@@ -345,6 +366,7 @@ impl CheckSpec {
             timing: 0,
             foreign_host: false,
             last_segment: false,
+            per_directory: false,
         }
     }
 
@@ -385,6 +407,180 @@ pub struct FlowMeta {
     /// that was already missing, a query that already failed), so at its
     /// endpoint no check waits for a reaction ([`PlannedEndpoint::error_answer`]).
     pub error_answer: bool,
+    /// bn-8ejx: the concrete directory a `last_segment` check sends its
+    /// names to from this request ([`send_directory`]), or `None` where it
+    /// sends nothing or the path is not plain. Only a representative's is read.
+    pub send_dir: Option<String>,
+    /// bn-8ejx: every byte of the representative request that a
+    /// `last_segment` check keeps when it writes a name, exactly
+    /// ([`send_context`]): the start line but the path, the header block,
+    /// the trailers and the body. The check sends an edit of that request
+    /// with all of it kept, so two endpoints of one directory share a run
+    /// only when it is identical (the same credentials, tenant and routing
+    /// headers, query, body and version). `None` when it is over
+    /// [`MAX_SEND_CONTEXT`]: the endpoint then neither claims a directory
+    /// nor is covered, so planning holds no copy of a large body.
+    pub send_context: Option<Vec<u8>>,
+}
+
+/// bn-8ejx: the most kept request bytes a directory key holds.
+///
+/// A request whose [`send_context`] is larger (a big body, say) is planned at its own
+/// endpoint: planning then copies at most this many bytes per
+/// representative, whatever the bodies are.
+pub const MAX_SEND_CONTEXT: usize = 64 * 1024;
+
+/// bn-8ejx: the body of a request as the scan holds it, for
+/// [`send_context`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendBody<'a> {
+    /// The request has no body section.
+    Absent,
+    /// A body section, possibly empty.
+    Kept {
+        /// The body with any content-coding removed (what the points read).
+        decoded: &'a [u8],
+        /// The body as captured, when a content-coding was removed.
+        raw: Option<&'a [u8]>,
+    },
+}
+
+/// bn-8ejx: a directory run's request context: the exact bytes a path edit
+/// of the last segment keeps.
+///
+/// That is the method, the target outside its path (an
+/// absolute-form target's scheme and authority; the query and fragment),
+/// the version, each header name and value in order, the trailers, and the
+/// body, with whether there is one at all. No case or whitespace is folded,
+/// and every part is length-prefixed, so parts cannot run together. Any
+/// difference keeps two endpoints apart. The path itself is not here: the
+/// key holds its directory ([`send_directory`]), and the last segment is
+/// what the check writes.
+///
+/// `None` when the context is over [`MAX_SEND_CONTEXT`] bytes; the body is
+/// measured first, so a large one is never copied.
+#[must_use]
+pub fn send_context(
+    line: &crate::flow::RequestLine,
+    headers: &crate::flow::Headers,
+    trailers: Option<&crate::flow::Headers>,
+    body: SendBody<'_>,
+) -> Option<Vec<u8>> {
+    fn part(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+    fn fields(out: &mut Vec<u8>, headers: &crate::flow::Headers) {
+        out.extend_from_slice(&(headers.iter().len() as u64).to_be_bytes());
+        for h in headers {
+            part(out, h.name());
+            part(out, h.value());
+        }
+    }
+    fn optional(out: &mut Vec<u8>, bytes: Option<&[u8]>) {
+        match bytes {
+            None => out.push(0),
+            Some(bytes) => {
+                out.push(1);
+                part(out, bytes);
+            }
+        }
+    }
+    if let SendBody::Kept { decoded, raw } = body
+        && decoded.len() + raw.map_or(0, <[u8]>::len) > MAX_SEND_CONTEXT
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    let target = line.target.as_bytes();
+    let (start, end) = path_span(target);
+    part(&mut out, line.method.as_bytes());
+    part(&mut out, &target[..start]);
+    part(&mut out, &target[end..]);
+    part(&mut out, line.version.as_bytes());
+    fields(&mut out, headers);
+    match trailers {
+        None => out.push(0),
+        Some(trailers) => {
+            out.push(1);
+            fields(&mut out, trailers);
+        }
+    }
+    match body {
+        SendBody::Absent => out.push(0),
+        SendBody::Kept { decoded, raw } => {
+            out.push(1);
+            part(&mut out, decoded);
+            optional(&mut out, raw);
+        }
+    }
+    (out.len() <= MAX_SEND_CONTEXT).then_some(out)
+}
+
+/// bn-8ejx: where `target`'s path is (start, end), as the path editor
+/// reads it: up to the first `?` or `#`, and after a leading `http://` or
+/// `https://` (any case) and its authority. An absolute-form target with
+/// no path has an empty one.
+fn path_span(target: &[u8]) -> (usize, usize) {
+    let end = target
+        .iter()
+        .position(|b| *b == b'?' || *b == b'#')
+        .unwrap_or(target.len());
+    let path = &target[..end];
+    for scheme in [&b"http://"[..], b"https://"] {
+        if path.len() >= scheme.len() && path[..scheme.len()].eq_ignore_ascii_case(scheme) {
+            let start = path[scheme.len()..]
+                .iter()
+                .position(|b| *b == b'/')
+                .map_or(end, |i| scheme.len() + i);
+            return (start, end);
+        }
+    }
+    (0, end)
+}
+
+/// bn-8ejx: the directory `active-exposed.lua` writes its names in.
+///
+/// For a request of `method` to `target`, read the way that check reads it: the
+/// raw path (no query or fragment; an absolute-form target's own path) up to
+/// and including its last `/`. `None` where the check sends nothing (not
+/// `GET`, a path that ends in `/`) and where the raw path is not plain
+/// (an empty, `.` or `..` segment, or no leading `/`): such a path's
+/// directory may be spelled two ways, so it neither claims nor is covered.
+/// `None` too where the directory is not valid UTF-8: the key is the exact
+/// bytes, never a lossy text that two directories could share.
+#[must_use]
+pub fn send_directory(method: &[u8], target: &[u8]) -> Option<String> {
+    if method != b"GET" {
+        return None;
+    }
+    // Only a leading `http://` or `https://` is an absolute-form target, as
+    // the path editor reads one; `://` anywhere else is part of the path
+    // and makes it ambiguous: no directory.
+    let (start, end) = path_span(target);
+    let path = &target[start..end];
+    // A `;` (a `;jsessionid=` the point writer keeps after the name it
+    // writes, or any other matrix parameter) and a path past the point
+    // extractor's bounds (its last point is then not the last segment) are
+    // not plain either: the check's targets there are not `<dir><name>`.
+    if path.first() != Some(&b'/')
+        || path.last() == Some(&b'/')
+        || path.windows(3).any(|w| w == b"://")
+        || path.contains(&b';')
+        || path.len() > crate::points::MAX_POINT_PATH
+    {
+        return None;
+    }
+    let segments: Vec<&[u8]> = path[1..].split(|b| *b == b'/').collect();
+    if segments.len() > crate::points::MAX_POINT_SEGMENTS
+        || segments
+            .iter()
+            .any(|s| s.is_empty() || *s == b"." || *s == b"..")
+    {
+        return None;
+    }
+    let cut = path.iter().rposition(|b| *b == b'/')?;
+    String::from_utf8(path[..=cut].to_vec()).ok()
 }
 
 /// One selected flow: its metadata and, for a representative, its points.
@@ -446,6 +642,10 @@ pub enum SkipReason {
     /// An ambient point already planned at another endpoint of the same
     /// origin and session ([`Skip::covered_by`]).
     AmbientCovered,
+    /// bn-8ejx: a `last_segment` check (`exposed.files`) already planned in
+    /// the same directory of the same origin at another endpoint
+    /// ([`Skip::covered_by`]): its file list is the same there.
+    DirectoryCovered,
     /// A foreign-Host check on a destination the pass names by host name
     /// (one check at one point or endpoint).
     ForeignHost,
@@ -465,6 +665,7 @@ impl SkipReason {
             Self::Method => "method",
             Self::Class => "class",
             Self::AmbientCovered => "ambient-covered",
+            Self::DirectoryCovered => "directory-covered",
             Self::ForeignHost => "foreign-host",
             Self::NoCheck => "no-check",
             Self::WorkCap => "work-cap",
@@ -500,7 +701,8 @@ pub struct Skip {
     /// The check, when the skip is of one check.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
-    /// For [`SkipReason::AmbientCovered`]: the endpoint that tests it.
+    /// For [`SkipReason::AmbientCovered`] and [`SkipReason::DirectoryCovered`]:
+    /// the endpoint that tests it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub covered_by: Option<ShapeKey>,
 }
@@ -1014,12 +1216,44 @@ fn order_key(shape: &Shape) -> (&str, u16, &str, &str, &str, &ShapeKey) {
     )
 }
 
+/// Scheme, host, port, session, request context ([`FlowMeta::send_context`]),
+/// concrete send directory and check id. Per session and per kept request
+/// bytes: two sessions, two credentials or tenants of one session, or two
+/// queries, bodies or versions, may see different files in one directory.
+type DirectoryKey = (String, String, u16, Option<String>, Vec<u8>, String, String);
+
+/// bn-8ejx: the concrete directory a `last_segment` check writes its names
+/// in at this endpoint: the representative request's own
+/// ([`FlowMeta::send_dir`]), never the template (`/users/1` and `/users/2`
+/// share `/users/{id}` and are two directories). `None` where the check
+/// sends nothing or the path is not plain: that endpoint neither claims a
+/// directory nor is covered by another.
+fn directory_key(meta: &FlowMeta, check: &CheckSpec) -> Option<DirectoryKey> {
+    let shape = &meta.shape;
+    if shape.method() != "GET" {
+        return None;
+    }
+    let dir = meta.send_dir.clone()?;
+    Some((
+        shape.scheme().to_owned(),
+        shape.host().to_owned(),
+        shape.port(),
+        meta.session.clone(),
+        meta.send_context.clone()?,
+        dir,
+        check.id.clone(),
+    ))
+}
+
 struct Builder<'a> {
     checks: &'a [CheckSpec],
     options: &'a Options,
     methods: Methods,
     classes: Vec<PointClass>,
     ambient_seen: BTreeMap<(String, String, u16, Option<String>, PointId), ShapeKey>,
+    /// bn-8ejx: (origin, directory, check) of a `last_segment` check already
+    /// planned, and the endpoint that has it.
+    directory_seen: BTreeMap<DirectoryKey, ShapeKey>,
     work: usize,
     skipped: Vec<Skip>,
     counts: BTreeMap<SkipReason, u64>,
@@ -1038,6 +1272,7 @@ impl<'a> Builder<'a> {
             methods,
             classes,
             ambient_seen: BTreeMap::new(),
+            directory_seen: BTreeMap::new(),
             work: 0,
             skipped: Vec::new(),
             counts: BTreeMap::new(),
@@ -1193,18 +1428,35 @@ impl<'a> Builder<'a> {
             return None;
         }
         let mut checks = Vec::new();
+        let mut claimed: Vec<DirectoryKey> = Vec::new();
+        let mut covered = false;
         let point_checks = self.checks.iter().filter(|c| c.takes_point(point, last));
         for check in point_checks {
-            if check.foreign_host && meta.name_restricted {
+            let dir = if check.last_segment && check.per_directory {
+                directory_key(meta, check)
+            } else {
+                None
+            };
+            if let Some(by) = dir.as_ref().and_then(|k| self.directory_seen.get(k)) {
+                let mut skip = point_skip(SkipReason::DirectoryCovered);
+                skip.check = Some(check.id.clone());
+                skip.covered_by = Some(by.clone());
+                self.skip(skip);
+                covered = true;
+            } else if check.foreign_host && meta.name_restricted {
                 let mut skip = point_skip(SkipReason::ForeignHost);
                 skip.check = Some(check.id.clone());
                 self.skip(skip);
             } else {
+                claimed.extend(dir);
                 checks.push(check.id.clone());
             }
         }
         if checks.is_empty() {
-            self.skip(point_skip(SkipReason::NoCheck));
+            // A point whose only check was covered is already skipped for it.
+            if !covered {
+                self.skip(point_skip(SkipReason::NoCheck));
+            }
             return None;
         }
         if self.work + checks.len() > MAX_WORK {
@@ -1212,6 +1464,9 @@ impl<'a> Builder<'a> {
             return None;
         }
         self.work += checks.len();
+        for key in claimed {
+            self.directory_seen.insert(key, shape.key().clone());
+        }
         let for_origin = ambient_key.is_some();
         if let Some(key) = ambient_key {
             self.ambient_seen.insert(key, shape.key().clone());

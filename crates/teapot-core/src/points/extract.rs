@@ -20,11 +20,11 @@ use crate::sniff::{Kind, parse_content_type, sniff};
 
 /// Most path bytes read: the inventory's limit (`shape::path::MAX_PATH`,
 /// private there; a test checks the two agree).
-const MAX_PATH: usize = 8 * 1024;
+pub const MAX_PATH: usize = 8 * 1024;
 
 /// Most path segments that are points: the inventory's template keeps this
 /// many (`shape::path::MAX_SEGMENTS`).
-const MAX_SEGMENTS: usize = 32;
+pub const MAX_SEGMENTS: usize = 32;
 
 /// The points so far and the notes.
 struct Out {

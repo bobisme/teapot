@@ -5,7 +5,7 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::flow::Headers;
+use crate::flow::{Headers, HttpVersion, RequestLine, WireBytes};
 use crate::points::{self, Parts};
 use crate::shape::Input;
 
@@ -19,13 +19,25 @@ fn flow_on(
     headers: &[(&str, &str)],
     session: Option<&str>,
 ) -> FlowInput {
+    flow_raw(id, host, method, target.as_bytes(), headers, session)
+}
+
+/// [`flow_on`] with a raw target (bytes that need not be UTF-8), sent as
+/// `HTTP/1.1` with no body.
+fn flow_raw(
+    id: u64,
+    host: &str,
+    method: &str,
+    target: &[u8],
+    headers: &[(&str, &str)],
+    session: Option<&str>,
+) -> FlowInput {
     let mut hs = Headers::new();
     for (name, value) in headers {
         hs.push(*name, *value);
     }
-    let shape = Shape::of(
-        &Input::new(method.as_bytes(), "https", host, 443, target.as_bytes()).with_headers(&hs),
-    );
+    let shape =
+        Shape::of(&Input::new(method.as_bytes(), "https", host, 443, target).with_headers(&hs));
     let options = points::Options {
         session_cookies: session.map_or_else(Vec::new, |_| vec!["sid".to_owned()]),
         ..points::Options::default()
@@ -33,7 +45,7 @@ fn flow_on(
     let extraction = points::extract(
         &Parts {
             method: method.as_bytes(),
-            target: target.as_bytes(),
+            target,
             headers: &hs,
             body: b"",
         },
@@ -48,9 +60,36 @@ fn flow_on(
             session: session.map(str::to_owned),
             name_restricted: false,
             error_answer: false,
+            send_dir: send_directory(method.as_bytes(), target),
+            send_context: send_context(
+                &line(method, target, HttpVersion::Http11),
+                &hs,
+                None,
+                SendBody::Absent,
+            ),
         },
         extraction,
     }
+}
+
+fn line(method: &str, target: &[u8], version: HttpVersion) -> RequestLine {
+    RequestLine {
+        method: WireBytes::from(method.as_bytes()),
+        target: WireBytes::from(target),
+        version,
+    }
+}
+
+/// `f` (a `GET` of `target` with no headers) with its request context
+/// rebuilt as sent with `version` and `body`.
+fn sent_as(mut f: FlowInput, target: &str, version: HttpVersion, body: SendBody<'_>) -> FlowInput {
+    f.meta.send_context = send_context(
+        &line("GET", target.as_bytes(), version),
+        &Headers::new(),
+        None,
+        body,
+    );
+    f
 }
 
 fn flow(id: u64, method: &str, target: &str) -> FlowInput {
@@ -532,6 +571,374 @@ fn scan_last_segment_check_is_planned_at_the_last_path_segment_only() {
     assert_eq!(plan.estimate.stages.payloads.exact_if_silent, 40 + 4 * 5);
 }
 
+/// bn-8ejx: a `last_segment` check is planned once per directory of an
+/// origin and session: a second endpoint in the same directory skips it, naming the
+/// first; another directory, another host and a path that is a directory
+/// (it ends in `/`, where the check sends nothing) are not covered by it.
+#[test]
+fn scan_last_segment_check_is_planned_once_per_directory() {
+    let files = CheckSpec {
+        classes: vec![PointClass::Path],
+        last_segment: true,
+        per_directory: true,
+        ..CheckSpec::new("exposed.files", Payloads::flat(40))
+    };
+    let flows = [
+        flow(1, "GET", "/shop/cart"),
+        flow(2, "GET", "/shop/items"),
+        flow(3, "GET", "/shop/checkout"),
+        flow(4, "GET", "/blog/post"),
+        flow_on(5, "other.test", "GET", "/shop/cart", &[], None),
+        // Another session sees the directory for itself: not covered.
+        flow_on(6, "app.test", "GET", "/shop/admin", &[], Some("alice")),
+    ];
+    let plan = ScanPlan::build(&flows, &[files], &standard());
+    let planned: Vec<(String, String)> = plan
+        .work()
+        .map(|w| (w.endpoint.host.clone(), w.endpoint.template.clone()))
+        .collect();
+    assert_eq!(
+        planned,
+        [
+            ("app.test".to_owned(), "/blog/post".to_owned()),
+            ("app.test".to_owned(), "/shop/admin".to_owned()),
+            ("app.test".to_owned(), "/shop/cart".to_owned()),
+            ("other.test".to_owned(), "/shop/cart".to_owned()),
+        ],
+        "one per directory, origin and session"
+    );
+    let covered: Vec<&Skip> = plan
+        .skipped
+        .iter()
+        .filter(|s| s.reason == SkipReason::DirectoryCovered)
+        .collect();
+    assert_eq!(covered.len(), 2, "{covered:#?}");
+    let cart = plan
+        .endpoints
+        .iter()
+        .find(|e| e.host == "app.test" && e.template == "/shop/cart")
+        .expect("cart");
+    assert!(covered.iter().all(|s| {
+        s.check.as_deref() == Some("exposed.files") && s.covered_by.as_ref() == Some(&cart.shape)
+    }));
+    assert_eq!(plan.estimate.stages.payloads.exact_if_silent, 40 * 4);
+}
+
+/// bn-8ejx: the directory claim is the concrete one the check sends to, not
+/// the template: `/users/1/avatar` and `/users/2/page` share
+/// `/users/{id}/...` and are two directories; a path ending in `/` sends
+/// nothing, so it never claims (an earlier-sorted `/a/` must not cover `/z`);
+/// a path that is not plain neither claims nor is covered.
+#[test]
+fn scan_a_directory_claim_is_the_concrete_send_directory() {
+    let files = CheckSpec {
+        classes: vec![PointClass::Path],
+        last_segment: true,
+        per_directory: true,
+        ..CheckSpec::new("exposed.files", Payloads::flat(40))
+    };
+    let planned = |flows: &[FlowInput]| -> usize {
+        ScanPlan::build(flows, std::slice::from_ref(&files), &standard())
+            .work()
+            .count()
+    };
+    let covered = |flows: &[FlowInput]| -> usize {
+        ScanPlan::build(flows, std::slice::from_ref(&files), &standard())
+            .skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::DirectoryCovered)
+            .count()
+    };
+    let users = [
+        flow(1, "GET", "/users/1/avatar"),
+        flow(2, "GET", "/users/2/page"),
+    ];
+    assert_eq!((planned(&users), covered(&users)), (2, 0));
+    let slash = [flow(1, "GET", "/a/"), flow(2, "GET", "/z")];
+    assert_eq!(covered(&slash), 0);
+    assert!(planned(&slash) >= 1, "/z runs");
+    let odd = [
+        flow(1, "GET", "/d/x"),
+        flow(2, "GET", "/d//y"),
+        flow(3, "GET", "/d/./z"),
+    ];
+    assert_eq!(covered(&odd), 0);
+    // Same concrete directory and the same query: still once.
+    let same = [flow(1, "GET", "/d/x?q=1"), flow(2, "GET", "/d/y?q=1")];
+    assert_eq!((planned(&same), covered(&same)), (1, 1));
+    // The path edit keeps the query (and a fragment, and an absolute-form
+    // target's authority): another one is another request.
+    for (a, z) in [
+        ("/d/x", "/d/y?q=1"),
+        ("/d/x?tenant=a", "/d/y?tenant=b"),
+        ("/d/x#a", "/d/y#b"),
+        ("https://app.test/d/x", "/d/y"),
+    ] {
+        let flows = [flow(1, "GET", a), flow(2, "GET", z)];
+        assert_eq!((planned(&flows), covered(&flows)), (2, 0), "{a} vs {z}");
+    }
+}
+
+/// bn-8ejx: a `last_segment` check that does not declare `per_directory`
+/// runs at every endpoint of a directory (its run may read the endpoint's
+/// own name, query or headers); only an opted-in one is deduplicated.
+#[test]
+fn only_a_per_directory_check_is_planned_once_per_directory() {
+    let custom = CheckSpec {
+        classes: vec![PointClass::Path],
+        last_segment: true,
+        ..CheckSpec::new("project.names", Payloads::flat(3))
+    };
+    let flows = [flow(1, "GET", "/d/a"), flow(2, "GET", "/d/b")];
+    let plan = ScanPlan::build(&flows, std::slice::from_ref(&custom), &standard());
+    assert_eq!(plan.work().count(), 2);
+    assert!(
+        plan.skipped
+            .iter()
+            .all(|s| s.reason != SkipReason::DirectoryCovered)
+    );
+    let opted = CheckSpec {
+        per_directory: true,
+        ..custom
+    };
+    let plan = ScanPlan::build(&flows, std::slice::from_ref(&opted), &standard());
+    assert_eq!(plan.work().count(), 1);
+}
+
+#[test]
+fn send_directory_reads_the_path_as_the_check_does() {
+    let d = |m: &str, t: &str| send_directory(m.as_bytes(), t.as_bytes());
+    assert_eq!(d("GET", "/a/b/c.php?x=/y/z#f"), Some("/a/b/".to_owned()));
+    assert_eq!(d("GET", "/c"), Some("/".to_owned()));
+    assert_eq!(d("GET", "https://h.test:8443/a/b"), Some("/a/".to_owned()));
+    assert_eq!(d("GET", "/a/"), None);
+    assert_eq!(d("GET", "/"), None);
+    assert_eq!(d("POST", "/a/b"), None);
+    assert_eq!(d("GET", "/a//b"), None);
+    assert_eq!(d("GET", "/a/../b"), None);
+    assert_eq!(d("GET", "/a/./b"), None);
+    assert_eq!(d("GET", "*"), None);
+    // An origin-form path with `://` inside is not an absolute-form target:
+    // ambiguous, so no directory (it neither claims nor is covered).
+    assert_eq!(d("GET", "/a://tenant/file"), None);
+    assert_eq!(d("GET", "ftp://h.test/a/b"), None);
+    assert_eq!(d("GET", "HTTP://h.test/a/b"), Some("/a/".to_owned()));
+    // The point writer keeps a `;jsessionid=` after the name it writes, so
+    // the targets there are not `<dir><name>`: no directory, any case, any
+    // matrix parameter, in any segment.
+    assert_eq!(d("GET", "/d/a;jsessionid=A"), None);
+    assert_eq!(d("GET", "/d/a;JSESSIONID="), None);
+    assert_eq!(d("GET", "/d;v=1/a"), None);
+    // Past the point extractor's bounds the last point is not the last
+    // segment: no directory.
+    let deep = "/s".repeat(33);
+    assert_eq!(d("GET", &deep), None);
+    let at_bound = "/s".repeat(32);
+    assert_eq!(d("GET", &at_bound), Some("/s".repeat(31) + "/"));
+    let long = format!("/{}", "a".repeat(8 * 1024));
+    assert_eq!(d("GET", &long), None);
+    // The key is the exact bytes: a directory that is not valid UTF-8 has
+    // none (never a lossy text), a valid one is itself, and the last
+    // segment is not part of it.
+    let raw = |t: &[u8]| send_directory(b"GET", t);
+    assert_eq!(raw(b"/d/\xFF/a"), None);
+    assert_eq!(raw(b"/d/\xFE/z"), None);
+    assert_eq!(raw(b"/\xC3/a"), None);
+    assert_eq!(
+        raw("/d/\u{FFFD}/a".as_bytes()),
+        Some("/d/\u{FFFD}/".to_owned())
+    );
+    assert_eq!(raw(b"/d/\xFF"), Some("/d/".to_owned()));
+}
+
+/// bn-8ejx: directory identity is the exact bytes. Two raw directories
+/// that are not valid UTF-8 (`\xFF`, `\xFE`) would share one lossy text:
+/// neither covers the other. A literal U+FFFD directory never collides with
+/// an invalid byte, either way round; two endpoints of that one valid
+/// directory still share a run.
+#[test]
+fn a_directory_is_its_exact_bytes() {
+    let files = CheckSpec {
+        classes: vec![PointClass::Path],
+        last_segment: true,
+        per_directory: true,
+        ..CheckSpec::new("exposed.files", Payloads::flat(40))
+    };
+    let run = |flows: &[FlowInput]| {
+        let plan = ScanPlan::build(flows, std::slice::from_ref(&files), &standard());
+        let covered = plan
+            .skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::DirectoryCovered)
+            .count();
+        (plan.work().count(), covered)
+    };
+    let raw = |id, t: &[u8]| flow_raw(id, "app.test", "GET", t, &[], None);
+    let replacement = "/d/\u{FFFD}/".as_bytes();
+    let at = |name: &str| [replacement, name.as_bytes()].concat();
+    let cases = [
+        [raw(1, b"/d/\xFF/a"), raw(2, b"/d/\xFE/z")],
+        [raw(1, b"/d/\xFE/a"), raw(2, b"/d/\xFF/z")],
+        [raw(1, &at("a")), raw(2, b"/d/\xFF/z")],
+        [raw(1, b"/d/\xFF/a"), raw(2, &at("z"))],
+    ];
+    for flows in &cases {
+        assert_eq!(run(flows), (2, 0), "{flows:#?}");
+    }
+    assert_eq!(run(&[raw(1, &at("a")), raw(2, &at("z"))]), (1, 1));
+}
+
+/// bn-8ejx: a path-session suffix never covers or is covered: `/d/a;jsessionid=A`
+/// sends `/d/.env;jsessionid=A`, so a later clean `/d/z` (which sends
+/// `/d/.env`) runs; two suffix values never cover one another.
+#[test]
+fn a_path_session_suffix_neither_claims_nor_is_covered() {
+    let files = CheckSpec {
+        classes: vec![PointClass::Path],
+        last_segment: true,
+        per_directory: true,
+        ..CheckSpec::new("exposed.files", Payloads::flat(40))
+    };
+    let run = |flows: &[FlowInput]| {
+        let plan = ScanPlan::build(flows, std::slice::from_ref(&files), &standard());
+        let covered = plan
+            .skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::DirectoryCovered)
+            .count();
+        (plan.work().count(), covered)
+    };
+    let flows = [flow(1, "GET", "/d/a;jsessionid=A"), flow(2, "GET", "/d/z")];
+    assert_eq!(run(&flows), (2, 0));
+    let flows = [
+        flow(1, "GET", "/d/a;jsessionid=A"),
+        flow(2, "GET", "/d/b;jsessionid=B"),
+    ];
+    assert_eq!(run(&flows), (2, 0));
+}
+
+/// bn-8ejx: the check sends an edit of the representative request with its
+/// other headers kept, so two endpoints of one directory with the same
+/// (or no) session but a different credential, tenant or routing header
+/// never cover one another; the same header block still runs once.
+#[test]
+fn a_directory_run_covers_only_the_same_request_context() {
+    let files = CheckSpec {
+        classes: vec![PointClass::Path],
+        last_segment: true,
+        per_directory: true,
+        ..CheckSpec::new("exposed.files", Payloads::flat(40))
+    };
+    let run = |flows: &[FlowInput]| {
+        let plan = ScanPlan::build(flows, std::slice::from_ref(&files), &standard());
+        let covered = plan
+            .skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::DirectoryCovered)
+            .count();
+        (plan.work().count(), covered)
+    };
+    for (low, high) in [
+        (
+            ("Authorization", "Bearer low"),
+            ("Authorization", "Bearer admin"),
+        ),
+        (("X-Tenant-ID", "a"), ("X-Tenant-ID", "b")),
+        (("Cookie", "role=user"), ("Cookie", "role=admin")),
+    ] {
+        let flows = [
+            flow_on(1, "app.test", "GET", "/d/a", &[low], None),
+            flow_on(2, "app.test", "GET", "/d/z", &[high], None),
+        ];
+        assert_eq!(run(&flows), (2, 0), "{low:?} vs {high:?}");
+        let flows = [
+            flow_on(1, "app.test", "GET", "/d/a", &[low], Some("alice")),
+            flow_on(2, "app.test", "GET", "/d/z", &[high], Some("alice")),
+        ];
+        assert_eq!(run(&flows), (2, 0), "named session: {low:?} vs {high:?}");
+        // A header present on one side only differs too.
+        let flows = [
+            flow_on(1, "app.test", "GET", "/d/a", &[], None),
+            flow_on(2, "app.test", "GET", "/d/z", &[high], None),
+        ];
+        assert_eq!(run(&flows), (2, 0), "absent vs {high:?}");
+    }
+    let flows = [
+        flow_on(1, "app.test", "GET", "/d/a", &[("X-Tenant-ID", "a")], None),
+        flow_on(2, "app.test", "GET", "/d/z", &[("X-Tenant-ID", "a")], None),
+    ];
+    assert_eq!(run(&flows), (1, 1));
+}
+
+/// bn-8ejx: the path edit keeps the body and the start-line version too:
+/// equal-length bodies that select another tenant, an empty body and no
+/// body, `HTTP/1.0` and `HTTP/1.1` never cover one another; the same whole
+/// request still runs once.
+#[test]
+fn a_directory_run_covers_only_the_same_body_and_version() {
+    let files = CheckSpec {
+        classes: vec![PointClass::Path],
+        last_segment: true,
+        per_directory: true,
+        ..CheckSpec::new("exposed.files", Payloads::flat(40))
+    };
+    let run = |flows: &[FlowInput]| {
+        let plan = ScanPlan::build(flows, std::slice::from_ref(&files), &standard());
+        let covered = plan
+            .skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::DirectoryCovered)
+            .count();
+        (plan.work().count(), covered)
+    };
+    let kept = |decoded: &'static [u8]| SendBody::Kept { decoded, raw: None };
+    let pair = |a: (HttpVersion, SendBody<'static>), z: (HttpVersion, SendBody<'static>)| {
+        [
+            sent_as(flow(1, "GET", "/d/a"), "/d/a", a.0, a.1),
+            sent_as(flow(2, "GET", "/d/z"), "/d/z", z.0, z.1),
+        ]
+    };
+    let v11 = HttpVersion::Http11;
+    let apart = [
+        (
+            "equal-length bodies",
+            pair(
+                (v11.clone(), kept(b"tenant=a")),
+                (v11.clone(), kept(b"tenant=b")),
+            ),
+        ),
+        (
+            "empty vs absent body",
+            pair((v11.clone(), kept(b"")), (v11.clone(), SendBody::Absent)),
+        ),
+        (
+            "HTTP/1.0 vs HTTP/1.1",
+            pair(
+                (HttpVersion::Http10, SendBody::Absent),
+                (v11.clone(), SendBody::Absent),
+            ),
+        ),
+        (
+            "the same decoded body, captured with and without a coding",
+            pair(
+                (v11.clone(), kept(b"tenant=a")),
+                (
+                    v11.clone(),
+                    SendBody::Kept {
+                        decoded: b"tenant=a",
+                        raw: Some(b"\x1f\x8b"),
+                    },
+                ),
+            ),
+        ),
+    ];
+    for (what, flows) in &apart {
+        assert_eq!(run(flows), (2, 0), "{what}");
+    }
+    let same = pair((v11.clone(), kept(b"tenant=a")), (v11, kept(b"tenant=a")));
+    assert_eq!(run(&same), (1, 1), "the same full request");
+}
+
 /// bn-36jp: at an endpoint whose recorded answer was an error (a file name
 /// that was already missing: 404 for the canary too), silence proves
 /// nothing, so the check that waits for a reaction is not gated there: its
@@ -864,4 +1271,85 @@ proptest! {
         prop_assert!(e.requests.exact_if_silent <= e.requests.at_most);
         prop_assert_eq!(e.units, e.requests.at_most);
     }
+}
+
+/// bn-8ejx: a request context over `MAX_SEND_CONTEXT` (a large body) is not
+/// copied into a key: the endpoint neither claims a directory nor is
+/// covered, so two identical large requests in one directory both run, and
+/// planning holds no copy of either body. At the cap a key still forms.
+#[test]
+fn an_oversized_request_context_is_planned_at_its_own_endpoint() {
+    let files = CheckSpec {
+        classes: vec![PointClass::Path],
+        last_segment: true,
+        per_directory: true,
+        ..CheckSpec::new("exposed.files", Payloads::flat(40))
+    };
+    let run = |flows: &[FlowInput]| {
+        let plan = ScanPlan::build(flows, std::slice::from_ref(&files), &standard());
+        let covered = plan
+            .skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::DirectoryCovered)
+            .count();
+        (plan.work().count(), covered)
+    };
+    let big = vec![b'x'; MAX_SEND_CONTEXT + 1];
+    let line = line("GET", b"/d/a", HttpVersion::Http11);
+    let body = SendBody::Kept {
+        decoded: &big,
+        raw: None,
+    };
+    assert_eq!(send_context(&line, &Headers::new(), None, body), None);
+    // A raw copy counts toward the cap too.
+    let half = vec![b'x'; MAX_SEND_CONTEXT / 2 + 1];
+    let body = SendBody::Kept {
+        decoded: &half,
+        raw: Some(&half),
+    };
+    assert_eq!(send_context(&line, &Headers::new(), None, body), None);
+    let flows = [
+        sent_as(
+            flow(1, "GET", "/d/a"),
+            "/d/a",
+            HttpVersion::Http11,
+            SendBody::Kept {
+                decoded: &big,
+                raw: None,
+            },
+        ),
+        sent_as(
+            flow(2, "GET", "/d/z"),
+            "/d/z",
+            HttpVersion::Http11,
+            SendBody::Kept {
+                decoded: &big,
+                raw: None,
+            },
+        ),
+    ];
+    assert!(flows.iter().all(|f| f.meta.send_context.is_none()));
+    assert_eq!(run(&flows), (2, 0));
+    // A small identical body still runs once.
+    let small = [
+        sent_as(
+            flow(1, "GET", "/d/a"),
+            "/d/a",
+            HttpVersion::Http11,
+            SendBody::Kept {
+                decoded: b"q=1",
+                raw: None,
+            },
+        ),
+        sent_as(
+            flow(2, "GET", "/d/z"),
+            "/d/z",
+            HttpVersion::Http11,
+            SendBody::Kept {
+                decoded: b"q=1",
+                raw: None,
+            },
+        ),
+    ];
+    assert_eq!(run(&small), (1, 1));
 }

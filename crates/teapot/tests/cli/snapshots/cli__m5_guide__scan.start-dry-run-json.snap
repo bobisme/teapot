@@ -16,7 +16,7 @@ expression: body
     },
     {
       "level": "info",
-      "message": "at 1000 request(s) a second per host the plan takes about 1 s if nothing reacts and at most 4 s (the busiest host's requests divided by the rate; timing delays and slow answers add to it)",
+      "message": "at 1000 request(s) a second per host the plan takes about 5 s if nothing reacts and at most 8 s (the busiest host's requests divided by the rate, and one round trip for each timing screen of the host, which run one at a time, counted as one for each payload of a timing check; timing delays and slow answers add to it)",
       "type": "wall-time"
     },
     {
@@ -126,8 +126,8 @@ expression: body
       "units_left": null,
       "wall": {
         "rate": 1000,
-        "secs_at_most": 4,
-        "secs_if_silent": 1
+        "secs_at_most": 8,
+        "secs_if_silent": 5
       },
       "work": 88
     },

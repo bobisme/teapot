@@ -14,9 +14,9 @@
 -- ends in "/"): the list is written there, so `/shop/cart` is asked for
 -- `/shop/.git/HEAD`, `/shop/.env`, and so on. It declares `last_segment`, so
 -- the planner gives it that segment alone (bn-36jp); at any other segment
--- it would return at once and send nothing. The planner has no "once per directory"
--- target, so two endpoints in one directory each run it (see the report of
--- bn-1455).
+-- it would return at once and send nothing. The planner also plans it once
+-- per directory, origin, session and kept request bytes (bn-8ejx): another
+-- endpoint with all of them the same is skipped `directory-covered`.
 --
 -- SOFT 404. Before the list it asks for two random names (one plain, one
 -- ending in .zip). A site that answers 200 to everything, a login page for
@@ -609,6 +609,9 @@ t.check.active{
   -- the scan plans it there alone and the estimate counts it once per
   -- endpoint, not once per segment.
   last_segment = true,
+  -- bn-8ejx: the same list in every endpoint of a directory, so the scan
+  -- plans it once per origin, session, request and directory.
+  per_directory = true,
 
   run = function(ctx)
     local dir = directory(ctx)
