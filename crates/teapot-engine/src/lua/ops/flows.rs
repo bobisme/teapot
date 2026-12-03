@@ -72,7 +72,7 @@ fn op_error(error: &CommandError) -> OpError {
         code: i32::from(error.exit().code()),
         reason: error.reason().to_owned(),
         message: error.message().to_owned(),
-        fix: error.fix().map(str::to_owned),
+        fix: super::fix_text(error),
     }
 }
 

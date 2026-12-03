@@ -61,7 +61,9 @@ pub use envelope::{
 pub use error::{CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryError, reason};
 pub use middleware::{Invocation, Middleware, Outcome, Prepare, Prepared, Replacement};
 pub use paths::resolve_paths;
-pub use redaction::{Recorded, class_by_name, filter_for_record, reference, url_for_record};
+pub use redaction::{
+    Recorded, class_by_name, filter_for_record, reference, text_for_record, url_for_record,
+};
 pub use schema::{ArgKind, ArgSpec, CommandInfo, CommandSchema, ValueType, error_schema};
 
 /// Which front end a request came from.

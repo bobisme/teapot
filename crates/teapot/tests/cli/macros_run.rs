@@ -326,6 +326,17 @@ impl World {
         format!("http://{}", self.testbed.http_addr())
     }
 
+    /// The `METHOD target` lines the testbed's listener has parsed so far
+    /// (bn-td0z: what a crawl really sent, read at the origin).
+    pub(crate) fn testbed_targets(&self) -> Vec<String> {
+        self.testbed
+            .recorder()
+            .connections()
+            .into_iter()
+            .flat_map(|c| c.targets)
+            .collect()
+    }
+
     pub(crate) fn authority_a(&self) -> String {
         format!("127.0.0.1:{}", self.a.local_addr().expect("a").port())
     }

@@ -208,7 +208,9 @@ impl Live {
     /// The running crawl of `job`, if it is listed.
     #[must_use]
     pub fn of(job: u64) -> Option<CrawlReport> {
-        locked(&LIVE).get(&job).map(Self::snapshot)
+        locked(&LIVE)
+            .get(&job)
+            .map(|live| Self::snapshot(live).for_record())
     }
 
     /// The report now.
@@ -919,7 +921,7 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
             message: format!(
                 "session {} answered logged out at {} ({flow}, rule {}){relogin}; the crawl stopped",
                 sent.session.as_deref().unwrap_or("-"),
-                clip(&shown),
+                clip(&teapot_api::registry::url_for_record(&shown)),
                 out.rule
             ),
         });
@@ -967,7 +969,13 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
         tally.seed_redirect = tally.watch && verdict.queued();
         if verdict == Verdict::Skipped(Reason::OutOfScope) {
             // A redirect off the scope is a refusal: listed, nothing spent.
-            if job.refuse("out-of-scope", &clip(location)).is_err() {
+            if job
+                .refuse(
+                    "out-of-scope",
+                    &clip(&teapot_api::registry::url_for_record(location)),
+                )
+                .is_err()
+            {
                 return Step::End;
             }
             *tally.refused.entry("out-of-scope".to_owned()).or_insert(0) += 1;

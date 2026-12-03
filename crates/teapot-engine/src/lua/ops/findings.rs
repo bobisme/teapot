@@ -78,7 +78,7 @@ fn op_error(error: &CommandError) -> OpError {
         i32::from(error.exit().code()),
         error.reason(),
         error.message().to_owned(),
-        error.fix().map(str::to_owned),
+        super::fix_text(error),
     )
 }
 

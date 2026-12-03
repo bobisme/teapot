@@ -1450,7 +1450,12 @@ impl Jobs {
             result.insert("refused".to_owned(), json!(refused));
         }
         if !end.message.is_empty() && !result.contains_key("ended_because") {
-            result.insert("ended_because".to_owned(), json!(end.message));
+            // bn-td0z: a failure's text may name a URL; it is stored as the
+            // record holds one.
+            result.insert(
+                "ended_because".to_owned(),
+                json!(teapot_api::registry::text_for_record(&end.message)),
+            );
         }
         let (stopped, untracked) = {
             let blocks = locked(&shared.blocks);
@@ -2530,6 +2535,10 @@ impl Admission {
 /// the job (`refused-limit`). Shared by [`Admission::refused`] (after its
 /// slot is freed) and [`JobRef::refuse`] (no admission).
 fn refusal_counted(jobs: &Jobs, shared: &Shared, reason: &str, what: &str) {
+    // bn-td0z: a refusal's subject that names a URL is listed as the record
+    // holds one (no user information, no secret value).
+    let what = teapot_api::registry::text_for_record(what);
+    let what = what.as_str();
     let at_limit = shared.account().refused_unadmitted(reason, what);
     jobs.counted(shared);
     if at_limit {

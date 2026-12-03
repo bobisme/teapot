@@ -60,6 +60,61 @@ use crate::flow::Headers;
 /// What replaces a secret.
 pub const MASK: &[u8] = b"[REDACTED]";
 
+/// Most layers of percent-encoding [`Redactor::url`] reads inside a query
+/// value; a deeper value is masked (bn-td0z).
+pub const MAX_NESTING: u8 = 3;
+/// Most bytes of a decoded nested value it reads; a longer one is masked.
+const MAX_NESTED: usize = 16 * 1024;
+
+/// `text` with the user information (everything up to the last `@` of the
+/// authority, a name alone included) removed from every `scheme://`.
+#[must_use]
+pub fn strip_userinfo(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    let mut last = 0;
+    while i < text.len() {
+        // `scheme://authority`, or a network-path reference `//authority`
+        // (bn-td0z) at the start of the text or of a word.
+        let after = if text[i..].starts_with(b"://") {
+            Some(i + 3)
+        } else if text[i..].starts_with(b"//")
+            && (i == 0
+                || matches!(text[i - 1], b'"' | b'\'' | b'(')
+                || text[i - 1].is_ascii_whitespace()
+                // The start of a query or fragment value, never inside a path.
+                || (matches!(text[i - 1], b'=' | b'&' | b'#' | b'?')
+                    && text[..i].iter().any(|b| matches!(b, b'?' | b'#'))))
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        let Some(after) = after else {
+            i += 1;
+            continue;
+        };
+        let tail = &text[after..];
+        let end = tail
+            .iter()
+            .position(|b| {
+                matches!(b, b'/' | b'?' | b'#' | b'"' | b'\'' | b')' | b'>')
+                    || b.is_ascii_whitespace()
+            })
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        out.extend_from_slice(&text[last..after]);
+        match authority.iter().rposition(|&b| b == b'@') {
+            Some(at) => out.extend_from_slice(&authority[at + 1..]),
+            None => out.extend_from_slice(authority),
+        }
+        i = after + end;
+        last = i;
+    }
+    out.extend_from_slice(&text[last..]);
+    out
+}
+
 const EXACT: &[&str] = &[
     "authorization",
     "proxy_authorization",
@@ -277,11 +332,17 @@ impl Redactor {
     /// Redacts a URL, an origin-form target or a bare query string.
     #[must_use]
     pub fn url(&self, url: &[u8]) -> Vec<u8> {
+        self.url_at(url, 0)
+    }
+
+    fn url_at(&self, url: &[u8], depth: u8) -> Vec<u8> {
         let mut rest = url;
         let mut out = Vec::with_capacity(url.len());
         // Scheme and authority: mask user information.
-        if let Some(i) = find(rest, b"://") {
-            let after = i + 3;
+        let authority_at = find(rest, b"://")
+            .map(|i| i + 3)
+            .or_else(|| rest.starts_with(b"//").then_some(2));
+        if let Some(after) = authority_at {
             let end = rest[after..]
                 .iter()
                 .position(|b| matches!(b, b'/' | b'?' | b'#'))
@@ -315,16 +376,16 @@ impl Redactor {
         if tail.first() == Some(&b'?') {
             let end = tail.iter().position(|&b| b == b'#').unwrap_or(tail.len());
             out.push(b'?');
-            out.extend_from_slice(&self.pairs(&tail[1..end], false));
+            out.extend_from_slice(&self.pairs_at(&tail[1..end], false, depth));
             tail = &tail[end..];
         }
         if tail.first() == Some(&b'#') {
             out.push(b'#');
             let frag = &tail[1..];
             if frag.contains(&b'=') {
-                out.extend_from_slice(&self.pairs(frag, false));
+                out.extend_from_slice(&self.pairs_at(frag, false, depth));
             } else {
-                out.extend_from_slice(frag);
+                out.extend_from_slice(&self.nested(frag, false, depth));
             }
         }
         // `;jsessionid=...` is a path parameter, and some servers also read it
@@ -343,7 +404,7 @@ impl Redactor {
     }
 
     /// `a=b&c=d` with sensitive values masked.
-    fn pairs(&self, text: &[u8], plus: bool) -> Vec<u8> {
+    fn pairs_at(&self, text: &[u8], plus: bool, depth: u8) -> Vec<u8> {
         let mut out = Vec::with_capacity(text.len());
         for (i, piece) in text.split(|&b| b == b'&').enumerate() {
             if i > 0 {
@@ -356,10 +417,69 @@ impl Redactor {
                     if self.is_sensitive_name(&name) {
                         out.extend_from_slice(MASK);
                     } else {
-                        out.extend_from_slice(&piece[eq + 1..]);
+                        out.extend_from_slice(&self.nested(&piece[eq + 1..], plus, depth));
                     }
                 }
-                None => out.extend_from_slice(piece),
+                None => out.extend_from_slice(&self.nested(piece, plus, depth)),
+            }
+        }
+        out
+    }
+
+    /// bn-td0z: a query value that was percent-encoded. Every value that
+    /// decodes to something else is untrusted text in its own right (a
+    /// `Location`'s `next=` holds the URL a person came from, with its
+    /// user information and query): it gets the record rules (all user
+    /// information removed, sensitive names and secret formats masked, a
+    /// nested query again by the same rule) and is written back
+    /// percent-encoded. A value with nothing to redact is returned as it
+    /// was. Decoding goes [`MAX_NESTING`] layers deep and [`MAX_NESTED`]
+    /// bytes long; past either bound the value is masked.
+    fn nested(&self, value: &[u8], plus: bool, depth: u8) -> Vec<u8> {
+        let mut decoded = percent_decode(value, plus);
+        let raw = decoded == value;
+        // Zero layers is a layer: a raw `next=//bob:pw@h/` is read too. The
+        // text inside a value that was already read is not read again.
+        if raw && depth >= MAX_NESTING {
+            return value.to_vec();
+        }
+        // Every layer of encoding is read as the text it holds.
+        let mut layers = u8::from(!raw);
+        loop {
+            if decoded.len() > MAX_NESTED {
+                return MASK.to_vec();
+            }
+            let next = percent_decode(&decoded, plus);
+            if next == decoded {
+                break;
+            }
+            layers += 1;
+            if layers > MAX_NESTING || depth >= MAX_NESTING {
+                return MASK.to_vec();
+            }
+            decoded = next;
+        }
+        let plain = strip_userinfo(&decoded);
+        let inner =
+            if plain.contains(&b'=') && !plain.iter().any(|b| matches!(b, b'?' | b'#' | b'/')) {
+                // A bare query (`a=1&token=x`), as a value of its own.
+                self.scrub(&self.pairs_at(&plain, plus, MAX_NESTING))
+            } else {
+                self.url_at(&plain, MAX_NESTING)
+            };
+        if inner == decoded {
+            return value.to_vec();
+        }
+        if raw {
+            // Not encoded to start with: written back as it was written.
+            return inner;
+        }
+        let mut out = Vec::with_capacity(inner.len() * 2);
+        for &b in &inner {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+                out.push(b);
+            } else {
+                out.extend_from_slice(format!("%{b:02X}").as_bytes());
             }
         }
         out
@@ -414,7 +534,7 @@ impl Redactor {
         });
         let first = bytes.iter().find(|b| !b.is_ascii_whitespace());
         let shaped = if content_type.contains("x-www-form-urlencoded") {
-            self.pairs(bytes, true)
+            self.pairs_at(bytes, true, 0)
         } else if content_type.contains("multipart/form-data") {
             multipart_boundary(&content_type, headers)
                 .map_or_else(|| bytes.to_vec(), |b| self.multipart(bytes, &b))
@@ -717,5 +837,76 @@ const fn hex(digit: u8) -> Option<u8> {
         b'a'..=b'f' => Some(digit - b'a' + 10),
         b'A'..=b'F' => Some(digit - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// bn-td0z: a network-path reference (`//user:pass@host/`) has an
+    /// authority, so its user information goes like a `scheme://` URL's.
+    #[test]
+    fn a_network_path_reference_loses_its_user_information() {
+        for (input, want) in [
+            ("//bob:PW@other.test/x?a=1#f", "//other.test/x?a=1#f"),
+            ("//MARK@other.test/", "//other.test/"),
+            (
+                "see //bob:PW@h.test/a and (//U@h.test/b)",
+                "see //h.test/a and (//h.test/b)",
+            ),
+            ("/a//b@c", "/a//b@c"),
+            ("http://u:p@h.test/a", "http://h.test/a"),
+        ] {
+            let got = String::from_utf8(strip_userinfo(input.as_bytes())).expect("utf8");
+            assert_eq!(got, want, "{input}");
+        }
+        let r = Redactor::standard();
+        for input in ["//bob:PW@other.test/x", "//MARK@other.test/x"] {
+            let got = String::from_utf8(r.url(input.as_bytes())).expect("utf8");
+            assert!(!got.contains("PW") && !got.contains("MARK"), "{got}");
+        }
+    }
+
+    /// bn-td0z: a raw (not encoded) URL in a query or fragment value is read
+    /// too: zero layers of decoding is a layer.
+    #[test]
+    fn a_raw_network_path_in_a_query_or_fragment_value_is_recorded() {
+        let r = Redactor::standard();
+        for input in [
+            "/login?next=//bob:PW@other.test/x",
+            "/login?next=//MARK@other.test/x",
+            "/login?a=1&to=//bob:PW@other.test/x&b=2",
+            "/login?go=https://bob:PW@other.test/x?k=1",
+            "/p#//bob:PW@other.test/x",
+            "/p?a=1#//MARK@other.test/",
+            "/login?//bob:PW@other.test/",
+        ] {
+            let got = String::from_utf8(r.url(input.as_bytes())).expect("utf8");
+            assert!(
+                !got.contains("PW") && !got.contains("MARK"),
+                "{input}: {got}"
+            );
+            let got = String::from_utf8(strip_userinfo(input.as_bytes())).expect("utf8");
+            assert!(
+                !got.contains("PW") && !got.contains("MARK"),
+                "{input}: {got}"
+            );
+        }
+        // Nothing to record: as it was; and a `//` inside a path is not an
+        // authority.
+        for same in [
+            "/login?next=/a/b&x=1",
+            "/a//b@c/d?x=1",
+            "/a//b@c?x=//plain.test/p#frag",
+            "/p?q=hello+world",
+        ] {
+            let got = String::from_utf8(r.url(same.as_bytes())).expect("utf8");
+            assert_eq!(got, same);
+        }
+        assert_eq!(
+            String::from_utf8(strip_userinfo(b"/a//b@c/d?x=1")).expect("utf8"),
+            "/a//b@c/d?x=1"
+        );
     }
 }

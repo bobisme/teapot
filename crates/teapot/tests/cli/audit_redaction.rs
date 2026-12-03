@@ -1454,3 +1454,453 @@ fn a_rules_restore_line_never_repeats_a_header_value_or_a_replace_pattern() {
         );
     }
 }
+
+/// bn-td0z: a crawl's seed is echoed, listed and stored as the audit log
+/// records a URL (user information gone, a sensitive query value and an
+/// AWS-format value under a neutral name masked, the names kept) on every
+/// surface: the dry run, the started result, `crawl status`, the job tables
+/// (`jobs list`, `jobs show`, the `jobs` rows) and the stored result. The
+/// crawl itself still sends the seed as typed, read at the testbed.
+#[test]
+fn a_crawl_seed_never_echoes_a_credential_and_the_crawl_still_sends_it() {
+    let world = World::new(&[]);
+    let host = world.tb_origin().trim_start_matches("http://").to_owned();
+    let seed = format!(
+        "http://bob:{}@{host}/app/account?token={}&ref={}",
+        markers::USERINFO,
+        markers::TOKEN,
+        markers::AKIA
+    );
+    let start: Vec<String> = [
+        "crawl",
+        "start",
+        &seed,
+        "--mode",
+        "http",
+        "--session",
+        "none",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let with = |extra: &[&str]| -> Vec<String> {
+        let mut argv = start.clone();
+        argv.extend(extra.iter().map(|s| (*s).to_owned()));
+        argv
+    };
+    let tables = || recorded_everywhere(&world);
+    let run = |a: &[&str]| world.run(a);
+    // What a seed looks like recorded: the host and path, the names.
+    let shows_recorded = |value: &Value| {
+        let seed = value["crawl"]["seeds"][0].as_str().unwrap_or_default();
+        assert!(
+            seed.starts_with(&format!("http://{host}/app/account?"))
+                && seed.contains("token=")
+                && seed.contains("ref="),
+            "{value:#}"
+        );
+    };
+
+    let dry = observe(&run, &tables, &with(&["--dry-run"]));
+    assert_eq!(dry.exit, 0, "{:#}", dry.envelope);
+    shows_recorded(&dry.envelope);
+    assert!(dry.text.contains("/app/account"), "{}", dry.text);
+
+    // Started and waited for (JSON, then text: two crawls).
+    let done = observe(&run, &tables, &with(&["--max-requests", "3", "--wait"]));
+    assert_eq!(done.exit, 0, "{:#}", done.envelope);
+    shows_recorded(&done.envelope);
+    let job = done.envelope["crawl"]["job"].as_u64().expect("a job");
+
+    // Started without waiting: the live result.
+    let bg = observe(&run, &tables, &with(&["--max-requests", "3"]));
+    assert_eq!(bg.exit, 0, "{:#}", bg.envelope);
+    shows_recorded(&bg.envelope);
+
+    let id = job.to_string();
+    for args in [
+        vec!["crawl", "status", id.as_str()],
+        vec!["crawl", "status"],
+        vec!["jobs", "list"],
+        vec!["jobs", "show", id.as_str()],
+    ] {
+        let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let shown = observe(&run, &tables, &argv);
+        assert_eq!(shown.exit, 0, "{args:?}: {:#}", shown.envelope);
+    }
+    let rows = world.jobs_of("crawl", 2);
+    let mut stored = String::new();
+    for row in &rows {
+        let _ = write!(stored, "{:?}{:?}", row.settings, row.result);
+    }
+    assert!(stored.contains("/app/account"), "{stored}");
+
+    // The crawl sends the seed as typed: the testbed saw the real values.
+    // (A seed with user information is not sent: the send refuses it, as
+    // `requests send` does; so this seed has none.)
+    let plain = format!(
+        "http://{host}/app/account?token={}&ref={}",
+        markers::TOKEN,
+        markers::AKIA
+    );
+    let argv: Vec<String> = [
+        "crawl",
+        "start",
+        &plain,
+        "--mode",
+        "http",
+        "--session",
+        "none",
+        "--max-requests",
+        "3",
+        "--wait",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let reached = observe(&run, &tables, &argv);
+    assert_eq!(reached.exit, 0, "{:#}", reached.envelope);
+    shows_recorded(&reached.envelope);
+    let sent = world.testbed_targets();
+    let real = format!(
+        "GET /app/account?token={}&ref={}",
+        markers::TOKEN,
+        markers::AKIA
+    );
+    assert!(
+        sent.iter().any(|t| t.starts_with(&real)),
+        "the testbed saw {sent:#?}; the crawl said {:#}",
+        reached.envelope
+    );
+}
+
+/// `text` percent-encoded: everything but letters and digits.
+fn encoded(text: &str) -> String {
+    text.bytes().fold(String::new(), |mut out, b| {
+        if b.is_ascii_alphanumeric() {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+        out
+    })
+}
+
+/// An origin that answers by path: `/start` redirects to a sign-in page
+/// with the markers in `next`, `/off` redirects off the scope to a URL that
+/// holds them, everything else is a 404. It ends with the test process.
+fn serve_redirects(listener: &std::net::TcpListener, answers: Vec<(String, String)>) {
+    use std::io::{Read as _, Write as _};
+    let listener = listener.try_clone().expect("clone");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut head = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 65_536 {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&head).into_owned();
+            let path = text.split(' ').nth(1).unwrap_or("/").to_owned();
+            let reply = answers
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map_or_else(
+                    || "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                    |(_, location)| {
+                        format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    },
+                );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+}
+
+/// bn-td0z: the credentials a target sends back inside a redirect (the URL
+/// a sign-in page returns to, percent-encoded once or twice, with user
+/// information, a user name alone, a `token=` value and an AWS-format
+/// value) and the ones in a refusal's subject (an off-scope redirect) are
+/// recorded on every surface and in the job row.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one origin, every redirect shape, read on every surface"
+)]
+fn a_redirect_that_carries_credentials_is_never_printed_or_stored_by_a_crawl() {
+    let world = World::new(&[]);
+    let nested = format!(
+        "http://bob:{}@h.test/p?token={}&ref={}",
+        markers::USERINFO,
+        markers::TOKEN,
+        markers::AKIA
+    );
+    let alone = format!("http://{}@h.test/z", markers::OPAQUE);
+    let once = format!("/login?next={}&u={}", encoded(&nested), encoded(&alone));
+    let twice = format!(
+        "/login?next={}&u={}",
+        encoded(&encoded(&nested)),
+        encoded(&encoded(&alone))
+    );
+    let off = format!(
+        "http://bob:{}@other.test/x?token={}&ref={}&u={}",
+        markers::USERINFO,
+        markers::TOKEN,
+        markers::AKIA,
+        encoded(&alone)
+    );
+    // Network-path references: user information with a password, a user
+    // name alone, a query and a fragment; as the redirect itself, and
+    // encoded once, twice and three times in `next`.
+    let net = format!(
+        "//bob:{}@other.test/x?token={}&ref={}#f",
+        markers::USERINFO,
+        markers::TOKEN,
+        markers::AKIA
+    );
+    let net_alone = format!("//{}@other.test/z?a=1#g", markers::OPAQUE);
+    let net_login = |layers: usize| {
+        let (mut a, mut b) = (net.clone(), net_alone.clone());
+        for _ in 0..layers {
+            a = encoded(&a);
+            b = encoded(&b);
+        }
+        format!("/login?next={a}&u={b}#frag")
+    };
+    // Not encoded at all: a `//` after `=` in a query, in a name that is not
+    // sensitive, and in a fragment.
+    let raw = format!(
+        "/login?go=//bob:{}@other.test/x?token={}&u=//{}@other.test/z&ref={}#//bob:{}@h.test/f",
+        markers::USERINFO,
+        markers::TOKEN,
+        markers::OPAQUE,
+        markers::AKIA,
+        markers::USERINFO
+    );
+    serve_redirects(
+        &world.a,
+        vec![
+            ("/raw".to_owned(), raw),
+            ("/once".to_owned(), once),
+            ("/twice".to_owned(), twice),
+            ("/off".to_owned(), off),
+            ("/net".to_owned(), net.clone()),
+            ("/netalone".to_owned(), net_alone.clone()),
+            ("/net1".to_owned(), net_login(1)),
+            ("/net2".to_owned(), net_login(2)),
+            ("/net3".to_owned(), net_login(3)),
+        ],
+    );
+    let host = world.authority_a();
+    let tables = || recorded_everywhere(&world);
+    let run = |a: &[&str]| world.run(a);
+    let mut jobs = Vec::new();
+    for path in [
+        "/raw",
+        "/once",
+        "/twice",
+        "/off",
+        "/net",
+        "/netalone",
+        "/net1",
+        "/net2",
+        "/net3",
+    ] {
+        let seed = format!("http://{host}{path}");
+        let argv: Vec<String> = [
+            "crawl",
+            "start",
+            &seed,
+            "--mode",
+            "http",
+            "--session",
+            "none",
+            "--max-requests",
+            "5",
+            "--wait",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let answer = observe(&run, &tables, &argv);
+        assert_eq!(answer.exit, 0, "{path}: {:#}", answer.envelope);
+        jobs.push(
+            answer.envelope["crawl"]["job"]
+                .as_u64()
+                .expect("a job")
+                .to_string(),
+        );
+        if path == "/raw"
+            || path.starts_with("/once")
+            || path.starts_with("/twice")
+            || path.starts_with("/net") && path.len() > 4 && path != "/netalone"
+        {
+            let redirects = &answer.envelope["crawl"]["login_redirects"];
+            assert!(
+                redirects[0]["location"]
+                    .as_str()
+                    .is_some_and(|l| l.starts_with("/login?")),
+                "{path}: {:#}",
+                answer.envelope
+            );
+        }
+    }
+    for id in &jobs {
+        for args in [
+            vec!["crawl", "status", id.as_str()],
+            vec!["jobs", "show", id.as_str()],
+        ] {
+            let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            let shown = observe(&run, &tables, &argv);
+            assert_eq!(shown.exit, 0, "{args:?}: {:#}", shown.envelope);
+        }
+    }
+    observe(&run, &tables, &["jobs".to_owned(), "list".to_owned()]);
+    // Not vacuous: the refusal was listed, as the record holds it.
+    let mut stored = String::new();
+    for row in world.jobs_of("crawl", 9) {
+        let _ = write!(stored, "{:?}", row.result);
+    }
+    assert!(
+        stored.contains("other.test") && stored.contains("token="),
+        "{stored}"
+    );
+}
+
+/// bn-td0z: a crawl row an older teapot wrote holds URLs as they came (the
+/// seeds, a redirect, the logged-out answer, a rejected header's URL, the
+/// browser's pages and refusals). Every way to read one applies the current
+/// record rules, online and offline; the stored bytes are not rewritten.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one legacy row, every reader")]
+fn a_legacy_crawl_row_is_recorded_when_it_is_read() {
+    use serde_json::json;
+    let world = World::new(&[]);
+    let host = world.tb_origin().trim_start_matches("http://").to_owned();
+    let seed = format!("http://{host}/app/account");
+    let (exit, done) = world.json(&[
+        "crawl",
+        "start",
+        &seed,
+        "--mode",
+        "http",
+        "--session",
+        "none",
+        "--max-requests",
+        "2",
+        "--wait",
+    ]);
+    assert_eq!(exit, 0, "{done:#}");
+    let id = done["crawl"]["job"].as_u64().expect("a job");
+    let raw = format!(
+        "http://bob:{}@h.test/p?token={}&ref={}#f",
+        markers::USERINFO,
+        markers::TOKEN,
+        markers::AKIA
+    );
+    let alone = format!("//{}@h.test/z?a=1", markers::OPAQUE);
+    let mut result = world.jobs_of("crawl", 1)[0]
+        .result
+        .clone()
+        .expect("a stored result");
+    result["seeds"] = json!([raw, alone]);
+    result["avoided"] = json!([{"method": "GET", "url": raw, "rule": "logout", "found_on": alone}]);
+    result["login_redirects"] = json!([{"from": raw, "status": 302, "location": format!("/login?next={alone}&u={raw}"), "flow": null}]);
+    result["logged_out"] = json!({"url": raw, "flow": null, "status": 401, "rule": "r"});
+    result["browser"] = json!({
+        "executable": "/x", "found_by": "path", "headless": true, "args": [], "pid": null,
+        "max_actions": 1, "pages_explored": 0, "states": 0, "actions": 0,
+        "avoided_actions": [{"page": raw, "selector": "a", "label": "l", "rule": "logout"}],
+        "avoided_actions_count": 1, "skipped_actions": [], "requests": 0,
+        "refused": [{"reason": "out-of-scope", "what": alone}],
+        "own_traffic": 0, "never_quiet": [raw], "never_quiet_count": 1, "caps": [],
+        "routes_dropped": 0, "dialogs": 0, "windows_closed": 0, "relaunches": 0,
+        "sandbox": null, "cleaned_up": null,
+        "session_headers": {"names": [], "applied": 0, "replaced": 0, "withheld": 0, "refused": 0, "rejected_at": raw},
+    });
+    let interrupted = json!({
+        "seeds": [raw, alone],
+        "session": {"name": null, "source": "flag"},
+        "settings": {"mode": "http", "max_requests": 5, "max_time_secs": 60, "depth": 1,
+                     "max_pages": 5, "rate": null, "forms": "get", "robots": "list"},
+    });
+    // Offline: the engine is stopped, and the rows are written as an older
+    // teapot did.
+    let (exit, stopped) = world.json(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(exit, 0, "{stopped:#}");
+    {
+        let dir = teapot_store::project::ProjectDir::new(world.project());
+        let acquired = dir.acquire("test").expect("project");
+        let conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+        conn.execute(
+            "UPDATE jobs SET result = ?1 WHERE id = ?2",
+            (result.to_string(), i64::try_from(id).expect("id")),
+        )
+        .expect("update");
+        teapot_store::jobs::insert(
+            &conn,
+            &teapot_store::jobs::NewJob {
+                id: 90,
+                kind: "crawl".to_owned(),
+                instance: "engine-old".to_owned(),
+                started_at: time::macros::datetime!(2026-11-01 10:00:00 UTC),
+                session: None,
+                scope: json!([]),
+                settings: interrupted,
+                pass: None,
+                max_requests: None,
+                max_time: None,
+                reference: None,
+                run: None,
+                accounting: None,
+                pass_path: None,
+            },
+        )
+        .expect("job");
+    }
+    let looked = |args: &[&str]| {
+        let mut shown = String::new();
+        for flag in [&["--json"][..], &[][..]] {
+            let mut argv = args.to_vec();
+            argv.extend_from_slice(flag);
+            let out = world.run(&argv);
+            let _ = write!(
+                shown,
+                "{}{}",
+                crate::exit_codes::stdout(&out),
+                crate::exit_codes::stderr(&out)
+            );
+        }
+        shown
+    };
+    let one = id.to_string();
+    for args in [
+        vec!["crawl", "status", one.as_str()],
+        vec!["crawl", "status", "90"],
+        vec!["crawl", "stop", one.as_str()],
+        vec!["jobs", "show", one.as_str()],
+        vec!["jobs", "show", "90"],
+        vec!["jobs", "list"],
+    ] {
+        let text = looked(&args);
+        for marker in markers::MARKERS {
+            assert!(!text.contains(marker), "{args:?} holds {marker}: {text}");
+        }
+        if args[0] == "crawl" && args[1] == "status" {
+            // Not vacuous: the row was read, and its URLs are there recorded.
+            assert!(text.contains("h.test"), "{args:?}: {text}");
+        }
+    }
+    // The stored bytes were not rewritten.
+    let still = world.jobs_of("crawl", 1);
+    assert!(
+        format!(
+            "{:?}",
+            still.iter().map(|r| r.result.clone()).collect::<Vec<_>>()
+        )
+        .contains(markers::TOKEN),
+        "the row was rewritten"
+    );
+}

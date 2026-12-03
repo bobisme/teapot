@@ -84,33 +84,32 @@ pub fn url_for_record(url: &str) -> String {
     String::from_utf8_lossy(&Redactor::standard().url(without.as_bytes())).into_owned()
 }
 
+/// Free text that may hold URLs, as the record holds it (bn-td0z).
+///
+/// A failure message or a refusal's subject. Each word with a `://` is recorded as a
+/// URL, the rest is kept. The creation sites record the URL before they
+/// build a sentence; this is the guard where a sentence is stored.
+#[must_use]
+pub fn text_for_record(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace)
+        .map(|word| {
+            if word.contains("://") || word.starts_with("//") {
+                let body = word.trim_end();
+                format!("{}{}", url_for_record(body), &word[body.len()..])
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect()
+}
+
 /// `text` with the user information (a username alone, or `user:password`)
 /// removed from every URL in it (bn-3o32): each `://` starts an authority
 /// that ends at `/`, `?`, `#`, white space, a quote or a closing bracket, and
 /// everything up to its last `@` goes. A URL is found wherever it stands, in
 /// a filter term (`url:`, `host:`, quoted or not) as well as on its own.
 fn without_userinfo(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(found) = rest.find("://") {
-        let after = found + 3;
-        let tail = &rest[after..];
-        let end = tail
-            .find(|c: char| {
-                matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>') || c.is_whitespace()
-            })
-            .unwrap_or(tail.len());
-        let authority = &tail[..end];
-        out.push_str(&rest[..after]);
-        out.push_str(
-            authority
-                .rfind('@')
-                .map_or(authority, |i| &authority[i + 1..]),
-        );
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    out
+    String::from_utf8_lossy(&teapot_core::redact::strip_userinfo(text.as_bytes())).into_owned()
 }
 
 /// The recorded form of a flow filter.
@@ -718,5 +717,124 @@ mod tests {
         assert!(secret.changed() && !secret.as_str().contains("AKIAM3MARKQ7Z3X9W2V4"));
         let newline = Recorded::path("/work/a\nb");
         assert!(newline.changed() && newline.as_str() == WITHHELD);
+    }
+
+    /// bn-td0z: a `Location` that sends a person back after sign-in carries
+    /// the URL it came from, percent-encoded, in a value of its own.
+    #[test]
+    fn a_url_nested_in_a_query_value_is_recorded_too() {
+        let got = url_for_record(
+            "/login?next=/a%3Ftoken%3DM2tok-1%26ref%3DAKIAM3MARKQ7Z3X9W2V4%26page%3D2&x=1",
+        );
+        assert!(
+            !got.contains("M2tok-1") && !got.contains("AKIAM3MARKQ7Z3X9W2V4"),
+            "{got}"
+        );
+        assert!(got.contains("page%3D2") && got.ends_with("&x=1"), "{got}");
+        // Nothing to redact in it: as it was.
+        assert_eq!(
+            url_for_record("/login?next=/a%3Fpage%3D2"),
+            "/login?next=/a%3Fpage%3D2"
+        );
+    }
+
+    /// bn-td0z: every marker, plain and percent-encoded once, twice and
+    /// three times in a query value, is recorded; a value past the bound is
+    /// masked.
+    #[test]
+    fn nested_encoded_credentials_are_recorded_at_every_depth() {
+        fn enc(text: &str) -> String {
+            text.bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() {
+                        char::from(b).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect()
+        }
+        let markers = [
+            "M1user-5b9e3a7c1d",
+            "M2token-2c8f6a4e0b",
+            "AKIAM3MARKQ7Z3X9W2V4",
+            "zq8Lw2vT0pOpaqueMarker",
+        ];
+        let inners = [
+            "https://bob:M1user-5b9e3a7c1d@app.test/".to_owned(),
+            "https://zq8Lw2vT0pOpaqueMarker@app.test/".to_owned(),
+            "/a?token=M2token-2c8f6a4e0b".to_owned(),
+            "AKIAM3MARKQ7Z3X9W2V4".to_owned(),
+            "x&token=M2token-2c8f6a4e0b".to_owned(),
+        ];
+        for inner in &inners {
+            let mut value = inner.clone();
+            for layers in 1..=3 {
+                value = enc(&value);
+                let got = url_for_record(&format!("/login?next={value}&k=1"));
+                for m in markers {
+                    assert!(!got.contains(m), "{layers} layers of {inner}: {got}");
+                    assert!(!got.contains(&enc(m)), "{layers} layers of {inner}: {got}");
+                }
+                assert!(got.ends_with("&k=1"), "{got}");
+            }
+            // Four layers: past the bound.
+            let got = url_for_record(&format!("/login?next={}", enc(&value)));
+            assert_eq!(got, "/login?next=[REDACTED]", "{inner}");
+        }
+    }
+
+    #[test]
+    fn text_for_record_records_the_urls_of_a_sentence() {
+        let got =
+            text_for_record("answered 401 at http://bob:M1pw@h.test/a?token=M2tok to it; stopped");
+        assert!(!got.contains("M1pw") && !got.contains("M2tok"), "{got}");
+        assert!(
+            got.starts_with("answered 401 at http://h.test/a?token=")
+                && got.ends_with(" to it; stopped"),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn a_network_path_reference_is_recorded_like_a_url() {
+        for input in [
+            "//bob:M1pw@other.test/x?token=M2tok#f",
+            "//M3user@other.test/x",
+            "/login?next=%2F%2Fbob%3AM1pw%40other.test%2Fx%3Ftoken%3DM2tok",
+            "/login?next=%252F%252FM3user%2540other.test%252F",
+        ] {
+            let got = url_for_record(input);
+            for m in ["M1pw", "M2tok", "M3user"] {
+                assert!(!got.contains(m), "{input}: {got}");
+            }
+        }
+        assert_eq!(
+            url_for_record("//bob:M1pw@other.test/x?a=1#f"),
+            "//other.test/x?a=1#f"
+        );
+        let sentence = text_for_record("redirected to //bob:M1pw@other.test/x?token=M2tok now");
+        assert!(
+            !sentence.contains("M1pw") && !sentence.contains("M2tok"),
+            "{sentence}"
+        );
+        assert!(sentence.ends_with(" now"), "{sentence}");
+    }
+
+    #[test]
+    fn a_raw_url_in_a_query_or_fragment_value_is_recorded() {
+        for input in [
+            "/login?next=//bob:M1pw@other.test/x?token=M2tok",
+            "/login?next=//M3user@other.test/x",
+            "/login?q=1&to=https://M3user@other.test/x",
+            "/p#//bob:M1pw@other.test/x",
+            "/p?a=1#//M3user@other.test/",
+        ] {
+            let got = url_for_record(input);
+            for m in ["M1pw", "M2tok", "M3user"] {
+                assert!(!got.contains(m), "{input}: {got}");
+            }
+        }
+        assert_eq!(url_for_record("/a//b@c/d?x=1"), "/a//b@c/d?x=1");
     }
 }

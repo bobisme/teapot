@@ -150,6 +150,17 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
     }
 }
 
+/// bn-td0z: the `fix` a script's error table holds. A script reads it as a
+/// string it may run, so a line whose arguments recording changed (one a
+/// person typed a credential into) is not handed over: the table has no fix,
+/// as the JSON envelope has none.
+pub(super) fn fix_text(error: &teapot_api::registry::CommandError) -> Option<String> {
+    error
+        .fix_line()
+        .and_then(|line| line.runnable().0)
+        .map(|line| line.as_str().to_owned())
+}
+
 /// The error of an operation that needs the engine, run without one.
 fn no_engine(api: &str) -> OpError {
     OpError {

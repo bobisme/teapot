@@ -273,7 +273,7 @@ pub fn op_error(name: &str, error: &CommandError) -> OpError {
             ),
             Some(format!("teapot {words}")),
         ),
-        _ => (error.message().to_owned(), error.fix().map(str::to_owned)),
+        _ => (error.message().to_owned(), super::fix_text(error)),
     };
     OpError {
         code: i32::from(error.exit().code()),

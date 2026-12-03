@@ -509,28 +509,25 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
     if let Some(note) = logged_out::undetected(chosen.used.name.as_deref(), detection) {
         advice.push(note);
     }
+    // bn-37b2, bn-td0z: every record and echo of the seeds (the job row, the
+    // live and stored result, the dry run and the answer of `start`) holds
+    // them as the audit log records a URL: no user information, no sensitive
+    // or secret-format query value. The crawl itself sends `inside`, the
+    // seeds as typed.
     let stored = Stored {
-        seeds: inside.iter().map(|(u, _)| u.as_str().to_owned()).collect(),
+        seeds: inside
+            .iter()
+            .map(|(u, _)| teapot_api::registry::url_for_record(u.as_str()))
+            .collect(),
         session: chosen.used.clone(),
         settings,
         mode_guess: auto.as_ref().map(|a| a.pending.clone()),
         auth: Some(authenticates),
         logged_out_detection: Some(detection.to_owned()),
     };
-    // bn-37b2: the job row keeps the seeds as the audit log records a URL
-    // (no user information, no secret parameter value); the result of this
-    // command still shows what was typed.
-    let recorded = Stored {
-        seeds: stored
-            .seeds
-            .iter()
-            .map(|u| teapot_api::registry::url_for_record(u))
-            .collect(),
-        ..stored.clone()
-    };
     let mut spec = JobSpec::new(
         JOB_KIND,
-        serde_json::to_value(&recorded).unwrap_or_else(|_| json!({})),
+        serde_json::to_value(&stored).unwrap_or_else(|_| json!({})),
     )
     .max_requests(budget.max_requests)
     .max_time(budget.max_time)
@@ -853,12 +850,9 @@ async fn spawn(
                 |s| s.as_str().to_owned(),
             );
             report.reason = failure.as_ref().map(|f| f.reason.clone());
-            // bn-37b2: the stored result holds the seeds as the audit log
-            // records a URL.
-            let mut recorded = report.clone();
-            for seed in &mut recorded.seeds {
-                *seed = teapot_api::registry::url_for_record(seed);
-            }
+            // bn-37b2, bn-td0z: the stored result holds every URL as the
+            // audit log records a URL.
+            let recorded = report.clone().for_record();
             let stored = serde_json::to_value(&recorded).unwrap_or_else(|_| json!({}));
             // The end row is written by `fail`/`finish`; the live report
             // goes after it, so `crawl status` always finds one of them.
@@ -1179,7 +1173,7 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> CrawlReport {
     let engine = live_jobs.is_some();
     let counters = counters_shown(row, live_jobs);
     let stored: Option<Stored> = serde_json::from_value(row.settings.clone()).ok();
-    let mut report = if row.state == JobState::Running.as_str()
+    let report = if row.state == JobState::Running.as_str()
         && engine
         && let Some(live) = Live::of(row.id)
     {
@@ -1215,6 +1209,10 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> CrawlReport {
         r.pages = counters.sent;
         r
     };
+    // bn-td0z: what a row holds, or the settings it falls back to, was
+    // written by an older teapot that kept URLs as they came: it is recorded
+    // by the current rules before it is shown (nothing stored is rewritten).
+    let mut report = report.for_record();
     report.job = Some(row.id);
     // bn-3o32: a row is untrusted until the current rules have classed it.
     if let Some(guess) = &mut report.mode_guess {

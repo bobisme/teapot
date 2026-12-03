@@ -482,6 +482,47 @@ pub struct ModeGuess {
     pub overrides_redacted: bool,
 }
 
+impl CrawlReport {
+    /// bn-td0z: the report as the audit log records a URL: every URL in it
+    /// (the seeds, the links and actions the crawl avoided, the redirects to
+    /// a sign-in page, the logged-out answer, the browser's pages and
+    /// refusals) loses its user information, and a sensitive or
+    /// secret-format query value is masked. A crawl sends the URL it was
+    /// given; what it prints, lists and stores for display is this form.
+    #[must_use]
+    pub fn for_record(mut self) -> Self {
+        let record = |url: &mut String| *url = crate::registry::url_for_record(url);
+        self.seeds.iter_mut().for_each(record);
+        for avoided in &mut self.avoided {
+            record(&mut avoided.url);
+            if let Some(page) = &mut avoided.found_on {
+                record(page);
+            }
+        }
+        for redirect in &mut self.login_redirects {
+            record(&mut redirect.from);
+            record(&mut redirect.location);
+        }
+        if let Some(seen) = &mut self.logged_out {
+            record(&mut seen.url);
+        }
+        if let Some(browser) = &mut self.browser {
+            browser
+                .avoided_actions
+                .iter_mut()
+                .for_each(|a| record(&mut a.page));
+            browser.refused.iter_mut().for_each(|r| record(&mut r.what));
+            browser.never_quiet.iter_mut().for_each(record);
+            if let Some(headers) = &mut browser.session_headers
+                && let Some(at) = &mut headers.rejected_at
+            {
+                record(at);
+            }
+        }
+        self
+    }
+}
+
 impl ModeGuess {
     /// A guess read from a job row (bn-3o32): an override the current rules
     /// class as changed (or could not class: a row an older teapot wrote with
@@ -950,4 +991,171 @@ impl Command for CrawlStop {
             .output(r#"{"crawl":{"job":7,"state":"stopped","reason":"operator","pages":88,...}}"#),
         Example::new("See what it found", "teapot sitemap show"),
     ]);
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// Every path of a string in the report's schema (`a.b[].c`).
+    fn string_paths(schema: &Value) -> Vec<String> {
+        fn walk(
+            root: &Value,
+            node: &Value,
+            at: &str,
+            seen: &mut Vec<String>,
+            out: &mut Vec<String>,
+        ) {
+            if let Some(target) = node.get("$ref").and_then(Value::as_str) {
+                if seen.iter().any(|s| s == target) {
+                    return;
+                }
+                let mut found = root;
+                for part in target.trim_start_matches("#/").split('/') {
+                    found = &found[part];
+                }
+                seen.push(target.to_owned());
+                walk(root, found, at, seen, out);
+                seen.pop();
+                return;
+            }
+            for key in ["anyOf", "oneOf", "allOf"] {
+                for item in node
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    walk(root, item, at, seen, out);
+                }
+            }
+            let ty = node.get("type");
+            let is = |name: &str| match ty {
+                Some(Value::String(t)) => t == name,
+                Some(Value::Array(ts)) => ts.iter().any(|t| t == name),
+                _ => false,
+            };
+            if is("string") {
+                out.push(at.to_owned());
+            }
+            if let Some(props) = node.get("properties").and_then(Value::as_object) {
+                for (name, sub) in props {
+                    let next = if at.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{at}.{name}")
+                    };
+                    walk(root, sub, &next, seen, out);
+                }
+            }
+            if let Some(items) = node.get("items") {
+                walk(root, items, &format!("{at}[]"), seen, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(schema, schema, "", &mut Vec::new(), &mut out);
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Strings of the report that hold a URL, and are recorded by
+    /// [`CrawlReport::for_record`].
+    const RECORDED: &[&str] = &[
+        "avoided[].found_on",
+        "avoided[].url",
+        "browser.avoided_actions[].page",
+        "browser.never_quiet[]",
+        "browser.refused[].what",
+        "browser.session_headers.rejected_at",
+        "logged_out.url",
+        "login_redirects[].from",
+        "login_redirects[].location",
+        "seeds[]",
+    ];
+    /// Strings that hold no URL taken from the target or the operator, with
+    /// the reason.
+    const NOT_A_URL: &[(&str, &str)] = &[
+        ("auth.headers[]", "header names, never values"),
+        ("auth.how", "a sentence of names"),
+        (
+            "auth.origins[]",
+            "the session's origin patterns, set by the operator (a host pattern, no credential)",
+        ),
+        ("auth.using", "a session name or mode word"),
+        ("avoided[].method", "HTTP method"),
+        ("avoided[].rule", "the avoid word"),
+        ("blocked_hosts[]", "hosts"),
+        (
+            "browser.args[]",
+            "the browser flags from the operator's approved `browser.args`, shown by `config get`",
+        ),
+        ("browser.avoided_actions[].label", "a button label"),
+        ("browser.avoided_actions[].rule", "the avoid word"),
+        ("browser.avoided_actions[].selector", "a CSS selector"),
+        ("browser.caps[].reason", "a reason word"),
+        ("browser.executable", "a file path"),
+        ("browser.found_by", "a word"),
+        ("browser.refused[].reason", "a reason word"),
+        ("browser.sandbox.detail", "a sentence about the sandbox"),
+        (
+            "browser.session_headers.names[]",
+            "header names, never values",
+        ),
+        ("browser.skipped_actions[].reason", "a reason word"),
+        ("ended", "a time"),
+        ("logged_out.rule", "a rule name"),
+        ("logged_out_detection", "a word"),
+        (
+            "mode_guess.browser_unavailable",
+            "a sentence about the browser",
+        ),
+        ("mode_guess.facts.mount", "an element id"),
+        ("mode_guess.indicated", "a mode word"),
+        ("mode_guess.mode", "a mode word"),
+        (
+            "mode_guess.overrides[]",
+            "a CommandLine, recorded by its own type",
+        ),
+        ("mode_guess.reason", "a sentence about the guess"),
+        ("reason", "a reason word"),
+        ("refused_by_reason[].reason", "a reason word"),
+        ("session.name", "a session name"),
+        ("session.source", "a word"),
+        ("settings.forms", "a word"),
+        ("settings.mode", "a word"),
+        ("settings.robots", "a word"),
+        ("sitemap", "a CommandLine, recorded by its own type"),
+        ("skipped[].reason", "a reason word"),
+        ("started", "a time"),
+        ("state", "a state word"),
+        ("withheld.names[]", "header names"),
+        ("withheld.reason", "a fixed sentence"),
+    ];
+
+    /// bn-td0z: every string a crawl report can hold is either recorded by
+    /// `for_record` or named here as no URL; a new string field fails this
+    /// until it is decided.
+    #[test]
+    fn every_string_of_a_crawl_report_is_recorded_or_named_as_no_url() {
+        let schema = serde_json::to_value(schemars::schema_for!(CrawlReport)).expect("schema");
+        let paths = string_paths(&schema);
+        assert!(paths.len() > 20, "{paths:#?}");
+        let undecided: Vec<_> = paths
+            .iter()
+            .filter(|p| !RECORDED.contains(&p.as_str()) && !NOT_A_URL.iter().any(|(n, _)| n == p))
+            .collect();
+        assert!(undecided.is_empty(), "{undecided:#?}");
+        for listed in RECORDED
+            .iter()
+            .copied()
+            .chain(NOT_A_URL.iter().map(|(n, _)| *n))
+        {
+            assert!(
+                paths.iter().any(|p| p == listed),
+                "{listed} is not a string of the report"
+            );
+        }
+    }
 }

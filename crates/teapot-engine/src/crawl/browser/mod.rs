@@ -959,7 +959,8 @@ fn watch(
     }
     if let Some(seen) = (env.logged_out)() {
         let killed = shared.stop();
-        tracing::warn!(job = job.id().0, ?killed, url = %seen.url, "the crawl's session answered logged out; the browser was ended");
+        let url = teapot_api::registry::url_for_record(&seen.url);
+        tracing::warn!(job = job.id().0, ?killed, url = %url, "the crawl's session answered logged out; the browser was ended");
         report.logged_out = Some(LoggedOutSeen {
             url: seen.url.clone(),
             flow: None,
@@ -971,7 +972,7 @@ fn watch(
             message: format!(
                 "the session answered logged out at {} (rule {}); the browser crawl has no \
                  re-login",
-                seen.url, seen.rule
+                url, seen.rule
             ),
         });
         return true;
@@ -979,13 +980,14 @@ fn watch(
     // bn-3pp4: the origin rejected the session's headers.
     if let Some(rejected) = (env.headers)().and_then(|h| h.rejected) {
         let killed = shared.stop();
-        tracing::warn!(job = job.id().0, ?killed, url = %rejected.url, "the origin rejected the crawl's session header; the browser was ended");
+        let url = teapot_api::registry::url_for_record(&rejected.url);
+        tracing::warn!(job = job.id().0, ?killed, url = %url, "the origin rejected the crawl's session header; the browser was ended");
         shared.fail(CrawlFailure {
             reason: HEADER_REJECTED.to_owned(),
             message: format!(
                 "the origin answered {} at {} to the session's header; the crawl stopped and \
                  sent nothing more to the session's origins",
-                rejected.status, rejected.url
+                rejected.status, url
             ),
         });
         return true;

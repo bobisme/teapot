@@ -383,3 +383,161 @@ fn a_line_is_extended_only_with_literals_lines_or_recorded_parts() {
         );
     }
 }
+
+// ---- bn-td0z: the Lua boundary ---------------------------------------------------------
+
+/// `(file suffix, field, why)`: a text field named as a command slot in the
+/// Lua boundary that is not a printed command line. A new entry needs a
+/// reason a reviewer can check.
+const LUA_NOT_A_COMMAND_LINE: &[(&str, &str, &str)] = &[
+    (
+        "teapot-lua/src/ops.rs",
+        "fix",
+        "`OpError.fix` is the text of a line that was a `CommandLine`; the engine fills it only through `lua/ops/mod.rs::fix_text`, which drops a line recording changed (the test below)",
+    ),
+    (
+        "teapot-lua/src/api/lead.rs",
+        "follow_up",
+        "a lead rule's follow-up TEMPLATE as the script author wrote it (`{flow}`, `{host}`, `{point}` shell-quoted); the engine stores it, and the lead is read back as a `CommandLine` (`leads` results), which classes it again by the command's declared arguments",
+    ),
+    (
+        "teapot-engine/src/lua/health.rs",
+        "fix",
+        "a `&'static str` constant (`FIX_RELOAD`, `FIX_RESTART`): no argument in it",
+    ),
+    (
+        "teapot-lua/src/lint/mod.rs",
+        "fix",
+        "a lint finding's replacement Lua source (`t.on(\"request\", ...)`), not a command",
+    ),
+];
+
+/// The fields of the `struct` bodies in `source` (public or not), as
+/// `(name, type)`; struct literals are not read.
+fn struct_fields(source: &str) -> Vec<(String, String)> {
+    let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in source.lines() {
+        let t = line.trim();
+        if !inside {
+            let head = t
+                .strip_prefix("pub(crate) ")
+                .or_else(|| t.strip_prefix("pub(super) "))
+                .or_else(|| t.strip_prefix("pub "))
+                .unwrap_or(t);
+            inside = head.starts_with("struct ") && t.ends_with('{');
+            continue;
+        }
+        if t == "}" {
+            inside = false;
+            continue;
+        }
+        let rest = t
+            .strip_prefix("pub(crate) ")
+            .or_else(|| t.strip_prefix("pub(super) "))
+            .or_else(|| t.strip_prefix("pub "))
+            .unwrap_or(t);
+        if let Some((name, ty)) = rest.split_once(": ")
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            out.push((name.to_owned(), ty.trim_end_matches(',').to_owned()));
+        }
+    }
+    out
+}
+
+/// bn-td0z: the structs a script reads an operation's result through (the
+/// `teapot-lua` crate's op types and the engine's `lua` module) hold no
+/// command slot as text, unless listed with a reason.
+#[test]
+fn no_lua_boundary_command_slot_is_a_string() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut all = Vec::new();
+    files(&crates.join("teapot-lua/src"), &mut all);
+    files(&crates.join("teapot-engine/src/lua"), &mut all);
+    assert!(all.len() > 20, "the scan saw the Lua boundary");
+    let mut bad = Vec::new();
+    for path in all {
+        let text = fs::read_to_string(&path).expect("read");
+        let name = path.to_string_lossy().into_owned();
+        for (field, ty) in struct_fields(&text) {
+            if SLOT_NAMES.contains(&field.as_str())
+                && is_text(&ty)
+                && !LUA_NOT_A_COMMAND_LINE
+                    .iter()
+                    .any(|(f, n, _)| name.ends_with(f) && *n == field)
+            {
+                bad.push(format!("{name}: `{field}: {ty}`"));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "a command slot of the Lua boundary must be a `CommandLine`, or be listed in LUA_NOT_A_COMMAND_LINE with a reason (bn-td0z):\n{}",
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn the_lua_guard_sees_a_string_slot_and_skips_literals() {
+    let seen = struct_fields(
+        "pub struct S {\n    pub fix: Option<String>,\n    next: Vec<String>,\n    pub ok: CommandLine,\n}\nfn f() -> S {\n    S {\n        fix: String::new(),\n    }\n}\n",
+    );
+    let slots = seen
+        .iter()
+        .filter(|(n, t)| SLOT_NAMES.contains(&n.as_str()) && is_text(t))
+        .count();
+    assert_eq!(slots, 2, "{seen:?}");
+}
+
+#[test]
+fn every_listed_lua_entry_still_names_a_text_field() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for (file, name, _) in LUA_NOT_A_COMMAND_LINE {
+        let text =
+            fs::read_to_string(crates.join(file)).unwrap_or_else(|_| panic!("{file} exists"));
+        assert!(
+            struct_fields(&text)
+                .into_iter()
+                .any(|(n, ty)| n == *name && is_text(&ty)),
+            "{file} `{name}` is no longer a text field: drop it from the list"
+        );
+    }
+}
+
+/// bn-td0z: what the engine puts into a script's `OpError.fix` is a line
+/// recording left as it was: every non-`None` `fix:` of the engine's Lua ops
+/// goes through `fix_text`, and nothing there reads a command error's `fix()`
+/// text directly.
+#[test]
+fn the_engine_fills_a_script_error_fix_only_through_fix_text() {
+    let ops = Path::new(env!("CARGO_MANIFEST_DIR")).join("../teapot-engine/src/lua/ops");
+    let mut all = Vec::new();
+    files(&ops, &mut all);
+    let mut seen_use = false;
+    let mut bad = Vec::new();
+    for path in all {
+        let text = fs::read_to_string(&path).expect("read");
+        let text = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        for (i, line) in text.lines().enumerate() {
+            let t = line.trim();
+            let at = format!("{}:{}: {t}", path.display(), i + 1);
+            if t.contains(".fix()") {
+                bad.push(at.clone());
+            }
+            if let Some(value) = t.strip_prefix("fix: ") {
+                if value.starts_with("super::fix_text(") {
+                    seen_use = true;
+                } else if !value.starts_with("None") && !value.starts_with("fix,") {
+                    bad.push(at);
+                }
+            }
+        }
+    }
+    assert!(seen_use, "the scan saw `fix_text` used");
+    assert!(
+        bad.is_empty(),
+        "a script error's fix is not made by `fix_text`: {bad:#?}"
+    );
+}
