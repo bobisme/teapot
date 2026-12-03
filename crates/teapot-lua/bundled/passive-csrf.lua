@@ -11,9 +11,8 @@
 -- When the check does NOT fire:
 --   * the page is not a document (2xx GET/POST text/html with a body only);
 --   * the form is a GET form (unless it has two or more password fields: a
---     password change by link, bn-g3fx), a `dialog`, a search form (it says search in
---     its action, id, name or role, or has a field named q/query/search), a
---     login form (exactly one password field), a form with no fields, or a
+--     password change by link, bn-g3fx), a `dialog`, a POST login form
+--     (exactly one password field), a form with no fields, or a
 --     form that posts to another host (that is not this site's forgery);
 --   * the form, or the page, carries an anti-forgery token: a field whose
 --     name has csrf, xsrf, forgery, authenticity or nonce in it, a hidden
@@ -923,14 +922,6 @@ local function host_of(url)
   return authority:match("^%[([^%]]+)%]") or authority:match("^([^:]+)")
 end
 
-local SEARCH = { q = true, query = true, search = true, s = true, keyword = true, keywords = true }
-
--- Why a form is not judged, or nil when it is state-changing. Second
--- result: "get" when the form is a GET form that changes state. A GET form
--- with a password field is one (DVWA's password change, bn-g3fx): a form
--- that reads data has no reason to send a password, and a request that
--- changes a password must not be a link. The password also lands in the
--- URL, which is a finding of its own that this check does not make.
 -- The part of `skip` that needs no field: the method, the action and the
 -- words of the form's own attributes.
 local function skip_by_action(form, request_host)
@@ -939,8 +930,8 @@ local function skip_by_action(form, request_host)
   if type(form.action) ~= "string" then return true end
   local fh = host_of(form.action)
   if fh and fh ~= request_host:lower() then return true end
-  local words = ((form.action or "") .. " " .. (form.id or "") .. " " .. (form.name or "")):lower()
-  if words:find("search", 1, true) then return true end
+  -- No word skips here: a GET form is judged only when it sets a password
+  -- (`skip`), and one that does is judged whatever its action is called.
   return false
 end
 
@@ -950,6 +941,12 @@ local function fields_complete(form)
   return form.fields_truncated ~= true and type(form.fields) == "table" and #form.fields <= MAX_FIELDS
 end
 
+-- Why a form is not judged, or nil when it is state-changing. Second
+-- result: "get" when the form is a GET form that changes state. A GET form
+-- with a password field is one (DVWA's password change, bn-g3fx): a form
+-- that reads data has no reason to send a password, and a request that
+-- changes a password must not be a link. The password also lands in the
+-- URL, which is a finding of its own that this check does not make.
 -- Only for a form whose field set is complete (`fields_complete`).
 local function skip(form, request_host)
   local is_get = form.method == "get" or form.method == nil or form.method == ""
@@ -958,7 +955,6 @@ local function skip(form, request_host)
   for _, f in ipairs(form.fields) do
     fields = fields + 1
     if f.kind == "password" then passwords = passwords + 1 end
-    if type(f.name) == "string" and SEARCH[f.name:lower()] then return true end
   end
   if fields == 0 then return true end
   if is_get then

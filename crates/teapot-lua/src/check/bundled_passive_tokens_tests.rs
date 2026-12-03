@@ -1293,9 +1293,9 @@ fn forms_that_are_not_state_changing_here_are_not_reported() {
         // GET, search, login, no fields, another site's form, javascript:.
         "<form action=\"/s\"><input name=\"a\"></form>",
         "<form method=\"get\" action=\"/s\"><input name=\"a\"></form>",
-        "<form method=\"post\" action=\"/search\"><input name=\"a\"></form>",
-        "<form method=\"post\" action=\"/x\" role=\"search\" id=\"site-search\"><input name=\"a\"></form>",
-        "<form method=\"post\" action=\"/x\"><input name=\"q\"></form>",
+        "<form action=\"/search\"><input name=\"a\"></form>",
+        "<form action=\"/x\" id=\"site-search\"><input name=\"a\"></form>",
+        "<form action=\"/x\"><input name=\"q\"></form>",
         "<form method=\"post\" action=\"/login\"><input name=\"user\"><input type=\"password\" name=\"pass\"></form>",
         "<form method=\"post\" action=\"/x\"></form>",
         "<form method=\"post\" action=\"https://pay.example.net/x\"><input name=\"a\"></form>",
@@ -1310,6 +1310,61 @@ fn forms_that_are_not_state_changing_here_are_not_reported() {
         ids(&judge(with_cookie(html(change), cookie))),
         ["csrf.form-no-token"]
     );
+}
+
+#[test]
+fn a_search_skip_needs_structure_not_a_bare_word() {
+    let cookie = "sid=1; Path=/; SameSite=None; Secure";
+    let reports = |form: &str| ids(&judge(with_cookie(html(form), cookie))) == REPORTS;
+    // A POST form is judged however it is named (bn-35az).
+    assert!(reports(
+        "<form method=\"post\" action=\"/settings\"><input name=\"s\"></form>"
+    ));
+    assert!(reports(
+        "<form method=\"post\" action=\"/search\"><input name=\"a\"></form>"
+    ));
+    assert!(reports(
+        "<form method=\"post\" action=\"/x\" id=\"site-search\"><input name=\"q\"></form>"
+    ));
+    // The word is a whole token of the last path segment, not a substring.
+    assert!(reports(
+        "<form method=\"post\" action=\"/admin/search-settings/save\"><input name=\"a\"></form>"
+    ));
+    assert!(reports(
+        "<form method=\"post\" action=\"/research\"><input name=\"a\"></form>"
+    ));
+    // A GET search form with one search field stays quiet, so does one
+    // named by a whole token of its last segment, id or name.
+    for form in [
+        "<form action=\"/find\"><input name=\"q\"></form>",
+        "<form action=\"/find\"><input type=\"search\" name=\"s\"><input type=\"submit\"></form>",
+        "<form action=\"/a/site-search.php\"><input name=\"a\"><input name=\"b\"></form>",
+        "<form action=\"/a/search/\"><input name=\"a\"></form>",
+        "<form action=\"/x\" name=\"search_form\"><input name=\"a\"></form>",
+    ] {
+        silent(&judge(with_cookie(html(form), cookie)));
+    }
+    // A GET form that changes a password is judged though a field is named
+    // q, or its action says search: the skip needs a lone text field.
+    let pw = "<input type=\"password\" name=\"p1\"><input type=\"password\" name=\"p2\">";
+    assert!(reports(&format!(
+        "<form action=\"/pw\"><input name=\"q\">{pw}</form>"
+    )));
+    // No word skip either (bn-35az): a GET form that sets a password is
+    // judged whatever its action, id or name says.
+    for form in [
+        format!("<form action=\"/search\"><input name=\"q\">{pw}</form>"),
+        format!("<form action=\"/a/site-search.php\"><input name=\"a\">{pw}</form>"),
+        format!("<form action=\"/x\" id=\"search\"><input name=\"a\">{pw}</form>"),
+    ] {
+        assert!(reports(&form), "{form}");
+    }
+    // q beside another text field is no search form either way: judged by
+    // the GET rule, which stays quiet for a form with no password pair.
+    silent(&judge(with_cookie(
+        html("<form action=\"/find\"><input name=\"q\"><input name=\"b\"></form>"),
+        cookie,
+    )));
 }
 
 #[test]

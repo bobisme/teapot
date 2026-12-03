@@ -517,7 +517,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         {
           "id": "csrf.form-no-token",
           "kind": "passive",
-          "line": 990,
+          "line": 986,
           "severity": "low",
           "state": "enabled"
         }
