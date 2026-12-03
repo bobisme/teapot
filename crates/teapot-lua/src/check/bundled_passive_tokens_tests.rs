@@ -6,17 +6,22 @@
 //! The testbed pages are covered end to end by `teapot-engine`'s
 //! `lab/passive_tokens.rs`.
 
-use std::sync::mpsc;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use serde_json::Value as Json;
 use teapot_core::flow::connection::Scheme;
 use teapot_core::flow::{
-    Annotations, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
-    Origin, Provenance, Request, RequestLine, Response, StatusLine, Timing, WireBytes,
+    Annotations, Body, Completeness, ConnectionFacts, Destination, Flow, FlowId, FlowState,
+    Headers, HttpVersion, Origin, Provenance, Request, RequestLine, Response, StatusLine, Timing,
+    WireBytes,
 };
 
 use super::*;
+use crate::access::{EngineAccess, LogLevel, ScopeView, ScriptLog, ScriptStore, StoreError};
 use crate::handoff::{BodyState, FlowSnapshot};
 use crate::loader::bundled::ALL;
 use crate::loader::{Choice, Planned, ScriptFile, check_setup, commit, prepare};
@@ -44,10 +49,80 @@ const SIGNATURE: &[u8] = b"TESTMARKER-signature-5e22-and-some-more-bytes";
 /// A cookie value no finding may hold.
 const COOKIE: &str = "TESTMARKER-cookie-value-31ab";
 
-/// The bundled scripts, loaded as the engine loads them.
-fn pack() -> Setup {
-    Box::new(|lua: &Lua| {
-        check_setup(&[])(lua)?;
+/// An in-memory `t.store` whose writes can be made to fail.
+struct MemStore {
+    map: Mutex<BTreeMap<String, serde_json::Value>>,
+    /// Writes that still succeed; `usize::MAX` for all of them.
+    sets_left: AtomicUsize,
+}
+
+impl Default for MemStore {
+    fn default() -> Self {
+        Self {
+            map: Mutex::default(),
+            sets_left: AtomicUsize::new(usize::MAX),
+        }
+    }
+}
+
+impl ScriptStore for MemStore {
+    fn get(&self, script: &str, key: &str) -> Option<serde_json::Value> {
+        let map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(&format!("{script}/{key}")).cloned()
+    }
+    fn set(&self, script: &str, key: &str, value: serde_json::Value) -> Result<(), StoreError> {
+        let left = self.sets_left.load(Ordering::SeqCst);
+        if left == 0 {
+            return Err(StoreError::ScriptFull { size: 2, cap: 1 });
+        }
+        if left != usize::MAX {
+            self.sets_left.store(left - 1, Ordering::SeqCst);
+        }
+        self.map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(format!("{script}/{key}"), value);
+        Ok(())
+    }
+    fn delete(&self, script: &str, key: &str) -> bool {
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        map.remove(&format!("{script}/{key}")).is_some()
+    }
+    fn keys(&self, _: &str) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+struct AnyScope;
+impl ScopeView for AnyScope {
+    fn contains(&self, _: &str) -> bool {
+        true
+    }
+    fn list(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+struct NoLog;
+impl ScriptLog for NoLog {
+    fn log(&self, _: &str, _: LogLevel, _: &[u8]) {}
+}
+
+/// The bundled scripts, loaded as the engine loads them, with `store` as
+/// `t.store`.
+fn pack(store: &Arc<MemStore>) -> Setup {
+    let store = Arc::clone(store);
+    Box::new(move |lua: &Lua| {
+        crate::access::attach(
+            lua,
+            EngineAccess {
+                store: Arc::clone(&store) as Arc<dyn ScriptStore>,
+                scope: Arc::new(AnyScope),
+                log: Arc::new(NoLog),
+                sessions: None,
+            },
+        );
+        check_setup(crate::loader::bundled::LIBRARY)(lua)?;
         let files: Vec<ScriptFile> = ALL
             .iter()
             .map(|b| {
@@ -91,6 +166,21 @@ struct Case {
     status: u16,
     response: Vec<(&'static str, String)>,
     body: String,
+    /// The exchange went over plain http.
+    http: bool,
+    /// The port, when not the scheme's default.
+    port: Option<u16>,
+    /// The engine cut the body (`response.body_complete` is false).
+    cut: bool,
+    /// The flow id (ids only grow with capture order).
+    flow: u64,
+    /// The time of the exchange (RFC 3339, seconds).
+    at: &'static str,
+    /// When the response head was complete (`timing.response.headers_done`,
+    /// what orders Set-Cookie, bn-g3fx): `None` derives it from `at` plus
+    /// the case's place in its sequence (so cases run in order complete in
+    /// order); `Some("")` leaves it missing.
+    done: Option<&'static str>,
 }
 
 /// An HTML page with `body`.
@@ -98,11 +188,17 @@ fn html(body: &str) -> Case {
     Case {
         host: "shop.example.com",
         method: "GET",
-        target: "/".to_owned(),
+        target: "/transfer".to_owned(),
         request: Vec::new(),
         status: 200,
         response: vec![("Content-Type", "text/html; charset=utf-8".to_owned())],
         body: body.to_owned(),
+        http: false,
+        port: None,
+        cut: false,
+        flow: 1,
+        at: "2026-11-19T10:00:00Z",
+        done: None,
     }
 }
 
@@ -113,10 +209,27 @@ fn json_page(body: &str) -> Case {
     c
 }
 
-fn snapshot(c: &Case) -> FlowSnapshot {
-    let timing: Timing = serde_json::from_str(
-        r#"{"start":"2026-11-19T10:00:00Z","headers_done":null,"body_done":null}"#,
-    )
+/// `at` with `seq` microseconds added after its own milliseconds:
+/// `2026-11-19T10:00:01.500Z`, 7 -> `...01.500007Z`. (Microseconds, not
+/// nanoseconds: the check reads the stamp as a Lua double, which at epoch
+/// scale resolves about a quarter of a microsecond.)
+fn after(at: &str, seq: u64) -> String {
+    assert!(seq < 1000, "{seq}");
+    let base = at.trim_end_matches('Z');
+    let (secs, frac) = base.split_once('.').unwrap_or((base, ""));
+    format!("{secs}.{frac:0<3}{seq:03}Z")
+}
+
+fn snapshot(c: &Case, seq: u64) -> FlowSnapshot {
+    let done = match c.done {
+        None => format!("\"{}\"", after(c.at, seq)),
+        Some("") => "null".to_owned(),
+        Some(t) => format!("\"{t}\""),
+    };
+    let timing: Timing = serde_json::from_str(&format!(
+        r#"{{"start":"{}","headers_done":{done},"body_done":null}}"#,
+        c.at
+    ))
     .expect("timing");
     let headers = |list: &[(&'static str, String)]| -> Headers {
         let mut h = Headers::default();
@@ -129,15 +242,15 @@ fn snapshot(c: &Case) -> FlowSnapshot {
         flow: Flow {
             http_version: None,
             h2_stream: None,
-            id: FlowId(1),
+            id: FlowId(c.flow),
             state: FlowState::Complete,
             origin: Origin::Proxy,
             parent: None,
             provenance: Provenance::Relayed,
             destination: Some(Destination {
-                scheme: Scheme::Https,
+                scheme: if c.http { Scheme::Http } else { Scheme::Https },
                 host: c.host.to_owned(),
-                port: 443,
+                port: c.port.unwrap_or(if c.http { 80 } else { 443 }),
             }),
             connection: ConnectionFacts::default(),
             request: Request {
@@ -161,7 +274,11 @@ fn snapshot(c: &Case) -> FlowSnapshot {
                     reason: "".into(),
                 }),
                 headers: headers(&c.response),
-                body: None,
+                body: (c.cut && !c.body.is_empty()).then(|| {
+                    let mut b = Body::complete_bytes(c.body.as_bytes().to_vec());
+                    b.completeness = Completeness::Truncated;
+                    b
+                }),
                 trailers: None,
                 raw_head: WireBytes::default(),
                 anomalies: vec![],
@@ -190,11 +307,80 @@ fn snapshot(c: &Case) -> FlowSnapshot {
 /// checks' memory in `t.store` carries over); the reports of each case by
 /// check id.
 fn judge_seq(cases: &[Case]) -> Vec<Vec<(String, Json)>> {
-    let host = CheckHost::start(Limits::default(), Arc::new(Quiet), pack()).expect("start");
+    judge_seq_in(cases, &Arc::new(MemStore::default()))
+}
+
+/// The same over the given store. The engine takes coverage records out of a
+/// result before findings are recorded; so does this.
+fn judge_seq_in(cases: &[Case], store: &Arc<MemStore>) -> Vec<Vec<(String, Json)>> {
+    let mut all = judge_seq_raw(cases, store);
+    for out in &mut all {
+        out.retain(|(_, r)| r.get("coverage").is_none());
+    }
+    all
+}
+
+/// The coverage records (check id, reason words) of one case.
+fn coverage_of(case: Case) -> Vec<(String, Vec<String>)> {
+    judge_seq_raw(&[case], &Arc::new(MemStore::default()))
+        .remove(0)
+        .into_iter()
+        .filter_map(|(id, r)| {
+            let words = r.get("coverage")?.as_array()?;
+            Some((
+                id,
+                words
+                    .iter()
+                    .filter_map(|w| w.as_str().map(str::to_owned))
+                    .collect(),
+            ))
+        })
+        .collect()
+}
+
+/// Like `judge_seq`, with a csrf `cookie-bound` coverage shown as a marker
+/// `csrf.bound` (a bound the cookie memory hit: no finding, coverage) and a
+/// `cookie-unproven` one as `csrf.unproven` (cover cannot be shown from what
+/// the check saw of the jar: no finding, coverage).
+fn judge_seq_b(cases: &[Case]) -> Vec<Vec<(String, Json)>> {
+    judge_seq_in_b(cases, &Arc::new(MemStore::default()))
+}
+
+fn judge_seq_in_b(cases: &[Case], store: &Arc<MemStore>) -> Vec<Vec<(String, Json)>> {
+    let mut all = judge_seq_raw(cases, store);
+    for out in &mut all {
+        let bound = out.iter().any(|(id, r)| {
+            id.starts_with("csrf.")
+                && r.get("coverage")
+                    .and_then(Json::as_array)
+                    .is_some_and(|w| w.iter().any(|x| x == "cookie-bound"))
+        });
+        let unproven = out.iter().any(|(id, r)| {
+            id.starts_with("csrf.")
+                && r.get("coverage")
+                    .and_then(Json::as_array)
+                    .is_some_and(|w| w.iter().any(|x| x == "cookie-unproven"))
+        });
+        out.retain(|(_, r)| r.get("coverage").is_none());
+        if bound {
+            out.push(("csrf.bound".to_owned(), Json::Null));
+        }
+        if unproven {
+            out.push(("csrf.unproven".to_owned(), Json::Null));
+        }
+    }
+    all
+}
+
+const BOUND: [&str; 1] = ["csrf.bound"];
+const UNPROVEN: [&str; 1] = ["csrf.unproven"];
+
+fn judge_seq_raw(cases: &[Case], store: &Arc<MemStore>) -> Vec<Vec<(String, Json)>> {
+    let host = CheckHost::start(Limits::default(), Arc::new(Quiet), pack(store)).expect("start");
     let mut all = Vec::new();
     let mut n = 0u64;
-    for case in cases {
-        let flow = Arc::new(snapshot(case));
+    for (seq, case) in (1u64..).zip(cases) {
+        let flow = Arc::new(snapshot(case, seq));
         let mut out = Vec::new();
         for (check, script) in CHECKS {
             n += 1;
@@ -237,6 +423,11 @@ fn judge_seq(cases: &[Case]) -> Vec<Vec<(String, Json)>> {
 
 fn judge(case: Case) -> Vec<(String, Json)> {
     judge_seq(&[case]).remove(0)
+}
+
+/// `judge` with the csrf cookie coverage markers of `judge_seq_b`.
+fn judge_b(case: Case) -> Vec<(String, Json)> {
+    judge_seq_b(&[case]).remove(0)
 }
 
 fn ids(reports: &[(String, Json)]) -> Vec<&str> {
@@ -472,6 +663,353 @@ fn credential_claims_are_reported_by_category_never_by_name_or_value() {
 }
 
 #[test]
+fn credential_claims_nested_in_an_object_or_a_list_are_found_by_category_only() {
+    // Juice Shop: the claim `data` holds the password hash and the TOTP secret (bn-g3fx, G10).
+    let tok = hs256(&format!(
+        r#"{{"sub":"a","exp":{},"data":{{"email":"x@y.z","password":"{MARKER}","totpSecret":"s3"}},"extra":[{{"apiKey":"k1"}}]}}"#,
+        IAT + 900
+    ));
+    let reports = judge(in_json(&tok));
+    assert_eq!(ids(&reports), ["jwt.sensitive-claims"]);
+    let r = report(&reports, "jwt.sensitive-claims");
+    assert_eq!(
+        r["detail"]["categories"],
+        serde_json::json!(["api key", "password", "secret"])
+    );
+    assert_eq!(r["detail"]["claim_count"], 3);
+    assert_no_secret(&reports, &tok);
+    let text = r.to_string();
+    for name in ["totpSecret", "apiKey", "s3"] {
+        assert!(!text.contains(name), "{name}: {text}");
+    }
+}
+
+#[test]
+fn a_sensitive_root_claim_is_found_beside_a_lot_of_nested_filler() {
+    let filler: Vec<String> = (0..230).map(|i| format!("\"k{i}\":1")).collect();
+    let tok = hs256(&format!(
+        r#"{{"a_data":{{{}}},"password":"{MARKER}","exp":{}}}"#,
+        filler.join(","),
+        IAT + 900
+    ));
+    let reports = judge(in_json(&tok));
+    assert!(
+        ids(&reports).contains(&"jwt.sensitive-claims"),
+        "{reports:?}"
+    );
+}
+
+#[test]
+fn nested_ordinary_claims_and_a_too_deep_credential_are_not_sensitive() {
+    let tok = hs256(&format!(
+        r#"{{"sub":"a","exp":{},"data":{{"email":"x@y.z","role":"user","profile":{{"name":"n"}}}}}}"#,
+        IAT + 900
+    ));
+    let reports = judge(in_json(&tok));
+    assert!(
+        !ids(&reports).contains(&"jwt.sensitive-claims"),
+        "{reports:?}"
+    );
+    // Past the depth bound the walk stops: five levels down is not read, and
+    // that is said (coverage), never an all-clear and never a finding.
+    let deep = hs256(&format!(
+        r#"{{"sub":"a","exp":{},"a":{{"b":{{"c":{{"d":{{"password":"x"}}}}}}}}}}"#,
+        IAT + 900
+    ));
+    let reports = judge(in_json(&deep));
+    assert!(
+        !ids(&reports).contains(&"jwt.sensitive-claims"),
+        "{reports:?}"
+    );
+    let cov = coverage_of(in_json(&deep));
+    assert!(
+        cov.iter()
+            .any(|(id, w)| id == "jwt.sensitive-claims" && w.contains(&"claim-depth".to_owned())),
+        "{cov:?}"
+    );
+}
+
+/// A token with `fillers` short benign root claims, then `extra`.
+fn crowded_root(fillers: usize, extra: &str) -> String {
+    let mut claims = String::new();
+    for i in 0..fillers {
+        let _ = write!(claims, r#""f{i}":1,"#);
+    }
+    hs256(&format!(
+        r#"{{{claims}"sub":"a","exp":{},{extra}}}"#,
+        IAT + 900
+    ))
+}
+
+#[test]
+fn a_sensitive_root_claim_among_hundreds_of_root_claims_is_found() {
+    // More than 200 benign root claims (the old root budget), then an apiKey:
+    // table order is no security order, so every root name is read.
+    let tok = crowded_root(300, r#""apiKey":"k""#);
+    let reports = judge(in_json(&tok));
+    let text = format!("{reports:?}");
+    assert!(ids(&reports).contains(&"jwt.sensitive-claims"), "{text}");
+    assert!(text.contains("api key"), "{text}");
+    assert!(!text.contains("incomplete"), "{text}");
+}
+
+#[test]
+fn a_spent_descendant_budget_without_a_finding_is_coverage_not_clean() {
+    let nested: Vec<String> = (0..5)
+        .map(|n| {
+            let inner: Vec<String> = (0..45).map(|i| format!(r#""k{i}":1"#)).collect();
+            format!(r#""n{n}":{{{}}}"#, inner.join(","))
+        })
+        .collect();
+    let tok = hs256(&format!(
+        r#"{{"sub":"a","exp":{},{}}}"#,
+        IAT + 900,
+        nested.join(",")
+    ));
+    // Claims left unexamined are coverage, never a finding.
+    let reports = judge(in_json(&tok));
+    assert!(
+        !ids(&reports).contains(&"jwt.sensitive-claims"),
+        "{reports:?}"
+    );
+    let cov = coverage_of(in_json(&tok));
+    assert!(
+        cov.iter()
+            .any(|(id, w)| id == "jwt.sensitive-claims" && w.contains(&"claim-budget".to_owned())),
+        "{cov:?}"
+    );
+}
+
+#[test]
+fn a_cut_body_is_coverage_never_a_finding_and_never_a_tokens_claims() {
+    let clean_tok = hs256(&format!(
+        r#"{{"sub":"a","role":"user","iat":{IAT},"exp":{}}}"#,
+        IAT + 900
+    ));
+    let jwt_findings = |c: Case| -> usize {
+        judge(c)
+            .into_iter()
+            .filter(|(id, _)| id.starts_with("jwt."))
+            .count()
+    };
+    let jwt_cov = |c: Case| -> Vec<Vec<String>> {
+        coverage_of(c)
+            .into_iter()
+            .filter(|(id, _)| id.starts_with("jwt."))
+            .map(|(_, w)| w)
+            .collect()
+    };
+    let said = |c: Case| {
+        assert_eq!(jwt_findings(c.clone()), 0);
+        let cov = jwt_cov(c);
+        assert_eq!(cov.len(), 4, "every jwt check says it: {cov:?}");
+        assert!(cov[0].contains(&"body-cut-by-engine".to_owned()), "{cov:?}");
+    };
+    let mut c = html("<p>ok</p>");
+    c.cut = true;
+    c.request
+        .push(("Authorization", format!("Bearer {clean_tok}")));
+    said(c);
+    let mut c = html("<p>ok</p>");
+    c.cut = true;
+    c.response
+        .push(("Set-Cookie", format!("jwt={clean_tok}; Path=/; Secure")));
+    said(c);
+    let mut c = in_json(&clean_tok);
+    c.cut = true;
+    said(c);
+    // A cut body with no token at all is coverage too, never a finding.
+    let mut c = html("<p>no token</p>");
+    c.cut = true;
+    said(c);
+    // The same body whole: silent, no coverage.
+    assert_eq!(jwt_findings(in_json(&clean_tok)), 0);
+    assert_eq!(jwt_cov(in_json(&clean_tok)).len(), 0);
+    // A sensitive claim in a cut body is reported at the token with no
+    // incomplete flag on it; the cut is coverage beside it.
+    let bad = hs256(&format!(
+        r#"{{"sub":"a","iat":{IAT},"exp":{},"password":"{MARKER}"}}"#,
+        IAT + 900
+    ));
+    let mut c = in_json(&bad);
+    c.cut = true;
+    let rs: Vec<_> = judge(c.clone())
+        .into_iter()
+        .filter(|(id, _)| id.starts_with("jwt."))
+        .collect();
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert_eq!(rs[0].1["point"], "response-body:access_token");
+    assert!(rs[0].1["detail"].get("incomplete").is_none(), "{rs:?}");
+    assert_eq!(jwt_cov(c).len(), 4);
+}
+
+#[test]
+fn a_valid_jwt_over_the_size_bound_is_coverage_for_every_check() {
+    let big = hs256(&format!(r#"{{"sub":"a","pad":"{}"}}"#, "x".repeat(4000)));
+    assert!(big.len() > 4096);
+    let page = in_json(&big);
+    assert!(
+        judge(page.clone())
+            .iter()
+            .all(|(id, _)| !id.starts_with("jwt."))
+    );
+    let cov: Vec<_> = coverage_of(page)
+        .into_iter()
+        .filter(|(id, _)| id.starts_with("jwt."))
+        .collect();
+    assert_eq!(cov.len(), 4, "{cov:?}");
+    assert!(
+        cov.iter()
+            .all(|(_, w)| w.contains(&"token-size".to_owned()))
+    );
+    // A string that only looks like a token and is not one is not said.
+    let junk = format!("eyJ!{}", "x".repeat(5000));
+    assert_eq!(coverage_of(in_json(&junk)).len(), 0);
+}
+
+#[test]
+fn every_jwt_check_says_a_cap_reached() {
+    // 4 clean tokens: the fourth is past the per-source cap.
+    let parts: Vec<String> = (0..4)
+        .map(|i| format!("\"t{i}\": \"{}\"", clean_tok(i)))
+        .collect();
+    let page = json_page(&format!("{{{}}}", parts.join(", ")));
+    let cov: Vec<_> = coverage_of(page)
+        .into_iter()
+        .filter(|(id, _)| id.starts_with("jwt."))
+        .collect();
+    assert_eq!(cov.len(), 4, "{cov:?}");
+    assert!(
+        cov.iter()
+            .all(|(_, w)| w.contains(&"body-token-cap".to_owned()))
+    );
+}
+
+#[test]
+fn a_form_before_a_cut_is_coverage_only_when_a_token_may_follow_the_cut() {
+    // Absence evidence: the page-level token may sit past the cut.
+    let form =
+        "<form action=\"#\" method=\"GET\"><input type=\"password\" name=\"password_new\"></form>";
+    // Engine cut.
+    let mut c = with_cookie(html(form), "PHPSESSID=abc; Path=/");
+    c.cut = true;
+    assert_eq!(report_count(&judge(c.clone()), "csrf.form-no-token"), 0);
+    assert_ne!(coverage_of(c).len(), 0);
+    // Local cut: the form first, the meta token after 512 KiB.
+    let page = format!(
+        "{form}{}<meta name=\"csrf-token\" content=\"t\">",
+        "<p>x</p>".repeat(80_000)
+    );
+    let c = with_cookie(html(&page), "PHPSESSID=abc; Path=/");
+    assert_eq!(report_count(&judge(c.clone()), "csrf.form-no-token"), 0);
+    assert_ne!(coverage_of(c).len(), 0);
+}
+
+fn report_count(reports: &[(String, Json)], id: &str) -> usize {
+    reports.iter().filter(|(i, _)| i == id).count()
+}
+
+/// The jwt results of `c`: (token-level findings, coverage records of the
+/// jwt checks). A bound is never a finding: it is coverage.
+fn jwt_results(c: Case) -> (usize, usize) {
+    let found = judge(c.clone())
+        .iter()
+        .filter(|(id, _)| id == "jwt.sensitive-claims")
+        .count();
+    let covered = coverage_of(c)
+        .iter()
+        .filter(|(id, _)| id.starts_with("jwt."))
+        .count();
+    // Every jwt check carries the discovery coverage: all four or none.
+    assert!(covered == 0 || covered == 4, "{covered}");
+    (found, usize::from(covered > 0))
+}
+
+fn sensitive_tok() -> String {
+    hs256(&format!(
+        r#"{{"sub":"a","iat":{IAT},"exp":{},"apiKey":"{MARKER}"}}"#,
+        IAT + 900
+    ))
+}
+
+fn clean_tok(i: usize) -> String {
+    hs256(&format!(
+        r#"{{"sub":"u{i}","role":"user","iat":{IAT},"exp":{}}}"#,
+        IAT + 900
+    ))
+}
+
+#[test]
+fn every_discovery_bound_is_exactly_at_or_one_past_never_silent() {
+    let sens = sensitive_tok();
+    // The body read cap (262144 bytes), a COMPLETE body: the sensitive token
+    // sits in the last bytes.
+    let tail = format!("\"access_token\": \"{sens}\"");
+    let page = |pad: usize| {
+        let mut c = json_page(&format!("{}{tail}", " ".repeat(pad)));
+        c.cut = false;
+        c
+    };
+    // Exactly at the cap: the whole body is read and the token found.
+    let at = 262_144 - tail.len();
+    assert_eq!(page(at).body.len(), 262_144);
+    assert_eq!(jwt_results(page(at)), (1, 0));
+    // One past: the token starts inside the read but is cut, or lies beyond:
+    // never silent.
+    let (tokens, discovery) = jwt_results(page(at + 1));
+    assert_eq!(discovery, 1, "one past the body cap");
+    assert!(tokens <= 1);
+    let (tokens, discovery) = jwt_results(page(at + 5000));
+    assert_eq!((tokens, discovery), (0, 1), "a token wholly past the cap");
+    // The candidate cap (64 invalid `eyJ` strings), then the sensitive token.
+    let invalid = |n: usize| -> String {
+        let mut out = String::new();
+        for i in 0..n {
+            let _ = write!(out, "\"k{i}\": \"eyJ!!{i}\", ");
+        }
+        out
+    };
+    let with = |n: usize| json_page(&format!("{{{}\"access_token\": \"{sens}\"}}", invalid(n)));
+    // 63 invalid strings + the token = 64 candidates: found, nothing unread.
+    assert_eq!(jwt_results(with(63)), (1, 0));
+    // 64 invalid + the token = the 65th candidate: said, never silent.
+    assert_eq!(jwt_results(with(64)), (0, 1));
+    assert_eq!(jwt_results(with(65)), (0, 1));
+    // The token cap (3 per source): two clean tokens, then the sensitive one.
+    let body_tokens = |n: usize| {
+        let mut parts: Vec<String> = (0..n)
+            .map(|i| format!("\"t{i}\": \"{}\"", clean_tok(i)))
+            .collect();
+        parts.push(format!("\"access_token\": \"{sens}\""));
+        json_page(&format!("{{{}}}", parts.join(", ")))
+    };
+    assert_eq!(jwt_results(body_tokens(2)), (1, 0));
+    // Three clean ones: the sensitive one is the fourth, which is said.
+    assert_eq!(jwt_results(body_tokens(3)), (0, 1));
+    assert_eq!(jwt_results(body_tokens(4)), (0, 1));
+    // Own budgets: three clean Set-Cookie tokens and a body full of clean
+    // ones never starve the sensitive Authorization token.
+    let mut c = html("<p>ok</p>");
+    for i in 0..3 {
+        c.response.push((
+            "Set-Cookie",
+            format!("c{i}={}; Path=/; Secure", clean_tok(i)),
+        ));
+    }
+    c.request.push(("Authorization", format!("Bearer {sens}")));
+    assert_eq!(jwt_results(c), (1, 0));
+    // A fourth Set-Cookie token is said.
+    let mut c = html("<p>ok</p>");
+    for i in 0..4 {
+        c.response.push((
+            "Set-Cookie",
+            format!("c{i}={}; Path=/; Secure", clean_tok(i)),
+        ));
+    }
+    assert_eq!(jwt_results(c), (0, 1));
+}
+
+#[test]
 fn ordinary_claims_and_flags_are_not_sensitive() {
     // A boolean, an empty value, and names that merely sound alike.
     let tok = hs256(&format!(
@@ -593,7 +1131,15 @@ fn malformed_and_oversized_tokens_are_ignored_without_a_panic() {
     }
     // A body of nothing but candidates: bounded work, no failure.
     let mut c = json_page(&format!(r#"{{"k": "{}"}}"#, "eyJ".repeat(100_000)));
-    silent(&judge(c.clone()));
+    // ... is said to be unexamined (coverage), and nothing else.
+    let only_coverage = |c: Case| {
+        let reports = judge(c.clone());
+        assert!(ids(&reports).is_empty(), "{reports:?}");
+        assert_ne!(coverage_of(c).len(), 0);
+    };
+    only_coverage(c.clone());
+    // One 200 KB run is ONE candidate, read whole and too long for a token:
+    // nothing is left unexamined.
     c.body = format!("\"token\": \"{}\"", "eyJ.".repeat(50_000));
     silent(&judge(c));
     // Binary junk in a field name.
@@ -619,7 +1165,26 @@ fn a_page_of_tokens_is_reported_for_at_most_three() {
         .collect();
     let body = format!("{{{}, \"end\": 1}}", fields.join(","));
     let reports = judge(json_page(&body));
-    assert_eq!(ids(&reports), ["jwt.alg-none"; 3]);
+    // Three reported; the rest are said to be unexamined (coverage), once.
+    let alg_none = ids(&reports)
+        .iter()
+        .filter(|i| **i == "jwt.alg-none")
+        .count();
+    assert_eq!(alg_none, 3, "{reports:?}");
+    assert_eq!(
+        ids(&reports)
+            .iter()
+            .filter(|i| **i == "jwt.sensitive-claims")
+            .count(),
+        0,
+        "{reports:?}"
+    );
+    let cov = coverage_of(json_page(&body));
+    assert!(
+        cov.iter().any(|(id, w)| id == "jwt.sensitive-claims"
+            && w.contains(&"body-token-cap".to_owned())),
+        "{cov:?}"
+    );
 }
 
 // ---- CSRF ---------------------------------------------------------------
@@ -629,6 +1194,51 @@ const FORM: &str = "<form method=\"post\" action=\"/transfer?next=TESTMARKER-que
 fn with_cookie(mut c: Case, line: &str) -> Case {
     c.response.push(("Set-Cookie", line.to_owned()));
     c
+}
+
+#[test]
+fn a_page_level_token_anywhere_within_the_html_bound_is_a_defense() {
+    let cookie = format!("sid={COOKIE}; Path=/; Secure; HttpOnly");
+    let page = |before: usize, token: bool| {
+        let metas = "<meta name=\"viewport\" content=\"x\">".repeat(before);
+        let tok = if token {
+            "<meta name=\"csrf-token\" content=\"t\">"
+        } else {
+            ""
+        };
+        with_cookie(html(&format!("{metas}{tok}{FORM}")), &cookie)
+    };
+    let csrf = |c: Case| {
+        judge(c)
+            .into_iter()
+            .filter(|(id, _)| id.starts_with("csrf."))
+            .count()
+    };
+    for before in [49, 50, 51, 200] {
+        assert_eq!(csrf(page(before, true)), 0, "token after {before} metas");
+    }
+    // No token at all still reports.
+    assert_eq!(csrf(page(200, false)), 1);
+}
+
+#[test]
+fn a_page_of_more_metas_than_the_html_bound_is_coverage_never_a_finding() {
+    let cookie = format!("sid={COOKIE}; Path=/; Secure; HttpOnly");
+    let metas = "<meta name=\"a\">".repeat(10_001);
+    let c = with_cookie(
+        html(&format!("{metas}<meta name=\"csrf-token\">{FORM}")),
+        &cookie,
+    );
+    let found = judge(c.clone())
+        .into_iter()
+        .filter(|(id, _)| id.starts_with("csrf."))
+        .count();
+    assert_eq!(found, 0);
+    let cov: Vec<_> = coverage_of(c)
+        .into_iter()
+        .filter(|(id, _)| id.starts_with("csrf."))
+        .collect();
+    assert_eq!(cov.len(), 1, "{cov:?}");
 }
 
 #[test]
@@ -703,16 +1313,1211 @@ fn forms_that_are_not_state_changing_here_are_not_reported() {
 }
 
 #[test]
+fn a_get_form_that_changes_a_password_is_a_hint_and_other_get_forms_are_not() {
+    // DVWA's CSRF page (bn-g3fx, G12): a GET form with two password fields.
+    let cookie = "PHPSESSID=abc; Path=/";
+    let dvwa = "<form action=\"#\" method=\"GET\">New password:<br><input type=\"password\" name=\"password_new\"><br>Confirm new password:<br><input type=\"password\" name=\"password_conf\"><br><input type=\"submit\" value=\"Change\" name=\"Change\"></form>";
+    let reports = judge(with_cookie(html(dvwa), cookie));
+    assert_eq!(ids(&reports), ["csrf.form-no-token"]);
+    let r = report(&reports, "csrf.form-no-token");
+    assert_eq!(r["detail"]["get_forms"], 1);
+    assert!(
+        r["detail"]["problem"]
+            .as_str()
+            .is_some_and(|p| p.contains("GET form")),
+        "{r}"
+    );
+    // The same form with a token, or with a SameSite cover, is quiet.
+    let token = dvwa.replace(
+        "</form>",
+        "<input type=\"hidden\" name=\"user_token\" value=\"x\"></form>",
+    );
+    silent(&judge(with_cookie(html(&token), cookie)));
+    // Strict covers a GET form; Lax does not (it rides on a cross-site GET).
+    silent(&judge(with_cookie(
+        html(dvwa),
+        "PHPSESSID=abc; SameSite=Strict",
+    )));
+    assert_eq!(
+        ids(&judge(with_cookie(
+            html(dvwa),
+            "PHPSESSID=abc; SameSite=Lax"
+        ))),
+        ["csrf.form-no-token"]
+    );
+    // One covered cookie does not mask an uncovered session cookie.
+    let mut mixed = html(dvwa);
+    mixed
+        .response
+        .push(("Set-Cookie", "PHPSESSID=abc; SameSite=Strict".to_owned()));
+    mixed
+        .response
+        .push(("Set-Cookie", "auth_token=zzz; SameSite=Lax".to_owned()));
+    assert_eq!(ids(&judge(mixed)), ["csrf.form-no-token"]);
+    // The same for a POST form: Lax covers, but not beside an uncovered one.
+    let mut mixed_post = html(FORM);
+    mixed_post
+        .response
+        .push(("Set-Cookie", "sid=abc; SameSite=Lax".to_owned()));
+    mixed_post
+        .response
+        .push(("Set-Cookie", "auth_token=zzz; SameSite=None".to_owned()));
+    assert_eq!(ids(&judge(mixed_post)), ["csrf.form-no-token"]);
+    // A GET login form (one password), a search and a plain filter are not.
+    for form in [
+        "<form method=\"get\" action=\"/login\"><input name=\"u\"><input type=\"password\" name=\"p\"></form>",
+        "<form method=\"get\" action=\"/find\"><input name=\"name\"></form>",
+        "<form action=\"/s\"><input name=\"a\"><input name=\"b\"></form>",
+    ] {
+        silent(&judge(with_cookie(html(form), cookie)));
+    }
+}
+
+#[test]
+fn samesite_cover_is_judged_per_cookie_identity_and_never_by_name_alone() {
+    let dvwa = "<form action=\"#\" method=\"GET\"><input type=\"password\" name=\"password_new\"><input type=\"password\" name=\"password_conf\"></form>";
+    let set = |c: &mut Case, line: &str| c.response.push(("Set-Cookie", line.to_owned()));
+    let reports = |c: Case| ids(&judge(c)) == ["csrf.form-no-token"];
+    // Cover that cannot be shown from what was seen is coverage, never a
+    // finding (bn-g3fx): only a cookie provably in use and uncovered reports.
+    let unproven = |c: Case| ids(&judge_b(c)) == UNPROVEN;
+    // A Strict cookie of another path does not cover the real one (None, Path=/).
+    let mut c = html(dvwa);
+    set(&mut c, "sid=abc; Path=/; SameSite=None");
+    set(&mut c, "sid=decoy; Path=/assets; SameSite=Strict");
+    assert!(reports(c));
+    // A decoy path cannot cover a real cookie the request sends.
+    let mut c = html(FORM);
+    set(&mut c, "sid=decoy; Path=/assets; SameSite=Strict");
+    c.request.push(("Cookie", "sid=real".to_owned()));
+    // Seen only through this response, so the sent cookie is unknown.
+    assert!(unproven(c));
+    // A host-only line and `Domain=<the host>` are one stored cookie (RFC
+    // 6265 5.3 step 11): the later line replaces the earlier, so the Strict
+    // one left covers and the None one left reports (bn-g3fx).
+    let mut c = html(dvwa);
+    set(&mut c, "sid=a; Path=/; SameSite=None");
+    set(
+        &mut c,
+        "sid=b; Path=/; Domain=shop.example.com; SameSite=Strict",
+    );
+    silent(&judge(c));
+    let mut c = html(dvwa);
+    set(
+        &mut c,
+        "sid=b; Path=/; Domain=shop.example.com; SameSite=Strict",
+    );
+    set(&mut c, "sid=a; Path=/; SameSite=None");
+    assert!(reports(c));
+    // A deletion beside a sent cookie of that name covers nothing.
+    let mut c = html(FORM);
+    set(&mut c, "sid=; Max-Age=0; Path=/; SameSite=Strict");
+    c.request.push(("Cookie", "sid=real".to_owned()));
+    assert!(unproven(c));
+    // A cookie for a domain the host is not under is rejected by the browser.
+    let mut c = html(FORM);
+    set(&mut c, "sid=abc; Domain=evil.example; SameSite=Strict");
+    assert!(unproven(c));
+    // A fresh exact replacement is the cookie the form submits: the request's
+    // old value is not compared against it. Without cover it still reports.
+    let mut c = html(FORM);
+    set(&mut c, "sid=new; Path=/; SameSite=Strict");
+    c.request.push(("Cookie", "sid=old".to_owned()));
+    silent(&judge(c));
+    let mut c = html(FORM);
+    set(&mut c, "sid=new; Path=/; SameSite=None");
+    c.request.push(("Cookie", "sid=old".to_owned()));
+    assert!(reports(c));
+    // One Strict identity still covers a GET form, and one Lax a POST form.
+    let mut c = html(dvwa);
+    set(&mut c, "sid=abc; Path=/; SameSite=Strict");
+    silent(&judge(c));
+    let mut c = html(FORM);
+    set(&mut c, "sid=abc; Path=/; SameSite=Lax");
+    silent(&judge(c));
+}
+
+#[test]
+fn a_secure_cookie_from_an_http_response_is_never_a_cover() {
+    // A browser ignores a Secure cookie received over plain http (RFC 6265bis
+    // 5.7), so beside an https form it must not hide a vulnerable form: the
+    // sent cookie stays one this check never saw set, which is coverage.
+    let forms = [
+        "<form method=\"post\" action=\"https://shop.example.com/transfer\"><input name=\"to\"><input name=\"amount\"></form>",
+        "<form method=\"post\" action=\"//shop.example.com/transfer\"><input name=\"to\"><input name=\"amount\"></form>",
+        FORM,
+    ];
+    for form in forms {
+        for set in [
+            "sid=decoy; Secure; Path=/; SameSite=Strict",
+            "__Host-sid=decoy; Secure; Path=/; SameSite=Strict",
+            "__Secure-sid=decoy; Secure; Path=/; SameSite=Strict",
+        ] {
+            let name = set.split('=').next().unwrap_or("sid");
+            let mut c = html(form);
+            c.http = true;
+            c.response.push(("Set-Cookie", set.to_owned()));
+            c.request.push(("Cookie", format!("{name}=real")));
+            assert_eq!(ids(&judge_b(c)), UNPROVEN, "{form} {set}");
+        }
+    }
+    // The same cookie over https still covers an https form.
+    let mut c = html(forms[0]);
+    c.response.push((
+        "Set-Cookie",
+        "sid=real; Secure; Path=/; SameSite=Strict".to_owned(),
+    ));
+    c.request.push(("Cookie", "sid=real".to_owned()));
+    assert_eq!(judge(c).len(), 0);
+}
+
+/// A form page that sets each of `cookies` and sends `sent`.
+fn form_with(cookies: &[String], sent: Option<&str>) -> Case {
+    let mut c = html(FORM);
+    for line in cookies {
+        c.response.push(("Set-Cookie", line.clone()));
+    }
+    if let Some(sent) = sent {
+        c.request.push(("Cookie", sent.to_owned()));
+    }
+    c
+}
+
+/// `n` covered decoys with distinct session-like names.
+fn decoys(n: usize) -> Vec<String> {
+    (1..=n)
+        .map(|i| format!("sid{i}=v{i}; Path=/; SameSite=Strict"))
+        .collect()
+}
+
+const COVERED: &str = "sid=real; Path=/; SameSite=Strict";
+const UNCOVERED: &str = "sid=real; Path=/; SameSite=None";
+const REPORTS: &[&str] = &["csrf.form-no-token"];
+
+#[test]
+fn more_set_cookie_fields_than_are_read_give_no_cover() {
+    // 32 covered decoys (four names, each under eight paths that do not
+    // reach the form), then the real, unprotected cookie as the 33rd: the
+    // reader stops there, and nothing may be said about the one it dropped.
+    let mut over: Vec<String> = (0..32)
+        .map(|i| format!("sid{}=v{i}; Path=/p{i}; SameSite=Strict", 1 + i % 4))
+        .collect();
+    over.push(UNCOVERED.to_owned());
+    let out = judge_seq_b(&[form_with(&over, Some("sid=real"))]);
+    assert_eq!(ids(&out[0]), BOUND);
+    // Within the caps, a decoy sent as set stays covered.
+    let out = judge_seq_b(&[form_with(&decoys(16), Some("sid1=v1"))]);
+    assert!(out[0].is_empty(), "{:?}", ids(&out[0]));
+    // A hostile number of non-session fields is bounded too.
+    let mut many: Vec<String> = (0..200).map(|i| format!("theme{i}=x")).collect();
+    many.push(COVERED.to_owned());
+    let out = judge_seq_b(&[form_with(&many, Some("sid=real"))]);
+    // (More than 128 fields also gets the jwt check's own discovery result.)
+    let csrf: Vec<&str> = ids(&out[0])
+        .into_iter()
+        .filter(|i| i.starts_with("csrf."))
+        .collect();
+    assert_eq!(csrf, BOUND);
+}
+
+#[test]
+fn an_overflowing_response_forgets_what_the_host_remembered() {
+    let mut over = decoys(32);
+    over.push(UNCOVERED.to_owned());
+    let out = judge_seq_b(&[
+        form_with(&[COVERED.to_owned()], None),
+        form_with(&over, Some("sid=real")),
+        // A later form with the old cookie: the covered identity is gone.
+        form_with(&[], Some("sid=real")),
+    ]);
+    assert_eq!(ids(&out[1]), BOUND);
+    // Later the cookie is simply one this check never saw set: cover cannot
+    // be shown, and nothing shows it uncovered either. Coverage.
+    assert_eq!(ids(&out[2]), UNPROVEN);
+}
+
+#[test]
+fn too_many_cookie_names_stop_the_host_being_covered() {
+    let names: Vec<String> = (1..=16)
+        .map(|i| format!("tok{i}=v; Path=/; SameSite=Strict"))
+        .collect();
+    let store = Arc::new(MemStore::default());
+    let out = judge_seq_in_b(
+        &[
+            // A covered identity is remembered.
+            form_with(&[COVERED.to_owned()], Some("sid=real")),
+            // Sixteen more names: past the cap.
+            form_with(&names, None),
+            // The covered identity becomes uncovered: this response sets it,
+            // so it is in the jar whatever the host's state.
+            form_with(&[UNCOVERED.to_owned()], Some("sid=real")),
+            // Later, with no Set-Cookie at all.
+            form_with(&[], Some("sid=real")),
+        ],
+        &store,
+    );
+    assert!(out[0].is_empty(), "{:?}", ids(&out[0]));
+    assert_eq!(ids(&out[2]), REPORTS);
+    assert_eq!(ids(&out[3]), BOUND);
+    // The value stays small: it is a marker, not the names.
+    let size: usize = store
+        .map
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .map(|v| v.to_string().len())
+        .sum();
+    assert!(size < 200, "{size}");
+}
+
+#[test]
+fn a_failed_state_write_is_no_cover_and_never_leaves_the_old_cover() {
+    // One write succeeds (the covered identity), the next fails (it becomes
+    // uncovered): the old cover must not survive, now or on a later form.
+    let store = Arc::new(MemStore::default());
+    store.sets_left.store(1, Ordering::SeqCst);
+    let out = judge_seq_in_b(
+        &[
+            form_with(&[COVERED.to_owned()], Some("sid=real")),
+            form_with(&[UNCOVERED.to_owned()], Some("sid=real")),
+            form_with(&[], Some("sid=real")),
+        ],
+        &store,
+    );
+    assert!(out[0].is_empty(), "{:?}", ids(&out[0]));
+    // The failing response itself sets the uncovered cookie: a finding.
+    assert_eq!(ids(&out[1]), REPORTS);
+    // Later the host's state is unknown: coverage, and never the old cover.
+    assert_eq!(ids(&out[2]), UNPROVEN);
+}
+
+/// `n` identities of the name `sid`: the first covers the form (Path=/), the
+/// others sit at paths that never reach it.
+fn same_name_identities(n: usize) -> Vec<String> {
+    let mut out = vec![COVERED.to_owned()];
+    out.extend((1..n).map(|i| format!("sid=v{i}; Path=/p{i}; SameSite=Strict")));
+    out
+}
+
+/// A second identity of `sid` that applies to the `/transfer` form beside the
+/// `Path=/` one: another path. (`Domain=<the host>` is not one: a browser
+/// stores it as the host-only cookie of that path, so it replaces it.)
+const SCOPED_NONE: &str = "sid=new; Path=/transfer; SameSite=None";
+
+#[test]
+fn an_identity_that_cannot_be_tracked_gives_no_cover() {
+    // 32 identities are tracked and the covered one still covers (the
+    // boundary), the 33rd (an uncovered identity of another path that the browser
+    // would send beside the old one) overflows the host.
+    let out = judge_seq_b(&[
+        form_with(&same_name_identities(32), None),
+        form_with(&[], Some("sid=real")),
+    ]);
+    assert!(out[0].is_empty() && out[1].is_empty(), "{out:?}");
+    let out = judge_seq_b(&[
+        form_with(&same_name_identities(32), None),
+        form_with(&[SCOPED_NONE.to_owned()], Some("sid=real")),
+        // Later, with no Set-Cookie: the host stays off.
+        form_with(&[], Some("sid=real")),
+    ]);
+    // The response that overflows the host sets the uncovered identity
+    // itself: in the jar whatever the host's state, so a finding.
+    assert_eq!(ids(&out[1]), REPORTS);
+    assert_eq!(ids(&out[2]), BOUND);
+    // 31 identities leave room for it: a tracked uncovered identity of the
+    // same name and path scope reports too (two apply).
+    let out = judge_seq_b(&[
+        form_with(&same_name_identities(31), None),
+        form_with(&[SCOPED_NONE.to_owned()], Some("sid=real")),
+    ]);
+    assert_eq!(ids(&out[1]), REPORTS);
+}
+
+#[test]
+fn a_live_cookie_that_cannot_be_tracked_never_hides_behind_the_known_one() {
+    // Its Expires does not parse, so it is not tracked, yet a browser may keep
+    // it and send it beside the covered one: no cover, but not shown in use
+    // either, so coverage.
+    let out = judge_seq_b(&[
+        form_with(&[COVERED.to_owned()], None),
+        form_with(
+            &["sid=new; Path=/; Expires=sometime; SameSite=None".to_owned()],
+            Some("sid=real"),
+        ),
+    ]);
+    assert_eq!(ids(&out[1]), UNPROVEN);
+}
+
+#[test]
+fn a_sent_session_cookie_never_seen_set_is_not_covered_by_the_others() {
+    // Its SameSite mode is unknown: never covered, never a finding (bn-g3fx),
+    // so coverage.
+    let out = judge_seq_b(&[
+        form_with(&[COVERED.to_owned()], None),
+        form_with(&[], Some("sid=real; auth=zzz")),
+    ]);
+    assert_eq!(ids(&out[1]), UNPROVEN);
+    // Alone, a session cookie the check never saw set is not left unjudged
+    // (it may have been set through another port, or before this check ran).
+    let out = judge_seq_b(&[form_with(&[], Some("auth=zzz"))]);
+    assert_eq!(ids(&out[0]), UNPROVEN);
+}
+
+/// `c` as flow number `n`.
+fn flow_no(mut c: Case, n: u64) -> Case {
+    c.flow = n;
+    c
+}
+
+#[test]
+fn an_older_flow_replayed_never_restores_cover_a_newer_one_removed() {
+    // live newer None, replayed older Strict, then a live tokenless POST.
+    let out = judge_seq_in(
+        &[
+            flow_no(form_with(&[UNCOVERED.to_owned()], None), 5),
+            flow_no(form_with(&[COVERED.to_owned()], None), 2),
+            flow_no(form_with(&[], Some("sid=real")), 6),
+        ],
+        &Arc::new(MemStore::default()),
+    );
+    assert_eq!(ids(&out[2]), REPORTS);
+    // The rejected write is counted as coverage on the replayed flow.
+    let raw = judge_seq_raw(
+        &[
+            flow_no(form_with(&[UNCOVERED.to_owned()], None), 5),
+            flow_no(form_with(&[COVERED.to_owned()], None), 2),
+        ],
+        &Arc::new(MemStore::default()),
+    );
+    let stale = raw[1].iter().any(|(_, r)| {
+        r.get("coverage")
+            .and_then(Json::as_array)
+            .is_some_and(|w| w.iter().any(|x| x == "stale-cookie-state"))
+    });
+    assert!(stale, "{:?}", raw[1]);
+}
+
+#[test]
+fn an_old_deletion_replayed_after_a_newer_set_does_not_delete() {
+    let gone = "sid=real; Path=/; Max-Age=0";
+    let out = judge_seq_in(
+        &[
+            flow_no(form_with(&[COVERED.to_owned()], None), 5),
+            flow_no(form_with(&[gone.to_owned()], None), 2),
+            flow_no(form_with(&[], Some("sid=real")), 6),
+        ],
+        &Arc::new(MemStore::default()),
+    );
+    assert_eq!(ids(&out[2]), Vec::<&str>::new());
+}
+
+#[test]
+fn a_newer_policy_for_the_same_value_replaces_the_older_one() {
+    let out = judge_seq_in(
+        &[
+            flow_no(form_with(&[COVERED.to_owned()], None), 3),
+            flow_no(form_with(&[UNCOVERED.to_owned()], None), 4),
+            flow_no(form_with(&[], Some("sid=real")), 5),
+        ],
+        &Arc::new(MemStore::default()),
+    );
+    assert_eq!(ids(&out[2]), REPORTS);
+}
+
+#[test]
+fn the_order_holds_across_a_restart_with_the_persisted_store() {
+    let store = Arc::new(MemStore::default());
+    judge_seq_in(
+        &[flow_no(form_with(&[UNCOVERED.to_owned()], None), 5)],
+        &store,
+    );
+    let out = judge_seq_in(
+        &[
+            flow_no(form_with(&[COVERED.to_owned()], None), 2),
+            flow_no(form_with(&[], Some("sid=real")), 6),
+        ],
+        &store,
+    );
+    assert_eq!(ids(&out[1]), REPORTS);
+}
+
+#[test]
+fn a_replayed_flow_below_the_high_water_mark_changes_nothing_even_for_an_unseen_identity() {
+    // A live newer flow on an unrelated identity (hw 100), a replayed flow 2
+    // that sets an unseen sid=real Strict, then live flow 101: tokenless POST.
+    let out = judge_seq_in_b(
+        &[
+            flow_no(
+                form_with(&["sess2=1; Path=/; SameSite=None".to_owned()], None),
+                100,
+            ),
+            flow_no(form_with(&[COVERED.to_owned()], None), 2),
+            flow_no(form_with(&[], Some("sid=real")), 101),
+        ],
+        &Arc::new(MemStore::default()),
+    );
+    // The replay restored nothing, so the sent cookie stays unseen: coverage.
+    assert_eq!(ids(&out[2]), UNPROVEN);
+}
+
+#[test]
+fn expiry_then_an_intermediate_replay_does_not_restore_cover() {
+    let at = |mut c: Case, when: &'static str| {
+        c.at = when;
+        c
+    };
+    let out = judge_seq_in_b(
+        &[
+            flow_no(
+                form_with(
+                    &["sid=real; Path=/; SameSite=Strict; Max-Age=60".to_owned()],
+                    None,
+                ),
+                10,
+            ),
+            // The expiry (a later time) prunes sid and advances hw to 50.
+            at(
+                flow_no(
+                    form_with(&["x=1; Path=/; SameSite=None".to_owned()], None),
+                    50,
+                ),
+                "2026-11-19T10:05:00Z",
+            ),
+            // An intermediate replay (flow 20) sets it again: rejected.
+            flow_no(form_with(&[COVERED.to_owned()], None), 20),
+            at(
+                flow_no(form_with(&[], Some("sid=real")), 60),
+                "2026-11-19T10:06:00Z",
+            ),
+        ],
+        &Arc::new(MemStore::default()),
+    );
+    // Expired and not restored: the sent cookie is not covered (coverage).
+    assert_eq!(ids(&out[3]), UNPROVEN);
+}
+
+#[test]
+fn an_overflow_clear_then_a_replay_does_not_restore_cover() {
+    let mut over: Vec<String> = (0..33)
+        .map(|i| format!("pad{i}=v; Path=/p{i}; SameSite=Strict"))
+        .collect();
+    over.push(UNCOVERED.to_owned());
+    let out = judge_seq_in(
+        &[
+            flow_no(form_with(&[COVERED.to_owned()], None), 5),
+            flow_no(form_with(&over, None), 30),
+            flow_no(form_with(&[COVERED.to_owned()], None), 10),
+            flow_no(form_with(&[], Some("sid=real")), 40),
+        ],
+        &Arc::new(MemStore::default()),
+    );
+    assert_eq!(ids(&out[3]), REPORTS);
+}
+
+#[test]
+fn the_high_water_mark_survives_a_restart() {
+    let store = Arc::new(MemStore::default());
+    judge_seq_in(
+        &[flow_no(
+            form_with(&["sess2=1; Path=/; SameSite=None".to_owned()], None),
+            100,
+        )],
+        &store,
+    );
+    let out = judge_seq_in_b(
+        &[
+            flow_no(form_with(&[COVERED.to_owned()], None), 2),
+            flow_no(form_with(&[], Some("sid=real")), 101),
+        ],
+        &store,
+    );
+    assert_eq!(ids(&out[1]), UNPROVEN);
+}
+
+#[test]
+fn a_replayed_form_below_the_high_water_mark_is_coverage_never_a_finding_or_a_pass() {
+    let raw = judge_seq_raw(
+        &[
+            flow_no(
+                form_with(&["sess2=1; Path=/; SameSite=None".to_owned()], None),
+                100,
+            ),
+            flow_no(form_with(&[], Some("sid=real")), 2),
+        ],
+        &Arc::new(MemStore::default()),
+    );
+    let mine: Vec<_> = raw[1].iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(mine, ["csrf.form-no-token"]);
+    let coverage = &raw[1][0].1["coverage"];
+    assert!(
+        coverage
+            .as_array()
+            .is_some_and(|w| w.iter().any(|x| x == "stale-cookie-state")),
+        "{:?}",
+        raw[1]
+    );
+    assert!(raw[1][0].1.get("detail").is_none(), "{:?}", raw[1]);
+}
+
+#[test]
+fn responses_that_crossed_in_flight_never_apply_in_id_order() {
+    // Flow 5 (arrived last) set None; flow 6 (higher id, arrived earlier)
+    // set Strict. The browser's cookie is None: the form is open. The crossed
+    // flow is rejected as unordered, not applied after flow 5.
+    let at = |mut c: Case, when: &'static str| {
+        c.at = when;
+        c
+    };
+    let out = judge_seq_in(
+        &[
+            at(
+                flow_no(form_with(&[UNCOVERED.to_owned()], None), 5),
+                "2026-11-19T10:00:01.500Z",
+            ),
+            at(
+                flow_no(form_with(&[COVERED.to_owned()], None), 6),
+                "2026-11-19T10:00:01.100Z",
+            ),
+            at(
+                flow_no(form_with(&[], Some("sid=real")), 7),
+                "2026-11-19T10:00:02.000Z",
+            ),
+        ],
+        &Arc::new(MemStore::default()),
+    );
+    assert_eq!(ids(&out[2]), REPORTS);
+}
+
+/// `c` whose response started at `start` and whose head completed at `done`
+/// (`""`: no completion time).
+fn timed(mut c: Case, start: &'static str, done: &'static str) -> Case {
+    c.at = start;
+    c.done = Some(done);
+    c
+}
+
+#[test]
+fn cookies_are_ordered_by_when_the_response_head_completed_never_its_first_byte() {
+    // bn-g3fx round review: flow 5 started first but its head completed last
+    // (None); flow 6 started later, completed first (Strict). A browser
+    // applied Strict, then None: the live cookie is None, the form is open.
+    // Ordered by first byte, Strict would be kept and the finding lost.
+    let out = judge_seq_in(
+        &[
+            timed(
+                flow_no(form_with(&[UNCOVERED.to_owned()], None), 5),
+                "2026-11-19T10:00:01.000Z",
+                "2026-11-19T10:00:01.900Z",
+            ),
+            timed(
+                flow_no(form_with(&[COVERED.to_owned()], None), 6),
+                "2026-11-19T10:00:01.200Z",
+                "2026-11-19T10:00:01.300Z",
+            ),
+            timed(
+                flow_no(form_with(&[], Some("sid=real")), 7),
+                "2026-11-19T10:00:02.000Z",
+                "2026-11-19T10:00:02.100Z",
+            ),
+        ],
+        &Arc::new(MemStore::default()),
+    );
+    assert_eq!(ids(&out[2]), REPORTS);
+}
+
+#[test]
+fn a_cookie_life_starts_when_the_response_head_completed() {
+    // A slow head: it started at 10:00:00 and completed at 10:00:10 with
+    // Max-Age=5, so the browser keeps the cookie until 10:00:15. A form at
+    // 10:00:12 sending it is open (None). Counted from the first byte the
+    // cookie would be gone at 10:00:05 and the finding lost.
+    let out = judge_seq_in(
+        &[
+            timed(
+                flow_no(
+                    form_with(
+                        &["sid=real; Path=/; SameSite=None; Max-Age=5".to_owned()],
+                        None,
+                    ),
+                    5,
+                ),
+                "2026-11-19T10:00:00Z",
+                "2026-11-19T10:00:10Z",
+            ),
+            timed(
+                flow_no(form_with(&[], Some("sid=real")), 6),
+                "2026-11-19T10:00:11.900Z",
+                "2026-11-19T10:00:12Z",
+            ),
+        ],
+        &Arc::new(MemStore::default()),
+    );
+    assert_eq!(ids(&out[1]), REPORTS);
+}
+
+#[test]
+fn head_completion_stamps_compare_as_instants_whatever_their_offset() {
+    // Flow 5 (None) completed at 11:00:01+02:00 = 09:00:01Z; flow 6
+    // (Strict) at 10:00:00Z, an hour later: Strict was applied last, so the
+    // form is covered. Read without the offset, flow 5 would look later and
+    // flow 6 unordered, keeping None (a false finding); the other way round
+    // a stale Strict would hide a live None.
+    let out = judge_seq_in(
+        &[
+            timed(
+                flow_no(form_with(&[UNCOVERED.to_owned()], None), 5),
+                "2026-11-19T11:00:00+02:00",
+                "2026-11-19T11:00:01+02:00",
+            ),
+            timed(
+                flow_no(form_with(&[COVERED.to_owned()], None), 6),
+                "2026-11-19T09:59:59Z",
+                "2026-11-19T10:00:00Z",
+            ),
+            // After both, however the stamps are read, so the form itself is
+            // in order either way.
+            timed(
+                flow_no(form_with(&[], Some("sid=real")), 7),
+                "2026-11-19T11:59:59Z",
+                "2026-11-19T12:00:00Z",
+            ),
+        ],
+        &Arc::new(MemStore::default()),
+    );
+    assert!(out[2].is_empty(), "{:?}", ids(&out[2]));
+}
+
+#[test]
+fn an_equal_or_missing_head_completion_time_is_unordered() {
+    // Two heads completed at the same instant: which cookie a browser
+    // applied last is unknowable, so the later id never overrides (None
+    // stays, and the form reports). A head with no completion time cannot be
+    // placed at all: the same.
+    for second in ["2026-11-19T10:00:01.500Z", ""] {
+        let out = judge_seq_in(
+            &[
+                timed(
+                    flow_no(form_with(&[UNCOVERED.to_owned()], None), 5),
+                    "2026-11-19T10:00:01.000Z",
+                    "2026-11-19T10:00:01.500Z",
+                ),
+                timed(
+                    flow_no(form_with(&[COVERED.to_owned()], None), 6),
+                    "2026-11-19T10:00:01.100Z",
+                    second,
+                ),
+                timed(
+                    flow_no(form_with(&[], Some("sid=real")), 7),
+                    "2026-11-19T10:00:02.000Z",
+                    "2026-11-19T10:00:02.100Z",
+                ),
+            ],
+            &Arc::new(MemStore::default()),
+        );
+        assert_eq!(ids(&out[2]), REPORTS, "second head {second:?}");
+    }
+}
+
+#[test]
+fn an_uncovered_cookie_read_before_the_set_cookie_cap_is_never_a_finding() {
+    // An uncovered sid in the part that was read, then a covering
+    // replacement (or a deletion) past the cap: a browser's final cookie is
+    // covered or gone. The read prefix proves nothing: a bound, coverage.
+    for last in [COVERED, "sid=; Max-Age=0; Path=/"] {
+        let mut lines = vec![UNCOVERED.to_owned()];
+        lines.extend((1..=31).map(|i| format!("sid{i}=v{i}; Path=/p{i}; SameSite=Strict")));
+        lines.push(last.to_owned());
+        let out = judge_seq_b(&[form_with(&lines, Some("sid=real"))]);
+        assert_eq!(ids(&out[0]), BOUND, "{last}");
+    }
+}
+
+#[test]
+fn a_tokenless_form_on_a_site_with_no_session_cookie_is_not_judged() {
+    // No cookie sent, set or remembered: nothing rides along with a forged
+    // request. The form posts to a child path, which is no cover question.
+    let out = judge_seq_raw(
+        &[page_posting_to("/index", "/search/run", &[], None)],
+        &Arc::new(MemStore::default()),
+    );
+    assert_eq!(out[0].len(), 0, "{:?}", out[0]);
+}
+
+#[test]
+fn a_damaged_state_is_unknown_not_empty() {
+    let store = Arc::new(MemStore::default());
+    let key = "passive-csrf/csrf-samesite-v13:951623a26f8b3388802aa74907be0916ccafb0be58696a01d4c8d7b9876ea44e".to_owned();
+    store
+        .map
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, serde_json::json!("junk"));
+    // Unknown is not empty: the Strict cookie this response sets is never
+    // taken as the whole jar, so no pass. Nothing shows an uncovered cookie
+    // in use either, so no finding: coverage (bn-g3fx).
+    let out = judge_seq_in_b(
+        &[form_with(&[COVERED.to_owned()], Some("sid=real"))],
+        &store,
+    );
+    assert_eq!(ids(&out[0]), UNPROVEN);
+    // An uncovered cookie this response sets is a finding whatever the
+    // host's state.
+    let out = judge_seq_in_b(
+        &[form_with(&[UNCOVERED.to_owned()], Some("sid=real"))],
+        &store,
+    );
+    assert_eq!(ids(&out[0]), REPORTS);
+}
+
+/// A page at `target` with a tokenless POST form to `action`, setting
+/// `cookies` and sent `sent`.
+fn page_posting_to(target: &str, action: &str, cookies: &[&str], sent: Option<&str>) -> Case {
+    let body = format!(
+        "<form method=\"post\" action=\"{action}\"><input name=\"to\"><input name=\"amount\"></form>"
+    );
+    let mut c = html(&body);
+    c.target = target.to_owned();
+    for line in cookies {
+        c.response.push(("Set-Cookie", (*line).to_owned()));
+    }
+    if let Some(sent) = sent {
+        c.request.push(("Cookie", sent.to_owned()));
+    }
+    c
+}
+
+#[test]
+fn cover_is_considered_only_for_an_action_the_page_request_proves() {
+    let strict = "sid=real; Path=/; SameSite=Strict";
+    let covers = |target: &str, action: &str, sent: Option<&str>| {
+        judge(page_posting_to(target, action, &[strict], sent)).is_empty()
+    };
+    // Posting to itself, or to an ancestor directory of the page, with the
+    // request's cookie proven: covered.
+    assert!(covers("/pay", "/pay", Some("sid=real")));
+    assert!(covers("/pay", "", Some("sid=real")));
+    assert!(covers("/pay/confirm", "/pay", Some("sid=real")));
+    assert!(covers("/pay/confirm", "/pay/", Some("sid=real")));
+    assert!(covers("/pay/confirm", "/", Some("sid=real")));
+    assert!(covers("/pay/confirm", "../pay", Some("sid=real")));
+    assert!(covers(
+        "/pay",
+        "https://shop.example.com/pay",
+        Some("sid=real")
+    ));
+    assert!(covers(
+        "/pay",
+        "//shop.example.com/pay?x=1#f",
+        Some("sid=real")
+    ));
+    // The reviewer's repro: a decoy set on /form, the form posts to /pay, where
+    // an action-scoped cookie the page request never carried would ride along.
+    for action in [
+        "/pay",
+        "pay",
+        "/pay/confirm",
+        "/form/x",
+        "/formal",
+        "../pay",
+    ] {
+        // No pass, and no finding either: nothing shows an uncovered cookie
+        // in use (bn-g3fx). Coverage.
+        let r = judge_b(page_posting_to("/form", action, &[strict], None));
+        assert_eq!(ids(&r), UNPROVEN, "{action}");
+        // An uncovered cookie this response sets for the action's path is in
+        // use there: a finding, whatever else may ride along.
+        let none = "sid=real; Path=/; SameSite=None";
+        let r = judge(page_posting_to("/form", action, &[none], None));
+        assert_eq!(ids(&r), REPORTS, "{action}");
+    }
+    // A child path of the page is not an ancestor.
+    assert_eq!(
+        ids(&judge_b(page_posting_to(
+            "/pay",
+            "/pay/confirm",
+            &[strict],
+            Some("sid=real")
+        ))),
+        UNPROVEN
+    );
+    // Another port or scheme is another origin.
+    for action in [
+        "https://shop.example.com:8443/pay",
+        "http://shop.example.com/pay",
+    ] {
+        let r = judge_b(page_posting_to("/pay", action, &[strict], Some("sid=real")));
+        assert_eq!(ids(&r), UNPROVEN, "{action}");
+    }
+}
+
+#[test]
+fn cookie_names_are_case_sensitive_so_sid_and_upper_sid_are_two_cookies() {
+    let none = "sid=real; Secure; Path=/; SameSite=None";
+    let strict = "SID=decoy; Secure; Path=/; SameSite=Strict";
+    let run = |cookies: &[&str]| {
+        ids(&judge(page_posting_to(
+            "/transfer",
+            "/transfer",
+            cookies,
+            None,
+        )))
+        .join(",")
+    };
+    // Both orders: the uncovered `sid` is not replaced by the Strict `SID`.
+    assert_eq!(run(&[none, strict]), "csrf.form-no-token");
+    assert_eq!(run(&[strict, none]), "csrf.form-no-token");
+    // Remembered across pages too: the Strict one set earlier, the uncovered
+    // one later, a form that sends `sid=real`.
+    let out = judge_seq(&[
+        page_posting_to("/transfer", "/transfer", &[strict], None),
+        page_posting_to(
+            "/transfer",
+            "/transfer",
+            &[none],
+            Some("sid=real; SID=decoy"),
+        ),
+    ]);
+    assert_eq!(ids(&out[1]), REPORTS);
+    // The same case twice is one cookie: the later Set-Cookie replaces the
+    // earlier one, as in a browser.
+    let strict_lower = "sid=real; Secure; Path=/; SameSite=Strict";
+    assert_eq!(run(&[none, strict_lower]), "");
+    assert_eq!(run(&[strict_lower, none]), "csrf.form-no-token");
+}
+
+#[test]
+fn a_cookie_header_with_unread_pairs_never_gives_cover() {
+    // `auth` is known and Strict; the neutral pairs come first. At the cap
+    // (64 pairs) the header is read whole; one more pair is unread.
+    let strict = "auth=real; Path=/; SameSite=Strict";
+    let header = |neutral: usize| {
+        let mut pairs: Vec<String> = (0..neutral).map(|i| format!("n{i}=1")).collect();
+        pairs.push("auth=real".to_owned());
+        pairs.join("; ")
+    };
+    let run = |neutral: usize| {
+        let out = judge_seq_b(&[
+            form_with(&[strict.to_owned()], None),
+            form_with(&[], Some(&header(neutral))),
+        ]);
+        ids(&out[1]).join(",")
+    };
+    // 63 neutral + auth = 64 pairs: judged normally, covered.
+    assert_eq!(run(63), "");
+    // 64 neutral + auth = 65 pairs: the last one is unread: no cover.
+    assert_eq!(run(64), "csrf.bound");
+    assert_eq!(run(200), "csrf.bound");
+    // The reviewer's repro: a fresh Strict `sid` in the response, and an
+    // `auth` cookie never seen set that sits after 64 neutral pairs.
+    let out = judge_seq_b(&[form_with(
+        &["sid=decoy; Path=/; SameSite=Strict".to_owned()],
+        Some(&header(64)),
+    )]);
+    assert_eq!(ids(&out[0]), BOUND);
+    // The same pairs split over several Cookie fields count together.
+    let mut c = form_with(&[strict.to_owned()], None);
+    for _ in 0..3 {
+        let pairs: Vec<String> = (0..25).map(|i| format!("m{i}=1")).collect();
+        c.request.push(("Cookie", pairs.join("; ")));
+    }
+    c.request.push(("Cookie", "auth=real".to_owned()));
+    let out = judge_seq_b(&[form_with(&[strict.to_owned()], None), c]);
+    assert_eq!(ids(&out[1]), BOUND);
+    // A POST form with a Lax cookie is covered at the cap and not past it.
+    let lax = "auth=real; Path=/; SameSite=Lax";
+    let post = |neutral: usize| {
+        let out = judge_seq_b(&[
+            form_with(&[lax.to_owned()], None),
+            form_with(&[], Some(&header(neutral))),
+        ]);
+        ids(&out[1]).join(",")
+    };
+    assert_eq!(post(63), "");
+    assert_eq!(post(64), "csrf.bound");
+}
+
+#[test]
+fn two_long_hosts_with_one_prefix_never_share_a_jar() {
+    // Teapot takes hosts up to 255 bytes; both share their first 240.
+    let prefix = "a".repeat(240);
+    let host_a: &'static str = Box::leak(format!("{prefix}.example").into_boxed_str());
+    let host_b: &'static str = Box::leak(format!("{prefix}.exampl2").into_boxed_str());
+    let on = |host: &'static str, cookies: &[&str], sent: Option<&str>| {
+        let mut c = page_posting_to("/transfer", "/transfer", cookies, sent);
+        c.host = host;
+        c
+    };
+    let strict = "sid=real; Path=/; SameSite=Strict";
+    // The same host: the remembered Strict cookie covers the form.
+    let out = judge_seq(&[
+        on(host_a, &[strict], None),
+        on(host_a, &[], Some("sid=real")),
+    ]);
+    assert_eq!(out[1].len(), 0);
+    // The other host never saw that cookie set: no cover there (coverage).
+    let out = judge_seq_b(&[
+        on(host_a, &[strict], None),
+        on(host_b, &[], Some("sid=real")),
+    ]);
+    assert_eq!(ids(&out[1]), UNPROVEN);
+}
+
+#[test]
+fn the_cookie_jar_is_per_host_never_per_port() {
+    let none = "sid=real; Secure; Path=/; SameSite=None";
+    let strict = "sid=real; Secure; Path=/; SameSite=Strict";
+    let on = |port: u16, cookies: &[&str], sent: Option<&str>| {
+        let mut c = page_posting_to("/transfer", "/transfer", cookies, sent);
+        c.port = Some(port);
+        c
+    };
+    // An uncovered cookie set through :8443 is sent to the form on :443.
+    let out = judge_seq(&[on(8443, &[none], None), on(443, &[], Some("sid=real"))]);
+    assert_eq!(ids(&out[1]), REPORTS);
+    // The Strict control stays silent across ports.
+    let out = judge_seq(&[on(8443, &[strict], None), on(443, &[], Some("sid=real"))]);
+    assert_eq!(out[1].len(), 0);
+    // Replacement: a Strict identity set on :443 is replaced through :8443.
+    let out = judge_seq(&[
+        on(443, &[strict], None),
+        on(8443, &[none], None),
+        on(443, &[], Some("sid=real")),
+    ]);
+    assert_eq!(ids(&out[2]), REPORTS);
+    // Deletion: a Strict identity deleted through :8443 no longer covers.
+    let out = judge_seq_b(&[
+        on(443, &[strict], None),
+        on(8443, &["sid=; Secure; Max-Age=0; Path=/"], None),
+        on(443, &[], Some("sid=real")),
+    ]);
+    assert_eq!(ids(&out[2]), UNPROVEN);
+}
+
+#[test]
+fn forms_beyond_the_read_limit_or_the_form_cap_are_coverage_never_a_finding() {
+    let csrf_cov = |c: Case| -> Vec<Vec<String>> {
+        coverage_of(c)
+            .into_iter()
+            .filter(|(id, _)| id.starts_with("csrf."))
+            .map(|(_, w)| w)
+            .collect()
+    };
+    let csrf = |c: Case| -> Vec<(String, Json)> {
+        judge(c)
+            .into_iter()
+            .filter(|(id, _)| id.starts_with("csrf."))
+            .collect()
+    };
+    // A tokenless form after the 512 KiB cut: not seen, so not reported.
+    let filler = "<p>x</p>".repeat(70_000);
+    assert!(filler.len() > 524_288);
+    let page = html(&format!("{filler}{FORM}"));
+    assert_eq!(csrf(page.clone()).len(), 0);
+    assert!(csrf_cov(page)[0].contains(&"read-cut".to_owned()));
+    // More forms than are examined, the first ones all protected.
+    let protected = "<form method=\"post\" action=\"/transfer\"><input name=\"csrf_token\" type=\"hidden\" value=\"t\"><input name=\"a\"></form>";
+    let many = html(&format!("{}{FORM}", protected.repeat(25)));
+    assert_eq!(csrf_cov(many.clone()).len(), 1);
+    // The 21st form is past the cap: if it is reported at all it is a real
+    // observed form, and the cap is said as coverage beside it.
+    let _ = csrf(many);
+    // A form that opens just before the cut with its fields after it is
+    // judged from an empty shell: coverage says so.
+    let open = "<form method=\"post\" action=\"/transfer\">";
+    let pad = "<p>x</p>".repeat((524_288 - open.len()) / 8);
+    let spanning = format!(
+        "{pad}{}{open}<input name=\"to\"><input name=\"amount\"></form>",
+        " ".repeat(524_288 - open.len() - pad.len())
+    );
+    assert!(spanning.find("<form").unwrap_or(0) + open.len() <= 524_288);
+    assert_eq!(csrf_cov(html(&spanning)).len(), 1);
+    assert!(
+        csrf(html(&spanning)).is_empty(),
+        "a form cut open is never judged"
+    );
+    // A page past the cut with no form at all: coverage, never a finding.
+    let page = html(&"<p>x</p>".repeat(70_000));
+    assert_eq!(csrf(page.clone()).len(), 0);
+    assert_eq!(csrf_cov(page).len(), 1);
+    // A small page with only protected forms stays silent, with no coverage.
+    assert_eq!(csrf(html(protected)).len(), 0);
+    assert_eq!(csrf_cov(html(protected)).len(), 0);
+}
+
+/// A form with `neutral` plain inputs, then `tail` (more inputs).
+fn crowded_form(method: &str, neutral: usize, tail: &str) -> String {
+    let mut f = format!("<form method=\"{method}\" action=\"/transfer\">");
+    for i in 0..neutral {
+        let _ = write!(f, "<input name=\"n{i}\">");
+    }
+    f.push_str(tail);
+    f.push_str("</form>");
+    f
+}
+
+const TWO_PASSWORDS: &str =
+    "<input type=\"password\" name=\"p1\"><input type=\"password\" name=\"p2\">";
+
+fn report_text(body: &str) -> String {
+    format!(
+        "{:?}",
+        judge(with_cookie(html(body), "PHPSESSID=abc; Path=/"))
+    )
+}
+
+#[test]
+fn a_form_is_never_judged_from_a_partial_field_set() {
+    // Control: inside the cap the GET password change is a finding, whole.
+    let whole = report_text(&crowded_form("get", 198, TWO_PASSWORDS));
+    assert!(whole.contains("csrf.form-no-token"), "{whole}");
+    assert!(whole.contains("get_forms\": Number(1)"), "{whole}");
+    assert!(!whole.contains("incomplete"), "{whole}");
+    // 200 neutral fields, then two passwords: past the cap the form is never
+    // classified (not skipped as harmless) and never a finding: coverage.
+    // The same for the passwords split on both sides of the cap, and for a
+    // form the parser itself cut (1,000 fields).
+    let csrf_cov = |body: &str| -> Vec<Vec<String>> {
+        coverage_of(with_cookie(html(body), "PHPSESSID=abc; Path=/"))
+            .into_iter()
+            .filter(|(id, _)| id.starts_with("csrf."))
+            .map(|(_, w)| w)
+            .collect()
+    };
+    for (neutral, tail) in [
+        (200, TWO_PASSWORDS),
+        (
+            199,
+            "<input type=\"password\" name=\"p1\"><input type=\"password\" name=\"p2\">",
+        ),
+        (1005, TWO_PASSWORDS),
+    ] {
+        let page = crowded_form("get", neutral, tail);
+        let text = report_text(&page);
+        assert!(!text.contains("csrf."), "{neutral}: {text}");
+        assert!(!csrf_cov(&page).is_empty(), "{neutral}");
+    }
+    // A token field past the cap proves nothing: the form is neither
+    // reported nor taken as protected; the gap is coverage.
+    let late_token = "<input type=\"hidden\" name=\"csrf_token\" value=\"t\">";
+    let page = crowded_form("post", 250, late_token);
+    assert!(!report_text(&page).contains("csrf."));
+    assert_ne!(csrf_cov(&page).len(), 0);
+    // A POST form whose fields fit the cap and carry a token stays clean.
+    assert_eq!(judge(html(&crowded_form("post", 100, late_token))).len(), 0);
+}
+
+#[test]
+fn a_sent_cookie_is_matched_by_value_and_must_be_the_only_pair_of_its_name() {
+    let run = |sent: &str, set: &str| {
+        let mut c = html(FORM);
+        c.response.push(("Set-Cookie", set.to_owned()));
+        c.request.push(("Cookie", sent.to_owned()));
+        ids(&judge_b(c)).join(",")
+    };
+    let set = "sid=real; Path=/; SameSite=Strict";
+    assert_eq!(run("sid=real", set), "");
+    // The response replaces the single sent pair of that name; the name twice
+    // is not provably one cookie.
+    assert_eq!(run("sid=other", set), "");
+    for sent in ["sid=real; sid=other", "sid=other; sid=real"] {
+        assert_eq!(run(sent, set), "csrf.unproven", "{sent}");
+    }
+}
+
+#[test]
+fn only_a_provable_host_only_cookie_gives_samesite_cover() {
+    // Fail closed (bn-g3fx): a cookie that cannot be shown to be accepted and
+    // live covers nothing, so the form beside a sent `sid=real` is never a
+    // pass. The sent cookie is not shown uncovered either: coverage.
+    let form_http = "<form method=\"post\" action=\"http://shop.example.com/transfer\"><input name=\"to\"><input name=\"amount\"></form>";
+    let report_with = |body: &str, set: &str| {
+        let mut c = html(body);
+        c.response.push(("Set-Cookie", set.to_owned()));
+        c.request.push(("Cookie", "sid=real".to_owned()));
+        ids(&judge_b(c)) == UNPROVEN
+    };
+    let covers = |body: &str, set: &str| {
+        let mut c = html(body);
+        c.response.push(("Set-Cookie", set.to_owned()));
+        c.request.push(("Cookie", "sid=real".to_owned()));
+        judge(c).is_empty()
+    };
+    for decoy in [
+        // A public suffix (and any other parent domain) is not trusted.
+        "sid=decoy; Domain=com; Path=/; SameSite=Strict",
+        "sid=decoy; Domain=example.com; Path=/; SameSite=Strict",
+        // Expired one day before the flow (2026-11-19), RFC 6265 dates.
+        "sid=decoy; Expires=Wed, 18 Nov 2026 10:00:00 GMT; Path=/; SameSite=Strict",
+        "sid=decoy; Expires=Wed, 18-Nov-26 10:00:00 GMT; Path=/; SameSite=Strict",
+        // An Expires that does not parse, or two that may conflict.
+        "sid=decoy; Expires=tomorrow-ish; Path=/; SameSite=Strict",
+        "sid=decoy; Expires=Fri, 20 Nov 2026 10:00:00 GMT; Expires=Wed, 18 Nov 2026 10:00:00 GMT; SameSite=Strict",
+        // Max-Age wins over Expires and ends it.
+        "sid=decoy; Max-Age=0; Expires=Fri, 20 Nov 2026 10:00:00 GMT; SameSite=Strict",
+        // Prefix rules broken.
+        "sid=decoy; Domain=shop.example.com; SameSite=Strict; Secure; Path=/; Max-Age=10; Domain=x.com",
+    ] {
+        assert!(report_with(FORM, decoy), "{decoy}");
+    }
+    // Secure over an http form covers nothing; over https it does.
+    assert!(report_with(
+        form_http,
+        "sid=decoy; Secure; Path=/; SameSite=Strict"
+    ));
+    assert!(covers(FORM, "sid=real; Secure; Path=/; SameSite=Strict"));
+    // A __Secure- cookie without Secure and a broken __Host- cookie.
+    for decoy in [
+        "__Secure-sid=x; Path=/; SameSite=Strict",
+        "__Host-sid=x; Secure; Path=/app; SameSite=Strict",
+    ] {
+        let mut c = html(FORM);
+        c.response.push(("Set-Cookie", decoy.to_owned()));
+        c.request.push((
+            "Cookie",
+            format!("{}=real", decoy.split('=').next().unwrap_or("")),
+        ));
+        assert_eq!(ids(&judge_b(c)), UNPROVEN, "{decoy}");
+    }
+    // The provable cases still cover.
+    for ok in [
+        "sid=real; Path=/; SameSite=Strict",
+        "sid=real; Domain=shop.example.com; Path=/; SameSite=Strict",
+        "sid=real; Domain=.SHOP.example.com; Path=/; SameSite=Strict",
+        "sid=real; Max-Age=3600; Path=/; SameSite=Strict",
+        "sid=real; Expires=Fri, 20 Nov 2026 10:00:00 GMT; Path=/; SameSite=Strict",
+    ] {
+        assert!(covers(FORM, ok), "{ok}");
+    }
+}
+
+#[test]
+fn a_rejected_domain_cookie_is_never_a_cover_for_a_sent_cookie() {
+    // The decoy's Domain is another site's: the browser stores nothing, so
+    // the real sid the request sends is not covered (bn-g3fx), and not shown
+    // uncovered either: coverage. That nothing
+    // is remembered across flows is covered by the code path (the store is
+    // not available to these unit tests).
+    let mut c = html(FORM);
+    c.response.push((
+        "Set-Cookie",
+        "sid=decoy; Domain=evil.example; Path=/; SameSite=Strict".to_owned(),
+    ));
+    c.request.push(("Cookie", "sid=real".to_owned()));
+    assert_eq!(ids(&judge_b(c)), UNPROVEN);
+}
+
+#[test]
 fn without_a_cookie_session_there_is_nothing_to_forge() {
     // No Cookie sent, no cookie set.
     silent(&judge(html(FORM)));
     // A cookie that is not a session (a theme) or that is being deleted.
     silent(&judge(with_cookie(html(FORM), "theme=dark; Path=/")));
     silent(&judge(with_cookie(html(FORM), "sid=; Max-Age=0; Path=/")));
-    // A Cookie the check has never seen set is not guessed about.
+    // A session cookie the check has never seen set is never covered, and
+    // never a finding: coverage.
     let mut c = html(FORM);
     c.request.push(("Cookie", format!("sid={COOKIE}")));
-    silent(&judge(c));
+    assert_eq!(ids(&judge_b(c)), UNPROVEN);
 }
 
 #[test]
@@ -746,16 +2551,23 @@ fn only_documents_are_judged_for_forms() {
 #[test]
 fn hostile_pages_are_bounded_and_clean() {
     let cookie = "sid=1; Path=/";
-    // A thousand forms: at most five are listed, all counted up to the cap.
-    let many = FORM.repeat(1000);
-    let reports = judge(with_cookie(html(&many), cookie));
+    // Twelve forms: at most five are listed.
+    let reports = judge(with_cookie(html(&FORM.repeat(12)), cookie));
     let r = report(&reports, "csrf.form-no-token");
     assert_eq!(r["detail"]["forms"].as_array().expect("list").len(), 5);
-    assert!(r["detail"]["forms_without_token"].as_u64().expect("n") <= 20);
+    // A thousand forms pass the form cap: coverage only, never the finding.
+    let many = FORM.repeat(1000);
+    let out = judge(with_cookie(html(&many), cookie));
+    assert_eq!(
+        out.iter()
+            .filter(|(id, _)| id == "csrf.form-no-token")
+            .count(),
+        0
+    );
     // A hostile action path and unterminated markup.
     let evil = format!(
         "<form method=\"post\" action=\"/{}\u{1}\u{e9}\"><input name=\"a\">",
-        "x".repeat(5000)
+        "x".repeat(1500)
     );
     let reports = judge(with_cookie(html(&evil), cookie));
     let path = report(&reports, "csrf.form-no-token")["detail"]["forms"][0]["action_path"]
@@ -771,4 +2583,15 @@ fn hostile_pages_are_bounded_and_clean() {
     judge(with_cookie(html(&big), cookie));
     // Nested garbage.
     judge(with_cookie(html(&"<form><div>".repeat(5000)), cookie));
+}
+
+#[test]
+fn a_form_action_past_the_size_bound_is_coverage_never_a_finding() {
+    let long = "a".repeat(3000);
+    let form = format!(
+        "<form method=\"post\" action=\"/{long}\"><input name=\"to\"><input name=\"amount\"></form>"
+    );
+    let c = with_cookie(html(&form), "sid=abc; Path=/; Secure; HttpOnly");
+    let out = judge_seq_b(&[c]);
+    assert_eq!(ids(&out[0]), BOUND);
 }

@@ -26,6 +26,7 @@
 -- is there or it is not, in the response as captured.
 
 local t = require("teapot")
+local complete = require("completeness")
 
 local MAX_VALUE = 300
 -- 180 days: the usual floor for a "long enough" HSTS lifetime.
@@ -86,14 +87,24 @@ end
 
 -- Enforcing policies (one string each), from every Content-Security-Policy
 -- header; a header may hold several policies separated by commas.
+-- The second result is true when more than 16 policies were sent: the rest
+-- were not read, and a sound one may be among them.
+local MAX_POLICIES = 16
+
 local function csp_policies(resp)
-  local out = {}
+  local out, overflow = {}, false
   for _, value in ipairs(resp.headers:get_all("content-security-policy")) do
     for policy in value:gmatch("[^,]+") do
-      if policy:find("%S") and #out < 16 then out[#out + 1] = policy end
+      if policy:find("%S") then
+        if #out < MAX_POLICIES then
+          out[#out + 1] = policy
+        else
+          overflow = true
+        end
+      end
     end
   end
-  return out
+  return out, overflow
 end
 
 local function directives(policy)
@@ -163,13 +174,19 @@ t.check.passive{
   run = function(flow)
     local resp = document(flow)
     if not resp then return nil end
-    local policies = csp_policies(resp)
+    local policies, overflow = csp_policies(resp)
     if #policies == 0 then return nil end
     local first
     for _, p in ipairs(policies) do
       local reasons = weak_reasons(p)
       if #reasons == 0 then return nil end -- one sound policy is enough
       first = first or { reasons = reasons, policy = p }
+    end
+    if overflow then
+      -- A sound policy may sit among the unread ones: coverage, no finding.
+      local view = complete.view(nil)
+      view:note("policy-cap")
+      return view:finish(nil)
     end
     return report(flow, resp, "Content-Security-Policy", "weak", {
       reasons = first.reasons,
@@ -270,9 +287,15 @@ t.check.passive{
       local first = lower_trim(v:match("^[^,]*"))
       if first == "deny" or first == "sameorigin" then return nil end
     end
-    for _, p in ipairs(csp_policies(resp)) do
+    local policies, overflow = csp_policies(resp)
+    for _, p in ipairs(policies) do
       local fa = directives(p)["frame-ancestors"]
       if fa and fa:find("%S") and not fa:find("^%s*%*%s*$") then return nil end
+    end
+    if overflow then
+      local view = complete.view(nil)
+      view:note("policy-cap")
+      return view:finish(nil)
     end
     return report(flow, resp, "X-Frame-Options", "missing")
   end,
@@ -297,6 +320,9 @@ t.check.passive{
     local resp = document(flow)
     if not resp then return nil end
     if resp.headers:has("referrer-policy") or referrer_meta(resp) then return nil end
+    -- A <meta name=referrer> may sit in the part of the body the engine cut.
+    local view = complete.view(resp)
+    if not view:complete() then return view:finish(nil) end
     return report(flow, resp, "Referrer-Policy", "missing")
   end,
 }

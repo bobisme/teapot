@@ -68,7 +68,7 @@ const RULES: &[(&str, u8)] = &[
 /// The bundled scripts, loaded as the engine loads them.
 fn pack() -> Setup {
     Box::new(|lua: &Lua| {
-        check_setup(&[])(lua)?;
+        check_setup(crate::loader::bundled::LIBRARY)(lua)?;
         let files: Vec<ScriptFile> = ALL
             .iter()
             .map(|b| {
@@ -316,7 +316,7 @@ fn the_file_loads_and_registers_each_rule_once_with_a_weight() {
     host.stop();
     // The registrations as the loader reports them.
     let lua = Lua::new();
-    check_setup(&[])(&lua).expect("setup");
+    check_setup(crate::loader::bundled::LIBRARY)(&lua).expect("setup");
     let file = ScriptFile::new(
         ScriptId::new(SCRIPT, Source::Bundled, None),
         ALL.iter()

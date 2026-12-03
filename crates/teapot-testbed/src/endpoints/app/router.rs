@@ -368,6 +368,8 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         super::race::ROUTES,
         // bn-3pp4: the bearer area.
         super::bearer::ROUTES,
+        // bn-g3fx: cookie-scope fixtures for the CSRF check's memory.
+        super::cookie_scope::ROUTES,
         // M6 (notes/m6-layout.md): app route groups.
         // bn-1h64: Loopback challenge fixtures.
         super::challenge::ROUTES,
@@ -471,6 +473,11 @@ where
     // bn-3pp4: the bearer area.
     if let Some(call) = miss.find(req, super::bearer::ROUTES) {
         return super::bearer::serve(conn, req, &call).await;
+    }
+
+    // bn-g3fx: cookie-scope fixtures for the CSRF check's memory.
+    if let Some(call) = miss.find(req, super::cookie_scope::ROUTES) {
+        return super::cookie_scope::serve(conn, req, &call).await;
     }
 
     // M6 (notes/m6-layout.md): app route dispatch in group order.

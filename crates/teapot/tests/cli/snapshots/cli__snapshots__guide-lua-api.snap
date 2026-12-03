@@ -679,9 +679,21 @@ node:attrs  [both]
   node:attrs()
   every attribute of the node as a table of name to value (names lower case)
 
+node:disabled  [both]
+  node:disabled()
+  whether a form control is actually disabled: it has the disabled attribute, or it sits in a fieldset that has one and not in that fieldset's first legend element child. Computed from the real tree; the first call (of this or has_form_owner()) makes one pass over the tree, charged once; each later call costs 1
+
+node:has_form_owner  [both]
+  node:has_form_owner()
+  whether the element has a form owner, as a browser decides it: with a form attribute, the FIRST element of the document with that id must be a form; without one, the parser's form association (a misnested control outside the form's subtree is still owned) or a form ancestor. The first call of this or disabled() makes one pass over the tree (charged once to the document's work budget); each later call costs 1
+
 node.tag  [both]
   node.tag
   the lower-case tag name
+
+node.parent_tag  [both]
+  node.parent_tag
+  the lower-case tag name of the node's parent element, or nil for a root; no work charge. For a decision that depends on where the parser put an element (a button inside a select)
 
 node.text  [both]
   node.text

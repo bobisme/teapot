@@ -15,7 +15,9 @@
 --     are: anything with csrf, xsrf, consent, locale, lang or theme in it
 --     (a CSRF cookie must be readable by script).
 --   * a Set-Cookie that deletes a cookie (empty value, Max-Age <= 0, or an
---     Expires in 1970) is not judged.
+--     Expires in 1970) is not judged, and a cookie is judged as the LAST line
+--     of its identity (name, Domain, Path) in the response leaves it: an
+--     earlier line that a later one corrects or deletes is not reported.
 --   * Secure is judged on http responses too, with "tentative" confidence:
 --     a browser would not store a Secure cookie from plain http at all, so
 --     the real fault there is the transport, and the check says so.
@@ -26,6 +28,7 @@
 --     value of 12 characters or more (a short value is not a token).
 
 local t = require("teapot")
+local complete = require("completeness")
 
 local MAX_REPORTS = 16
 
@@ -63,15 +66,75 @@ local function parse(line)
   }
 end
 
-local function cookies(flow)
-  local out = {}
+local MAX_COOKIES = 64
+local MAX_LINES = 128
+
+-- The directory a cookie gets when Set-Cookie names no Path, or one that
+-- does not start with "/" (RFC 6265 5.1.4, 5.2.4).
+local function default_path(path)
+  local p = (path or "/"):match("^[^?#]*")
+  if p:sub(1, 1) ~= "/" then return "/" end
+  local dir = p:match("^(.*)/[^/]*$")
+  if dir == nil or dir == "" then return "/" end
+  return dir
+end
+
+-- The identity a browser stores a cookie under (RFC 6265 5.3 step 11): the
+-- name, the domain (the request host when Domain is absent, so a host-only
+-- line and `Domain=<the host>` are one cookie) and the path (the request's
+-- default path when Path is absent or does not start with "/").
+local function identity(flow, c)
+  local host = (flow.request.host or ""):lower():gsub("%.$", "")
+  local domain = c.domain and c.domain:lower():gsub("^%.", "") or ""
+  if domain == "" then domain = host end
+  local path = c.path
+  if not path or path:sub(1, 1) ~= "/" then path = default_path(flow.request.path) end
+  return c.name .. "\0" .. domain .. "\0" .. path
+end
+
+-- The cookies this response leaves in a browser, one per identity (see
+-- `identity`), at most MAX_COOKIES judged. The lines are read in wire order
+-- and the last line of an identity wins: a later line that adds a flag
+-- corrects an earlier one, and a later deletion leaves no cookie to judge
+-- (bn-g3fx). More lines than are read, or more cookies than are judged, is
+-- said in `view` (a line not read may be the one that wins).
+local function cookies(flow, view)
   local resp = flow.response
-  if not resp then return out end
-  for _, line in ipairs(resp.headers:get_all("set-cookie")) do
+  if not resp then return {} end
+  local final, order = {}, {}
+  for n, line in ipairs(resp.headers:get_all("set-cookie")) do
+    if n > MAX_LINES then
+      view:note("cookie-cap")
+      break
+    end
     local c = parse(line)
-    if c and not c.deleting and #out < 64 then out[#out + 1] = c end
+    if c then
+      local key = identity(flow, c)
+      if final[key] == nil then order[#order + 1] = key end
+      final[key] = c
+    end
+  end
+  local out = {}
+  for _, key in ipairs(order) do
+    local c = final[key]
+    if not c.deleting then
+      if #out < MAX_COOKIES then
+        out[#out + 1] = c
+      else
+        view:note("cookie-cap")
+      end
+    end
   end
   return out
+end
+
+-- Findings plus the coverage record in one return value.
+-- Every cookie finding here is ABSENCE evidence (a flag is not there; a later
+-- duplicate Set-Cookie of the same name, past the cap, may carry it and wins in
+-- a browser), so a response with cookies left unread gives coverage only.
+local function done(out, view)
+  if out and view:complete() then return view:attach(out) end
+  return view:finish(nil)
 end
 
 local PREFIXES = { "__host-", "__secure-" }
@@ -130,7 +193,8 @@ end
 -- reports.
 local function each_session_cookie(flow, judge)
   local out
-  for _, c in ipairs(cookies(flow)) do
+  local view = complete.view(nil)
+  for _, c in ipairs(cookies(flow, view)) do
     if session_like(c) then
       local r = judge(c)
       if r then
@@ -139,7 +203,7 @@ local function each_session_cookie(flow, judge)
       end
     end
   end
-  return out
+  return done(out, view)
 end
 
 t.check.passive{
@@ -203,7 +267,8 @@ t.check.passive{
   remediation = "Set Secure and Path=/ and drop the Domain attribute, or stop using the __Host- prefix.",
   run = function(flow)
     local out
-    for _, c in ipairs(cookies(flow)) do
+    local view = complete.view(nil)
+    for _, c in ipairs(cookies(flow, view)) do
       if prefix_of(c.name) == "__host-" then
         local problems = {}
         if not c.secure then problems[#problems + 1] = "no Secure" end
@@ -217,7 +282,7 @@ t.check.passive{
         end
       end
     end
-    return out
+    return done(out, view)
   end,
 }
 
@@ -230,7 +295,8 @@ t.check.passive{
   remediation = "Add Secure to the Set-Cookie header, or stop using the __Secure- prefix.",
   run = function(flow)
     local out
-    for _, c in ipairs(cookies(flow)) do
+    local view = complete.view(nil)
+    for _, c in ipairs(cookies(flow, view)) do
       if prefix_of(c.name) == "__secure-" and not c.secure then
         out = out or {}
         if #out < MAX_REPORTS then
@@ -238,7 +304,7 @@ t.check.passive{
         end
       end
     end
-    return out
+    return done(out, view)
   end,
 }
 
@@ -273,9 +339,40 @@ t.check.passive{
         }
       end
     end
-    for _, pair in ipairs(flow.request:query_pairs()) do
+    local pairs_ = flow.request:query_pairs()
+    -- Engine.IO (socket.io) and SockJS put their transport id in `sid` of the
+    -- query: it names a connection, not a login session (bn-g3fx). They are
+    -- Engine.IO is told by all three: a protocol version it speaks (3 or
+    -- 4), one of its transports, and a `socket.io` or `engine.io` path
+    -- segment. Any one alone (`/account?transport=car&sid=...`,
+    -- `/account?EIO=4&transport=websocket&sid=...`) is not enough.
+    -- ONE coherent tuple: exactly one EIO of 3 or 4, exactly one transport
+    -- of polling or websocket, exactly one sid, and the path's LAST segment
+    -- is `socket.io` or `engine.io` (`/socket.io/account` is not the
+    -- endpoint). A duplicate or conflicting value leaves the sid reportable.
+    local eios, kinds, sids = 0, 0, 0
+    local eio_ok, kind_ok = false, false
+    for _, pair in ipairs(pairs_) do
+      local n = pair.name:lower()
+      local v = pair.value:lower()
+      if n == "eio" then
+        eios = eios + 1
+        eio_ok = v == "3" or v == "4"
+      elseif n == "transport" then
+        kinds = kinds + 1
+        kind_ok = v == "polling" or v == "websocket"
+      elseif n == "sid" then
+        sids = sids + 1
+      end
+    end
+    local p0 = (flow.request.path or ""):lower():match("^[^?#]*")
+    local last
+    for seg in p0:gmatch("[^/]+") do last = seg end
+    local on_path = last == "socket.io" or last == "engine.io"
+    local transport = eios == 1 and kinds == 1 and sids == 1 and eio_ok and kind_ok and on_path
+    for _, pair in ipairs(pairs_) do
       local name = pair.name:lower()
-      if #pair.value >= 12 then
+      if #pair.value >= 12 and not (transport and name == "sid") then
         if SESSION_PARAMS[name] then
           add(pair.name, "request-query", nil)
         elseif TOKEN_PARAMS[name] then

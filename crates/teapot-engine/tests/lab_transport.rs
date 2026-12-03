@@ -47,6 +47,8 @@ mod pass_gate;
 mod pass_gate_m2;
 #[path = "lab/passive_checks.rs"]
 mod passive_checks;
+#[path = "lab/passive_cookie_scope.rs"]
+mod passive_cookie_scope;
 #[path = "lab/passive_disclosure.rs"]
 mod passive_disclosure;
 #[path = "lab/passive_pack.rs"]

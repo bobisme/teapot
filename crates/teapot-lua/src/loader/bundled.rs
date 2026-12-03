@@ -118,7 +118,13 @@ pub const ALL: &[Bundled] = &[
 ];
 
 /// The bundled modules (`require("<name>")` from any script).
-pub const LIBRARY: &[Bundled] = &[];
+pub const LIBRARY: &[Bundled] = &[
+    // bn-g3fx: what a passive check could see, for an honest "all clear".
+    Bundled {
+        name: "completeness",
+        text: include_str!("../../bundled/completeness.lua"),
+    },
+];
 
 /// The bundled module called `name`.
 #[must_use]

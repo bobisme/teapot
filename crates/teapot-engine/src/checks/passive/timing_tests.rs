@@ -52,7 +52,7 @@ fn host_with_checks(on_native_call: impl Fn() + Send + 'static) -> (Arc<CheckHos
         teapot_lua::Limits::default(),
         Arc::new(NoOps),
         Box::new(move |lua| {
-            check_setup(&[])(lua)?;
+            check_setup(teapot_lua::loader::bundled::LIBRARY)(lua)?;
             let wait = lua.create_function(move |_, ()| {
                 on_native_call();
                 Ok(())

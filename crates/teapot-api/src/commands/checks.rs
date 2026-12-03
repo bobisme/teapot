@@ -71,6 +71,11 @@ pub struct CheckHealthView {
     pub queue_skips: u64,
     /// Failures in a row up to the last call.
     pub consecutive_failures: u64,
+    /// Passive calls that could not fully judge their flow, by reason word
+    /// (`read-cut`, `body-cut-by-engine`, `parser-list`, ...). Coverage, never
+    /// findings: a bound reached is neither a clean pass nor a finding.
+    #[serde(default)]
+    pub coverage: std::collections::BTreeMap<String, u64>,
     /// Times it has been quarantined since the last `scripts reload`.
     pub quarantines: u64,
     /// The reason word of the last failure (`error`, `timeout`,

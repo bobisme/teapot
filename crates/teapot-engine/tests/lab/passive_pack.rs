@@ -250,11 +250,15 @@ fn the_pack_is_silent_on_hardened_pages_and_finds_exactly_the_planted_ones() {
     let phase1 = count.get();
     let status = engine.settle(phase1);
     assert_eq!(status.flows_checked, phase1, "{status:?}");
-    let clean = pack_findings(&project);
+    // The SameSite control sets its session cookie without Secure, since a
+    // Secure cookie from a plain-http page is ignored by a browser and would
+    // cover nothing (bn-g3fx): its no-secure finding is true, and the only
+    // one the controls may produce.
+    let clean = found(&pack_findings(&project));
+    let allowed = set(&[("cookies.no-secure", "response-cookie:sid")]);
     assert!(
-        clean.is_empty(),
-        "the hardened pages were reported: {:?}",
-        found(&clean)
+        clean.is_subset(&allowed),
+        "the hardened pages were reported: {clean:?}"
     );
 
     // Phase 2: the planted pages.
@@ -281,7 +285,13 @@ fn the_pack_is_silent_on_hardened_pages_and_finds_exactly_the_planted_ones() {
     let flows = count.get();
     engine.settle(flows);
     let rows = pack_findings(&project);
-    assert_eq!(found(&rows), planted());
+    // The SameSite control's own no-secure finding (see phase 1) stays.
+    let mut want = planted();
+    want.insert((
+        "cookies.no-secure".to_owned(),
+        "response-cookie:sid".to_owned(),
+    ));
+    assert_eq!(found(&rows), want);
     details(&project, &rows);
     // Passive: the checks sent nothing (the testbed saw only our requests).
     assert_eq!(testbed.recorder().request_count(), flows);

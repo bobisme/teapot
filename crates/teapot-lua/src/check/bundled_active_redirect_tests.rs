@@ -181,7 +181,7 @@ fn snapshot() -> FlowSnapshot {
 
 fn loaded() -> crate::check::Setup {
     Box::new(|lua: &mlua::Lua| {
-        check_setup(&[])(lua)?;
+        check_setup(crate::loader::bundled::LIBRARY)(lua)?;
         let b = ALL
             .iter()
             .find(|b| b.name == "active-redirect-crlf")

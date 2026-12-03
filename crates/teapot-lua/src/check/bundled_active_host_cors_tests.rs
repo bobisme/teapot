@@ -101,7 +101,7 @@ impl OpRunner for Fake {
 
 fn loaded() -> Setup {
     Box::new(|lua: &Lua| {
-        check_setup(&[])(lua)?;
+        check_setup(crate::loader::bundled::LIBRARY)(lua)?;
         let b = ALL.iter().find(|b| b.name == SCRIPT).expect("registered");
         let file = ScriptFile::new(
             ScriptId::new(b.name, Source::Bundled, None),
@@ -315,6 +315,146 @@ fn a_page_that_only_echoes_the_name_as_text_is_tentative() {
         teapot_core::findings::Confidence::Tentative
     );
     assert_eq!(ran.reports[0].detail["appears"], "echo");
+}
+
+#[test]
+fn a_page_that_lists_the_request_headers_is_not_host_header_injection() {
+    // phpinfo's variable table prints every request header beside its name
+    // (bn-g3fx). The value is text, not a URL the server built.
+    for (point, row) in [
+        ("X-Forwarded-Host", "HTTP_X_FORWARDED_HOST"),
+        ("Host", "HTTP_HOST"),
+    ] {
+        let ran = run("host.header", point, move |_, v| {
+            response(
+                200,
+                &[("Content-Type", "text/html")],
+                &format!(
+                    "<table><tr><td class=\"e\">{row} </td><td class=\"v\">{v} </td></tr>\n<tr><td class=\"e\">$_SERVER['{row}']</td><td class=\"v\">{v}</td></tr></table>"
+                ),
+            )
+        });
+        assert_eq!(ran.reports.len(), 0, "{point}: {:?}", ran.reports);
+    }
+}
+
+#[test]
+fn a_truncated_header_dump_is_not_an_echo() {
+    for (point, row) in [
+        ("X-Forwarded-Host", "HTTP_X_FORWARDED_HOST"),
+        ("Host", "HTTP_HOST"),
+    ] {
+        let ran = run("host.header", point, move |_, v| {
+            let mut r = response(
+                200,
+                &[("Content-Type", "text/html")],
+                &format!(
+                    "<table><tr><td class=\"e\">{row} </td><td class=\"v\">{v} </td></tr></table>"
+                ),
+            );
+            r.truncated = true;
+            r
+        });
+        assert_eq!(ran.reports.len(), 0, "{point}: {:?}", ran.reports);
+    }
+}
+
+#[test]
+fn prose_that_names_the_host_is_an_echo_and_is_never_a_header_dump() {
+    // A bare label near the value is no dump structure (bn-g3fx).
+    for (point, text) in [
+        ("Host", "<p>Canonical host: @V@</p>"),
+        ("Host", "<p>host=@V@</p>"),
+        ("X-Forwarded-Host", "<p>Forwarded host is @V@</p>"),
+        ("X-Forwarded-Host", "<p>x-forwarded-host: @V@</p>"),
+        // Near misses: another name that ends in the variable, and no separator.
+        ("Host", "<p>MYHTTP_HOST:@V@</p>"),
+        ("Host", "<p>HTTP_HOST@V@</p>"),
+        ("X-Forwarded-Host", "<p>XHTTP_X_FORWARDED_HOST: @V@</p>"),
+        ("X-Forwarded-Host", "<p>HTTP_X_FORWARDED_HOST@V@</p>"),
+    ] {
+        let ran = run("host.header", point, move |_, v| {
+            response(
+                200,
+                &[("Content-Type", "text/html")],
+                &text.replace("@V@", v),
+            )
+        });
+        assert_eq!(ran.reports.len(), 1, "{text}: {:?}", ran.reports);
+    }
+}
+
+#[test]
+fn a_cut_body_without_the_name_is_never_a_host_header_report() {
+    // Two truncated answers that differ from the baseline and from each
+    // other, and show neither name: inconclusive, so nothing is reported (the
+    // active-check API has no coverage channel; docs/limits.md says so).
+    for point in ["X-Forwarded-Host", "Host"] {
+        let ran = run("host.header", point, |_, v| {
+            let mut r = response(
+                200,
+                &[("Content-Type", "text/html")],
+                &format!(
+                    "<p>{}</p>",
+                    "x".repeat(v.len() % 7 + 100 + usize::from(v.contains("4408")))
+                ),
+            );
+            r.truncated = true;
+            r
+        });
+        assert_eq!(ran.reports.len(), 0, "{point}: {:?}", ran.reports);
+    }
+}
+
+#[test]
+fn a_cut_body_that_holds_the_name_still_reports_it() {
+    let ran = run("host.header", "X-Forwarded-Host", |_, v| {
+        let mut r = response(
+            200,
+            &[("Content-Type", "text/html")],
+            &format!("<a href=\"http://{v}/reset\">reset</a>"),
+        );
+        r.truncated = true;
+        r
+    });
+    assert_eq!(ran.reports.len(), 1);
+    let d = &ran.reports[0].detail;
+    assert_eq!(d["appears"], "link", "{d}");
+    assert!(d.get("incomplete").is_none(), "{d}");
+}
+
+#[test]
+fn fifty_labelled_rows_and_one_more_marker_is_not_suppressed() {
+    // A server must not steer the dump rule with a large page (bn-g3fx).
+    let ran = run("host.header", "X-Forwarded-Host", |_, v| {
+        let rows = format!("<td>HTTP_X_FORWARDED_HOST </td><td>{v}</td>\n").repeat(50);
+        let body = format!("{rows}<p>Welcome to {v}</p>");
+        response(200, &[("Content-Type", "text/html")], &body)
+    });
+    assert_eq!(ran.reports.len(), 1);
+}
+
+#[test]
+fn a_header_dump_that_also_builds_a_link_or_prints_the_name_elsewhere_still_counts() {
+    // The same dump, but the page also builds a reset link from the header.
+    let ran = run("host.header", "X-Forwarded-Host", |_, v| {
+        response(
+            200,
+            &[("Content-Type", "text/html")],
+            &format!("<td>X-Forwarded-Host</td><td>{v}</td><a href=\"http://{v}/reset\">reset</a>"),
+        )
+    });
+    assert_eq!(ran.reports.len(), 1);
+    assert_eq!(ran.reports[0].detail["appears"], "link");
+    // A second echo of the name that no header label sits beside is still an echo.
+    let ran = run("host.header", "X-Forwarded-Host", |_, v| {
+        response(
+            200,
+            &[],
+            &format!("<td>X-Forwarded-Host</td><td>{v}</td><p>Welcome to {v}</p>"),
+        )
+    });
+    assert_eq!(ran.reports.len(), 1);
 }
 
 #[test]

@@ -240,7 +240,7 @@ Bundled Lua checks are compiled into the binary and can be overridden from the p
 - Exposed files: `.git/HEAD`, `.env`, backups, common admin paths.
 - Authorization: the `authz compare` engine run as a check (`authz.idor`, the one check written in Rust). It runs only when the scan names sessions (`--sessions a,b`) and follows the scan's method rule (9.2).
 
-Passive checks and lead rules run on in-scope flows of origin `proxy`, `replay`, `crawl`, `script` and macro steps, not on `scan`, `fuzz`, `race` or `minimise` flows unless `[checks] passive-origins = true`: active checks judge their own responses (M5 decision).
+Passive checks and lead rules run on in-scope flows of origin `proxy`, `replay`, `crawl`, `script` and macro steps, not on `scan`, `fuzz`, `race` or `minimise` flows unless `[checks] passive-origins = true`: active checks judge their own responses (M5 decision). One exception (bn-g3fx): the stack-trace check also runs on `scan` answers with a status of 400 or more, because a traceback that only a payload provokes is the application's own disclosure; it is one finding per endpoint and point.
 
 Blind SSRF and the other out-of-band classes arrive with the interaction server in M7 (9.12), as do request smuggling and cache poisoning checks (9.9, 9.13). The codec is built to allow them from the start.
 

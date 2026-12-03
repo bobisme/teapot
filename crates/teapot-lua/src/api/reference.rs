@@ -728,6 +728,9 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::api::html::REFERENCE[9],
     crate::api::html::REFERENCE[10],
     crate::api::html::REFERENCE[11],
+    crate::api::html::REFERENCE[12],
+    crate::api::html::REFERENCE[13],
+    crate::api::html::REFERENCE[14],
 ];
 
 /// The entry named `name`.
@@ -749,6 +752,27 @@ mod tests {
         for name in super::super::NOT_YET {
             let entry = entry(&format!("t.{name}")).expect("listed");
             assert!(matches!(entry.availability, Availability::Later(_)));
+        }
+    }
+
+    #[test]
+    fn the_aggregate_holds_every_member_of_every_modules_reference() {
+        let names: Vec<&str> = REFERENCE.iter().map(|e| e.name).collect();
+        let modules: [(&str, &[ApiEntry]); 9] = [
+            ("html", &crate::api::html::REFERENCE),
+            ("store", &crate::api::store::REFERENCE),
+            ("log", &crate::api::log::REFERENCE),
+            ("scope", &crate::api::scope::REFERENCE),
+            ("findings", &crate::api::findings::REFERENCE),
+            ("check", &crate::api::check::REFERENCE),
+            ("check_ctx", &crate::api::check_ctx::REFERENCE),
+            ("lead", &crate::api::lead::REFERENCE),
+            ("sessions", crate::api::sessions::REFERENCE),
+        ];
+        for (module, entries) in modules {
+            for entry in entries {
+                assert!(names.contains(&entry.name), "{module}: {}", entry.name);
+            }
         }
     }
 

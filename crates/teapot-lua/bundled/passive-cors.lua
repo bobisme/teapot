@@ -116,18 +116,23 @@ t.check.passive{
 
 -- The distinct cross-site origins this endpoint has echoed, kept in t.store.
 local function remember(flow, origin)
-  local key = clean(
-    ("cors:%s:%s:%s"):format(flow.request.host, tostring(flow.request.port), flow.request.path or "/"),
-    250
+  -- A digest of the whole endpoint identity, never a truncation of it.
+  local okh, digest = pcall(
+    t.util.sha256,
+    ("%s\0%s\0%s"):format(flow.request.host, tostring(flow.request.port), flow.request.path or "/")
   )
+  if not okh or type(digest) ~= "string" then return nil end
+  local key = "cors-v2:" .. digest
   local ok, seen = pcall(t.store.get, key)
-  if not ok or type(seen) ~= "table" then seen = {} end
+  -- A store that cannot be read says nothing about what was echoed before.
+  if not ok then return nil end
+  if type(seen) ~= "table" then seen = {} end
   for _, o in ipairs(seen) do
     if o == origin then return #seen end
   end
   if #seen < 4 then
     seen[#seen + 1] = origin
-    pcall(t.store.set, key, seen)
+    if not pcall(t.store.set, key, seen) then return nil end
   end
   return #seen
 end
@@ -147,7 +152,14 @@ t.check.passive{
     if not origin or not allowed or origin ~= allowed then return nil end
     if allowed == "*" or allowed == "null" or not credentials(resp) then return nil end
     if same_site(origin, flow.request.host) then return nil end
-    if remember(flow, origin) < 2 then return nil end
+    local count = remember(flow, origin)
+    if count == nil then
+      -- The memory of earlier origins is unavailable: coverage, no verdict.
+      local view = require("completeness").view(nil)
+      view:note("store-unavailable")
+      return view:finish(nil)
+    end
+    if count < 2 then return nil end
     return report(flow, resp, "different cross-site origins echoed with credentials")
   end,
 }

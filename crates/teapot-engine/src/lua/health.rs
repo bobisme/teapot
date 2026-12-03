@@ -1010,6 +1010,9 @@ pub struct CheckHealthRow {
     pub queue_skips: u64,
     /// Failures in a row up to the last call.
     pub consecutive_failures: u64,
+    /// Calls that could not fully judge their flow, by reason word.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub coverage: std::collections::BTreeMap<String, u64>,
     /// Times it has been quarantined since the last reload.
     pub quarantines: u64,
     /// The reason word of the last failure (`error`, `timeout`,
@@ -1040,6 +1043,7 @@ struct CheckEntry {
     failures: u64,
     queue_skips: u64,
     consecutive: u64,
+    coverage: std::collections::BTreeMap<String, u64>,
     quarantines: u64,
     last_failure: Option<String>,
     quarantined: bool,
@@ -1060,6 +1064,7 @@ impl CheckEntry {
             failures: self.failures,
             queue_skips: self.queue_skips,
             consecutive_failures: self.consecutive,
+            coverage: self.coverage.clone(),
             quarantines: self.quarantines,
             last_failure: self.last_failure.clone(),
             reason: self.reason.clone(),
@@ -1120,6 +1125,23 @@ impl CheckHealth {
     #[must_use]
     pub fn row(&self, id: &str) -> Option<CheckHealthRow> {
         self.lock().get(id).map(|e| e.row(id))
+    }
+
+    /// Counts a call of `id` that could not fully judge its flow, by reason
+    /// word. At most 16 distinct words per id; the rest count as `other`.
+    pub fn record_coverage(&self, id: &str, reasons: &[String]) {
+        let mut entries = self.lock();
+        let entry = entries.entry(id.to_owned()).or_default();
+        for reason in reasons {
+            let key = if entry.coverage.contains_key(reason) || entry.coverage.len() < 16 {
+                reason.as_str()
+            } else {
+                "other"
+            };
+            let n = entry.coverage.entry(key.to_owned()).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+        drop(entries);
     }
 
     /// Records one call's outcome for `id`.
@@ -1202,6 +1224,9 @@ impl PassiveHealth for CheckHealth {
     }
     fn observe(&self, check: &str, outcome: &CallOutcome) {
         self.record(check, outcome);
+    }
+    fn coverage(&self, check: &str, reasons: &[String]) {
+        self.record_coverage(check, reasons);
     }
 }
 

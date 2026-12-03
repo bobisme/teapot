@@ -44,7 +44,18 @@ const NEEDS_SESSIONS: &str = "authz.idor";
 /// (`teapot-engine/tests/lab/m5_false_positives.rs`, which scans every
 /// control): they wait for real on every request (a constant 400 ms, the
 /// jitter), and one scan of all of them on one host is about 70 s here.
-const LEFT_TO_THE_LAB: &[&str] = &["control-time-constant", "jitter"];
+///
+/// The three cookie controls are left there too: a `SameSite=Lax` cookie can
+/// cover a form only if it is accepted over the plain-http fetch, so it
+/// carries no `Secure`, and `cookies.no-secure` (true over http) rightly
+/// reports it; the lab suite checks them against exactly that finding.
+const LEFT_TO_THE_LAB: &[&str] = &[
+    "control-time-constant",
+    "jitter",
+    "clean-csrf-samesite",
+    "clean-session-lax",
+    "clean-csrf-later",
+];
 
 /// The testbed listeners (hosts) the controls are spread over, in
 /// catalogue order, each scanned by its own `scan start` beside the others:

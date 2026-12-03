@@ -1351,6 +1351,18 @@ fn passive_advice(report: &ScanReport) -> Option<Advice> {
             "Passive replay stopped before reaching the end of history. Try a narrower filter.",
         ));
     }
+    if passive.incomplete_calls > 0 {
+        return Some(Advice::new(
+            AdviceLevel::Info,
+            "passive-coverage",
+            format!(
+                "{} passive check call(s) could not fully judge their flow (a size, count or \
+                 parser bound); no finding was made from that gap. `teapot checks list` shows \
+                 which checks and why (health.coverage).",
+                passive.incomplete_calls
+            ),
+        ));
+    }
     if !history.complete() || passive.checked > 0 || !report.complete {
         return None;
     }

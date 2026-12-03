@@ -161,7 +161,8 @@ KINDS.env = {
     local names, seen, assigned, other, lines = {}, {}, 0, 0, 0
     for m in re.gmatch([[(?m)^[^\r\n]+]], head) do
       lines = lines + 1
-      if lines > 400 then break end
+      -- Past the bound the rest is unread: never a finding from a part.
+      if lines > 400 then return nil end
       local line = m[0]
       if not line:find("^%s*$") and not line:find("^%s*#") then
         local a = re.match(ASSIGN, line)
@@ -543,6 +544,9 @@ local function recognise(ctx, softs, kind, r)
   local body = r.body
   if body == nil or #body == 0 then return nil end
   if kind.text and r.truncated then return nil end
+  -- A text file longer than the head that is looked at is judged from a
+  -- part: never a finding from a part (docs/limits.md).
+  if kind.text and #body > HEAD then return nil end
   local head = body:sub(1, HEAD)
   local info = kind.match(body, head)
   if info == nil then return nil end

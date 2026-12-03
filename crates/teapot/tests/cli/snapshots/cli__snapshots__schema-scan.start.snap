@@ -637,6 +637,13 @@ expression: pretty(schema)
             "default": null,
             "description": "What the replay could read. Null for jobs saved before this was tracked."
           },
+          "incomplete_calls": {
+            "default": 0,
+            "description": "Passive check calls that could not fully judge their flow (a size,\ncount or parser bound). Coverage, not findings: `checks list` shows\nwhich checks and why (`health.coverage`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "limited": {
             "description": "Its flow limit stopped it with flows left.",
             "type": "boolean"

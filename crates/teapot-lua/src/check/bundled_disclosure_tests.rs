@@ -18,8 +18,9 @@ use std::time::Duration;
 use serde_json::Value as Json;
 use teapot_core::flow::connection::Scheme;
 use teapot_core::flow::{
-    Annotations, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
-    Origin, Provenance, Request, RequestLine, Response, StatusLine, Timing, WireBytes,
+    Annotations, Body, Completeness, ConnectionFacts, Destination, Flow, FlowId, FlowState,
+    Headers, HttpVersion, Origin, Provenance, Request, RequestLine, Response, StatusLine, Timing,
+    WireBytes,
 };
 
 use super::*;
@@ -46,7 +47,7 @@ impl OpRunner for Quiet {
 /// The bundled scripts, loaded as the engine loads them.
 fn pack() -> Setup {
     Box::new(|lua: &Lua| {
-        check_setup(&[])(lua)?;
+        check_setup(crate::loader::bundled::LIBRARY)(lua)?;
         let files: Vec<ScriptFile> = ALL
             .iter()
             .map(|b| {
@@ -98,6 +99,9 @@ struct Case {
     method: &'static str,
     target: String,
     request: Vec<(&'static str, String)>,
+    /// The request body as the engine kept it, and whether the engine cut it.
+    req_body: BodyState,
+    req_cut: bool,
     status: u16,
     response: Vec<(&'static str, String)>,
     body: Vec<u8>,
@@ -111,6 +115,8 @@ fn reply(ctype: &str, status: u16, body: impl Into<Vec<u8>>) -> Case {
         method: "GET",
         target: "/page".to_owned(),
         request: Vec::new(),
+        req_body: BodyState::None,
+        req_cut: false,
         status,
         response: vec![("Content-Type", ctype.to_owned())],
         body: body.into(),
@@ -155,7 +161,14 @@ fn snapshot(c: &Case) -> FlowSnapshot {
                     version: HttpVersion::Http11,
                 }),
                 headers: headers(&c.request),
-                body: None,
+                body: match (&c.req_body, c.req_cut) {
+                    (BodyState::Buffered { decoded, .. }, true) => {
+                        let mut b = Body::complete_bytes(decoded.clone());
+                        b.completeness = Completeness::Truncated;
+                        Some(b)
+                    }
+                    _ => None,
+                },
                 trailers: None,
                 raw_head: WireBytes::default(),
                 anomalies: vec![],
@@ -181,7 +194,7 @@ fn snapshot(c: &Case) -> FlowSnapshot {
             error: None,
             annotations: Annotations::default(),
         },
-        request_body: BodyState::None,
+        request_body: c.req_body.clone(),
         response_body: if c.body.is_empty() {
             BodyState::None
         } else {
@@ -197,6 +210,39 @@ fn snapshot(c: &Case) -> FlowSnapshot {
 /// Runs every check of the pack on `case`; the reports by check id (only the
 /// checks that reported).
 fn judge(case: &Case) -> Vec<(String, Json)> {
+    let mut out = judge_raw(case);
+    // The engine takes coverage records out of a result before findings are
+    // recorded; so does this.
+    out.retain(|(_, r)| r.get("coverage").is_none());
+    out
+}
+
+/// The coverage records (check id, reason words) of one case.
+fn all_coverage(case: &Case) -> Vec<(String, Vec<String>)> {
+    judge_raw(case)
+        .into_iter()
+        .filter_map(|(id, r)| {
+            let words = r.get("coverage")?.as_array()?;
+            Some((
+                id,
+                words
+                    .iter()
+                    .filter_map(|w| w.as_str().map(str::to_owned))
+                    .collect(),
+            ))
+        })
+        .collect()
+}
+
+/// The coverage of the internal-address check alone.
+fn coverage_of(case: &Case) -> Vec<(String, Vec<String>)> {
+    all_coverage(case)
+        .into_iter()
+        .filter(|(id, _)| id == "disclosure.internal-ip")
+        .collect()
+}
+
+fn judge_raw(case: &Case) -> Vec<(String, Json)> {
     let host = CheckHost::start(Limits::default(), Arc::new(Quiet), pack()).expect("start");
     let flow = Arc::new(snapshot(case));
     let mut out = Vec::new();
@@ -480,6 +526,83 @@ fn a_huge_hostile_body_costs_a_bounded_scan_and_a_bounded_finding() {
 // ---- internal addresses ---------------------------------------------------
 
 #[test]
+fn public_addresses_never_use_up_the_room_an_internal_one_needs() {
+    // 2000 public addresses, then an upstream: reported.
+    let filler = "203.0.113.1 ".repeat(2000);
+    let page = reply(
+        "application/json",
+        502,
+        format!("{{\"log\":\"{filler}\",\"upstream\":\"10.9.9.9\"}}").as_bytes(),
+    );
+    let reports = judge(&page);
+    let r = one(&reports, "disclosure.internal-ip");
+    assert_eq!(r["detail"]["addresses"], serde_json::json!(["10.9.9.9"]));
+    assert!(r["detail"]["incomplete"].is_null());
+    // Past the scan bound the answer is never a silent all-clear and never a
+    // finding: it is coverage.
+    let filler = "203.0.113.1 ".repeat(25_000);
+    let page = reply(
+        "application/json",
+        502,
+        format!("{{\"log\":\"{filler}\",\"upstream\":\"10.9.9.9\"}}").as_bytes(),
+    );
+    // Past the bound nothing is reported (a bound is never a finding) and the
+    // gap is coverage.
+    assert!(!fires(&page, "disclosure.internal-ip"));
+    assert_eq!(
+        coverage_of(&page),
+        [(
+            "disclosure.internal-ip".to_owned(),
+            vec!["scan-bound".to_owned()]
+        )]
+    );
+}
+
+#[test]
+fn a_body_cut_at_the_read_limit_is_never_an_all_clear_for_internal_addresses() {
+    // The private address sits after the 1 MiB cut: reported as incomplete.
+    let filler = "lorem ipsum dolor sit amet ".repeat(45_000);
+    assert!(filler.len() > 1024 * 1024);
+    let page = reply(
+        "application/json",
+        502,
+        format!("{filler} upstream 10.9.9.9").as_bytes(),
+    );
+    // Nothing is reported (no address was seen) and the cut is coverage.
+    assert!(!fires(&page, "disclosure.internal-ip"));
+    assert_eq!(
+        coverage_of(&page),
+        [(
+            "disclosure.internal-ip".to_owned(),
+            vec!["read-cut".to_owned()]
+        )]
+    );
+    // A short body is complete: nothing found, no coverage.
+    let page = reply("application/json", 502, b"{\"ok\":true}");
+    assert!(!fires(&page, "disclosure.internal-ip"));
+    assert_eq!(coverage_of(&page).len(), 0);
+}
+
+#[test]
+fn more_suppressed_candidates_than_the_budget_are_never_an_all_clear() {
+    // 2100 version-like private addresses (each is suppressed), then a real one.
+    let versions = "v10.0.0.1 ".repeat(2100);
+    let page = reply(
+        "application/json",
+        502,
+        format!("{versions} upstream 10.9.9.9").as_bytes(),
+    );
+    assert!(!fires(&page, "disclosure.internal-ip"));
+    assert_eq!(
+        coverage_of(&page),
+        [(
+            "disclosure.internal-ip".to_owned(),
+            vec!["candidate-bound".to_owned()]
+        )]
+    );
+}
+
+#[test]
 fn private_and_loopback_addresses_are_reported_by_class() {
     let page = reply(
         "application/json",
@@ -524,6 +647,246 @@ fn versions_public_addresses_and_malformed_numbers_are_not_internal_addresses() 
 }
 
 #[test]
+fn the_clients_own_address_echoed_back_is_not_a_disclosure() {
+    // DVWA, Juice Shop (bn-g3fx): the app prints the address of the visitor.
+    for (ctype, body) in [
+        ("text/html", "<p>Your IP address is: 172.16.0.35</p>"),
+        (
+            "application/json",
+            "{\"status\":\"error\",\"lastLoginIp\":\"172.16.0.35\"}",
+        ),
+        (
+            "text/plain",
+            "Blocked illegal activity by ::ffff:172.16.0.35",
+        ),
+        (
+            "text/html",
+            "<tr><td>REMOTE_ADDR </td><td class=\"v\">10.0.2.2 </td></tr>",
+        ),
+        ("application/json", "{\"client_ip\": \"192.168.1.77\"}"),
+    ] {
+        assert!(
+            !fires(&reply(ctype, 200, body), "disclosure.internal-ip"),
+            "{body}"
+        );
+    }
+    // An address the request itself sent in X-Forwarded-For is the client's.
+    let mut c = html("<p>seen 10.1.2.3 at the door</p>");
+    c.request.push(("X-Forwarded-For", "10.1.2.3".to_owned()));
+    assert!(!fires(&c, "disclosure.internal-ip"));
+}
+
+#[test]
+fn bare_words_near_an_address_never_say_it_is_the_clients() {
+    // Only a structure binds an address to the visitor: prose that merely
+    // mentions one is a disclosure (bn-g3fx).
+    for body in [
+        "<p>visitor routed through backend 10.9.8.7</p>",
+        "<p>the client talked to the gateway at 10.9.8.7</p>",
+        "<p>connecting from the pool to 10.9.8.7</p>",
+        "<p>request from queue worker 10.9.8.7</p>",
+        "<p>host: 10.9.8.7</p>",
+        "<p>visitor 10.9.8.7</p>",
+        "<p>dev10.9.8.7 and srv10.9.8.8</p>",
+        // Near misses: a prefix glued to the label, or no separator after it.
+        "<p>xyour ip address is 10.9.8.7</p>",
+        "<p>Your IP address is10.9.8.7</p>",
+        "{\"myclient_ip\":\"10.9.8.7\"}",
+        "client_ip 10.9.8.7",
+        "<p>version10.9.8.7 ver10.9.8.8 xv10.9.8.9</p>",
+        "<tr><td>XREMOTE_ADDR </td><td>10.9.8.7</td></tr>",
+        "<tr><td>REMOTE_ADDR</td>10.9.8.7</tr>",
+    ] {
+        assert!(fires(&html(body), "disclosure.internal-ip"), "{body}");
+    }
+    // The structures that do bind it stay suppressed.
+    for body in [
+        "<p>Your IP address is 10.9.8.7</p>",
+        "{\"visitor_ip\":\"10.9.8.7\"}",
+        "client_ip=10.9.8.7",
+        "<tr><td class=\"e\">REMOTE_ADDR </td><td class=\"v\">10.9.8.7 </td></tr>",
+    ] {
+        assert!(!fires(&html(body), "disclosure.internal-ip"), "{body}");
+    }
+}
+
+#[test]
+fn the_forwarding_token_cap_is_coverage_never_a_finding() {
+    // The client sent the address as token N of X-Forwarded-For: 64 is seen
+    // (the client's own, no finding); 65 is unread, so incomplete: coverage
+    // and no finding, never a finding made by the cap.
+    for (n, incomplete) in [(64usize, false), (65, true)] {
+        let mut tokens: Vec<String> = (1..n).map(|i| format!("203.0.113.{i}")).collect();
+        tokens.push("10.0.0.1".to_owned());
+        let mut c = html("<p>upstream 10.0.0.1 down</p>");
+        c.request.push(("X-Forwarded-For", tokens.join(", ")));
+        let (fired, coverage) = covered(&c, "disclosure.internal-ip");
+        assert!(!fired, "token {n}");
+        let said = coverage
+            .iter()
+            .any(|w| w.contains(&"forward-token-cap".to_owned()));
+        assert_eq!(said, incomplete, "token {n}: {coverage:?}");
+    }
+}
+
+#[test]
+fn a_forwarded_address_hides_only_the_same_whole_address() {
+    for (header, value) in [
+        ("X-Forwarded-For", "10.0.0.10"),
+        ("X-Forwarded-For", "10.0.0.100, 192.0.2.1"),
+        ("X-Real-IP", "10.0.0.11"),
+        ("Forwarded", "for=10.0.0.12"),
+    ] {
+        let mut c = html("<p>upstream 10.0.0.1 down</p>");
+        c.request.push((header, value.to_owned()));
+        assert!(fires(&c, "disclosure.internal-ip"), "{header}: {value}");
+    }
+    for (header, value) in [
+        ("X-Forwarded-For", "203.0.113.9, 10.0.0.1"),
+        ("X-Forwarded-For", "10.0.0.1:5000"),
+        ("Forwarded", "for=\"[::ffff:10.0.0.1]:4711\";proto=http"),
+        ("X-Real-IP", "010.0.0.1"),
+    ] {
+        let mut c = html("<p>seen 10.0.0.1 at the door</p>");
+        c.request.push((header, value.to_owned()));
+        assert!(!fires(&c, "disclosure.internal-ip"), "{header}: {value}");
+    }
+}
+
+#[test]
+fn a_malformed_forwarding_header_never_hides_a_real_finding_or_breaks_the_check() {
+    for value in [
+        "99999999999999999999999.1.1.1",
+        "1.1.1.99999999999999999999999999",
+        "10.0.0.1000, 4294967296.0.0.1",
+        "256.256.256.256",
+    ] {
+        let mut c = html("<p>upstream 10.0.0.1 down</p>");
+        c.request.push(("X-Forwarded-For", value.to_owned()));
+        let reports = judge(&c);
+        assert!(
+            ids(&reports).contains(&"disclosure.internal-ip"),
+            "{value}: {reports:?}"
+        );
+    }
+}
+
+#[test]
+fn many_client_labelled_addresses_do_not_hide_a_leaked_upstream_address() {
+    // 200 and more labelled client addresses, then one unlabelled upstream.
+    for labelled in [200, 350] {
+        let mut text = String::new();
+        for i in 0..labelled {
+            let _ = writeln!(text, "Your IP: 10.1.{}.{}", i / 250, i % 250 + 1);
+        }
+        text.push_str("{\"upstream\":\"10.9.9.9:8080\"}");
+        let reports = judge(&html(&text));
+        let r = one(&reports, "disclosure.internal-ip");
+        // Only the upstream address: a labelled client address is never
+        // server evidence, inside the suppression budget or past it.
+        assert_eq!(
+            r["detail"]["addresses"],
+            serde_json::json!(["10.9.9.9"]),
+            "{labelled}"
+        );
+        assert_eq!(r["detail"]["distinct"], 1, "{labelled}");
+    }
+}
+
+#[test]
+fn more_distinct_addresses_than_are_kept_say_the_cap_as_coverage() {
+    // 201 distinct unlabelled internal addresses: 200 are reported, and the
+    // rest of the body was not judged, which is said (match-cap).
+    let addresses = |n: usize| -> String {
+        let mut text = String::new();
+        for i in 0..n {
+            let _ = writeln!(text, "upstream 10.2.{}.{}", i / 250, i % 250 + 1);
+        }
+        text
+    };
+    let page = reply("text/plain", 502, addresses(201).as_bytes());
+    let reports = judge(&page);
+    let r = one(&reports, "disclosure.internal-ip");
+    assert_eq!(r["detail"]["distinct"], 200);
+    assert!(
+        coverage_of(&page)
+            .iter()
+            .any(|(_, w)| w.contains(&"match-cap".to_owned())),
+        "{:?}",
+        coverage_of(&page)
+    );
+    // Exactly 200: all judged, no cap.
+    let page = reply("text/plain", 502, addresses(200).as_bytes());
+    assert!(fires(&page, "disclosure.internal-ip"));
+    assert!(
+        !coverage_of(&page)
+            .iter()
+            .any(|(_, w)| w.contains(&"match-cap".to_owned())),
+        "{:?}",
+        coverage_of(&page)
+    );
+}
+
+#[test]
+fn more_client_labelled_addresses_than_the_suppression_budget_are_coverage_never_a_finding() {
+    // Past the budget the client's own addresses stay the client's: no
+    // finding, and the bound is said as coverage.
+    let mut text = String::new();
+    for i in 0..350 {
+        let _ = writeln!(text, "Your IP: 10.1.{}.{}", i / 250, i % 250 + 1);
+    }
+    let page = html(&text);
+    assert!(!fires(&page, "disclosure.internal-ip"));
+    let cov = coverage_of(&page);
+    assert!(
+        cov.iter().any(|(id, words)| id == "disclosure.internal-ip"
+            && words.contains(&"suppression-bound".to_owned())),
+        "{cov:?}"
+    );
+    // Within the budget: no finding and no coverage.
+    let mut text = String::new();
+    for i in 0..150 {
+        let _ = writeln!(text, "Your IP: 10.1.0.{}", i + 1);
+    }
+    let page = html(&text);
+    assert!(!fires(&page, "disclosure.internal-ip"));
+    assert!(
+        !coverage_of(&page)
+            .iter()
+            .any(|(id, _)| id == "disclosure.internal-ip"),
+        "{:?}",
+        coverage_of(&page)
+    );
+}
+
+#[test]
+fn a_server_address_still_fires_even_beside_the_clients_own() {
+    // phpinfo: REMOTE_ADDR (the client) and SERVER_ADDR (the host) hold the
+    // same number behind a NAT. The server row is a real disclosure.
+    let page = html(
+        "<tr><td class=\"e\">REMOTE_ADDR </td><td class=\"v\">172.16.0.35 </td></tr>\n\
+         <tr><td class=\"e\">SERVER_ADDR </td><td class=\"v\">172.16.0.36 </td></tr>",
+    );
+    let reports = judge(&page);
+    let r = one(&reports, "disclosure.internal-ip");
+    assert_eq!(r["detail"]["addresses"], serde_json::json!(["172.16.0.36"]));
+    let page = html(
+        "<tr><td class=\"e\">REMOTE_ADDR </td><td class=\"v\">172.16.0.35 </td></tr>\n\
+         <tr><td class=\"e\">SERVER_ADDR </td><td class=\"v\">172.16.0.35 </td></tr>",
+    );
+    assert!(fires(&page, "disclosure.internal-ip"));
+    // Upstream and debug fields next to a client label are still found.
+    assert!(fires(
+        &reply(
+            "application/json",
+            502,
+            "{\"client_ip\":\"10.0.0.9\",\"upstream\":\"10.12.0.7:8080\"}"
+        ),
+        "disclosure.internal-ip"
+    ));
+}
+
+#[test]
 fn many_addresses_are_counted_but_only_a_few_are_listed() {
     let mut text = String::new();
     for i in 0..400 {
@@ -535,6 +898,73 @@ fn many_addresses_are_counted_but_only_a_few_are_listed() {
 }
 
 // ---- source maps ----------------------------------------------------------
+
+/// Coverage of one check id, and whether it reported.
+fn covered(case: &Case, check: &str) -> (bool, Vec<Vec<String>>) {
+    (
+        fires(case, check),
+        all_coverage(case)
+            .into_iter()
+            .filter(|(id, _)| id == check)
+            .map(|(_, w)| w)
+            .collect(),
+    )
+}
+
+#[test]
+fn evidence_past_the_read_limit_is_coverage_for_trace_listing_and_source_map() {
+    let read_cut = vec![vec!["read-cut".to_owned()]];
+    let pad = |n: usize| "lorem ipsum dolor sit amet ".repeat(n);
+    assert!(pad(41_000).len() > 1024 * 1024);
+    // Stack trace: the first frames sit past the cap.
+    let trace = "Traceback (most recent call last):\n  File \"/srv/app.py\", line 3, in f\n";
+    let page = reply(
+        "text/html",
+        500,
+        format!("{}{trace}", pad(41_000)).as_bytes(),
+    );
+    assert_eq!(
+        covered(&page, "disclosure.stack-trace"),
+        (false, read_cut.clone())
+    );
+    // At the limit (nothing cut) and with the trace first: no coverage / finding.
+    let page = reply(
+        "text/html",
+        500,
+        format!("{trace}{}", pad(41_000)).as_bytes(),
+    );
+    let (found, cov) = covered(&page, "disclosure.stack-trace");
+    assert!(found);
+    assert_eq!(cov, read_cut, "a finding carries the cut beside it");
+    let page = reply("text/html", 500, trace.as_bytes());
+    assert_eq!(covered(&page, "disclosure.stack-trace"), (true, vec![]));
+    // Directory listing: the title sits past the cap.
+    let listing = "<title>Index of /x</title><a href=\"../\">Parent Directory</a>";
+    let page = reply(
+        "text/html",
+        200,
+        format!("{}{listing}", pad(41_000)).as_bytes(),
+    );
+    assert_eq!(
+        covered(&page, "disclosure.directory-listing"),
+        (false, read_cut.clone())
+    );
+    let page = reply("text/html", 200, listing.as_bytes());
+    assert_eq!(
+        covered(&page, "disclosure.directory-listing"),
+        (true, vec![])
+    );
+    // Source map: the directive is at the real end of a script cut at the cap.
+    let script = format!("{}\n//# sourceMappingURL=app.js.map\n", pad(41_000));
+    let page = reply("text/javascript", 200, script.as_bytes());
+    assert_eq!(covered(&page, "disclosure.source-map"), (false, read_cut));
+    let page = reply(
+        "text/javascript",
+        200,
+        "x\n//# sourceMappingURL=app.js.map\n",
+    );
+    assert_eq!(covered(&page, "disclosure.source-map"), (true, vec![]));
+}
 
 #[test]
 fn a_source_map_reference_is_tentative_and_the_map_file_is_firm() {
@@ -804,6 +1234,33 @@ fn a_value_the_client_sent_is_not_a_leak_and_a_placeholder_is_tentative() {
 }
 
 #[test]
+fn five_placeholder_decoys_never_hide_a_live_key_behind_the_report_ceiling() {
+    let live = aws_key();
+    let decoys = [
+        "000000000",
+        "000000001",
+        "000000002",
+        "000000003",
+        "000000004",
+    ]
+    .map(|n| format!("AKIA{n}EXAMPLE "))
+    .concat();
+    let case = html(&format!("{decoys}{live}"));
+    let reports = judge(&case);
+    let found = of(&reports, "disclosure.secret-aws-access-key");
+    assert_eq!(found.len(), 5);
+    assert!(
+        found.iter().any(|r| r.get("confidence").is_none()),
+        "{found:?}"
+    );
+    assert_eq!(found[0]["detail"]["omitted"], 1, "{found:?}");
+    let said = all_coverage(&case).iter().any(|(id, w)| {
+        id == "disclosure.secret-aws-access-key" && w.contains(&"report-cap".to_owned())
+    });
+    assert!(said);
+}
+
+#[test]
 fn a_two_megabyte_body_is_scanned_to_one_mebibyte_only() {
     let key = aws_key();
     let filler = "lorem ipsum dolor sit amet ".repeat(80_000);
@@ -814,7 +1271,10 @@ fn a_two_megabyte_body_is_scanned_to_one_mebibyte_only() {
     assert!(!fires(&late, "disclosure.secret-aws-access-key"));
     // A pathological run of key-like prefixes is linear.
     let hostile = html(&"AKIAAKIAAKIAAKIA".repeat(100_000));
-    silent(&hostile);
+    let reports = judge(&hostile);
+    // Nothing is reported; the cut is coverage of the address check.
+    assert_eq!(ids(&reports).len(), 0, "{reports:?}");
+    assert_eq!(coverage_of(&hostile).len(), 1);
     let many = html(&format!("{key} ").repeat(50_000));
     let reports = judge(&many);
     assert_eq!(of(&reports, "disclosure.secret-aws-access-key").len(), 1);
@@ -893,7 +1353,25 @@ fn a_page_of_ten_thousand_http_loads_is_bounded() {
     let reports = judge(&html(&page));
     let r = one(&reports, "transport.mixed-content");
     assert_eq!(r["detail"]["hosts"].as_array().map(Vec::len), Some(5));
-    assert!(r["detail"]["display"].as_u64().unwrap_or(0) <= 500);
+    // Every load within the HTML API's bound (10,000) is counted, and the
+    // bound itself is coverage beside the finding.
+    assert_eq!(r["detail"]["display"].as_u64(), Some(10_000));
+    let cov = all_coverage(&html(&page));
+    assert!(
+        cov.iter()
+            .any(|(id, w)| id == "transport.mixed-content" && w.contains(&"node-bound".to_owned())),
+        "{cov:?}"
+    );
+    // The 10,001st element is the one that matters: an http script past a
+    // page of 10,000 earlier loads is still found.
+    let mut page = String::new();
+    for i in 0..10_500 {
+        let _ = write!(page, "<img src=\"http://h{i}.example.net/a.png\">");
+    }
+    page.push_str("<script src=\"http://evil.example.net/x.js\"></script>");
+    let reports = judge(&html(&page));
+    let r = one(&reports, "transport.mixed-content");
+    assert_eq!(r["severity"], "medium");
 }
 
 // ---- sensitive forms ------------------------------------------------------
@@ -1006,6 +1484,17 @@ fn a_public_page_for_a_signed_in_request_is_a_tentative_hint_and_never_holds_the
 }
 
 #[test]
+fn an_over_limit_cache_control_is_coverage_only_never_cacheable_auth() {
+    // `public` first, `no-store` past the 2,000 byte read limit: the unread
+    // suffix can forbid caching, so the absence of a prohibition is unproven.
+    let value = format!("public, max-age=60, x-pad={}, no-store", "a".repeat(2100));
+    let c = account(&value, Some("session=1"));
+    let (fired, coverage) = covered(&c, "transport.cacheable-auth");
+    assert!(!fired);
+    assert_eq!(coverage.len(), 1, "{coverage:?}");
+}
+
+#[test]
 fn private_no_store_anonymous_vary_and_static_responses_are_not_cacheable_auth() {
     let signed = Some("sid=1");
     for (cache, cookie) in [
@@ -1052,6 +1541,103 @@ fn an_ordinary_page_gets_nothing_from_this_pack() {
     page.response.push(("Cache-Control", "no-store".to_owned()));
     page.request.push(("Cookie", "sid=abc".to_owned()));
     silent(&page);
+}
+
+#[test]
+fn transport_and_secret_bounds_are_coverage_never_a_finding() {
+    let pad = |n: usize| "lorem ipsum dolor sit amet ".repeat(n);
+    let read_cut = vec![vec!["read-cut".to_owned()]];
+    // A key past the 1 MiB read limit is not seen: coverage, no finding.
+    let page = html(&format!("{}{}", pad(41_000), aws_key()));
+    assert_eq!(
+        covered(&page, "disclosure.secret-aws-access-key"),
+        (false, read_cut)
+    );
+    let page_ok = html(&format!("<p>{}</p>", aws_key()));
+    assert_eq!(
+        covered(&page_ok, "disclosure.secret-aws-access-key"),
+        (true, vec![])
+    );
+    // A mixed-content script past 500 earlier loads is found; a whole page of
+    // `https` loads is not a finding and not coverage.
+    let mut body = String::new();
+    for i in 0..600 {
+        let _ = write!(body, "<img src=\"https://h{i}.example.net/a.png\">");
+    }
+    body.push_str("<script src=\"http://evil.example.net/x.js\"></script>");
+    assert!(fires(&html(&body), "transport.mixed-content"));
+    // A form posting to http, after more than 64 harmless forms, is found.
+    let mut body = String::new();
+    for i in 0..100 {
+        let _ = write!(body, "<form action=\"/f{i}\"><input name=\"q\"></form>");
+    }
+    body.push_str(
+        "<form action=\"http://pay.example.net/p\"><input type=\"password\" name=\"pw\"></form>",
+    );
+    assert!(fires(&html(&body), "transport.form-http"));
+    // More than 200 fields before the password: said, never a clean pass.
+    let mut body = String::from("<form action=\"http://pay.example.net/p\">");
+    for i in 0..250 {
+        let _ = write!(body, "<input name=\"f{i}\">");
+    }
+    body.push_str("<input type=\"password\" name=\"pw\"></form>");
+    let (found, cov) = covered(&html(&body), "transport.form-http");
+    assert!(!found);
+    assert_eq!(cov.len(), 1, "{cov:?}");
+    // A session cookie named after the 64th name of a Cookie header: said.
+    let mut c = html("<p>x</p>");
+    c.status = 200;
+    c.request.push((
+        "Cookie",
+        (0..70)
+            .map(|i| format!("n{i}=1"))
+            .chain(["sid=abc".to_owned()])
+            .collect::<Vec<_>>()
+            .join("; "),
+    ));
+    c.response
+        .push(("Cache-Control", "public, max-age=60".to_owned()));
+    let (found, cov) = covered(&c, "transport.cacheable-auth");
+    assert!(!found);
+    assert_eq!(cov.len(), 1, "{cov:?}");
+}
+
+#[test]
+fn a_key_the_client_may_have_sent_in_a_body_not_read_whole_is_coverage_never_a_finding() {
+    // bn-g3fx: an echo is ruled out only when the request body was searched
+    // whole. A body the engine cut, or one that exists but was not kept,
+    // may hold the key past what is here: coverage, never a finding.
+    const CHECK: &str = "disclosure.secret-aws-access-key";
+    let key = aws_key();
+    let page = |state: BodyState, cut: bool| {
+        let mut c = html(&format!("<p>reflected {key}</p>"));
+        c.method = "POST";
+        c.req_body = state;
+        c.req_cut = cut;
+        c
+    };
+    let kept = |text: String| BodyState::Buffered {
+        decoded: text.into_bytes(),
+        raw: None,
+    };
+    let unread = vec![vec!["request-unread".to_owned()]];
+    assert_eq!(
+        covered(&page(kept("a=1&pad=xxxx".to_owned()), true), CHECK),
+        (false, unread.clone())
+    );
+    for state in [BodyState::Streamed, BodyState::TooLarge] {
+        assert_eq!(covered(&page(state, false), CHECK), (false, unread.clone()));
+    }
+    // The key in the kept prefix of a cut body: an echo, with nothing to say.
+    assert_eq!(
+        covered(&page(kept(format!("k={key}&pad")), true), CHECK),
+        (false, vec![])
+    );
+    // A whole body without the key, or no body at all: the key is the
+    // server's own and is reported.
+    for state in [kept("a=1".to_owned()), BodyState::None] {
+        assert_eq!(covered(&page(state, false), CHECK), (true, vec![]));
+    }
 }
 
 // ---- bn-35jk: HTML error pages, listings of serve-index and IIS -----------

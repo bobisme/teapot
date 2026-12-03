@@ -678,6 +678,9 @@ pub struct Document {
     work: std::cell::Cell<u64>,
     /// The node handles given out (`query.rs`).
     handles: std::cell::RefCell<query::Registry>,
+    /// Per element: (actually disabled, has a form owner), computed in one
+    /// pass on the first such lookup (`query.rs`).
+    control_facts: std::cell::OnceCell<HashMap<Handle, (bool, bool)>>,
 }
 
 impl fmt::Debug for Document {
@@ -820,6 +823,7 @@ impl Document {
             limits: *limits,
             work: std::cell::Cell::new(0),
             handles: std::cell::RefCell::default(),
+            control_facts: std::cell::OnceCell::new(),
         }
     }
 

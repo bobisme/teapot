@@ -326,6 +326,7 @@ fn health_view(hr: &CheckHealthRow) -> CheckHealthView {
         failures: hr.failures,
         queue_skips: hr.queue_skips,
         consecutive_failures: hr.consecutive_failures,
+        coverage: hr.coverage.clone(),
         quarantines: hr.quarantines,
         last_failure: hr.last_failure.clone(),
     }

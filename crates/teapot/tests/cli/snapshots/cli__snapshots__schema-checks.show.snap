@@ -338,6 +338,16 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "coverage": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "default": {},
+            "description": "Passive calls that could not fully judge their flow, by reason word\n(`read-cut`, `body-cut-by-engine`, `parser-list`, ...). Coverage, never\nfindings: a bound reached is neither a clean pass nor a finding.",
+            "type": "object"
+          },
           "failures": {
             "description": "Calls that failed: a runtime error, a bad result, or a budget limit\n(an instruction or time limit), all counted the same.",
             "format": "uint64",

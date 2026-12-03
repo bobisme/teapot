@@ -19,7 +19,10 @@
 --   page that merely echoes or encodes the payload cannot show:
 --     tag     an element named after the marker (`<tpxssa>`);
 --     attr    an attribute named after the marker (`tpxssa=1`);
---     url     a link attribute that starts with `javascript:` and holds the marker;
+--     url     a link attribute that starts with `javascript:` and holds the marker,
+--             on an element where it runs (a, area, form, button, input, iframe,
+--             frame; not script src, img src, link href, object data or embed
+--             src: those fetch, and have no javascript: handler);
 --     code    the marker call outside every string and comment of a script.
 --   An HTML-encoded reflection (`&lt;tpxssa&gt;`), a value inside a JSON
 --   string, or a body that is not HTML gives nothing.
@@ -52,7 +55,6 @@
 local t = require("teapot")
 
 local MAX_CONTEXTS = 4
-local MAX_SCRIPTS = 16
 local MAX_LEX_STEPS = 400000
 local MAX_PREFIX = 24
 
@@ -222,7 +224,70 @@ local function marker_in_code(text, marker)
   return false
 end
 
+-- The attributes where a `javascript:` URL runs when a person follows or
+-- loads it, by element (bn-g3fx, gap G9). `<script src>`, `<img src>`,
+-- `<link href>`, `<object data>`, `<embed src>`, `<source>`, `<audio>` and
+-- `<video>` never run one, so a `javascript:` value there is not a proof.
+-- Some of the pairs run only in a STATE (round 16), so they are proven by
+-- the state, never by the pair alone:
+--   * `area[href]` only inside a `map`; `frame[src]` only inside a `frameset`;
+--   * `formaction` only on a control that submits: `input` of type submit or
+--     image, `button` of type submit (the default for a missing or unknown
+--     type), not disabled (nor under a disabled fieldset, outside its first
+--     legend: judged control by control, never for the whole page), and with a form
+--     owner: an ancestor form (when it has no `form` attribute) or a `form`
+--     attribute naming a form of the document.
+-- (`node:disabled()` and `node:has_form_owner()` are computed from the real tree.)
+-- `a[href]` (clicked), `iframe[src]` (loaded) and `form[action]` (submitted)
+-- need no further state: a form with no submit control still submits on Enter.
+local URL_RUNS = {
+  a = { "href" },
+  form = { "action" },
+  iframe = { "src" },
+}
 local URL_ATTRS = { "href", "src", "action", "formaction", "data" }
+
+-- Is the value a `javascript:` URL that holds the marker? The WHATWG URL
+-- parser's preprocessing, exactly, then its scheme state:
+--   1. strip leading and trailing C0 controls and U+0020 only;
+--   2. remove every ASCII tab or newline (U+0009, U+000A, U+000D) anywhere;
+--   3. the scheme is the leading ASCII letter followed by ASCII letters,
+--      digits, `+`, `-` or `.`, up to the first `:`; compared without case.
+-- Any other byte before the `:` (an inner space, a form feed, another C0
+-- control, a non-ASCII byte) means no `javascript:` URL. The value is an
+-- attribute VALUE: the HTML parser has already decoded character references.
+local function runs_marker(v, want)
+  if not v then return false end
+  local url = v:gsub("^[%z\1-\32]+", ""):gsub("[%z\1-\32]+$", ""):gsub("[\t\n\r]", "")
+  local scheme, rest = url:match("^(%a[%w%+%-%.]*):(.*)$")
+  if not scheme or scheme:lower() ~= "javascript" then return false end
+  return (scheme .. ":" .. rest):lower():find(want, 1, true) ~= nil
+end
+
+-- Is this control one that submits, apart from its form owner and any
+-- fieldset around it? The HTML type state, exactly: an enumerated attribute
+-- is matched ASCII case-insensitively and NEVER trimmed.
+--   `input`: only `submit` or `image`; every other value (` submit ` too) is
+--     the Text state.
+--   `button`: a missing or invalid type is the Auto state and submits, unless
+--     the button has `command` or `commandfor`, or its parent is `select`;
+--     `reset` and `button`, exactly, do not submit.
+local function submit_kind(node)
+  if node:attr("disabled") ~= nil then return false end
+  local tag = tostring(node.tag):lower()
+  local kind = (node:attr("type") or ""):lower()
+  if tag == "input" then
+    return kind == "submit" or kind == "image"
+  elseif tag == "button" then
+    if kind == "button" or kind == "reset" then return false end
+    if kind ~= "submit" then
+      if node:attr("command") ~= nil or node:attr("commandfor") ~= nil then return false end
+      if node.parent_tag == "select" then return false end
+    end
+    return true
+  end
+  return false
+end
 
 -- Does the parsed answer show what the payload made?
 local function proves(doc, proof, marker)
@@ -231,25 +296,50 @@ local function proves(doc, proof, marker)
   elseif proof == "attr" then
     return #doc:select("[" .. marker .. "]") > 0
   elseif proof == "url" then
-    local parts = {}
-    for _, a in ipairs(URL_ATTRS) do parts[#parts + 1] = "[" .. a .. "*='" .. marker .. "' i]" end
-    local found = doc:select(table.concat(parts, ","))
     local want = marker:lower()
-    for i = 1, math.min(#found, 32) do
-      local node = found[i]
-      for _, a in ipairs(URL_ATTRS) do
-        local v = node:attr(a)
-        if v then
-          local flat = v:gsub("[%s%c]", ""):lower()
-          if flat:sub(1, 11) == "javascript:" and flat:find(want, 1, true) then return true end
+    local function has(attr) return "[" .. attr .. "*='" .. marker .. "' i]" end
+    -- ONE selector list for every URL pair: one walk of the whole document,
+    -- so no pair can starve another of the page's work budget (a page of
+    -- unrelated nodes costs one scan, not seven). Every node it returns (up
+    -- to the API's own bound of 10,000: docs/limits.md) is dispatched by its
+    -- tag and attribute.
+    local selector = table.concat({
+      "a" .. has("href"),
+      "form" .. has("action"),
+      "iframe" .. has("src"),
+      "map area" .. has("href"),
+      "frameset frame" .. has("src"),
+      "button" .. has("formaction"),
+      "input" .. has("formaction"),
+    }, ", ")
+    local nodes = doc:select(selector)
+    for i = 1, #nodes do
+      local node = nodes[i]
+      local tag = tostring(node.tag):lower()
+      if tag == "a" or tag == "area" then
+        if runs_marker(node:attr("href"), want) then return true end
+      elseif tag == "form" then
+        if runs_marker(node:attr("action"), want) then return true end
+      elseif tag == "iframe" or tag == "frame" then
+        if runs_marker(node:attr("src"), want) then return true end
+      elseif tag == "button" or tag == "input" then
+        -- formaction: only on a control that submits, per node: a submit
+        -- control, not actually disabled (its own attribute or a fieldset
+        -- around it), with a form owner, and the marker.
+        if submit_kind(node) and not node:disabled() and node:has_form_owner()
+          and runs_marker(node:attr("formaction"), want) then
+          return true
         end
       end
     end
     return false
   else -- code
     local scripts = doc:select("script")
-    for i = 1, math.min(#scripts, MAX_SCRIPTS) do
-      local text = scripts[i].text
+    -- Every script the API returned is read (its own work budget ends the
+    -- loop quietly: a bound never becomes a finding, docs/limits.md).
+    for i = 1, #scripts do
+      local ok, text = pcall(function() return scripts[i].text end)
+      if not ok then return false end
       if text and text:find(marker, 1, true) and marker_in_code(text, marker) then return true end
     end
     return false

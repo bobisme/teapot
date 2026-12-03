@@ -121,7 +121,7 @@ impl OpRunner for Fake {
 
 fn setup() -> Setup {
     Box::new(|lua: &Lua| {
-        check_setup(&[])(lua)?;
+        check_setup(crate::loader::bundled::LIBRARY)(lua)?;
         let bundled = ALL
             .iter()
             .find(|b| b.name == "active-xss")
@@ -508,6 +508,365 @@ fn the_planted_testbed_payload_shapes_are_the_ones_sent() {
 }
 
 #[test]
+fn a_javascript_url_where_the_browser_never_runs_it_is_not_a_proof() {
+    // DVWA's CSP page writes the value into `<script src>` (bn-g3fx, G9): a
+    // `javascript:` URL does not run there, nor in `img src` or `link href`.
+    fn echo_in(tag: &'static str) -> Page {
+        Arc::new(move |n, payload| {
+            let inner = match tag {
+                "script" => format!("<script src=\"{}\"></script>", esc(payload)),
+                "img" => format!("<img src=\"{}\">", esc(payload)),
+                "link" => format!("<link rel=stylesheet href=\"{}\">", esc(payload)),
+                "object" => format!("<object data=\"{}\"></object>", esc(payload)),
+                "embed" => format!("<embed src=\"{}\">", esc(payload)),
+                _ => unreachable!(),
+            };
+            html(&shell(&inner), 100 + n as u64)
+        })
+    }
+    for tag in ["script", "img", "link", "object", "embed"] {
+        let out = run(
+            echo_in(tag),
+            Some(probe(&["html-attr-url"], "")),
+            usize::MAX,
+        );
+        assert!(!out.attempts.is_empty(), "{tag}: the payload was sent");
+        assert_no_report(&out);
+    }
+}
+
+#[test]
+fn the_scheme_is_read_by_the_url_parser_rules_not_by_dropping_every_space() {
+    // (rewrite of `javascript:`, runs in a browser)
+    let cases: [(&str, bool); 9] = [
+        ("java script:", false),
+        ("java\u{c}script:", false),
+        ("java\u{1}script:", false),
+        ("javascri\u{440}t:", false),
+        ("java\u{9}script:", true),
+        ("java\u{a}script:", true),
+        ("\u{1} javascript:", true),
+        ("JAVASCRIPT:", true),
+        ("jav\u{d}ascript:", true),
+    ];
+    for (scheme, runs) in cases {
+        let fill: Page = Arc::new(move |n, payload| {
+            let value = payload.replacen("javascript:", scheme, 1);
+            html(
+                &shell(&format!("<a href=\"{}\">go</a>", esc(&value))),
+                100 + n as u64,
+            )
+        });
+        let out = run(fill, Some(probe(&["html-attr-url"], "")), usize::MAX);
+        if runs {
+            assert_eq!(
+                only(&out).confidence,
+                teapot_core::findings::Confidence::Firm,
+                "{scheme:?}"
+            );
+        } else {
+            assert_no_report(&out);
+        }
+    }
+}
+
+#[test]
+fn submit_state_follows_the_html_type_state_exactly() {
+    // (control markup with `{}` for the payload, is a sink)
+    let cases: [(&str, bool); 11] = [
+        (
+            "<template><div id=f></div></template><form id=f></form><button form=f formaction=\"{}\">go</button>",
+            true,
+        ),
+        (
+            "<template><form id=f></form></template><button form=f formaction=\"{}\">go</button>",
+            false,
+        ),
+        (
+            "<form><button type=\" reset \" formaction=\"{}\">go</button></form>",
+            true,
+        ),
+        (
+            "<form><input type=\" submit \" formaction=\"{}\"></form>",
+            false,
+        ),
+        (
+            "<form><input type=\"SUBMIT\" formaction=\"{}\"></form>",
+            true,
+        ),
+        (
+            "<form><button type=\"RESET\" formaction=\"{}\">go</button></form>",
+            false,
+        ),
+        (
+            "<form><button command=\"show-modal\" formaction=\"{}\">go</button></form>",
+            false,
+        ),
+        (
+            "<form><button commandfor=\"x\" formaction=\"{}\">go</button></form>",
+            false,
+        ),
+        (
+            "<form><select><button formaction=\"{}\">go</button></select></form>",
+            false,
+        ),
+        (
+            "<form><button type=\" submit \" formaction=\"{}\">go</button></form>",
+            true,
+        ),
+        (
+            "<form><button type=\"button\" formaction=\"{}\">go</button></form>",
+            false,
+        ),
+    ];
+    for (markup, sink) in cases {
+        let fill: Page = Arc::new(move |n, payload| {
+            html(&shell(&markup.replace("{}", &esc(payload))), 100 + n as u64)
+        });
+        let out = run(fill, Some(probe(&["html-attr-url"], "")), usize::MAX);
+        if sink {
+            assert_eq!(
+                only(&out).confidence,
+                teapot_core::findings::Confidence::Firm,
+                "{markup}"
+            );
+        } else {
+            assert_eq!(out.reports.len(), 0, "{markup}");
+        }
+    }
+}
+
+#[test]
+fn a_javascript_url_in_an_element_that_runs_it_is_still_found_firm() {
+    // The true positives that stay: anchor, form action, iframe src.
+    for (name, page) in [
+        ("a", "<a href=\"{}\">go</a>"),
+        ("form", "<form action=\"{}\"><input></form>"),
+        ("iframe", "<iframe src=\"{}\"></iframe>"),
+    ] {
+        let fill: Page = Arc::new(move |n, payload| {
+            html(&shell(&page.replace("{}", &esc(payload))), 100 + n as u64)
+        });
+        let out = run(fill, Some(probe(&["html-attr-url"], "")), usize::MAX);
+        let r = only(&out);
+        assert_eq!(
+            r.confidence,
+            teapot_core::findings::Confidence::Firm,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn formaction_and_other_stateful_pairs_prove_only_in_their_state() {
+    let found = |page: &'static str| -> bool {
+        let fill: Page = Arc::new(move |n, payload| {
+            html(&shell(&page.replace("{}", &esc(payload))), 100 + n as u64)
+        });
+        let out = run(fill, Some(probe(&["html-attr-url"], "")), usize::MAX);
+        assert!(!out.attempts.is_empty(), "{page}: the payload was sent");
+        if out.reports.is_empty() {
+            return false;
+        }
+        assert_eq!(
+            out.reports[0].confidence,
+            teapot_core::findings::Confidence::Firm,
+            "{page}"
+        );
+        true
+    };
+    // A control that submits, in a form or linked to one: firm.
+    for page in [
+        "<form><button formaction=\"{}\">go</button></form>",
+        "<form><button type=\"submit\" formaction=\"{}\">go</button></form>",
+        "<form><button type=\"bogus\" formaction=\"{}\">go</button></form>",
+        "<form><input type=\"submit\" formaction=\"{}\"></form>",
+        "<form><input type=\"IMAGE\" formaction=\"{}\"></form>",
+        "<form id=\"f\"></form><button form=\"f\" formaction=\"{}\">go</button>",
+        "<form id=\"f\"><button form=\"f\" formaction=\"{}\">go</button></form>",
+        "<map name=\"m\"><area href=\"{}\"></map>",
+        // A misnested control outside the form's subtree is parser-owned.
+        "<div><form action=\"/m\"></div><button formaction=\"{}\">go</button></form>",
+        // The first element with the id is the form.
+        "<form id=\"f\"></form><div id=\"f\"></div><button form=\"f\" formaction=\"{}\">go</button>",
+        // An unrelated disabled fieldset beside an enabled owned submit.
+        "<fieldset disabled><input></fieldset><form><button formaction=\"{}\">go</button></form>",
+        // Identical markup is counted, not keyed: a disabled copy never taints an enabled one.
+        "<form><fieldset disabled><button formaction=\"{}\">go</button></fieldset><button formaction=\"{}\">go</button></form>",
+        "<form><fieldset disabled><button formaction=\"{}\">go</button><button formaction=\"{}\">go</button></fieldset><button formaction=\"{}\">go</button></form>",
+        // Whatever comes before the first legend does not matter.
+        "<form><fieldset disabled><span></span><legend><button formaction=\"{}\">go</button></legend></fieldset></form>",
+        // The first legend of a disabled fieldset is not disabled.
+        "<form><fieldset disabled><legend><button formaction=\"{}\">go</button></legend></fieldset></form>",
+    ] {
+        assert!(found(page), "{page}");
+    }
+    // A control that cannot submit, or has no form owner: no proof.
+    for page in [
+        "<form><input type=\"text\" formaction=\"{}\"></form>",
+        "<form><input formaction=\"{}\"></form>",
+        "<form><button type=\"button\" formaction=\"{}\">go</button></form>",
+        "<form><button type=\"reset\" formaction=\"{}\">go</button></form>",
+        "<form><button disabled formaction=\"{}\">go</button></form>",
+        "<form><input type=\"submit\" disabled formaction=\"{}\"></form>",
+        "<fieldset disabled><form><button formaction=\"{}\">go</button></form></fieldset>",
+        "<form><fieldset disabled><button formaction=\"{}\">go</button></fieldset></form>",
+        "<form><fieldset disabled><legend>x</legend><button formaction=\"{}\">go</button></fieldset></form>",
+        "<form><fieldset disabled><button formaction=\"{}\">go</button><button formaction=\"{}\">go</button></fieldset></form>",
+        // An inner disabled fieldset inside the exempting legend disables it.
+        "<form><fieldset disabled><legend><fieldset disabled><button formaction=\"{}\">go</button></fieldset></legend></fieldset></form>",
+        // A second legend is not exempt.
+        "<form><fieldset disabled><legend>x</legend><legend><button formaction=\"{}\">go</button></legend></fieldset></form>",
+        "<button formaction=\"{}\">go</button>",
+        "<input type=\"submit\" formaction=\"{}\">",
+        "<button form=\"nowhere\" formaction=\"{}\">go</button>",
+        // An earlier non-form element with the id defeats `form=`.
+        "<div id=\"f\"></div><form id=\"f\"></form><button form=\"f\" formaction=\"{}\">go</button>",
+        "<form><button form=\"nowhere\" formaction=\"{}\">go</button></form>",
+        "<area href=\"{}\">",
+        "<frame src=\"{}\">",
+    ] {
+        assert!(!found(page), "{page}");
+    }
+}
+
+#[test]
+fn unrelated_nodes_cannot_starve_the_last_pair_of_the_document_budget() {
+    // ~200,000 sibling <br> before the real sink: one selector list walks the
+    // document once, so the owned formaction input is still reached.
+    let fill: Page = Arc::new(|n, payload| {
+        html(
+            &shell(&format!(
+                "{}<form><input type=\"submit\" formaction=\"{}\"></form>",
+                "<br>".repeat(200_000),
+                esc(payload)
+            )),
+            100 + n as u64,
+        )
+    });
+    let out = run(fill, Some(probe(&["html-attr-url"], "")), usize::MAX);
+    assert_eq!(
+        only(&out).confidence,
+        teapot_core::findings::Confidence::Firm
+    );
+}
+
+#[test]
+fn a_reflection_in_the_twentieth_script_is_still_proven() {
+    // Every script the API returns is read: no cap of 16.
+    let fill: Page = Arc::new(|n, payload| {
+        let plain = "<script>var b = 1;</script>".repeat(19);
+        let v = payload.replace('<', "\\x3c").replace('>', "\\x3e");
+        html(
+            &shell(&format!("{plain}<script>var a = '{v}';</script>")),
+            100 + n as u64,
+        )
+    });
+    let out = run(
+        fill,
+        Some(probe(&["script-string-single"], "'\"")),
+        usize::MAX,
+    );
+    assert_eq!(
+        only(&out).confidence,
+        teapot_core::findings::Confidence::Firm
+    );
+}
+
+#[test]
+fn many_decoys_below_a_deep_shared_chain_never_use_up_the_document_budget() {
+    // ~9,000 unowned submit buttons holding the probe under a 225-deep chain,
+    // then one owned javascript: sink: the per-candidate decision is a table
+    // read, so the budget is not spent before the real sink.
+    let fill: Page = Arc::new(|n, payload| {
+        let decoy = format!("<button formaction=\"/p?q={}\">x</button>", esc(payload));
+        html(
+            &shell(&format!(
+                "{}{}{}<form><button formaction=\"{}\">go</button></form>",
+                "<div>".repeat(225),
+                decoy.repeat(9000),
+                "</div>".repeat(225),
+                esc(payload)
+            )),
+            100 + n as u64,
+        )
+    });
+    let out = run(fill, Some(probe(&["html-attr-url"], "")), usize::MAX);
+    assert_eq!(
+        only(&out).confidence,
+        teapot_core::findings::Confidence::Firm
+    );
+}
+
+#[test]
+fn decoys_never_use_up_the_budget_of_an_executable_pair() {
+    // 32 `img src` decoys that hold the probe, then one anchor: firm.
+    let fill: Page = Arc::new(|n, payload| {
+        let decoys = format!("<img src=\"{}\">", esc(payload)).repeat(32);
+        html(
+            &shell(&format!("{decoys}<a href=\"{}\">go</a>", esc(payload))),
+            100 + n as u64,
+        )
+    });
+    let out = run(fill, Some(probe(&["html-attr-url"], "")), usize::MAX);
+    assert_eq!(
+        only(&out).confidence,
+        teapot_core::findings::Confidence::Firm
+    );
+    // 40 anchors, only the last holds the probe: the selector sees only it.
+    let fill: Page = Arc::new(|n, payload| {
+        let plain = "<a href=\"/x\">x</a>".repeat(40);
+        html(
+            &shell(&format!("{plain}<a href=\"{}\">go</a>", esc(payload))),
+            100 + n as u64,
+        )
+    });
+    let out = run(fill, Some(probe(&["html-attr-url"], "")), usize::MAX);
+    assert_eq!(
+        only(&out).confidence,
+        teapot_core::findings::Confidence::Firm
+    );
+    // About 1,990 unowned submit buttons holding the probe without running
+    // it (half name no form, half sit outside any form), then one owned
+    // button that runs it: the ownership lookup is amortized, so the
+    // document budget is not spent before the real sink. Firm, no abort.
+    let fill: Page = Arc::new(|n, payload| {
+        let plain = format!("<button formaction=\"/p?q={}\">x</button>", esc(payload)).repeat(995);
+        let named = format!(
+            "<button form=\"nowhere\" formaction=\"/p?q={}\">x</button>",
+            esc(payload)
+        )
+        .repeat(995);
+        html(
+            &shell(&format!(
+                "{plain}{named}<form><button formaction=\"{}\">go</button></form>",
+                esc(payload)
+            )),
+            100 + n as u64,
+        )
+    });
+    let out = run(fill, Some(probe(&["html-attr-url"], "")), usize::MAX);
+    assert_eq!(
+        only(&out).confidence,
+        teapot_core::findings::Confidence::Firm
+    );
+    // 40 anchors that all hold the probe but never run it, then one that does
+    // (the 41st candidate of the pair): every candidate is looked at, firm.
+    let fill: Page = Arc::new(|n, payload| {
+        let junk = format!("<a href=\"/p?q={}\">x</a>", esc(payload)).repeat(40);
+        html(
+            &shell(&format!("{junk}<a href=\"{}\">go</a>", esc(payload))),
+            100 + n as u64,
+        )
+    });
+    let out = run(fill, Some(probe(&["html-attr-url"], "")), usize::MAX);
+    assert_eq!(
+        only(&out).confidence,
+        teapot_core::findings::Confidence::Firm
+    );
+}
+
+#[test]
 fn a_payload_is_never_sent_where_the_probe_saw_its_characters_encoded() {
     // HTML text with everything encoded: nothing to send.
     let c = context("html-text");
@@ -800,7 +1159,7 @@ fn the_sends_stay_within_the_declared_payloads_of_each_profile() {
 fn the_check_declares_what_the_planner_counts() {
     let regs = {
         let lua = Lua::new();
-        (check_setup(&[]))(&lua).expect("setup");
+        (check_setup(crate::loader::bundled::LIBRARY))(&lua).expect("setup");
         let bundled = ALL
             .iter()
             .find(|b| b.name == "active-xss")

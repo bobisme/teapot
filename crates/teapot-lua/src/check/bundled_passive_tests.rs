@@ -45,7 +45,7 @@ const MARKER: &str = "TESTMARKER-cookie-value-9f3a";
 /// The bundled scripts, loaded as the engine loads them.
 fn pack() -> Setup {
     Box::new(|lua: &Lua| {
-        check_setup(&[])(lua)?;
+        check_setup(crate::loader::bundled::LIBRARY)(lua)?;
         let files: Vec<ScriptFile> = ALL
             .iter()
             .map(|b| {
@@ -215,6 +215,29 @@ fn snapshot(c: &Case) -> FlowSnapshot {
 /// Runs every check of the pack on `case`; the reports by check id (only
 /// the checks that reported).
 fn judge(case: &Case) -> Vec<(String, Json)> {
+    let mut out = judge_raw(case);
+    out.retain(|(_, r)| r.get("coverage").is_none());
+    out
+}
+
+/// The coverage records (check id, reasons) of `case`.
+fn coverage_of(case: &Case) -> Vec<(String, Vec<String>)> {
+    judge_raw(case)
+        .into_iter()
+        .filter_map(|(id, r)| {
+            let words = r.get("coverage")?.as_array()?;
+            Some((
+                id,
+                words
+                    .iter()
+                    .filter_map(|w| w.as_str().map(str::to_owned))
+                    .collect(),
+            ))
+        })
+        .collect()
+}
+
+fn judge_raw(case: &Case) -> Vec<(String, Json)> {
     let host = CheckHost::start(Limits::default(), Arc::new(Quiet), pack()).expect("start");
     let flow = Arc::new(snapshot(case));
     let mut out = Vec::new();
@@ -702,6 +725,49 @@ fn a_session_token_in_the_url_is_found_by_name_and_never_by_value() {
     );
 }
 
+#[test]
+fn the_socket_io_transport_id_is_not_a_session_in_the_url() {
+    // Engine.IO writes its connection id as `sid` in the query (bn-g3fx).
+    let mut c = page(GOOD);
+    for target in [
+        "/socket.io/?EIO=4&transport=polling&sid=AbCdEfGhIjKlMnOpQrSt",
+        "/engine.io/?EIO=3&transport=websocket&sid=AbCdEfGhIjKlMnOpQrSt",
+    ] {
+        c.target = target;
+        assert!(
+            !ids(&judge(&c)).contains(&"cookies.session-in-url"),
+            "{target}"
+        );
+    }
+    // A real session id in an ordinary query still fires, and so does
+    // another session parameter next to a transport one.
+    for target in [
+        "/account?sid=AbCdEfGhIjKlMnOpQrSt",
+        "/account?transport=car&sid=AbCdEfGhIjKlMnOpQrSt",
+        "/account?EIO=4&sid=AbCdEfGhIjKlMnOpQrSt",
+        "/account?EIO=4&transport=websocket&sid=AbCdEfGhIjKlMnOpQrSt",
+        "/sock/x?EIO=3&transport=websocket&sid=AbCdEfGhIjKlMnOpQrSt",
+        "/socket.io/?EIO=999&transport=websocket&sid=AbCdEfGhIjKlMnOpQrSt",
+        "/socket.io/?sid=AbCdEfGhIjKlMnOpQrSt",
+        "/socket.io/?EIO=4&transport=webtransport&sid=AbCdEfGhIjKlMnOpQrSt",
+        "/account?EIO=x&transport=polling&sid=AbCdEfGhIjKlMnOpQrSt",
+        "/socket.io/?EIO=4&transport=polling&PHPSESSID=AbCdEfGhIjKlMnOpQrSt",
+        // Not one coherent tuple: a duplicate sid, EIO or transport, or a path
+        // that is not the endpoint itself.
+        "/socket.io/?EIO=4&transport=polling&sid=AbCdEfGhIjKlMnOpQrSt&sid=ZyXwVuTsRqPoNmLkJiHg",
+        "/socket.io/?EIO=4&EIO=3&transport=polling&sid=AbCdEfGhIjKlMnOpQrSt",
+        "/socket.io/?EIO=4&transport=polling&transport=websocket&sid=AbCdEfGhIjKlMnOpQrSt",
+        "/socket.io/account?EIO=4&transport=polling&sid=AbCdEfGhIjKlMnOpQrSt",
+        "/account/session?EIO=4&transport=polling&sid=AbCdEfGhIjKlMnOpQrSt",
+    ] {
+        c.target = target;
+        assert!(
+            ids(&judge(&c)).contains(&"cookies.session-in-url"),
+            "{target}"
+        );
+    }
+}
+
 // ---- CORS ---------------------------------------------------------------
 
 fn cors(origin: Option<&str>, headers: &[(&'static str, &str)]) -> Case {
@@ -819,4 +885,158 @@ fn write_methods_for_other_sites_are_a_tentative_hint() {
         ],
     ));
     assert_eq!(cors_ids(&wild), ["cors.broad-policy"]);
+}
+
+#[test]
+fn a_cookie_is_judged_as_the_last_line_of_its_identity_leaves_it() {
+    // bn-g3fx: a later line of the same identity (name, Domain, Path) wins in
+    // a browser. A correction leaves one protected cookie; a deletion leaves
+    // none: neither reports the earlier line.
+    let corrected = setting(
+        true,
+        &[
+            "sid=real; Path=/",
+            "sid=real; Path=/; Secure; HttpOnly; SameSite=Lax",
+        ],
+    );
+    assert!(
+        cookie_ids(&judge(&corrected)).is_empty(),
+        "{:?}",
+        judge(&corrected)
+    );
+    let deleted = setting(true, &["sid=real; Path=/", "sid=; Max-Age=0; Path=/"]);
+    assert!(
+        cookie_ids(&judge(&deleted)).is_empty(),
+        "{:?}",
+        judge(&deleted)
+    );
+    // The other order: the bare line is the one left, so it reports.
+    let worsened = setting(
+        true,
+        &[
+            "sid=real; Path=/; Secure; HttpOnly; SameSite=Lax",
+            "sid=real; Path=/",
+        ],
+    );
+    let reports = judge(&worsened);
+    let mut got = cookie_ids(&reports);
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        [
+            "cookies.no-httponly",
+            "cookies.no-samesite",
+            "cookies.no-secure"
+        ]
+    );
+    // Another Path is another cookie: the bare one is still judged.
+    let two = setting(
+        true,
+        &[
+            "sid=a; Path=/",
+            "sid=b; Path=/x; Secure; HttpOnly; SameSite=Lax",
+        ],
+    );
+    assert!(cookie_ids(&judge(&two)).contains(&"cookies.no-secure"));
+}
+
+#[test]
+fn a_default_path_or_a_host_only_domain_is_the_same_cookie_as_the_explicit_one() {
+    // bn-g3fx: the identity is the one a browser stores (RFC 6265 5.3): no
+    // Path means the request's default path, and no Domain means the request
+    // host. On /app/page, `Path=/app` and no Path are one cookie, and so are
+    // host-only and `Domain=<the host>`: a later line of either corrects or
+    // deletes the earlier.
+    let on_app = |lines: &[&str]| {
+        let mut c = setting(true, lines);
+        c.target = "/app/page?x=1";
+        c
+    };
+    for (first, last) in [
+        ("sid=real; Path=/app", "sid=; Max-Age=0"),
+        ("sid=real", "sid=; Max-Age=0; Path=/app"),
+        (
+            "sid=real; Path=/app",
+            "sid=real; Secure; HttpOnly; SameSite=Lax",
+        ),
+        ("sid=real; Path=nope", "sid=; Max-Age=0; Path=/app"),
+        (
+            "sid=real; Path=/",
+            "sid=; Max-Age=0; Path=/; Domain=shop.example.com",
+        ),
+        (
+            "sid=real; Path=/; Domain=.SHOP.example.com",
+            "sid=; Max-Age=0; Path=/",
+        ),
+        (
+            "sid=real; Path=/",
+            "sid=real; Path=/; Domain=shop.example.com; Secure; HttpOnly; SameSite=Lax",
+        ),
+    ] {
+        let reports = judge(&on_app(&[first, last]));
+        assert!(
+            cookie_ids(&reports).is_empty(),
+            "{first} / {last}: {reports:?}"
+        );
+    }
+    // Controls: the default path of /app/page is /app, not /app/page or /,
+    // and a parent Domain is another cookie: the bare first line is judged.
+    for (first, last) in [
+        ("sid=real", "sid=; Max-Age=0; Path=/"),
+        ("sid=real", "sid=; Max-Age=0; Path=/app/page"),
+        (
+            "sid=real; Path=/",
+            "sid=; Max-Age=0; Path=/; Domain=example.com",
+        ),
+    ] {
+        let reports = judge(&on_app(&[first, last]));
+        assert!(
+            cookie_ids(&reports).contains(&"cookies.no-secure"),
+            "{first} / {last}: {reports:?}"
+        );
+    }
+}
+
+#[test]
+fn header_and_cookie_bounds_are_coverage_never_a_finding() {
+    // More than 16 CSP policies: a sound one may be among the unread, so the
+    // weak verdict is withheld and said.
+    let weak = "script-src *";
+    let mut c = page(&[]);
+    for _ in 0..17 {
+        c.response
+            .push(("Content-Security-Policy", weak.to_owned()));
+    }
+    assert!(!ids(&judge(&c)).contains(&"headers.csp-weak"));
+    assert!(
+        coverage_of(&c)
+            .iter()
+            .any(|(id, w)| id == "headers.csp-weak" && w.contains(&"policy-cap".to_owned()))
+    );
+    // At the cap (16) the verdict is made.
+    let mut c = page(&[]);
+    for _ in 0..16 {
+        c.response
+            .push(("Content-Security-Policy", weak.to_owned()));
+    }
+    assert!(ids(&judge(&c)).contains(&"headers.csp-weak"));
+    // 65 session cookies set: the 65th is unread, so none is judged and it is said.
+    let mut c = page(&[]);
+    for i in 0..65 {
+        c.response
+            .push(("Set-Cookie", format!("sess{i}=abcdef; Path=/")));
+    }
+    // Absence evidence: a later duplicate may carry the flag, so no finding.
+    assert!(!ids(&judge(&c)).contains(&"cookies.no-httponly"));
+    assert!(
+        coverage_of(&c)
+            .iter()
+            .any(|(id, w)| id == "cookies.no-httponly" && w.contains(&"cookie-cap".to_owned()))
+    );
+    let mut c = page(&[]);
+    for i in 0..64 {
+        c.response
+            .push(("Set-Cookie", format!("sess{i}=abcdef; Path=/")));
+    }
+    assert_eq!(coverage_of(&c).len(), 0);
 }

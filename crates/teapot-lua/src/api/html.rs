@@ -115,7 +115,7 @@ struct HtmlNode {
 }
 
 /// The reference rows of `t.html` (`api/reference.rs`, slot bn-hpz2).
-pub const REFERENCE: [ApiEntry; 12] = [
+pub const REFERENCE: [ApiEntry; 15] = [
     ApiEntry {
         name: "t.html.parse",
         availability: Availability::Both,
@@ -171,10 +171,28 @@ pub const REFERENCE: [ApiEntry; 12] = [
         summary: "every attribute of the node as a table of name to value (names lower case)",
     },
     ApiEntry {
+        name: "node:disabled",
+        availability: Availability::Both,
+        signature: "node:disabled()",
+        summary: "whether a form control is actually disabled: it has the disabled attribute, or it sits in a fieldset that has one and not in that fieldset's first legend element child. Computed from the real tree; the first call (of this or has_form_owner()) makes one pass over the tree, charged once; each later call costs 1",
+    },
+    ApiEntry {
+        name: "node:has_form_owner",
+        availability: Availability::Both,
+        signature: "node:has_form_owner()",
+        summary: "whether the element has a form owner, as a browser decides it: with a form attribute, the FIRST element of the document with that id must be a form; without one, the parser's form association (a misnested control outside the form's subtree is still owned) or a form ancestor. The first call of this or disabled() makes one pass over the tree (charged once to the document's work budget); each later call costs 1",
+    },
+    ApiEntry {
         name: "node.tag",
         availability: Availability::Both,
         signature: "node.tag",
         summary: "the lower-case tag name",
+    },
+    ApiEntry {
+        name: "node.parent_tag",
+        availability: Availability::Both,
+        signature: "node.parent_tag",
+        summary: "the lower-case tag name of the node's parent element, or nil for a root; no work charge. For a decision that depends on where the parser put an element (a button inside a select)",
     },
     ApiEntry {
         name: "node.text",
@@ -430,6 +448,9 @@ impl UserData for HtmlDoc {
 impl UserData for HtmlNode {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get("tag", |_, this| Ok(this.shared.doc.node_tag(this.handle)));
+        fields.add_field_method_get("parent_tag", |_, this| {
+            Ok(this.shared.doc.node_parent_tag(this.handle))
+        });
         fields.add_field_method_get("text", |_, this| {
             this.shared
                 .doc
@@ -452,6 +473,18 @@ impl UserData for HtmlNode {
         });
         methods.add_method("attr", |_, this, name: String| {
             Ok(this.shared.doc.node_attr(this.handle, &name))
+        });
+        methods.add_method("disabled", |_, this, ()| {
+            this.shared
+                .doc
+                .node_disabled(this.handle)
+                .map_err(budget_spent)
+        });
+        methods.add_method("has_form_owner", |_, this, ()| {
+            this.shared
+                .doc
+                .node_has_form_owner(this.handle)
+                .map_err(budget_spent)
         });
         methods.add_method("attrs", |lua, this, ()| {
             let attrs = this.shared.doc.node_attrs(this.handle);
@@ -745,7 +778,10 @@ mod tests {
             "node:select",
             "node:attr",
             "node:attrs",
+            "node:disabled",
+            "node:has_form_owner",
             "node.tag",
+            "node.parent_tag",
             "node.text",
             "node.html",
         ] {

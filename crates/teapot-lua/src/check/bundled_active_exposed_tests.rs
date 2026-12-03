@@ -127,7 +127,7 @@ impl OpRunner for Fake {
 /// The bundled scripts, loaded as the engine loads them.
 fn pack() -> crate::check::Setup {
     Box::new(|lua: &Lua| {
-        check_setup(&[])(lua)?;
+        check_setup(crate::loader::bundled::LIBRARY)(lua)?;
         let files: Vec<ScriptFile> = ALL
             .iter()
             .map(|b| {
@@ -809,12 +809,29 @@ fn it_acts_only_at_the_last_segment_of_a_get_file_path() {
 
 #[test]
 fn a_hostile_env_is_bounded_and_printable() {
+    // Longer than the head that is read: judged from a part, never a finding.
     let mut big = String::new();
     for i in 0..20_000 {
         let _ = writeln!(big, "K{i}={}", "v".repeat(40));
     }
     let mut r = text(200, &big);
     r.length = big.len() as u64;
+    silent(&run_on(serving(vec![(".env", r)])));
+    // More than 400 lines inside the head: also never a finding from a part.
+    let mut many = String::new();
+    for i in 0..500 {
+        let _ = writeln!(many, "K{i}=v");
+    }
+    assert!(many.len() < 16_384);
+    silent(&run_on(serving(vec![(".env", text(200, &many))])));
+    // Inside both bounds: reported by names, bounded.
+    let mut mid = String::new();
+    for i in 0..300 {
+        let _ = writeln!(mid, "K{i}={}", "v".repeat(20));
+    }
+    assert!(mid.len() < 16_384);
+    let mut r = text(200, &mid);
+    r.length = mid.len() as u64;
     let o = run_on(serving(vec![(".env", r)]));
     let report = one(&o);
     let names = report.detail["names"].as_array().expect("names");
@@ -858,7 +875,7 @@ fn binary_garbage_and_control_bytes_in_a_body_do_not_break_matching() {
 #[test]
 fn the_check_is_registered_with_the_declared_ceilings() {
     let lua = Lua::new();
-    (check_setup(&[]))(&lua).expect("setup");
+    (check_setup(crate::loader::bundled::LIBRARY))(&lua).expect("setup");
     let file = ScriptFile::new(
         ScriptId::new("active-exposed", Source::Bundled, None),
         include_bytes!("../../bundled/active-exposed.lua").to_vec(),

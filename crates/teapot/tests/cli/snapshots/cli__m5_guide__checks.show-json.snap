@@ -10,7 +10,7 @@ expression: body
     "file": null,
     "id": "xss.reflected",
     "kind": "active",
-    "line": 288,
+    "line": 378,
     "methods": [],
     "others": [],
     "points": [

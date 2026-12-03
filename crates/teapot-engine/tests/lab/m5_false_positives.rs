@@ -543,6 +543,16 @@ fn prefix(origin: SocketAddr) -> String {
 /// is clean because of what the earlier one set there (the `SameSite` pair).
 const SAME_HOST: &[&[&str]] = &[&["clean-session-lax", "clean-csrf-later"]];
 
+/// The cookie controls case 1 leaves out: over the plain-http fetch a cover
+/// cookie carries no `Secure` (a browser ignores one that arrives over http),
+/// so `cookies.no-secure` rightly reports it. The `SameSite` test below runs
+/// them against exactly that finding.
+const HTTP_COOKIE_CONTROLS: &[&str] = &[
+    "clean-csrf-samesite",
+    "clean-session-lax",
+    "clean-csrf-later",
+];
+
 /// The hosts of case 1 each engine scans side by side (an engine runs
 /// every active check on its one Lua check thread).
 const UNITS_PER_ENGINE: usize = 7;
@@ -554,6 +564,9 @@ const UNITS_PER_ENGINE: usize = 7;
 fn clean_units() -> Vec<Vec<&'static catalogue::Clean>> {
     let mut units: Vec<Vec<&'static catalogue::Clean>> = Vec::new();
     for c in catalogue::clean() {
+        if HTTP_COOKIE_CONTROLS.contains(&c.key) {
+            continue;
+        }
         let group = SAME_HOST.iter().find(|g| g.contains(&c.key));
         let joined = group.and_then(|g| {
             units
@@ -571,12 +584,17 @@ fn clean_units() -> Vec<Vec<&'static catalogue::Clean>> {
 #[test]
 fn the_units_are_the_whole_catalogue_of_clean_controls_in_order() {
     let flat: Vec<&str> = clean_units().iter().flatten().map(|c| c.key).collect();
-    let chain: Vec<&str> = catalogue::clean().iter().map(|c| c.key).collect();
+    let chain: Vec<&str> = catalogue::clean()
+        .iter()
+        .map(|c| c.key)
+        .filter(|k| !HTTP_COOKIE_CONTROLS.contains(k))
+        .collect();
     assert_eq!(flat, chain, "every clean control once, in catalogue order");
-    for group in SAME_HOST {
-        for key in *group {
-            assert!(chain.contains(key), "{key} is no longer a clean control");
-        }
+    for key in HTTP_COOKIE_CONTROLS {
+        assert!(
+            catalogue::clean().iter().any(|c| c.key == *key),
+            "{key} is no longer a clean control"
+        );
     }
 }
 
@@ -690,7 +708,7 @@ fn every_clean_control_at_thorough_reports_nothing_and_every_check_did_work() {
             *n = (n.0 + c.calls, n.1 + c.failures);
         }
     }
-    assert_eq!(visited, catalogue::clean().len());
+    assert_eq!(visited, clean_units().iter().map(Vec::len).sum::<usize>());
 
     // Every active check did work: requests sent at some point, none of
     // its runs ended on an error (authz.idor needs sessions: planned, not
@@ -923,27 +941,34 @@ fn planted_ask(p: &catalogue::Planted) -> Ask {
 
 #[test]
 fn a_samesite_cookie_from_an_earlier_page_covers_a_later_form_and_a_bare_one_does_not() {
-    let lab = Lab::start();
-    // The form page first, before any page set its cookie: the check does
-    // not guess about a cookie it has not seen set.
+    // The form page first, before any page set its cookie: a session cookie
+    // the check never saw set is not covered by anything it remembers, so
+    // the form is never a clean pass; and nothing shows that cookie
+    // uncovered either, so it is never a finding (bn-g3fx: absence of proof
+    // is coverage, `cookie-unproven`).
     let later = clean_row("clean-csrf-later");
-    lab.send(&Ask::clean(later));
     let bare_form = planted_row("csrf-later-no-token");
-    lab.send(&planted_ask(bare_form));
-    lab.settle();
-    assert_eq!(
-        lab.findings(),
-        Vec::new(),
-        "an unseen cookie is not guessed about"
-    );
+    {
+        let lab = Lab::start();
+        lab.send(&Ask::clean(later));
+        lab.settle();
+        let rows =
+            lab.rows("SELECT confidence FROM findings WHERE check_id = 'csrf.form-no-token'");
+        assert!(rows.is_empty(), "an unseen cookie is no finding: {rows:?}");
+        lab.stop();
+    }
+    let lab = Lab::start();
 
     // Lax first, then the form: covered.
     lab.send(&Ask::clean(clean_row("clean-session-lax")));
     lab.send(&Ask::clean(later));
     lab.settle();
+    // The cookie is not Secure (it is fetched over plain http), which
+    // `cookies.no-secure` reports; the later form is NOT a finding.
+    let checks: Vec<String> = lab.findings().into_iter().map(|f| f.0).collect();
     assert_eq!(
-        lab.findings(),
-        Vec::new(),
+        checks,
+        ["cookies.no-secure"],
         "the Lax cookie covers the later form"
     );
 
@@ -966,6 +991,16 @@ fn a_samesite_cookie_from_an_earlier_page_covers_a_later_form_and_a_bare_one_doe
             (p.check.to_owned(), template.to_owned(), p.point.to_owned())
         })
         .collect();
+    // Plus the true http facts that neither cookie is Secure (over plain
+    // http a Secure cookie never reaches the jar, so the planted one is not).
+    let mut want = want;
+    for cookie in ["lax_session", "bare_session"] {
+        want.insert((
+            "cookies.no-secure".to_owned(),
+            "/".to_owned(),
+            format!("response-cookie:{cookie}"),
+        ));
+    }
     assert_eq!(found, want);
     assert_eq!(
         lab.rows("SELECT confidence FROM findings WHERE check_id = 'csrf.form-no-token'"),

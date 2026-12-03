@@ -501,6 +501,11 @@ pub struct ScanPassive {
     /// Individual passive check calls skipped before running due to queue expiry.
     #[serde(default)]
     pub queue_skips: u64,
+    /// Passive check calls that could not fully judge their flow (a size,
+    /// count or parser bound). Coverage, not findings: `checks list` shows
+    /// which checks and why (`health.coverage`).
+    #[serde(default)]
+    pub incomplete_calls: u64,
     /// Flows matched and skipped (out of scope, origin, nothing to check).
     pub skipped: u64,
     /// Its flow limit stopped it with flows left.

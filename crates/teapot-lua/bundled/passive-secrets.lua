@@ -29,6 +29,7 @@
 
 local t = require("teapot")
 local re = t.util.re
+local complete = require("completeness")
 
 local MAX_BODY = 1048576
 local MAX_MATCHES = 200
@@ -54,6 +55,9 @@ local function readable(kind)
     or kind:find("ecmascript") ~= nil or kind == "application/x-www-form-urlencoded"
 end
 
+-- The readable body (cut to MAX_BODY), and the completeness view of what
+-- this read could see (an engine cut or this cut is coverage, never a
+-- finding and never a clean pass).
 local function body_of(flow)
   local resp = flow.response
   if not resp then return nil end
@@ -63,23 +67,60 @@ local function body_of(flow)
   if not readable(kind_of(resp)) then return nil end
   local body = resp.body
   if body == nil or #body == 0 then return nil end
-  if #body > MAX_BODY then body = body:sub(1, MAX_BODY) end
-  return body
+  local view = complete.view(resp)
+  if #body > MAX_BODY then
+    body = body:sub(1, MAX_BODY)
+    view:note("read-cut")
+  end
+  return body, view
 end
 
 -- Whether the request itself held `value` (then the server only echoed it).
+-- The second result is true when the request was not searched whole: a
+-- body the engine cut (`body_complete` false), a body that exists but is
+-- not here (streamed, too large, not read), a body past MAX_BODY, or more
+-- than 100 headers. An echo cannot be ruled out then, so the caller reports
+-- nothing from that value and notes coverage (bn-g3fx). Only a request with
+-- no body, or a complete buffered one, is searched whole.
 local function sent_by_client(flow, value)
   local req = flow.request
   if (req.target or ""):find(value, 1, true) then return true end
   local body = req.body
-  if body and #body <= MAX_BODY and body:find(value, 1, true) then return true end
+  local unsure = false
+  if body then
+    if body:sub(1, MAX_BODY):find(value, 1, true) then return true end
+    if #body > MAX_BODY or req.body_complete == false then unsure = true end
+  elseif req.body_state ~= "none" then
+    unsure = true
+  end
   local n = 0
   for _, v in req.headers:iter() do
     n = n + 1
-    if n > 100 then break end
+    if n > 100 then
+      unsure = true
+      break
+    end
     if v:find(value, 1, true) then return true end
   end
-  return false
+  return false, unsure
+end
+
+-- The reports kept: the firm ones (not placeholder-shaped) first, in the order
+-- found, at most MAX_REPORTS. Anything dropped is coverage (`report-cap`) and
+-- its number is in the first report's `detail.omitted`; a ceiling never hides
+-- a real match behind decoys.
+local function capped(out, view)
+  if #out <= MAX_REPORTS then return out end
+  local kept = {}
+  for _, r in ipairs(out) do
+    if r.confidence == nil and #kept < MAX_REPORTS then kept[#kept + 1] = r end
+  end
+  for _, r in ipairs(out) do
+    if r.confidence ~= nil and #kept < MAX_REPORTS then kept[#kept + 1] = r end
+  end
+  view:note("report-cap")
+  kept[1].detail.omitted = #out - #kept
+  return kept
 end
 
 local function placeholder(value)
@@ -112,32 +153,36 @@ local function token_check(spec)
     description = spec.description,
     remediation = spec.remediation,
     run = function(flow)
-      local body = body_of(flow)
+      local body, view = body_of(flow)
       if not body then return nil end
-      if not re.find(spec.quick, body) then return nil end
+      if not re.find(spec.quick, body) then return view:finish(nil) end
       local out, seen, n = nil, {}, 0
       for m in re.gmatch(spec.pattern, body) do
         n = n + 1
-        if n > MAX_MATCHES then break end
+        if n > MAX_MATCHES then
+          view:note("match-cap")
+          break
+        end
         local value = m[0]
         if not seen[value] then
           seen[value] = true
-          if not sent_by_client(flow, value) then
+          local sent, unsure = sent_by_client(flow, value)
+          if unsure then view:note("request-unread") end
+          if not sent and not unsure then
             local detail = describe(spec.kind, value)
             detail.status = flow.response.status
             detail.example_path = clean(flow.request.path, 200)
             out = out or {}
-            if #out < MAX_REPORTS then
-              out[#out + 1] = {
-                point = "response-body:" .. detail.fingerprint,
-                confidence = placeholder(value) and "tentative" or nil,
-                detail = detail,
-              }
-            end
+            out[#out + 1] = {
+              point = "response-body:" .. detail.fingerprint,
+              confidence = placeholder(value) and "tentative" or nil,
+              detail = detail,
+            }
           end
         end
       end
-      return out
+      if out then return view:attach(capped(out, view)) end
+      return view:finish(nil)
     end,
   }
 end
@@ -190,29 +235,31 @@ t.check.passive{
   description = "A response contains a PEM private key block. Whoever reads the response can use the key: to impersonate the server, decrypt its traffic or sign as its owner.",
   remediation = "Replace the key pair, remove the key from the response, and keep private keys off any path the web server publishes.",
   run = function(flow)
-    local body = body_of(flow)
+    local body, view = body_of(flow)
     if not body then return nil end
-    if not re.find("(?-u)-----BEGIN ", body) then return nil end
+    if not re.find("(?-u)-----BEGIN ", body) then return view:finish(nil) end
     local out, n = nil, 0
     -- The header line and the first characters of the body only; the key
     -- material itself is never copied out of the response.
     for m in re.gmatch([[(?-u)-----BEGIN ((?:[A-Z]+ )*)PRIVATE KEY-----(?:\s|\\n|\\r)*[A-Za-z0-9+/=]{16}]], body) do
       n = n + 1
-      if n > MAX_MATCHES then break end
-      out = out or {}
-      if #out < MAX_REPORTS then
-        local label = (m[1] or ""):gsub("%s+$", "")
-        out[#out + 1] = {
-          point = "response-body:private-key:" .. n,
-          detail = {
-            kind = "private-key",
-            type = clean(label ~= "" and label or "PKCS#8", 20),
-            status = flow.response.status,
-            example_path = clean(flow.request.path, 200),
-          },
-        }
+      if n > MAX_MATCHES then
+        view:note("match-cap")
+        break
       end
+      out = out or {}
+      local label = (m[1] or ""):gsub("%s+$", "")
+      out[#out + 1] = {
+        point = "response-body:private-key:" .. n,
+        detail = {
+          kind = "private-key",
+          type = clean(label ~= "" and label or "PKCS#8", 20),
+          status = flow.response.status,
+          example_path = clean(flow.request.path, 200),
+        },
+      }
     end
-    return out
+    if out then return view:attach(capped(out, view)) end
+    return view:finish(nil)
   end,
 }

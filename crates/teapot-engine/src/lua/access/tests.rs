@@ -289,3 +289,36 @@ fn log_lines_are_escaped_and_carry_the_script() {
     assert!(cut.ends_with("...(+976 bytes)"), "{cut}");
     assert_eq!(lines[1]["level"], "DEBUG");
 }
+
+#[test]
+fn a_change_is_not_durable_until_it_reached_the_table() {
+    // The barrier the passive watermark waits on: a value that was set (or
+    // a deletion) is pending, so not durable, until the writer took it; a
+    // refused write stays pending (the watermark must wait for it).
+    let (access, recorder, rx, _) = bound(Vec::new(), Scope::default());
+    let store = access.store();
+    assert!(store.is_durable());
+    *recorder.fail.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    store.set("s", "k", json!(1)).expect("set");
+    let _ = rx.recv_timeout(GUARD).expect("a refused batch");
+    // The flusher records the refusal after the write returns: wait for it.
+    for _ in 0..6000 {
+        if store.stats().failed == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(store.stats().failed, 1);
+    assert!(!store.is_durable(), "a refused write is still pending");
+    *recorder.fail.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    assert!(store.delete("s", "k"));
+    until(&rx, &change("k", None));
+    for _ in 0..6000 {
+        if store.is_durable() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(store.is_durable(), "never durable");
+    access.stop();
+}

@@ -175,17 +175,16 @@ fn get(listener: SocketAddr, host: &str, path: &str) -> u16 {
 
 /// One request sent by teapot itself as origin `scan` (what a scan job's
 /// sends record), through the engine's replay client.
-fn send_as_scan(started: &Started, origin: SocketAddr) {
+fn send_as_scan(started: &Started, origin: SocketAddr, path: &str) {
     let engine = std::sync::Arc::clone(&started.engine);
+    let path = path.to_owned();
     let (tx, rx) = mpsc::channel();
     started
         .engine
         .tasks
         .0
         .try_spawn_with_cx(move |cx| async move {
-            let raw = format!(
-                "GET /hello?from=scan HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
-            );
+            let raw = format!("GET {path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n");
             let mut send = Send::replay(
                 Message::Raw(raw.into_bytes()),
                 Destination {
@@ -292,7 +291,7 @@ fn two_hundred_passive_sends_reach_no_peer_and_only_in_scope_proxy_flows_are_che
     for i in 0..OUT_OF_SCOPE {
         assert_eq!(get(listener, &outside, &format!("/hello?out={i}")), 200);
     }
-    send_as_scan(&engine.started, origin);
+    send_as_scan(&engine.started, origin, "/hello?from=scan");
     let total = IN_SCOPE + OUT_OF_SCOPE + 1;
     wait_for_flows(&project, usize::try_from(total).expect("small"));
     let status = engine.settle(total);
@@ -364,7 +363,7 @@ fn passive_origins_checks_scan_flows_too() {
         get(engine.started.listener, &origin.to_string(), "/hello"),
         200
     );
-    send_as_scan(&engine.started, origin);
+    send_as_scan(&engine.started, origin, "/hello?from=scan");
     wait_for_flows(&project, 2);
     let status = engine.settle(2);
     assert_eq!(
@@ -378,6 +377,51 @@ fn passive_origins_checks_scan_flows_too() {
         2,
         "the checks sent nothing"
     );
+    engine.stop();
+}
+
+/// The stack trace the testbed plants (a `500` with a Java and a Python trace).
+const TRACE_PAGE: &str = "/app/passive/disclosure/stack-trace";
+
+#[test]
+fn an_error_page_that_only_a_scan_payload_causes_is_reported_once_per_endpoint() {
+    // bn-g3fx, gap G14: passive checks skipped scan answers, so a traceback
+    // that a payload provokes was never reported. The disclosure checks for
+    // error pages now run on scan answers with an error status; nothing
+    // else does.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let testbed = Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let project = layout(tmp.path(), "", &[]);
+    let engine = Running::start(tmp.path(), &project);
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+    // An ordinary answer to a scan send: no check runs on it.
+    send_as_scan(&engine.started, origin, "/hello?from=scan");
+    // Five payloads to the same endpoint, each answered with the trace.
+    for i in 0..5 {
+        send_as_scan(&engine.started, origin, &format!("{TRACE_PAGE}?q=%27{i}"));
+    }
+    wait_for_flows(&project, 6);
+    let status = engine.settle(6);
+    assert_eq!(status.skipped_origin, 6, "{status:?}");
+    assert_eq!(status.flows_checked, 0, "{status:?}");
+    let conn = open_read(&ProjectDir::new(&project)).expect("reader");
+    let mut stmt = conn
+        .prepare("SELECT check_id, seen_count FROM findings ORDER BY id")
+        .expect("prepare");
+    let rows: Vec<(String, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    // One finding per language of the page (Java and Python), however many
+    // payloads the endpoint got; every other check stayed off the scan flows.
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (check, _) in &rows {
+        assert_eq!(check, "disclosure.stack-trace", "only the error-page check");
+    }
+    // The evidence is a scan flow, and the checks sent nothing.
+    assert_eq!(testbed.recorder().request_count(), 6);
     engine.stop();
 }
 
@@ -410,6 +454,39 @@ fn run_replay(started: &Started, filter: &str, limit: u64, cancel: bool) -> Repl
 }
 
 #[test]
+fn a_stored_scan_error_page_replays_with_only_the_error_page_check() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let testbed = Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let project = layout(tmp.path(), "", &[]);
+    let engine = Running::start(tmp.path(), &project);
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+    send_as_scan(&engine.started, origin, "/hello?from=scan");
+    send_as_scan(&engine.started, origin, &format!("{TRACE_PAGE}?q=%27"));
+    wait_for_flows(&project, 2);
+    engine.settle(2);
+    let calls = |e: &Running| -> std::collections::BTreeMap<String, u64> {
+        e.passive()
+            .checks
+            .into_iter()
+            .map(|(id, c)| (id, c.calls))
+            .collect()
+    };
+    let before = calls(&engine);
+    let report = run_replay(&engine.started, "", 100, false);
+    // The ordinary scan answer is skipped; the 500 is replayed.
+    assert_eq!(report.checked, 1, "{report:?}");
+    let after = calls(&engine);
+    let ran: Vec<&String> = after
+        .iter()
+        .filter(|(id, n)| **n > before.get(*id).copied().unwrap_or(0))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ran, ["disclosure.stack-trace"], "{after:?}");
+    engine.stop();
+}
+
+#[test]
 fn a_history_replay_is_bounded_cancellable_and_sends_nothing() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let testbed = Testbed::start().expect("testbed");
@@ -428,7 +505,7 @@ fn a_history_replay_is_bounded_cancellable_and_sends_nothing() {
             200
         );
     }
-    send_as_scan(&engine.started, origin);
+    send_as_scan(&engine.started, origin, "/hello?from=scan");
     wait_for_flows(&project, 5);
     engine.settle(5);
     let before = engine.counters("lab.count").calls;

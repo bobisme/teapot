@@ -109,7 +109,7 @@ impl OpRunner for Fake {
 /// The bundled scripts, loaded as the engine loads them.
 fn pack() -> crate::check::Setup {
     Box::new(|lua: &Lua| {
-        check_setup(&[])(lua)?;
+        check_setup(crate::loader::bundled::LIBRARY)(lua)?;
         let files: Vec<ScriptFile> = ALL
             .iter()
             .map(|b| {

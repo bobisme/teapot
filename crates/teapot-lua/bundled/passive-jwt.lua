@@ -43,6 +43,7 @@
 --     strings looked at, 3 tokens per response, 4096 characters per token.
 
 local t = require("teapot")
+local complete = require("completeness")
 
 local MAX_BODY = 262144
 local MAX_TOKEN = 4096
@@ -62,9 +63,15 @@ end
 local REGISTERED = { "iss", "sub", "aud", "exp", "nbf", "iat", "jti" }
 
 -- A decoded token, or nil when the string is not one.
-local function decode(run)
-  if #run > MAX_TOKEN then return nil end
-  if not run:find("^eyJ[%w_%-]+%.[%w_%-]+%.[%w_%-]*$") then return nil end
+local SHAPE = "^eyJ[%w_%-]+%.[%w_%-]+%.[%w_%-]*$"
+
+local function decode(run, view)
+  if #run > MAX_TOKEN then
+    -- Syntactically a token but too long to decode: unexamined, said once.
+    if run:find(SHAPE) then view:note("token-size") end
+    return nil
+  end
+  if not run:find(SHAPE) then return nil end
   local ok, parsed = pcall(t.util.jwt.parse, run)
   if not ok or type(parsed) ~= "table" then return nil end
   if type(parsed.header) ~= "table" or type(parsed.payload) ~= "table" then return nil end
@@ -79,48 +86,75 @@ local function field_of(body, s)
   return name
 end
 
--- Every token the flow shows: a list of { where = point, parsed = table }.
+-- Every token the flow shows: a list of { where = point, parsed = table },
+-- and the discovery's completeness view. Each source has its own budget, so
+-- a body cannot starve a header and the reverse (bn-g3fx): the Authorization
+-- header (one token), the Set-Cookie fields (MAX_COOKIE_LINES fields looked
+-- at, MAX_TOKENS tokens) and the body (MAX_BODY bytes, MAX_TRIES candidates,
+-- MAX_TOKENS tokens). A bound reached is NOTED in the view, never silent: the
+-- caller reports one response-level incomplete result.
+local MAX_COOKIE_LINES = 128
+
 local function tokens(flow)
   local out, seen = {}, {}
-  local function add(where, run)
-    if #out >= MAX_TOKENS or seen[run] then return end
-    local parsed = decode(run)
-    if parsed then
-      seen[run] = true
-      out[#out + 1] = { where = where, parsed = parsed }
+  local view = complete.view(flow.response)
+  local counts = { cookie = 0, body = 0, auth = 0 }
+  local limits = { cookie = MAX_TOKENS, body = MAX_TOKENS, auth = 1 }
+  local function add(source, where, run)
+    if seen[run] then return end
+    local parsed = decode(run, view)
+    if not parsed then return end
+    if counts[source] >= limits[source] then
+      view:note(source .. "-token-cap")
+      return
     end
+    seen[run] = true
+    counts[source] = counts[source] + 1
+    out[#out + 1] = { where = where, parsed = parsed }
+  end
+
+  -- The small sources first.
+  local auth = flow.request.headers:get("authorization")
+  if auth then
+    local run = auth:match("^%s*[Bb][Ee][Aa][Rr][Ee][Rr]%s+(%S+)%s*$")
+    if run then add("auth", "request-header:authorization", run) end
   end
 
   local resp = flow.response
   if resp then
-    for _, line in ipairs(resp.headers:get_all("set-cookie")) do
+    local lines = resp.headers:get_all("set-cookie")
+    if #lines > MAX_COOKIE_LINES then view:note("cookie-line-cap") end
+    for i, line in ipairs(lines) do
+      if i > MAX_COOKIE_LINES then break end
       local name, value = line:match("^%s*([^=;]+)=([^;]*)")
       if name and value and value:sub(1, 3) == "eyJ" then
-        add("response-cookie:" .. clean(name:lower(), 60), value)
+        add("cookie", "response-cookie:" .. clean(name:lower(), 60), value)
       end
     end
     local body = resp.body
     if type(body) == "string" and #body > 0 then
-      if #body > MAX_BODY then body = body:sub(1, MAX_BODY) end
+      if #body > MAX_BODY then
+        -- A cut always notes: unread bytes may hold (or cut) a token.
+        view:note("body-read-cap")
+        body = body:sub(1, MAX_BODY)
+      end
       local pos, tries = 1, 0
-      while tries < MAX_TRIES and #out < MAX_TOKENS do
+      while true do
         local s = body:find("eyJ", pos, true)
         if not s then break end
+        if tries >= MAX_TRIES then
+          view:note("candidate-cap")
+          break
+        end
         tries = tries + 1
         local run = body:match("^[%w_%-%.]*", s)
         pos = s + math.max(#run, 3)
         local name = field_of(body, s)
-        if name then add("response-body:" .. clean(name:lower(), 60), run) end
+        if name then add("body", "response-body:" .. clean(name:lower(), 60), run) end
       end
     end
   end
-
-  local auth = flow.request.headers:get("authorization")
-  if auth then
-    local run = auth:match("^%s*[Bb][Ee][Aa][Rr][Ee][Rr]%s+(%S+)%s*$")
-    if run then add("request-header:authorization", run) end
-  end
-  return out
+  return out, view
 end
 
 local function present_claims(payload)
@@ -163,16 +197,29 @@ local function report(tok, problem, extra)
 end
 
 -- Runs `judge(tok)` over the flow's tokens; its non-nil results are reports.
-local function each_token(flow, judge)
+-- The second result is the discovery's completeness view.
+-- Findings plus the discovery's coverage record in ONE return value (the
+-- host keeps only the first return): a list, or nil when there is neither.
+local function with_coverage(out, view)
+  if out then return view:attach(out) end
+  return view:finish(nil)
+end
+
+local function scan_tokens(flow, judge)
   local out
-  for _, tok in ipairs(tokens(flow)) do
+  local list, view = tokens(flow)
+  for _, tok in ipairs(list) do
     local r = judge(tok)
     if r then
       out = out or {}
       out[#out + 1] = r
     end
   end
-  return out
+  return out, view
+end
+
+local function each_token(flow, judge)
+  return with_coverage(scan_tokens(flow, judge))
 end
 
 t.check.passive{
@@ -249,6 +296,7 @@ local SUBSTRINGS = {
   { "cardnumber", "card number" },
   { "socialsecurity", "ssn" },
 }
+local MAX_CLAIM_DEPTH = 4
 local WORDS = { ssn = "ssn", pwd = "password", cvv = "card number", cvc = "card number" }
 
 local function category(name)
@@ -271,30 +319,87 @@ t.check.passive{
   description = "A token's claims include a name that marks a password, secret, key, card number or national identifier. The claims of a signed token are encoded, not encrypted: anyone who holds the token (a log, a browser history, a proxy) can read them. The finding names the category only, never the claim's name or value.",
   remediation = "Keep credentials and personal identifiers out of tokens; put an opaque reference in the token and look the data up on the server, or encrypt the token (JWE).",
   run = function(flow)
-    return each_token(flow, function(tok)
+    -- The claims of every token share one view: a claim bound reached in any
+    -- of them is coverage of the response, never a finding of its own.
+    local claims = complete.view(nil)
+    local out, discovery = scan_tokens(flow, function(tok)
       local found, count, seen = {}, 0, {}
-      local looked = 0
-      for name, value in pairs(tok.parsed.payload) do
-        looked = looked + 1
-        if looked > 200 then break end
-        local kind = type(value)
-        if type(name) == "string" and (kind == "string" or kind == "number") and value ~= "" then
-          local c = category(name)
-          if c then
-            count = count + 1
-            if not seen[c] then
-              seen[c] = true
-              found[#found + 1] = c
+      -- A view of THIS token's claims: it starts complete, whatever the
+      -- token's source. Only a claim budget or the depth bound makes it
+      -- incomplete; a cut body is the discovery's matter (below).
+      local view = complete.view(nil)
+      -- Nested claims count too (bn-g3fx, G10): Juice Shop puts the password
+      -- hash under `data`. Every ROOT claim is read first (a token is at
+      -- most 4,096 characters, so that is cheap and needs no budget); then
+      -- the descendants, breadth first, within their own bounds (200 entries
+      -- and depth 4). A bound reached without a finding is never an
+      -- all-clear and never a finding: it is coverage.
+      local function scan(tbl, budget, children)
+        local looked = 0
+        for name, value in pairs(tbl) do
+          if budget and looked >= budget then
+            view:note("claim-budget")
+            break
+          end
+          looked = looked + 1
+          local kind = type(value)
+          if kind == "table" then
+            children[#children + 1] = value
+          elseif type(name) == "string" and (kind == "string" or kind == "number") and value ~= "" then
+            local c = category(name)
+            if c then
+              count = count + 1
+              if not seen[c] then
+                seen[c] = true
+                found[#found + 1] = c
+              end
             end
           end
         end
+        return looked
       end
+      local level, descendants = { tok.parsed.payload }, 0
+      for depth = 1, MAX_CLAIM_DEPTH do
+        local children = {}
+        for _, tbl in ipairs(level) do
+          if depth == 1 then
+            scan(tbl, nil, children)
+          elseif descendants >= 200 then
+            view:note("claim-budget")
+            break
+          else
+            descendants = descendants + scan(tbl, 200 - descendants, children)
+          end
+        end
+        if #children == 0 then break end
+        if depth == MAX_CLAIM_DEPTH then
+          view:note("claim-depth")
+          break
+        end
+        if #children > 200 then
+          view:note("claim-budget")
+          break
+        end
+        level = children
+      end
+      claims:merge(view)
       if count == 0 then return nil end
       table.sort(found)
-      return report(tok, "claims that look like credentials or identifiers", {
+      return view:annotate(report(tok, "claims that look like credentials or identifiers", {
         claim_count = count,
         categories = found,
-      })
+      }))
     end)
+    -- Token DISCOVERY and claim bounds: a bound reached (the engine's cut,
+    -- the body read cap, the candidate cap, a token cap, a claim budget or
+    -- depth) means something may sit unseen. That is coverage, recorded once
+    -- per response, never a finding.
+    discovery:merge(claims)
+    local c = discovery:coverage()
+    if c then
+      out = out or {}
+      out[#out + 1] = c
+    end
+    return out
   end,
 }

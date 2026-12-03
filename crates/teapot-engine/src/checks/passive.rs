@@ -178,6 +178,10 @@ pub struct CheckCounters {
     pub skipped: u64,
     /// Calls skipped because the check thread did not start them in time.
     pub queue_skips: u64,
+    /// Calls that could not fully judge their flow, by fixed reason word
+    /// (`read-cut`, `body-cut-by-engine`, ...), at most 16 words. Coverage,
+    /// never findings.
+    pub coverage: BTreeMap<String, u64>,
     /// The reason word of the last failure (`instruction-limit`,
     /// `timeout`, `not-in-passive`, `error`, ...): never a message.
     pub last_failure: Option<String>,
@@ -209,6 +213,10 @@ pub trait PassiveHealth: Send + Sync {
     fn allow(&self, check: &str) -> bool;
     /// One call's outcome.
     fn observe(&self, check: &str, outcome: &CallOutcome);
+    /// A call that returned could not fully judge its flow (a size, count or
+    /// parser bound): the fixed reason words it gave. Coverage, never a
+    /// finding.
+    fn coverage(&self, _check: &str, _reasons: &[String]) {}
 }
 
 /// Health that allows every call (until bn-gmw9 attaches its own).
@@ -475,12 +483,16 @@ struct Row {
     origin: String,
     ready: bool,
     excluded: bool,
+    /// The answer is an error status (400 and up): what a scan payload
+    /// makes an application print its traceback in.
+    error: bool,
 }
 
 const ROWS_SQL: &str = "SELECT f.id, f.state, f.origin, f.status IS NOT NULL, \
      (m.id IS NOT NULL AND (m.body_hash IS NOT NULL OR m.body_observed IS NULL)), \
      m.method IS NOT NULL AND m.target IS NOT NULL AND f.host IS NOT NULL, \
-     EXISTS (SELECT 1 FROM flow_tags WHERE flow_id = f.id AND tag = 'browser-own') \
+     EXISTS (SELECT 1 FROM flow_tags WHERE flow_id = f.id AND tag = 'browser-own'), \
+     coalesce(f.status, 0) >= 400 \
      FROM flows AS f LEFT JOIN messages AS m ON m.flow_id = f.id AND m.kind = 'request' \
      WHERE f.id > ?1 ORDER BY f.id LIMIT ?2";
 
@@ -509,8 +521,10 @@ fn read_rows(reader: &FlowReader, from: u64) -> Result<(u64, u64, Vec<Row>), Str
             let request_done: bool = r.get(4)?;
             let has_line: bool = r.get(5)?;
             let browser_own: bool = r.get(6)?;
+            let error: bool = r.get(7)?;
             let id: i64 = r.get(0)?;
             Ok(Row {
+                error,
                 id: u64::try_from(id).unwrap_or(0),
                 ready: ready(&state, has_status, request_done),
                 excluded: browser_own
@@ -543,6 +557,41 @@ fn ready(state: &str, has_status: bool, request_done: bool) -> bool {
         Ok(FlowState::Live) => has_status && request_done,
         // A state a newer teapot wrote: treat it as ended.
         _ => !matches!(state, "live" | "intercepted"),
+    }
+}
+
+/// The checks that still run on error answers to scan traffic (bn-g3fx, G14).
+///
+/// An error page
+/// that only a payload causes (a traceback, a debugger) is the application's
+/// own disclosure, whoever sent the request; the finding is one per endpoint
+/// and point, as for any flow (the store merges repeats and caps evidence).
+/// Every other check stays off scan flows: headers, cookies and banners
+/// would be judged again for each of thousands of payloads. `[checks]
+/// passive-origins = true` runs every check on them, as before.
+pub const SCAN_ERROR_CHECKS: &[&str] = &["disclosure.stack-trace"];
+
+/// What the origin rule lets run on a row: every enabled check, only the
+/// scan-error allowlist, or nothing. The one predicate the live follower
+/// and `--passive` replay share, so they cannot drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OriginRule {
+    All,
+    Only(&'static [&'static str]),
+    Skip,
+}
+
+/// The origin rule for a row of `origin` whose answer is (or is not) an
+/// error status.
+fn origin_rule(all_origins: bool, origin: &str, error: bool) -> OriginRule {
+    if all_origins || !skipped_origin(origin) {
+        OriginRule::All
+    } else if error && origin == "scan" {
+        // Only scan answers: a fuzz or race run sends far more, and its
+        // answers are not the application's own error pages by design.
+        OriginRule::Only(SCAN_ERROR_CHECKS)
+    } else {
+        OriginRule::Skip
     }
 }
 
@@ -726,7 +775,7 @@ async fn follow(
         }
         decided = Some(done);
         publish(&shared, stored, done, newest.max(done), &mut warned);
-        if done > stored && write_watermark(cx, &ctx, done).await {
+        if done > stored && commit_watermark(cx, &ctx, done).await {
             stored = done;
             publish(&shared, stored, done, newest.max(done), &mut warned);
         }
@@ -810,10 +859,17 @@ async fn decide(
         shared.status().skipped_other += 1;
         return Ok(());
     }
-    if !limits.all_origins && skipped_origin(&row.origin) {
-        shared.status().skipped_origin += 1;
-        return Ok(());
-    }
+    let only = match origin_rule(limits.all_origins, &row.origin, row.error) {
+        OriginRule::All => None,
+        OriginRule::Only(checks) => {
+            shared.status().skipped_origin += 1;
+            Some(checks)
+        }
+        OriginRule::Skip => {
+            shared.status().skipped_origin += 1;
+            return Ok(());
+        }
+    };
     let scope = ctx.scope.current();
     let (id, body) = (row.id, limits.body);
     let loaded = match reader.with(cx, move |r| load(r, id, scope, body)).await {
@@ -828,12 +884,39 @@ async fn decide(
         Loaded::Gone => shared.status().skipped_other += 1,
         Loaded::OutOfScope => shared.status().skipped_out_of_scope += 1,
         Loaded::Check(snapshot) => {
-            let coverage = run_flow(cx, ctx, shared, limits, &snapshot, None).await?;
-            shared.status().flows_checked += u64::from(coverage.queue_skips == 0);
+            let coverage = run_flow(cx, ctx, shared, limits, &snapshot, None, only).await?;
+            if only.is_none() {
+                shared.status().flows_checked += u64::from(coverage.queue_skips == 0);
+            }
         }
     }
     Ok(())
 }
+
+/// Commits the watermark once the script store has settled.
+async fn commit_watermark(cx: &Cx, ctx: &EngineCtx, to: u64) -> bool {
+    stored_values_durable(cx, ctx).await && write_watermark(cx, ctx, to).await
+}
+
+/// Waits (a bounded time) until every value the checks stored with
+/// `t.store` has reached the table, so the watermark is never committed
+/// ahead of the cross-flow state of the flows below it (a crash then finds
+/// the values at least as new as the watermark, or the watermark behind
+/// them: those flows are decided again). False when the store did not settle
+/// in time: the watermark waits for the next pass.
+async fn stored_values_durable(cx: &Cx, ctx: &EngineCtx) -> bool {
+    for _ in 0..DURABLE_POLLS {
+        if ctx.lua.access().store().is_durable() {
+            return true;
+        }
+        sleep(cx.now(), DURABLE_POLL).await;
+    }
+    ctx.lua.access().store().is_durable()
+}
+
+/// How often and how many times the watermark waits for the script store.
+const DURABLE_POLL: Duration = Duration::from_millis(20);
+const DURABLE_POLLS: u32 = 100;
 
 /// Writes the watermark (a writer job; deferred while capture records
 /// wait). False when the writer did not take it.
@@ -932,9 +1015,10 @@ async fn run_flow(
     limits: &PassiveLimits,
     snapshot: &Arc<FlowSnapshot>,
     job: Option<u64>,
+    only: Option<&[&str]>,
 ) -> Result<FlowCheckCoverage, Retry> {
-    let coverage = run_checks(cx, ctx, shared, limits, snapshot, job).await?;
-    if job.is_none() {
+    let coverage = run_checks(cx, ctx, shared, limits, snapshot, job, only).await?;
+    if job.is_none() && only.is_none() {
         run_leads(cx, ctx, shared, limits, snapshot).await?;
     }
     Ok(coverage)
@@ -1117,9 +1201,13 @@ async fn run_checks(
     limits: &PassiveLimits,
     snapshot: &Arc<FlowSnapshot>,
     job: Option<u64>,
+    only: Option<&[&str]>,
 ) -> Result<FlowCheckCoverage, Retry> {
     let method = method_of(&snapshot.flow);
-    let checks = checks_for(ctx, &method);
+    let mut checks = checks_for(ctx, &method);
+    if let Some(only) = only {
+        checks.retain(|(_, c)| only.contains(&c.id.as_str()));
+    }
     if checks.is_empty() {
         return Ok(FlowCheckCoverage::default());
     }
@@ -1171,6 +1259,23 @@ where
                 note_failure(shared, health.as_ref(), &check.id, reason);
             }
             Ok(value) => {
+                // Coverage records are not reports: they are counted, never stored.
+                let (value, reasons) = split_coverage(&value);
+                if !reasons.is_empty() {
+                    coverage.incomplete_calls += 1;
+                    health.coverage(&check.id, &reasons);
+                    shared.counted(&check.id, |c| {
+                        for r in &reasons {
+                            let key = if c.coverage.contains_key(r) || c.coverage.len() < 16 {
+                                r.as_str()
+                            } else {
+                                "other"
+                            };
+                            let n = c.coverage.entry(key.to_owned()).or_insert(0);
+                            *n = n.saturating_add(1);
+                        }
+                    });
+                }
                 let Ok(mut reports) = parse_reports(&value) else {
                     note_failure(shared, health.as_ref(), &check.id, "bad-result".to_owned());
                     continue;
@@ -1226,6 +1331,9 @@ async fn record_check_reports(
 #[derive(Clone, Copy, Default)]
 struct FlowCheckCoverage {
     queue_skips: u64,
+    /// Calls that returned a coverage record: they could not fully judge
+    /// the flow.
+    incomplete_calls: u64,
 }
 
 /// The reason word of a call's failure; `None` when the call did not run
@@ -1425,6 +1533,59 @@ pub struct PassiveReport {
     pub note: Option<Value>,
 }
 
+/// The most reason words one coverage record keeps.
+const MAX_COVERAGE_REASONS: usize = 8;
+
+/// Takes the coverage records out of a passive check's result.
+///
+/// A record is an object `{coverage = {reason, ...}}`, alone or among a
+/// list. Returns the rest and the reason words (fixed words only: lower-case
+/// letters, digits and `-`, at most 32 bytes; anything else counts as
+/// `other`), bounded.
+#[must_use]
+pub fn split_coverage(value: &Value) -> (Value, Vec<String>) {
+    fn reasons_of(v: &Value, out: &mut Vec<String>) -> bool {
+        let Some(list) = v
+            .as_object()
+            .and_then(|m| m.get("coverage"))
+            .and_then(Value::as_array)
+        else {
+            return false;
+        };
+        for r in list {
+            let word = r
+                .as_str()
+                .filter(|w| {
+                    !w.is_empty()
+                        && w.len() <= 32
+                        && w.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                })
+                .unwrap_or("other");
+            if out.len() < MAX_COVERAGE_REASONS && !out.iter().any(|o| o == word) {
+                out.push(word.to_owned());
+            }
+        }
+        if list.is_empty() && out.is_empty() {
+            out.push("other".to_owned());
+        }
+        true
+    }
+    let mut reasons = Vec::new();
+    match value {
+        Value::Array(items) => {
+            let rest: Vec<Value> = items
+                .iter()
+                .filter(|v| !reasons_of(v, &mut reasons))
+                .cloned()
+                .collect();
+            (Value::Array(rest), reasons)
+        }
+        Value::Object(_) if reasons_of(value, &mut reasons) => (Value::Null, reasons),
+        _ => (value.clone(), reasons),
+    }
+}
+
 /// A passive call's return value as reports: `nil` (none), one report
 /// table, or a list of them (an empty Lua table is none).
 ///
@@ -1579,6 +1740,10 @@ pub struct ReplayReport {
     pub partial_flows: u64,
     /// Individual passive check calls skipped before running due to queue expiry.
     pub queue_skips: u64,
+    /// Individual passive check calls that could not fully judge their flow
+    /// (a size, count or parser bound): coverage, never findings. Which
+    /// checks and why: `checks list` health `coverage`.
+    pub incomplete_calls: u64,
     /// Flows the filter matched that were skipped (out of scope, origin,
     /// nothing to check).
     pub skipped: u64,
@@ -1592,6 +1757,7 @@ pub struct ReplayReport {
 
 impl ReplayReport {
     const fn record_flow(&mut self, coverage: FlowCheckCoverage) {
+        self.incomplete_calls += coverage.incomplete_calls;
         if coverage.queue_skips == 0 {
             self.checked += 1;
         } else {
@@ -1611,6 +1777,7 @@ impl From<ReplayReport> for ScanPassive {
             checked: report.checked,
             partial_flows: report.partial_flows,
             queue_skips: report.queue_skips,
+            incomplete_calls: report.incomplete_calls,
             skipped: report.skipped,
             limited: report.limited,
             history: Some(report.history),
@@ -1690,7 +1857,10 @@ pub async fn replay(
                 report.limited = true;
                 return Ok(report);
             }
-            if !limits.all_origins && skipped_origin(&summary.origin) {
+            // Only a skipped origin can still be an admitted scan error page,
+            // which is decided after the snapshot gives its status.
+            let may_run = !skipped_origin(&summary.origin) || limits.all_origins;
+            if !may_run && summary.origin != "scan" {
                 report.skipped += 1;
                 continue;
             }
@@ -1710,7 +1880,20 @@ pub async fn replay(
                 report.skipped += 1;
                 continue;
             }
-            let coverage = run_flow(cx, ctx, &shared, &limits, &snapshot, request.job)
+            let error = snapshot
+                .flow
+                .response
+                .as_ref()
+                .is_some_and(|r| r.status().is_some_and(|s| s >= 400));
+            let only = match origin_rule(limits.all_origins, &summary.origin, error) {
+                OriginRule::All => None,
+                OriginRule::Only(checks) => Some(checks),
+                OriginRule::Skip => {
+                    report.skipped += 1;
+                    continue;
+                }
+            };
+            let coverage = run_flow(cx, ctx, &shared, &limits, &snapshot, request.job, only)
                 .await
                 .map_err(|Retry| ReplayError::Unavailable)?;
             report.record_flow(coverage);
@@ -1735,6 +1918,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn coverage_records_are_taken_out_of_a_result_and_never_become_reports() {
+        let (rest, reasons) =
+            split_coverage(&json!({"coverage": ["read-cut", "read-cut", "Bad Word"]}));
+        assert_eq!(rest, Value::Null);
+        assert_eq!(reasons, ["read-cut", "other"]);
+        let (rest, reasons) =
+            split_coverage(&json!([{"point": "p"}, {"coverage": ["parser-list"]}]));
+        assert_eq!(rest, json!([{"point": "p"}]));
+        assert_eq!(reasons, ["parser-list"]);
+        let (rest, reasons) = split_coverage(&json!({"point": "p"}));
+        assert_eq!((rest, reasons.len()), (json!({"point": "p"}), 0));
+        let many: Vec<String> = (0..40).map(|i| format!("r{i}")).collect();
+        assert_eq!(
+            split_coverage(&json!({"coverage": many})).1.len(),
+            MAX_COVERAGE_REASONS
+        );
+    }
 
     #[test]
     fn a_return_value_is_none_one_or_a_list_of_reports() {

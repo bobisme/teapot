@@ -225,6 +225,8 @@ struct KvState {
     held: bool,
     persist: Option<Arc<dyn Persist>>,
     stopping: bool,
+    /// A batch was taken and its write has not returned.
+    inflight: bool,
     written: u64,
     failed: u64,
 }
@@ -260,6 +262,18 @@ impl KvStore {
             written: state.written,
             failed: state.failed,
         }
+    }
+
+    /// Whether every change made so far has reached the table: nothing is
+    /// waiting to be written and no batch is being written. This is the
+    /// barrier the passive follower awaits before it commits its watermark,
+    /// so a restart never finds the watermark ahead of the values the checks
+    /// stored for the flows below it. A store with nothing to persist to
+    /// (not bound) has nothing to order and counts as durable.
+    #[must_use]
+    pub fn is_durable(&self) -> bool {
+        let state = self.lock();
+        state.persist.is_none() || (state.dirty.is_empty() && !state.inflight)
     }
 
     fn bind(self: &Arc<Self>, rows: Vec<Row>, persist: Arc<dyn Persist>) {
@@ -316,6 +330,7 @@ impl KvStore {
             let stopping = state.stopping;
             let batch = std::mem::take(&mut state.dirty);
             let persist = state.persist.clone();
+            state.inflight = !batch.is_empty();
             drop(state);
             let failed = match (&persist, batch.is_empty()) {
                 (Some(persist), false) => {
@@ -332,6 +347,7 @@ impl KvStore {
                 _ => None,
             };
             state = self.lock();
+            state.inflight = false;
             if let Some(why) = failed {
                 state.failed += 1;
                 state.held = true;

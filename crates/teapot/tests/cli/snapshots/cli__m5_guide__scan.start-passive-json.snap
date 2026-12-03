@@ -65,6 +65,7 @@ expression: body
         "stopped_pages": 0,
         "unreadable": 0
       },
+      "incomplete_calls": 0,
       "limited": false,
       "partial_flows": 0,
       "queue_skips": 0,

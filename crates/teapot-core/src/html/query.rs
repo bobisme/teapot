@@ -870,6 +870,16 @@ impl Document {
             let mut hit = false;
             for (complex, memo) in query.list.iter().zip(memos.iter_mut()) {
                 let last = complex.compounds.len() - 1;
+                // A tag the last compound names and this element lacks can
+                // never match: skipped without a charge (one comparison per
+                // list entry, at most 32 per element), so a list of N
+                // selectors costs one scan, not N.
+                if let Some(tag) = &complex.compounds[last].tag
+                    && let Some(Node::Element(e)) = self.html.tree.get(id).map(|n| n.value())
+                    && !e.name().eq_ignore_ascii_case(tag)
+                {
+                    continue;
+                }
                 if run.matches(complex, memo, last, id)? {
                     hit = true;
                     break;
@@ -884,6 +894,16 @@ impl Document {
             }
         }
         Ok(())
+    }
+
+    /// The tag name (lower case) of a node's parent element, if it has one.
+    #[must_use]
+    pub fn node_parent_tag(&self, h: NodeHandle) -> Option<String> {
+        let id = self.resolve(h)?;
+        match self.html.tree.get(id)?.parent()?.value() {
+            Node::Element(e) => Some(e.name().to_owned()),
+            _ => None,
+        }
     }
 
     /// The tag name (lower case) of a node.
@@ -904,6 +924,113 @@ impl Document {
             Node::Element(e) => e.attr(&name.to_ascii_lowercase()).map(str::to_owned),
             _ => None,
         }
+    }
+
+    /// The disabled and form-owner facts of every element, one tree pass.
+    ///
+    /// Charged once, in proportion to the tree (nodes in the tree plus one);
+    /// every later lookup is a table read charged 1.
+    fn control_facts(&self) -> Result<&HashMap<Handle, (bool, bool)>, WorkExhausted> {
+        if let Some(facts) = self.control_facts.get() {
+            self.charge_work(1)?;
+            return Ok(facts);
+        }
+        self.charge_work(self.stats().nodes_in_tree as u64 + 1)?;
+        let tree = &self.html.tree;
+        // HTML: `form=X` names the FIRST element in tree order with id X, and
+        // only if that element is a form.
+        // The walk is the real document in TREE order (not the arena's
+        // creation order), and it never enters a template's content
+        // fragment: that content is inert and no `form=` reaches it.
+        let mut first_id: HashMap<&str, bool> = HashMap::new();
+        let mut walk = vec![tree.root().id()];
+        while let Some(id) = walk.pop() {
+            let Some(n) = tree.get(id) else { continue };
+            match n.value() {
+                Node::Fragment => continue,
+                Node::Element(e) => {
+                    if let Some(x) = e.attr("id") {
+                        first_id.entry(x).or_insert_with(|| e.name() == "form");
+                    }
+                }
+                _ => {}
+            }
+            let kids: Vec<Handle> = n.children().map(|c| c.id()).collect();
+            walk.extend(kids.into_iter().rev());
+        }
+        let mut facts = HashMap::new();
+        // (node, disabled by an enclosing fieldset, inside a form element).
+        let mut stack = vec![(tree.root().id(), false, false)];
+        while let Some((id, fieldset_off, in_form)) = stack.pop() {
+            let Some(node) = tree.get(id) else { continue };
+            let mut child_off = fieldset_off;
+            let mut child_form = in_form;
+            let mut exempt = None;
+            if let Node::Element(e) = node.value() {
+                let owned = e.attr("form").map_or_else(
+                    // The parser's form pointer, else an ancestor form.
+                    || self.owners.contains_key(&id) || in_form,
+                    |x| first_id.get(x).copied().unwrap_or(false),
+                );
+                facts.insert(id, (e.attr("disabled").is_some() || fieldset_off, owned));
+                if e.name() == "form" {
+                    child_form = true;
+                }
+                if e.name() == "fieldset" && e.attr("disabled").is_some() {
+                    child_off = true;
+                    exempt = node
+                        .children()
+                        .find(|c| matches!(c.value(), Node::Element(ce) if ce.name() == "legend"))
+                        .map(|c| c.id());
+                }
+            }
+            for c in node.children() {
+                let off = if exempt == Some(c.id()) {
+                    fieldset_off
+                } else {
+                    child_off
+                };
+                stack.push((c.id(), off, child_form));
+            }
+        }
+        Ok(self.control_facts.get_or_init(|| facts))
+    }
+
+    /// Whether a form control is actually disabled (HTML "actually disabled"):
+    /// it has the `disabled` attribute, or it is a descendant of a fieldset
+    /// that has one and is not inside that fieldset's first `legend` element
+    /// child (whatever comes before the legend). A nested disabled fieldset
+    /// inside the exempting legend still disables.
+    ///
+    /// The first lookup (of this or [`Document::node_has_form_owner`]) makes
+    /// one pass over the tree and charges it once; each later call costs 1.
+    ///
+    /// # Errors
+    ///
+    /// [`WorkExhausted`] when the document's budget is spent.
+    pub fn node_disabled(&self, h: NodeHandle) -> Result<bool, WorkExhausted> {
+        let Some(id) = self.resolve(h) else {
+            return Ok(false);
+        };
+        Ok(self.control_facts()?.get(&id).is_some_and(|f| f.0))
+    }
+
+    /// Whether a form control has a form owner, as a browser decides it: a
+    /// `form` attribute names the FIRST element of the document with that id,
+    /// and it owns only if that element is a form; with no `form` attribute
+    /// the parser's form association (a misnested control outside the form's
+    /// subtree is still owned) or a form ancestor.
+    ///
+    /// Same one-pass cost model as [`Document::node_disabled`].
+    ///
+    /// # Errors
+    ///
+    /// [`WorkExhausted`] when the document's budget is spent.
+    pub fn node_has_form_owner(&self, h: NodeHandle) -> Result<bool, WorkExhausted> {
+        let Some(id) = self.resolve(h) else {
+            return Ok(false);
+        };
+        Ok(self.control_facts()?.get(&id).is_some_and(|f| f.1))
     }
 
     /// Every attribute of a node, in source order (at most the parser's
@@ -1080,6 +1207,184 @@ mod tests {
             .iter()
             .map(|&h| d.node_attr(h, "id").unwrap_or_else(|| "?".to_owned()))
             .collect()
+    }
+
+    fn disabled_ids(html: &str) -> Vec<String> {
+        let d = doc(html);
+        let found = d.query(&q("button"), None, 10_000).expect("budget");
+        found
+            .nodes
+            .iter()
+            .filter(|&&h| d.node_disabled(h).expect("budget"))
+            .map(|&h| d.node_attr(h, "id").unwrap_or_default())
+            .collect()
+    }
+
+    #[test]
+    fn disabled_follows_the_fieldset_and_its_first_legend_child() {
+        // The attribute on the control itself.
+        assert_eq!(
+            disabled_ids("<form><button id=a disabled></button><button id=b></button></form>"),
+            ["a"]
+        );
+        // A disabled fieldset disables what is in it; its first legend is exempt.
+        assert_eq!(
+            disabled_ids("<fieldset disabled><button id=a></button></fieldset>"),
+            ["a"]
+        );
+        assert_eq!(
+            disabled_ids(
+                "<fieldset disabled><legend><button id=a></button></legend><button id=b></button></fieldset>"
+            ),
+            ["b"]
+        );
+        // Whatever comes before the first legend does not matter.
+        assert_eq!(
+            disabled_ids(
+                "<fieldset disabled><span></span><legend><button id=a></button></legend></fieldset>"
+            ),
+            Vec::<String>::new()
+        );
+        // A second legend is not exempt.
+        assert_eq!(
+            disabled_ids(
+                "<fieldset disabled><legend>x</legend><legend><button id=a></button></legend></fieldset>"
+            ),
+            ["a"]
+        );
+        // A nested legend (not a child of the fieldset) is not exempt.
+        assert_eq!(
+            disabled_ids(
+                "<fieldset disabled><div><legend><button id=a></button></legend></div></fieldset>"
+            ),
+            ["a"]
+        );
+        // An inner disabled fieldset inside the exempting legend still disables.
+        assert_eq!(
+            disabled_ids(
+                "<fieldset disabled><legend><fieldset disabled><button id=a></button></fieldset><button id=b></button></legend></fieldset>"
+            ),
+            ["a"]
+        );
+        // An enabled fieldset does nothing; an unrelated disabled one beside it too.
+        assert_eq!(
+            disabled_ids(
+                "<fieldset disabled><input></fieldset><fieldset><button id=a></button></fieldset>"
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn an_ownership_or_disabled_lookup_charges_its_own_walk_never_the_tree() {
+        // The per-call charge is the same on a tiny and on a huge tree.
+        let per_call = |filler: usize| -> u64 {
+            let html = format!(
+                "<form id=f></form>{}<button id=x form=f></button><button id=y></button>",
+                "<p></p>".repeat(filler)
+            );
+            let d = doc(&html);
+            let found = d.query(&q("button"), None, 10_000).expect("budget");
+            // The first form= lookup builds the id set (charged once).
+            assert!(d.node_has_form_owner(found.nodes[0]).expect("budget"));
+            let before = d.work_steps();
+            for _ in 0..50 {
+                assert!(d.node_has_form_owner(found.nodes[0]).expect("budget"));
+                assert!(!d.node_has_form_owner(found.nodes[1]).expect("budget"));
+                assert!(!d.node_disabled(found.nodes[1]).expect("budget"));
+            }
+            d.work_steps() - before
+        };
+        assert_eq!(per_call(10), per_call(20_000));
+        assert_eq!(per_call(10), 150, "each later lookup costs exactly 1");
+        // The one-time build is charged once.
+        let d = doc(&format!(
+            "<form id=f></form>{}<button form=f></button>",
+            "<p></p>".repeat(1000)
+        ));
+        let b = d.query(&q("button"), None, 10).expect("budget").nodes[0];
+        let w0 = d.work_steps();
+        d.node_has_form_owner(b).expect("budget");
+        let first = d.work_steps() - w0;
+        let w1 = d.work_steps();
+        d.node_has_form_owner(b).expect("budget");
+        assert!(first >= 1000 && d.work_steps() == w1 + 1, "{first}");
+    }
+
+    #[test]
+    fn a_deep_chain_costs_nothing_per_candidate() {
+        let html = format!(
+            "<form></form>{}{}{}",
+            "<div>".repeat(100),
+            "<button></button>".repeat(500),
+            "</div>".repeat(100)
+        );
+        let d = doc(&html);
+        let found = d.query(&q("button"), None, 10_000).expect("budget");
+        d.node_has_form_owner(found.nodes[0]).expect("budget");
+        let before = d.work_steps();
+        for &h in &found.nodes {
+            assert!(!d.node_has_form_owner(h).expect("budget"));
+            assert!(!d.node_disabled(h).expect("budget"));
+        }
+        assert_eq!(d.work_steps() - before, 1000);
+    }
+
+    #[test]
+    fn the_parsers_association_and_the_first_id_decide_ownership() {
+        // A misnested control outside the form's subtree is parser-owned.
+        let d = doc(
+            "<div><form id=f action=/m></div><button id=late></button></form><button id=out></button>",
+        );
+        let b = d.query(&q("button"), None, 10).expect("budget").nodes;
+        let owned: Vec<bool> = b
+            .iter()
+            .map(|&h| d.node_has_form_owner(h).expect("budget"))
+            .collect();
+        assert_eq!(owned, [true, false]);
+        // An earlier non-form element with the id defeats `form=`; the first
+        // form with the id wins when it comes first.
+        let d = doc(
+            "<div id=f></div><form id=f></form><button id=a form=f></button>\
+             <form id=g></form><div id=g></div><button id=b form=g></button>",
+        );
+        let b = d.query(&q("button"), None, 10).expect("budget").nodes;
+        let owned: Vec<bool> = b
+            .iter()
+            .map(|&h| d.node_has_form_owner(h).expect("budget"))
+            .collect();
+        assert_eq!(owned, [false, true]);
+    }
+
+    #[test]
+    fn a_template_decoy_never_decides_which_element_owns_the_id() {
+        // The inert div inside the template comes first in the arena, but the
+        // browser resolves `f` to the real form.
+        let d = doc(
+            "<template><div id=f></div></template><form id=f></form><button form=f id=a></button>",
+        );
+        let b = d.query(&q("button"), None, 10).expect("budget").nodes;
+        assert!(d.node_has_form_owner(b[0]).expect("budget"));
+        // An id that exists only inside a template names nothing.
+        let d = doc("<template><form id=f></form></template><button form=f id=a></button>");
+        let b = d.query(&q("button"), None, 10).expect("budget").nodes;
+        assert!(!d.node_has_form_owner(b[0]).expect("budget"));
+    }
+
+    #[test]
+    fn a_form_owner_is_an_ancestor_form_or_a_form_attribute_naming_a_form() {
+        let d = doc(
+            "<form id=f><button id=a></button><button id=b form=nowhere></button></form>\
+             <button id=c></button><button id=d form=f></button><div id=f2></div><button id=e form=f2></button>",
+        );
+        let found = d.query(&q("button"), None, 10_000).expect("budget");
+        let owned: Vec<String> = found
+            .nodes
+            .iter()
+            .filter(|&&h| d.node_has_form_owner(h).expect("budget"))
+            .map(|&h| d.node_attr(h, "id").unwrap_or_default())
+            .collect();
+        assert_eq!(owned, ["a", "d"]);
     }
 
     const PAGE: &str = r#"<!doctype html><html><body>

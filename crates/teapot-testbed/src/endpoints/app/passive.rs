@@ -605,6 +605,41 @@ pub const EXPECTED: &[Planted] = &[
     .present("Set-Cookie: __Secure-tok=")
     .marker(SESSION_MARKER)
     .host_wide(),
+    // bn-g3fx: the SameSite controls set their session cookie without Secure
+    // (a Secure cookie that arrives over plain http is ignored, so it could
+    // not cover the form); over http that is a true cookies.no-secure.
+    Planted::new(
+        "cookie-samesite-control-no-secure",
+        "cookies.no-secure",
+        "/app/passive/clean/csrf-samesite",
+        "response-cookie:sid",
+        "the SameSite control's session cookie, sent over http without Secure",
+    )
+    .present("Set-Cookie: sid=")
+    .marker(SESSION_MARKER)
+    .host_wide(),
+    Planted::new(
+        "cookie-lax-session-no-secure",
+        "cookies.no-secure",
+        "/app/passive/clean/session-lax",
+        "response-cookie:lax_session",
+        "the later-form control's session cookie, sent over http without Secure",
+    )
+    .present("Set-Cookie: lax_session=")
+    .marker(LAX_MARKER)
+    .host_wide(),
+    // The planted later-form's cookie is not Secure either, so that it reaches
+    // the jar over http and rides the forged request.
+    Planted::new(
+        "cookie-bare-session-no-secure",
+        "cookies.no-secure",
+        "/app/passive/csrf/session-bare",
+        "response-cookie:bare_session",
+        "the planted later-form's session cookie, sent over http without Secure",
+    )
+    .present("Set-Cookie: bare_session=")
+    .marker(BARE_MARKER)
+    .host_wide(),
     Planted::new(
         "cookie-session-in-url",
         "cookies.session-in-url",
@@ -955,15 +990,15 @@ pub const CLEAN: &[Clean] = &[
     Clean::new("clean-csrf-samesite", "/app/passive/clean/csrf-samesite",
         "a POST form with no token",
         "SameSite=Lax",
-        "The session cookie this page sets is SameSite=Lax (and Secure, HttpOnly), which is the protection."),
+        "The session cookie this page sets is SameSite=Lax (and HttpOnly), which is the protection."),
     // bn-nrr8: fetch session-lax before csrf-later (the catalogue order).
     Clean::new("clean-session-lax", "/app/passive/clean/session-lax",
         "a session cookie is set",
         "Set-Cookie: lax_session=",
-        "Secure, HttpOnly and SameSite=Lax: nothing to report, and the host now has a covered session cookie."),
+        "HttpOnly and SameSite=Lax (no Secure: a browser ignores a Secure cookie that arrives over plain http, so it could not cover the later form): nothing to report but cookies.no-secure, and the host now has a covered session cookie."),
     Clean::new("clean-csrf-later", "/app/passive/clean/csrf-later",
         "a POST form with no token, and this response sets no SameSite cookie",
-        "<form method=\"post\" action=\"/app/passive/csrf/transfer\">",
+        "<form method=\"post\" action=\"/app/passive/clean/csrf-later\">",
         "The only session cookie the request sends, lax_session, was set earlier on this host with SameSite=Lax, which is the protection.")
         .request(&[("Cookie", LAX_COOKIE)]),
 ];
@@ -1396,24 +1431,39 @@ fn tokens_and_forms(id: &str) -> Option<Out> {
             "Transfer",
             "<form method=\"post\" action=\"/app/passive/csrf/transfer\">\n<input name=\"to\"><input name=\"amount\">\n<button>Send</button></form>",
         ))
-        .add("Set-Cookie", &format!("sid={SESSION_MARKER}; Path=/; Secure; HttpOnly")),
+        // No Secure (bn-g3fx): over plain http a browser ignores a Secure
+        // cookie, so it would never ride a forged request and the form would
+        // be no CSRF finding. The cookie's no-secure finding is the host's
+        // `sid` row (judged once per host).
+        .add("Set-Cookie", &format!("sid={SESSION_MARKER}; Path=/; HttpOnly")),
         "csrf_post" => Out::page(200, "text/plain", "transfer accepted (fixture; nothing happens)\n".to_owned()),
         "clean_csrf_token" => Out::html(&doc(
             "Comment",
             "<form method=\"post\" action=\"/app/passive/csrf/transfer\">\n<input name=\"comment\">\n<input type=\"hidden\" name=\"csrf_token\" value=\"fixture-token-2\">\n<button>Post</button></form>",
         )),
+        // No Secure: a browser ignores a Secure cookie that arrives over plain
+        // http, so it could not cover this page (bn-g3fx). The pack still
+        // reports the cookie as cookies.no-secure, which is true over http.
         "clean_csrf_samesite" => Out::html(&doc(
             "Comment",
-            "<form method=\"post\" action=\"/app/passive/csrf/transfer\">\n<input name=\"comment\">\n<button>Post</button></form>",
+            "<form method=\"post\" action=\"/app/passive/clean/csrf-samesite\">\n<input name=\"comment\">\n<button>Post</button></form>",
         ))
-        .add("Set-Cookie", &format!("sid={SESSION_MARKER}; Path=/; Secure; HttpOnly; SameSite=Lax")),
+        .add("Set-Cookie", &format!("sid={SESSION_MARKER}; Path=/; HttpOnly; SameSite=Lax")),
         "clean_session_lax" => Out::html(&doc("Welcome", "<p>Signed in.</p>"))
-            .add("Set-Cookie", &format!("lax_session={LAX_MARKER}; Path=/; Secure; HttpOnly; SameSite=Lax")),
+            .add("Set-Cookie", &format!("lax_session={LAX_MARKER}; Path=/; HttpOnly; SameSite=Lax")),
         "csrf_session_bare" => Out::html(&doc("Welcome", "<p>Signed in.</p>"))
-            .add("Set-Cookie", &format!("bare_session={BARE_MARKER}; Path=/; Secure; HttpOnly")),
-        "clean_csrf_later" | "csrf_later" => Out::html(&doc(
+            // No Secure, for the same reason as `csrf_form`.
+            .add("Set-Cookie", &format!("bare_session={BARE_MARKER}; Path=/; HttpOnly")),
+        "csrf_later" => Out::html(&doc(
             "Transfer",
             "<form method=\"post\" action=\"/app/passive/csrf/transfer\">\n<input name=\"to\"><input name=\"amount\">\n<button>Send</button></form>",
+        )),
+        // SameSite cover is judged only for a form that posts to its own page
+        // (or an ancestor): the request then shows every cookie that applies
+        // (bn-g3fx), so the controls post to themselves.
+        "clean_csrf_later" => Out::html(&doc(
+            "Transfer",
+            "<form method=\"post\" action=\"/app/passive/clean/csrf-later\">\n<input name=\"to\"><input name=\"amount\">\n<button>Send</button></form>",
         )),
         _ => return None,
     })
