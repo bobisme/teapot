@@ -62,7 +62,11 @@ local function document(flow)
   if disposition and disposition:lower():find("^%s*attachment") then return nil end
   if resp.body_state == "none" then return nil end
   local body = resp.body
-  if type(body) ~= "string" or #body == 0 then return nil end
+  -- A body that exists but is not here, or an empty one the engine cut: the
+  -- page, and no body (`run` says it as `body-unread` or
+  -- `body-cut-by-engine` coverage). Only an empty complete body is nothing.
+  if type(body) ~= "string" then return complete.unread(resp) and resp or nil end
+  if #body == 0 then return resp.body_complete == false and resp or nil end
   return resp, body
 end
 
@@ -1003,6 +1007,11 @@ t.check.passive{
     -- it, the parser cut nothing and no local cap was reached; a form that
     -- cannot be judged whole is never skipped, nor called safe, from a part.
     local view = complete.view(resp)
+    if not body then
+      -- Not read at all, or cut to nothing: a token in a header still decides.
+      if header_token(resp) then return nil end
+      return view:finish(nil)
+    end
     -- Any local cut notes incomplete, full stop: a form may span the boundary
     -- and be judged from the part before it (no attempt is made to prove it
     -- does not).

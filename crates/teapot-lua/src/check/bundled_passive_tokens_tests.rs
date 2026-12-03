@@ -172,6 +172,9 @@ struct Case {
     port: Option<u16>,
     /// The engine cut the body (`response.body_complete` is false).
     cut: bool,
+    /// The body is there but not handed over (`body_state` `too_large`: past
+    /// the reader's limit).
+    unread: bool,
     /// The flow id (ids only grow with capture order).
     flow: u64,
     /// The time of the exchange (RFC 3339, seconds).
@@ -196,6 +199,7 @@ fn html(body: &str) -> Case {
         http: false,
         port: None,
         cut: false,
+        unread: false,
         flow: 1,
         at: "2026-11-19T10:00:00Z",
         done: None,
@@ -274,9 +278,14 @@ fn snapshot(c: &Case, seq: u64) -> FlowSnapshot {
                     reason: "".into(),
                 }),
                 headers: headers(&c.response),
-                body: (c.cut && !c.body.is_empty()).then(|| {
+                // A cut empty body is an interrupted answer of zero bytes.
+                body: c.cut.then(|| {
                     let mut b = Body::complete_bytes(c.body.as_bytes().to_vec());
-                    b.completeness = Completeness::Truncated;
+                    b.completeness = if c.body.is_empty() {
+                        Completeness::Interrupted
+                    } else {
+                        Completeness::Truncated
+                    };
                     b
                 }),
                 trailers: None,
@@ -291,7 +300,9 @@ fn snapshot(c: &Case, seq: u64) -> FlowSnapshot {
             annotations: Annotations::default(),
         },
         request_body: BodyState::None,
-        response_body: if c.body.is_empty() {
+        response_body: if c.unread {
+            BodyState::TooLarge
+        } else if c.body.is_empty() && !c.cut {
             BodyState::None
         } else {
             BodyState::Buffered {
@@ -903,6 +914,96 @@ fn a_form_before_a_cut_is_coverage_only_when_a_token_may_follow_the_cut() {
     let c = with_cookie(html(&page), "PHPSESSID=abc; Path=/");
     assert_eq!(report_count(&judge(c.clone()), "csrf.form-no-token"), 0);
     assert_ne!(coverage_of(c).len(), 0);
+}
+
+#[test]
+fn a_body_not_handed_over_is_coverage_for_the_jwt_and_csrf_checks() {
+    // bn-oyg7: a body past the reader's limit (`body_state` too_large) used
+    // to end both packs silently, as a clean pass. It is `body-unread`
+    // coverage; what the headers prove is still judged.
+    let said = |c: Case, prefix: &str| -> Vec<Vec<String>> {
+        coverage_of(c)
+            .into_iter()
+            .filter(|(id, _)| id.starts_with(prefix))
+            .map(|(_, w)| w)
+            .collect()
+    };
+    let unread = vec![vec!["body-unread".to_owned()]];
+    // A sensitive token in the body: found when read, said when not.
+    let page = in_json(&sensitive_tok());
+    assert_eq!(
+        report_count(&judge(page.clone()), "jwt.sensitive-claims"),
+        1
+    );
+    assert_eq!(said(page.clone(), "jwt."), Vec::<Vec<String>>::new());
+    let mut c = page;
+    c.unread = true;
+    assert_eq!(report_count(&judge(c.clone()), "jwt.sensitive-claims"), 0);
+    assert_eq!(said(c, "jwt."), vec![unread[0].clone(); 4]);
+    // A tokenless form next to an uncovered session cookie: found when read,
+    // said when not.
+    let page = with_cookie(
+        html(FORM),
+        &format!("sid={COOKIE}; Path=/; Secure; HttpOnly"),
+    );
+    assert_eq!(report_count(&judge(page.clone()), "csrf.form-no-token"), 1);
+    assert_eq!(said(page.clone(), "csrf."), Vec::<Vec<String>>::new());
+    let mut c = page;
+    c.unread = true;
+    assert_eq!(report_count(&judge(c.clone()), "csrf.form-no-token"), 0);
+    assert_eq!(said(c.clone(), "csrf."), unread);
+    // A token header decides without the body: nothing to say.
+    c.response.push(("X-CSRF-Token", "t".to_owned()));
+    assert_eq!(said(c, "csrf."), Vec::<Vec<String>>::new());
+    // A short clean page: no finding and no coverage.
+    let clean = html("<p>hello</p>");
+    assert_eq!(judge(clean.clone()), Vec::new());
+    assert_eq!(coverage_of(clean), Vec::new());
+}
+
+#[test]
+fn an_empty_body_the_engine_cut_is_coverage_for_the_jwt_and_csrf_checks() {
+    // bn-oyg7: an interrupted answer can leave a buffered body of zero bytes
+    // with `body_complete` false. The CSRF page reader stopped at the empty
+    // body: a clean pass. Both packs say `body-cut-by-engine`.
+    let said = |c: Case, prefix: &str| -> Vec<Vec<String>> {
+        coverage_of(c)
+            .into_iter()
+            .filter(|(id, _)| id.starts_with(prefix))
+            .map(|(_, w)| w)
+            .collect()
+    };
+    let cut_word = vec!["body-cut-by-engine".to_owned()];
+    let mut c = with_cookie(html(""), &format!("sid={COOKIE}; Path=/; Secure; HttpOnly"));
+    c.cut = true;
+    assert_eq!(report_count(&judge(c.clone()), "csrf.form-no-token"), 0);
+    assert_eq!(said(c.clone(), "csrf."), vec![cut_word.clone()]);
+    assert_eq!(said(c.clone(), "jwt."), vec![cut_word; 4]);
+    // A token header decides without the body: nothing to say.
+    c.response.push(("X-CSRF-Token", "t".to_owned()));
+    assert_eq!(said(c, "csrf."), Vec::<Vec<String>>::new());
+    // The same answer with no body at all: nothing judged, nothing said.
+    let c = with_cookie(html(""), &format!("sid={COOKIE}; Path=/; Secure; HttpOnly"));
+    assert_eq!(said(c, "csrf."), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn the_jwt_read_limit_is_said_as_read_cut_as_in_every_other_check() {
+    // bn-oyg7: the 256 KiB cut of the JWT checks is the same bound as the
+    // 1 MiB cut of the disclosure checks and the 512 KiB cut of the CSRF
+    // check, so it says the same word (`docs/limits.md`).
+    let tail = format!("\"access_token\": \"{}\"", sensitive_tok());
+    let page = json_page(&format!("{}{tail}", " ".repeat(262_144)));
+    assert_eq!(
+        report_count(&judge(page.clone()), "jwt.sensitive-claims"),
+        0
+    );
+    let cov: Vec<_> = coverage_of(page)
+        .into_iter()
+        .filter(|(id, _)| id.starts_with("jwt."))
+        .map(|(_, w)| w)
+        .collect();
+    assert_eq!(cov, vec![vec!["read-cut".to_owned()]; 4]);
 }
 
 fn report_count(reports: &[(String, Json)], id: &str) -> usize {

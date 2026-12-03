@@ -105,6 +105,12 @@ struct Case {
     status: u16,
     response: Vec<(&'static str, String)>,
     body: Vec<u8>,
+    /// The response body is there but not handed over (`body_state`
+    /// `too_large`: past the reader's limit).
+    unread: bool,
+    /// A buffered response body of zero bytes with this completeness (an
+    /// interrupted answer the engine cut to nothing, or a complete empty one).
+    empty: Option<Completeness>,
 }
 
 /// A response of `ctype` and `status` with `body`, to `GET /page` over https.
@@ -120,6 +126,8 @@ fn reply(ctype: &str, status: u16, body: impl Into<Vec<u8>>) -> Case {
         status,
         response: vec![("Content-Type", ctype.to_owned())],
         body: body.into(),
+        unread: false,
+        empty: None,
     }
 }
 
@@ -182,7 +190,11 @@ fn snapshot(c: &Case) -> FlowSnapshot {
                     reason: "".into(),
                 }),
                 headers: headers(&c.response),
-                body: None,
+                body: c.empty.map(|completeness| {
+                    let mut b = Body::complete_bytes(Vec::new());
+                    b.completeness = completeness;
+                    b
+                }),
                 trailers: None,
                 raw_head: WireBytes::default(),
                 anomalies: vec![],
@@ -195,7 +207,14 @@ fn snapshot(c: &Case) -> FlowSnapshot {
             annotations: Annotations::default(),
         },
         request_body: c.req_body.clone(),
-        response_body: if c.body.is_empty() {
+        response_body: if c.unread {
+            BodyState::TooLarge
+        } else if c.empty.is_some() {
+            BodyState::Buffered {
+                decoded: Vec::new(),
+                raw: None,
+            }
+        } else if c.body.is_empty() {
             BodyState::None
         } else {
             BodyState::Buffered {
@@ -1638,6 +1657,112 @@ fn a_key_the_client_may_have_sent_in_a_body_not_read_whole_is_coverage_never_a_f
     for state in [kept("a=1".to_owned()), BodyState::None] {
         assert_eq!(covered(&page(state, false), CHECK), (true, vec![]));
     }
+}
+
+#[test]
+fn an_empty_body_the_engine_cut_is_coverage_for_every_body_check() {
+    // bn-oyg7: an interrupted answer can leave a buffered body of zero bytes
+    // with `body_complete` false. The readers used to stop at the empty body
+    // before the completeness view: a clean pass. It is `body-cut-by-engine`
+    // coverage; only an empty COMPLETE body is a clean nothing.
+    let said = vec![vec!["body-cut-by-engine".to_owned()]];
+    let pages = [
+        ("text/html", 500, "disclosure.stack-trace"),
+        ("text/html", 200, "disclosure.internal-ip"),
+        ("text/javascript", 200, "disclosure.source-map"),
+        ("text/html", 200, "disclosure.directory-listing"),
+        ("text/html", 200, "disclosure.secret-aws-access-key"),
+        ("text/html", 200, "transport.mixed-content"),
+        ("text/html", 200, "transport.form-http"),
+    ];
+    for (ctype, status, check) in pages {
+        let mut cut = reply(ctype, status, "");
+        cut.empty = Some(Completeness::Interrupted);
+        assert_eq!(covered(&cut, check), (false, said.clone()), "{check}: cut");
+        let mut whole = reply(ctype, status, "");
+        whole.empty = Some(Completeness::Complete);
+        assert_eq!(covered(&whole, check), (false, vec![]), "{check}: whole");
+    }
+}
+
+/// `c` with its response body there but not handed over to the checks.
+fn unread(mut c: Case) -> Case {
+    c.unread = true;
+    c
+}
+
+#[test]
+fn a_response_body_not_handed_over_is_coverage_for_every_body_check() {
+    // bn-oyg7: a body past the reader's limit (`body_state` too_large) is the
+    // furthest read cut of all. The marker is found when the body is read;
+    // the same response with its body not handed over says `body-unread`
+    // and reports nothing (it used to end silently, as a clean pass).
+    let said = vec![vec!["body-unread".to_owned()]];
+    let trace = "Traceback (most recent call last):\n  File \"/srv/app.py\", line 3, in f\n";
+    let listing = "<title>Index of /x</title><a href=\"../\">Parent Directory</a>";
+    let cases = [
+        (
+            reply("text/html", 500, trace.as_bytes()),
+            "disclosure.stack-trace",
+        ),
+        (
+            html("<p>routed through backend 10.9.8.7</p>"),
+            "disclosure.internal-ip",
+        ),
+        (
+            reply(
+                "text/javascript",
+                200,
+                "x\n//# sourceMappingURL=app.js.map\n",
+            ),
+            "disclosure.source-map",
+        ),
+        (html(listing), "disclosure.directory-listing"),
+        (
+            html(&format!("<p>{}</p>", aws_key())),
+            "disclosure.secret-aws-access-key",
+        ),
+        (
+            html("<script src=\"http://evil.example.net/x.js\"></script>"),
+            "transport.mixed-content",
+        ),
+        (
+            html(
+                "<form action=\"http://pay.example.net/p\"><input type=\"password\" name=\"pw\"></form>",
+            ),
+            "transport.form-http",
+        ),
+    ];
+    for (case, check) in cases {
+        assert_eq!(covered(&case, check), (true, vec![]), "{check}: read");
+        assert_eq!(
+            covered(&unread(case), check),
+            (false, said.clone()),
+            "{check}"
+        );
+    }
+    // A short clean page: no finding and no coverage from any check.
+    let clean = html("<p>hello</p>");
+    assert!(judge(&clean).is_empty(), "{:?}", judge(&clean));
+    assert!(
+        all_coverage(&clean).is_empty(),
+        "{:?}",
+        all_coverage(&clean)
+    );
+    // A body no check would read (an image) hides nothing: not said.
+    let image = unread(reply("image/png", 200, b"\x89PNG\r\n".to_vec()));
+    assert!(
+        all_coverage(&image).is_empty(),
+        "{:?}",
+        all_coverage(&image)
+    );
+    // A source map named in a header is still reported from a script whose
+    // body is not here; the unread body is said beside it.
+    let mut script = unread(reply("text/javascript", 200, "x"));
+    script
+        .response
+        .push(("SourceMap", "/app.js.map".to_owned()));
+    assert_eq!(covered(&script, "disclosure.source-map"), (true, said));
 }
 
 // ---- bn-35jk: HTML error pages, listings of serve-index and IIS -----------

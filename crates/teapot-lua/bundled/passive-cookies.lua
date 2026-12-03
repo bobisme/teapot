@@ -132,9 +132,30 @@ end
 -- Every cookie finding here is ABSENCE evidence (a flag is not there; a later
 -- duplicate Set-Cookie of the same name, past the cap, may carry it and wins in
 -- a browser), so a response with cookies left unread gives coverage only.
-local function done(out, view)
-  if out and view:complete() then return view:attach(out) end
+-- `dropped` is true when reports past MAX_REPORTS were left out: they are
+-- findings not made, said as `report-cap` beside the ones kept.
+local function done(out, view, dropped)
+  if out and view:complete() then
+    if dropped then view:note("report-cap") end
+    return view:attach(out)
+  end
   return view:finish(nil)
+end
+
+-- Adds `r`, the report about the cookie named exactly `name`, to `out`
+-- while fewer than MAX_REPORTS are kept; `kept` holds the exact names kept.
+-- True when it was left out and its cookie name is not among the kept ones
+-- (a finding not made). Exact names, never the finding point: the point is
+-- lower-cased and cut, so `Sess0` and `sess0`, or two names that share
+-- their first 100 bytes, are distinct cookies with one point (bn-oyg7).
+-- Another identity (Domain, Path) of a kept name is not a new finding.
+local function keep(out, kept, r, name)
+  if #out < MAX_REPORTS then
+    out[#out + 1] = r
+    kept[name] = true
+    return false
+  end
+  return not kept[name]
 end
 
 local PREFIXES = { "__host-", "__secure-" }
@@ -192,18 +213,19 @@ end
 -- Runs `judge(c)` over the session-like cookies; its non-nil results are the
 -- reports.
 local function each_session_cookie(flow, judge)
-  local out
+  local out, dropped
+  local kept = {}
   local view = complete.view(nil)
   for _, c in ipairs(cookies(flow, view)) do
     if session_like(c) then
       local r = judge(c)
       if r then
         out = out or {}
-        if #out < MAX_REPORTS then out[#out + 1] = r end
+        dropped = keep(out, kept, r, c.name) or dropped
       end
     end
   end
-  return done(out, view)
+  return done(out, view, dropped)
 end
 
 t.check.passive{
@@ -266,7 +288,8 @@ t.check.passive{
   description = "A cookie named with the __Host- prefix must be Secure, have Path=/ and no Domain. Browsers reject one that does not, so the protection the name promises is not there.",
   remediation = "Set Secure and Path=/ and drop the Domain attribute, or stop using the __Host- prefix.",
   run = function(flow)
-    local out
+    local out, dropped
+    local kept = {}
     local view = complete.view(nil)
     for _, c in ipairs(cookies(flow, view)) do
       if prefix_of(c.name) == "__host-" then
@@ -276,13 +299,12 @@ t.check.passive{
         if c.domain then problems[#problems + 1] = "has a Domain" end
         if #problems > 0 then
           out = out or {}
-          if #out < MAX_REPORTS then
-            out[#out + 1] = report(flow, c, "breaks the __Host- rules", { broken = problems })
-          end
+          local r = report(flow, c, "breaks the __Host- rules", { broken = problems })
+          dropped = keep(out, kept, r, c.name) or dropped
         end
       end
     end
-    return done(out, view)
+    return done(out, view, dropped)
   end,
 }
 
@@ -294,17 +316,17 @@ t.check.passive{
   description = "A cookie named with the __Secure- prefix must carry the Secure attribute. Browsers reject one that does not, so the protection the name promises is not there.",
   remediation = "Add Secure to the Set-Cookie header, or stop using the __Secure- prefix.",
   run = function(flow)
-    local out
+    local out, dropped
+    local kept = {}
     local view = complete.view(nil)
     for _, c in ipairs(cookies(flow, view)) do
       if prefix_of(c.name) == "__secure-" and not c.secure then
         out = out or {}
-        if #out < MAX_REPORTS then
-          out[#out + 1] = report(flow, c, "__Secure- cookie without Secure")
-        end
+        local r = report(flow, c, "__Secure- cookie without Secure")
+        dropped = keep(out, kept, r, c.name) or dropped
       end
     end
-    return done(out, view)
+    return done(out, view, dropped)
   end,
 }
 
@@ -325,19 +347,30 @@ t.check.passive{
   remediation = "Keep session identifiers in cookies (Secure, HttpOnly); never accept them in the query string or path.",
   run = function(flow)
     local out
+    -- One report per finding point, in the order first seen: query_pairs()
+    -- keeps duplicates, and a repeated `sid` is the same finding, so repeats
+    -- never take the room of a distinct point (bn-oyg7). A distinct point
+    -- past MAX_REPORTS is a finding not made: `report-cap` beside the kept.
+    local view = complete.view(nil)
+    local points = {}
     local function add(name, where, confidence)
+      local point = where .. ":" .. clean(name, 60):lower()
+      if points[point] then return end
+      points[point] = true
       out = out or {}
-      if #out < MAX_REPORTS then
-        out[#out + 1] = {
-          point = where .. ":" .. clean(name, 60):lower(),
-          confidence = confidence,
-          detail = {
-            parameter = clean(name, 60),
-            location = where == "request-query" and "query string" or "path parameter",
-            example_path = clean(flow.request.path, 200),
-          },
-        }
+      if #out >= MAX_REPORTS then
+        view:note("report-cap")
+        return
       end
+      out[#out + 1] = {
+        point = point,
+        confidence = confidence,
+        detail = {
+          parameter = clean(name, 60),
+          location = where == "request-query" and "query string" or "path parameter",
+          example_path = clean(flow.request.path, 200),
+        },
+      }
     end
     local pairs_ = flow.request:query_pairs()
     -- Engine.IO (socket.io) and SockJS put their transport id in `sid` of the
@@ -385,6 +418,7 @@ t.check.passive{
       local v = path:lower():match(";jsessionid=([^/?;]+)")
       if v and #v >= 12 then add("jsessionid", "request-path", nil) end
     end
-    return out
+    if out then return view:attach(out) end
+    return nil
   end,
 }

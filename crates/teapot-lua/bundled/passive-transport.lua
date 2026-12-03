@@ -48,8 +48,10 @@ local function is_html(kind)
   return kind == "text/html" or kind == "application/xhtml+xml"
 end
 
--- The response, its body (cut to 1 MiB) and whether it was cut (by this read
--- or by the engine) of a 2xx HTML page.
+-- The response, its body (cut to 1 MiB) and the completeness view of what
+-- was read (an engine cut, this cut) of a 2xx HTML page. A body that exists
+-- but is not here, or an empty one the engine cut, gives no body and a view
+-- that says so.
 local function html_page(flow)
   local resp = flow.response
   if not resp then return nil end
@@ -61,8 +63,17 @@ local function html_page(flow)
   end
   if not is_html(kind_of(resp)) then return nil end
   local body = resp.body
-  if body == nil or #body == 0 then return nil end
+  if body == nil then
+    if complete.unread(resp) then return resp, nil, complete.view(resp) end
+    return nil
+  end
   local view = complete.view(resp)
+  if #body == 0 then
+    -- Empty and complete is a clean nothing; empty because the engine cut
+    -- it is coverage (`body-cut-by-engine`).
+    if view:complete() then return nil end
+    return resp, nil, view
+  end
   if #body > MAX_BODY then
     body = body:sub(1, MAX_BODY)
     view:note("read-cut")
@@ -115,6 +126,7 @@ t.check.passive{
     for _, v in ipairs(resp.headers:get_all("content-security-policy")) do
       if v:lower():find("upgrade-insecure-requests", 1, true) then return nil end
     end
+    if not body then return view:finish(nil) end
     if not re.find("(?i)http://", body) then return view:finish(nil) end
     local ok, doc = pcall(t.html.parse, body, flow.request.url)
     if not ok then
@@ -208,6 +220,7 @@ t.check.passive{
   run = function(flow)
     local resp, body, view = html_page(flow)
     if not resp then return nil end
+    if not body then return view:finish(nil) end
     if not re.find("(?i)<form", body) then return view:finish(nil) end
     if not re.find("(?i)password|card|cvv|cvc|ccnum|csc|security", body) then
       return view:finish(nil)

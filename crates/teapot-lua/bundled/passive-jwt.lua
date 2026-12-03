@@ -91,8 +91,9 @@ end
 -- a body cannot starve a header and the reverse (bn-g3fx): the Authorization
 -- header (one token), the Set-Cookie fields (MAX_COOKIE_LINES fields looked
 -- at, MAX_TOKENS tokens) and the body (MAX_BODY bytes, MAX_TRIES candidates,
--- MAX_TOKENS tokens). A bound reached is NOTED in the view, never silent: the
--- caller reports one response-level incomplete result.
+-- MAX_TOKENS tokens). A bound reached is NOTED in the view, never silent, and
+-- so is a body that exists but is not here (`body-unread`): the caller
+-- returns it as coverage beside its findings, once per response.
 local MAX_COOKIE_LINES = 128
 
 local function tokens(flow)
@@ -135,7 +136,7 @@ local function tokens(flow)
     if type(body) == "string" and #body > 0 then
       if #body > MAX_BODY then
         -- A cut always notes: unread bytes may hold (or cut) a token.
-        view:note("body-read-cap")
+        view:note("read-cut")
         body = body:sub(1, MAX_BODY)
       end
       local pos, tries = 1, 0
@@ -391,7 +392,7 @@ t.check.passive{
       }))
     end)
     -- Token DISCOVERY and claim bounds: a bound reached (the engine's cut,
-    -- the body read cap, the candidate cap, a token cap, a claim budget or
+    -- a body not read, the body read cap, the candidate cap, a token cap, a claim budget or
     -- depth) means something may sit unseen. That is coverage, recorded once
     -- per response, never a finding.
     discovery:merge(claims)

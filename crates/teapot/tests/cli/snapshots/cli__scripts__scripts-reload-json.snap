@@ -39,70 +39,70 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "headers.csp-missing",
             "kind": "passive",
-            "line": 151,
+            "line": 154,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "headers.csp-weak",
             "kind": "passive",
-            "line": 167,
+            "line": 170,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "headers.hsts-missing",
             "kind": "passive",
-            "line": 200,
+            "line": 203,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "headers.hsts-weak",
             "kind": "passive",
-            "line": 216,
+            "line": 219,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "headers.content-type-options-missing",
             "kind": "passive",
-            "line": 240,
+            "line": 243,
             "severity": "info",
             "state": "enabled"
           },
           {
             "id": "headers.content-type-options-invalid",
             "kind": "passive",
-            "line": 255,
+            "line": 258,
             "severity": "info",
             "state": "enabled"
           },
           {
             "id": "headers.framing-missing",
             "kind": "passive",
-            "line": 276,
+            "line": 279,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "headers.referrer-policy-missing",
             "kind": "passive",
-            "line": 312,
+            "line": 315,
             "severity": "info",
             "state": "enabled"
           },
           {
             "id": "headers.referrer-policy-weak",
             "kind": "passive",
-            "line": 330,
+            "line": 339,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "headers.permissions-policy-missing",
             "kind": "passive",
-            "line": 357,
+            "line": 366,
             "severity": "info",
             "state": "enabled"
           }
@@ -139,42 +139,42 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "cookies.no-secure",
             "kind": "passive",
-            "line": 209,
+            "line": 231,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "cookies.no-httponly",
             "kind": "passive",
-            "line": 230,
+            "line": 252,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "cookies.no-samesite",
             "kind": "passive",
-            "line": 245,
+            "line": 267,
             "severity": "info",
             "state": "enabled"
           },
           {
             "id": "cookies.host-prefix",
             "kind": "passive",
-            "line": 261,
+            "line": 283,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "cookies.secure-prefix",
             "kind": "passive",
-            "line": 289,
+            "line": 311,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "cookies.session-in-url",
             "kind": "passive",
-            "line": 319,
+            "line": 341,
             "severity": "medium",
             "state": "enabled"
           }
@@ -269,49 +269,49 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "disclosure.server-banner",
             "kind": "passive",
-            "line": 117,
+            "line": 135,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.x-powered-by",
             "kind": "passive",
-            "line": 129,
+            "line": 147,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.aspnet-version",
             "kind": "passive",
-            "line": 141,
+            "line": 159,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.stack-trace",
             "kind": "passive",
-            "line": 183,
+            "line": 201,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.internal-ip",
             "kind": "passive",
-            "line": 333,
+            "line": 349,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.source-map",
             "kind": "passive",
-            "line": 443,
+            "line": 457,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.directory-listing",
             "kind": "passive",
-            "line": 509,
+            "line": 526,
             "severity": "low",
             "state": "enabled"
           }
@@ -348,35 +348,35 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "disclosure.secret-aws-access-key",
             "kind": "passive",
-            "line": 148,
+            "line": 158,
             "severity": "medium",
             "state": "enabled"
           },
           {
             "id": "disclosure.secret-github-token",
             "kind": "passive",
-            "line": 148,
+            "line": 158,
             "severity": "high",
             "state": "enabled"
           },
           {
             "id": "disclosure.secret-slack-token",
             "kind": "passive",
-            "line": 148,
+            "line": 158,
             "severity": "high",
             "state": "enabled"
           },
           {
             "id": "disclosure.secret-stripe-key",
             "kind": "passive",
-            "line": 148,
+            "line": 158,
             "severity": "critical",
             "state": "enabled"
           },
           {
             "id": "disclosure.secret-private-key",
             "kind": "passive",
-            "line": 230,
+            "line": 240,
             "severity": "critical",
             "state": "enabled"
           }
@@ -413,21 +413,21 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "transport.mixed-content",
             "kind": "passive",
-            "line": 104,
+            "line": 115,
             "severity": "medium",
             "state": "enabled"
           },
           {
             "id": "transport.form-http",
             "kind": "passive",
-            "line": 201,
+            "line": 213,
             "severity": "medium",
             "state": "enabled"
           },
           {
             "id": "transport.cacheable-auth",
             "kind": "passive",
-            "line": 319,
+            "line": 332,
             "severity": "low",
             "state": "enabled"
           }
@@ -464,28 +464,28 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "jwt.alg-none",
             "kind": "passive",
-            "line": 225,
+            "line": 226,
             "severity": "medium",
             "state": "enabled"
           },
           {
             "id": "jwt.long-expiry",
             "kind": "passive",
-            "line": 245,
+            "line": 246,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "jwt.no-expiry",
             "kind": "passive",
-            "line": 269,
+            "line": 270,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "jwt.sensitive-claims",
             "kind": "passive",
-            "line": 314,
+            "line": 315,
             "severity": "medium",
             "state": "enabled"
           }
@@ -522,7 +522,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "csrf.form-no-token",
             "kind": "passive",
-            "line": 986,
+            "line": 990,
             "severity": "low",
             "state": "enabled"
           }

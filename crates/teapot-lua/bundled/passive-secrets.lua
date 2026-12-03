@@ -57,7 +57,8 @@ end
 
 -- The readable body (cut to MAX_BODY), and the completeness view of what
 -- this read could see (an engine cut or this cut is coverage, never a
--- finding and never a clean pass).
+-- finding and never a clean pass). A body that exists but is not here, or an
+-- empty one the engine cut, gives no body and a view that says so.
 local function body_of(flow)
   local resp = flow.response
   if not resp then return nil end
@@ -66,8 +67,17 @@ local function body_of(flow)
   if not status or status < 200 or status == 204 or status == 304 then return nil end
   if not readable(kind_of(resp)) then return nil end
   local body = resp.body
-  if body == nil or #body == 0 then return nil end
+  if body == nil then
+    if complete.unread(resp) then return nil, complete.view(resp) end
+    return nil
+  end
   local view = complete.view(resp)
+  if #body == 0 then
+    -- Empty and complete is a clean nothing; empty because the engine cut
+    -- it is coverage (`body-cut-by-engine`).
+    if view:complete() then return nil end
+    return nil, view
+  end
   if #body > MAX_BODY then
     body = body:sub(1, MAX_BODY)
     view:note("read-cut")
@@ -154,7 +164,7 @@ local function token_check(spec)
     remediation = spec.remediation,
     run = function(flow)
       local body, view = body_of(flow)
-      if not body then return nil end
+      if not body then return view and view:finish(nil) end
       if not re.find(spec.quick, body) then return view:finish(nil) end
       local out, seen, n = nil, {}, 0
       for m in re.gmatch(spec.pattern, body) do
@@ -236,7 +246,7 @@ t.check.passive{
   remediation = "Replace the key pair, remove the key from the response, and keep private keys off any path the web server publishes.",
   run = function(flow)
     local body, view = body_of(flow)
-    if not body then return nil end
+    if not body then return view and view:finish(nil) end
     if not re.find("(?-u)-----BEGIN ", body) then return view:finish(nil) end
     local out, n = nil, 0
     -- The header line and the first characters of the body only; the key

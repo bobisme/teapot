@@ -6,6 +6,9 @@
 -- coverage as a finding.
 --
 -- A view is complete only if EVERY bound held:
+--   * the engine delivered the body at all: a body that is there but not
+--     readable (`body_state` not_read, streamed or too_large) is the
+--     furthest cut of all (`body-unread`);
 --   * the engine delivered the whole body (`response.body_complete` is not
 --     false: authoritative, never inferred from the length);
 --   * the check's own read did not cut the body;
@@ -17,7 +20,8 @@
 -- Use:
 --
 --   local complete = require("completeness")
---   local view = complete.view(flow.response)   -- notes an engine-cut body
+--   local view = complete.view(flow.response)   -- notes an engine-cut or unread body
+--   if complete.unread(flow.response) then return view:finish(nil) end
 --   view:note("read-cut")                       -- any other bound reached
 --   ...
 --   return view:finish(nil)             -- nothing found: nil, or coverage
@@ -41,9 +45,19 @@ local MAX_REASONS = 8
 local View = {}
 View.__index = View
 
--- A new view of `resp` (a flow.response or nil).
+-- The body states of a body that exists but whose bytes are not here.
+local UNREAD = { not_read = true, streamed = true, too_large = true }
+
+-- True when `resp` (a flow.response or nil) has a body the check cannot read.
+function M.unread(resp)
+  return resp ~= nil and UNREAD[resp.body_state] == true
+end
+
+-- A new view of `resp` (a flow.response or nil): only a check that reads the
+-- body passes the response (a header-only check passes nil).
 function M.view(resp)
   local v = setmetatable({ incomplete = false, reasons = {}, named = {} }, View)
+  if M.unread(resp) then v:note("body-unread") end
   if resp ~= nil and resp.body_complete == false then v:note("body-cut-by-engine") end
   return v
 end

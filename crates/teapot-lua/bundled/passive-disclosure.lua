@@ -7,7 +7,9 @@
 -- Everything read from the wire is hostile: bodies are cut to the first
 -- 1 MiB, matching is done with t.util.re (linear time, no backtracking),
 -- every list of matches is capped, and strings that reach a finding are cut
--- to printable ASCII and a fixed length.
+-- to printable ASCII and a fixed length. A cut, a cap reached or a body the
+-- engine did not hand over is coverage (completeness.lua): never a finding,
+-- never a clean pass.
 --
 -- When a check does NOT fire (the rules that keep this pack quiet):
 --   * banners need a dotted version number: `Server: nginx` names a product,
@@ -67,8 +69,12 @@ local function scripty(kind)
   return kind:find("javascript") ~= nil or kind:find("ecmascript") ~= nil or kind == "text/css"
 end
 
--- The response and its body (cut to 1 MiB) when the body is there and
--- `accept(kind)` is true; else nil.
+-- The response, its body (cut to 1 MiB) and the completeness view of what
+-- this read could see (an engine cut or this cut is coverage, never a
+-- finding and never a clean pass) when the body is there and `accept(kind)`
+-- is true. A body that exists but is not here, or an empty one the engine
+-- cut, gives no body and a view that says so (`body-unread`,
+-- `body-cut-by-engine`); a response not judged at all gives nil.
 local function read(flow, accept)
   local resp = flow.response
   if not resp then return nil end
@@ -78,10 +84,22 @@ local function read(flow, accept)
   local kind = kind_of(resp)
   if not accept(kind) then return nil end
   local body = resp.body
-  if body == nil or #body == 0 then return nil end
-  local cut = #body > MAX_BODY
-  if cut then body = body:sub(1, MAX_BODY) end
-  return resp, body, kind, cut
+  if body == nil then
+    if complete.unread(resp) then return resp, nil, complete.view(resp) end
+    return nil
+  end
+  local view = complete.view(resp)
+  if #body == 0 then
+    -- Empty and complete is a clean nothing; empty because the engine cut
+    -- it (an interrupted answer) is coverage (`body-cut-by-engine`).
+    if view:complete() then return nil end
+    return resp, nil, view
+  end
+  if #body > MAX_BODY then
+    body = body:sub(1, MAX_BODY)
+    view:note("read-cut")
+  end
+  return resp, body, view
 end
 
 -- How many matches of `pattern` the body holds (up to `cap`), and the first.
@@ -188,10 +206,8 @@ t.check.passive{
   description = "A response shows a stack trace or a language error with file names and line numbers. It tells an attacker which framework, libraries and paths the server runs, and which input broke it.",
   remediation = "Show users a generic error page with a correlation id and log the trace on the server; turn off debug and development error pages in production.",
   run = function(flow)
-    local resp, body, _, cut = read(flow, texty)
-    if not resp then return nil end
-    local view = complete.view(resp)
-    if cut then view:note("read-cut") end
+    local resp, body, view = read(flow, texty)
+    if not body then return view and view:finish(nil) end
     -- The cheap test first: every trace has a line number somewhere.
     if not re.find("(?-u)(?:line [0-9]+|\\.[a-z]{1,6}[:(][0-9]+)", body) then
       return view:finish(nil)
@@ -338,12 +354,10 @@ t.check.passive{
   description = "A response contains a private (RFC 1918) or loopback IPv4 address. It tells an attacker how the internal network is laid out and which hosts sit behind this one.",
   remediation = "Keep internal addresses out of responses: strip upstream and debug fields from error pages and API answers, and rewrite redirects to the public host name.",
   run = function(flow)
-    local resp, body, _, cut = read(flow, texty)
-    if not resp then return nil end
     -- The view is complete only if the engine gave the whole body, this read
     -- did not cut it and neither scan bound was reached (completeness.lua).
-    local view = complete.view(resp)
-    if cut then view:note("read-cut") end
+    local resp, body, view = read(flow, texty)
+    if not body then return view and view:finish(nil) end
     if not re.find("(?-u)[0-9]\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}", body) then
       return view:finish(nil)
     end
@@ -456,16 +470,19 @@ t.check.passive{
     if header and header:find("%S") then
       reference = { kind = "header", target = header }
     end
-    local view = complete.view(resp)
+    local path = (flow.request.path or ""):lower():match("^[^?#]*")
+    local mapish = kind:find("json") or kind == "application/octet-stream" or path:find("%.map$")
+    -- Only a body this check reads (a map, a script, a stylesheet) is part of
+    -- its view: an image cut or not read by the engine hides nothing here.
+    local reads = mapish or scripty(kind)
+    local view = complete.view(reads and resp or nil)
     local body = resp.body
-    if body and #body > 0 then
+    if reads and body and #body > 0 then
       if #body > MAX_BODY then
         body = body:sub(1, MAX_BODY)
         view:note("read-cut")
       end
       -- The map itself.
-      local path = (flow.request.path or ""):lower():match("^[^?#]*")
-      local mapish = kind:find("json") or kind == "application/octet-stream" or path:find("%.map$")
       if mapish and body:find("^%s*{") then
         if re.find([[(?-u)"version"\s*:\s*3\b]], body) and re.find([[(?-u)"sources"\s*:\s*\[]], body)
           and re.find([[(?-u)"mappings"\s*:\s*"]], body) then
@@ -514,10 +531,10 @@ t.check.passive{
   description = "The server answered with an automatic directory listing (\"Index of /path\", \"listing directory /path\", \"host - /path\"), which names every file in the directory, including backups, exports and files nobody links to.",
   remediation = "Turn directory indexing off (Apache: Options -Indexes; nginx: autoindex off; IIS: Directory Browsing disabled) and serve an index page or a 403.",
   run = function(flow)
-    local resp, body, _, cut = read(flow, function(k) return k == "text/html" or k == "application/xhtml+xml" end)
-    if not resp or resp.status < 200 or resp.status > 299 then return nil end
-    local view = complete.view(resp)
-    if cut then view:note("read-cut") end
+    local status = flow.response and flow.response.status
+    if not status or status < 200 or status > 299 then return nil end
+    local _, body, view = read(flow, function(k) return k == "text/html" or k == "application/xhtml+xml" end)
+    if not body then return view and view:finish(nil) end
     local server
     if re.find([[(?is)<title>\s*Index of /[^<]{0,300}</title>]], body) then
       if re.find([[(?i)Parent Directory]], body) or re.find([=[(?i)href\s*=\s*["']\.\./?["']]=], body)

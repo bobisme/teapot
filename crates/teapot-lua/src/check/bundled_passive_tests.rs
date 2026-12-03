@@ -14,8 +14,9 @@ use std::time::Duration;
 use serde_json::Value as Json;
 use teapot_core::flow::connection::Scheme;
 use teapot_core::flow::{
-    Annotations, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
-    Origin, Provenance, Request, RequestLine, Response, StatusLine, Timing, WireBytes,
+    Annotations, Body, Completeness, ConnectionFacts, Destination, Flow, FlowId, FlowState,
+    Headers, HttpVersion, Origin, Provenance, Request, RequestLine, Response, StatusLine, Timing,
+    WireBytes,
 };
 
 use super::*;
@@ -106,6 +107,12 @@ struct Case {
     status: u16,
     response: Vec<(&'static str, String)>,
     body: &'static str,
+    /// The response body is there but not handed over (`body_state`
+    /// `too_large`: past the reader's limit).
+    unread: bool,
+    /// A buffered response body of zero bytes with this completeness (an
+    /// interrupted answer the engine cut to nothing, or a complete empty one).
+    empty: Option<Completeness>,
 }
 
 /// A page the header checks judge: https, `GET /`, `200`, HTML with a body.
@@ -121,6 +128,8 @@ fn page(headers: &[(&'static str, &str)]) -> Case {
         status: 200,
         response,
         body: "<html><body>hello</body></html>",
+        unread: false,
+        empty: None,
     }
 }
 
@@ -187,7 +196,11 @@ fn snapshot(c: &Case) -> FlowSnapshot {
                     reason: "".into(),
                 }),
                 headers: headers(&c.response),
-                body: None,
+                body: c.empty.map(|completeness| {
+                    let mut b = Body::complete_bytes(Vec::new());
+                    b.completeness = completeness;
+                    b
+                }),
                 trailers: None,
                 raw_head: WireBytes::default(),
                 anomalies: vec![],
@@ -200,7 +213,14 @@ fn snapshot(c: &Case) -> FlowSnapshot {
             annotations: Annotations::default(),
         },
         request_body: BodyState::None,
-        response_body: if c.body.is_empty() {
+        response_body: if c.unread {
+            BodyState::TooLarge
+        } else if c.empty.is_some() {
+            BodyState::Buffered {
+                decoded: Vec::new(),
+                raw: None,
+            }
+        } else if c.body.is_empty() {
             BodyState::None
         } else {
             BodyState::Buffered {
@@ -1038,5 +1058,209 @@ fn header_and_cookie_bounds_are_coverage_never_a_finding() {
         c.response
             .push(("Set-Cookie", format!("sess{i}=abcdef; Path=/")));
     }
-    assert_eq!(coverage_of(&c).len(), 0);
+    // At the cap every cookie is judged (no `cookie-cap`); the reports past
+    // 16 per check are findings not made, said as `report-cap` (bn-oyg7).
+    let cov = coverage_of(&c);
+    assert_eq!(cov.len(), 3, "{cov:?}");
+    assert!(
+        cov.iter().all(|(_, w)| w == &vec!["report-cap".to_owned()]),
+        "{cov:?}"
+    );
+}
+
+#[test]
+fn cookie_reports_past_the_report_cap_are_coverage_never_silent() {
+    // bn-oyg7: each cookie check keeps 16 reports per response. A 17th
+    // cookie used to be dropped without a word; it is `report-cap` coverage
+    // beside the 16 kept, and never a report of its own.
+    let lines = |n: usize, line: fn(usize) -> String| {
+        let mut c = page(GOOD);
+        c.response.extend((0..n).map(|i| ("Set-Cookie", line(i))));
+        c
+    };
+    let session = |i: usize| format!("sess{i}=abcdef; Path=/; Secure; SameSite=Lax");
+    let host = |i: usize| format!("__Host-k{i}=abcdef; Path=/; HttpOnly; SameSite=Lax");
+    let secure = |i: usize| format!("__Secure-k{i}=abcdef; Path=/; HttpOnly; SameSite=Lax");
+    for (line, check, past) in [
+        (
+            session as fn(usize) -> String,
+            "cookies.no-httponly",
+            "sess16",
+        ),
+        (host, "cookies.host-prefix", "__host-k16"),
+        (secure, "cookies.secure-prefix", "__secure-k16"),
+    ] {
+        let said = |c: &Case| -> Vec<Vec<String>> {
+            coverage_of(c)
+                .into_iter()
+                .filter(|(id, _)| id == check)
+                .map(|(_, w)| w)
+                .collect()
+        };
+        let points = |c: &Case| -> Vec<String> {
+            judge(c)
+                .into_iter()
+                .filter(|(id, _)| id == check)
+                .map(|(_, r)| r["point"].as_str().unwrap_or("").to_owned())
+                .collect()
+        };
+        // 16 cookies: 16 reports, nothing said.
+        let c = lines(16, line);
+        assert_eq!(points(&c).len(), 16, "{check}");
+        assert_eq!(said(&c), Vec::<Vec<String>>::new(), "{check}");
+        // 17: the 17th is not reported, and that is said.
+        let c = lines(17, line);
+        let kept = points(&c);
+        assert_eq!(kept.len(), 16, "{check}");
+        assert!(
+            !kept.contains(&format!("response-cookie:{past}")),
+            "{check}: {kept:?}"
+        );
+        assert_eq!(said(&c), vec![vec!["report-cap".to_owned()]], "{check}");
+    }
+    // A report past the cap of a point already kept (a second identity of a
+    // kept name) loses nothing: not said.
+    let mut c = lines(16, session);
+    c.response.push((
+        "Set-Cookie",
+        "sess0=abcdef; Path=/other; Secure; SameSite=Lax".to_owned(),
+    ));
+    assert!(
+        !coverage_of(&c)
+            .iter()
+            .any(|(id, _)| id == "cookies.no-httponly"),
+        "{:?}",
+        coverage_of(&c)
+    );
+    // A 17th cookie whose finding point collides with a kept one is still a
+    // cookie not reported (the point is lower-cased and cut to 100 bytes):
+    // said. `Sess0` kept, `sess0` past the cap; and two long names that
+    // share their first 100 bytes.
+    let said_cap = |c: &Case| {
+        coverage_of(c)
+            .into_iter()
+            .any(|(id, w)| id == "cookies.no-httponly" && w == ["report-cap"])
+    };
+    let mut c = lines(16, |i| {
+        let name = if i == 0 {
+            "Sess0".to_owned()
+        } else {
+            format!("sess{i}")
+        };
+        format!("{name}=abcdef; Path=/; Secure; SameSite=Lax")
+    });
+    c.response.push((
+        "Set-Cookie",
+        "sess0=abcdef; Path=/; Secure; SameSite=Lax".to_owned(),
+    ));
+    assert!(said_cap(&c), "{:?}", coverage_of(&c));
+    let long = "sess".repeat(30);
+    let mut c = lines(16, |i| {
+        let name = if i == 0 {
+            format!("{}a", "sess".repeat(30))
+        } else {
+            format!("sess{i}")
+        };
+        format!("{name}=abcdef; Path=/; Secure; SameSite=Lax")
+    });
+    c.response.push((
+        "Set-Cookie",
+        format!("{long}b=abcdef; Path=/; Secure; SameSite=Lax"),
+    ));
+    assert!(said_cap(&c), "{:?}", coverage_of(&c));
+}
+
+#[test]
+fn a_referrer_meta_in_a_body_not_handed_over_is_coverage_never_missing() {
+    // bn-oyg7: Referrer-Policy may be set by a <meta> in the body. A body that
+    // is there but not handed over (`body_state` too_large) used to read as
+    // "no meta" and report the policy missing; it is `body-unread` coverage.
+    let said = |c: &Case| -> Vec<Vec<String>> {
+        coverage_of(c)
+            .into_iter()
+            .filter(|(id, _)| id == "headers.referrer-policy-missing")
+            .map(|(_, w)| w)
+            .collect()
+    };
+    let missing = |c: &Case| ids(&judge(c)).contains(&"headers.referrer-policy-missing");
+    let mut meta = page(&[]);
+    meta.body = "<html><head><meta name=\"referrer\" content=\"no-referrer\"></head></html>";
+    assert!(!missing(&meta));
+    assert_eq!(said(&meta), Vec::<Vec<String>>::new());
+    meta.unread = true;
+    assert!(!missing(&meta));
+    assert_eq!(said(&meta), vec![vec!["body-unread".to_owned()]]);
+    // A header-only check still judges the page.
+    assert!(ids(&judge(&meta)).contains(&"headers.csp-missing"));
+    // A short page read whole with no meta: missing, nothing said.
+    let bare = page(&[]);
+    assert!(missing(&bare));
+    assert_eq!(said(&bare), Vec::<Vec<String>>::new());
+    assert_eq!(coverage_of(&bare).len(), 0, "{:?}", coverage_of(&bare));
+}
+
+#[test]
+fn a_referrer_meta_in_a_body_the_engine_cut_to_nothing_is_coverage() {
+    // bn-oyg7: an interrupted answer can leave a buffered body of zero bytes
+    // with `body_complete` false. The page reader stopped at the empty body:
+    // a clean pass. Referrer-Policy may sit in a <meta> of the lost body, so
+    // it is `body-cut-by-engine` coverage; an empty COMPLETE body is nothing.
+    let said = |c: &Case| -> Vec<Vec<String>> {
+        coverage_of(c)
+            .into_iter()
+            .filter(|(id, _)| id == "headers.referrer-policy-missing")
+            .map(|(_, w)| w)
+            .collect()
+    };
+    let mut cut = page(&[]);
+    cut.body = "";
+    cut.empty = Some(Completeness::Interrupted);
+    assert!(!ids(&judge(&cut)).contains(&"headers.referrer-policy-missing"));
+    assert_eq!(said(&cut), vec![vec!["body-cut-by-engine".to_owned()]]);
+    // A Referrer-Policy header decides without the body: nothing to say.
+    cut.response
+        .push(("Referrer-Policy", "no-referrer".to_owned()));
+    assert_eq!(said(&cut), Vec::<Vec<String>>::new());
+    let mut whole = page(&[]);
+    whole.body = "";
+    whole.empty = Some(Completeness::Complete);
+    assert_eq!(said(&whole), Vec::<Vec<String>>::new());
+    assert_eq!(coverage_of(&whole), Vec::new());
+}
+
+#[test]
+fn repeated_url_parameters_never_crowd_out_a_distinct_session_point() {
+    // bn-oyg7: query_pairs() keeps duplicates. Sixteen `sid` parameters used
+    // to fill the report cap, so a later `access_token` or a path jsessionid
+    // was dropped without a word. One report per point: both are found.
+    let decoys: Vec<String> = (0..20).map(|i| format!("sid=AbCdEfGhIjKl{i:04}")).collect();
+    let target = format!(
+        "/account;jsessionid=AbCdEfGhIjKlMnOp?{}&access_token=AbCdEfGhIjKlMnOp",
+        decoys.join("&")
+    );
+    let mut c = page(GOOD);
+    c.target = String::leak(target);
+    let reports = judge(&c);
+    let mut points: Vec<&str> = reports
+        .iter()
+        .filter(|(id, _)| id == "cookies.session-in-url")
+        .map(|(_, r)| r["point"].as_str().unwrap_or(""))
+        .collect();
+    points.sort_unstable();
+    assert_eq!(
+        points,
+        [
+            "request-path:jsessionid",
+            "request-query:access_token",
+            "request-query:sid"
+        ]
+    );
+    // Every distinct point was kept: nothing to say.
+    assert!(
+        !coverage_of(&c)
+            .iter()
+            .any(|(id, _)| id == "cookies.session-in-url"),
+        "{:?}",
+        coverage_of(&c)
+    );
 }

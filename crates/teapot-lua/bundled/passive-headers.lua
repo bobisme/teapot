@@ -44,7 +44,10 @@ local function lower_trim(s)
   return (s:lower():gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
--- The response when it is a document worth judging, else nil.
+-- The response when it is a document worth judging, else nil. The second
+-- result is true when the body is empty only because the engine cut it (an
+-- interrupted answer): the header checks do not judge it, and a check that
+-- reads the body says it as coverage (`body-cut-by-engine`).
 local function document(flow)
   local resp = flow.response
   if not resp then return nil end
@@ -61,7 +64,7 @@ local function document(flow)
   if disposition and disposition:lower():find("^%s*attachment") then return nil end
   if resp.body_state == "none" then return nil end
   local body = resp.body
-  if body ~= nil and #body == 0 then return nil end
+  if body ~= nil and #body == 0 then return nil, resp.body_complete == false end
   return resp
 end
 
@@ -317,10 +320,16 @@ t.check.passive{
   description = "An HTML response sets no Referrer-Policy, so what a browser sends in the Referer header on outgoing links is left to its default.",
   remediation = "Send Referrer-Policy: strict-origin-when-cross-origin (or no-referrer).",
   run = function(flow)
-    local resp = document(flow)
-    if not resp then return nil end
+    local resp, cut = document(flow)
+    if not resp then
+      if cut and not flow.response.headers:has("referrer-policy") then
+        return complete.view(flow.response):finish(nil)
+      end
+      return nil
+    end
     if resp.headers:has("referrer-policy") or referrer_meta(resp) then return nil end
-    -- A <meta name=referrer> may sit in the part of the body the engine cut.
+    -- A <meta name=referrer> may sit in the part of the body the engine cut,
+    -- or in a body it did not hand over at all (`body-unread`).
     local view = complete.view(resp)
     if not view:complete() then return view:finish(nil) end
     return report(flow, resp, "Referrer-Policy", "missing")
