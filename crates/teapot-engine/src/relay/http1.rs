@@ -158,6 +158,15 @@ mod sent;
 mod upload;
 pub(crate) use upload::BUFFERED_STEP;
 
+/// Why a request has no upstream plan.
+enum NoPlan {
+    /// The request cannot travel upstream as asked.
+    Upstream(String),
+    /// bn-inr9: the request carries a clearance whose ALPN offer this
+    /// listener cannot make.
+    Clearance(crate::clearance::ApplyError),
+}
+
 /// Most request bytes kept for a retry on a fresh connection; a longer
 /// request is not retried.
 const RETRY_KEEP: usize = 64 * 1024;
@@ -1148,10 +1157,7 @@ where
             };
             let plan = match self.h2_plan(fl, request, dial.destination.scheme) {
                 Ok(plan) => plan,
-                Err(reason) => {
-                    fl.cause = Cause::Upstream(reason.clone());
-                    return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(reason)));
-                }
+                Err(no_plan) => return Self::no_plan(fl, no_plan),
             };
             let permit = plan.as_ref().map_or_else(
                 || ctx.gate.permit_for(&query),
@@ -1195,8 +1201,47 @@ where
         fl: &Flight<D::Stream>,
         request: &teapot_core::flow::Request,
         scheme: Scheme,
-    ) -> Result<Option<upstream_h2::Plan>, String> {
+    ) -> Result<Option<upstream_h2::Plan>, NoPlan> {
         let forwarding = fl.ex.upstream_forwarding(request);
+        // bn-inr9: a request that carries a clearance makes the ALPN offer
+        // the clearance was earned with, whatever this listener would offer
+        // otherwise. When it cannot, it is refused before any dial: a hello
+        // the site does not expect would burn the clearance.
+        if let Some(clearance) = &fl.clearance {
+            let earned = clearance.alpn();
+            if !earned.offers_h2() {
+                return Ok(None);
+            }
+            let unavailable = |reason| {
+                NoPlan::Clearance(crate::clearance::ApplyError::AlpnUnavailable { earned, reason })
+            };
+            if clearance.egress().backend()
+                != teapot_core::flow::connection::UpstreamBackend::Native
+            {
+                return Err(unavailable(
+                    "the impersonation backend offers http/1.1 only",
+                ));
+            }
+            if scheme != Scheme::Https {
+                return Err(unavailable("a plain HTTP request has no ALPN offer"));
+            }
+            if self.ctx.interception.http2().is_none() {
+                return Err(unavailable(
+                    "proxy.http2 is off, so this listener offers http/1.1 only",
+                ));
+            }
+            if forwarding.persistence == teapot_core::codec::serialize::Persistence::Upgrade {
+                return Err(unavailable("an upgrade request is sent with http/1.1 only"));
+            }
+            return upstream_h2::Plan::new(
+                request,
+                forwarding,
+                scheme,
+                fl.ex.upstream_buffers_body(),
+            )
+            .map(Some)
+            .map_err(|_| unavailable("this request has no HTTP/2 form"));
+        }
         // bn-2w8r: a site binds a clearance to the TLS hello that earned it,
         // and the hello includes the ALPN offer. A job's sends (the retry
         // after the solve among them) offer HTTP/1.1 only, so the browser
@@ -1218,7 +1263,23 @@ where
             // An HTTP/1 request without an HTTP/2 representation may still
             // travel on the ordinary HTTP/1 path (for example 1.0 without Host).
             Err(_) if self.h2.is_none() => Ok(None),
-            Err(reason) => Err(reason),
+            Err(reason) => Err(NoPlan::Upstream(reason)),
+        }
+    }
+
+    /// The input for a request [`Self::h2_plan`] could not plan.
+    fn no_plan(fl: &mut Flight<D::Stream>, no_plan: NoPlan) -> Got {
+        match no_plan {
+            NoPlan::Upstream(reason) => {
+                fl.cause = Cause::Upstream(reason.clone());
+                Got::Input(Input::ConnectFailed(ConnectFailure::Failed(reason)))
+            }
+            NoPlan::Clearance(error) => {
+                fl.cause = Cause::Refused;
+                Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
+                    PipelineRefusal::new(error.code(), error.to_string()),
+                )))
+            }
         }
     }
 
@@ -1246,13 +1307,16 @@ where
             let tag = crate::pipeline::capture::CaptureEvent::Tag(tag);
             let _ = fl.recorder.record(tag, std::future::ready(())).await;
         }
+        // bn-inr9: a request whose clearance offer this listener cannot
+        // make is the job's refusal, decided on the job's path: refused once
+        // the job has ended, otherwise listed in its result and counted
+        // toward `[jobs] max-refused`.
+        let mut unsendable = None;
         if let Some(request) = fl.ex.working_request() {
             match self.h2_plan(fl, request, dial.destination.scheme) {
                 Ok(plan) => fl.h2_plan = plan,
-                Err(reason) => {
-                    fl.cause = Cause::Upstream(reason.clone());
-                    return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(reason)));
-                }
+                Err(NoPlan::Clearance(error)) => unsendable = Some(error),
+                Err(no_plan) => return Self::no_plan(fl, no_plan),
             }
         }
         let decided = {
@@ -1267,13 +1331,22 @@ where
                 provenance: fl.ex.provenance(),
                 facts: &self.facts,
             };
-            job.decide_request_for_wire(
-                self.cx,
-                ctx,
-                &query,
-                fl.h2_plan.as_ref().map(|plan| plan.authority().as_bytes()),
-            )
-            .await
+            match unsendable {
+                Some(error) => Err(job.refuse_unsendable(
+                    &query,
+                    error.code(),
+                    format!("refused ({}): {error}", error.code()),
+                )),
+                None => {
+                    job.decide_request_for_wire(
+                        self.cx,
+                        ctx,
+                        &query,
+                        fl.h2_plan.as_ref().map(|plan| plan.authority().as_bytes()),
+                    )
+                    .await
+                }
+            }
         };
         let go = match decided {
             Ok(go) => go,
@@ -1421,6 +1494,23 @@ where
         pooled: bool,
     ) -> Got {
         let ctx = self.ctx;
+        // bn-inr9: the plan is consumed by the first dial. A request that
+        // carries a clearance earned with `h2` needs it on every dial (a
+        // fresh retry included), so it is built again from the clearance:
+        // without it the dial would offer HTTP/1.1 only.
+        let mut plan = fl.h2_plan.take();
+        if plan.is_none()
+            && fl
+                .clearance
+                .as_ref()
+                .is_some_and(|clearance| clearance.alpn().offers_h2())
+            && let Some(request) = fl.ex.working_request()
+        {
+            match self.h2_plan(fl, request, target.scheme) {
+                Ok(rebuilt) => plan = rebuilt,
+                Err(no_plan) => return Self::no_plan(fl, no_plan),
+            }
+        }
         let connector: &Connector<R, D> = &ctx.connector;
         let watch = Watch {
             client: &mut self.client,
@@ -1440,7 +1530,6 @@ where
             Purpose::Retry
         };
         let head = RequestHead::Relay(request, fl.ex.upstream_forwarding(request));
-        let plan = fl.h2_plan.take();
         let expected_backend = fl
             .clearance
             .as_ref()
@@ -2367,11 +2456,24 @@ where
             return;
         }
         fl.clearance_capture_checked = true;
+        // bn-inr9: the ALPN offer of the connection that carried this
+        // request is part of what a fingerprinting site binds its clearance
+        // to. An HTTP/2 leg offered `h2`; an HTTP/1 leg says what it offered.
+        // Without TLS there is no offer and nothing to earn.
+        let alpn = if fl.h2_leg.is_some() {
+            Some(crate::clearance::AlpnOffer::H2Http1)
+        } else {
+            fl.leg.as_ref().and_then(|leg| leg.conn.alpn_offer())
+        };
+        let Some(alpn) = alpn else {
+            return;
+        };
         if let (Some(job), Some(destination)) = (&self.ctx.job, fl.ex.destination()) {
             match job.observe_solve_request(
                 destination,
                 fl.solve_browser_request.as_ref(),
                 self.ctx.clock.now_utc(),
+                alpn,
             ) {
                 Ok(Some(solved)) => {
                     tracing::info!(host = solved.host, "stored job browser clearance");
@@ -2404,6 +2506,7 @@ where
                 &session,
                 self.ctx.clock.monotonic(),
                 self.ctx.clock.now_utc(),
+                alpn,
             )
         };
         match observed {
@@ -2531,21 +2634,29 @@ where
             fl.unsent.extend_from_slice(bytes);
             return Ok(None);
         }
-        if fl.clearance_lease.is_none()
-            && let Some(clearance) = &fl.clearance
-        {
-            match clearance.acquire() {
-                Ok(lease) => fl.clearance_lease = Some(lease),
-                Err(error) => {
-                    fl.cause = Cause::Refused;
-                    return Ok(Some(Input::Abort {
-                        reason: error.to_string(),
-                        reply: Some(local_reply::refused(error.code(), &error.to_string())),
-                    }));
-                }
-            }
-        }
         self.send(fl, bytes).await
+    }
+
+    /// bn-inr9: the guard every relayed HTTP/1 write passes before its
+    /// bytes reach the upstream ([`Self::send`] is the one write seam). A
+    /// request that carries a clearance holds the exact-record lease, taken
+    /// for this leg's connection, and the leg's hello made the ALPN offer the
+    /// clearance was earned with. `Some` is the refusal; nothing is written.
+    fn clearance_guard(fl: &mut Flight<D::Stream>) -> Option<Input> {
+        let clearance = fl.clearance.as_ref()?;
+        let wire = fl.leg.as_ref().and_then(|leg| leg.conn.alpn_offer());
+        let checked = match &fl.clearance_lease {
+            Some(lease) => lease.revalidate_on(wire),
+            None => clearance
+                .acquire(wire)
+                .map(|lease| fl.clearance_lease = Some(lease)),
+        };
+        let error = checked.err()?;
+        fl.cause = Cause::Refused;
+        Some(Input::Abort {
+            reason: error.to_string(),
+            reply: Some(local_reply::refused(error.code(), &error.to_string())),
+        })
     }
 
     /// Writes `bytes` upstream, watching the client, and reading the
@@ -2565,14 +2676,8 @@ where
         fl: &mut Flight<D::Stream>,
         bytes: &[u8],
     ) -> Result<Option<Input>, ()> {
-        if let Some(lease) = &fl.clearance_lease
-            && let Err(error) = lease.revalidate()
-        {
-            fl.cause = Cause::Refused;
-            return Ok(Some(Input::Abort {
-                reason: error.to_string(),
-                reply: Some(local_reply::refused(error.code(), &error.to_string())),
-            }));
+        if let Some(refused) = Self::clearance_guard(fl) {
+            return Ok(Some(refused));
         }
         #[cfg(feature = "impersonate")]
         let clearance_expires = fl

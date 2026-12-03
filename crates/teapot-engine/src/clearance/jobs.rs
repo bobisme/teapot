@@ -465,7 +465,8 @@ impl JobCapture {
 
     /// Observe a credential-bearing request after it reached the upstream
     /// socket. The browser's own User-Agent and client hints are retained;
-    /// the driver never supplies or overrides them.
+    /// the driver never supplies or overrides them. `alpn` is the TLS ALPN
+    /// offer of the upstream connection that carried the request (bn-inr9).
     ///
     /// # Errors
     ///
@@ -476,6 +477,7 @@ impl JobCapture {
         destination: &Destination,
         request: Option<&AuthenticBrowserRequest>,
         earned_at: time::OffsetDateTime,
+        alpn: super::AlpnOffer,
     ) -> Result<Option<Solved>, super::capture::ObserveError> {
         let Some(request) = request else {
             return Ok(None);
@@ -512,6 +514,7 @@ impl JobCapture {
                 client_hints,
                 earned_at,
                 expires_at: None,
+                alpn,
             },
         )?;
         let solved = Solved {
@@ -969,6 +972,14 @@ mod tests {
             Some(&authentic),
         );
         let now = clock.now_utc();
+        let observe = |request| {
+            capture.observe_request(
+                &destination("challenged.example"),
+                request,
+                now,
+                crate::clearance::AlpnOffer::Http1,
+            )
+        };
         let mut edited = head.headers;
         edited.set(b"user-agent", b"Edited-Working-Request/1".to_vec());
         edited.set(b"cookie", b"cf_clearance=edited".to_vec());
@@ -977,17 +988,10 @@ mod tests {
             Some(&b"Edited-Working-Request/1"[..])
         );
 
-        assert_eq!(
-            capture
-                .observe_request(&destination("challenged.example"), None, now)
-                .expect("forged observation"),
-            None
-        );
+        assert_eq!(observe(None).expect("forged observation"), None);
         assert_eq!(clearances.count(), 0);
         assert_eq!(
-            capture
-                .observe_request(&destination("challenged.example"), Some(&authentic), now)
-                .expect("challenged request observation"),
+            observe(Some(&authentic)).expect("challenged request observation"),
             None,
             "the challenged request's preexisting cookie cannot satisfy its own challenge"
         );
@@ -996,8 +1000,7 @@ mod tests {
             .authorize_event(&authorized, &mut later_event)
             .expect("subsequent request is authorized");
         assert!(
-            capture
-                .observe_request(&destination("challenged.example"), Some(&later), now)
+            observe(Some(&later))
                 .expect("subsequent authorized observation")
                 .is_some()
         );
@@ -1018,9 +1021,7 @@ mod tests {
             Some(&authentic),
         );
         assert_eq!(
-            capture
-                .observe_request(&destination("challenged.example"), Some(&authentic), now)
-                .expect("terminal capture stays terminal"),
+            observe(Some(&authentic)).expect("terminal capture stays terminal"),
             None
         );
         assert_eq!(clearances.count(), 1, "recording prevents re-arm");

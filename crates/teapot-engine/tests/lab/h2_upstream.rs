@@ -616,6 +616,8 @@ fn h2_upstream_multiplexes_and_charges_every_stream_without_coalescing_names() {
                     client_hints: BTreeMap::new(),
                     earned_at: clock.now_utc(),
                     expires_at: None,
+                    // bn-inr9: earned under an h2 offer, so the h2 send keeps it.
+                    alpn: teapot_engine::clearance::AlpnOffer::H2Http1,
                 },
             )
             .expect("record clearance");

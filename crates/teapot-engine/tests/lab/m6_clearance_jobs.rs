@@ -22,7 +22,7 @@ use teapot_core::flow::Scheme;
 use teapot_core::flow::connection::UpstreamBackend;
 use teapot_core::session::{ClearanceRecordId, EgressIdentity, Secret, TransportGeneration};
 use teapot_engine::clearance::jobs::{CoalescingSolver, SolveError, SolveRequest, Solved, Solver};
-use teapot_engine::clearance::{CapturedClearance, Clearances, FixedEgress};
+use teapot_engine::clearance::{AlpnOffer, CapturedClearance, Clearances, FixedEgress};
 use teapot_engine::gate::window::RequestTime;
 use teapot_engine::jobs::{JobSpec, RequestTarget};
 use teapot_engine::replay::outcome::Outcome;
@@ -82,6 +82,7 @@ impl Solver for FakeBrowser {
                         client_hints: BTreeMap::new(),
                         earned_at: time::OffsetDateTime::UNIX_EPOCH,
                         expires_at: None,
+                        alpn: AlpnOffer::Http1,
                     },
                 )
                 .expect("fake solve records clearance");

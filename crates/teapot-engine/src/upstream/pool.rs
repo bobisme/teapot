@@ -89,6 +89,30 @@ pub struct PoolKey {
     pub proxy: Option<ProxyHop>,
 }
 
+impl PoolKey {
+    /// bn-inr9: the TLS ALPN offer of the `ClientHello` a connection under
+    /// this key made on `backend`; `None` without TLS. The native handshake
+    /// offers `h2` exactly when the key names an HTTP/2 authority (the same
+    /// fact `connector` builds its TLS config from); the impersonation
+    /// backend is HTTP/1 only.
+    #[must_use]
+    pub fn alpn_offer(
+        &self,
+        backend: teapot_core::flow::connection::UpstreamBackend,
+    ) -> Option<teapot_core::session::AlpnOffer> {
+        self.tls.as_ref()?;
+        Some(
+            if backend == teapot_core::flow::connection::UpstreamBackend::Native
+                && self.h2_authority.is_some()
+            {
+                teapot_core::session::AlpnOffer::H2Http1
+            } else {
+                teapot_core::session::AlpnOffer::Http1
+            },
+        )
+    }
+}
+
 /// bn-24i0: the proxy hop of a pooled tunnel.
 ///
 /// The proxy address it goes through and the proxy's name, as the gate

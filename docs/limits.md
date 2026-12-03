@@ -172,7 +172,8 @@ first challenge prints the command that does. See
   CAPTCHAs or guarantee success. Use manual authorized clearance or ask the
   target owner to allowlist the test source when needed. Diagnostic or solver
   success gives no guarantee that later traffic will pass. Manual clearance
-  is scoped to its exact host and bound to its recorded identity. The
+  is scoped to its exact host and bound to its recorded identity, which
+  includes the TLS ALPN offer it was earned with (`bn-inr9`). The
   earlier manual-only limit was lifted for eligible jobs by `bn-33km`
   (`15bbbe59`). The M5 browser run predates this solver. See
   `teapot guide bot-protection` and [Bot protection](bot-protection.md).

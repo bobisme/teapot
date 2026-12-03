@@ -540,6 +540,56 @@ mod tests {
         assert!(!revoke(&conn, "app.example.test").expect("already gone"));
     }
 
+    /// bn-inr9: a row keeps the ALPN offer it was earned with, and a row
+    /// stored before the offer was recorded (`egress-v2`) still loads, with
+    /// no offer, so the engine can refuse it by name instead of failing.
+    #[test]
+    fn a_row_keeps_its_alpn_offer_and_an_egress_v2_row_loads_with_none() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("clearance-alpn").expect("project");
+        let conn = open_write(&dir, &acquired.lock).expect("write");
+
+        let mut earned = clearance("app.example.test", "one", None);
+        earned.egress = earned
+            .egress
+            .with_alpn(teapot_core::session::AlpnOffer::H2Http1);
+        let earned = replace(&conn, earned).expect("insert v3");
+        let stored: String = conn
+            .query_row(
+                "SELECT egress FROM clearances WHERE host = 'app.example.test'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("egress column");
+        assert!(stored.starts_with("egress-v3|"), "{stored}");
+        assert!(stored.ends_with("|h2,http/1.1"), "{stored}");
+        let loaded = load(&conn, "app.example.test").expect("load").expect("row");
+        assert_eq!(
+            loaded.egress.alpn(),
+            Some(teapot_core::session::AlpnOffer::H2Http1)
+        );
+        assert_eq!(loaded, earned);
+
+        let old = clearance("old.example.test", "two", None);
+        let old = replace(&conn, old).expect("insert v2");
+        let stored: String = conn
+            .query_row(
+                "SELECT egress FROM clearances WHERE host = 'old.example.test'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("egress column");
+        assert_eq!(
+            stored,
+            "egress-v2|00000000000000000000000000000001|direct|native"
+        );
+        let loaded = load(&conn, "old.example.test").expect("load").expect("row");
+        assert_eq!(loaded.egress.alpn(), None);
+        assert_eq!(loaded, old);
+        assert_eq!(verify(&conn).expect("verify"), Vec::<String>::new());
+    }
+
     #[test]
     fn public_suffix_siblings_never_share_clearance_cookies() {
         let tmp = tempfile::tempdir().expect("tmp");

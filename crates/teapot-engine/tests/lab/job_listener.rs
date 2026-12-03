@@ -42,7 +42,7 @@ use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{GateSettings, RelayPolicy};
 use teapot_engine::h2::driver::Limits;
-use teapot_engine::jobs::listener::{JobListener, MAX_CONNECTIONS, REFUSED_HEADER};
+use teapot_engine::jobs::listener::{JOB_ENDED, JobListener, MAX_CONNECTIONS, REFUSED_HEADER};
 use teapot_engine::jobs::{
     JobHandle, JobRecords, JobSpec, JobState, Jobs, JobsParts, MemoryRecords,
 };
@@ -1158,6 +1158,121 @@ fn a_clearance_solve_offers_upstream_only_the_alpn_the_jobs_own_sends_offer() {
         .collect();
     assert_eq!(solve_flows.len(), 1, "{:#?}", ran.flows);
     assert_eq!(solve_flows[0].status, Some(200), "{:?}", solve_flows[0]);
+}
+
+/// A job listener that applies `clearances` (bound as `anon`).
+fn applying(clearances: &Clearances) -> Stages {
+    let sessions = teapot_engine::sessions::Sessions::new(LabClock::default().shared());
+    sessions.bind_listener(
+        addr(JOB),
+        teapot_core::session::SessionRef::Anon,
+        teapot_engine::sessions::ListenerUse::Apply,
+    );
+    Stages::new(vec![(
+        StageSlot::Session,
+        Arc::new(
+            teapot_engine::sessions::stage::SessionStage::new(sessions)
+                .with_clearances(clearances.clone()),
+        ) as Arc<dyn Stage>,
+    )])
+}
+
+/// A clearance for the app earned with the `h2,http/1.1` offer.
+fn h2_earned() -> Clearances {
+    let clearances = Clearances::memory(LabClock::default().shared());
+    clearances.bind_egress_provider(Arc::new(teapot_engine::clearance::FixedEgress::new(
+        teapot_core::session::EgressIdentity::direct(
+            teapot_core::session::TransportGeneration::parse("00000000000000000000000000000001")
+                .expect("generation"),
+            teapot_core::flow::connection::UpstreamBackend::Native,
+        ),
+    )));
+    clearances
+        .record(
+            &Destination {
+                scheme: Scheme::Https,
+                host: APP.to_owned(),
+                port: 443,
+            },
+            teapot_engine::clearance::CapturedClearance {
+                cookies: BTreeMap::from([(
+                    "cf_clearance".to_owned(),
+                    teapot_core::session::Secret::new("h2-earned"),
+                )]),
+                user_agent: teapot_core::session::Secret::new("Earning-Browser/1"),
+                client_hints: BTreeMap::new(),
+                earned_at: OffsetDateTime::UNIX_EPOCH,
+                expires_at: None,
+                alpn: teapot_engine::clearance::AlpnOffer::H2Http1,
+            },
+        )
+        .expect("record clearance");
+    clearances
+}
+
+/// bn-inr9: a request on a job's listener whose clearance's `h2` offer
+/// cannot be made (an upgrade) is the job's refusal: listed in its result,
+/// counted toward `[jobs] max-refused`, which ends the job; nothing is
+/// dialled, and a request after the end is refused as the job's end.
+#[test]
+fn clearance_offer_refusals_on_a_job_listener_are_listed_and_reach_max_refused() {
+    const UPGRADE: &str = "GET https://app.example.test/socket HTTP/1.1\r\nhost: app.example.test\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    let offers = Offers::default();
+    let ran = run_full(
+        36,
+        default_scope(),
+        JobLimits {
+            max_refused: 3,
+            ..JobLimits::default()
+        },
+        applying(&h2_earned()),
+        Some(Arc::clone(&offers)),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start(&cx, 100, None).await;
+            let mut refused = Vec::new();
+            for _ in 0..3 {
+                refused.push(exchange(ctl.job_client(), UPGRADE.to_owned()).await);
+            }
+            let state = job.job_ref().ending();
+            // The third refusal ended the job; its listener is open until
+            // the job finishes, and a request now is the job's end.
+            let after = exchange(ctl.job_client(), UPGRADE.to_owned()).await;
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (refused, state, after, outcome)
+        },
+    );
+    let (refused, state, after, outcome) = &ran.out;
+    for response in refused {
+        assert_eq!(
+            refused_code(response).as_deref(),
+            Some("clearance-alpn-unavailable"),
+            "{response}"
+        );
+        assert!(!response.contains("h2-earned"), "{response}");
+    }
+    assert_eq!(*state, Some(JobState::RefusedLimit));
+    assert_eq!(
+        refused_code(after).as_deref(),
+        Some(JOB_ENDED),
+        "a request after the end is the job's end: {after}"
+    );
+    assert_eq!(outcome.state, JobState::RefusedLimit);
+    assert_eq!(outcome.counters.refused, 3);
+    assert_eq!(outcome.counters.sent, 0);
+    let listed = outcome.result["refused"].as_array().expect("listed");
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    assert!(
+        listed
+            .iter()
+            .all(|row| row["reason"] == "clearance-alpn-unavailable"),
+        "{listed:?}"
+    );
+    assert!(
+        offers.lock().expect("offers").is_empty(),
+        "nothing was dialled"
+    );
+    ran.net.assert_untouched(sock(APP_IP, 443));
 }
 
 // ---- the destination rule (the pass permits the app by name) ----------------------

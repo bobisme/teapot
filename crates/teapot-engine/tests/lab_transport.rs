@@ -11,6 +11,8 @@ mod m6_backend;
 mod m6_challenge_switch;
 #[path = "lab/m6_clearance.rs"]
 mod m6_clearance;
+#[path = "lab/m6_clearance_alpn.rs"]
+mod m6_clearance_alpn;
 #[path = "lab/m6_clearance_capture.rs"]
 mod m6_clearance_capture;
 #[path = "lab/m6_clearance_containment.rs"]

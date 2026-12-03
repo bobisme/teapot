@@ -1030,6 +1030,7 @@ fn clearance_replay_uses_only_the_current_manager_after_lifecycle_changes() {
             client_hints: BTreeMap::new(),
             earned_at,
             expires_at,
+            alpn: crate::clearance::AlpnOffer::Http1,
         };
     let manager = || {
         let manager = crate::clearance::Clearances::memory(crate::clock::SystemClock::shared());

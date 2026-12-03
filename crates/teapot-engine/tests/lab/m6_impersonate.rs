@@ -610,6 +610,7 @@ fn clearance(expires_at: Option<time::OffsetDateTime>) -> CapturedClearance {
         client_hints: BTreeMap::new(),
         earned_at: time::OffsetDateTime::UNIX_EPOCH,
         expires_at,
+        alpn: teapot_engine::clearance::AlpnOffer::Http1,
     }
 }
 

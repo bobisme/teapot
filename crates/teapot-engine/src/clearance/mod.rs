@@ -16,6 +16,15 @@
 //! capture writer, so concurrent session use sees the same per-host record.
 //! A restart reloads the durable row but gives the fallback provider a new
 //! generation, making that row unusable until credentials are earned again.
+//!
+//! bn-inr9: a site that fingerprints TLS binds a clearance to the `ClientHello`
+//! that earned it, ALPN offer included. The record keeps that offer
+//! ([`AlpnOffer`], in the `egress-v3` identity). Every send that carries the
+//! clearance makes the same offer: a replay hop adopts it, and the relay
+//! plans upstream HTTP/2 only when the clearance was earned with `h2`. A
+//! send that cannot make the offer refuses with
+//! [`ApplyError::AlpnUnavailable`]; a record stored before the offer was
+//! recorded is never applied ([`ApplyError::AlpnUnrecorded`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -31,7 +40,7 @@ use crate::clock::SharedClock;
 use crate::upstream::backend::BackendChoice;
 use crate::upstream::proxy::UpstreamProxy;
 
-pub use teapot_core::session::{EgressIdentity, EgressRoute, TransportGeneration};
+pub use teapot_core::session::{AlpnOffer, EgressIdentity, EgressRoute, TransportGeneration};
 
 pub mod capture;
 pub mod jobs;
@@ -153,6 +162,25 @@ pub enum ApplyError {
     /// an active clearance exists.
     #[error("the request destination changed after clearance eligibility was established")]
     DestinationChanged,
+    /// bn-inr9: the record was stored before teapot recorded the TLS ALPN
+    /// offer it was earned with. The offer cannot be inferred, so the record
+    /// is never applied.
+    #[error(
+        "the clearance was stored before teapot recorded the TLS ALPN offer it was earned with; drop it and earn it again"
+    )]
+    AlpnUnrecorded,
+    /// bn-inr9: this send cannot make the TLS ALPN offer the clearance was
+    /// earned with. A site that binds the clearance to the `ClientHello` would
+    /// reject it, so the request is refused before anything is sent.
+    #[error(
+        "the clearance was earned with the TLS ALPN offer {earned}, but {reason}; the request was not sent"
+    )]
+    AlpnUnavailable {
+        /// The recorded offer.
+        earned: AlpnOffer,
+        /// Why this send path cannot make it; fixed text, never a value.
+        reason: &'static str,
+    },
 }
 
 impl ApplyError {
@@ -166,15 +194,18 @@ impl ApplyError {
             Self::EgressMismatch => "clearance-egress-mismatch",
             Self::NoLongerActive => "clearance-no-longer-active",
             Self::DestinationChanged => "clearance-destination-changed",
+            Self::AlpnUnrecorded => "clearance-alpn-unrecorded",
+            Self::AlpnUnavailable { .. } => "clearance-alpn-unavailable",
         }
     }
 }
 
 /// Credential material observed on an earning browser or job-listener flow.
 ///
-/// There is intentionally no host or egress field: those come from the
+/// There is intentionally no host or route field: those come from the
 /// admitted destination and the engine's provider, so request input cannot
-/// spoof durable clearance provenance.
+/// spoof durable clearance provenance. The ALPN offer is a fact of the
+/// earning upstream connection, supplied by the relay, never by the request.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CapturedClearance {
     /// Clearance cookies keyed by name.
@@ -187,6 +218,9 @@ pub struct CapturedClearance {
     pub earned_at: time::OffsetDateTime,
     /// Earliest known credential expiry.
     pub expires_at: Option<time::OffsetDateTime>,
+    /// bn-inr9: the TLS ALPN offer of the upstream connection that carried
+    /// the earning request. Every later send of the clearance makes it.
+    pub alpn: AlpnOffer,
 }
 
 impl fmt::Debug for CapturedClearance {
@@ -196,6 +230,7 @@ impl fmt::Debug for CapturedClearance {
             .field("client_hints", &self.client_hints.len())
             .field("earned_at", &self.earned_at)
             .field("expires_at", &self.expires_at)
+            .field("alpn", &self.alpn)
             .finish_non_exhaustive()
     }
 }
@@ -273,6 +308,7 @@ pub struct Applied {
     record_id: ClearanceRecordId,
     host: String,
     egress: EgressIdentity,
+    alpn: AlpnOffer,
     expires_at: Option<time::OffsetDateTime>,
 }
 
@@ -328,10 +364,18 @@ impl EmissionAuthorization {
         self.applied.egress()
     }
 
-    /// Acquire an exact-record lease at the actual wire boundary.
-    pub(crate) fn acquire(&self) -> Result<EmissionLease, ApplyError> {
+    /// bn-inr9: the TLS ALPN offer the wire owner must make.
+    #[must_use]
+    pub(crate) const fn alpn(&self) -> AlpnOffer {
+        self.applied.alpn()
+    }
+
+    /// Acquire an exact-record lease at the actual wire boundary, for a
+    /// connection whose `ClientHello` made the ALPN offer `wire`
+    /// ([`Clearances::acquire_emission`]).
+    pub(crate) fn acquire(&self, wire: Option<AlpnOffer>) -> Result<EmissionLease, ApplyError> {
         self.manager
-            .acquire_emission(&self.destination, &self.applied)
+            .acquire_emission(&self.destination, &self.applied, wire)
     }
 }
 
@@ -443,6 +487,13 @@ impl EmissionLease {
             .map(|_| ())
     }
 
+    /// [`Self::revalidate`], for bytes about to go out on a connection whose
+    /// hello made the ALPN offer `wire` (bn-inr9).
+    pub(crate) fn revalidate_on(&self, wire: Option<AlpnOffer>) -> Result<(), ApplyError> {
+        self.applied.check_wire(wire)?;
+        self.revalidate()
+    }
+
     /// Deadline carried by the exact record. A held race gives every member's
     /// deadline to the rendezvous for one atomic all-or-none release check.
     pub(crate) const fn expires_at(&self) -> Option<time::OffsetDateTime> {
@@ -464,10 +515,40 @@ impl Applied {
         &self.host
     }
 
-    /// Verified provenance that matched the durable record.
+    /// Verified provenance that matched the durable record, with the ALPN
+    /// offer the record was earned with.
     #[must_use]
     pub const fn egress(&self) -> &EgressIdentity {
         &self.egress
+    }
+
+    /// bn-inr9: the TLS ALPN offer the clearance was earned with. A send
+    /// that carries the clearance must make exactly this offer, or refuse
+    /// with [`ApplyError::AlpnUnavailable`].
+    #[must_use]
+    pub const fn alpn(&self) -> AlpnOffer {
+        self.alpn
+    }
+
+    /// bn-inr9: `wire`, the offer the connection's hello actually made, is
+    /// the recorded one.
+    ///
+    /// # Errors
+    ///
+    /// [`ApplyError::AlpnUnavailable`] when it is not, or when the
+    /// connection made no offer (no TLS).
+    pub fn check_wire(&self, wire: Option<AlpnOffer>) -> Result<(), ApplyError> {
+        match wire {
+            Some(wire) if wire == self.alpn => Ok(()),
+            Some(_) => Err(ApplyError::AlpnUnavailable {
+                earned: self.alpn,
+                reason: "the connection's TLS hello made another ALPN offer",
+            }),
+            None => Err(ApplyError::AlpnUnavailable {
+                earned: self.alpn,
+                reason: "the connection made no TLS ALPN offer",
+            }),
+        }
     }
 }
 
@@ -673,7 +754,8 @@ impl Clearances {
             .ok_or(RecordError::EgressUnavailable)?;
         let egress = provider
             .for_host(&host)
-            .ok_or(RecordError::EgressUnavailable)?;
+            .ok_or(RecordError::EgressUnavailable)?
+            .with_alpn(captured.alpn);
         self.publish_bound(Clearance {
             record_id,
             host: host.clone(),
@@ -934,7 +1016,13 @@ impl Clearances {
         &self,
         destination: &Destination,
         expected: &Applied,
+        wire: Option<AlpnOffer>,
     ) -> Result<EmissionLease, ApplyError> {
+        // bn-inr9: the final guard. Every wire owner (relay, replay, job,
+        // retry, HTTP/2) holds this lease while credential-bearing bytes go
+        // out, so no path emits them on a connection whose hello made
+        // another ALPN offer than the one the clearance was earned with.
+        expected.check_wire(wire)?;
         let read = self
             .inner
             .emission
@@ -1002,13 +1090,16 @@ impl Clearances {
         if destination.scheme != Scheme::Https {
             return Err(ApplyError::InsecureTransport);
         }
+        // bn-inr9: an old record has no offer. It never matches any send:
+        // a guessed offer could burn the clearance on a fingerprinting site.
+        let alpn = record.egress.alpn().ok_or(ApplyError::AlpnUnrecorded)?;
         let provider = provider_guard
             .as_ref()
             .ok_or(ApplyError::EgressUnavailable)?;
         let actual = provider
             .for_host(&host)
             .ok_or(ApplyError::EgressUnavailable)?;
-        if actual != record.egress {
+        if !actual.same_route(&record.egress) {
             return Err(ApplyError::EgressMismatch);
         }
 
@@ -1018,12 +1109,14 @@ impl Clearances {
         drop(records_guard);
         drop(provider_guard);
         drop(mutation_guard);
+        let egress = record.egress.clone();
         Ok(Some((
             record,
             Applied {
                 record_id,
                 host,
-                egress: actual,
+                egress,
+                alpn,
                 expires_at,
             },
         )))
@@ -1175,7 +1268,7 @@ mod tests {
             earned_at: time::OffsetDateTime::from_unix_timestamp(10).expect("earned"),
             expires_at: expires
                 .map(|at| time::OffsetDateTime::from_unix_timestamp(at).expect("expires")),
-            egress,
+            egress: egress.with_alpn(AlpnOffer::Http1),
         }
     }
 
@@ -1205,6 +1298,7 @@ mod tests {
             earned_at: time::OffsetDateTime::from_unix_timestamp(10).expect("earned"),
             expires_at: expires
                 .map(|at| time::OffsetDateTime::from_unix_timestamp(at).expect("expires")),
+            alpn: AlpnOffer::Http1,
         }
     }
 
@@ -1419,9 +1513,55 @@ mod tests {
             .expect_err("mismatch");
         assert_eq!(error, ApplyError::EgressMismatch);
         let shown = format!("{error:?} {error}");
-        assert!(!shown.contains("egress-v2"));
+        assert!(!shown.contains("egress-v"));
         assert!(!shown.contains("credential-marker"));
         assert_eq!(headers, before);
+    }
+
+    /// bn-inr9: a record stored before teapot recorded the ALPN offer
+    /// (`egress-v2`) is refused by name on every apply, even where its route
+    /// matches, and the request is left as it was. It is not migrated: the
+    /// offer it was earned with cannot be known.
+    #[test]
+    fn a_record_without_an_alpn_offer_is_refused_and_never_guessed() {
+        let clearances = Clearances::memory(clock(20));
+        clearances.bind_egress_provider(Arc::new(FixedEgress::new(identity(
+            UpstreamBackend::Native,
+        ))));
+        let mut old = record("app.test", identity(UpstreamBackend::Native), None);
+        old.egress = format!("egress-v2|{}|direct|native", generation(1))
+            .parse()
+            .expect("an egress-v2 record still reads");
+        assert_eq!(old.egress.alpn(), None);
+        let record_id = old.record_id;
+        clearances.replace_bound(old).expect("record");
+
+        let mut headers = Headers::new();
+        headers.push(b"x-before", b"unchanged");
+        let before = headers.clone();
+        let error = clearances
+            .apply(&https("app.test"), &mut headers)
+            .expect_err("no offer, no apply");
+        assert_eq!(error, ApplyError::AlpnUnrecorded);
+        assert_eq!(error.code(), "clearance-alpn-unrecorded");
+        assert!(error.to_string().contains("earn it again"), "{error}");
+        assert_eq!(headers, before);
+        assert_eq!(
+            clearances.apply_record(&https("app.test"), record_id, &mut headers),
+            Err(ApplyError::AlpnUnrecorded)
+        );
+        assert_eq!(headers, before);
+
+        // Earned again, the record carries its offer and applies.
+        let recorded = clearances
+            .record(&https("app.test"), captured("again", None))
+            .expect("earned again");
+        assert_eq!(recorded.egress().alpn(), Some(AlpnOffer::Http1));
+        let applied = clearances
+            .apply(&https("app.test"), &mut headers)
+            .expect("apply")
+            .expect("record");
+        assert_eq!(applied.alpn(), AlpnOffer::Http1);
     }
 
     #[test]
@@ -1511,6 +1651,73 @@ mod tests {
         );
     }
 
+    /// bn-inr9, the final guard: the emission lease every wire owner must
+    /// hold before credential-bearing bytes go out is refused for a
+    /// connection whose hello made another ALPN offer (or none), and a lease
+    /// already held refuses a write on such a connection. A writer that
+    /// emits only under the lease therefore writes zero bytes.
+    #[test]
+    fn the_emission_lease_refuses_a_connection_with_another_alpn_offer() {
+        let clearances = Clearances::memory(clock(20));
+        clearances.bind_egress_provider(Arc::new(FixedEgress::new(identity(
+            UpstreamBackend::Native,
+        ))));
+        let mut earned = captured("h2", None);
+        earned.alpn = AlpnOffer::H2Http1;
+        clearances
+            .record(&https("app.test"), earned)
+            .expect("record");
+        let mut headers = Headers::new();
+        let applied = clearances
+            .apply(&https("app.test"), &mut headers)
+            .expect("apply")
+            .expect("record");
+        let authorization =
+            EmissionAuthorization::new(clearances.clone(), https("app.test"), applied);
+
+        // A wire owner: the request bytes go out only under the lease.
+        let emit = |wire: Option<AlpnOffer>, out: &mut Vec<u8>| {
+            let lease = authorization.acquire(wire)?;
+            lease.revalidate_on(wire)?;
+            out.extend_from_slice(b"GET / HTTP/1.1\r\nCookie: cf_clearance=cookie-h2\r\n\r\n");
+            Ok::<_, ApplyError>(())
+        };
+        for wire in [Some(AlpnOffer::Http1), None] {
+            let mut out = Vec::new();
+            let error = emit(wire, &mut out).expect_err("another offer");
+            assert_eq!(error.code(), "clearance-alpn-unavailable");
+            assert!(error.to_string().contains("h2,http/1.1"), "{error}");
+            assert!(out.is_empty(), "zero bytes written");
+        }
+        // A refusal holds nothing: a mutation goes ahead at once.
+        assert!(clearances.revoke("app.test").expect("revoke"));
+        clearances
+            .record(&https("app.test"), {
+                let mut again = captured("h2", None);
+                again.alpn = AlpnOffer::H2Http1;
+                again
+            })
+            .expect("record again");
+        let applied = clearances
+            .apply(&https("app.test"), &mut headers)
+            .expect("apply")
+            .expect("record");
+        let authorization =
+            EmissionAuthorization::new(clearances.clone(), https("app.test"), applied);
+        let lease = authorization
+            .acquire(Some(AlpnOffer::H2Http1))
+            .expect("the earned offer");
+        assert!(lease.revalidate_on(Some(AlpnOffer::H2Http1)).is_ok());
+        assert_eq!(
+            lease.revalidate_on(Some(AlpnOffer::Http1)),
+            Err(ApplyError::AlpnUnavailable {
+                earned: AlpnOffer::H2Http1,
+                reason: "the connection's TLS hello made another ALPN offer",
+            }),
+            "a lease does not carry over to another connection's offer"
+        );
+    }
+
     #[test]
     fn emission_lease_serializes_replacement_and_queued_writer_wins_next_boundary() {
         let clearances = Clearances::memory(clock(20));
@@ -1527,7 +1734,7 @@ mod tests {
             .expect("A");
         assert_eq!(applied_a.record_id(), row_a.record_id());
         let lease = clearances
-            .acquire_emission(&https("app.test"), &applied_a)
+            .acquire_emission(&https("app.test"), &applied_a, Some(AlpnOffer::Http1))
             .expect("A emission linearizes first");
 
         let replace = clearances.clone();
@@ -1549,7 +1756,7 @@ mod tests {
         }
         assert!(
             matches!(
-                clearances.acquire_emission(&https("app.test"), &applied_a),
+                clearances.acquire_emission(&https("app.test"), &applied_a, Some(AlpnOffer::Http1)),
                 Err(ApplyError::NoLongerActive)
             ),
             "a queued mutation excludes later emission acquisitions"
@@ -1560,7 +1767,7 @@ mod tests {
         assert_ne!(row_a.record_id(), row_b.record_id());
         assert!(
             matches!(
-                clearances.acquire_emission(&https("app.test"), &applied_a),
+                clearances.acquire_emission(&https("app.test"), &applied_a, Some(AlpnOffer::Http1)),
                 Err(ApplyError::NoLongerActive)
             ),
             "committed B cannot authorize A bytes"
@@ -1571,7 +1778,7 @@ mod tests {
             .expect("apply B")
             .expect("B");
         clearances
-            .acquire_emission(&https("app.test"), &applied_b)
+            .acquire_emission(&https("app.test"), &applied_b, Some(AlpnOffer::Http1))
             .expect("fresh B emits");
     }
 
@@ -1593,7 +1800,7 @@ mod tests {
             .expect("apply A")
             .expect("A");
         let lease = clearances
-            .acquire_emission(&https("app.test"), &applied)
+            .acquire_emission(&https("app.test"), &applied, Some(AlpnOffer::Http1))
             .expect("acquire before expiry");
         *now.lock().unwrap_or_else(PoisonError::into_inner) =
             time::OffsetDateTime::from_unix_timestamp(21).expect("expiry");
@@ -1616,7 +1823,11 @@ mod tests {
         )
         .expect("manual browser capture");
         assert_eq!(browser.host(), "app.example.test");
-        assert_eq!(browser.egress(), &identity);
+        assert_eq!(
+            browser.egress(),
+            &identity.with_alpn(AlpnOffer::Http1),
+            "the provider's route and the earning connection's offer"
+        );
 
         let job = jobs::record(
             &clearances,

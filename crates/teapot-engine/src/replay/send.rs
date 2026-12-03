@@ -747,17 +747,51 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         }
     }
 
+    /// bn-inr9: the hop must make the ALPN offer its clearance was earned
+    /// with (`UpstreamOffer::for_hop` chose it). A send path that cannot make
+    /// it refuses here, before any dial, so the site never sees the
+    /// clearance under a `ClientHello` it did not issue it to.
+    fn check_clearance_offer(
+        leg: &Leg<'_>,
+        applied: &crate::clearance::Applied,
+    ) -> Result<(), crate::clearance::ApplyError> {
+        let earned = applied.alpn();
+        let reason = if leg.offer.allows_http2() != earned.offers_h2() {
+            Some("this send was prepared with another offer")
+        } else if earned.offers_h2() && leg.hold.is_some() {
+            Some("a held HTTP/1 race offers http/1.1 only")
+        } else if earned.offers_h2() && leg.backend.is_some() {
+            Some("a send on a fixed diagnostic backend offers http/1.1 only")
+        } else if earned.offers_h2()
+            && applied.egress().backend() != teapot_core::flow::connection::UpstreamBackend::Native
+        {
+            Some("the impersonation backend offers http/1.1 only")
+        } else if !earned.offers_h2() && leg.h2_race.is_some() {
+            Some("an HTTP/2 single-packet race offers h2")
+        } else {
+            None
+        };
+        reason.map_or(Ok(()), |reason| {
+            Err(crate::clearance::ApplyError::AlpnUnavailable { earned, reason })
+        })
+    }
+
+    /// The exact-record lease for an HTTP/1 connection whose hello made the
+    /// ALPN offer `wire` (bn-inr9: the final guard, in the lease).
     fn acquire_clearance(
         leg: &Leg<'_>,
+        wire: Option<teapot_core::session::AlpnOffer>,
     ) -> Result<Option<crate::clearance::EmissionLease>, SendError> {
         match (leg.clearance, leg.emission) {
             (None, None) => Ok(None),
-            (Some(_), Some(authorization)) => authorization.acquire().map(Some).map_err(|error| {
-                SendError::Hook(crate::replay::HookRefusal::new(
-                    error.code(),
-                    error.to_string(),
-                ))
-            }),
+            (Some(_), Some(authorization)) => {
+                authorization.acquire(wire).map(Some).map_err(|error| {
+                    SendError::Hook(crate::replay::HookRefusal::new(
+                        error.code(),
+                        error.to_string(),
+                    ))
+                })
+            }
             _ => Err(SendError::Hook(crate::replay::HookRefusal::new(
                 "clearance-validation-unavailable",
                 "the prepared clearance has no live validation source",
@@ -804,6 +838,17 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 "HTTP/2 single-write races require https; cleartext h2c is not supported"
                     .to_owned(),
             ));
+        }
+        if let Some(applied) = clearance
+            && let Err(error) = Self::check_clearance_offer(leg, applied)
+        {
+            if let Some(hold) = hold {
+                hold.fail(error.to_string());
+            }
+            return Err(SendError::Hook(crate::replay::HookRefusal::new(
+                error.code(),
+                error.to_string(),
+            )));
         }
         let egress = Self::validate_clearance(leg)?;
         let clearance_backend = egress
@@ -890,10 +935,11 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         // can pass the all-connected rendezvous and stage bytes. If a writer
         // queues between acquisitions, a later member refuses and dropping
         // its slot aborts the already-leased members with zero bytes emitted.
-        let mut emission_lease = if hold.is_some() && matches!(&connected, Transport::Http1(_)) {
-            Self::acquire_clearance(leg)?
-        } else {
-            None
+        let mut emission_lease = match &connected {
+            Transport::Http1(conn) if hold.is_some() => {
+                Self::acquire_clearance(leg, conn.alpn_offer())?
+            }
+            _ => None,
         };
         if let Transport::Http1(conn) = &mut connected {
             if let Some(hold) = hold {
@@ -995,8 +1041,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         // acquires an exact-record lease for every request write/flush (and a
         // race's staging plus release). HTTP/2 acquires the same lease in its
         // wire owner after negotiation and before credential HEADERS.
-        if emission_lease.is_none() && matches!(&connected, Transport::Http1(_)) {
-            emission_lease = Self::acquire_clearance(leg)?;
+        if emission_lease.is_none()
+            && let Transport::Http1(conn) = &connected
+        {
+            emission_lease = Self::acquire_clearance(leg, conn.alpn_offer())?;
         }
         let exchanged = match connected {
             Transport::Http1(conn) => {
@@ -1550,6 +1598,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         emission_lease: Option<crate::clearance::EmissionLease>,
     ) -> Result<Exchanged, SendError> {
         let Leg { prepared, hold, .. } = *leg;
+        // bn-inr9: what this connection's hello offered; every lease check
+        // before a credential-bearing write compares it with the record.
+        let wire = connected.alpn_offer();
         let rebuilt =
             connected.backend() == teapot_core::flow::connection::UpstreamBackend::Impersonate;
         #[cfg(feature = "impersonate")]
@@ -1559,7 +1610,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         if hold.is_none()
             && let Some(lease) = &emission_lease
         {
-            lease.revalidate().map_err(|error| {
+            lease.revalidate_on(wire).map_err(|error| {
                 SendError::Hook(crate::replay::HookRefusal::new(
                     error.code(),
                     error.to_string(),
@@ -1640,7 +1691,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     .as_ref()
                     .and_then(crate::clearance::EmissionLease::expires_at);
                 if let Some(lease) = &emission_lease
-                    && let Err(error) = lease.revalidate()
+                    && let Err(error) = lease.revalidate_on(wire)
                 {
                     let reason = format!("{}: {}", error.code(), error);
                     hold.fail(reason.clone());

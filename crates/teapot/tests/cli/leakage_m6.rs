@@ -364,6 +364,7 @@ fn capture_and_use_clearance(world: &World) -> u64 {
             &session,
             Duration::ZERO,
             earned_at,
+            teapot_engine::clearance::AlpnOffer::Http1,
         )
         .expect("capture marker-bearing clearance")
         .expect("capture notice");

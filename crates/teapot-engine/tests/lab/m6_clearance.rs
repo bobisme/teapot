@@ -76,6 +76,7 @@ fn captured_with(cookie: &str) -> ClearanceCapture {
         )]),
         earned_at: time::OffsetDateTime::from_unix_timestamp(10).expect("earned"),
         expires_at: None,
+        alpn: teapot_engine::clearance::AlpnOffer::Http1,
     }
 }
 
@@ -351,6 +352,7 @@ fn durable_manager_dispatches_match_and_real_sends_refuse_changed_provenance() {
     assert_eq!(
         recorded.egress(),
         &EgressIdentity::direct(generation(1), UpstreamBackend::Native)
+            .with_alpn(teapot_engine::clearance::AlpnOffer::Http1)
     );
     assert_eq!(&stored.egress, recorded.egress());
     assert_ne!(stored.record_id, rotated.record_id());
@@ -418,7 +420,7 @@ fn durable_manager_dispatches_match_and_real_sends_refuse_changed_provenance() {
          {stale_race:?} {stale_race}"
     );
     assert!(!shown.contains(COOKIE), "{shown}");
-    assert!(!shown.contains("egress-v2"), "{shown}");
+    assert!(!shown.contains("egress-v"), "{shown}");
 }
 
 #[test]

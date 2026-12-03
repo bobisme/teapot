@@ -250,15 +250,75 @@ impl FromStr for ClearanceRecordId {
 /// Canonical, non-secret binding evidence for one outbound transport.
 ///
 /// The current representation describes only facts teapot controls: a
-/// non-restartable transport generation, the selected upstream backend, and
+/// non-restartable transport generation, the selected upstream backend,
 /// whether the request goes directly or through the configured, checked HTTP
-/// proxy addresses. It does not prove public egress, is not a public-IP guess,
-/// and constructing it never performs network discovery.
+/// proxy addresses, and (bn-inr9) the TLS ALPN offer the earning connection
+/// made. It does not prove public egress, is not a public-IP guess, and
+/// constructing it never performs network discovery.
+///
+/// The constructors give a route identity with no offer: what an egress
+/// provider reports. [`EgressIdentity::with_alpn`] adds the offer when a
+/// clearance is recorded. An `egress-v2` record, stored before teapot
+/// recorded the offer, reads back with no offer too; the engine refuses to
+/// apply such a record rather than guess the offer it was earned with.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EgressIdentity {
     generation: TransportGeneration,
     route: EgressRoute,
     backend: crate::flow::connection::UpstreamBackend,
+    alpn: Option<AlpnOffer>,
+}
+
+/// The TLS ALPN protocol list a connection's `ClientHello` offered (bn-inr9).
+///
+/// A site that fingerprints TLS binds a clearance to the hello that earned
+/// it, and the hello includes this list. A send that presents the clearance
+/// must make the same offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AlpnOffer {
+    /// `http/1.1` only: every job send, the native backend without HTTP/2,
+    /// and the impersonation backend (HTTP/1 only).
+    Http1,
+    /// `h2`, then `http/1.1`: the native backend with HTTP/2 offered.
+    H2Http1,
+}
+
+impl AlpnOffer {
+    /// The protocol identifiers, in offered order.
+    #[must_use]
+    pub const fn protocols(self) -> &'static [&'static [u8]] {
+        match self {
+            Self::Http1 => &[b"http/1.1"],
+            Self::H2Http1 => &[b"h2", b"http/1.1"],
+        }
+    }
+
+    /// True when `h2` is offered.
+    #[must_use]
+    pub const fn offers_h2(self) -> bool {
+        matches!(self, Self::H2Http1)
+    }
+}
+
+impl fmt::Display for AlpnOffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Http1 => "http/1.1",
+            Self::H2Http1 => "h2,http/1.1",
+        })
+    }
+}
+
+impl FromStr for AlpnOffer {
+    type Err = EgressIdentityError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "http/1.1" => Ok(Self::Http1),
+            "h2,http/1.1" => Ok(Self::H2Http1),
+            _ => Err(EgressIdentityError),
+        }
+    }
 }
 
 /// One non-restartable transport-instance generation.
@@ -293,9 +353,12 @@ pub enum EgressRoute {
 pub struct EgressIdentityError;
 
 impl EgressIdentity {
-    const VERSION: &'static str = "egress-v2";
+    /// The form with a recorded ALPN offer (bn-inr9).
+    const VERSION: &'static str = "egress-v3";
+    /// The form stored before the offer was recorded: read, never applied.
+    const UNRECORDED_VERSION: &'static str = "egress-v2";
 
-    /// Identity for a direct route using `backend`.
+    /// Identity for a direct route using `backend`, with no ALPN offer.
     #[must_use]
     pub const fn direct(
         generation: TransportGeneration,
@@ -305,7 +368,31 @@ impl EgressIdentity {
             generation,
             route: EgressRoute::Direct,
             backend,
+            alpn: None,
         }
+    }
+
+    /// The same identity with the ALPN offer the earning connection made.
+    #[must_use]
+    pub const fn with_alpn(mut self, alpn: AlpnOffer) -> Self {
+        self.alpn = Some(alpn);
+        self
+    }
+
+    /// The ALPN offer the clearance was earned with; `None` for a route
+    /// identity, or for a record stored before the offer was recorded.
+    #[must_use]
+    pub const fn alpn(&self) -> Option<AlpnOffer> {
+        self.alpn
+    }
+
+    /// True when generation, route and backend are equal. The ALPN offer
+    /// is not compared: a provider reports the route only.
+    #[must_use]
+    pub fn same_route(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.route == other.route
+            && self.backend == other.backend
     }
 
     /// Identity for the configured HTTP proxy route using `backend` and the
@@ -368,6 +455,7 @@ impl EgressIdentity {
             generation,
             route: EgressRoute::HttpProxy { host, port, addrs },
             backend,
+            alpn: None,
         })
     }
 
@@ -391,15 +479,18 @@ impl EgressIdentity {
 }
 
 impl fmt::Display for EgressIdentity {
+    /// `egress-v3|…|<alpn>` with a recorded offer; the `egress-v2` form
+    /// (no offer field) without one, so an old record round-trips unchanged.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let version = if self.alpn.is_some() {
+            Self::VERSION
+        } else {
+            Self::UNRECORDED_VERSION
+        };
         match &self.route {
-            EgressRoute::Direct => write!(
-                f,
-                "{}|{}|direct|{}",
-                Self::VERSION,
-                self.generation,
-                self.backend
-            ),
+            EgressRoute::Direct => {
+                write!(f, "{version}|{}|direct|{}", self.generation, self.backend)?;
+            }
             EgressRoute::HttpProxy { host, port, addrs } => {
                 let host = match host {
                     crate::names::canonical::WireHost::Name(name) => name.to_string(),
@@ -409,8 +500,7 @@ impl fmt::Display for EgressIdentity {
                 };
                 write!(
                     f,
-                    "{}|{}|http-proxy|{host}|{port}|{}|{}",
-                    Self::VERSION,
+                    "{version}|{}|http-proxy|{host}|{port}|{}|{}",
                     self.generation,
                     addrs
                         .iter()
@@ -418,9 +508,10 @@ impl fmt::Display for EgressIdentity {
                         .collect::<Vec<_>>()
                         .join(","),
                     self.backend
-                )
+                )?;
             }
         }
+        self.alpn.map_or(Ok(()), |alpn| write!(f, "|{alpn}"))
     }
 }
 
@@ -429,20 +520,22 @@ impl FromStr for EgressIdentity {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let fields = text.split('|').collect::<Vec<_>>();
-        let identity = match fields.as_slice() {
-            [version, generation, "direct", backend] if *version == Self::VERSION => Self::direct(
+        // bn-inr9: the v3 form ends with the ALPN offer; the v2 form has
+        // none and reads back as unrecorded.
+        let (fields, alpn) = match fields.split_first() {
+            Some((&version, _)) if version == Self::VERSION => {
+                let (alpn, rest) = fields.split_last().ok_or(EgressIdentityError)?;
+                (rest, Some(alpn.parse::<AlpnOffer>()?))
+            }
+            Some((&version, _)) if version == Self::UNRECORDED_VERSION => (fields.as_slice(), None),
+            _ => return Err(EgressIdentityError),
+        };
+        let identity = match fields {
+            [_, generation, "direct", backend] => Self::direct(
                 generation.parse()?,
                 backend.parse().map_err(|_| EgressIdentityError)?,
             ),
-            [
-                version,
-                generation,
-                "http-proxy",
-                host,
-                port,
-                addrs,
-                backend,
-            ] if *version == Self::VERSION => {
+            [_, generation, "http-proxy", host, port, addrs, backend] => {
                 let addrs = addrs
                     .split(',')
                     .map(|addr| addr.parse().map_err(|_| EgressIdentityError))
@@ -456,6 +549,10 @@ impl FromStr for EgressIdentity {
                 )?
             }
             _ => return Err(EgressIdentityError),
+        };
+        let identity = match alpn {
+            Some(alpn) => identity.with_alpn(alpn),
+            None => identity,
         };
         if identity.to_string() != text {
             return Err(EgressIdentityError);
@@ -623,12 +720,22 @@ fn egress_identity_is_canonical_non_secret_and_round_trips() {
         .expect("address"),
     ];
     for value in values {
-        let text = value.to_string();
-        assert_eq!(text.parse::<EgressIdentity>(), Ok(value));
-        assert!(!text.contains('@'));
-        assert!(!text.contains("password"));
+        for value in [
+            value.clone(),
+            value.clone().with_alpn(AlpnOffer::Http1),
+            value.with_alpn(AlpnOffer::H2Http1),
+        ] {
+            let text = value.to_string();
+            assert_eq!(text.parse::<EgressIdentity>(), Ok(value));
+            assert!(!text.contains('@'));
+            assert!(!text.contains("password"));
+        }
     }
     for bad in [
+        "egress-v3|00000000000000000000000000000001|direct|native",
+        "egress-v3|00000000000000000000000000000001|direct|native|h2",
+        "egress-v3|00000000000000000000000000000001|direct|native|http/1.1,h2",
+        "egress-v2|00000000000000000000000000000001|direct|native|http/1.1",
         "192.0.2.11",
         "egress-v2|00000000000000000000000000000001|direct|NATIVE",
         "egress-v2|00000000000000000000000000000001|http-proxy|Proxy.Example.Test|3128|192.0.2.44:3128|native",
@@ -637,6 +744,40 @@ fn egress_identity_is_canonical_non_secret_and_round_trips() {
     ] {
         assert!(bad.parse::<EgressIdentity>().is_err(), "{bad}");
     }
+}
+
+/// bn-inr9: the v3 form records the ALPN offer; a v2 record reads back with
+/// none, and the offer takes no part in route equality.
+#[cfg(test)]
+#[test]
+fn egress_v3_records_the_alpn_offer_and_v2_reads_back_unrecorded() {
+    use crate::flow::connection::UpstreamBackend;
+
+    let generation =
+        TransportGeneration::parse("00000000000000000000000000000001").expect("generation");
+    let route = EgressIdentity::direct(generation, UpstreamBackend::Native);
+    let earned = route.clone().with_alpn(AlpnOffer::H2Http1);
+    assert_eq!(
+        earned.to_string(),
+        "egress-v3|00000000000000000000000000000001|direct|native|h2,http/1.1"
+    );
+    assert_eq!(earned.alpn(), Some(AlpnOffer::H2Http1));
+    let old = "egress-v2|00000000000000000000000000000001|direct|native"
+        .parse::<EgressIdentity>()
+        .expect("an old record still reads");
+    assert_eq!(old.alpn(), None);
+    assert_eq!(old, route);
+    assert!(old.same_route(&earned));
+    assert_ne!(old, earned);
+    assert!(!earned.same_route(&EgressIdentity::direct(
+        generation,
+        UpstreamBackend::Impersonate
+    )));
+    assert_eq!(
+        AlpnOffer::H2Http1.protocols(),
+        &[b"h2".as_slice(), b"http/1.1"]
+    );
+    assert_eq!(AlpnOffer::Http1.protocols(), &[b"http/1.1".as_slice()]);
 }
 
 #[cfg(test)]

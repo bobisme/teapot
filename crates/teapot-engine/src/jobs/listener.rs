@@ -657,6 +657,7 @@ impl JobTraffic {
 
     /// True on a contained clearance-solve listener: its requests earn the
     /// clearance that the paused job's own sends then present (bn-2w8r).
+    /// The record keeps the HTTP/1.1-only offer they are made with (bn-inr9).
     #[must_use]
     pub const fn earns_clearance(&self) -> bool {
         self.solve.is_some()
@@ -694,7 +695,8 @@ impl JobTraffic {
             .and_then(|solve| solve.authorize_event(facts, event))
     }
 
-    /// Observe a browser request after it reached the socket.
+    /// Observe a browser request after it reached the socket. `alpn` is
+    /// the TLS ALPN offer of the upstream connection that carried it.
     ///
     /// # Errors
     ///
@@ -705,10 +707,11 @@ impl JobTraffic {
         destination: &Destination,
         request: Option<&crate::clearance::jobs::AuthenticBrowserRequest>,
         earned_at: time::OffsetDateTime,
+        alpn: crate::clearance::AlpnOffer,
     ) -> Result<Option<crate::clearance::jobs::Solved>, crate::clearance::capture::ObserveError>
     {
         self.solve.as_ref().map_or(Ok(None), |solve| {
-            solve.observe_request(destination, request, earned_at)
+            solve.observe_request(destination, request, earned_at, alpn)
         })
     }
 
@@ -750,6 +753,26 @@ impl JobTraffic {
             }
             Err(ended) => JobRefusal::ended(&ended),
         }
+    }
+
+    /// bn-inr9: refuses a request the relay cannot send as it must (its
+    /// clearance's ALPN offer cannot be made), on the job's refusal path:
+    /// the browser's own call and the job's end answer first, as in
+    /// [`Self::decide_request`]; otherwise it is listed in the job's result
+    /// and counted toward `[jobs] max-refused`. Nothing is dialled.
+    pub(crate) fn refuse_unsendable(
+        &self,
+        query: &GateQuery<'_>,
+        code: &'static str,
+        line: String,
+    ) -> JobRefusal {
+        if let Some(refusal) = self.own_call(&query.destination.host) {
+            return refusal;
+        }
+        if let Some(refusal) = self.ended() {
+            return refusal;
+        }
+        self.refuse(code, line, &what_of(query))
     }
 
     /// Decides one request on the job's listener (module docs, "Each

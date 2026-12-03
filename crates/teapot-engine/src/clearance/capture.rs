@@ -515,6 +515,10 @@ impl ManualCapture {
     ///
     /// Returns an error for malformed configured cookies or client hints, or
     /// when the shared clearance manager cannot persist the observation.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the earning connection's ALPN offer joins the existing capture facts (bn-inr9)"
+    )]
     pub fn observe_request(
         &self,
         destination: &Destination,
@@ -523,6 +527,7 @@ impl ManualCapture {
         session: &CaptureSession,
         now: Duration,
         earned_at: time::OffsetDateTime,
+        alpn: super::AlpnOffer,
     ) -> Result<Option<Notice>, ObserveError> {
         if destination.scheme != Scheme::Https || !provenance.is_relayed() {
             return Ok(None);
@@ -586,6 +591,7 @@ impl ManualCapture {
                 client_hints,
                 earned_at,
                 expires_at: None,
+                alpn,
             },
         )?;
         Ok(Some(Notice { host }))
@@ -865,6 +871,7 @@ mod tests {
                     &session,
                     AUTHORIZED_FOR,
                     earned_at,
+                    crate::clearance::AlpnOffer::Http1,
                 )
                 .expect("observe"),
             None
@@ -913,6 +920,7 @@ mod tests {
                     &session,
                     Duration::ZERO,
                     earned_at,
+                    crate::clearance::AlpnOffer::Http1,
                 )
                 .expect("observe"),
             None

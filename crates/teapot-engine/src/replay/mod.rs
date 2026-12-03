@@ -573,6 +573,16 @@ impl From<bool> for UpstreamOffer {
     }
 }
 
+impl UpstreamOffer {
+    /// bn-inr9: the offer a hop makes. A hop that carries a clearance makes
+    /// the ALPN offer the clearance was earned with, whatever the send asked
+    /// for: a site that binds the clearance to the `ClientHello` rejects any
+    /// other. `exchange` refuses the hop when its send path cannot make it.
+    pub(crate) fn for_hop(self, clearance: Option<&crate::clearance::Applied>) -> Self {
+        clearance.map_or(self, |applied| Self::from(applied.alpn().offers_h2()))
+    }
+}
+
 /// A send ready to go: its bytes, and the request records. `Debug` shows
 /// lengths only: the bytes may carry a session's cookies and headers.
 #[derive(Clone)]
@@ -933,7 +943,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         };
         let ticket = self.window.admit(work, self.settings.time.needed())?;
         self.arm(&ticket);
-        let permit = self.permit(&prepared, &send.destination, &provenance, send.http2.into())?;
+        let offer = UpstreamOffer::from(send.http2).for_hop(hop_edits.clearance.as_ref());
+        let permit = self.permit(&prepared, &send.destination, &provenance, offer)?;
         Ok(Checked {
             send,
             base,
@@ -981,7 +992,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             resend: send.resend_if_unknown,
             hold: hold.as_ref(),
             h2_race: h2_race.as_ref(),
-            offer: UpstreamOffer::from(send.http2 && hold.is_none() || h2_race.is_some()),
+            offer: UpstreamOffer::from(send.http2 && hold.is_none() || h2_race.is_some())
+                .for_hop(clearance.as_ref()),
             backend: send.backend,
             pinned_addr: send.pinned_addr,
         };
@@ -1236,6 +1248,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             tags: &tags,
             clearance: hop_edits.clearance.as_ref(),
             emission: hop_edits.emission.as_ref(),
+            offer: leg.offer.for_hop(hop_edits.clearance.as_ref()),
             ..*leg
         };
         let (ticket, permit) = self.admit(cx, send, &leg, units, reserve).await?;

@@ -736,6 +736,13 @@ impl<S> Connected<S> {
     pub const fn addr(&self) -> SocketAddr {
         self.key.addr
     }
+
+    /// bn-inr9: the TLS ALPN offer this connection's `ClientHello` made
+    /// ([`PoolKey::alpn_offer`]); `None` without TLS.
+    #[must_use]
+    pub fn alpn_offer(&self) -> Option<teapot_core::session::AlpnOffer> {
+        self.key.alpn_offer(self.backend)
+    }
 }
 
 /// A checked candidate and the pass destination that admitted it.

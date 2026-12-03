@@ -14,11 +14,39 @@ Macro replay solving requires `--solve`. Pair it with `--headed` to show the
 solve browser for operator interaction.
 
 A site can bind a clearance to the TLS hello that earned it, and the hello
-includes the ALPN offer. A job's own requests, the retry after a solve among
-them, offer HTTP/1.1 only. So teapot sends the solve browser's requests
-upstream with an HTTP/1.1-only offer too, even when `proxy.http2` is on. A
-clearance captured by hand through the proxy with `proxy.http2` on was earned
-with an HTTP/2 offer, and such a site can refuse it on a job's requests.
+includes the ALPN offer. Teapot records the offer with the clearance:
+`h2,http/1.1` or `http/1.1`. Every request that carries the clearance makes
+the same offer:
+
+- A job's own request, a replay or a send carrying a clearance earned with
+  `h2` offers `h2` too, even though such a request offers HTTP/1.1 only by
+  itself.
+- A request that a bound job listener relays offers `h2` only when the
+  clearance was earned with `h2`. With `proxy.http2` on, an `http/1.1`
+  clearance is relayed with an HTTP/1.1-only offer.
+- The solve browser's requests offer HTTP/1.1 only, even when `proxy.http2`
+  is on, so a solved clearance works on the job's retry.
+
+When a request cannot make the recorded offer, teapot refuses it before it
+connects, with `clearance-alpn-unavailable` and the reason. Examples are an
+upgrade request, a held race or a send on a fixed diagnostic backend for an
+`h2` clearance, a listener with `proxy.http2` off for an `h2` clearance, and an
+HTTP/2 race for an `http/1.1` clearance.
+
+Every new connection makes the offer again. A retry on a fresh connection
+after a pooled connection closed is an example. As a last check, teapot
+compares the offer of the connection's hello with the recorded offer just
+before it writes the clearance. If they differ, it writes nothing and refuses
+with `clearance-alpn-unavailable`.
+
+On a job's listener, such a refusal is the job's refusal. Teapot lists it in
+the job's result and counts it toward `[jobs] max-refused`. After the job
+ends, the request is refused with `job-ended`.
+
+A clearance stored before teapot recorded the offer has no offer. Teapot does
+not guess it. Every request that would carry it is refused with
+`clearance-alpn-unrecorded`. Drop it with `teapot clearances drop HOST` and
+earn it again.
 
 The job solver supports a limited set of JavaScript clearance challenges.
 Image CAPTCHAs and plain flow replay remain outside its coverage. The optional

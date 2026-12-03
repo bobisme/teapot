@@ -277,8 +277,12 @@ impl Authorization {
                 return Err(Failure::Refused { code, message });
             }
         }
+        // bn-inr9: the offer of this connection's hello, from its key.
+        let wire = self
+            .key
+            .alpn_offer(teapot_core::flow::connection::UpstreamBackend::Native);
         let clearance = clearance
-            .map(|authorization| authorization.acquire())
+            .map(|authorization| authorization.acquire(wire))
             .transpose()
             .map_err(|error| Failure::Refused {
                 code: error.code().to_owned(),
