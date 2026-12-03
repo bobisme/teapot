@@ -48,6 +48,19 @@ not guess it. Every request that would carry it is refused with
 `clearance-alpn-unrecorded`. Drop it with `teapot clearances drop HOST` and
 earn it again.
 
+`teapot clearances list` shows each stored clearance with its offer in the
+`alpn` column: `h2,http/1.1`, `http/1.1`, or `unrecorded` for a clearance
+stored before teapot recorded the offer. `teapot clearances show HOST` shows
+one host, with the same `alpn` field and its times. Neither shows a cookie,
+the User-Agent or a client hint.
+
+A browser earns an `h2` clearance on the main listener when `proxy.http2` is
+on and the site selects `h2`. The challenge and the cookie request can share
+one kept-alive client connection. The relay sends a response from an `h2`
+origin to the HTTP/1.1 client with chunked framing, also when the origin
+stated a length, so that HTTP/2 trailers can follow the body. The client
+connection stays open.
+
 The job solver supports a limited set of JavaScript clearance challenges.
 Image CAPTCHAs and plain flow replay remain outside its coverage. The optional
 impersonation backend can compare a browser profile in the diagnostic. Treat

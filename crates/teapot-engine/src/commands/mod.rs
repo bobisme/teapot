@@ -299,6 +299,9 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2m4t: exact-host clearance revocation.
     Registry::register::<teapot_api::commands::clearances::ClearancesDrop>,
+    // bn-nfl4: clearance listing with the recorded ALPN offer.
+    Registry::register::<teapot_api::commands::clearances::ClearancesList>,
+    Registry::register::<teapot_api::commands::clearances::ClearancesShow>,
     // bn-2je8: WebSocket command declarations and handlers.
     Registry::register::<teapot_api::commands::flows_ws::FlowsWsList>,
     Registry::register::<teapot_api::commands::flows_ws::FlowsWsShow>,
@@ -522,6 +525,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2m4t: exact-host clearance revocation.
     Registry::register::<teapot_api::commands::clearances::ClearancesDrop>,
+    // bn-nfl4: clearance listing with the recorded ALPN offer.
+    Registry::register::<teapot_api::commands::clearances::ClearancesList>,
+    Registry::register::<teapot_api::commands::clearances::ClearancesShow>,
     // bn-2je8: WebSocket command declarations and handlers.
     Registry::register::<teapot_api::commands::flows_ws::FlowsWsList>,
     Registry::register::<teapot_api::commands::flows_ws::FlowsWsShow>,

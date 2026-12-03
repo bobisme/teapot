@@ -144,8 +144,122 @@ fn offered(offers: &[Vec<Vec<u8>>]) -> Vec<Vec<&[u8]>> {
         .collect()
 }
 
+/// One response as a client reads it off a kept-alive connection, by the
+/// response's own framing (RFC 9112 6.3).
+#[derive(Debug)]
+struct Answer {
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+    /// The body ran to the end of the connection: the response was
+    /// close-delimited, or the connection closed before a whole response.
+    until_close: bool,
+}
+
+/// Reads one response to a `method` request; `pending` holds bytes read past
+/// the previous response.
+async fn answer(client: &mut NetStream, pending: &mut Vec<u8>, method: &str) -> Answer {
+    async fn more(client: &mut NetStream, pending: &mut Vec<u8>) -> bool {
+        let mut buffer = [0_u8; 4096];
+        match read_some(&mut *client, &mut buffer).await {
+            Ok(0) | Err(_) => false,
+            Ok(n) => {
+                pending.extend_from_slice(&buffer[..n]);
+                true
+            }
+        }
+    }
+    let closed = |status, head| Answer {
+        status,
+        head,
+        body: Vec::new(),
+        until_close: true,
+    };
+    let end = loop {
+        if let Some(at) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        if !more(client, pending).await {
+            return closed(0, String::from_utf8_lossy(pending).into_owned());
+        }
+    };
+    let head = String::from_utf8_lossy(&pending[..end]).into_owned();
+    pending.drain(..end);
+    let status = status(head.as_bytes());
+    let field = |name: &str| {
+        head.lines().skip(1).find_map(|line| {
+            let (n, v) = line.split_once(':')?;
+            n.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_ascii_lowercase())
+        })
+    };
+    let mut body = Vec::new();
+    if method == "HEAD" || status == 204 || status == 304 || status < 200 {
+    } else if field("transfer-encoding").is_some_and(|te| te.ends_with("chunked")) {
+        loop {
+            let Some(line) = pending.windows(2).position(|w| w == b"\r\n") else {
+                if !more(client, pending).await {
+                    return closed(status, head);
+                }
+                continue;
+            };
+            let size = std::str::from_utf8(&pending[..line])
+                .ok()
+                .and_then(|text| usize::from_str_radix(text.split(';').next()?.trim(), 16).ok())
+                .expect("a chunk size");
+            if size == 0 {
+                // The last chunk, any trailer fields, the final CRLF.
+                let end = loop {
+                    if let Some(at) = pending[line..].windows(4).position(|w| w == b"\r\n\r\n") {
+                        break line + at + 4;
+                    }
+                    if !more(client, pending).await {
+                        return closed(status, head);
+                    }
+                };
+                pending.drain(..end);
+                break;
+            }
+            while pending.len() < line + 2 + size + 2 {
+                if !more(client, pending).await {
+                    return closed(status, head);
+                }
+            }
+            body.extend_from_slice(&pending[line + 2..line + 2 + size]);
+            pending.drain(..line + 2 + size + 2);
+        }
+    } else if let Some(length) = field("content-length") {
+        let length: usize = length.parse().expect("a Content-Length");
+        while pending.len() < length {
+            if !more(client, pending).await {
+                return closed(status, head);
+            }
+        }
+        body = pending.drain(..length).collect();
+    } else {
+        while more(client, pending).await {}
+        return Answer {
+            status,
+            head,
+            body: std::mem::take(pending),
+            until_close: true,
+        };
+    }
+    Answer {
+        status,
+        head,
+        body,
+        until_close: false,
+    }
+}
+
 /// One request for the clearance route through a proxy listener, absolute
-/// form, as a browser sends it; the whole response.
+/// form, as a browser sends it; the response head and its decoded body.
+/// bn-nfl4: the response is read by its own framing ([`answer`]), as a
+/// browser reads it: a response relayed from an h2 origin is chunked, and a
+/// reader that knows only Content-Length waits for a close that a kept-alive
+/// connection never makes.
 async fn through(
     client: &mut NetStream,
     cookie: Option<&str>,
@@ -165,35 +279,10 @@ async fn through(
         "GET https://{APP}{ROUTE} HTTP/1.1\r\nHost: {APP}\r\nUser-Agent: {UA}\r\nSec-CH-UA: {HINT}\r\n{cookie}{capability}{extra}{connection}\r\n"
     );
     client.write_all(request.as_bytes()).await.expect("write");
-    let mut response = Vec::new();
-    let mut buffer = [0_u8; 4096];
-    loop {
-        match read_some(&mut *client, &mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                response.extend_from_slice(&buffer[..n]);
-                if let Some(total) = response_total(&response)
-                    && response.len() >= total
-                {
-                    response.truncate(total);
-                    break;
-                }
-            }
-        }
-    }
+    let answer = answer(client, &mut Vec::new(), "GET").await;
+    let mut response = answer.head.into_bytes();
+    response.extend_from_slice(&answer.body);
     response
-}
-
-fn response_total(response: &[u8]) -> Option<usize> {
-    let head = response.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
-    let text = std::str::from_utf8(&response[..head]).ok()?;
-    let body = text.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("content-length")
-            .then(|| value.trim().parse::<usize>().ok())
-            .flatten()
-    })?;
-    head.checked_add(body)
 }
 
 fn js_cookie(response: &[u8]) -> String {
@@ -304,8 +393,11 @@ type Heads = Arc<Mutex<Vec<String>>>;
 
 /// What answers at `APP`.
 enum Origin {
-    /// The real testbed.
+    /// The real testbed, answering HTTP/1.1 whatever the hello offered.
     Testbed,
+    /// The real testbed, selecting `h2` when the hello offers it; each
+    /// connection, with the protocol it settled on, is noted.
+    TestbedH2(teapot_testbed::server::Recorder),
     /// An HTTP/1.1 origin that answers its first connection's first
     /// request, keeps it alive, and closes it unanswered at its second; every
     /// later connection is answered.
@@ -399,10 +491,12 @@ where
     let root = pki.root().cert_der().to_vec();
     let offers = Offers::default();
     let mut app_tls = pki.server_config(APP, Variant::Valid).expect("app tls");
-    // The app answers HTTP/1.1 whatever is offered, so a browser's
-    // challenge and its next request share one kept-alive connection, as the
-    // manual capture requires; what each hello offered is what is asked.
-    app_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // The app answers HTTP/1.1 whatever is offered unless it is the h2
+    // testbed; what each hello offered is what is asked.
+    app_tls.alpn_protocols = match origin {
+        Origin::TestbedH2(_) => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        _ => vec![b"http/1.1".to_vec()],
+    };
     app_tls.cert_resolver = Arc::new(NoteOffers {
         inner: Arc::clone(&app_tls.cert_resolver),
         offers: Arc::clone(&offers),
@@ -490,6 +584,15 @@ where
                                 origin_listener,
                                 Some(acceptor),
                                 teapot_testbed::server::Recorder::new(),
+                            )
+                            .await;
+                        }
+                        Origin::TestbedH2(recorder) => {
+                            teapot_testbed::server::serve(
+                                scx,
+                                origin_listener,
+                                Some(acceptor),
+                                recorder,
                             )
                             .await;
                         }
@@ -859,5 +962,157 @@ fn a_fresh_retry_of_an_h2_earned_clearance_makes_the_h2_offer_again() {
         offered(&offers),
         vec![H2_HTTP1.to_vec(), H2_HTTP1.to_vec()],
         "the pooled connection's hello, then the retry's"
+    );
+}
+
+/// bn-nfl4: behind the main listener with `proxy.http2` on, an origin that
+/// selects `h2` answers each request of one kept-alive HTTP/1.1 client
+/// connection, and the client connection stays open after each response: a
+/// body of known length, an empty one (`204`, and `HEAD`), and a body whose
+/// length the h2 response does not declare, which is relayed chunked. Every
+/// response is self-delimiting; none is closed to end it. (A streamed body
+/// of known length is relayed chunked too, so HTTP/2 trailers can follow
+/// it; the reader here, like a browser, reads either framing.)
+#[test]
+fn a_kept_alive_client_connection_survives_every_response_from_an_h2_origin() {
+    let clearances = clearances();
+    let recorder = teapot_testbed::server::Recorder::new();
+    let (answers, offers) = run_at(
+        4_106,
+        &clearances,
+        true,
+        Origin::TestbedH2(recorder.clone()),
+        |_cx, ctl| async move {
+            let mut client = ctl.net.client(addr(PROXY)).expect("client");
+            let mut pending = Vec::new();
+            let mut answers = Vec::new();
+            for (method, path) in [
+                ("GET", "/hello"),
+                ("GET", "/status?code=204"),
+                ("HEAD", "/hello"),
+                ("GET", "/chunked?chunks=3&size=5"),
+                ("GET", "/hello"),
+            ] {
+                let request = format!(
+                    "{method} https://{APP}{path} HTTP/1.1\r\nHost: {APP}\r\nUser-Agent: {UA}\r\n\r\n"
+                );
+                if client.write_all(request.as_bytes()).await.is_err() {
+                    break;
+                }
+                let answer = answer(&mut client, &mut pending, method).await;
+                let until_close = answer.until_close;
+                answers.push(answer);
+                if until_close {
+                    break;
+                }
+            }
+            answers
+        },
+    );
+    let statuses: Vec<u16> = answers.iter().map(|a| a.status).collect();
+    assert_eq!(statuses, vec![200, 204, 200, 200, 200], "{answers:#?}");
+    assert!(
+        answers
+            .iter()
+            .all(|a| !a.until_close && !a.head.to_ascii_lowercase().contains("connection: close")),
+        "every response kept the client connection: {answers:#?}"
+    );
+    assert_eq!(answers[0].body, teapot_testbed::endpoints::plain::HELLO);
+    assert!(answers[1].body.is_empty() && answers[2].body.is_empty());
+    assert!(
+        answers[2].head.to_ascii_lowercase().contains(&format!(
+            "content-length: {}",
+            teapot_testbed::endpoints::plain::HELLO.len()
+        )),
+        "HEAD keeps the declared length: {}",
+        answers[2].head
+    );
+    assert!(
+        answers[3]
+            .head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "an undeclared h2 length is relayed chunked: {}",
+        answers[3].head
+    );
+    assert_eq!(answers[3].body, b"abcdefghijklmno");
+    assert_eq!(answers[4].body, teapot_testbed::endpoints::plain::HELLO);
+    let offers = offered(&offers);
+    assert!(
+        !offers.is_empty() && offers.iter().all(|offer| offer == H2_HTTP1),
+        "{offers:?}"
+    );
+    let connections = recorder.connections();
+    assert!(
+        connections
+            .iter()
+            .all(|conn| conn.alpn.as_deref() == Some("h2")),
+        "the origin answered over h2: {connections:?}"
+    );
+    let requests: u64 = connections.iter().map(|conn| conn.requests).sum();
+    assert_eq!(requests, 5, "{connections:?}");
+}
+
+/// bn-nfl4: the h2-leg branch of the manual capture
+/// (`capture_clearance_after_dispatch`). A browser on the main listener with
+/// `proxy.http2` on earns the clearance from an origin that selects `h2`: the
+/// challenge and the cookie request share one kept-alive client connection,
+/// each is relayed on an HTTP/2 stream, and the capture records the offer of
+/// the HTTP/2 leg, `h2,http/1.1`. A job's later send carries the clearance
+/// with that offer, and the route accepts it.
+#[test]
+fn an_h2_earned_clearance_is_captured_from_the_http2_leg_on_the_main_listener() {
+    let clearances = clearances();
+    let recorder = teapot_testbed::server::Recorder::new();
+    let ((challenged, passed, sent), offers) = run_at(
+        4_107,
+        &clearances,
+        true,
+        Origin::TestbedH2(recorder.clone()),
+        |cx, ctl| async move {
+            let (challenged, passed) = ctl.earn().await;
+            let sent = ctl.job_send(&cx, None).await;
+            (challenged, passed, sent)
+        },
+    );
+    assert_eq!(status(&challenged), 403, "{challenged:?}");
+    assert_eq!(
+        status(&passed),
+        200,
+        "the cookie request was answered on the challenge's client connection: {}",
+        String::from_utf8_lossy(&passed)
+    );
+    let mut headers = Headers::new();
+    let applied = clearances
+        .apply(&app(), &mut headers)
+        .expect("binding matches")
+        .expect("recorded clearance");
+    assert_eq!(applied.alpn(), AlpnOffer::H2Http1);
+    assert_eq!(
+        sent,
+        Ok(200),
+        "the job send presented the clearance under its earning hello"
+    );
+    let connections = recorder.connections();
+    let browser = connections
+        .first()
+        .expect("the browser's origin connection");
+    assert_eq!(
+        browser.alpn.as_deref(),
+        Some("h2"),
+        "the capture read the HTTP/2 leg: {connections:?}"
+    );
+    assert_eq!(
+        browser.requests, 2,
+        "the challenge and the cookie request: {connections:?}"
+    );
+    let offers = offered(&offers);
+    assert!(
+        offers.len() >= 2,
+        "the browser's hello, then the job's: {offers:?}"
+    );
+    assert!(
+        offers.iter().all(|offer| offer == H2_HTTP1),
+        "every hello made the earning offer: {offers:?}"
     );
 }

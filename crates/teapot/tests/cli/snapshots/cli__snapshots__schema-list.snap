@@ -1134,6 +1134,22 @@ expression: pretty(&listing)
       "summary": "Drop a browser clearance for one exact host"
     },
     {
+      "command": "clearances list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "clearances.list",
+      "streaming": false,
+      "summary": "List the stored browser clearances"
+    },
+    {
+      "command": "clearances show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "clearances.show",
+      "streaming": false,
+      "summary": "Show the stored browser clearance for one exact host"
+    },
+    {
       "command": "flows ws list",
       "destructive": 1,
       "effect": "read-only",

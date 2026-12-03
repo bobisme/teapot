@@ -27,6 +27,8 @@ Commands:
   teapot checks list                List the passive and active checks, where each comes from, and which one runs
   teapot checks show                Show one check: what it reports, where it is registered, and what it replaced
   teapot clearances drop            Drop a browser clearance for one exact host
+  teapot clearances list            List the stored browser clearances
+  teapot clearances show            Show the stored browser clearance for one exact host
   teapot clients attach             Register as an attached TUI for as long as this request runs
   teapot clients list               List the attached TUIs and what each has selected
   teapot clients select             Publish an attached client's selection, for @sel

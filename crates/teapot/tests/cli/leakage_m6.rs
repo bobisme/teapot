@@ -782,6 +782,25 @@ fn clearance_values_stay_in_the_private_store() {
         outputs += 1;
     }
 
+    // bn-nfl4: the listing and the one-host view print the recorded offer,
+    // never a credential.
+    for (label, args) in [
+        ("clearances list", vec!["clearances", "list"]),
+        ("clearances list json", vec!["clearances", "list", "--json"]),
+        ("clearances show", vec!["clearances", "show", HOST]),
+        (
+            "clearances show json",
+            vec!["clearances", "show", HOST, "--json"],
+        ),
+    ] {
+        let out = checked(&world, label, &args, &[0]);
+        assert!(
+            stdout(&out).contains("http/1.1"),
+            "{label}: {}",
+            stdout(&out)
+        );
+        outputs += 1;
+    }
     let dropped = checked(
         &world,
         "clearances drop",

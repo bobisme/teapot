@@ -1,0 +1,61 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show the stored browser clearance for one exact host
+
+Usage: teapot clearances show [OPTIONS] <HOST>
+
+Arguments:
+  <HOST>  Exact host whose stored browser clearance is shown.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+The stored browser clearance for exactly HOST: the ALPN offer it was earned with
+(`h2,http/1.1`, `http/1.1`, or `unrecorded` for a clearance stored before teapot
+recorded the offer), and when it was earned and expires. Cookies, the User-Agent
+and client hints are never shown.
+
+Parent names and subdomains are never matched; a host with none is a usage
+error. Read-only; works with or without a running engine.
+
+Examples:
+  # One exact host
+  teapot clearances show app.example.test
+
+  # Machine-readable result
+  teapot clearances show app.example.test --json
+
+Agent workflow:
+  # See what was earned
+  teapot clearances list
+
+  # Inspect one host
+  teapot clearances show app.example.test
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

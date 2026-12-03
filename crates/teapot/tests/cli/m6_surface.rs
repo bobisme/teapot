@@ -16,6 +16,8 @@ pub const SURFACES: &[&Surface] = &[
     // M6 (notes/m6-layout.md): one surface per owning bone.
     // bn-2m4t: clearance revocation.
     CLEARANCES,
+    // bn-nfl4: clearance listing with the recorded ALPN offer.
+    CLEARANCE_LISTING,
     // bn-2je8: WebSocket commands (`m6_websocket.rs`).
     &crate::m6_websocket::SURFACE,
     // bn-3pxi: Demo (`m6_demo.rs`).
@@ -39,9 +41,53 @@ const CLEARANCES: &Surface = &Surface {
     ..Surface::EMPTY
 };
 
+// bn-nfl4: `list` and `show` (`m6_clearances.rs` runs them on stored rows).
+const CLEARANCE_LISTING: &Surface = &Surface {
+    bone: "bn-nfl4",
+    commands: &["clearances.list", "clearances.show"],
+    structural_only: &[(
+        "clearances.show",
+        "a scratch project stores no clearance, so show exits 1; m6_clearances.rs runs it on stored rows",
+    )],
+    example_exits: &[
+        // A scratch project stores no clearance: the exact host has none.
+        ("teapot clearances show app.example.test", 1),
+        ("teapot clearances show app.example.test --json", 1),
+    ],
+    no_captured: &[
+        (
+            "clearances.list",
+            "canonical hosts, the ALPN offer teapot recorded and times; never a cookie, header or other byte a peer sent",
+        ),
+        (
+            "clearances.show",
+            "the canonical host, the ALPN offer teapot recorded and times; never a cookie, header or other byte a peer sent",
+        ),
+    ],
+    real_output: clearance_listing_output,
+    printed_templates: &[
+        (
+            "teapot clearances show {}",
+            "teapot/tests/cli/m6_clearances.rs",
+        ),
+        (
+            "teapot clearances drop {}",
+            "teapot/tests/cli/m6_clearances.rs",
+        ),
+    ],
+    ..Surface::EMPTY
+};
+
+fn clearance_listing_output(case: &mut crate::m5_surface::Case<'_>) {
+    case(&["clearances", "list"], &[0]);
+    case(&["clearances", "show", "app.example.test"], &[1]);
+}
+
 // A new declaration in the M6 slot must be mapped and given a surface.
 const M6_DECLARATIONS: &[(&str, &str)] = &[
     ("clearances::ClearancesDrop", "clearances.drop"),
+    ("clearances::ClearancesList", "clearances.list"),
+    ("clearances::ClearancesShow", "clearances.show"),
     ("flows_ws::FlowsWsList", "flows.ws.list"),
     ("flows_ws::FlowsWsShow", "flows.ws.show"),
     ("flows_ws::FlowsWsSend", "flows.ws.send"),

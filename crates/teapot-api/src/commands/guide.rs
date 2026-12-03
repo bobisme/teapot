@@ -1417,6 +1417,15 @@ pub const TOPICS: &[Topic] = &[
                 "The diagnostic never solves. Scan, fuzz, and HTTP crawl jobs permit one contained browser solve per host and one retry by default when Chromium is available; [challenge] solve = true is the default. Use --no-solve on those commands or set [challenge] solve = false to disable them. Macro replay is opt-in with teapot flows replay --macro NAME --step N --solve; --headed shows that solve browser for operator interaction and is paired with --solve. Plain flow replay does not solve. Only supported JavaScript clearance challenges are in scope: image CAPTCHAs are not solved and success is not guaranteed. Obtain authorized clearance manually when needed; the target owner must allowlist the test source if challenges still block the work",
                 "teapot browser https://app.example.test/",
             ),
+            // bn-nfl4: the stored clearances and their recorded ALPN offer.
+            step(
+                "See each clearance the browser earned and the ALPN offer recorded with it: h2,http/1.1 or http/1.1, which every send that carries it makes, or unrecorded for one stored before teapot recorded the offer (it is never sent)",
+                "teapot clearances list",
+            ),
+            step(
+                "Inspect one exact host's clearance; drop it with teapot clearances drop when the host should challenge again",
+                "teapot clearances show app.example.test",
+            ),
             step(
                 "Inspect the recorded challenge evidence. Active scan payloads can still be blocked after a successful preflight; the target owner must allowlist the authorized test source when that happens",
                 "teapot flows list tag:challenge --json",

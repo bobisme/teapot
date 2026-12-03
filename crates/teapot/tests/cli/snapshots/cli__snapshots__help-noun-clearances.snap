@@ -2,12 +2,14 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-drop
+drop, list, show
 
 Usage: teapot clearances [OPTIONS] <COMMAND>
 
 Commands:
   drop  Drop a browser clearance for one exact host
+  list  List the stored browser clearances
+  show  Show the stored browser clearance for one exact host
   help  Print this message or the help of the given subcommand(s)
 
 Options:
