@@ -345,7 +345,10 @@ fn unavailable() -> Option<&'static str> {
                 None
             }
             Ok(other) => Some(format!("{other:?}")),
-            Err(e) => Some(format!("{e} (fix: {})", e.fix().unwrap_or_default())),
+            Err(e) => Some(format!(
+                "{e} (fix: {})",
+                e.fix().map_or_else(String::new, |f| f.to_string())
+            )),
         }
     })
     .as_deref()

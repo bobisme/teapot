@@ -73,7 +73,7 @@ use asupersync::signal::ShutdownReceiver;
 use asupersync::time::sleep;
 use hallpass::time::{Duration as PassDuration, OffsetDateTime};
 use serde::Serialize;
-use teapot_api::registry::{ErrorClass, Failure};
+use teapot_api::registry::{CommandLine, ErrorClass, Failure};
 use teapot_store::config::proxy::ProxySettings;
 
 use super::decide::{Gate, State};
@@ -154,8 +154,8 @@ impl Failure for WindowRefused {
         self.refusal.code.as_str()
     }
 
-    fn fix(&self) -> Option<String> {
-        self.refusal.fix.as_deref().map(str::to_owned)
+    fn fix(&self) -> Option<CommandLine> {
+        self.refusal.fix.clone()
     }
 }
 
@@ -183,7 +183,7 @@ impl Failure for Refused {
         }
     }
 
-    fn fix(&self) -> Option<String> {
+    fn fix(&self) -> Option<CommandLine> {
         match self {
             Self::Stopped(e) => e.fix(),
             Self::Window(e) => e.fix(),

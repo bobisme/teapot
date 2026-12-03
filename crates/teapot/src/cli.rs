@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
@@ -239,7 +240,7 @@ impl Parsed<'_> {
                 "dry-run-unsupported",
                 format!("teapot {words} has no dry run; run it without --dry-run"),
             )
-            .with_fix(format!("teapot {words} --help")),
+            .with_fix(CommandLine::for_command(&words).with_tail("--help")),
             LineErrorKind::EngineFlag { flag, arg, .. } => {
                 // `proxy start` first: `browser` and `run` (bn-1a5) take
                 // these flags too but are not what to suggest.
@@ -247,8 +248,12 @@ impl Parsed<'_> {
                     .taking(arg)
                     .min_by_key(|i| i.name() != teapot_api::commands::proxy::START)
                     .map_or_else(
-                        || format!("teapot {words} --help"),
-                        |i| format!("teapot {} {flag} ...", i.spec().words()),
+                        || CommandLine::for_command(&words).with_tail("--help"),
+                        |i| {
+                            CommandLine::for_command(&i.spec().words())
+                                .with_tail_classed("{}", &[(ArgClass::Filter, &flag)])
+                                .with_tail("...")
+                        },
                     );
                 CommandError::usage(
                     reason::UNKNOWN_ARGUMENT,
@@ -259,7 +264,7 @@ impl Parsed<'_> {
                 .with_fix(fix)
             }
             _ => CommandError::usage(reason::INVALID_ARGUMENTS, e.to_string())
-                .with_fix(format!("teapot {words} --help")),
+                .with_fix(CommandLine::for_command(&words).with_tail("--help")),
         })
     }
 }
@@ -714,18 +719,15 @@ pub fn usage_error(err: &clap::Error, catalog: &Catalog, words: &[String]) -> Co
             fixes.push(format!("teapot {}", w.join(" ")));
         }
     }
-    let fix = fixes.into_iter().next().map_or_else(
-        || {
-            let mut w = vec!["teapot".to_owned()];
-            w.extend(path);
-            w.push("--help".to_owned());
-            w.join(" ")
-        },
-        |f| format!("{f} --help"),
+    // The words of the command to look at: the nearest command's, or the
+    // path as far as it is a command (names from the catalog, never values).
+    let words = fixes.into_iter().next().map_or_else(
+        || path.join(" "),
+        |f| f.strip_prefix("teapot ").unwrap_or(&f).to_owned(),
     );
     CommandError::usage(reason, message)
         .with_missing(missing)
-        .with_fix(fix)
+        .with_fix(CommandLine::for_command(&words).with_tail("--help"))
 }
 
 /// The name (as `teapot schema` gives it) of the argument clap shows as

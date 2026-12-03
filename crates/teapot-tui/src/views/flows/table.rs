@@ -938,7 +938,7 @@ mod tests {
 
     fn row(id: u64, status: Option<u16>) -> Row {
         Arc::new(
-            serde_json::from_value(serde_json::json!({
+            teapot_api::registry::from_wire(serde_json::json!({
                 "id": id, "state": "complete", "started_at": "", "websocket": false,
                 "status": status, "host": format!("h{}.example", id % 3),
             }))
@@ -975,7 +975,7 @@ mod tests {
     fn flows_in_flight_sort_last_in_either_direction() {
         let flight = |id, state: &str| -> Row {
             Arc::new(
-                serde_json::from_value(serde_json::json!({
+                teapot_api::registry::from_wire(serde_json::json!({
                     "id": id, "state": state, "started_at": "", "websocket": false,
                     "status": serde_json::Value::Null,
                 }))

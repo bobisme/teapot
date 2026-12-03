@@ -61,6 +61,7 @@ use std::collections::HashSet;
 use std::future::{Future, ready};
 use std::pin::Pin;
 use std::sync::{LazyLock, Mutex, PoisonError};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use teapot_api::commands::requests::{
@@ -121,7 +122,7 @@ fn in_use(reference: &str) -> CommandError {
              nothing was admitted or sent. Look up what became of that send instead of sending again"
         ),
     )
-    .with_fix(format!("teapot requests lookup {reference}"))
+    .with_fix(CommandLine::with_classed("teapot requests lookup {}", &[(ArgClass::Filter, &reference)]))
 }
 
 fn writer_error(error: &GcError, what: &str) -> CommandError {
@@ -356,7 +357,7 @@ impl Ledger {
                     e.message()
                 ),
             )
-            .with_fix(format!("teapot requests lookup {}", self.reference))
+            .with_fix(CommandLine::with_classed("teapot requests lookup {}", &[(ArgClass::Filter, &self.reference)]))
         })
     }
 
@@ -415,7 +416,7 @@ fn not_recorded(reference: &str, what: &str, error: &CommandError) -> Advice {
             error.message()
         ),
     )
-    .with_command(format!("teapot requests lookup {reference}"))
+    .with_command(CommandLine::with_classed("teapot requests lookup {}", &[(ArgClass::Filter, &reference)]))
 }
 
 // ---- Lookup ----------------------------------------------------------------------
@@ -599,7 +600,7 @@ fn lookup(
     );
     let next = flows
         .first()
-        .map(|f| format!("teapot flows show {}", f.flow));
+        .map(|f| CommandLine::with_ids("teapot flows show {}", &[&f.flow]));
     let accounting = accounting(conn, &row, &holder.receipts);
     let mut reply = Reply::new(SendLookup {
         reference: reference.to_owned(),

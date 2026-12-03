@@ -316,6 +316,134 @@ pub fn all() -> Result<Vec<CommandInfo>, RegistryError> {
     ALL.iter().map(|describe| describe()).collect()
 }
 
+/// The built-in commands as the line grammar reads them, built once.
+fn catalog() -> Option<&'static crate::registry::argv::Catalog> {
+    static CATALOG: std::sync::OnceLock<Option<crate::registry::argv::Catalog>> =
+        std::sync::OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            all()
+                .ok()
+                .and_then(|all| crate::registry::argv::Catalog::new(all, Vec::new()).ok())
+        })
+        .as_ref()
+}
+
+/// bn-3o32: the command-line `words` of a `teapot` call (no program name)
+/// parsed as a registered command and printed from the arguments as the
+/// audit log records them: a value its declared class records as a
+/// reference is left out and the line is marked redacted. `globals` may
+/// change the global flags first (the launcher's `--no-enforce`). `None`
+/// when the words are no registered command.
+pub(crate) fn line_of_words(
+    words: &[String],
+    globals: impl FnOnce(&mut crate::registry::argv::GlobalFlags),
+) -> Option<crate::registry::CommandLine> {
+    use crate::registry::CommandLine;
+    let len = words.iter().map(|w| w.len() + 1).sum();
+    let parsed = catalog()?.parse(&crate::registry::argv::Word::from_args(words), len);
+    let (line, mut flags) = match parsed {
+        Ok(parsed) => {
+            let (line, redacted) = crate::registry::recorded_line(parsed.info, &parsed.args, false);
+            (CommandLine::from_call(line, redacted), parsed.globals)
+        }
+        // Words that are all global flags are the TUI's own line (`teapot
+        // --project DIR`): no command, no argument.
+        Err(_) => (CommandLine::fixed("teapot"), only_globals(words)?),
+    };
+    globals(&mut flags);
+    Some(with_globals(line, &flags))
+}
+
+/// The global flags `words` are, when every word is one; `None` for any
+/// other word.
+fn only_globals(words: &[String]) -> Option<crate::registry::argv::GlobalFlags> {
+    use crate::registry::argv::{GlobalFlags, global_flag};
+    let mut flags = GlobalFlags::default();
+    let mut it = words.iter();
+    while let Some(word) = it.next() {
+        let long = word.strip_prefix("--")?;
+        let (long, inline) = long
+            .split_once('=')
+            .map_or((long, None), |(l, v)| (l, Some(v.to_owned())));
+        let flag = global_flag(long)?;
+        let value = if flag.takes_value {
+            Some(inline.or_else(|| it.next().cloned())?)
+        } else {
+            None
+        };
+        let value = value.unwrap_or_default();
+        match flag.id {
+            "project" => flags.project = Some(value),
+            "pass" => flags.pass = Some(value),
+            "enforce" => flags.enforce = Some(true),
+            "no_enforce" => flags.enforce = flags.enforce.or(Some(false)),
+            "lock_policy" => flags.lock_policy = true,
+            "format" => flags.format = Some(value),
+            "json" => flags.json = true,
+            "no_color" => flags.no_color = true,
+            "quiet" => flags.quiet = true,
+            "yes" => flags.yes = true,
+            "dry_run" => flags.dry_run = true,
+            "raw" => flags.raw = true,
+            "no_header" => flags.no_header = true,
+            "fields" => flags.fields = value.split(',').map(str::to_owned).collect(),
+            "client" => flags.client = Some(value),
+            _ => return None,
+        }
+    }
+    Some(flags)
+}
+
+/// `line` with the global flags `g` after it; a value is recorded as a
+/// filter value.
+fn with_globals(
+    mut line: crate::registry::CommandLine,
+    g: &crate::registry::argv::GlobalFlags,
+) -> crate::registry::CommandLine {
+    use crate::registry::ArgClass;
+    for (flag, value) in [
+        ("--project {}", &g.project),
+        ("--pass {}", &g.pass),
+        ("--format {}", &g.format),
+        ("--client {}", &g.client),
+    ] {
+        if let Some(value) = value {
+            line = line.with_tail_classed(flag, &[(ArgClass::Filter, value)]);
+        }
+    }
+    let flags = [
+        (g.json, "--json"),
+        (g.no_color, "--no-color"),
+        (g.quiet, "--quiet"),
+        (g.yes, "--yes"),
+        (g.dry_run, "--dry-run"),
+        (g.raw, "--raw"),
+        (g.no_header, "--no-header"),
+        (g.lock_policy, "--lock-policy"),
+        (g.enforce == Some(true), "--enforce"),
+        (g.enforce == Some(false), "--no-enforce"),
+    ];
+    for (on, flag) in flags {
+        if on {
+            line = line.with_tail(flag);
+        }
+    }
+    let fields = g.fields.join(",");
+    if !fields.is_empty() {
+        line = line.with_tail_classed("--fields {}", &[(ArgClass::Filter, &fields)]);
+    }
+    line
+}
+
+/// [`line_of_words`] for a line of text (a stored follow-up).
+pub(crate) fn line_of_text(text: &str) -> Option<crate::registry::CommandLine> {
+    let words = crate::registry::argv::split(text).ok()?;
+    let words: Vec<String> = words.into_iter().map(|w| w.text).collect();
+    // The program name is `teapot`, not a word of the command.
+    line_of_words(words.get(1..)?, |_| {})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +508,8 @@ mod tests {
         "remove_origin",
         "seed",
         "seeds",
+        // bn-3o32: a flow filter can hold a URL or a credential term.
+        "filter",
         "payload",
         "payloads",
         "with",

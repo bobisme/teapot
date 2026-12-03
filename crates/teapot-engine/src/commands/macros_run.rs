@@ -14,6 +14,7 @@
 
 use std::fmt::Write as _;
 use std::future::Future;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use serde_json::json;
@@ -206,7 +207,10 @@ fn last_step(mac: &Macro, until: Option<u32>) -> Result<usize, CommandError> {
             "bad-until",
             format!("--until {u}: macro {} has steps 1 to {n}", mac.name),
         )
-        .with_fix(format!("teapot macros show {}", mac.name))),
+        .with_fix(CommandLine::with_classed(
+            "teapot macros show {}",
+            &[(ArgClass::Filter, &mac.name)],
+        ))),
     }
 }
 
@@ -316,12 +320,13 @@ fn finished(mut run: MacroRun, mac: &Macro, outcome: &MacroOutcome, last: usize)
 
 /// bn-2vhz: a load check's fix that reruns this macro keeps `--until`.
 fn keep_until(error: CommandError, mac: &Macro, until: Option<u32>) -> CommandError {
-    let (Some(until), Some(fix)) = (until, error.fix().map(ToOwned::to_owned)) else {
+    let (Some(until), Some(fix)) = (until, error.fix_line()) else {
         return error;
     };
     let head = format!("teapot macros run {}", mac.name);
-    if fix.starts_with(&format!("{head} ")) && !fix.contains(" --until ") {
-        return error.with_fix(format!("{fix} --until {until}"));
+    let text = fix.as_str();
+    if text.starts_with(&format!("{head} ")) && !text.contains(" --until ") {
+        return error.with_fix(fix.with_tail_ids("--until {}", &[&until]));
     }
     error
 }
@@ -358,9 +363,7 @@ async fn run(ctx: &EngineCtx, args: MacrosRunArgs) -> Result<Reply<MacroRun>, Co
     }
     let job = ctx.jobs.start(&cx, spec).await.map_err(|e| {
         let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
-        if let Some(fix) = e.fix() {
-            error = error.with_fix(fix);
-        }
+        error = error.with_failure_fix(&e);
         error
     })?;
     let env = MacroEnv {
@@ -430,7 +433,7 @@ async fn run(ctx: &EngineCtx, args: MacrosRunArgs) -> Result<Reply<MacroRun>, Co
         ));
     }
     if let Some(flow) = outcome.steps.iter().rev().find_map(|s| s.flow) {
-        reply = reply.next(format!("teapot flows show {}", flow.0));
+        reply = reply.next(CommandLine::with_ids("teapot flows show {}", &[&flow.0]));
     }
     challenge_result(ctx, ended.id, Ok(reply))
 }

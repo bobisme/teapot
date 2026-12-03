@@ -34,6 +34,7 @@
 
 use std::future::{Future, ready};
 use std::sync::{Arc, Mutex, PoisonError};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use crate::text::display_safe;
 use teapot_api::commands::scope::{
@@ -196,8 +197,13 @@ fn parse_entry(
             "invalid-scope-entry",
             format!(
                 "`{}` is not a scope entry: {}",
-                safe(target),
-                safe(&e.to_string())
+                // bn-3o32: as the audit log records the target (user
+                // information, sensitive and secret-formatted values
+                // masked); the parser's words may repeat it.
+                safe(&teapot_api::registry::url_for_record(target)),
+                safe(&teapot_api::registry::redaction::filter_for_record(
+                    &e.to_string()
+                ))
             ),
         )
         .with_fix("teapot scope add app.example.com --subdomains")
@@ -358,9 +364,9 @@ fn add<C: ScopeCtx>(ctx: &C, args: &ScopeAddArgs) -> Result<Reply<Vec<ScopeChang
     let reply = with_advice(Reply::new(rows), advice);
     Ok(if args.dry_run && added > 0 {
         let command = if args.from_pass {
-            "teapot scope add --from-pass".to_owned()
+            CommandLine::fixed("teapot scope add --from-pass")
         } else {
-            wanted[0].add_command()
+            add_line(&wanted[0])
         };
         reply
             .advise(Advice::new(
@@ -442,27 +448,36 @@ fn remove<C: ScopeCtx>(
             "the scope is empty now, so teapot refuses all traffic it originates",
         ));
     }
-    Ok(reply.next(if args.dry_run {
-        format!("teapot scope remove {}", shell(&args.target))
-    } else {
-        "teapot scope list".to_owned()
-    }))
+    // bn-3o32: the command that does what the dry run showed, built from
+    // the recorded form of the target (a redacted line is advice, not a
+    // command).
+    let removal = args
+        .dry_run
+        .then(|| {
+            teapot_api::registry::call_command::<ScopeRemove>(&ScopeRemoveArgs {
+                dry_run: false,
+                ..args.clone()
+            })
+        })
+        .flatten();
+    Ok(match removal {
+        Some(line) => reply.next(line),
+        None => reply.next("teapot scope list"),
+    })
 }
 
-fn shell(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b',' | b'=' | b'+' | b'%'
-                )
-        });
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
+/// The `scope add` that puts `entry` back, from its target text, its
+/// subdomain flag and its path.
+pub(crate) fn add_line(entry: &ScopeEntry) -> CommandLine {
+    let (target, subdomains, path) = entry.add_parts();
+    let mut line = CommandLine::with_classed("teapot scope add {}", &[(ArgClass::Filter, &target)]);
+    if subdomains {
+        line = line.with_tail("--subdomains");
     }
+    if let Some(path) = path {
+        line = line.with_tail_classed("--path {}", &[(ArgClass::Filter, &path)]);
+    }
+    line
 }
 
 // ---- list ---------------------------------------------------------------------
@@ -535,7 +550,7 @@ fn clear<C: ScopeCtx>(
                 "restore",
                 format!("to put {} back", safe(&entry.to_string())),
             )
-            .with_command(entry.add_command()),
+            .with_command(add_line(entry)),
         );
     }
     if removed.len() > RESTORE_LISTED {

@@ -145,18 +145,21 @@ pub enum Redact {
     Url,
     /// `name=value; name2=value2`: the names kept, the values references.
     Cookie,
+    /// A flow filter: user information, sensitive and secret values masked.
+    Filter,
     /// Not a value: recorded as given.
     Kept,
 }
 
 impl Redact {
     /// Every word, in the order messages list them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Header,
         Self::Body,
         Self::Set,
         Self::Url,
         Self::Cookie,
+        Self::Filter,
         Self::Kept,
     ];
 
@@ -169,6 +172,7 @@ impl Redact {
             Self::Set => "set",
             Self::Url => "url",
             Self::Cookie => "cookie",
+            Self::Filter => "filter",
             Self::Kept => "kept",
         }
     }

@@ -50,6 +50,7 @@
 use std::fmt::Write as _;
 use std::future::{Future, ready};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use teapot_api::registry::CommandLine;
 
 use teapot_api::commands::params::{
     CLIP, MAX_FILTER, MAX_LIMIT, ParamRow, ParamsList, ParamsListArgs,
@@ -64,7 +65,7 @@ use teapot_store::sitemap::{
 };
 
 use super::Offline;
-use super::flows::{open_reader, shell_word};
+use super::flows::open_reader;
 use super::projects::ProjectCtx;
 use crate::engine::EngineCtx;
 
@@ -222,19 +223,12 @@ fn build(reader: &FlowReader, group: &ParamGroup, values: bool) -> Built {
 
 /// The command that shows the page after this one: the same filters, never
 /// `--values` (a later page that shows credentials is a new decision).
-fn more_command(args: &ParamsListArgs, offset: u64) -> String {
-    let mut command = String::from("teapot params list");
-    if let Some(host) = &args.host {
-        let _ = write!(command, " --host {}", shell_word(host));
-    }
-    if let Some(location) = args.location {
-        let _ = write!(command, " --location {}", location.as_str());
-    }
-    if let Some(name) = &args.name {
-        let _ = write!(command, " --name {}", shell_word(name));
-    }
-    let _ = write!(command, " --limit {} --offset {offset}", args.limit);
-    command
+fn more_command(args: &ParamsListArgs, offset: u64) -> CommandLine {
+    teapot_api::registry::call_command::<ParamsList>(&ParamsListArgs {
+        offset: u32::try_from(offset).unwrap_or(u32::MAX),
+        ..args.clone()
+    })
+    .unwrap_or_else(|| CommandLine::fixed("teapot params list --help"))
 }
 
 fn list(
@@ -340,7 +334,7 @@ fn list(
         ));
     }
     if let Some(flow) = first_flow {
-        reply = reply.next(format!("teapot flows show {flow}"));
+        reply = reply.next(CommandLine::with_ids("teapot flows show {}", &[&flow]));
     }
     Ok(reply)
 }

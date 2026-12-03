@@ -151,7 +151,7 @@ fn crawl_line(command: &str, value: &serde_json::Value) -> Option<String> {
     if !matches!(command, "crawl.start" | "crawl.status" | "crawl.stop") {
         return None;
     }
-    let report: CrawlReport = serde_json::from_value(value.clone()).ok()?;
+    let report: CrawlReport = teapot_api::registry::from_wire(value.clone()).ok()?;
     let cut = |text: &str| fit(text, 48, None).trim_end().to_owned();
     let job = report
         .job

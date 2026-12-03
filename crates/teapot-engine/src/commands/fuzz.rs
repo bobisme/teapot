@@ -27,12 +27,12 @@
 //! the store; never a flow. A finished run reads the same way with or without
 //! an engine.
 
-use std::fmt::Write as _;
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read as _};
 use std::path::Path;
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use crate::text::stamp;
 use asupersync::Cx;
@@ -67,7 +67,7 @@ use teapot_store::record::MessageKind;
 use time::OffsetDateTime;
 
 use super::Offline;
-use super::flows::{open_reader, shell_word, written};
+use super::flows::{open_reader, written};
 use super::flows_replay::{destination, incomplete, resolve, stored_body};
 use super::jobs::{JobsCtx, challenge_advice, challenge_error, challenge_result, counters_shown};
 use super::projects::existing;
@@ -193,7 +193,7 @@ fn base(stored: &Stored) -> FuzzReport {
         extract: stored.extract.clone(),
         started: None,
         ended: None,
-        results: String::new(),
+        results: CommandLine::fixed(""),
         notes: stored.notes.clone(),
     }
 }
@@ -212,61 +212,37 @@ struct Prepared {
     advice: Vec<Advice>,
 }
 
-/// The command a person would run to start the same run with `extra`
-/// words, every value quoted for a shell.
-fn rerun(args: &FuzzStartArgs, extra: &str) -> String {
-    let mut line = args.macro_name.as_ref().map_or_else(
-        || {
-            format!(
-                "teapot fuzz start {}",
-                args.target.as_deref().map_or_default(shell_word)
-            )
-        },
-        |name| {
-            let mut subject = format!("--macro {}", shell_word(name));
-            if let Some(step) = args.step {
-                let _ = write!(subject, " --step {step}");
-            }
-            if let Some(each) = &args.macro_each {
-                let _ = write!(subject, " --macro-each {}", shell_word(each));
-            }
-            format!("teapot fuzz start {subject}")
-        },
-    );
-    for spec in &args.at {
-        let _ = write!(line, " --at {}", shell_word(spec));
+/// What a refusal's fix changes in the call it repeats.
+enum Rerun {
+    /// `--methods all --yes`.
+    MethodsAllYes,
+    /// `--max-requests N`.
+    MaxRequests(u64),
+    /// `--baseline 0`.
+    NoBaseline,
+}
+
+/// The command a person would run to start the same run with the change,
+/// built from the arguments as the audit log records them (the target,
+/// `--match`, `--at` and the payload sources).
+fn rerun(args: &FuzzStartArgs, change: &Rerun) -> CommandLine {
+    let mut again = FuzzStartArgs {
+        wait: false,
+        dry_run: false,
+        methods: Methods::default(),
+        ..args.clone()
+    };
+    match change {
+        Rerun::MaxRequests(n) => again.max_requests = Some(*n),
+        Rerun::NoBaseline => again.baseline = Some(0),
+        Rerun::MethodsAllYes => {}
     }
-    if let Some(raw) = &args.raw_file {
-        let _ = write!(line, " --raw-file {}", shell_word(raw));
+    let line = teapot_api::registry::call_command::<FuzzStart>(&again)
+        .unwrap_or_else(|| CommandLine::fixed("teapot fuzz start --help"));
+    match change {
+        Rerun::MethodsAllYes => line.with_tail("--methods all --yes"),
+        _ => line,
     }
-    if let Some(preset) = &args.preset {
-        let _ = write!(line, " --preset {}", shell_word(preset));
-    }
-    for source in &args.payloads {
-        let _ = write!(line, " --payloads {}", shell_word(source));
-    }
-    if args.mode != Mode::Sniper {
-        let _ = write!(line, " --mode {}", args.mode);
-    }
-    if let Some(rule) = &args.matching {
-        let _ = write!(line, " --match {}", shell_word(rule));
-    }
-    for rule in &args.extract {
-        let _ = write!(line, " --extract {}", shell_word(rule));
-    }
-    if let Some(n) = args.max_requests
-        && !extra.starts_with("--max-requests")
-    {
-        let _ = write!(line, " --max-requests {n}");
-    }
-    if let Some(name) = &args.session {
-        let _ = write!(line, " --session {}", shell_word(name));
-    }
-    if !extra.is_empty() {
-        line.push(' ');
-        line.push_str(extra);
-    }
-    line
 }
 
 /// Opens payload files with `std::fs` (the contract of
@@ -426,7 +402,8 @@ fn request_body(
         return Ok(None);
     };
     if body.completeness != Completeness::Complete {
-        return Err(incomplete(body.completeness).with_fix(format!("teapot flows show {id}")));
+        return Err(incomplete(body.completeness)
+            .with_fix(CommandLine::with_ids("teapot flows show {}", &[&id])));
     }
     match &body.content {
         BodyRef::Bytes(held) => Ok(Some(held.as_bytes().to_vec())),
@@ -803,8 +780,10 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
         } else {
             let mut set = PointSet::of(&flow.request, body.as_deref(), point_options(&args.at));
             set.choose(&specs).map_err(|e| {
-                usage(reasons::BAD_AT, format!("--at: {e}"))
-                    .with_fix(format!("teapot params list --host {}", destination.host))
+                usage(reasons::BAD_AT, format!("--at: {e}")).with_fix(CommandLine::with_classed(
+                    "teapot params list --host {}",
+                    &[(ArgClass::Filter, &destination.host)],
+                ))
             })?;
             Positions::Points(set)
         };
@@ -840,7 +819,7 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
                 clip(&method)
             ),
         )
-        .with_fix(rerun(args, "--methods all --yes")));
+        .with_fix(rerun(args, &Rerun::MethodsAllYes)));
     }
 
     // Raw templates and content discovery do not inherit a login.
@@ -882,9 +861,9 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
         .with_fix(if content_plan.is_some() {
             // --baseline 0 is no fix for a preset: the made-up names are
             // what it judges by.
-            rerun(args, &format!("--max-requests {}", baseline + 1))
+            rerun(args, &Rerun::MaxRequests(baseline + 1))
         } else {
-            rerun(args, "--baseline 0")
+            rerun(args, &Rerun::NoBaseline)
         }));
     }
     let would_send = job_plan
@@ -1021,8 +1000,10 @@ fn prepare_macro(
     let point_opts = point_options(&args.at);
     let mut set = PointSet::of(&built.request, built.body.as_deref(), point_opts.clone());
     set.choose(specs).map_err(|e| {
-        usage(reasons::BAD_AT, format!("--at: {e}"))
-            .with_fix(format!("teapot macros show {}", shell_word(name)))
+        usage(reasons::BAD_AT, format!("--at: {e}")).with_fix(CommandLine::with_classed(
+            "teapot macros show {}",
+            &[(ArgClass::Filter, &name)],
+        ))
     })?;
     let positions = Positions::Points(set);
 
@@ -1041,7 +1022,7 @@ fn prepare_macro(
                     numbers.join(", "),
                 ),
             )
-            .with_fix(rerun(args, "--methods all --yes")));
+            .with_fix(rerun(args, &Rerun::MethodsAllYes)));
         }
         if step_changing {
             return Err(CommandError::usage(
@@ -1051,7 +1032,7 @@ fn prepare_macro(
                     clip(&method)
                 ),
             )
-            .with_fix(rerun(args, "--methods all --yes")));
+            .with_fix(rerun(args, &Rerun::MethodsAllYes)));
         }
     }
 
@@ -1080,7 +1061,7 @@ fn prepare_macro(
         )
         .with_fix(rerun(
             args,
-            &format!("--max-requests {}", earlier.saturating_add(baseline).saturating_add(1)),
+            &Rerun::MaxRequests(earlier.saturating_add(baseline).saturating_add(1)),
         )));
     }
     let would_send = job_plan
@@ -1239,9 +1220,7 @@ fn dry_run(prepared: &Prepared) -> Reply<FuzzReport> {
 
 fn start_error(e: &StartError) -> CommandError {
     let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
-    if let Some(fix) = e.fix() {
-        error = error.with_fix(fix);
-    }
+    error = error.with_failure_fix(e);
     error
 }
 
@@ -1460,7 +1439,7 @@ async fn start(ctx: &EngineCtx, args: FuzzStartArgs) -> Result<Reply<FuzzReport>
         Ok(if args.wait || is_macro {
             reply.next(report.results)
         } else {
-            reply.next(format!("teapot fuzz status {id}"))
+            reply.next(CommandLine::with_ids("teapot fuzz status {}", &[&id]))
         }),
     )
 }
@@ -1492,7 +1471,7 @@ fn failure(report: &FuzzReport) -> Option<CommandError> {
                 report.rows
             ),
         )
-        .with_fix(format!("teapot fuzz results {id}")),
+        .with_fix(CommandLine::with_ids("teapot fuzz results {}", &[&id])),
     )
 }
 
@@ -1605,7 +1584,7 @@ fn shown(
         base,
     );
     report.job = Some(row.id);
-    report.results = format!("teapot fuzz results {}", row.id);
+    report.results = CommandLine::with_ids("teapot fuzz results {}", &[&row.id]);
     report.started = Some(stamp(at(row.started_at_ns)));
     report.units = counters.units;
     report.units_left = units_left;
@@ -1702,7 +1681,10 @@ fn results_of(
             reasons::BAD_OPTION,
             format!("--limit takes 1 to {MAX_LIMIT}"),
         )
-        .with_fix(format!("teapot fuzz results {} --limit 100", row.id)));
+        .with_fix(CommandLine::with_ids(
+            "teapot fuzz results {} --limit 100",
+            &[&row.id],
+        )));
     }
     let offset = args.offset.unwrap_or(0);
     let dir: ProjectDir = existing(ctx)?;
@@ -1765,22 +1747,25 @@ fn results_of(
         ));
     }
     if more {
-        let mut line = format!("teapot fuzz results {} --offset {}", row.id, offset + limit);
+        let mut line = CommandLine::with_ids(
+            "teapot fuzz results {} --offset {}",
+            &[&row.id, &(offset + limit)],
+        );
         if args.sort != FuzzSort::Seq {
-            let _ = write!(line, " --sort {}", args.sort.as_str());
+            line = line.with_tail_classed("--sort {}", &[(ArgClass::Filter, &args.sort.as_str())]);
         }
         if args.desc {
-            line.push_str(" --desc");
+            line = line.with_tail("--desc");
         }
         if args.matched {
-            line.push_str(" --matched");
+            line = line.with_tail("--matched");
         }
         if limit != DEFAULT_LIMIT {
-            let _ = write!(line, " --limit {limit}");
+            line = line.with_tail_ids("--limit {}", &[&limit]);
         }
         reply = reply.next(line);
     } else if let Some(flow) = first_flow {
-        reply = reply.next(format!("teapot flows show {flow}"));
+        reply = reply.next(CommandLine::with_ids("teapot flows show {}", &[&flow]));
     }
     Ok(reply)
 }

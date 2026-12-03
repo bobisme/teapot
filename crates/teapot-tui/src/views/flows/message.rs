@@ -395,7 +395,7 @@ pub fn fetch(client: &SharedClient, id: u64) -> Result<FlowDetail, CommandError>
         serde_json::json!({ "flow": id.to_string(), "max_body": FETCH_BODY }),
     );
     let envelope = client.call(&call)?;
-    serde_json::from_value(envelope.value).map_err(|e| {
+    teapot_api::registry::from_wire(envelope.value).map_err(|e| {
         CommandError::system(
             "bad-reply",
             format!("flows.show answered something else: {e}"),
@@ -665,7 +665,7 @@ impl MessagePane {
         let command = prepared.detail.login.as_ref()?;
         Some(Line::from_spans(vec![
             Span::role(LOGIN_LEAD, Role::Accent),
-            Span::role(command.clone(), Role::Muted),
+            Span::role(command.as_str().to_owned(), Role::Muted),
         ]))
     }
 
@@ -1191,7 +1191,7 @@ mod tests {
     // bn-17hn: a login flow says how to capture it, on the request tab.
     #[test]
     fn a_login_flow_shows_its_capture_command_on_the_request_tab() {
-        let mut detail: FlowDetail = serde_json::from_value(serde_json::json!({
+        let mut detail: FlowDetail = teapot_api::registry::from_wire(serde_json::json!({
             "id": 7, "state": "complete", "origin": "proxy",
             "started_at": "2026-11-21T10:00:00Z", "tags": [],
         }))
@@ -1199,7 +1199,9 @@ mod tests {
         let mut pane = MessagePane::default();
         let plain = prepare(detail.clone());
         assert!(pane.login_line(&plain).is_none());
-        detail.login = Some("teapot sessions capture flow-7 --from 7 --dry-run".to_owned());
+        detail.login = Some(teapot_api::registry::CommandLine::fixed(
+            "teapot sessions capture flow-7 --from 7 --dry-run",
+        ));
         let login = prepare(detail);
         let line = pane.login_line(&login).expect("a login line");
         let text: String = line.spans.iter().map(|s| s.text.as_ref()).collect();

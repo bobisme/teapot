@@ -73,6 +73,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -119,8 +120,14 @@ pub const IMPERSONATE_LIMITS: &str = "The impersonate backend is a reachability 
 /// sets the whole `upstream.backend` map, so it replaces entries already
 /// there; the engine reads it at start.
 #[must_use]
-pub fn impersonate_command(host: &str) -> String {
-    format!("teapot config set upstream.backend '{{ \"{host}\" = \"impersonate\" }}'")
+pub fn impersonate_command(host: &str) -> CommandLine {
+    CommandLine::with_classed(
+        "teapot config set upstream.backend {}",
+        &[(
+            ArgClass::Filter,
+            &format!("{{ \"{host}\" = \"impersonate\" }}"),
+        )],
+    )
 }
 
 /// What the first challenged native response did about its host.
@@ -150,7 +157,7 @@ pub struct SwitchNotice {
     pub outcome: SwitchOutcome,
     /// Exact persistent undo command when a switch occurred.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub undo: Option<String>,
+    pub undo: Option<CommandLine>,
 }
 
 impl SwitchNotice {
@@ -196,7 +203,7 @@ impl SwitchNotice {
 pub fn switch_advice(notice: &SwitchNotice) -> Advice {
     let mut advice = Advice::new(AdviceLevel::Warn, "challenge-backend", notice.message());
     if let Some(undo) = &notice.undo {
-        advice = advice.with_command(undo);
+        advice = advice.with_command(undo.clone());
     } else if notice.outcome == SwitchOutcome::Disabled {
         advice = advice.with_command(impersonate_command(&notice.host));
     }
@@ -299,7 +306,7 @@ impl ChallengeSwitcher {
             vendor: vendor.to_owned(),
             outcome,
             undo: matches!(outcome, SwitchOutcome::Switched)
-                .then(|| AUTO_IMPERSONATE_OFF.to_owned()),
+                .then(|| CommandLine::fixed(AUTO_IMPERSONATE_OFF)),
         };
         if !self.scope.current().covers_host(&canonical) {
             return Some(notice(SwitchOutcome::OutOfScope));

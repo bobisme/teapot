@@ -2011,7 +2011,10 @@ mod rules_wait {
                 run.report.now_nanos >= u64::try_from(BOUND.as_nanos()).unwrap_or(u64::MAX),
                 "{stage:?}: it waited the whole bound"
             );
-            let advice = progress::advice(&behind, "teapot leads list --wait");
+            let advice = progress::advice(
+                &behind,
+                &teapot_api::registry::CommandLine::fixed("teapot leads list --wait"),
+            );
             assert_eq!(advice.kind, RULES_BEHIND);
             let n = 6 - reached;
             assert!(
@@ -2107,7 +2110,10 @@ mod rules_wait {
         ] {
             let Caught::Behind(b) = caught else { panic!() };
             assert!(!progress::may_catch_up(&b));
-            let a = progress::advice(&b, "teapot leads list --wait");
+            let a = progress::advice(
+                &b,
+                &teapot_api::registry::CommandLine::fixed("teapot leads list --wait"),
+            );
             assert_eq!(a.kind, progress::RULES_NOT_RUNNING);
             assert_eq!(a.command.as_deref(), Some(command));
         }

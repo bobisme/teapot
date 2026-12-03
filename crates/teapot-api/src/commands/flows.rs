@@ -1,3 +1,7 @@
+// base blob: fab862bc9114a62b2461b9b7deb86faa241affa0
+// side epoch blob: a152a8c9e8f8a31519a11689e2a607ba217be275
+// side bn-3o32 blob: 8ad29e8c599820d87949f01437861ad3f32c7d35
+
 //! `flows list|show|tail|export` arguments and results.
 //!
 //! Owner: bn-30v.
@@ -26,7 +30,9 @@ use serde::{Deserialize, Serialize};
 pub use teapot_core::flow::ResponseRepresentation;
 use teapot_core::flow::{FlowHttpVersion, FlowProtocol};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example, PathForm, Streaming, ValueHint};
+use crate::registry::{
+    ArgHint, Command, CommandSpec, Example, PathForm, Redaction, Streaming, ValueHint,
+};
 
 /// Rows `flows list` returns when `--limit` is not given.
 pub const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -388,7 +394,7 @@ impl Command for FlowsList {
              changes later.",
         )
         .args(&[
-            ArgHint::positional("filter").value_name("FILTER").also_flag(),
+            ArgHint::positional("filter").value_name("FILTER").also_flag().redact(Redaction::Filter),
             ArgHint::flag("limit").short('n'),
             ArgHint::flag("after").value_name("CURSOR"),
         ])
@@ -511,7 +517,7 @@ pub struct BodyInfo {
     /// Why the body's bytes are not included, when they are not.
     pub omitted: Option<String>,
     /// The command that shows more of it, when there is more to see.
-    pub rest: Option<String>,
+    pub rest: Option<crate::registry::CommandLine>,
 }
 
 /// What relationship a displayed request has to bytes on an HTTP connection.
@@ -694,7 +700,7 @@ pub struct FlowDetail {
     /// token), the command that shows what capturing it as a session would
     /// store. By flow ID only; no value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub login: Option<String>,
+    pub login: Option<crate::registry::CommandLine>,
     /// JWTs found in the headers shown (`Authorization: Bearer`, `Cookie`,
     /// `Set-Cookie`, or a header that is one token), decoded for reading.
     /// Never verified: any party can write any claim. Only what
@@ -976,7 +982,12 @@ pub struct TailGap {
     /// Highest flow ID they were about, if any.
     pub last: Option<u64>,
     /// The command that lists them.
-    pub command: Option<String>,
+    pub command: Option<crate::registry::CommandLine>,
+    /// The filter in `command` was recorded (user information or a
+    /// secret value masked): it is not the call as typed, so `command` is
+    /// absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_redacted: bool,
 }
 
 /// How a `flows tail` ended.
@@ -1022,7 +1033,7 @@ impl Command for FlowsTail {
          and sent once. Needs a running engine.",
     )
     .args(&[
-        ArgHint::positional("filter").value_name("FILTER"),
+        ArgHint::positional("filter").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::flag("since").value_name("ID"),
     ])
     .columns(LIST_COLUMNS)
@@ -1182,7 +1193,7 @@ impl Command for FlowsExport {
          teapot, also when the engine writes it.",
     )
     .args(&[
-        ArgHint::positional("flows").flow().value_name("FLOW|FILTER"),
+        ArgHint::positional("flows").flow().value_name("FLOW|FILTER").redact(Redaction::Filter),
         ArgHint::flag("output")
             .short('o')
             .value_name("FILE")

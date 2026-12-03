@@ -144,7 +144,7 @@ pub struct CheckFinding {
     /// a command. Never a credential value.
     pub detail: String,
     /// A command that runs as printed and fixes it, when there is one.
-    pub fix: Option<String>,
+    pub fix: Option<crate::registry::CommandLine>,
 }
 
 /// A step that changes state on the target.

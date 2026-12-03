@@ -530,7 +530,7 @@ impl JobsView {
         if self.last_race == Some(job) {
             return;
         }
-        let Ok(race) = serde_json::from_value::<FlowRaced>(envelope.value.clone()) else {
+        let Ok(race) = teapot_api::registry::from_wire::<FlowRaced>(envelope.value.clone()) else {
             return;
         };
         self.last_race = Some(job);

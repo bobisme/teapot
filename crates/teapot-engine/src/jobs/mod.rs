@@ -165,7 +165,7 @@ use asupersync::runtime::TaskHandle;
 use asupersync::sync::{Notified, Notify};
 use serde::Serialize;
 use serde_json::{Value, json};
-use teapot_api::registry::{Advice, AdviceLevel, ErrorClass, Failure};
+use teapot_api::registry::{Advice, AdviceLevel, ArgClass, CommandLine, ErrorClass, Failure};
 use teapot_store::config::jobs::JobLimits;
 use teapot_store::jobs::{JobCharge, JobEnd, NewJob, PassRef};
 use teapot_store::send_refs::Accounting;
@@ -452,19 +452,23 @@ impl Failure for StartError {
         }
     }
 
-    fn fix(&self) -> Option<String> {
+    fn fix(&self) -> Option<CommandLine> {
         match self {
             Self::Refused(e) => e.fix(),
-            Self::NotRecorded(_) => Some("teapot proxy capture resume".to_owned()),
-            Self::RowLate(_) => Some("teapot doctor".to_owned()),
+            Self::NotRecorded(_) => Some(CommandLine::fixed("teapot proxy capture resume")),
+            Self::RowLate(_) => Some(CommandLine::fixed("teapot doctor")),
             Self::Region(_) => None,
             Self::Lane(e) => Some(e.fix()),
-            Self::ReferenceInUse(reference) => Some(format!("teapot jobs lookup {reference}")),
-            Self::InvalidReference(_) => {
-                Some("use 1 to 128 bytes of A-Z a-z 0-9 . _ : -".to_owned())
+            Self::ReferenceInUse(reference) => Some(CommandLine::with_classed(
+                "teapot jobs lookup {}",
+                &[(ArgClass::Filter, reference)],
+            )),
+            Self::InvalidReference(_) | Self::InvalidRun(_) => Some(CommandLine::fixed(
+                "use 1 to 128 bytes of A-Z a-z 0-9 . _ : -",
+            )),
+            Self::RunRequiresReference => {
+                Some(CommandLine::fixed("add --ref REF, or remove --run"))
             }
-            Self::InvalidRun(_) => Some("use 1 to 128 bytes of A-Z a-z 0-9 . _ : -".to_owned()),
-            Self::RunRequiresReference => Some("add --ref REF, or remove --run".to_owned()),
         }
     }
 }

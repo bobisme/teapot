@@ -134,11 +134,9 @@ pub const SURFACE: Surface = Surface {
         ("teapot projects verify", 0),
     ],
     printed_templates: &[
-        // The whole command line of a refusal's fix: the arguments as given
-        // plus `--methods all --yes` or `--baseline 0` (run in
-        // `a_post_base_needs_methods_all_and_yes...` and
-        // `a_budget_of_fifty_ends_the_run...`).
-        ("teapot fuzz start {}", "teapot/tests/cli/fuzz.rs"),
+        // bn-3o32: the refusal's `teapot fuzz start ...` fix is built by
+        // `call_command` from the recorded arguments, not a template
+        // (run in `a_post_base_needs_methods_all_and_yes...`).
         ("teapot fuzz status {}", "teapot/tests/cli/fuzz.rs"),
         ("teapot fuzz results {}", "teapot/tests/cli/fuzz.rs"),
         (
@@ -625,7 +623,7 @@ fn a_budget_of_fifty_ends_the_run_at_fifty_and_a_dry_run_sends_nothing() {
     assert_eq!(exit, 1, "{small:#}");
     assert_eq!(small["error"]["reason"], "budget-too-small");
     let fix = bare(&small["error"]["fix"]);
-    assert!(fix.ends_with("--baseline 0"), "{fix}");
+    assert!(fix.contains(" --baseline 0"), "{fix}");
     let words: Vec<&str> = fix.split(' ').skip(1).collect();
     let (exit, again) = w.json(&words);
     assert_eq!(exit, 0, "the fix runs as printed: {again:#}");
@@ -704,7 +702,9 @@ fn a_post_base_needs_methods_all_and_yes_and_nothing_is_sent_before() {
     let fix = bare(&refused["error"]["fix"]);
     assert_eq!(
         fix,
-        format!("teapot fuzz start {id} --at form:qty --payloads range:1-5 --methods all --yes"),
+        format!(
+            "teapot fuzz start {id} --at form:qty --baseline 0 --payloads range:1-5 --methods all --yes"
+        ),
         "the fix keeps the arguments"
     );
     // With --methods all and no --yes, off a terminal: still refused.

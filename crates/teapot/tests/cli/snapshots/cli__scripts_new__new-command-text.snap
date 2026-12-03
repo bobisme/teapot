@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/scripts_new.rs
 expression: text
 ---
-bytes        3480
+bytes        3603
 dry_run      false
 file         <tmp>/config/teapot/scripts/demo-command.lua
 kind         command

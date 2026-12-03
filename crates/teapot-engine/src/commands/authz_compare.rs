@@ -25,6 +25,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use teapot_api::registry::CommandLine;
 
 use asupersync::Cx;
 use asupersync::channel::oneshot;
@@ -231,9 +232,7 @@ fn will_send(args: &AuthzCompareArgs, p: &Planned) -> String {
 
 fn start_error(e: &StartError) -> CommandError {
     let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
-    if let Some(fix) = e.fix() {
-        error = error.with_fix(fix);
-    }
+    error = error.with_failure_fix(&e);
     error
 }
 
@@ -350,7 +349,7 @@ fn rows(
     seen: &Seen,
     run: &RunOutcome,
     records: Vec<ResultRow>,
-) -> (Vec<CompareRow>, Option<String>) {
+) -> (Vec<CompareRow>, Option<CommandLine>) {
     let mut out = Vec::new();
     let mut first_check = None;
     let mut records = records.into_iter();
@@ -367,7 +366,7 @@ fn rows(
                 record.candidate_flow,
             ) {
                 ("same" | "different" | "own-data", Some(r), Some(c)) => {
-                    Some(format!("teapot flows diff {r} {c}"))
+                    Some(CommandLine::with_ids("teapot flows diff {} {}", &[r, &c]))
                 }
                 _ => None,
             };
@@ -390,7 +389,7 @@ fn row(
     record: ResultRow,
     masked: bool,
     surprise: Option<teapot_core::authz::Surprise>,
-    diff: Option<String>,
+    diff: Option<CommandLine>,
 ) -> CompareRow {
     CompareRow {
         flow: record.flow.unwrap_or(target.flow.0),
@@ -544,7 +543,7 @@ fn finished(
             "an `identity_partial` cell's identity check was cut (a cap, a cut answer, or a session identity cut while it was derived): what it did not read may name another user, so review it; its class and reason still stand; declare the values that matter with `teapot sessions set NAME --identity VALUES`",
         ));
     }
-    Ok(reply.next(first_check.unwrap_or_else(|| "teapot jobs list".to_owned())))
+    Ok(reply.next(first_check.unwrap_or_else(|| CommandLine::fixed("teapot jobs list"))))
 }
 
 /// Review cr-uxh733 of bn-28z2: once per session with no declared

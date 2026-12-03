@@ -59,7 +59,7 @@ pub struct LatchedStop {
     /// Whether `teapot resume` can lift it once the pass is valid again.
     pub resumable: bool,
     /// The fixing step.
-    pub fix: String,
+    pub fix: crate::registry::CommandLine,
 }
 
 /// The result of `teapot stop`.

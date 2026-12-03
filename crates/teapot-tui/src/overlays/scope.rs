@@ -663,7 +663,7 @@ pub(crate) fn rows_of(value: &Value) -> Option<Vec<ScopeRow>> {
         Value::Object(map) => map.get("scope").cloned().unwrap_or(Value::Null),
         other => other.clone(),
     };
-    serde_json::from_value(value).ok()
+    teapot_api::registry::from_wire(value).ok()
 }
 
 /// A command this module started has finished (called from

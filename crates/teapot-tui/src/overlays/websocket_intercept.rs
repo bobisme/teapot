@@ -411,7 +411,7 @@ fn pretty_json(text: String) -> String {
 fn loaded(editor: &mut Editor, reply: &Envelope) {
     let parsed = match editor.target {
         Target::Body { .. } => {
-            serde_json::from_value::<WsMessageDetail>(reply.value.clone()).map(|detail| {
+            teapot_api::registry::from_wire::<WsMessageDetail>(reply.value.clone()).map(|detail| {
                 if detail.cut || detail.captured < detail.bytes {
                     editor
                         .banner
@@ -429,8 +429,8 @@ fn loaded(editor: &mut Editor, reply: &Envelope) {
                 (text, false)
             })
         }
-        Target::Paused(_) => {
-            serde_json::from_value::<PausedWsDetail>(reply.value.clone()).map(|detail| {
+        Target::Paused(_) => teapot_api::registry::from_wire::<PausedWsDetail>(reply.value.clone())
+            .map(|detail| {
                 if let Some(payload) = detail.payload {
                     (payload, true)
                 } else {
@@ -445,8 +445,7 @@ fn loaded(editor: &mut Editor, reply: &Envelope) {
                         false,
                     )
                 }
-            })
-        }
+            }),
         Target::Inject { .. } => return,
     };
     match parsed {

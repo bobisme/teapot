@@ -25,12 +25,12 @@
 //!   required nor positional; no name twice, none that is a global flag.
 //! - How an argument is recorded in the audit log (bn-f11l): `secret = true`
 //!   records a reference with the name and no value; `redact = "header" |
-//!   "body" | "set" | "url" | "cookie" | "kept"` records the value as that
+//!   "body" | "set" | "url" | "cookie" | "filter" | "kept"` records the value as that
 //!   class does for the built-in commands (`kept`: it is not a value, recorded
 //!   as given). A declaration wins over the name rule, except that a
 //!   credential-like name (`token`, `password`, `api_key`, ...) stays a secret
 //!   unless the script writes `secret = false`. `secret = true` together with
-//!   `redact` is a load error, as is a `redact` word outside the six, a
+//!   `redact` is a load error, as is a `redact` word outside the seven, a
 //!   `secret` that is not true or false, a `redact` on a non-string argument
 //!   and `secret = true` on a boolean. The classes of `rules add`, `run --`
 //!   and `scripts run --` are not offered to scripts.
@@ -97,7 +97,7 @@ pub const REFERENCE: ApiEntry = ApiEntry {
     name: "t.command",
     availability: Availability::Both,
     signature: "t.command(name, {summary = \"...\", args = {{name = \"id\", type = \"flow\", required = true, help = \"...\", positional = false}, {name = \"note\", type = \"string\", redact = \"body\"}}, mutates = true, level = 2}, function(args) ... return value end)",
-    summary: "Register a command at a script's top level: it is then `teapot <name words>` in the CLI, in the socket's `commands list` and in the palette, while an engine that loaded the script runs. Argument types: string, integer, number, boolean (a switch), flow (a flow ID). `mutates` (default true) and `level` (1 or 2, default 2: needs --yes off a terminal) are declared here. The handler runs as a job in the check state with the arguments table; its return value is the JSON result. A name that collides with a built-in fails the load. The audit log and the job table record a command's arguments by name and never hold a typed credential, so say how each string argument is recorded: `secret = true` records only that it was given, `redact = \"header\"` | \"body\" | \"set\" | \"url\" | \"cookie\" records its value as the built-in commands record that kind of value (a reference for a header, body, set or cookie value; a URL without user information and secret query values), and `redact = \"kept\"` says it is not a value (an id, a filter, a count) and records it as given. Both are optional. A declaration wins over the name rule (a name like `header`, `body`, `url` or `target` is recorded as that kind, and a credential-like name such as `token`, `password` or `api_key` as a secret) with one limit: a credential-like name stays a secret unless you write `secret = false`. `secret = true` with `redact`, an unknown redact word and a `redact` on an argument that is not a string fail the load; there are no other classes (the richer ones of `rules add` and `run --` are not offered to scripts). An argument with none of these is recorded as typed, so declare any string that can hold a credential under a name the rules do not know (`--key`, `--auth`).",
+    summary: "Register a command at a script's top level: it is then `teapot <name words>` in the CLI, in the socket's `commands list` and in the palette, while an engine that loaded the script runs. Argument types: string, integer, number, boolean (a switch), flow (a flow ID). `mutates` (default true) and `level` (1 or 2, default 2: needs --yes off a terminal) are declared here. The handler runs as a job in the check state with the arguments table; its return value is the JSON result. A name that collides with a built-in fails the load. The audit log and the job table record a command's arguments by name and never hold a typed credential, so say how each string argument is recorded: `secret = true` records only that it was given, `redact = \"header\"` | \"body\" | \"set\" | \"url\" | \"cookie\" | \"filter\" records its value as the built-in commands record that kind of value (a reference for a header, body, set or cookie value; a URL or a flow filter without user information and with secret values masked), and `redact = \"kept\"` says it is not a value (an id, a count) and records it as given. A filter is never `kept`: it can hold a URL or a credential term, so an argument named `filter`, `query`, `match` or `where` is recorded as a filter unless you declare another class. Both are optional. A declaration wins over the name rule (a name like `header`, `body`, `url` or `target` is recorded as that kind, and a credential-like name such as `token`, `password` or `api_key` as a secret) with one limit: a credential-like name stays a secret unless you write `secret = false`. `secret = true` with `redact`, an unknown redact word and a `redact` on an argument that is not a string fail the load; there are no other classes (the richer ones of `rules add` and `run --` are not offered to scripts). An argument with none of these is recorded as typed, so declare any string that can hold a credential under a name the rules do not know (`--key`, `--auth`).",
 };
 
 /// Names a script command may not use.
@@ -615,7 +615,7 @@ fn check_recording(
     Ok(())
 }
 
-/// The load error of a `redact` word outside the six.
+/// The load error of a `redact` word outside the seven.
 fn bad_redact(here: &str, name: &str, word: &str) -> String {
     let all = Redact::ALL.map(Redact::as_str);
     let hint = nearest(word, all.iter().copied())

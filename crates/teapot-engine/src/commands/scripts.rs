@@ -18,6 +18,7 @@ use std::future::{Future, ready};
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use teapot_api::commands::checks::state as check_state;
@@ -219,7 +220,10 @@ fn mark_untrusted(row: &mut ScriptRow, changed: bool, would_override: Option<Sou
         let _ = write!(note, "; it would override {by} once trusted");
     }
     row.note = Some(note);
-    row.fix = Some(format!("teapot scripts trust {}", row.name));
+    row.fix = Some(CommandLine::with_classed(
+        "teapot scripts trust {}",
+        &[(ArgClass::Filter, &row.name)],
+    ));
 }
 
 /// Puts a script's health in its row: the counters, the last failure and,
@@ -263,7 +267,7 @@ fn with_health(row: &mut ScriptRow, health: &ScriptHealth, lua_off: bool) {
     } else {
         health::FIX_RELOAD
     };
-    row.fix = Some(fix.to_owned());
+    row.fix = Some(CommandLine::fixed(fix));
     let reason = health.reason.as_deref().unwrap_or("disabled");
     row.note = Some(if lua_off {
         format!("{reason}. Fix the script, then restart the engine (`{fix}`)")
@@ -520,22 +524,28 @@ fn list_engine(ctx: &EngineCtx) -> Reply<Vec<ScriptRow>> {
 /// first, then a disabled script (a reload enables it), an error (check
 /// finds it), an untrusted one (the dry run says what trusting approves),
 /// and when all run, the commands they define; nothing when there are none.
-fn next_step(rows: &[ScriptRow], lua_off: bool) -> Option<String> {
+fn next_step(rows: &[ScriptRow], lua_off: bool) -> Option<CommandLine> {
     if lua_off {
-        return Some("teapot proxy stop".to_owned());
+        return Some(CommandLine::fixed("teapot proxy stop"));
     }
     let first = |wanted: &str| rows.iter().find(|r| r.state == wanted);
     if first(state::DISABLED).is_some() {
-        Some("teapot scripts reload".to_owned())
+        Some(CommandLine::fixed("teapot scripts reload"))
     } else if let Some(r) = first(state::ERROR) {
-        Some(format!("teapot scripts check {}", r.name))
+        Some(CommandLine::with_classed(
+            "teapot scripts check {}",
+            &[(ArgClass::Filter, &r.name)],
+        ))
     } else if let Some(r) = first(state::UNTRUSTED) {
-        Some(format!("teapot scripts trust {} --dry-run", r.name))
+        Some(CommandLine::with_classed(
+            "teapot scripts trust {} --dry-run",
+            &[(ArgClass::Filter, &r.name)],
+        ))
     } else if rows
         .iter()
         .any(|r| r.state == state::RUNNING && !r.commands.is_empty())
     {
-        Some("teapot commands list".to_owned())
+        Some(CommandLine::fixed("teapot commands list"))
     } else {
         None
     }
@@ -630,9 +640,7 @@ fn busy_disabling(names: &[String]) -> CommandError {
                 .to_string()
         })
         .collect();
-    let first = names
-        .first()
-        .map_or_else(String::new, |n| super::flows::shell_word(n));
+    let first = names.first().cloned().unwrap_or_default();
     CommandError::system(
         "reload-busy",
         format!(
@@ -641,7 +649,7 @@ fn busy_disabling(names: &[String]) -> CommandError {
         ),
     )
     .with_fix("teapot scripts reload")
-    .with_advice(Advice::next(format!("teapot scripts trust {first} --dry-run")))
+    .with_advice(Advice::next(CommandLine::with_classed("teapot scripts trust {} --dry-run", &[(ArgClass::Filter, &first)])))
 }
 
 impl Handler<EngineCtx> for ScriptsReload {
@@ -860,7 +868,10 @@ fn trusted_project_text(
                 untrusted_message(stem, verdict == Verdict::Changed)
             ),
         )
-        .with_fix(format!("teapot scripts trust {stem}")));
+        .with_fix(CommandLine::with_classed(
+            "teapot scripts trust {}",
+            &[(ArgClass::Filter, &stem)],
+        )));
     }
     let why = found
         .problems

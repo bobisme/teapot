@@ -157,6 +157,7 @@ use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use asupersync::io::AsyncRead;
@@ -317,7 +318,7 @@ pub struct Finding {
     /// What happened.
     pub message: String,
     /// The command that makes it permanent or does it.
-    pub fix: String,
+    pub fix: CommandLine,
     /// What to do if `fix` does not help: the `ignore-hosts` command after
     /// `teapot ca install` for a client that does not trust the CA yet.
     pub then: Option<String>,
@@ -662,7 +663,7 @@ impl Passthrough {
     /// The command that adds `host` to `ignore-hosts`, keeping the entries
     /// the engine started with.
     #[must_use]
-    pub fn ignore_command(&self, host: &WireHost) -> String {
+    pub fn ignore_command(&self, host: &WireHost) -> CommandLine {
         let mut entries: Vec<String> = self.entries.clone();
         if let Some(entry) = entry_for(host)
             && !entries.contains(&entry)
@@ -676,7 +677,10 @@ impl Passthrough {
             .map(|e| format!("\"{e}\""))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("teapot config set ignore-hosts '[{list}]'")
+        CommandLine::with_classed(
+            "teapot config set ignore-hosts {}",
+            &[(ArgClass::Filter, &format!("[{list}]"))],
+        )
     }
 
     /// After a failed client handshake for a `CONNECT` to `host` (`counts`:
@@ -844,7 +848,7 @@ struct Judged {
     code: &'static str,
     tag: &'static str,
     message: String,
-    fix: String,
+    fix: CommandLine,
     then: Option<String>,
 }
 
@@ -857,7 +861,7 @@ fn judge(
     auto: bool,
     in_a_row: u32,
     shown: &str,
-    ignore: String,
+    ignore: CommandLine,
 ) -> Judged {
     // Plan 4: an in-scope host, or one on a name-restricted destination,
     // is suggested, never switched.
@@ -873,8 +877,8 @@ fn judge(
                  the client pins the server's certificate, pass {shown} through: `{ignore}` \
                  (read at the next engine start)"
             ),
-            INSTALL_CA.to_owned(),
-            Some(ignore),
+            CommandLine::fixed(INSTALL_CA),
+            Some(ignore.as_str().to_owned()),
         )
     } else if hold.in_scope {
         (

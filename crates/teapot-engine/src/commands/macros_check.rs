@@ -41,6 +41,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::macros_check::{
     BODY_BUDGET, CheckFinding, MAX_FLOWS, MacroChecked, MacrosCheck, MacrosCheckArgs,
@@ -323,7 +324,7 @@ fn check_methods(mac: &Macro, flows: &[(FlowId, Read)]) -> Result<(), CommandErr
                     esc(&method)
                 ),
             )
-            .with_fix(format!("teapot macros show {}", esc(&mac.name))));
+            .with_fix(CommandLine::with_classed("teapot macros show {}", &[(ArgClass::Filter, &esc(&mac.name))])));
         }
     }
     Ok(())
@@ -421,8 +422,13 @@ pub(crate) fn unexplained_advice(
         }
     }
     let record = session.map_or_else(
-        || format!("teapot macros record {name}"),
-        |s| format!("teapot macros record {name} --session {s}"),
+        || CommandLine::with_classed("teapot macros record {}", &[(ArgClass::Filter, &name)]),
+        |s| {
+            CommandLine::with_classed(
+                "teapot macros record {} --session {}",
+                &[(ArgClass::Filter, &name), (ArgClass::Filter, &s)],
+            )
+        },
     );
     // The word a response body carries: a JSON path's last member; a value
     // of the body or the query first (a page's form field), then a header.
@@ -453,7 +459,10 @@ pub(crate) fn unexplained_advice(
     );
     Some(match searchable {
         Some(word) => {
-            let find = format!("teapot flows list res.body:{word}");
+            let find = CommandLine::with_classed(
+                "teapot flows list res.body:{}",
+                &[(ArgClass::Filter, &word)],
+            );
             Advice::new(
                 AdviceLevel::Info,
                 "unexplained-values",
@@ -750,11 +759,13 @@ fn check_references(
             );
             f.location = Some(esc(&site.field));
             f.name = Some(esc(&session_name));
-            f.fix = Some(format!(
-                // bn-slr6: a command only, so it runs as printed.
+            // bn-slr6: a command only, so it runs as printed.
+            f.fix = Some(CommandLine::with_classed(
                 "teapot sessions set {} --add-origin {}",
-                found.name.as_str(),
-                esc(&origin)
+                &[
+                    (ArgClass::Filter, &found.name.as_str()),
+                    (ArgClass::Url, &esc(&origin)),
+                ],
             ));
             out.push(f);
         }
@@ -774,7 +785,7 @@ fn check_recording(
     mac: &Macro,
     ids: &[FlowId],
     second: Option<&[FlowId]>,
-    fix: &str,
+    fix: &CommandLine,
     findings: &mut Vec<CheckFinding>,
     budget_total: usize,
 ) -> Result<bool, CommandError> {
@@ -1048,7 +1059,7 @@ fn is_constant(e: &Explained, second: &Second) -> bool {
 
 /// The finding for a value the file writes literally that a response of
 /// step `explained.source_step + 1` issued.
-fn stale_finding(e: &Explained, compared: bool, fix: &str) -> CheckFinding {
+fn stale_finding(e: &Explained, compared: bool, fix: &CommandLine) -> CheckFinding {
     let size = format!("<{} bytes>", e.len);
     let name = esc(&e.name);
     let kind = e.from.name();
@@ -1067,7 +1078,7 @@ fn stale_finding(e: &Explained, compared: bool, fix: &str) -> CheckFinding {
             e.step + 1,
             e.location.as_str(),
         ),
-        fix: Some(fix.to_owned()),
+        fix: Some(fix.clone()),
     };
     if !compared {
         to_do(
@@ -1114,7 +1125,10 @@ async fn check(
                 esc(name)
             ),
         )
-        .with_fix(format!("teapot macros show {}", esc(name))));
+        .with_fix(CommandLine::with_classed(
+            "teapot macros show {}",
+            &[(ArgClass::Filter, &esc(name))],
+        )));
     }
     if !ids.is_empty() && ids.len() != mac.steps.len() {
         return Err(CommandError::usage(
@@ -1126,14 +1140,14 @@ async fn check(
                 ids.len()
             ),
         )
-        .with_fix(format!("teapot macros show {}", esc(name))));
+        .with_fix(CommandLine::with_classed("teapot macros show {}", &[(ArgClass::Filter, &esc(name))])));
     }
     if args.no_responses && !ids.is_empty() {
         return Err(CommandError::usage(
             reasons::FLOWS_MISMATCH,
             "--no-responses and --flows contradict each other: name flows to check responses, or none to skip them".to_owned(),
         )
-        .with_fix(format!("teapot macros check {}", esc(name))));
+        .with_fix(CommandLine::with_classed("teapot macros check {}", &[(ArgClass::Filter, &esc(name))])));
     }
     let mut findings: Vec<CheckFinding> = Vec::new();
     let responses_checked = !ids.is_empty();
@@ -1144,9 +1158,12 @@ async fn check(
         .map(|i| i.0.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let mut fix = format!("teapot macros create {} --from {from} --dry-run", esc(name));
+    let mut fix = CommandLine::with_classed(
+        "teapot macros create {} --from {} --dry-run",
+        &[(ArgClass::Filter, &esc(name)), (ArgClass::Kept, &from)],
+    );
     if let Some(s) = &args.session {
-        let _ = write!(fix, " --session {s}");
+        fix = fix.with_tail_classed("--session {}", &[(ArgClass::Filter, s)]);
     }
     let mut complete = if responses_checked {
         let second = (!again.is_empty()).then_some(again.as_slice());
@@ -1264,16 +1281,20 @@ async fn check(
     }
     // bn-36pg: with a stale literal, the next step is the one that shows the
     // rules; else the macro.
+    let stale = checked
+        .findings
+        .iter()
+        .any(|f| f.kind == kinds::STALE_LITERAL);
     Ok(reply.next(
-        if checked
-            .findings
-            .iter()
-            .any(|f| f.kind == kinds::STALE_LITERAL)
-        {
-            fix
-        } else {
-            format!("teapot macros show {}", esc(name))
-        },
+        stale
+            .then(|| CommandLine::stored(&fix))
+            .flatten()
+            .unwrap_or_else(|| {
+                CommandLine::with_classed(
+                    "teapot macros show {}",
+                    &[(ArgClass::Filter, &esc(name))],
+                )
+            }),
     ))
 }
 

@@ -47,7 +47,10 @@ fn out_of_scope(host: &str) -> CommandError {
         "out-of-scope",
         format!("{host} is out of scope, so the request was not sent."),
     )
-    .with_fix(format!("teapot scope add {host}"))
+    .with_fix(teapot_api::registry::CommandLine::with_classed(
+        "teapot scope add {}",
+        &[(teapot_api::registry::ArgClass::Filter, &host)],
+    ))
 }
 
 /// The commands sent, without the reads the table and its message pane make.

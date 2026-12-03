@@ -39,6 +39,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use teapot_api::commands::flows_replay::{
@@ -61,7 +62,7 @@ use teapot_store::query::{BodyRead, FlowReader, MAX_BODY_READ};
 use teapot_store::record::MessageKind;
 use teapot_store::selector::{Selector, SelectorError};
 
-use super::flows::{Written, open_reader, query_error, selector_error, shell_word, written};
+use super::flows::{Written, open_reader, query_error, selector_error, written};
 use super::flows_diff::StoreBodies;
 use super::session_flag::{Chosen, choose, csrf_used, withheld_advice, withheld_headers};
 use crate::allocator::{Draw, ReservedUnits, UnitSource};
@@ -95,9 +96,9 @@ fn check_args(args: &FlowsReplayArgs) -> Result<(), CommandError> {
             reason::INVALID_ARGUMENTS,
             format!("--times must be 1 to {MAX_TIMES}"),
         )
-        .with_fix(format!(
+        .with_fix(CommandLine::with_classed(
             "teapot flows replay {} --times 3",
-            shell_word(args.flow.as_deref().unwrap_or_default())
+            &[(ArgClass::Filter, &args.flow.as_deref().unwrap_or_default())],
         )));
     }
     if args.follow > MAX_FOLLOW {
@@ -216,7 +217,7 @@ pub(crate) fn stored_body(
                     got.stored_len
                 ),
             )
-            .with_fix(format!("teapot flows replay {id} --body @/absolute/path")))
+            .with_fix(CommandLine::with_ids("teapot flows replay {} --body @/absolute/path", &[&id])))
         }
         Some(got) => Ok(Some(got.bytes)),
     }
@@ -293,7 +294,7 @@ fn raw_stored(reader: &FlowReader, id: FlowId, flow: &Flow) -> Result<Built, Com
                 "flow {id} keeps no exact bytes to send: {e}; an imported flow has none (a HAR carries no head bytes)"
             ),
         )
-        .with_fix(format!("teapot flows replay {id}"))
+        .with_fix(CommandLine::with_ids("teapot flows replay {}", &[&id]))
     })?;
     Ok(Built {
         message: Message::Raw(bytes),
@@ -352,7 +353,7 @@ pub(crate) fn check_as_sent_clearance(id: FlowId, flow: &Flow) -> Result<(), Com
             "flow {id} is clearance-bound, so its stored bytes cannot be replayed without bypassing current expiry, revocation and egress checks"
         ),
     )
-    .with_fix(format!("teapot flows replay {id}")))
+    .with_fix(CommandLine::with_ids("teapot flows replay {}", &[&id])))
 }
 
 /// The stored request with the edits applied.
@@ -447,8 +448,9 @@ pub(crate) fn build(
 ) -> Result<Built, CommandError> {
     if let Some(path) = &args.raw_file {
         let bytes = read_file(path).map_err(|m| {
-            CommandError::usage("input-unreadable", m).with_fix(format!(
-                "teapot flows replay {id} --raw-file /absolute/path"
+            CommandError::usage("input-unreadable", m).with_fix(CommandLine::with_ids(
+                "teapot flows replay {} --raw-file /absolute/path",
+                &[&id],
             ))
         })?;
         let stored = flow.request.line.as_ref().map(|l| l.target.as_bytes());
@@ -572,7 +574,7 @@ fn unfinished(batch: &Batch, flows: &[ReplayedFlow]) -> Option<CommandError> {
         if !matches!(hop.outcome, Outcome::Stopped { .. }) {
             error = error.with_advice(super::flows::outcome_unknown_advice(shown.0));
         }
-        let show = format!("teapot flows show {shown}");
+        let show = CommandLine::with_ids("teapot flows show {}", &[&shown]);
         error = error.with_fix(show.clone()).with_advice(Advice::next(show));
     }
     Some(error)
@@ -621,7 +623,10 @@ fn stopped_between(ended_by: Option<&SendError>, flows: &[ReplayedFlow]) -> Opti
                 "flows-recorded",
                 format!("recorded as flow {}", ids.join(", ")),
             ))
-            .with_fix(format!("teapot flows show {last}"));
+            .with_fix(CommandLine::with_classed(
+                "teapot flows show {}",
+                &[(ArgClass::Filter, &last)],
+            ));
     }
     Some(error)
 }
@@ -744,7 +749,7 @@ fn plan(
         WouldRefuse {
             reason: e.reason().to_owned(),
             message: e.message().to_owned(),
-            fix: e.fix().map(str::to_owned),
+            fix: e.fix_line(),
         }
     });
     let mut shown: Vec<u8> = bytes.iter().copied().take(SHOWN_REQUEST).collect();
@@ -867,39 +872,18 @@ fn dry_run(
     if args.request.is_some() {
         return Ok(reply);
     }
-    let mut again = format!(
-        "teapot flows replay {}",
-        shell_word(args.flow.as_deref().unwrap_or_default())
-    );
-    for set in &args.set {
-        let _ = write!(again, " --set {}", shell_word(set));
-    }
-    for header in &args.header {
-        let _ = write!(again, " --header {}", shell_word(header));
-    }
-    if args.as_sent {
-        again.push_str(" --as-sent");
-    }
-    if let Some(path) = &args.raw_file {
-        let _ = write!(again, " --raw-file {}", shell_word(path));
-    }
-    if args.http1 {
-        again.push_str(" --http1");
-    }
-    if args.http2 {
-        again.push_str(" --http2");
-    }
-    if args.times > 1 {
-        let _ = write!(again, " --times {}", args.times);
-    }
-    if let Some(session) = &args.session {
-        let _ = write!(again, " --session {}", shell_word(session));
-    }
-    // The opt-out is part of the command: the next run must not fetch.
-    if args.no_refresh {
-        again.push_str(" --no-refresh");
-    }
-    Ok(reply.next(again))
+    // bn-3o32: the call again, built from the arguments as the audit log
+    // records them (a `--set` or `--header` value is a credential: the line
+    // is then marked, not runnable as typed).
+    let again = teapot_api::registry::call_command::<FlowsReplay>(&FlowsReplayArgs {
+        dry_run: false,
+        request: None,
+        ..args.clone()
+    });
+    Ok(match again {
+        Some(line) => reply.next(line),
+        None => reply,
+    })
 }
 
 /// The advice of a send: edit notes, an early end, an unknown outcome, a
@@ -920,7 +904,7 @@ fn send_advice(
             "ended-by-refusal",
             format!("not every request was sent: {}", e.message()),
         );
-        if let Some(fix) = e.fix() {
+        if let Some(fix) = e.fix_line() {
             advice = advice.with_command(fix);
         }
         reply = reply.advise(advice);
@@ -934,7 +918,10 @@ fn send_advice(
                     "the new flow could not be read back yet, so there is no diff summary",
                 ));
             }
-            reply.next(format!("teapot flows diff {parent} {new}"))
+            reply.next(CommandLine::with_ids(
+                "teapot flows diff {} {}",
+                &[&parent, &new],
+            ))
         }
         None => reply.next("teapot proxy status"),
     }
@@ -1072,10 +1059,7 @@ async fn replay(
                 .await
                 .map_err(|e| {
                     let error = CommandError::new(e.class(), e.reason(), e.to_string());
-                    match e.fix() {
-                        Some(fix) => error.with_fix(fix),
-                        None => error,
-                    }
+                    error.with_failure_fix(&e)
                 })?;
             Some(ReservedUnits::new(held).then_shared())
         }
@@ -1208,7 +1192,7 @@ fn default_replaces_cookie(
                     "the flow's own Cookie header is replaced: this was sent as session {name} (the project default); `--session none` sends the flow as recorded, `--session anon` sends it with no credentials"
                 ),
             )
-            .with_command(format!("teapot flows replay {parent} --session none")),
+            .with_command(CommandLine::with_ids("teapot flows replay {} --session none", &[&parent])),
         ),
         _ => reply,
     }

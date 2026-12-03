@@ -130,7 +130,7 @@ fn source(
                 row.id
             ),
         )
-        .with_fix(format!("teapot findings show {}", row.id))),
+        .with_fix(teapot_api::registry::CommandLine::with_ids("teapot findings show {}", &[&row.id]))),
     }
 }
 
@@ -167,7 +167,10 @@ fn load(ctx: &impl ProjectCtx, args: &FindingsReproArgs) -> Result<Loaded, Comma
                     source.flow, source.kind, row.id
                 ),
             )
-            .with_fix(format!("teapot findings show {}", row.id))
+            .with_fix(teapot_api::registry::CommandLine::with_ids(
+                "teapot findings show {}",
+                &[&row.id],
+            ))
         })?;
     let bodies = export::load_bodies(&reader, &flow).map_err(query_error)?;
     Ok(Loaded {
@@ -334,8 +337,12 @@ fn lines(l: &Loaded, session: &str) -> Result<Lines, CommandError> {
         bodies: &l.bodies,
     };
     let rendered = export::render(Format::Curl, &[item], &options).map_err(|e| {
-        CommandError::system("export-failed", e.to_string())
-            .with_fix(format!("teapot flows show {}", l.source.flow))
+        CommandError::system("export-failed", e.to_string()).with_fix(
+            teapot_api::registry::CommandLine::with_classed(
+                "teapot flows show {}",
+                &[(teapot_api::registry::ArgClass::Filter, &l.source.flow)],
+            ),
+        )
     })?;
     let prepared = prepare(&item, &options);
     let mut notes: Vec<String> = rendered.notes;
@@ -347,7 +354,10 @@ fn lines(l: &Loaded, session: &str) -> Result<Lines, CommandError> {
                 l.source.flow
             ),
         )
-        .with_fix(format!("teapot flows show {}", l.source.flow))
+        .with_fix(teapot_api::registry::CommandLine::with_classed(
+            "teapot flows show {}",
+            &[(teapot_api::registry::ArgClass::Filter, &l.source.flow)],
+        ))
     })?;
     notes.extend(more);
     let method = prepared
@@ -495,7 +505,7 @@ fn printed(
                     "This artifact shows one request. See the finding for the recorded race evidence."
                 },
             )
-            .with_command(format!("teapot findings show {}", l.row.id)),
+            .with_command(teapot_api::registry::CommandLine::with_classed("teapot findings show {}", &[(teapot_api::registry::ArgClass::Filter, &l.row.id)])),
         );
     } else if l.source.kind == "evidence" {
         reply = reply.advise(Advice::new(
@@ -526,7 +536,7 @@ fn unmet_advice(row: &FindingRow, judged: usize) -> Advice {
             row.id
         ),
     )
-    .with_command(format!("teapot findings show {}", row.id))
+    .with_command(teapot_api::registry::CommandLine::with_ids("teapot findings show {}", &[&row.id]))
 }
 
 // ---- --verify -----------------------------------------------------------------
@@ -562,7 +572,10 @@ fn judge(ctx: &EngineCtx, l: &Loaded) -> Result<Judge, CommandError> {
                         l.row.id
                     ),
                 )
-                .with_fix(format!("teapot findings show {}", l.row.id))
+                .with_fix(teapot_api::registry::CommandLine::with_classed(
+                    "teapot findings show {}",
+                    &[(teapot_api::registry::ArgClass::Filter, &l.row.id)],
+                ))
             });
     }
     let no_reference = |why: &str| {
@@ -573,7 +586,7 @@ fn judge(ctx: &EngineCtx, l: &Loaded) -> Result<Judge, CommandError> {
                 l.row.id, l.source.flow
             ),
         )
-        .with_fix(format!("teapot flows show {}", l.source.flow))
+        .with_fix(teapot_api::registry::CommandLine::with_classed("teapot flows show {}", &[(teapot_api::registry::ArgClass::Filter, &l.source.flow)]))
     };
     let response = l
         .flow
@@ -933,7 +946,13 @@ fn verified_reply(
             ),
         );
         if let Some(new) = done.flow {
-            look = look.with_command(format!("teapot flows diff {} {new}", reply.value.flow));
+            look = look.with_command(teapot_api::registry::CommandLine::with_classed(
+                "teapot flows diff {} {}",
+                &[
+                    (teapot_api::registry::ArgClass::Filter, &reply.value.flow),
+                    (teapot_api::registry::ArgClass::Filter, &new),
+                ],
+            ));
         }
         reply = reply.advise(look);
         reply = reply.advise(
@@ -942,8 +961,9 @@ fn verified_reply(
                 "fix",
                 format!("mark finding {id} fixed by hand, with your reason"),
             )
-            .with_command(format!(
-                "teapot findings fix {id} --reason 'judged fixed after reading the diff'"
+            .with_command(teapot_api::registry::CommandLine::with_ids(
+                "teapot findings fix {} --reason 'judged fixed after reading the diff'",
+                &[&id],
             )),
         );
     }
@@ -961,9 +981,15 @@ async fn repro(
     if args.verify {
         let done = verify(ctx, &args, &loaded).await?;
         reply = verified_reply(reply, done);
-        return Ok(reply.next(format!("teapot findings show {id}")));
+        return Ok(reply.next(teapot_api::registry::CommandLine::with_ids(
+            "teapot findings show {}",
+            &[&id],
+        )));
     }
-    Ok(reply.next(format!("teapot findings repro {id} --verify")))
+    Ok(reply.next(teapot_api::registry::CommandLine::with_ids(
+        "teapot findings repro {} --verify",
+        &[&id],
+    )))
 }
 
 fn offline_repro(
@@ -979,7 +1005,12 @@ fn offline_repro(
     }
     let loaded = load(ctx, args)?;
     let id = loaded.row.id;
-    Ok(printed(ctx, args, &loaded)?.next(format!("teapot findings repro {id} --verify")))
+    Ok(
+        printed(ctx, args, &loaded)?.next(teapot_api::registry::CommandLine::with_ids(
+            "teapot findings repro {} --verify",
+            &[&id],
+        )),
+    )
 }
 
 fn will_do(ctx: &impl ProjectCtx, args: &FindingsReproArgs) -> Option<String> {

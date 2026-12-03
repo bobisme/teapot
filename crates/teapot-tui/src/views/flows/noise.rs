@@ -379,7 +379,8 @@ fn start_count(app: &App) -> Cmd<Msg> {
                     .map_err(|e| e.message().to_owned())
             })
             .and_then(|envelope| {
-                serde_json::from_value::<FlowCount>(envelope.value).map_err(|e| e.to_string())
+                teapot_api::registry::from_wire::<FlowCount>(envelope.value)
+                    .map_err(|e| e.to_string())
             });
         lock(&inbox).push(Counted {
             user: user.clone(),

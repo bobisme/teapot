@@ -750,10 +750,10 @@ fn overrides_keep_the_call(w: &World) {
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    // The flags come in the order of the arguments (`--max-requests 40
-    // --session alice --wait`), then --mode.
+    // The line is the call itself with --mode set, in the registry's word
+    // order (`--max-requests 40 --mode M --session alice --wait`).
     for mode in ["http", "browser"] {
-        let want = format!("/ --max-requests 40 --session alice --wait --mode {mode}");
+        let want = format!("/ --max-requests 40 --mode {mode} --session alice --wait");
         assert!(
             // bn-2u26: then the project the call named.
             overrides
@@ -1103,7 +1103,6 @@ const M4_SOURCES: &[&str] = &[
 const PRINTED_AS_IS: &[(&str, i32)] = &[
     ("teapot authz compare --help", 0),
     ("teapot authz compare --sessions anon --dry-run", 0),
-    ("teapot authz matrix", 0),
     ("teapot authz matrix --help", 0),
     ("teapot commands list", 0),
     ("teapot config get browser.args", 0),
@@ -1124,8 +1123,8 @@ const PRINTED_AS_IS: &[(&str, i32)] = &[
     ("teapot macros create --help", 0),
     ("teapot macros list", 0),
     ("teapot macros record --help", 0),
+    ("teapot jobs list --help", 0),
     ("teapot macros stop --discard", 0),
-    ("teapot params list", 0),
     ("teapot params list --help", 0),
     ("teapot params list --limit 50", 0),
     ("teapot projects verify", 0),
@@ -1154,7 +1153,7 @@ const PRINTED_TEMPLATES: &[(&str, &str)] = &[
     ("teapot proxy capture resume", "teapot/tests/cli/proxy.rs"),
     ("teapot crawl status {}", "teapot/tests/cli/m4_surface.rs"),
     // bn-2u5h: the mode-guess overrides are the call's own line (the
-    // registry's `call_line`) with --mode set; this is its fallback.
+    // registry's `call_command`) with --mode set; this is its fallback.
     ("teapot crawl start", "teapot/tests/cli/m4_surface.rs"),
     (
         "teapot flows diff {} {}",
@@ -1176,7 +1175,6 @@ const PRINTED_TEMPLATES: &[(&str, &str)] = &[
         "teapot/tests/cli/session_flag.rs",
     ),
     ("teapot flows show {}", "teapot/tests/cli/flows.rs"),
-    ("teapot jobs list --before {}", "teapot/tests/cli/jobs.rs"),
     (
         "teapot jobs list --limit {}",
         "teapot/tests/cli/m4_surface.rs",
@@ -1275,12 +1273,8 @@ const PRINTED_TEMPLATES: &[(&str, &str)] = &[
     ("teapot sessions show {}", "teapot/tests/cli/m4_surface.rs"),
     ("teapot sitemap show {}", "teapot/tests/cli/sitemap.rs"),
     (
-        "teapot sitemap show {} --path / --all{}",
-        "teapot/tests/cli/crawl.rs",
-    ),
-    (
-        "teapot sitemap show {} --path {} --all{}",
-        "teapot/tests/cli/sitemap.rs",
+        "teapot macros stop --session {}",
+        "teapot/tests/cli/m4_surface.rs",
     ),
 ];
 
@@ -1803,4 +1797,77 @@ fn help_examples_of_the_m4_engine_commands_run_against_the_testbed() {
             w.macro_file("checkout", crate::macros_run::CHECKOUT);
         }
     }
+}
+
+/// bn-3o32: lines the registry builds from a call (`call_command`) have no
+/// `"teapot ..."` literal for the tables above to find. These run each one
+/// as printed against a real engine and expect it to succeed: the authz
+/// matrix and params list (their next-page lines), the jobs page, the
+/// sitemap fold, and `flows race --once --yes` from a dry run.
+#[test]
+fn the_lines_built_from_a_call_run_as_printed() {
+    use crate::macros_run::World;
+    use teapot_api::commands::authz_matrix::{AuthzMatrixArgs, AuthzMatrixCommand};
+    use teapot_api::commands::jobs::{JobsList, JobsListArgs};
+    use teapot_api::commands::params::{ParamsList, ParamsListArgs};
+    use teapot_api::commands::sitemap::{SitemapShow, SitemapShowArgs};
+    use teapot_api::registry::call_command;
+
+    let world = World::new(&[]);
+    let tb = world.tb_origin();
+    let (exit, sent) = world.json(&[
+        "requests",
+        "send",
+        "GET",
+        &format!("{tb}/app/vuln/xss/html?page=1"),
+        "--session",
+        "none",
+    ]);
+    assert!(matches!(exit, 0 | 2), "{sent:#}");
+    let flow = world.json(&["flows", "list", "--limit", "1"]).1["flows"][0]["id"]
+        .as_u64()
+        .expect("a flow");
+    let built = [
+        call_command::<AuthzMatrixCommand>(&AuthzMatrixArgs::default()),
+        call_command::<ParamsList>(&ParamsListArgs {
+            limit: 50,
+            ..ParamsListArgs::default()
+        }),
+        call_command::<JobsList>(&JobsListArgs {
+            before: Some(1_000_000),
+            ..JobsListArgs::default()
+        }),
+        call_command::<SitemapShow>(&SitemapShowArgs {
+            host: Some(
+                tb.trim_start_matches("http://")
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            path: Some("/".to_owned()),
+            all: true,
+            ..SitemapShowArgs::default()
+        }),
+    ];
+    for line in built {
+        let line = line.expect("a line");
+        let words = split_command_line(line.as_str());
+        let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+        let (exit, value) = world.json(&args);
+        assert_eq!(exit, 0, "{line}: {value:#}");
+    }
+    // The race: the `Next` line of a race that several requests won runs as
+    // printed.
+    let (exit, dry) = world.json(&["flows", "race", &flow.to_string(), "--times", "3", "--yes"]);
+    assert!(matches!(exit, 0 | 2), "{dry:#}");
+    let next = nexts(&dry)
+        .into_iter()
+        .find(|n| n.contains("--once"))
+        .unwrap_or_else(|| panic!("a race line: {dry:#}"));
+    let bare = next.split(" --project ").next().unwrap_or(&next).to_owned();
+    let words = split_command_line(&bare);
+    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    let (exit, raced) = world.json(&args);
+    assert!(matches!(exit, 0 | 2), "{next}: {raced:#}");
 }

@@ -269,22 +269,43 @@ fn scan_lines(r: &ScanReport, lines: &mut Vec<DLine>) {
         ),
         findings_role,
     ));
-    if r.methods.points > 0 {
-        lines.push(DLine::new(
-            format!(
-                "{} skipped for their method (not GET or HEAD)",
-                plural(r.methods.points, "point", "points")
-            ),
-            Role::Warning,
-        ));
-        if let Some(command) = &r.methods.command {
-            lines.push(DLine::new(
-                format!("  to include them: {}", words(command, 160)),
-                Role::Muted,
-            ));
-        }
-    }
+    scan_method_lines(r, lines);
     scan_endpoint_lines(r, lines);
+}
+
+/// The points skipped for their method and the command that includes them
+/// (never a redacted one: bn-3o32).
+fn scan_method_lines(r: &ScanReport, lines: &mut Vec<DLine>) {
+    if r.methods.points == 0 {
+        return;
+    }
+    lines.push(DLine::new(
+        format!(
+            "{} skipped for their method (not GET or HEAD)",
+            plural(r.methods.points, "point", "points")
+        ),
+        Role::Warning,
+    ));
+    if let Some(command) = &r.methods.command {
+        lines.push(DLine::new(
+            format!("  to include them: {}", words(command.as_str(), 160)),
+            Role::Muted,
+        ));
+    } else if r.methods.command_redacted {
+        lines.push(no_command_line());
+    }
+}
+
+/// bn-3o32: the line that stands where a rerun command was left out because
+/// it holds a credential.
+fn no_command_line() -> DLine {
+    DLine::new(
+        format!(
+            "  no command is shown:{}",
+            teapot_api::registry::REDACTED_COMMAND_NOTE
+        ),
+        Role::Muted,
+    )
 }
 
 fn scan_check_error_lines(r: &ScanReport, lines: &mut Vec<DLine>) {
@@ -430,10 +451,12 @@ fn crawl_lines(r: &CrawlReport, lines: &mut Vec<DLine>) {
             Role::Warning,
         ));
     }
-    lines.push(DLine::new(
-        format!("what it found: {}", words(&r.sitemap, 120)),
-        Role::Muted,
-    ));
+    if let Some(sitemap) = &r.sitemap {
+        lines.push(DLine::new(
+            format!("what it found: {}", words(sitemap.as_str(), 120)),
+            Role::Muted,
+        ));
+    }
 }
 
 /// The fuzz job's summary: what it varies and how the answers came out.

@@ -147,7 +147,7 @@ pub struct VerifyFinding {
     /// What is wrong, in one line. Never a credential value.
     pub detail: String,
     /// What to do about it, when teapot knows.
-    pub fix: Option<String>,
+    pub fix: Option<crate::registry::CommandLine>,
 }
 
 /// The marker a verification wrote.

@@ -221,7 +221,9 @@ pub fn answer(infos: &[CommandInfo], words: &[String]) -> Result<SchemaOutput, C
         format!("no command named {}", typed(&name)),
     );
     error = match nearest {
-        Some(n) => error.with_fix(format!("teapot schema {n}")),
+        Some(n) => error.with_fix(crate::registry::CommandLine::from_call_clean(format!(
+            "teapot schema {n}"
+        ))),
         None => error.with_fix("teapot schema"),
     };
     Err(error)
@@ -258,7 +260,9 @@ impl<C: Sync> Handler<C> for Schema {
                     };
                     let reply = Reply::new(out);
                     match next {
-                        Some(command) => reply.next(command),
+                        Some(command) => {
+                            reply.next(crate::registry::CommandLine::from_call_clean(command))
+                        }
                         None => reply,
                     }
                 }),

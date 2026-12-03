@@ -67,6 +67,7 @@ mod macros_check;
 mod macros_record;
 mod macros_run;
 mod macros_verify;
+mod markers;
 mod noise;
 mod params;
 mod pass_gate_m2;

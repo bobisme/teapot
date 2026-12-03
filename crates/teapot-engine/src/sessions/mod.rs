@@ -198,6 +198,7 @@ pub mod stage;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use serde::Serialize;
@@ -616,13 +617,20 @@ impl From<&SessionSendError> for CommandError {
             // `sessions show` has the evidence.
             SessionSendError::Paused { name, .. } => {
                 Self::refused("session-paused", error.to_string())
-                    .with_fix(format!("teapot sessions resume {name}"))
-                    .with_advice(Advice::next(format!(
-                        "teapot sessions capture {name} --wait --replace"
+                    .with_fix(CommandLine::with_classed(
+                        "teapot sessions resume {}",
+                        &[(ArgClass::Filter, &name)],
+                    ))
+                    .with_advice(Advice::next(CommandLine::with_classed(
+                        "teapot sessions capture {} --wait --replace",
+                        &[(ArgClass::Filter, &name)],
                     )))
             }
             SessionSendError::Unknown(name) => Self::usage("session-unknown", error.to_string())
-                .with_fix(format!("teapot sessions create {name}"))
+                .with_fix(CommandLine::with_classed(
+                    "teapot sessions create {}",
+                    &[(ArgClass::Filter, &name)],
+                ))
                 .with_advice(Advice::next("teapot sessions list")),
             SessionSendError::Raw => Self::usage("session-raw", error.to_string())
                 .with_advice(Advice::next("send the parsed request (without --raw)")),

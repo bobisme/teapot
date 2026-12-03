@@ -304,11 +304,13 @@ fn read_envelope(
 }
 
 fn rows_of(value: serde_json::Value) -> Result<Vec<ScriptRow>, String> {
-    serde_json::from_value(value).map_err(|e| format!("scripts list: unexpected reply: {e}"))
+    teapot_api::registry::from_wire(value)
+        .map_err(|e| format!("scripts list: unexpected reply: {e}"))
 }
 
 fn commands_of(value: serde_json::Value) -> Result<Vec<ScriptCommand>, String> {
-    serde_json::from_value(value).map_err(|e| format!("commands list: unexpected reply: {e}"))
+    teapot_api::registry::from_wire(value)
+        .map_err(|e| format!("commands list: unexpected reply: {e}"))
 }
 
 /// The tick: the first read at once, then every [`POLL_EVERY`].

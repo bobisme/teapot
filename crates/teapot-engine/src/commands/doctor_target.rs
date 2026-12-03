@@ -12,6 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use asupersync::Cx;
+use teapot_api::commands::browser::{Browser, BrowserArgs};
 use teapot_api::commands::doctor::{
     CheckStatus, DoctorCheck, DoctorTargetAdvice, DoctorTargetBackend, DoctorTargetReport,
 };
@@ -142,15 +143,39 @@ fn proved_loopback(resolved: Resolved, port: u16) -> Result<SocketAddr, CommandE
     Ok(SocketAddr::new(addrs[0], port))
 }
 
-fn shell_word(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
-}
-
-fn advice(kind: &str, message: &str, command: Option<String>) -> DoctorTargetAdvice {
+fn advice(
+    kind: &str,
+    message: &str,
+    command: Option<teapot_api::registry::CommandLine>,
+) -> DoctorTargetAdvice {
     DoctorTargetAdvice {
         kind: kind.to_owned(),
         message: message.to_owned(),
         command,
+    }
+}
+
+/// The clearance advice for `url`. The `teapot browser` line is
+/// built from the arguments as the audit log records them
+/// ([`teapot_api::registry::call_command`]); when recording changed
+/// it, it is not runnable: the line goes in the message with the note and
+/// the advice has no `command`.
+fn clearance_advice(message: &str, url: &str) -> DoctorTargetAdvice {
+    let line = teapot_api::registry::call_command::<Browser>(&BrowserArgs {
+        url: Some(url.to_owned()),
+        ..BrowserArgs::default()
+    });
+    match line {
+        Some(line) if line.is_redacted() => advice(
+            "clearance-needed",
+            &format!(
+                "{message}: `{line}`{}",
+                teapot_api::registry::REDACTED_COMMAND_NOTE
+            ),
+            None,
+        ),
+        Some(line) => advice("clearance-needed", message, Some(line)),
+        None => advice("clearance-needed", message, None),
     }
 }
 
@@ -161,15 +186,13 @@ fn challenged_advice(backend: UpstreamBackend, url: &str) -> Vec<DoctorTargetAdv
             "native transport reached bot protection; an owner-approved browser-profile backend may help",
             None,
         ),
-        UpstreamBackend::Impersonate => advice(
-            "clearance-needed",
+        UpstreamBackend::Impersonate => clearance_advice(
             "the browser-profile backend was still challenged; obtain clearance manually in the browser",
-            Some(format!("teapot browser {}", shell_word(url))),
+            url,
         ),
-        _ => advice(
-            "clearance-needed",
+        _ => clearance_advice(
             "the selected backend was challenged; obtain clearance manually in the browser",
-            Some(format!("teapot browser {}", shell_word(url))),
+            url,
         ),
     };
     vec![
@@ -572,9 +595,41 @@ mod tests {
         assert_eq!(rows[0].kind, "clearance-needed");
         assert_eq!(
             rows[0].command.as_deref(),
-            Some("teapot browser 'https://127.0.0.1/a'\"'\"'b'")
+            Some("teapot browser 'https://127.0.0.1/a'\\''b'")
         );
         assert_eq!(rows[1].kind, "owner-allowlist");
+    }
+
+    /// The `teapot browser <url>` line is built from the URL as the
+    /// audit log records it; a line recording changed is not a command.
+    #[test]
+    fn clearance_advice_never_carries_the_urls_credentials() {
+        let url = "https://bob:D1user-5b9e3a7c1d@h.test/a?token=D2token-2c8f6a4e0b&ref=AKIAD3MARKQ7Z3X9W2V4";
+        for backend in [UpstreamBackend::Impersonate, UpstreamBackend::Native] {
+            let rows = challenged_advice(backend, url);
+            let json = serde_json::to_string(&rows).expect("json");
+            for marker in [
+                "D1user-5b9e3a7c1d",
+                "D2token-2c8f6a4e0b",
+                "AKIAD3MARKQ7Z3X9W2V4",
+            ] {
+                assert!(!json.contains(marker), "{marker} in {json}");
+            }
+            let clearance = rows.iter().find(|r| r.kind == "clearance-needed");
+            if backend == UpstreamBackend::Impersonate {
+                let row = clearance.expect("clearance advice");
+                assert_eq!(
+                    row.command, None,
+                    "a changed line is not a command: {row:?}"
+                );
+                assert!(
+                    row.message
+                        .contains("teapot browser 'https://h.test/a?token=")
+                        && row.message.contains("redacted in that command"),
+                    "{row:?}"
+                );
+            }
+        }
     }
 
     #[test]

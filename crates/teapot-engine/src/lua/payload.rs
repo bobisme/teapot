@@ -106,7 +106,7 @@ pub fn source_error(name: &str, reason: &'static str, error: &CommandError) -> C
         reason,
         format!("cmd:{name}: {} ({})", error.message(), error.reason()),
     );
-    match error.fix() {
+    match error.fix_line() {
         Some(fix) => out.with_fix(fix),
         None => out,
     }

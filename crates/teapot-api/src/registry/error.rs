@@ -15,13 +15,14 @@
 //! then converts it into a [`CommandError`].
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use super::envelope::{Advice, Envelope};
+use super::envelope::{Advice, CommandLine, Envelope, from_wire};
 
 /// A teapot process exit code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -163,7 +164,7 @@ impl ErrorClass {
 /// [`CommandError`].
 ///
 /// ```
-/// use teapot_api::registry::{ErrorClass, Failure};
+/// use teapot_api::registry::{ArgClass, CommandLine, ErrorClass, Failure};
 ///
 /// #[derive(Debug, thiserror::Error)]
 /// enum ScopeError {
@@ -178,9 +179,12 @@ impl ErrorClass {
 ///     fn reason(&self) -> &'static str {
 ///         "out-of-scope"
 ///     }
-///     fn fix(&self) -> Option<String> {
+///     fn fix(&self) -> Option<CommandLine> {
 ///         match self {
-///             Self::OutOfScope(host) => Some(format!("teapot scope add {host}")),
+///             Self::OutOfScope(host) => Some(CommandLine::with_classed(
+///                 "teapot scope add {}",
+///                 &[(ArgClass::Url, host)],
+///             )),
 ///         }
 ///     }
 /// }
@@ -191,8 +195,20 @@ pub trait Failure: std::error::Error {
     /// Stable kebab-case reason for programs to match on.
     fn reason(&self) -> &'static str;
     /// The command that fixes it, if there is one.
-    fn fix(&self) -> Option<String> {
+    fn fix(&self) -> Option<CommandLine> {
         None
+    }
+}
+
+impl<F: Failure + ?Sized> Failure for &F {
+    fn class(&self) -> ErrorClass {
+        (**self).class()
+    }
+    fn reason(&self) -> &'static str {
+        (**self).reason()
+    }
+    fn fix(&self) -> Option<CommandLine> {
+        (**self).fix()
     }
 }
 
@@ -215,7 +231,7 @@ pub struct CommandError {
     class: ErrorClass,
     reason: Cow<'static, str>,
     message: String,
-    fix: Option<String>,
+    fix: Option<CommandLine>,
     // Boxed: most errors carry none, and a large error makes every
     // `Result` that holds one larger.
     extra: Option<Box<Extra>>,
@@ -275,9 +291,46 @@ impl CommandError {
     }
 
     /// Adds the fixing command.
+    ///
+    /// A [`CommandLine`] that recording changed is no fix: the
+    /// message shows it with the note.
     #[must_use]
-    pub fn with_fix(mut self, fix: impl Into<String>) -> Self {
-        self.fix = Some(fix.into());
+    pub fn with_fix(mut self, fix: impl Into<CommandLine>) -> Self {
+        let fix = fix.into();
+        if fix.is_redacted() {
+            let _ = write!(
+                self.message,
+                ": `{}`{}",
+                fix.as_str(),
+                super::REDACTED_COMMAND_NOTE
+            );
+        } else {
+            self.fix = Some(fix);
+        }
+        self
+    }
+
+    /// The fix of a typed failure ([`Failure::fix`]): text its type owns (a
+    /// command of teapot, or a hint about a path or a variable of the
+    /// project), never a value a person typed into this call.
+    #[must_use]
+    pub fn with_failure_fix(mut self, failure: &impl Failure) -> Self {
+        if let Some(fix) = failure.fix() {
+            self.fix = Some(fix);
+        }
+        self
+    }
+
+    /// The fix as a [`CommandLine`], to carry it on to another error or
+    /// advice (it was one when it was set).
+    #[must_use]
+    pub fn fix_line(&self) -> Option<CommandLine> {
+        self.fix.clone()
+    }
+
+    /// Replaces the fix with a line this module already holds.
+    pub(crate) fn set_fix(mut self, fix: String) -> Self {
+        self.fix = Some(CommandLine::from_call_clean(fix));
         self
     }
 
@@ -365,7 +418,7 @@ impl CommandError {
         if envelope.key != "error" {
             return None;
         }
-        let body: ErrorBody = serde_json::from_value(envelope.value.clone()).ok()?;
+        let body: ErrorBody = from_wire(envelope.value.clone()).ok()?;
         Some(Self {
             class: ErrorClass::from_exit(body.code)?,
             reason: body.reason,
@@ -400,7 +453,7 @@ pub struct ErrorBody {
     pub message: String,
     /// The command that fixes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fix: Option<String>,
+    pub fix: Option<CommandLine>,
     /// For a call that left out required arguments: their names, as the
     /// command's arguments schema gives them (`key`). Absent otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use super::protocol::reason;
-use crate::registry::{ErrorClass, Failure};
+use crate::registry::{ArgClass, CommandLine, ErrorClass, Failure};
 
 /// The socket's file name inside its project directory.
 pub const SOCKET_NAME: &str = "control.sock";
@@ -178,14 +178,22 @@ impl Failure for SocketDirError {
         }
     }
 
-    fn fix(&self) -> Option<String> {
+    fn fix(&self) -> Option<CommandLine> {
         match self {
-            Self::PathTooLong { .. } => Some(
-                "set XDG_RUNTIME_DIR to a shorter directory you own, such as /run/user/$(id -u)"
-                    .to_owned(),
-            ),
-            Self::Mode { path, want, .. } => Some(format!("chmod {want:o} {}", path.display())),
-            Self::Foreign { path, entry } => Some(format!("rm -r {}", path.join(entry).display())),
+            Self::PathTooLong { .. } => Some(CommandLine::fixed(
+                "set XDG_RUNTIME_DIR to a shorter directory you own, such as /run/user/$(id -u)",
+            )),
+            Self::Mode { path, want, .. } => Some(CommandLine::with_classed(
+                "chmod {} {}",
+                &[
+                    (ArgClass::Kept, &format!("{want:o}")),
+                    (ArgClass::Filter, &path.display()),
+                ],
+            )),
+            Self::Foreign { path, entry } => Some(CommandLine::with_classed(
+                "rm -r {}",
+                &[(ArgClass::Filter, &path.join(entry).display())],
+            )),
             _ => None,
         }
     }
@@ -606,8 +614,8 @@ mod tests {
             "{err}"
         );
         assert_eq!(
-            err.fix(),
-            Some(format!("chmod 700 {}", paths.dir().display()))
+            err.fix().as_ref().map(CommandLine::as_str),
+            Some(format!("chmod 700 {}", paths.dir().display()).as_str())
         );
         chmod(paths.dir(), 0o700);
 

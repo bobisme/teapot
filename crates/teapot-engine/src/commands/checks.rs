@@ -10,6 +10,7 @@
 //! after it. Types: `teapot_api::commands::checks`.
 
 use std::future::{Future, ready};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::checks::{
     CheckDetail, CheckHealthView, CheckOrigin, CheckRow, ChecksList, ChecksListArgs, ChecksShow,
@@ -232,7 +233,9 @@ pub fn list_reply(
         .take(MAX_ROWS)
         .map(row)
         .collect();
-    let next = rows.first().map(|r| format!("teapot checks show {}", r.id));
+    let next = rows
+        .first()
+        .map(|r| CommandLine::with_classed("teapot checks show {}", &[(ArgClass::Filter, &r.id)]));
     let reply = registry_advice(Reply::new(rows), registry);
     Ok(match next {
         Some(next) => reply.next(next),

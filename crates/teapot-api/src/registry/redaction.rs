@@ -28,6 +28,45 @@ pub(crate) fn sha256_hex(text: &[u8]) -> String {
         })
 }
 
+/// A part of a command line that was recorded before it is inserted (bn-3o32):
+/// the one way a front end adds text of its own to a line
+/// ([`CommandLine::reworded`](super::CommandLine::reworded)). It says whether
+/// recording changed the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    text: String,
+    changed: bool,
+}
+
+impl Recorded {
+    /// A file path as the record keeps it: a secret-format component is
+    /// masked, and a path with a control character is withheld whole.
+    #[must_use]
+    pub fn path(path: &str) -> Self {
+        if path.chars().any(char::is_control) {
+            return Self {
+                text: WITHHELD.to_owned(),
+                changed: true,
+            };
+        }
+        let text = Redactor::standard().text(path);
+        let changed = text != path;
+        Self { text, changed }
+    }
+
+    /// The recorded text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether recording changed the text.
+    #[must_use]
+    pub const fn changed(&self) -> bool {
+        self.changed
+    }
+}
+
 /// A reference to `text`: `{"sha256": ..., "length": n}`.
 #[must_use]
 pub fn reference(text: &str) -> Value {
@@ -41,25 +80,87 @@ pub fn reference(text: &str) -> Value {
 /// not a URL passes through the same redactor.
 #[must_use]
 pub fn url_for_record(url: &str) -> String {
-    let bytes = url.as_bytes();
-    let mut without = Vec::with_capacity(bytes.len());
-    if let Some(i) = bytes.windows(3).position(|w| w == b"://") {
-        let after = i + 3;
-        let end = bytes[after..]
-            .iter()
-            .position(|b| matches!(b, b'/' | b'?' | b'#'))
-            .map_or(bytes.len(), |p| after + p);
-        let authority = &bytes[after..end];
-        without.extend_from_slice(&bytes[..after]);
-        match authority.iter().rposition(|&b| b == b'@') {
-            Some(at) => without.extend_from_slice(&authority[at + 1..]),
-            None => without.extend_from_slice(authority),
-        }
-        without.extend_from_slice(&bytes[end..]);
-    } else {
-        without.extend_from_slice(bytes);
+    let without = without_userinfo(url);
+    String::from_utf8_lossy(&Redactor::standard().url(without.as_bytes())).into_owned()
+}
+
+/// `text` with the user information (a username alone, or `user:password`)
+/// removed from every URL in it (bn-3o32): each `://` starts an authority
+/// that ends at `/`, `?`, `#`, white space, a quote or a closing bracket, and
+/// everything up to its last `@` goes. A URL is found wherever it stands, in
+/// a filter term (`url:`, `host:`, quoted or not) as well as on its own.
+fn without_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(found) = rest.find("://") {
+        let after = found + 3;
+        let tail = &rest[after..];
+        let end = tail
+            .find(|c: char| {
+                matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>') || c.is_whitespace()
+            })
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        out.push_str(&rest[..after]);
+        out.push_str(
+            authority
+                .rfind('@')
+                .map_or(authority, |i| &authority[i + 1..]),
+        );
+        rest = &tail[end..];
     }
-    String::from_utf8_lossy(&Redactor::standard().url(&without)).into_owned()
+    out.push_str(rest);
+    out
+}
+
+/// The recorded form of a flow filter.
+///
+/// Each word as a URL is recorded (user information removed, sensitive and secret-formatted
+/// values masked), then the whole text through the secret-format redactor
+/// (a `Bearer` credential spans two words).
+#[must_use]
+pub fn filter_for_record(filter: &str) -> String {
+    use teapot_core::filter::lexer::{TokenKind, lex};
+    // Every URL anywhere in the text loses its user information first.
+    let cleaned = without_userinfo(filter);
+    // The terms are the filter lexer's own (it splits at every white space
+    // character, reads quotes and parentheses): the recorder and the parser
+    // read a value with one lexer. A value that does not lex is withheld.
+    let Ok(tokens) = lex(&cleaned) else {
+        return WITHHELD.to_owned();
+    };
+    let mut out = String::with_capacity(cleaned.len());
+    let mut at = 0;
+    for token in tokens {
+        if let TokenKind::Word { .. } = token.kind {
+            out.push_str(&cleaned[at..token.span.start]);
+            out.push_str(&url_for_record(&cleaned[token.span.start..token.span.end]));
+            at = token.span.end;
+        }
+    }
+    out.push_str(&cleaned[at..]);
+    Redactor::standard().text(&out)
+}
+
+/// The recorded form of the words of one filter (a filter is one
+/// text however many command-line words carry it: `bearer TOKEN` is two).
+///
+/// The words are joined with spaces, recorded as one text
+/// ([`filter_for_record`]) and split back. When recording changed the word
+/// count, the record is one element. `true` when anything changed.
+#[must_use]
+pub fn filter_words_for_record(words: &[String]) -> (Vec<String>, bool) {
+    let joined = words.join(" ");
+    let recorded = filter_for_record(&joined);
+    if recorded == joined {
+        return (words.to_vec(), false);
+    }
+    let parts: Vec<String> = recorded.split(' ').map(str::to_owned).collect();
+    if parts.len() == words.len() {
+        (parts, true)
+    } else {
+        (vec![recorded], true)
+    }
 }
 
 /// The class a script command's argument gets from its name (bn-6keo
@@ -73,8 +174,53 @@ pub fn class_by_name(name: &str) -> Option<Redaction> {
         "cookie" | "cookies" => Some(Redaction::Cookie),
         "body" | "data" | "request" | "response" | "payload" | "payloads" => Some(Redaction::Body),
         "set" => Some(Redaction::Set),
+        // bn-3o32: a filter, a query or a match is a filter, never `kept`.
+        "filter" | "filters" | "query" | "match" | "where" => Some(Redaction::Filter),
         "url" | "urls" | "target" | "targets" | "origin" | "seeds" | "seed" => Some(Redaction::Url),
         _ => None,
+    }
+}
+
+/// What a line prints in place of a value the audit log records as a
+/// reference.
+pub(crate) const WITHHELD: &str = "[REDACTED]";
+
+/// `text` as `class` records it, for a command line (bn-3o32): the one rule
+/// every value that goes into a printed line passes through, the same
+/// classes the audit log applies ([`apply`]). A class that records a
+/// reference prints [`WITHHELD`] in the value's place (a header keeps its
+/// name, a setting its point, a cookie its names).
+#[must_use]
+pub(crate) fn text_for_line(class: Redaction, text: &str) -> String {
+    match class {
+        Redaction::Kept => text.to_owned(),
+        Redaction::Url => url_for_record(text),
+        Redaction::Filter => filter_for_record(text),
+        Redaction::Body if is_source(text) => text.to_owned(),
+        Redaction::Body | Redaction::RuleArgs | Redaction::Program | Redaction::Words => {
+            WITHHELD.to_owned()
+        }
+        Redaction::Header => match text.split_once(':') {
+            Some((name, _)) => format!("{}: {WITHHELD}", name.trim()),
+            None => WITHHELD.to_owned(),
+        },
+        Redaction::Set => match text.split_once('=') {
+            Some((point, value)) if is_source(value) && value != "-" => {
+                format!("{point}={value}")
+            }
+            Some((point, _)) => format!("{point}={WITHHELD}"),
+            None => WITHHELD.to_owned(),
+        },
+        Redaction::Cookie => text
+            .split(';')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|pair| match pair.split_once('=') {
+                Some((name, _)) => format!("{}={WITHHELD}", name.trim()),
+                None => WITHHELD.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
     }
 }
 
@@ -178,6 +324,23 @@ pub fn apply(class: Redaction, value: &Value) -> Value {
         Redaction::Words => return words(value),
         _ => {}
     }
+    // bn-3o32: the words of a filter are one text.
+    if class == Redaction::Filter
+        && let Value::Array(items) = value
+        && items.iter().all(Value::is_string)
+    {
+        let words: Vec<String> = items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        return Value::Array(
+            filter_words_for_record(&words)
+                .0
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        );
+    }
     match value {
         Value::Null => Value::Null,
         Value::Array(items) => Value::Array(items.iter().map(|v| apply(class, v)).collect()),
@@ -185,7 +348,7 @@ pub fn apply(class: Redaction, value: &Value) -> Value {
         // A number or a boolean holds no URL, header or cookie; for a value
         // class it is still only a reference.
         Value::Bool(_) | Value::Number(_) => match class {
-            Redaction::Kept | Redaction::Url => value.clone(),
+            Redaction::Kept | Redaction::Url | Redaction::Filter => value.clone(),
             _ => reference(&value.to_string()),
         },
         Value::Object(_) => match class {
@@ -199,6 +362,7 @@ fn text_form(class: Redaction, text: &str) -> Value {
     match class {
         Redaction::Kept => Value::String(text.to_owned()),
         Redaction::Url => Value::String(url_for_record(text)),
+        Redaction::Filter => Value::String(filter_for_record(text)),
         Redaction::Body if is_source(text) => Value::String(text.to_owned()),
         // Word classes are handled whole by `apply`; never reached here.
         Redaction::Body | Redaction::RuleArgs | Redaction::Program | Redaction::Words => {
@@ -447,5 +611,112 @@ mod tests {
         assert_eq!(class_by_name("url"), Some(Redaction::Url));
         assert_eq!(class_by_name("body"), Some(Redaction::Body));
         assert_eq!(class_by_name("limit"), None);
+    }
+
+    /// The weakest class each value kind may be recorded by: an argument
+    /// that accepts a filter is recorded by the filter rule (which also
+    /// cleans the URLs in its terms), one that accepts a URL by the URL rule
+    /// or the filter rule.
+    fn needed(kind: &str) -> Option<&'static [Redaction]> {
+        match kind {
+            "FILTER" => Some(&[Redaction::Filter]),
+            "URL" => Some(&[Redaction::Url, Redaction::Filter]),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn no_argument_that_takes_a_url_or_a_filter_is_classed_weaker() {
+        let mut weak = Vec::new();
+        for info in crate::commands::all().expect("the registry") {
+            for arg in info.args() {
+                for kind in arg.value_name.split('|') {
+                    let Some(ok) = needed(kind.trim()) else {
+                        continue;
+                    };
+                    if !arg.redaction.is_some_and(|c| ok.contains(&c)) {
+                        weak.push(format!(
+                            "{} --{} ({}): {:?}",
+                            info.name(),
+                            arg.long,
+                            arg.value_name,
+                            arg.redaction
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            weak.is_empty(),
+            "an argument that accepts a URL or a FILTER must be classed `url` or `filter` (a filter by `filter`): {weak:#?}"
+        );
+    }
+
+    #[test]
+    fn every_url_in_a_value_loses_its_user_information_a_username_alone_too() {
+        for (text, clean) in [
+            (
+                "url:http://public.example/* or url:http://sensitive-user@private.example/*",
+                "url:http://public.example/* or url:http://private.example/*",
+            ),
+            (
+                "url:\"http://sensitive-user@private.example/a b\" host:x.test",
+                "url:\"http://private.example/a b\" host:x.test",
+            ),
+            (
+                "url:http://a:pw@one.test/?next=http://sensitive-user@two.test/",
+                "url:http://one.test/?next=http://two.test/",
+            ),
+        ] {
+            let got = filter_for_record(text);
+            assert_eq!(got, clean, "{text}");
+            assert!(
+                !got.contains("sensitive-user") && !got.contains("pw@"),
+                "{got}"
+            );
+        }
+        assert_eq!(
+            url_for_record("http://sensitive-user@private.example/p"),
+            "http://private.example/p"
+        );
+        // A plain flow id and a plain URL are not changed.
+        assert_eq!(filter_for_record("42"), "42");
+        assert_eq!(url_for_record("http://h.test/a"), "http://h.test/a");
+    }
+
+    /// bn-3o32: the recorder splits terms with the filter lexer, which reads
+    /// every white space character as a boundary: a later URL term after a
+    /// tab, a carriage return, a newline or a Unicode space is a term of its
+    /// own, recorded by the URL rules.
+    #[test]
+    fn terms_are_split_at_every_white_space_the_lexer_splits_at() {
+        for gap in ["\t", "\r", "\n", "\u{2003}", "\u{00a0}", " \t "] {
+            for name in ["session_id", "signature", "api_key"] {
+                let text = format!(
+                    "url:http://a.test/?q=x{gap}url:http://b.test/?{name}=OPAQUEmarker9{gap}host:c.test"
+                );
+                let got = filter_for_record(&text);
+                assert!(!got.contains("OPAQUEmarker9"), "{gap:?} {name}: {got:?}");
+                assert!(
+                    got.contains("host:c.test") && got.contains("q=x"),
+                    "{got:?}"
+                );
+            }
+        }
+        // A username alone after such a gap too.
+        let got = filter_for_record("url:http://a.test/\u{2003}url:http://U-only@b.test/");
+        assert_eq!(got, "url:http://a.test/\u{2003}url:http://b.test/");
+        // A value that does not lex is withheld, not recorded as it stands.
+        assert_eq!(filter_for_record("url:\"http://a.test/?token=X"), WITHHELD);
+    }
+
+    #[test]
+    fn a_project_path_is_recorded_before_it_is_added_to_a_line() {
+        let clean = Recorded::path("/work/proj");
+        assert!(!clean.changed() && clean.as_str() == "/work/proj");
+        let secret = Recorded::path("/work/AKIAM3MARKQ7Z3X9W2V4/p");
+        assert!(secret.changed() && !secret.as_str().contains("AKIAM3MARKQ7Z3X9W2V4"));
+        let newline = Recorded::path("/work/a\nb");
+        assert!(newline.changed() && newline.as_str() == WITHHELD);
     }
 }

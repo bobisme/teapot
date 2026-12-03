@@ -17,6 +17,7 @@
 
 use std::fmt::Write as _;
 use std::future::{Future, ready};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use serde_json::{Map, Value as Json};
 use teapot_api::commands::config::{
@@ -228,11 +229,14 @@ struct Asked<'a> {
 
 impl Asked<'_> {
     /// The command that runs this verb on `key`.
-    fn command(self, key: &str) -> String {
+    fn command(self, key: &str) -> CommandLine {
         if self.verb == "set" {
-            format!("teapot config set {key} <value>")
+            CommandLine::with_classed("teapot config set {} <value>", &[(ArgClass::Filter, &key)])
         } else {
-            format!("teapot config {} {key}", self.verb)
+            CommandLine::with_classed(
+                "teapot config {} {}",
+                &[(ArgClass::Filter, &self.verb), (ArgClass::Filter, &key)],
+            )
         }
     }
 }
@@ -273,7 +277,7 @@ fn unknown_key(
             let _ = write!(message, "; valid here: {}", valid.join(", "));
         }
         message.push_str("; `teapot config keys` lists every key");
-        "teapot config keys".to_owned()
+        CommandLine::fixed("teapot config keys")
     };
     CommandError::usage("unknown-key", message).with_fix(fix)
 }
@@ -298,8 +302,9 @@ fn edit_error(error: &ConfigError, key: &str, parts: &[String], asked: Asked<'_>
         if let Some(bad) = unknown_field(message) {
             return unknown_key(key, parts, bad, &expected_fields(message), asked);
         }
-        return CommandError::usage("invalid-value", format!("`{key}`: {message}"))
-            .with_fix(format!("teapot config get {key}"));
+        return CommandError::usage("invalid-value", format!("`{key}`: {message}")).with_fix(
+            CommandLine::with_classed("teapot config get {}", &[(ArgClass::Filter, &key)]),
+        );
     }
     load_error(error)
 }
@@ -326,8 +331,9 @@ fn set_error(
         && unknown_field(message).is_none()
         && let Some(message) = replace_word(message, value, "<value>")
     {
-        return CommandError::usage("invalid-value", format!("`{key}`: {message}"))
-            .with_fix(format!("teapot config get {key}"));
+        return CommandError::usage("invalid-value", format!("`{key}`: {message}")).with_fix(
+            CommandLine::with_classed("teapot config get {}", &[(ArgClass::Filter, &key)]),
+        );
     }
     edit_error(error, key, parts, asked)
 }
@@ -442,7 +448,10 @@ fn apply(
             "not-a-table",
             format!("`{at}` holds a value, so `{key}` cannot go inside it"),
         )
-        .with_fix(format!("teapot config unset {at}"))
+        .with_fix(CommandLine::with_classed(
+            "teapot config unset {}",
+            &[(ArgClass::Filter, &at)],
+        ))
     };
     let (last, path) = parts.split_last().ok_or_else(|| bad_key(key, "empty"))?;
     let mut table: &mut dyn toml_edit::TableLike = config.document_mut().as_table_mut();
@@ -695,7 +704,10 @@ pub(crate) fn set(
     });
     // Nothing was saved (a dry run, or the value already was): no next step.
     let reply = if saved {
-        reply.next(format!("teapot config get {key}"))
+        reply.next(CommandLine::with_classed(
+            "teapot config get {}",
+            &[(ArgClass::Filter, &key)],
+        ))
     } else {
         reply
     };

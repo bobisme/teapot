@@ -475,6 +475,12 @@ pub enum Redaction {
     /// redactor ([`teapot_core::redact::Redactor::url`]). Text that is not a
     /// URL (a flow id, a host) passes through the same redactor.
     Url,
+    /// A flow filter (`host:x path:/a?token=Q`): its words recorded
+    /// as [`Url`](Self::Url) records them (user information removed, values of
+    /// sensitive parameter names and secret formats masked), the rest of
+    /// the text through the same redactor. Terms that name no credential
+    /// are kept, so a filter stays readable.
+    Filter,
     /// `name=value; name2=value2`: `[{"name": "name", "value": <reference>}, ...]`.
     Cookie,
     /// bn-4j5i: the arguments of `rules add`, recorded by the rule's `kind`

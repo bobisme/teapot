@@ -40,10 +40,11 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::{Future, ready};
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::sitemap::{
-    DEFAULT_FOLD, DIR, FOLD, HOST, LABEL_CLIP, MAX_LIMIT, NODE, SitemapRow, SitemapShow,
-    SitemapShowArgs, SitemapShown,
+    DIR, FOLD, HOST, LABEL_CLIP, MAX_LIMIT, NODE, SitemapRow, SitemapShow, SitemapShowArgs,
+    SitemapShown,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
 use teapot_core::filter::Filter;
@@ -53,7 +54,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::Offline;
-use super::flows::{filter_error, open_reader, query_error, shell_word};
+use super::flows::{filter_error, open_reader, query_error};
 use super::projects::ProjectCtx;
 use crate::clock::{Clock as _, SharedClock, SystemClock};
 use crate::engine::EngineCtx;
@@ -381,7 +382,9 @@ struct Layout<'a> {
     host_name: String,
     nodes: &'a BTreeMap<i64, Node>,
     shown: &'a [Slot],
-    filter_words: &'a str,
+    /// The filter words as given: the fold command repeats them as the audit
+    /// log records them.
+    filter: &'a [String],
     rows: Vec<SitemapRow>,
 }
 
@@ -414,6 +417,7 @@ impl Layout<'_> {
             hidden: None,
             hidden_nodes: None,
             command: None,
+            command_redacted: false,
         }
     }
 
@@ -456,25 +460,22 @@ impl Layout<'_> {
             self.render(child, depth + 1, Vec::new(), path);
         }
         if let Some((hidden, hidden_nodes)) = node.fold {
-            let command = format!(
-                "teapot sitemap show {} --path {} --all{}",
-                shell_word(&self.host.host),
-                shell_word(&full),
-                self.filter_words
-            );
+            let command = fold_command(&self.host.host, &full, self.filter);
             let mut row = self.blank(
                 FOLD,
                 depth + 1,
                 format!(
-                    "{}... and {hidden} more ({command})",
-                    Self::indent(depth + 1)
+                    "{}... and {hidden} more ({command}{})",
+                    Self::indent(depth + 1),
+                    teapot_api::registry::redacted_note(command.is_redacted())
                 ),
                 full,
             );
             row.hidden = Some(hidden);
             row.hidden_nodes = Some(hidden_nodes);
             row.nodes = Some(hidden_nodes);
-            row.command = Some(command);
+            // bn-3o32: a command whose filter was recorded is not runnable.
+            (row.command, row.command_redacted) = command.runnable();
             self.rows.push(row);
         }
         path.pop();
@@ -511,9 +512,9 @@ impl Layout<'_> {
         row.method = Some(node.method.clone());
         row.operation.clone_from(&node.operation);
         row.shape_key = Some(node.shape_key.clone());
-        row.flows_command = Some(format!(
+        row.flows_command = Some(CommandLine::with_classed(
             "teapot flows list {}",
-            shell_word(&format!("shape:{}", node.shape_key))
+            &[(ArgClass::Filter, &format!("shape:{}", node.shape_key))],
         ));
         row.count = Some(node.count);
         row.refused = Some(node.refused);
@@ -563,40 +564,27 @@ fn usage(reason_word: &'static str, message: impl Into<String>) -> CommandError 
     CommandError::usage(reason_word, message).with_fix("teapot sitemap show --help")
 }
 
-/// The command that repeats this one with changes.
-fn command(args: &SitemapShowArgs, limit: Option<u32>, include_out: bool) -> String {
-    let mut text = String::from("teapot sitemap show");
-    if let Some(host) = &args.host {
-        text.push(' ');
-        text.push_str(&shell_word(host));
-    }
-    if let Some(path) = &args.path {
-        let _ = write!(text, " --path {}", shell_word(path));
-    }
-    if !args.filter.is_empty() {
-        let _ = write!(text, " --filter {}", shell_word(&args.filter.join(" ")));
-    }
-    if let Some(depth) = args.depth {
-        let _ = write!(text, " --depth {depth}");
-    }
-    if args.all {
-        text.push_str(" --all");
-    } else if args.fold != DEFAULT_FOLD {
-        let _ = write!(text, " --fold {}", args.fold);
-    }
-    if args.in_scope {
-        text.push_str(" --in-scope");
-    }
-    if include_out {
-        text.push_str(" --include-out-of-scope");
-    }
-    if args.include_probes {
-        text.push_str(" --include-probes");
-    }
-    if let Some(limit) = limit {
-        let _ = write!(text, " --limit {limit}");
-    }
-    text
+/// The command that repeats this one with changes, built from the call as
+/// the audit log records it.
+fn command(args: &SitemapShowArgs, limit: Option<u32>, include_out: bool) -> CommandLine {
+    teapot_api::registry::call_command::<SitemapShow>(&SitemapShowArgs {
+        limit: limit.unwrap_or(args.limit),
+        include_out_of_scope: include_out,
+        ..args.clone()
+    })
+    .unwrap_or_else(|| CommandLine::fixed("teapot sitemap show --help"))
+}
+
+/// The command that shows what a fold hides under `path` of `host`.
+fn fold_command(host: &str, path: &str, filter: &[String]) -> CommandLine {
+    teapot_api::registry::call_command::<SitemapShow>(&SitemapShowArgs {
+        host: Some(host.to_owned()),
+        path: Some(path.to_owned()),
+        all: true,
+        filter: filter.to_vec(),
+        ..SitemapShowArgs::default()
+    })
+    .unwrap_or_else(|| CommandLine::fixed("teapot sitemap show --help"))
 }
 
 /// Whether some flow matching `filter` has the shape `key`.
@@ -690,7 +678,7 @@ struct Totals {
     folded: u64,
     filter_cut: bool,
     bound: FilterBound,
-    first_command: Option<String>,
+    first_command: Option<CommandLine>,
     rows: Vec<SitemapRow>,
     error: Option<CommandError>,
 }
@@ -752,11 +740,6 @@ fn show(
     let limit = args.limit as usize;
     let fold = if args.all { u32::MAX } else { args.fold };
     let filtering = !source.trim().is_empty();
-    let filter_words = if filtering {
-        format!(" --filter {}", shell_word(&source))
-    } else {
-        String::new()
-    };
 
     let mut totals = Totals {
         bound: FilterBound::new(ctx.clock()),
@@ -779,16 +762,7 @@ fn show(
             totals.hidden_nodes += row.nodes;
             return true;
         }
-        let result = one_host(
-            &reader,
-            &row,
-            args,
-            &source,
-            &filter_words,
-            fold,
-            limit,
-            &mut totals,
-        );
+        let result = one_host(&reader, &row, args, &source, fold, limit, &mut totals);
         if let Err(e) = result {
             totals.error = Some(e);
             return false;
@@ -865,7 +839,6 @@ fn one_host(
     row: &HostRow,
     args: &SitemapShowArgs,
     source: &str,
-    filter_words: &str,
     fold: u32,
     limit: usize,
     totals: &mut Totals,
@@ -961,7 +934,7 @@ fn one_host(
         host_name: name.clone(),
         nodes: &nodes,
         shown: &walk.shown,
-        filter_words,
+        filter: &args.filter,
         rows: Vec::new(),
     };
     let mut host_row = layout.blank(HOST, 0, clip(&name), "/".to_owned());
@@ -978,20 +951,20 @@ fn one_host(
         layout.render(child, 1, Vec::new(), &mut path);
     }
     if let Some((hidden, hidden_nodes)) = root.fold {
-        let command = format!(
-            "teapot sitemap show {} --path / --all{filter_words}",
-            shell_word(&row.host)
-        );
+        let command = fold_command(&row.host, "/", &args.filter);
         let mut fold_row = layout.blank(
             FOLD,
             1,
-            format!("  ... and {hidden} more ({command})"),
+            format!(
+                "  ... and {hidden} more ({command}{})",
+                teapot_api::registry::redacted_note(command.is_redacted())
+            ),
             "/".to_owned(),
         );
         fold_row.hidden = Some(hidden);
         fold_row.hidden_nodes = Some(hidden_nodes);
         fold_row.nodes = Some(hidden_nodes);
-        fold_row.command = Some(command);
+        (fold_row.command, fold_row.command_redacted) = command.runnable();
         layout.rows.push(fold_row);
     }
 
@@ -1093,7 +1066,7 @@ fn advise(
     counts: &sitemap::Counts,
     follower: Option<&teapot_store::sitemap::FollowerStatus>,
     shown: &SitemapShown,
-    first_command: Option<String>,
+    first_command: Option<CommandLine>,
     scoped: bool,
     (checks, stopped): (u32, Option<FilterStop>),
 ) -> Reply<SitemapShown> {
@@ -1202,12 +1175,12 @@ fn advise(
 fn with_next_shape(
     mut reply: Reply<SitemapShown>,
     rows: &[SitemapRow],
-    next: Option<String>,
+    next: Option<CommandLine>,
 ) -> Reply<SitemapShown> {
     let Some(next) = next else { return reply };
     if let Some(row) = rows
         .iter()
-        .find(|row| row.flows_command.as_deref() == Some(&next) && row.tree.contains(" [shape "))
+        .find(|row| row.flows_command.as_ref() == Some(&next) && row.tree.contains(" [shape "))
     {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,

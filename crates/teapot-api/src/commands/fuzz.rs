@@ -439,7 +439,7 @@ pub struct FuzzReport {
     /// When it ended; null while it runs.
     pub ended: Option<String>,
     /// The command that shows the rows; empty with `--dry-run`.
-    pub results: String,
+    pub results: crate::registry::CommandLine,
     /// What was cut or skipped on the way (payload sources, positions).
     pub notes: Vec<String>,
 }
@@ -605,7 +605,7 @@ impl Command for FuzzStart {
                 .redact(Redaction::Kept).value_name("SOURCE")
                 .path(PathForm::PayloadSource),
         ArgHint::flag("mode").value_name("sniper|pitchfork|cluster"),
-        ArgHint::flag("match").value_name("FILTER"),
+        ArgHint::flag("match").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::flag("extract").value_name("NAME=regex:PATTERN|NAME=json:PATH"),
         ArgHint::flag("baseline").value_name("N"),
         ArgHint::flag("session").value_name("NAME|anon|none"),

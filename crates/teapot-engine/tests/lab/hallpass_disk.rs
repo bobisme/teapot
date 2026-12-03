@@ -431,7 +431,7 @@ fn a_ledger_without_its_state_here_names_the_hallpass_adopt_step() {
     );
     let fix = refused.fix().expect("a fix");
     assert_eq!(
-        fix,
+        fix.as_str(),
         format!("hallpass ledger adopt --pass {} --preview", pass.display())
     );
     assert_eq!(

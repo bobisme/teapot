@@ -25,7 +25,7 @@ logged_out_detection  no-session
 started               -
 ended                 -
 browser               -
-mode_guess            browser_available=false, browser_unavailable=no Chromium, Chrome, Brave or Edge found; teapot browser and the browser crawl cannot run (HTTP mode works); fix: install Chromium or Chrome (any of chromium, google-chrome, brave-browser, microsoft-edge on PATH), or set browser.path: teapot config set browser.path /path/to/chrome, decided=false, facts=-, indicated=-, mode=-, overrides=(teapot crawl start http://127.0.0.1:<port0>/article --dry-run --mode http --project <root>/p; teapot crawl start http://127.0.0.1:<port0>/article --dry-run --mode browser --project <root>/p), reason=-
+mode_guess            browser_available=false, browser_unavailable=no Chromium, Chrome, Brave or Edge found; teapot browser and the browser crawl cannot run (HTTP mode works); fix: install Chromium or Chrome (any of chromium, google-chrome, brave-browser, microsoft-edge on PATH), or set browser.path: teapot config set browser.path /path/to/chrome, decided=false, facts=-, indicated=-, mode=-, overrides=(teapot crawl start http://127.0.0.1:<port0>/article --dry-run --mode http --project <root>/p; teapot crawl start http://127.0.0.1:<port0>/article --dry-run --mode browser --project <root>/p), overrides_redacted=false, reason=-
 sitemap               teapot sitemap show 127.0.0.1
 Note: mode: decided at the first fetch; to choose one: `teapot crawl start http://127.0.0.1:<port0>/article --dry-run --mode http --project <root>/p` or `teapot crawl start http://127.0.0.1:<port0>/article --dry-run --mode browser --project <root>/p`
 Note: no session: the crawl sends no credential of a session

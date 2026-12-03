@@ -152,7 +152,7 @@ fn a_bad_secret_or_redact_fails_the_load_naming_the_command_and_the_argument() {
     assert!(bad.contains("Did you mean `body`?"), "{bad}");
     assert!(
         bad.contains(
-            r#"Fix: write redact = one of "header", "body", "set", "url", "cookie", "kept""#
+            r#"Fix: write redact = one of "header", "body", "set", "url", "cookie", "filter", "kept""#
         ),
         "{bad}"
     );

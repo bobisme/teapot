@@ -40,6 +40,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use teapot_api::registry::CommandLine;
 
 use asupersync::Cx;
 use asupersync::sync::Notify;
@@ -398,7 +399,7 @@ fn flows_text(n: u64) -> String {
 /// The advice for rules that were `behind`; `wait` is the `leads list
 /// --wait` line that waits for them (with the caller's filters).
 #[must_use]
-pub fn advice(behind: &Behind, wait: &str) -> Advice {
+pub fn advice(behind: &Behind, wait: &CommandLine) -> Advice {
     let n = flows_text(behind.flows());
     match behind.why {
         Why::Running => Advice::new(
@@ -406,7 +407,7 @@ pub fn advice(behind: &Behind, wait: &str) -> Advice {
             RULES_RUNNING,
             format!("lead rules are still running on {n}"),
         )
-        .with_command(wait),
+        .with_command(wait.clone()),
         Why::Bound(bound) => {
             let mut message = if behind.stage == Stage::Writer {
                 format!(
@@ -422,7 +423,7 @@ pub fn advice(behind: &Behind, wait: &str) -> Advice {
                 )
             };
             let _ = write!(message, ": the list holds the leads raised so far");
-            Advice::new(AdviceLevel::Warn, RULES_BEHIND, message).with_command(wait)
+            Advice::new(AdviceLevel::Warn, RULES_BEHIND, message).with_command(wait.clone())
         }
         Why::NoEngine => Advice::new(
             AdviceLevel::Warn,
@@ -501,13 +502,16 @@ mod tests {
             stage: Stage::Passive,
             why,
         };
-        let a = advice(&b(Why::Running), "teapot leads list --wait");
+        let a = advice(
+            &b(Why::Running),
+            &CommandLine::fixed("teapot leads list --wait"),
+        );
         assert_eq!(a.kind, RULES_RUNNING);
         assert_eq!(a.message, "lead rules are still running on 3 flows");
         assert_eq!(a.command.as_deref(), Some("teapot leads list --wait"));
         let a = advice(
             &b(Why::Bound(Duration::from_secs(30))),
-            "teapot leads list --wait",
+            &CommandLine::fixed("teapot leads list --wait"),
         );
         assert_eq!(a.kind, RULES_BEHIND);
         assert!(
@@ -520,7 +524,7 @@ mod tests {
                 reached: 6,
                 ..b(Why::NoEngine)
             },
-            "x",
+            &CommandLine::fixed("x"),
         );
         assert_eq!(a.kind, RULES_NOT_RUNNING);
         assert!(a.message.contains("not run on 1 flow;"), "{}", a.message);

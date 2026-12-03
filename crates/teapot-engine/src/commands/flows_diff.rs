@@ -17,6 +17,7 @@
 mod render;
 
 use std::future::Future;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::flows::{Part, RequestRepresentation, ResponseRepresentation};
 use teapot_api::commands::flows_diff::{
@@ -270,9 +271,9 @@ fn warnings(diff: &FlowDiff, a: FlowId, b: FlowId) -> Vec<Advice> {
             item.reason
         );
         let command = if fix == "teapot flows show" {
-            format!("{fix} {id}")
+            CommandLine::with_ids("teapot flows show {}", &[&id])
         } else {
-            fix.to_owned()
+            CommandLine::fixed("teapot projects verify")
         };
         advice.push(Advice::new(AdviceLevel::Warn, kind, message).with_command(command));
     }
@@ -346,10 +347,9 @@ fn diff(
             reason::INVALID_ARGUMENTS,
             format!("--context must be 0 to {MAX_CONTEXT}"),
         )
-        .with_fix(format!(
+        .with_fix(CommandLine::with_classed(
             "teapot flows diff {} {} --context 3",
-            super::flows::shell_word(&args.a),
-            super::flows::shell_word(&args.b)
+            &[(ArgClass::Filter, &args.a), (ArgClass::Filter, &args.b)],
         )));
     }
     let reader = open_reader(ctx)?;
@@ -436,7 +436,7 @@ fn diff(
     for item in advice {
         reply = reply.advise(item);
     }
-    Ok(reply.next(format!("teapot flows show {b_id}")))
+    Ok(reply.next(CommandLine::with_ids("teapot flows show {}", &[&b_id])))
 }
 
 macro_rules! diff_handler {

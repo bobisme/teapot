@@ -31,6 +31,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use crate::text::display_safe;
 use asupersync::Cx;
@@ -59,7 +60,6 @@ use teapot_store::config::intercept::{
 use teapot_store::config::{Config, ConfigError, SECTIONS};
 
 use super::Offline;
-use super::flows::shell_word;
 use super::projects::{ProjectCtx, existing, located};
 use crate::engine::EngineCtx;
 use crate::gate::refusal::Refusal;
@@ -136,7 +136,11 @@ pub(super) fn changing() -> MutexGuard<'static, ()> {
     CHANGING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn usage(reason: &'static str, message: impl Into<String>, fix: &str) -> CommandError {
+fn usage(
+    reason: &'static str,
+    message: impl Into<String>,
+    fix: impl Into<CommandLine>,
+) -> CommandError {
     CommandError::usage(reason, message).with_fix(fix)
 }
 
@@ -252,18 +256,19 @@ fn fresh_name(section: &Section) -> String {
 }
 
 /// The `intercept rules add` command that makes `rule` again.
-fn restore_command(rule: &InterceptRule) -> String {
-    let mut words = vec![
-        "teapot intercept rules add".to_owned(),
-        shell_word(rule.filter.as_deref().unwrap_or("-")),
-        format!("--name {}", shell_word(&rule.name)),
-    ];
+fn restore_command(rule: &InterceptRule) -> CommandLine {
+    let line = CommandLine::with_classed(
+        "teapot intercept rules add {} --name {}",
+        &[
+            (ArgClass::Filter, &rule.filter.as_deref().unwrap_or("-")),
+            (ArgClass::Filter, &rule.name),
+        ],
+    );
     match rule.direction {
-        Direction::Request => {}
-        Direction::Response => words.push("--direction response".to_owned()),
-        Direction::Both => words.push("--direction both".to_owned()),
+        Direction::Request => line,
+        Direction::Response => line.with_tail("--direction response"),
+        Direction::Both => line.with_tail("--direction both"),
     }
-    words.join(" ")
 }
 
 fn add(
@@ -571,7 +576,10 @@ fn rows(live: &Intercept, now: Option<time::OffsetDateTime>) -> Vec<PausedRow> {
 
 fn queue_reply(rows: Vec<PausedRow>) -> Reply<Vec<PausedRow>> {
     match rows.first().map(|r| r.id) {
-        Some(id) => Reply::new(rows).next(format!("teapot intercept queue show {id}")),
+        Some(id) => Reply::new(rows).next(CommandLine::with_ids(
+            "teapot intercept queue show {}",
+            &[&id],
+        )),
         None => Reply::new(rows),
     }
 }
@@ -745,21 +753,27 @@ fn show(
     let reply = Reply::new(detail(&held, ctx.now_utc()));
     Ok(if held.snapshot.direction == Held::Request {
         // bn-3akz: a command that runs as printed, built from this body.
-        let edit = held
+        let resume = CommandLine::with_classed(
+            "teapot intercept queue resume {}",
+            &[(ArgClass::Filter, &args.id)],
+        );
+        let resume = match held
             .snapshot
             .request_body
             .as_deref()
             .and_then(json_edit_example)
-            .map_or_else(
-                || format!("--header {}", shell_word("X-Teapot-Edit: 1")),
-                |set| format!("--set {}", shell_word(&set)),
-            );
-        reply.next(format!(
-            "teapot intercept queue resume {} {edit} --dry-run",
-            args.id
-        ))
+        {
+            // bn-3o32: the value is a scalar of the paused body, recorded as
+            // `--set` records it: a reference, so the line is not runnable.
+            Some(set) => resume.with_tail_classed("--set {}", &[(ArgClass::Set, &set)]),
+            None => resume.with_tail("--header 'X-Teapot-Edit: 1'"),
+        };
+        reply.next(resume.with_tail("--dry-run"))
     } else {
-        reply.next(format!("teapot intercept queue resume {}", args.id))
+        reply.next(CommandLine::with_classed(
+            "teapot intercept queue resume {}",
+            &[(ArgClass::Filter, &args.id)],
+        ))
     })
 }
 
@@ -894,7 +908,7 @@ fn apply_error(id: HoldId, error: &ApplyError) -> CommandError {
     usage(
         "edit-failed",
         format!("edit {}: {detail}", error.index),
-        &format!("teapot intercept queue show {}", id.0),
+        CommandLine::with_ids("teapot intercept queue show {}", &[&id.0]),
     )
 }
 
@@ -954,7 +968,7 @@ fn resume_receipt(held: &HeldFlow, what: &str, destination: &Destination) -> Que
 
 fn after<T>(reply: Reply<T>, held: &HeldFlow) -> Reply<T> {
     match held.flow {
-        Some(flow) => reply.next(format!("teapot flows show {}", flow.0)),
+        Some(flow) => reply.next(CommandLine::with_ids("teapot flows show {}", &[&flow.0])),
         None => reply.next("teapot intercept queue list"),
     }
 }
@@ -1051,6 +1065,7 @@ fn resume_response(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn resume(
     ctx: &impl InterceptCtx,
     args: &QueueResumeArgs,
@@ -1092,7 +1107,10 @@ fn resume(
                     "dry-run",
                     "nothing was decided; the flow is still paused",
                 ))
-                .next(format!("teapot intercept queue resume {}", args.id)));
+                .next(CommandLine::with_classed(
+                    "teapot intercept queue resume {}",
+                    &[(ArgClass::Filter, &args.id)],
+                )));
         }
         live.queue()
             .resume(id, Decision::Forward)

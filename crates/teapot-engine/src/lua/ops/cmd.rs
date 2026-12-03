@@ -39,6 +39,7 @@
 //! Owner: bn-125r.
 
 use std::sync::{Arc, OnceLock};
+use teapot_api::registry::CommandLine;
 
 use serde_json::{Map, Value, json};
 use teapot_api::registry::{
@@ -208,7 +209,7 @@ pub fn refusal(name: &str) -> Option<CommandError> {
                 entry.why
             ),
         )
-        .with_fix(format!("teapot {}", name.replace('.', " "))),
+        .with_fix(CommandLine::for_command(&name.replace('.', " "))),
     )
 }
 
@@ -331,7 +332,7 @@ impl Middleware for ScriptRules {
                     "{name}: {arg} = \"-\" reads standard input, which a script does not have; put the text itself in {arg}"
                 ),
             )
-            .with_fix(format!("teapot {words} --help")));
+            .with_fix(CommandLine::for_command(&words).with_tail("--help")));
         }
         Ok(())
     }

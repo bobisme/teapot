@@ -1516,7 +1516,7 @@ pub struct TopicBrief {
     /// One line: what it gets done.
     pub summary: String,
     /// The command to read it.
-    pub command: String,
+    pub command: crate::registry::CommandLine,
 }
 
 /// One step, as data.
@@ -1525,7 +1525,7 @@ pub struct StepOut {
     /// What the step does and when to take it.
     pub comment: String,
     /// The command line.
-    pub command: String,
+    pub command: crate::registry::CommandLine,
 }
 
 /// One recipe.
@@ -1699,7 +1699,10 @@ pub fn answer(infos: &[CommandInfo], name: Option<&str>) -> Result<GuideOutput, 
                 .map(|t| TopicBrief {
                     topic: t.name.to_owned(),
                     summary: t.summary.to_owned(),
-                    command: format!("teapot guide {}", t.name),
+                    command: crate::registry::CommandLine::with_classed(
+                        "teapot guide {}",
+                        &[(crate::registry::ArgClass::Kept, &t.name)],
+                    ),
                 })
                 .collect(),
         ));
@@ -1741,7 +1744,7 @@ pub fn answer(infos: &[CommandInfo], name: Option<&str>) -> Result<GuideOutput, 
             .iter()
             .map(|s| StepOut {
                 comment: s.comment.to_owned(),
-                command: s.command.to_owned(),
+                command: crate::registry::CommandLine::fixed(s.command),
             })
             .collect(),
         commands,

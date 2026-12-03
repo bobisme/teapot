@@ -215,7 +215,7 @@ impl Command for RulesAdd {
     .destructive(Destructive::HumanOnly)
     .args(&[
         ArgHint::positional("kind").value_name("KIND"),
-        ArgHint::positional("filter").value_name("FILTER"),
+        ArgHint::positional("filter").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::positional("args")
             .redact(Redaction::RuleArgs)
             .value_name("ARGS"),

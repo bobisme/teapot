@@ -496,7 +496,7 @@ mod tests {
     fn row(id: u64) -> Row {
         // From JSON, so a new optional column does not break the test.
         Arc::new(
-            serde_json::from_value(serde_json::json!({
+            teapot_api::registry::from_wire(serde_json::json!({
                 "id": id, "state": "complete", "started_at": "", "websocket": false,
             }))
             .expect("a minimal flow row"),

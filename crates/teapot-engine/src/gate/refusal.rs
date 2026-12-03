@@ -27,11 +27,11 @@
 //!
 //! Owner: bn-3e1.
 
-use std::borrow::Cow;
 use std::fmt;
 use std::net::SocketAddr;
 
 use serde::Serialize;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use crate::upstream::gate_hook::Admission;
 
@@ -112,7 +112,7 @@ pub struct Refusal {
     /// The step (usually a command) that fixes it, when there is one.
     /// Display-safe. Fixed text, except for `name-not-canonical`, whose fix
     /// names the canonical spelling.
-    pub fix: Option<Cow<'static, str>>,
+    pub fix: Option<CommandLine>,
     /// The socket address refused, when the refusal is about one.
     pub address: Option<SocketAddr>,
     /// The canonical name asked about, when there was one.
@@ -126,7 +126,7 @@ impl Refusal {
         Self {
             code,
             message: safe(message.as_ref()),
-            fix: teapot_fix(code).map(Cow::Borrowed),
+            fix: teapot_fix(code).map(CommandLine::fixed),
             address: None,
             name: None,
         }
@@ -142,9 +142,10 @@ impl Refusal {
             message: safe(&format!(
                 "the {source} writes {name} in another spelling (a trailing dot, a full-stop variant or Unicode); this destination lists names and a server may route that spelling to another host, so the request is not sent"
             )),
-            fix: Some(Cow::Owned(safe(&format!(
-                "write the host as `{name}` (ASCII, no trailing dot; letter case does not matter); teapot does not rewrite what the client sent"
-            )))),
+            fix: Some(CommandLine::with_classed(
+                "write the host as `{}` (ASCII, no trailing dot; letter case does not matter); teapot does not rewrite what the client sent",
+                &[(ArgClass::Filter, &safe(name))],
+            )),
             address: None,
             name: Some(safe(name).into_boxed_str()),
         }
@@ -161,7 +162,7 @@ impl Refusal {
         Self {
             code: RefusalCode::Pass(refusal.code),
             message: safe(&refusal.message),
-            fix: hallpass_fix(refusal.code).map(Cow::Borrowed),
+            fix: hallpass_fix(refusal.code).map(CommandLine::fixed),
             address,
             name: name.map(|n| safe(n).into_boxed_str()),
         }
@@ -187,7 +188,7 @@ impl Refusal {
         let mut out = self.line_without_fix();
         if let Some(fix) = &self.fix {
             out.push_str("; fix: ");
-            out.push_str(fix);
+            out.push_str(fix.as_str());
         }
         out
     }

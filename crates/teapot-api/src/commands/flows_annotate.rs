@@ -1,3 +1,7 @@
+// base blob: 4ca2667c48ed7b24815d7ddc09a714c39ae46b4b
+// side epoch blob: 768eaaa5013e0d6e0f8aeacca7b09b76607e2c69
+// side bn-3o32 blob: 794e5731005a6779edb5b9572459c70c1803baa6
+
 //! `flows tag|note|delete` arguments and results (plan 6.4, 6.6, 7 levels, 7.1).
 //! `delete` is destructive level 2.
 //!
@@ -79,7 +83,7 @@ impl Command for FlowsTag {
     .offline()
     .args(&[
         ArgHint::positional("target").flow_list()
-                .redact(Redaction::Kept).value_name("FLOW|FILTER"),
+                .redact(Redaction::Filter).value_name("FLOW|FILTER"),
         ArgHint::positional("tags").value_name("TAG"),
     ])
     .examples(&[
@@ -147,7 +151,7 @@ impl Command for FlowsNote {
         .mutating()
         .offline()
         .args(&[
-            ArgHint::positional("flow").flow().value_name("FLOW"),
+            ArgHint::positional("flow").flow().redact(Redaction::Filter).value_name("FLOW"),
             ArgHint::positional("text").value_name("TEXT"),
         ])
         .examples(&[
@@ -229,7 +233,7 @@ impl Command for FlowsDelete {
     .offline()
     .destructive(Destructive::Confirm)
     .args(&[ArgHint::positional("target").flow_list()
-                .redact(Redaction::Kept).value_name("FLOW|FILTER")])
+                .redact(Redaction::Filter).value_name("FLOW|FILTER")])
     .examples(&[
         Example::new("See what would go", "teapot flows delete 412 --dry-run"),
         Example::new("Delete one flow", "teapot flows delete 412 --yes"),

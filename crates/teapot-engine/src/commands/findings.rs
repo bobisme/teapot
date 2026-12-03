@@ -35,14 +35,15 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::future::{Future, ready};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use serde_json::{Map, Value};
 use teapot_api::commands::findings::{
-    DEFAULT_LIMIT, EvidenceFlow, FindingDetail, FindingDismissed, FindingEndpoint, FindingListRow,
-    FindingPoint, FindingRepro, FindingStateChanged, FindingsActivity, FindingsDismiss,
-    FindingsDismissArgs, FindingsFix, FindingsList, FindingsListArgs, FindingsListed,
-    FindingsReopen, FindingsShow, FindingsShowArgs, FindingsStateArgs, MAX_EVIDENCE, MAX_LIMIT,
-    MAX_REASON, MAX_STATE_REASON, RaceFindingEvidence, SeverityCounts, release_span_text,
+    EvidenceFlow, FindingDetail, FindingDismissed, FindingEndpoint, FindingListRow, FindingPoint,
+    FindingRepro, FindingStateChanged, FindingsActivity, FindingsDismiss, FindingsDismissArgs,
+    FindingsFix, FindingsList, FindingsListArgs, FindingsListed, FindingsReopen, FindingsShow,
+    FindingsShowArgs, FindingsStateArgs, MAX_EVIDENCE, MAX_LIMIT, MAX_REASON, MAX_STATE_REASON,
+    RaceFindingEvidence, SeverityCounts, release_span_text,
 };
 use teapot_api::commands::flows_race::{
     CHECK_ID as RACE_CHECK_ID, JOB_KIND as RACE_JOB_KIND, REPRO_STATE,
@@ -60,7 +61,6 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::Offline;
-use super::flows::shell_word;
 use super::projects::{ProjectCtx, existing};
 use crate::clock::{SharedClock, SystemClock};
 use crate::engine::EngineCtx;
@@ -567,38 +567,12 @@ fn counts(conn: &Connection, base: &FindingQuery<'_>) -> Result<SeverityCounts, 
 }
 
 /// The command for the page after `after`, with the filters of `args`.
-fn page_command(args: &FindingsListArgs, after: i64) -> String {
-    let mut cmd = String::from("teapot findings list");
-    for (flag, values) in [
-        ("--severity", &args.severity),
-        ("--check", &args.check),
-        ("--state", &args.state),
-    ] {
-        for v in values {
-            let _ = write!(cmd, " {flag} {}", shell_word(v));
-        }
-    }
-    for (flag, value) in [
-        ("--min-severity", &args.min_severity),
-        ("--host", &args.host),
-        ("--group", &args.group),
-        ("--fail-on", &args.fail_on),
-    ] {
-        if let Some(v) = value {
-            let _ = write!(cmd, " {flag} {}", shell_word(v));
-        }
-    }
-    if let Some(job) = args.job {
-        let _ = write!(cmd, " --job {job}");
-    }
-    if args.ungrouped {
-        cmd.push_str(" --ungrouped");
-    }
-    if args.limit != DEFAULT_LIMIT {
-        let _ = write!(cmd, " --limit {}", args.limit);
-    }
-    let _ = write!(cmd, " --after {after}");
-    cmd
+fn page_command(args: &FindingsListArgs, after: i64) -> CommandLine {
+    teapot_api::registry::call_command::<FindingsList>(&FindingsListArgs {
+        after: u64::try_from(after).ok(),
+        ..args.clone()
+    })
+    .unwrap_or_else(|| CommandLine::fixed("teapot findings list --help"))
 }
 
 /// `--fail-on`: the open findings at or above the threshold under the
@@ -699,7 +673,10 @@ pub fn list_reply(
         );
     }
     if let Some(first) = &first {
-        reply = reply.next(format!("teapot findings show {}", first.id));
+        reply = reply.next(CommandLine::with_classed(
+            "teapot findings show {}",
+            &[(ArgClass::Filter, &first.id)],
+        ));
         if first.findings > 1
             && let Some(group) = &first.group
         {
@@ -709,9 +686,9 @@ pub fn list_reply(
                     "group",
                     format!("{} findings share this group", first.findings),
                 )
-                .with_command(format!(
+                .with_command(CommandLine::with_classed(
                     "teapot findings list --group {} --ungrouped",
-                    shell_word(group)
+                    &[(ArgClass::Filter, &group)],
                 )),
             );
         }
@@ -1130,7 +1107,7 @@ pub fn show_reply(
     detail.text = page(&detail);
     let mut reply = Reply::new(detail);
     reply = match first_flow {
-        Some(flow) => reply.next(format!("teapot flows show {flow}")),
+        Some(flow) => reply.next(CommandLine::with_ids("teapot flows show {}", &[&flow])),
         None => reply.next("teapot findings list"),
     };
     if args.values {
@@ -1366,7 +1343,10 @@ async fn state_reply<C: FindingsHost>(
                     row.id
                 ),
             )
-            .with_fix(format!("teapot findings reopen {} --reason TEXT", row.id)));
+            .with_fix(CommandLine::with_ids(
+                "teapot findings reopen {} --reason TEXT",
+                &[&row.id],
+            )));
         }
         Moved::Already(row) => {
             let state = row.state;
@@ -1409,7 +1389,7 @@ async fn state_reply<C: FindingsHost>(
             format!("{result}: nothing changed"),
         ));
     }
-    Ok(reply.next(format!("teapot findings show {id}")))
+    Ok(reply.next(CommandLine::with_ids("teapot findings show {}", &[&id])))
 }
 
 // ---- Handlers -------------------------------------------------------------------

@@ -96,8 +96,7 @@ use std::time::Duration;
 use asupersync::Cx;
 use asupersync::signal::{Signal, SignalKind, signal};
 use serde::Deserialize;
-use teapot_api::registry::argv::shell_quote;
-use teapot_api::registry::{ErrorClass, Exit, Failure};
+use teapot_api::registry::{ArgClass, CommandLine, ErrorClass, Exit, Failure};
 use teapot_api::socket::dir::{BadProjectKey, ProjectKey, SocketDirError, SocketPaths};
 use teapot_core::dirs::{self, DirsError, Env};
 use teapot_store::config::hosts::Hosts;
@@ -541,7 +540,7 @@ pub enum EnforceError {
         /// The destinations playpen refuses.
         destinations: Vec<NotEnforceable>,
         /// The same command with `--no-enforce` ([`no_enforce_command`]).
-        fix: String,
+        fix: CommandLine,
     },
 }
 
@@ -580,32 +579,42 @@ impl Failure for EnforceError {
         }
     }
 
-    fn fix(&self) -> Option<String> {
+    fn fix(&self) -> Option<CommandLine> {
         match self {
-            Self::NoPass => Some("teapot pass attach FILE (or --pass FILE), or --no-enforce".to_owned()),
-            Self::NotLinux => Some("run without --enforce: teapot's own gate applies the pass".to_owned()),
-            Self::PlaypenMissing => Some(format!(
-                "install playpen (cargo build --release in its repository) and put it in PATH or set {PLAYPEN_ENV}, or --no-enforce"
+            Self::NoPass => Some(CommandLine::fixed(
+                "teapot pass attach FILE (or --pass FILE), or --no-enforce",
             )),
-            Self::PlaypenTooOld(_) => Some(format!(
-                "install playpen {MIN_VERSION} or later, or --no-enforce"
+            Self::NotLinux => Some(CommandLine::fixed(
+                "run without --enforce: teapot's own gate applies the pass",
             )),
-            Self::PassAccountingUnsupported(_) => Some(
-                "install a playpen with the matching pass broker, or explicitly use --no-enforce"
-                    .to_owned(),
-            ),
-            Self::DoctorFailed(_) | Self::NotStarted(_) => Some("playpen doctor".to_owned()),
-            Self::Refused(_) => Some("teapot pass show".to_owned()),
+            Self::PlaypenMissing => Some(CommandLine::with_classed(
+                "install playpen (cargo build --release in its repository) and put it in PATH or set {}, or --no-enforce",
+                &[(ArgClass::Kept, &PLAYPEN_ENV)],
+            )),
+            Self::PlaypenTooOld(_) => Some(CommandLine::with_classed(
+                "install playpen {} or later, or --no-enforce",
+                &[(ArgClass::Kept, &MIN_VERSION)],
+            )),
+            Self::PassAccountingUnsupported(_) => Some(CommandLine::fixed(
+                "install a playpen with the matching pass broker, or explicitly use --no-enforce",
+            )),
+            Self::DoctorFailed(_) | Self::NotStarted(_) => {
+                Some(CommandLine::fixed("playpen doctor"))
+            }
+            Self::Refused(_) => Some(CommandLine::fixed("teapot pass show")),
             Self::Project(ProjectError::Lock(LockError::Held { .. })) => {
-                Some("teapot proxy status".to_owned())
+                Some(CommandLine::fixed("teapot proxy status"))
             }
             Self::SocketDir(e) => e.fix(),
-            Self::Pass { path, .. } => Some(format!("hallpass status --pass {}", path.display())),
-            Self::RunOutside => Some(
-                "start the command from a shell inside the sandbox: teapot run -- sh, from the enforced engine's terminal"
-                    .to_owned(),
-            ),
-            Self::NotEnforceable { fix, .. } => Some(fix.clone()),
+            Self::Pass { path, .. } => Some(CommandLine::with_classed(
+                "hallpass status --pass {}",
+                &[(ArgClass::Filter, &path.display())],
+            )),
+            Self::RunOutside => Some(CommandLine::fixed(
+                "start the command from a shell inside the sandbox: teapot run -- sh, from the enforced engine's terminal",
+            )),
+            // A line recording changed is no fix (its words are in the pass's command).
+            Self::NotEnforceable { fix, .. } => fix.clone().runnable().0,
             _ => None,
         }
     }
@@ -796,37 +805,35 @@ pub fn not_enforceable(pass: &hallpass::Pass, only: &[String]) -> Vec<NotEnforce
 /// `command` (its program first) as a `teapot` command run without enforcement.
 ///
 /// `--enforce` and `--no-enforce` are removed; `--no-enforce` and, when it
-/// has none, `--project project` are added before a `--` that ends the
-/// options.
+/// has none, `--project project` are added.
+///
+/// bn-3o32: the arguments are parsed as the registered command they are and
+/// printed from the arguments as the audit log records them (a header, a
+/// body, a setting, a rule's words or a program's words is a reference), so
+/// no argument is repeated as typed; the line is marked redacted when
+/// recording changed it. Words that are no registered command give a line
+/// with no arguments, also marked.
 #[must_use]
-pub fn no_enforce_command(command: &[OsString], project: &Path) -> String {
+pub fn no_enforce_command(command: &[OsString], project: &Path) -> CommandLine {
     let args: Vec<String> = command
         .iter()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    // `--enforce` and `--no-enforce` before the `--` that ends the options.
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    let (head, tail) = args.split_at(end);
-    let has_project = head
-        .iter()
-        .any(|a| a == "--project" || a.starts_with("--project="));
-    let mut words = vec!["teapot".to_owned()];
-    words.extend(
-        head.iter()
-            .filter(|a| *a != "--enforce" && *a != "--no-enforce")
-            .cloned(),
-    );
-    words.push("--no-enforce".to_owned());
-    if !has_project {
-        words.push("--project".to_owned());
-        words.push(project.to_string_lossy().into_owned());
-    }
-    words.extend(tail.iter().cloned());
-    words
-        .iter()
-        .map(|w| shell_quote(w))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let args: Vec<String> = args
+        .into_iter()
+        .enumerate()
+        .filter(|(i, a)| *i >= end || (a != "--enforce" && a != "--no-enforce"))
+        .map(|(_, a)| a)
+        .collect();
+    let project = project.to_string_lossy().into_owned();
+    CommandLine::from_words_with(&args, move |globals| {
+        globals.enforce = Some(false);
+        globals.project.get_or_insert(project);
+    })
+    .unwrap_or_else(|| CommandLine::withheld("teapot --no-enforce"))
 }
 
 /// A pinned name and address passed to playpen as `--host NAME=ADDR`.
@@ -1755,21 +1762,61 @@ mod tests {
                 &argv(&["/usr/bin/teapot", "proxy", "start", "--detach", "--enforce"]),
                 project
             ),
-            "teapot proxy start --detach --no-enforce --project '/w/my project'"
-        );
-        assert_eq!(
-            no_enforce_command(
-                &argv(&["teapot", "--project", "/p", "run", "--", "sh", "--enforce"]),
-                project
-            ),
-            "teapot --project /p run --no-enforce -- sh --enforce"
+            "teapot proxy start --detach --project '/w/my project' --no-enforce"
         );
         assert_eq!(
             no_enforce_command(
                 &argv(&["teapot", "browser", "--project=/p", "--no-enforce"]),
                 project
             ),
-            "teapot browser --project=/p --no-enforce"
+            "teapot browser --project /p --no-enforce"
+        );
+        // The TUI's own line has no command: its global flags only.
+        assert_eq!(
+            no_enforce_command(&argv(&["teapot", "--pass", "p.toml"]), project),
+            "teapot --project '/w/my project' --pass p.toml --no-enforce"
+        );
+        // bn-3o32: the words of a program are references to the audit log,
+        // so a line that repeats them is not offered as a command.
+        let run = no_enforce_command(
+            &argv(&["teapot", "--project", "/p", "run", "--", "sh", "--enforce"]),
+            project,
+        );
+        assert!(run.is_redacted(), "{run}");
+        assert!(!run.as_str().contains("--enforce"), "{run}");
+        // A header argument is a reference in the audit log: never printed.
+        let header = no_enforce_command(
+            &argv(&[
+                "teapot",
+                "requests",
+                "send",
+                "GET",
+                "http://app.test/a",
+                "--header",
+                "X-Custom: zq8Lw2vT0pOpaqueMarker",
+            ]),
+            project,
+        );
+        assert!(header.is_redacted(), "{header}");
+        assert!(
+            !header.as_str().contains("zq8Lw2vT0pOpaqueMarker"),
+            "{header}"
+        );
+        // Words that are no registered command: a line with no arguments,
+        // never a command.
+        let unknown = no_enforce_command(
+            &argv(&[
+                "teapot",
+                "nonesuch",
+                "--header",
+                "X: zq8Lw2vT0pOpaqueMarker",
+            ]),
+            project,
+        );
+        assert!(unknown.is_redacted(), "{unknown}");
+        assert!(
+            !unknown.as_str().contains("zq8Lw2vT0pOpaqueMarker"),
+            "{unknown}"
         );
         let err = EnforceError::NotEnforceable {
             destinations: vec![NotEnforceable {
@@ -1823,7 +1870,7 @@ mod tests {
         assert_eq!(err.reason(), PASS_NOT_ENFORCEABLE);
         let fix = err.fix().expect("fix");
         assert!(
-            fix.starts_with("teapot proxy start --no-enforce --project "),
+            fix.starts_with("teapot proxy start --project ") && fix.ends_with(" --no-enforce"),
             "{fix}"
         );
         // Nothing was made: no project, no socket directory.

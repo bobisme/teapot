@@ -46,6 +46,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::doctor::{CheckStatus, Doctor, DoctorArgs, DoctorCheck};
 use teapot_api::registry::ClientKind;
@@ -108,7 +109,7 @@ pub struct Outcome {
     /// One line.
     pub detail: String,
     /// What to do about it; absent for ok.
-    pub fix: Option<String>,
+    pub fix: Option<CommandLine>,
 }
 
 impl Outcome {
@@ -120,7 +121,7 @@ impl Outcome {
         }
     }
 
-    fn warn(detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    fn warn(detail: impl Into<String>, fix: impl Into<CommandLine>) -> Self {
         Self {
             status: CheckStatus::Warn,
             detail: one_line(&detail.into()),
@@ -128,7 +129,7 @@ impl Outcome {
         }
     }
 
-    fn fail(detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    fn fail(detail: impl Into<String>, fix: impl Into<CommandLine>) -> Self {
         Self {
             status: CheckStatus::Fail,
             detail: one_line(&detail.into()),
@@ -652,8 +653,7 @@ pub fn reply(checks: Vec<DoctorCheck>) -> Reply<Vec<DoctorCheck>> {
     let next = failed
         .iter()
         .filter_map(|c| c.fix.as_deref())
-        .find(|fix| fix.starts_with("teapot "))
-        .map(str::to_owned);
+        .find_map(CommandLine::stored);
     let summary = (!failed.is_empty()).then(|| {
         let names: Vec<&str> = failed.iter().map(|c| c.id.as_str()).collect();
         format!("{} check(s) failed: {}", failed.len(), names.join(", "))
@@ -882,20 +882,26 @@ fn directory(label: &str, path: &Path, uid: u32, privacy: Privacy) -> Outcome {
         Err(e) => {
             return Outcome::fail(
                 format!("{label} {} cannot be inspected: {e}", shown(path)),
-                format!("check the permissions of {}", shown(path)),
+                CommandLine::with_classed(
+                    "check the permissions of {}",
+                    &[(ArgClass::Filter, &shown(path))],
+                ),
             );
         }
     };
     if meta.file_type().is_symlink() {
         return Outcome::fail(
             format!("{label} {} is a symbolic link", shown(path)),
-            format!("replace the link with a real directory: {}", shown(path)),
+            CommandLine::with_classed(
+                "replace the link with a real directory: {}",
+                &[(ArgClass::Filter, &shown(path))],
+            ),
         );
     }
     if !meta.is_dir() {
         return Outcome::fail(
             format!("{label} {} is not a directory", shown(path)),
-            format!("move {} away", shown(path)),
+            CommandLine::with_classed("move {} away", &[(ArgClass::Filter, &shown(path))]),
         );
     }
     let mode = meta.permissions().mode() & 0o7777;
@@ -909,7 +915,7 @@ fn directory(label: &str, path: &Path, uid: u32, privacy: Privacy) -> Outcome {
             "use a directory of your own",
         );
     }
-    let fix = format!("chmod 700 {}", shown(path));
+    let fix = CommandLine::with_classed("chmod 700 {}", &[(ArgClass::Filter, &shown(path))]);
     let (open_bits, wide) = match privacy {
         Privacy::Shared => (mode & 0o022, mode & 0o077),
         Privacy::Private => (mode & 0o077, 0),
@@ -980,8 +986,11 @@ impl Check for ConfigFile {
     }
 }
 
-fn config_fix(path: &Path) -> String {
-    format!("edit {}, then run `teapot config reload`", shown(path))
+fn config_fix(path: &Path) -> CommandLine {
+    CommandLine::with_classed(
+        "edit {}, then run `teapot config reload`",
+        &[(ArgClass::Filter, &shown(path))],
+    )
 }
 
 // -- database
@@ -1010,7 +1019,7 @@ impl Check for Database {
             return Outcome::ok("no project here yet (`teapot projects init` makes one)");
         };
         let path = dir.db_path();
-        let verify = "teapot projects verify";
+        let verify = CommandLine::fixed("teapot projects verify");
         let header = match read_header(&path) {
             Ok(header) => header,
             Err(why) => return Outcome::fail(format!("{}: {why}", shown(&path)), verify),
@@ -1159,7 +1168,10 @@ impl Check for EngineState {
             Err(e) => {
                 return Outcome::fail(
                     format!("cannot tell whether an engine runs: {e}"),
-                    format!("check the permissions of {}", shown(&lock_path)),
+                    CommandLine::with_classed(
+                        "check the permissions of {}",
+                        &[(ArgClass::Filter, &shown(&lock_path))],
+                    ),
                 );
             }
         };
@@ -1292,9 +1304,13 @@ impl Check for PassFile {
                     "pass {} loads (bound to the running engine)",
                     shown(path)
                 )),
-                Err(e) => {
-                    Outcome::fail(e.to_string(), format!("teapot pass check {}", shown(path)))
-                }
+                Err(e) => Outcome::fail(
+                    e.to_string(),
+                    CommandLine::with_classed(
+                        "teapot pass check {}",
+                        &[(ArgClass::Filter, &shown(path))],
+                    ),
+                ),
             };
         }
         let settings = cx.settings();
@@ -1324,7 +1340,10 @@ impl Check for PassFile {
             )),
             Err(e) => Outcome::fail(
                 e.to_string(),
-                format!("teapot pass check {}", shown(&location.path)),
+                CommandLine::with_classed(
+                    "teapot pass check {}",
+                    &[(ArgClass::Filter, &shown(&location.path))],
+                ),
             ),
         }
     }
@@ -1371,7 +1390,10 @@ impl Check for Disk {
         if free < budget.min_free {
             return Outcome::fail(
                 format!("{facts}: capture would stop at once"),
-                format!("free disk space, or lower the budget (`{set}`)"),
+                CommandLine::with_classed(
+                    "free disk space, or lower the budget (`{}`)",
+                    &[(ArgClass::Kept, &set)],
+                ),
             );
         }
         if free < budget.min_free.saturating_add(budget.max_store) {
@@ -1458,8 +1480,9 @@ impl Check for Descriptors {
         let facts = format!(
             "the open-file limit is {limit} and `proxy.max-connections` is {cap} (about {wanted} descriptors at the cap)"
         );
-        let fix = format!(
-            "raise the limit (`ulimit -n {wanted}`), or lower `proxy.max-connections` (`teapot config set proxy.max-connections <n>`)"
+        let fix = CommandLine::with_classed(
+            "raise the limit (`ulimit -n {}`), or lower `proxy.max-connections` (`teapot config set proxy.max-connections <n>`)",
+            &[(ArgClass::Kept, &wanted)],
         );
         if limit < cap {
             Outcome::fail(

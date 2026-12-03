@@ -34,6 +34,7 @@
 use std::future::{Future, ready};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use crate::text::display_safe;
 use teapot_api::commands::rules::{
@@ -52,7 +53,7 @@ use teapot_store::open;
 use teapot_store::query::{FlowReader, ListOptions, Order, ScanLimits, SortKey};
 
 use super::Offline;
-use super::flows::{open_reader, shell_word};
+use super::flows::open_reader;
 use super::pass::PassCtx;
 use super::projects::{ProjectCtx, existing};
 use super::scope::scope_in_force;
@@ -430,7 +431,7 @@ fn uncovered_hosts(filter: &Filter, scope: &Scope) -> Vec<String> {
 }
 
 fn scope_refusal(hosts: &[String]) -> CommandError {
-    let fix = format!("teapot scope add {}", shell_word(&hosts[0]));
+    let fix = CommandLine::with_classed("teapot scope add {}", &[(ArgClass::Filter, &hosts[0])]);
     let named: Vec<String> = hosts.iter().map(|h| format!("`{}`", safe(h))).collect();
     CommandError::refused(
         "out-of-scope-host",
@@ -452,7 +453,11 @@ fn scope_refusal(hosts: &[String]) -> CommandError {
 
 // ---- add ----------------------------------------------------------------------
 
-fn usage(reason: &'static str, message: impl Into<String>, fix: &str) -> CommandError {
+fn usage(
+    reason: &'static str,
+    message: impl Into<String>,
+    fix: impl Into<CommandLine>,
+) -> CommandError {
     CommandError::usage(reason, message).with_fix(fix)
 }
 
@@ -473,11 +478,11 @@ fn build(args: &RulesAddArgs, name: &str) -> Result<Rule, CommandError> {
     rule.regex = args.regex;
 
     let words = kind.as_str();
-    let wrong = |wanted: &str, example: &str| {
+    let wrong = |wanted: &str, example: &'static str| {
         usage(
             "wrong-arguments",
             format!("a {words} rule takes {wanted}"),
-            example,
+            CommandLine::fixed(example),
         )
     };
     let given = args.args.as_slice();
@@ -685,7 +690,7 @@ fn add<C: RulesCtx>(ctx: &C, args: &RulesAddArgs) -> Result<Reply<Vec<RuleChange
                     "rule `{name}` reads a file on this machine, so it does nothing until you approve it; approve it at a terminal"
                 ),
             )
-            .with_command(format!("teapot rules approve {name}")),
+            .with_command(CommandLine::with_classed("teapot rules approve {}", &[(ArgClass::Filter, &name)])),
         );
     }
     if rule.filter.is_none() {
@@ -708,60 +713,84 @@ fn approve_rule(ctx: &impl RulesCtx, rule: &Rule) -> Result<(), CommandError> {
 }
 
 /// The `rules add` command that makes `rule` again.
-fn restore_command(rule: &Rule) -> String {
-    let mut words: Vec<String> = vec![
-        "teapot".to_owned(),
-        "rules".to_owned(),
-        "add".to_owned(),
-        rule.kind.as_str().to_owned(),
-        shell_word(rule.filter.as_deref().unwrap_or("-")),
-    ];
-    let mut flags: Vec<String> = Vec::new();
+///
+/// bn-3o32: each word is recorded by the class `rules add` declares for it
+/// (the audit log's classes): a header's value and a replace rule's pattern
+/// and replacement are references, so a line that holds one is marked
+/// redacted and never offered as a command.
+fn restore_command(rule: &Rule) -> CommandLine {
+    let mut line = CommandLine::with_classed(
+        "teapot rules add {} {}",
+        &[
+            (ArgClass::Kept, &rule.kind.as_str()),
+            (ArgClass::Filter, &rule.filter.as_deref().unwrap_or("-")),
+        ],
+    );
+    let mut flags: Vec<CommandLine> = Vec::new();
+    let word = |line: CommandLine, class: ArgClass, v: &dyn std::fmt::Display| {
+        line.with_tail_classed("{}", &[(class, v)])
+    };
     match rule.kind {
         Kind::Block => {}
-        Kind::MapRemote => words.extend(rule.to.iter().map(|v| shell_word(v))),
+        Kind::MapRemote => {
+            if let Some(v) = &rule.to {
+                line = word(line, ArgClass::Url, v);
+            }
+        }
         Kind::MapLocal => {
-            words.extend(rule.path.iter().map(|v| shell_word(v)));
+            if let Some(v) = &rule.path {
+                line = word(line, ArgClass::Kept, v);
+            }
             if let Some(status) = rule.status {
-                flags.push(format!("--status {status}"));
+                flags.push(CommandLine::with_ids("--status {}", &[&status]));
             }
             if let Some(ct) = &rule.content_type {
-                flags.push(format!("--content-type {}", shell_word(ct)));
+                flags.push(CommandLine::with_classed(
+                    "--content-type {}",
+                    &[(ArgClass::Filter, ct)],
+                ));
             }
         }
         Kind::SetHeader => {
             let header = rule.header.as_deref().unwrap_or_default();
             if let Some(value) = &rule.value {
-                words.push(shell_word(&format!("{header}: {value}")));
+                line = word(line, ArgClass::Header, &format!("{header}: {value}"));
             } else {
-                words.push(shell_word(header));
-                flags.push("--remove".to_owned());
+                line = word(line, ArgClass::Filter, &header);
+                flags.push(CommandLine::fixed("--remove"));
             }
         }
         Kind::Replace => {
-            words.extend(rule.pattern.iter().map(|v| shell_word(v)));
+            if let Some(v) = &rule.pattern {
+                line = word(line, ArgClass::Words, v);
+            }
             if let Some(replacement) = rule.replacement.as_ref().filter(|r| !r.is_empty()) {
-                words.push(shell_word(replacement));
+                line = word(line, ArgClass::Words, replacement);
             }
             if rule.regex {
-                flags.push("--regex".to_owned());
+                flags.push(CommandLine::fixed("--regex"));
             }
             if rule.target == Some(Target::Headers) {
-                flags.push("--target headers".to_owned());
+                flags.push(CommandLine::fixed("--target headers"));
             }
         }
     }
-    flags.push(format!("--name {}", shell_word(&rule.name)));
+    flags.push(CommandLine::with_classed(
+        "--name {}",
+        &[(ArgClass::Filter, &rule.name)],
+    ));
     match rule.direction {
         Direction::Request => {}
-        Direction::Response => flags.push("--direction response".to_owned()),
-        Direction::Both => flags.push("--direction both".to_owned()),
+        Direction::Response => flags.push(CommandLine::fixed("--direction response")),
+        Direction::Both => flags.push(CommandLine::fixed("--direction both")),
     }
     if rule.order != 0 {
-        flags.push(format!("--order={}", rule.order));
+        flags.push(CommandLine::with_ids("--order={}", &[&rule.order]));
     }
-    words.extend(flags);
-    words.join(" ")
+    for flag in flags {
+        line = line.then(&flag);
+    }
+    line
 }
 
 // ---- list ---------------------------------------------------------------------
@@ -795,7 +824,10 @@ fn list(ctx: &impl RulesCtx) -> Result<Reply<Vec<RuleRow>>, CommandError> {
                     r.name
                 ),
             )
-            .with_command(format!("teapot rules approve {}", r.name)),
+            .with_command(CommandLine::with_classed(
+                "teapot rules approve {}",
+                &[(ArgClass::Filter, &r.name)],
+            )),
         );
     }
     for r in rows.iter().filter(|r| r.status == "invalid") {
@@ -861,7 +893,10 @@ fn toggle<C: RulesCtx>(
                 "approval-needed",
                 format!("rule `{name}` is on but not approved, so it still does nothing"),
             )
-            .with_command(format!("teapot rules approve {name}")),
+            .with_command(CommandLine::with_classed(
+                "teapot rules approve {}",
+                &[(ArgClass::Filter, &name)],
+            )),
         );
     }
     Ok(reply.next("teapot rules list"))
@@ -917,7 +952,10 @@ fn approve<C: RulesCtx>(
                 "still-off",
                 format!("rule `{}` is approved but switched off", safe(&rule.name)),
             )
-            .with_command(format!("teapot rules toggle {}", shell_word(&rule.name))),
+            .with_command(CommandLine::with_classed(
+                "teapot rules toggle {}",
+                &[(ArgClass::Filter, &rule.name)],
+            )),
         );
     }
     Ok(reply.next("teapot rules list"))
@@ -946,7 +984,10 @@ fn revoke<C: RulesCtx>(
             "restore",
             "to approve it again, at a terminal",
         )
-        .with_command(format!("teapot rules approve {}", shell_word(&rule.name))),
+        .with_command(CommandLine::with_classed(
+            "teapot rules approve {}",
+            &[(ArgClass::Filter, &rule.name)],
+        )),
     )
     .next("teapot rules list"))
 }

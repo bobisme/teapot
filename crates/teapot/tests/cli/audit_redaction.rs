@@ -493,6 +493,31 @@ fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
+/// bn-3o32: nowhere in `value` is a `command` or a `fix` present beside a
+/// `command_redacted: true`, and no advice carries a command whose text holds
+/// the sanitized marker `[REDACTED]`.
+fn no_actionable_redacted_command(value: &Value) {
+    match value {
+        Value::Object(map) => {
+            if map.get("command_redacted") == Some(&Value::Bool(true)) {
+                assert!(
+                    map.get("command").is_none_or(Value::is_null),
+                    "a redacted command is a command field: {value:#}"
+                );
+            }
+            if let Some(Value::String(command)) = map.get("command") {
+                assert!(
+                    !command.contains("[REDACTED]"),
+                    "a sanitized line is a command: {command}"
+                );
+            }
+            map.values().for_each(no_actionable_redacted_command);
+        }
+        Value::Array(items) => items.iter().for_each(no_actionable_redacted_command),
+        _ => {}
+    }
+}
+
 /// bn-36jp: a scan's derived rerun commands (`probe.command`, the thorough
 /// profile; `methods.command`) and its selection are built from the target
 /// as the audit log records it. A target with user information, a
@@ -502,6 +527,10 @@ fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// audit log or the engine's log; the command is still given, redacted, and
 /// the advice says so.
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one engine, one scan, every place its commands could surface"
+)]
 fn a_scan_targets_credentials_never_reach_its_derived_commands_rows_or_logs() {
     let world = World::with_log(&[], Some("trace"));
     let tb = world.tb_origin();
@@ -518,6 +547,17 @@ fn a_scan_targets_credentials_never_reach_its_derived_commands_rows_or_logs() {
         "none",
     ]);
     assert!(matches!(exit, 0 | 2), "{sent:#}");
+    // A POST under the target: an endpoint whose method the scan skips, so
+    // the advice names the command that includes it (`methods.command`).
+    let (exit, sent) = world.json(&[
+        "requests",
+        "send",
+        "POST",
+        &format!("{tb}/app/vuln/xss/html?page=2"),
+        "--session",
+        "none",
+    ]);
+    assert!(matches!(exit, 0 | 2), "{sent:#}");
     let target = format!("http://bob:{S1}@{host}/app/vuln/xss/html?api_key={S2}&ref={S3}");
     let clean = |what: &str, text: &str| {
         let found = holds_scan_marker(text);
@@ -528,14 +568,11 @@ fn a_scan_targets_credentials_never_reach_its_derived_commands_rows_or_logs() {
     let (exit, dry) = world.json(&["scan", "start", &target, "--checks", "xss", "--dry-run"]);
     assert_eq!(exit, 0, "{dry:#}");
     clean("the dry run", &dry.to_string());
-    let command = dry["scan"]["probe"]["command"]
-        .as_str()
-        .unwrap_or_else(|| panic!("a thorough command: {dry:#}"));
-    assert!(
-        command.contains(&format!("http://{host}/app/vuln/xss/html?api_key="))
-            && command.contains("--profile thorough"),
-        "{command}"
-    );
+    // bn-3o32: a line that recording changed is never a command field: the
+    // field is null, the flag says why, and the sanitized line is in the
+    // text of the advice with the note.
+    no_actionable_redacted_command(&dry);
+    assert!(dry["scan"]["probe"]["command"].is_null(), "{dry:#}");
     assert_eq!(dry["scan"]["probe"]["command_redacted"], true, "{dry:#}");
     let gated = dry["advice"]
         .as_array()
@@ -543,12 +580,14 @@ fn a_scan_targets_credentials_never_reach_its_derived_commands_rows_or_logs() {
         .iter()
         .find(|a| a["type"] == "reaction-gated")
         .unwrap_or_else(|| panic!("{dry:#}"));
+    let message = gated["message"].as_str().expect("a message");
     assert!(
-        gated["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("redacted in that command")),
+        message.contains("redacted in that command")
+            && message.contains("--profile thorough")
+            && message.contains(&format!("http://{host}/app/vuln/xss/html?api_key=")),
         "{gated:#}"
     );
+    assert!(gated["command"].is_null(), "{gated:#}");
 
     // The scan itself, its status and the job list.
     let (exit, started) = world.json(&[
@@ -573,7 +612,30 @@ fn a_scan_targets_credentials_never_reach_its_derived_commands_rows_or_logs() {
     let (exit, status) = world.json(&["scan", "status", &job]);
     assert_eq!(exit, 0, "{status:#}");
     clean("scan status", &status.to_string());
-    assert_eq!(status["scan"]["probe"]["command"], command, "{status:#}");
+    // The stored result round-trips with the same shape: no command, the flag.
+    no_actionable_redacted_command(&status);
+    assert!(status["scan"]["probe"]["command"].is_null(), "{status:#}");
+    assert_eq!(
+        status["scan"]["probe"]["command_redacted"], true,
+        "{status:#}"
+    );
+    assert!(
+        status["scan"]["methods"]["points"].as_u64() > Some(0),
+        "the POST under the target is skipped: {status:#}"
+    );
+    assert!(status["scan"]["methods"]["command"].is_null(), "{status:#}");
+    assert_eq!(
+        status["scan"]["methods"]["command_redacted"], true,
+        "{status:#}"
+    );
+    let skipped = status["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == "methods-skipped")
+        .unwrap_or_else(|| panic!("{status:#}"));
+    assert!(skipped["command"].is_null(), "{skipped:#}");
+    no_actionable_redacted_command(&started);
     let (exit, jobs) = world.json(&["jobs", "list"]);
     assert_eq!(exit, 0, "{jobs:#}");
     clean("jobs list", &jobs.to_string());
@@ -592,5 +654,803 @@ fn a_scan_targets_credentials_never_reach_its_derived_commands_rows_or_logs() {
     for path in logs {
         let text = String::from_utf8_lossy(&std::fs::read(&path).expect("read")).into_owned();
         clean(&path.display().to_string(), &text);
+    }
+}
+
+/// A username alone in a URL's user information (no password): the shape a
+/// URL rule that looks only for `user:password` misses.
+const USER_ONLY: &str = "U6sensitive-user-4d8a1c";
+
+/// A value under a sensitive query name (`session_id`) of a URL term that
+/// follows a tab in a filter: the filter lexer splits there, a recorder that
+/// splits at spaces only does not.
+const AFTER_TAB: &str = "T7after-tab-9b2e5f";
+
+/// bn-3o32: the `scan start` target is a FILTER, a URL or a flow, and is
+/// recorded by the strictest rule that could apply. A username-only user
+/// information in a `url:` term of a filter, and in a bare URL, is in none of
+/// the audit rows, the job rows, the output or the stored result; the derived
+/// commands (`probe`, `methods`) are null with their flag.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one engine, two targets, every place a target could surface"
+)]
+fn a_username_only_in_a_scan_target_never_reaches_a_record_or_a_command() {
+    let world = World::new(&[]);
+    let tb = world.tb_origin();
+    let host = tb.trim_start_matches("http://").to_owned();
+    for (method, page) in [("GET", 1), ("POST", 2)] {
+        let (exit, sent) = world.json(&[
+            "requests",
+            "send",
+            method,
+            &format!("{tb}/app/vuln/xss/html?page={page}"),
+            "--session",
+            "none",
+        ]);
+        assert!(matches!(exit, 0 | 2), "{sent:#}");
+    }
+    let clean = |what: &str, text: &str| {
+        for marker in [USER_ONLY, AFTER_TAB] {
+            assert!(!text.contains(marker), "{what} holds {marker}: {text}");
+        }
+    };
+    let filter =
+        format!("url:http://{host}/app/vuln/xss/html* or url:http://{USER_ONLY}@private.example/*");
+    let bare = format!("http://{USER_ONLY}@{host}/app/vuln/xss/html?page=1");
+    let tabbed = format!(
+        "url:http://{host}/app/vuln/xss/html?page=1\tor\turl:http://private.example/?session_id={AFTER_TAB}"
+    );
+    for (what, target) in [
+        ("a filter term", filter),
+        ("a bare URL", bare),
+        ("a term after a tab", tabbed),
+    ] {
+        let (exit, dry) = world.json(&["scan", "start", &target, "--checks", "xss", "--dry-run"]);
+        assert_eq!(exit, 0, "{what}: {dry:#}");
+        clean(what, &dry.to_string());
+        no_actionable_redacted_command(&dry);
+        let text = world.run(&["scan", "start", &target, "--checks", "xss", "--dry-run"]);
+        clean(
+            what,
+            &format!(
+                "{}{}",
+                String::from_utf8_lossy(&text.stdout),
+                String::from_utf8_lossy(&text.stderr)
+            ),
+        );
+        let (exit, started) = world.json(&[
+            "scan", "start", &target, "--checks", "xss", "--wait", "--yes",
+        ]);
+        assert!(matches!(exit, 0 | 3), "{what}: {started:#}");
+        clean(what, &started.to_string());
+        no_actionable_redacted_command(&started);
+        let job = started["scan"]["job"].as_u64().expect("a job").to_string();
+        let (exit, status) = world.json(&["scan", "status", &job]);
+        assert_eq!(exit, 0, "{what}: {status:#}");
+        clean(what, &status.to_string());
+        no_actionable_redacted_command(&status);
+        for part in ["probe", "methods"] {
+            let slot = &status["scan"][part];
+            if slot["command_redacted"] == true {
+                assert!(slot["command"].is_null(), "{what} {part}: {status:#}");
+            } else {
+                assert!(
+                    slot["command"]
+                        .as_str()
+                        .is_none_or(|c| !c.contains(USER_ONLY)),
+                    "{what} {part}: {status:#}"
+                );
+            }
+        }
+        let (_, jobs) = world.json(&["jobs", "list"]);
+        clean(what, &jobs.to_string());
+        clean(what, &job_table(&world));
+        clean(
+            what,
+            &format!(
+                "{:?}",
+                teapot_store::audit::recent(&world.store(), 1000).expect("rows")
+            ),
+        );
+    }
+}
+
+/// A username alone, in the second URL term of a filter, as an older teapot
+/// wrote it into a job row.
+const LEGACY: &str = "L7legacy-user-5e2b8d";
+
+/// bn-3o32: a value read from storage is untrusted until the current rules
+/// have classed it. A scan job row in the shape an older teapot wrote (the
+/// derived commands as plain strings, no `command_redacted`) holds a filter
+/// target whose second URL term carries a username alone. `scan status`
+/// (JSON and text), `jobs list` and the advice never show it, and the slots
+/// the current rules change or cannot class are null and flagged.
+#[test]
+fn an_older_scan_row_with_plain_string_commands_never_shows_a_credential_again() {
+    let world = World::new(&[]);
+    let tb = world.tb_origin();
+    let host = tb.trim_start_matches("http://").to_owned();
+    for (method, page) in [("GET", 1), ("POST", 2)] {
+        let (exit, sent) = world.json(&[
+            "requests",
+            "send",
+            method,
+            &format!("{tb}/app/vuln/xss/html?page={page}"),
+            "--session",
+            "none",
+        ]);
+        assert!(matches!(exit, 0 | 2), "{sent:#}");
+    }
+    let (exit, started) = world.json(&[
+        "scan",
+        "start",
+        &format!("http://{host}/app/vuln/xss/html?page=1"),
+        "--checks",
+        "xss",
+        "--wait",
+        "--yes",
+    ]);
+    assert!(matches!(exit, 0 | 3), "{started:#}");
+    let job = i64::try_from(started["scan"]["job"].as_u64().expect("a job")).expect("small");
+    // Rewrite the row as the base (pre-range) shape had it: plain-string
+    // command slots, no flags. The first holds the multi-URL filter whose
+    // second term has a username alone; the second is text no command
+    // declares.
+    let legacy_filter = format!(
+        "teapot scan start 'url:http://{host}/* or url:http://{LEGACY}@private.example/*' --profile thorough"
+    );
+    let unclassable = format!("teapot not-a-command --token {LEGACY}");
+    {
+        // Write the row with the engine stopped (it holds the project).
+        let (exit, stopped) = world.json(&["proxy", "stop", "--timeout", "10"]);
+        assert_eq!(exit, 0, "{stopped:#}");
+        let dir = teapot_store::project::ProjectDir::new(world.project());
+        let acquired = dir.acquire("test").expect("acquire");
+        let conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+        let text: String = conn
+            .query_row("SELECT result FROM jobs WHERE id = ?1", [job], |r| r.get(0))
+            .expect("a result");
+        let mut result: Value = serde_json::from_str(&text).expect("json");
+        for (part, line) in [("probe", &legacy_filter), ("methods", &unclassable)] {
+            let slot = result[part].as_object_mut().expect("a stage");
+            slot.insert("command".to_owned(), Value::String(line.clone()));
+            slot.remove("command_redacted");
+        }
+        conn.execute(
+            "UPDATE jobs SET result = ?1 WHERE id = ?2",
+            (result.to_string(), job),
+        )
+        .expect("rewrite");
+    }
+    let id = job.to_string();
+    let clean = |what: &str, text: &str| {
+        assert!(
+            !text.contains(LEGACY),
+            "{what} shows the credential: {text}"
+        );
+    };
+    let (exit, status) = world.json(&["scan", "status", &id]);
+    assert_eq!(exit, 0, "{status:#}");
+    clean("scan status", &status.to_string());
+    no_actionable_redacted_command(&status);
+    for part in ["probe", "methods"] {
+        let slot = &status["scan"][part];
+        assert!(slot["command"].is_null(), "{part}: {status:#}");
+        assert_eq!(slot["command_redacted"], true, "{part}: {status:#}");
+    }
+    // No advice offers a command (the derived lines are the only candidates).
+    for advice in status["advice"].as_array().expect("advice") {
+        assert!(
+            advice["command"]
+                .as_str()
+                .is_none_or(|c| !c.contains("--profile thorough") && !c.contains("--methods")),
+            "{advice:#}"
+        );
+    }
+    let text = world.run(&["scan", "status", &id]);
+    clean(
+        "scan status (text)",
+        &format!(
+            "{}{}",
+            String::from_utf8_lossy(&text.stdout),
+            String::from_utf8_lossy(&text.stderr)
+        ),
+    );
+    let (_, jobs) = world.json(&["jobs", "list"]);
+    clean("jobs list", &jobs.to_string());
+    let (_, shown) = world.json(&["jobs", "show", &id]);
+    clean("jobs show", &shown.to_string());
+}
+
+// ---- bn-3o32: every other command teapot prints for a person to run ------
+
+/// The password of a target's user information.
+const D1U: &str = "D1user-5b9e3a7c1d";
+/// A value under a sensitive query name (`token`).
+const D2T: &str = "D2token-2c8f6a4e0b";
+/// An AWS access key id under the neutral name `ref` (a secret format).
+const D3R: &str = "AKIAD3MARKQ7Z3X9W2V4";
+
+/// The userinfo, the `token=` value and the secret-formatted value.
+const DERIVED_MARKERS: [&str; 3] = [D1U, D2T, D3R];
+
+/// What `args` print as JSON and as text (standard output and error both),
+/// with no marker in either; the exit code and the JSON envelope.
+fn printed_clean(world: &World, args: &[&str]) -> (i32, Value, String) {
+    let (exit, json) = world.json(args);
+    let text_out = world.run(args);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&text_out.stdout),
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let all = format!("{json}\n{text}");
+    let found: Vec<_> = DERIVED_MARKERS
+        .into_iter()
+        .filter(|m| all.contains(m))
+        .collect();
+    assert!(
+        found.is_empty(),
+        "{args:?} printed {found:?}: json {json:#} text {text}"
+    );
+    (exit, json, text)
+}
+
+/// `authz matrix` refuses a wildcard and offers the call with the
+/// term cut. The filter argument has a redaction class: user information,
+/// a sensitive parameter and a secret-formatted value of any term are
+/// masked in the message and the line, and a line recording changed is no
+/// fix.
+#[test]
+fn an_authz_matrix_wildcard_fix_never_carries_a_filters_credentials() {
+    let world = World::new(&[]);
+    let filter = format!("host:h.test path:/app/*/x?token={D2T}&ref={D3R}");
+    let (exit, json, text) = printed_clean(&world, &["authz", "matrix", &filter]);
+    assert_eq!(exit, 1, "{json:#}");
+    assert!(
+        json.to_string().contains("wildcard") && text.contains("wildcard"),
+        "{json:#} {text}"
+    );
+    // The fix is the call with the term cut at its wildcard: the cut drops
+    // the parameters, so the line holds nothing to hide and stays a fix.
+    assert!(
+        json["error"]["fix"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("teapot authz matrix 'host:h.test path:/app'")),
+        "{json:#}"
+    );
+    // A wildcard before the credentials leaves them in the cut call:
+    // that line is recorded, and shown with the note instead of as a fix.
+    let kept = format!(
+        "path:/app/*/x host:h.test req.header:referer=http://bob:{D1U}@h.test/?token={D2T}&ref={D3R}"
+    );
+    let (exit, json, _) = printed_clean(&world, &["authz", "matrix", &kept]);
+    assert_eq!(exit, 1, "{json:#}");
+
+    // A term the matrix refuses (it needs the flows read) is named as the
+    // audit log records a filter: no user information of its URL.
+    let referer = format!("req.header:referer=http://bob:{D1U}@h.test/x?token={D2T}");
+    let (exit, json, _) = printed_clean(&world, &["authz", "matrix", &referer]);
+    assert_eq!(exit, 1, "{json:#}");
+
+    // Control: a filter with nothing to hide keeps its runnable fix.
+    let (exit, json) = world.json(&["authz", "matrix", "path:/app/*/x"]);
+    assert_eq!(exit, 1, "{json:#}");
+    assert!(
+        json["error"]["fix"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("teapot authz matrix path:/app ")),
+        "{json:#}"
+    );
+}
+
+/// A destructive command called without `--yes` is refused with
+/// the call as the audit log records it: no credential of a filter target,
+/// and no runnable fix when recording changed the line.
+#[test]
+fn a_confirmation_error_never_echoes_a_targets_credentials() {
+    let world = World::new(&[]);
+    let target =
+        format!("host:h.test res.header:location=http://bob:{D1U}@h.test/a?token={D2T}&ref={D3R}");
+    let (exit, json, _text) = printed_clean(&world, &["flows", "delete", &target]);
+    assert_eq!(exit, 1, "{json:#}");
+    assert_eq!(json["error"]["reason"], "confirmation-required", "{json:#}");
+    assert!(json["error"]["fix"].is_null(), "{json:#}");
+    assert!(
+        json.to_string().contains("redacted in that command"),
+        "{json:#}"
+    );
+    // Control: nothing to redact, the fix runs as printed.
+    let (_, json) = world.json(&["flows", "delete", "host:h.test"]);
+    assert!(
+        json["error"]["fix"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("teapot flows delete host:h.test --yes")),
+        "{json:#}"
+    );
+}
+
+/// `flows delete --dry-run` offers the real deletion; its target
+/// is a filter, so it is recorded and the offer is marked when changed.
+#[test]
+fn a_flows_delete_dry_run_offers_the_recorded_target_not_the_typed_one() {
+    let world = World::new(&[]);
+    let tb = world.tb_origin();
+    let (exit, sent) = world.json(&[
+        "requests",
+        "send",
+        "GET",
+        &format!("{tb}/app/p"),
+        "--session",
+        "none",
+    ]);
+    assert!(matches!(exit, 0 | 2), "{sent:#}");
+    // The second term matches nothing; the first picks the flow.
+    let target = format!(
+        "path:/app/p or res.header:location=http://bob:{D1U}@h.test/a?token={D2T}&ref={D3R}"
+    );
+    let (exit, json, _) = printed_clean(&world, &["flows", "delete", &target, "--dry-run"]);
+    assert_eq!(exit, 0, "{json:#}");
+    let dry = json["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == "dry-run")
+        .unwrap_or_else(|| panic!("{json:#}"));
+    assert!(dry["command"].is_null(), "{dry:#}");
+    assert!(
+        dry["message"].as_str().is_some_and(
+            |m| m.contains("teapot flows delete") && m.contains("redacted in that command")
+        ),
+        "{dry:#}"
+    );
+}
+
+/// `scope remove --dry-run` offers the real removal.
+#[test]
+fn a_scope_remove_dry_run_offers_the_recorded_entry() {
+    let world = World::new(&[]);
+    let (exit, added) = world.json(&["scope", "add", "keep.test"]);
+    assert_eq!(exit, 0, "{added:#}");
+    let (exit, json, _) = printed_clean(&world, &["scope", "remove", "keep.test", "--dry-run"]);
+    assert_eq!(exit, 0, "{json:#}");
+    let next = json["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == "next")
+        .unwrap_or_else(|| panic!("{json:#}"));
+    assert!(
+        next["command"].as_str().is_some_and(
+            |c| c.starts_with("teapot scope remove keep.test") && !c.contains("--dry-run")
+        ),
+        "{next:#}"
+    );
+    // An entry that carries credentials is refused, and nothing echoes them.
+    let bad = format!("http://bob:{D1U}@h.test/?token={D2T}&ref={D3R}");
+    let (exit, json, _) = printed_clean(&world, &["scope", "remove", &bad, "--dry-run"]);
+    assert_ne!(exit, 0, "{json:#}");
+}
+
+/// Every audit row and job row of the project, as text.
+fn recorded_everywhere(world: &World) -> String {
+    format!(
+        "{:?}{}",
+        teapot_store::audit::recent(&world.store(), 1000).expect("rows"),
+        job_table(world)
+    )
+}
+
+/// A credential that spans two command-line words (`bearer TOKEN`)
+/// is one text to the record: it is in neither the audit log, nor the next
+/// page's command, nor the output, whether the words come as positionals or
+/// as repeated `--filter` flags.
+#[test]
+fn a_filter_credential_spanning_words_is_never_recorded_or_printed() {
+    let world = World::new(&[]);
+    let tb = world.tb_origin();
+    let host = tb.trim_start_matches("http://").to_owned();
+    for path in ["/app/p", "/app/q"] {
+        let (exit, sent) = world.json(&[
+            "requests",
+            "send",
+            "GET",
+            &format!("{tb}{path}"),
+            "--session",
+            "none",
+        ]);
+        assert!(matches!(exit, 0 | 2), "{sent:#}");
+    }
+    let host_term = "path:/app/*".to_owned();
+    let _ = &host;
+    let close = format!("{D1U})");
+    let positional = ["flows", "list", &host_term, "or", "(bearer", &close];
+    let flagged = [
+        "flows", "list", "--filter", &host_term, "--filter", "or", "--filter", "(bearer",
+        "--filter", &close,
+    ];
+    for argv in [&positional[..], &flagged[..]] {
+        let mut args = argv.to_vec();
+        args.extend(["--limit", "1"]);
+        let (exit, json, text) = printed_clean(&world, &args);
+        assert_eq!(exit, 0, "{json:#}");
+        // One flow of two: the next page is offered, marked, not runnable.
+        let advice = json["advice"].as_array().expect("advice");
+        let page = advice
+            .iter()
+            .find(|a| {
+                a["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("--after") && m.contains("teapot flows list"))
+            })
+            .unwrap_or_else(|| panic!("{json:#} {text}"));
+        assert!(page["command"].is_null(), "{page:#}");
+        assert!(
+            page["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("redacted in that command")),
+            "{page:#}"
+        );
+        assert!(
+            advice
+                .iter()
+                .all(|a| a["command"].as_str().is_none_or(|c| !c.contains("--after"))),
+            "{json:#}"
+        );
+    }
+    // A command the audit log records (`flows tag` takes the filter as one
+    // text): the row says what was asked and holds no credential.
+    let target = format!("path:/app/* or (bearer {D1U})");
+    let (exit, tagged) = world.json(&["flows", "tag", &target, "seen"]);
+    assert_eq!(exit, 0, "{tagged:#}");
+    let recorded = recorded_everywhere(&world);
+    assert!(!recorded.contains(D1U), "{recorded}");
+    let listed = rows(&world, "flows.tag");
+    assert!(!listed.is_empty(), "no audit row for flows tag");
+    assert!(listed[0].to_string().contains("path:/app/*"), "{listed:#?}");
+}
+
+// ---- bn-3o32: one helper, every derived command ------------------------------
+
+use crate::markers::{self, credential_words, forms, observe, observe_stream};
+
+/// A HAR of `n` GET entries to `https://e.test/e/<i>.js` that answer 200.
+fn har_of(n: usize) -> String {
+    let mut out =
+        String::from(r#"{"log":{"version":"1.2","creator":{"name":"markers"},"entries":["#);
+    for i in 0..n {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            r#"{{"startedDateTime":"2026-11-19T10:00:00Z","request":{{"method":"GET","url":"https://e.test/e/{i}.png","httpVersion":"HTTP/1.1","headers":[{{"name":"Host","value":"e.test"}}],"bodySize":0}},"response":{{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":[{{"name":"Content-Type","value":"image/png"}}],"bodySize":0,"content":{{"size":0,"mimeType":"image/png","text":""}}}}}}"#
+        );
+    }
+    out.push_str("]}}");
+    out
+}
+
+/// A world holding more flows than one scan checks (10,000) and more than
+/// a tail replays (1,000).
+fn world_with_many_flows() -> World {
+    let world = World::new(&[]);
+    let path = world.root().join("many.har");
+    std::fs::write(&path, har_of(10_050)).expect("har");
+    let (exit, done) = world.json(&["flows", "import", &path.to_string_lossy()]);
+    assert_eq!(exit, 0, "{done:#}");
+    assert_eq!(done["import"]["imported"], 10_050, "{done:#}");
+    world
+}
+
+/// Runs `prefix` with the credential filter in both forms; each answer is
+/// looked over for markers, and `then` looks at it.
+fn both_forms(
+    world: &World,
+    prefix: &[&str],
+    first: &str,
+    suffix: &[&str],
+    then: &dyn Fn(&str, &markers::Observed),
+) {
+    let words = if first.starts_with("method:") {
+        markers::grouped(&credential_words(first))
+    } else {
+        credential_words(first)
+    };
+    for (form, argv) in forms(prefix, &words, suffix) {
+        let seen = observe(&|a| world.run(a), &|| recorded_everywhere(world), &argv);
+        then(form, &seen);
+    }
+}
+
+#[test]
+fn a_flows_list_never_prints_or_records_a_filters_credentials() {
+    let world = world_with_many_flows();
+    // The next page, and the noise advice (the rows are scripts).
+    both_forms(
+        &world,
+        &["flows", "list"],
+        "path:/e/*",
+        &["--limit", "1"],
+        &|form, seen| {
+            assert_eq!(seen.exit, 0, "{form}: {:#}", seen.envelope);
+            seen.assert_not_runnable("next-page");
+            seen.assert_no_command_with("--after");
+            // The rows are images: the list that leaves them out is marked too.
+            seen.assert_not_runnable("noise-shown");
+        },
+    );
+    // Nothing matches and `in:scope` is decided flow by flow: the scan stops
+    // at its bound with a cursor to go on.
+    both_forms(
+        &world,
+        &["flows", "list"],
+        "in:scope",
+        &["--limit", "1"],
+        &|form, seen| {
+            assert_eq!(seen.exit, 0, "{form}: {:#}", seen.envelope);
+            seen.assert_not_runnable("scan-stopped");
+        },
+    );
+    // The count stops at the same bound and offers the list.
+    both_forms(
+        &world,
+        &["flows", "list", "--count"],
+        "in:scope",
+        &[],
+        &|form, seen| {
+            assert_eq!(seen.exit, 0, "{form}: {:#}", seen.envelope);
+            seen.assert_not_runnable("count-incomplete");
+        },
+    );
+}
+
+#[test]
+fn a_flows_tail_gap_never_prints_a_filters_credentials() {
+    let world = world_with_many_flows();
+    // `flows tail` takes its filter as positionals only.
+    let words = credential_words("path:/e/1.js");
+    for (form, argv) in &forms(&["flows", "tail", "--since", "0"], &words, &[])[..1] {
+        let seen = observe_stream(
+            &|a| world.command(a),
+            &|| recorded_everywhere(&world),
+            argv,
+            "\"missed\"",
+        );
+        let gap = seen
+            .lines
+            .iter()
+            .find(|l| l.get("gap").is_some() || l.to_string().contains("\"missed\""))
+            .unwrap_or_else(|| panic!("{form}: no gap row"));
+        assert!(
+            gap.to_string().contains("redacted in that command")
+                || gap.to_string().contains("\"command_redacted\":true"),
+            "{form}: {gap:#}"
+        );
+        assert!(
+            !gap.to_string().contains("\"command\":\"teapot flows list"),
+            "{form}: {gap:#}"
+        );
+    }
+}
+
+#[test]
+fn a_sitemap_never_prints_or_records_a_filters_credentials() {
+    let world = World::new(&[]);
+    let tb = world.tb_origin();
+    for path in ["/app/p", "/app/q", "/app/r"] {
+        let (exit, sent) = world.json(&[
+            "requests",
+            "send",
+            "GET",
+            &format!("{tb}{path}"),
+            "--session",
+            "none",
+        ]);
+        assert!(matches!(exit, 0 | 2), "{sent:#}");
+    }
+    // The follower folds them; wait until the map has them.
+    let began = std::time::Instant::now();
+    loop {
+        let (_, shown) = world.json(&["sitemap", "show"]);
+        if shown["sitemap"]["backlog"] == 0 && shown["sitemap"]["nodes"].as_u64().unwrap_or(0) >= 3
+            || began.elapsed() > std::time::Duration::from_secs(20)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // The rows past `--limit`: the command that shows more.
+    both_forms(
+        &world,
+        &["sitemap", "show", "127.0.0.1"],
+        "method:GET",
+        &["--limit", "1"],
+        &|form, seen| {
+            assert_eq!(seen.exit, 0, "{form}: {:#}", seen.envelope);
+            seen.assert_not_runnable("more");
+        },
+    );
+}
+
+/// A command made from the shipped template (`scripts new
+/// command`) records its `filter` argument as a filter: a credential in any
+/// of the four forms, in a word of its own or spanning two, is in no audit
+/// row, no job row and no output, as positionals or as `--filter`.
+#[test]
+fn the_shipped_command_template_records_its_filter_and_url_without_credentials() {
+    let world = World::new(&[]);
+    let (exit, made) = world.json(&["scripts", "new", "command", "orders"]);
+    assert_eq!(exit, 0, "{made:#}");
+    // `count` only reads, so the template does not audit it: make it a
+    // command that writes, the way a real script that does is declared.
+    let path = world.root().join("config/teapot/scripts/orders.lua");
+    let text = std::fs::read_to_string(&path).expect("the generated script");
+    assert!(text.contains("mutates = false"), "the template changed");
+    std::fs::write(&path, text.replace("mutates = false", "mutates = true")).expect("write");
+    let (exit, reloaded) = world.json(&["scripts", "reload"]);
+    assert_eq!(exit, 0, "{reloaded:#}");
+    // The template's `filter` is one string: the words as one text.
+    let words = vec![credential_words("in:scope").join(" ")];
+    // (A script's positional has no flag form.)
+    let (form, argv) = &forms(&["orders", "count"], &words, &[])[0];
+    let seen = observe(&|a| world.run(a), &|| recorded_everywhere(&world), argv);
+    assert_eq!(seen.exit, 0, "{form}: {:#}", seen.envelope);
+    let logged = rows(&world, "orders.count");
+    assert!(!logged.is_empty(), "no audit row for orders.count");
+    // What was asked is still there: the filter's own terms.
+    assert!(
+        logged.iter().any(|r| r.to_string().contains("in:scope")),
+        "{logged:#?}"
+    );
+    // The probe's URL: user information and a sensitive parameter.
+    let url = format!(
+        "http://bob:{}@127.0.0.1:1/x?token={}&ref={}",
+        markers::USERINFO,
+        markers::TOKEN,
+        markers::AKIA
+    );
+    let argv = ["orders", "probe", url.as_str()]
+        .map(str::to_owned)
+        .to_vec();
+    let _ = observe(&|a| world.run(a), &|| recorded_everywhere(&world), &argv);
+    let probed = rows(&world, "orders.probe");
+    assert!(!probed.is_empty(), "no audit row for orders.probe");
+}
+
+// ---- bn-3o32: values are recorded by their argument's class -----------------
+
+/// What `args` print as advice (JSON), as the lines of the text view that
+/// name a command, and the audit and job rows afterwards: none holds
+/// [`markers::OPAQUE`]. The rule's own summary is not looked at: a stored
+/// rule shows its value on purpose.
+fn advice_never_holds_the_opaque_marker(world: &World, args: &[&str]) -> Value {
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    let (exit, json) = {
+        let out = world.run(&json_args);
+        (
+            crate::exit_codes::code(&out),
+            serde_json::from_str::<Value>(
+                crate::exit_codes::stdout(&out)
+                    .lines()
+                    .last()
+                    .unwrap_or("null"),
+            )
+            .expect("JSON"),
+        )
+    };
+    assert_eq!(exit, 0, "{args:?}: {json:#}");
+    let advice = json["advice"].to_string();
+    assert!(!advice.contains(markers::OPAQUE), "{args:?}: {advice}");
+    let out = world.run(args);
+    let text = format!(
+        "{}{}",
+        crate::exit_codes::stdout(&out),
+        crate::exit_codes::stderr(&out)
+    );
+    for line in text.lines().filter(|l| l.contains("teapot rules")) {
+        assert!(!line.contains(markers::OPAQUE), "{args:?}: {line}");
+    }
+    let held = recorded_everywhere(world);
+    assert!(!held.contains(markers::OPAQUE), "{args:?}: {held}");
+    json
+}
+
+/// bn-3o32: a rule's header value, replace pattern and replacement are
+/// references in the audit log, so the `rules add` line a dry run or a
+/// removal prints holds none of them. The marker is an opaque credential no
+/// format detector knows and no name marks as sensitive: only the argument's
+/// class keeps it out.
+#[test]
+fn a_rules_restore_line_never_repeats_a_header_value_or_a_replace_pattern() {
+    let world = World::new(&[]);
+    let header = format!("X-Custom: {}", markers::OPAQUE);
+    let pattern = markers::OPAQUE.to_owned();
+    let advice_of = |json: &Value, kind: &str| -> Value {
+        json["advice"]
+            .as_array()
+            .and_then(|a| a.iter().find(|a| a["type"] == kind))
+            .cloned()
+            .unwrap_or_else(|| panic!("no `{kind}` advice: {json:#}"))
+    };
+    // The dry runs: the line that makes the rule is offered as text only.
+    for args in [
+        &[
+            "rules",
+            "add",
+            "set-header",
+            "-",
+            &header,
+            "--name",
+            "custom",
+            "--dry-run",
+        ][..],
+        &[
+            "rules",
+            "add",
+            "replace",
+            "-",
+            &pattern,
+            "other",
+            "--name",
+            "pat",
+            "--dry-run",
+        ][..],
+        &[
+            "rules",
+            "add",
+            "replace",
+            "-",
+            "other",
+            &pattern,
+            "--name",
+            "repl",
+            "--dry-run",
+        ][..],
+    ] {
+        let json = advice_never_holds_the_opaque_marker(&world, args);
+        let next = advice_of(&json, "next");
+        assert!(next["command"].is_null(), "{args:?}: {next:#}");
+        assert!(
+            next["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("redacted in that command")),
+            "{args:?}: {next:#}"
+        );
+    }
+    // A removal offers the line that puts the rule back: the same.
+    for (name, args) in [
+        (
+            "custom",
+            &[
+                "rules",
+                "add",
+                "set-header",
+                "-",
+                &header,
+                "--name",
+                "custom",
+            ][..],
+        ),
+        (
+            "pat",
+            &[
+                "rules", "add", "replace", "-", &pattern, "other", "--name", "pat",
+            ][..],
+        ),
+    ] {
+        let _ = advice_never_holds_the_opaque_marker(&world, args);
+        let json = advice_never_holds_the_opaque_marker(&world, &["rules", "remove", name]);
+        let restore = advice_of(&json, "restore");
+        assert!(restore["command"].is_null(), "{name}: {restore:#}");
+        assert!(
+            restore["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("redacted in that command")),
+            "{name}: {restore:#}"
+        );
     }
 }

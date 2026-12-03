@@ -61,7 +61,7 @@ impl CountHandle {
 
 /// The count an answer holds; `None` when it is not a findings list.
 fn count_of(value: serde_json::Value) -> Option<u64> {
-    serde_json::from_value::<FindingsListed>(value)
+    teapot_api::registry::from_wire::<FindingsListed>(value)
         .ok()
         .map(|listed| listed.total)
 }

@@ -26,6 +26,7 @@
 
 use std::future::Future;
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use teapot_api::commands::flows::FlowDetail;
@@ -74,13 +75,13 @@ fn macro_name(session: &SessionName) -> String {
 fn capture_error(error: &CaptureError, flow: FlowId) -> CommandError {
     match error {
         CaptureError::NotALogin(_) => CommandError::usage("not-a-login", error.to_string())
-            .with_fix(format!("teapot flows show {flow}")),
+            .with_fix(CommandLine::with_ids("teapot flows show {}", &[&flow])),
         CaptureError::Unparsed(_)
         | CaptureError::Unwritable { .. }
         | CaptureError::TooLong { .. }
         | CaptureError::Invalid(_) => {
             CommandError::usage("login-not-capturable", error.to_string())
-                .with_fix(format!("teapot flows show {flow}"))
+                .with_fix(CommandLine::with_ids("teapot flows show {}", &[&flow]))
         }
     }
 }
@@ -119,7 +120,10 @@ pub(crate) fn login_seen(
         return advice;
     }
     let id = flow.id;
-    let command = format!("teapot sessions capture flow-{id} --from {id} --dry-run");
+    let command = CommandLine::with_ids(
+        "teapot sessions capture flow-{} --from {} --dry-run",
+        &[&id, &id],
+    );
     advice.push(
         Advice::new(
             AdviceLevel::Info,
@@ -151,7 +155,7 @@ fn with_bodies(reader: &FlowReader, flow: teapot_core::flow::Flow) -> Result<Loa
                         "flow {id}: its request body is larger than {MAX_BODY} bytes, more than a login macro holds"
                     ),
                 )
-                .with_fix(format!("teapot flows show {id}")));
+                .with_fix(CommandLine::with_ids("teapot flows show {}", &[&id])));
         }
         Some(b) => (b.bytes, matches!(b.decoding, Decoding::Decoded { .. })),
         None => (Vec::new(), false),
@@ -331,7 +335,10 @@ fn expiry_advice(
     Some(if dry_run || session.probe.is_none() {
         advice
     } else {
-        advice.with_command(format!("teapot sessions check {name}"))
+        advice.with_command(CommandLine::with_classed(
+            "teapot sessions check {}",
+            &[(ArgClass::Filter, &name)],
+        ))
     })
 }
 
@@ -359,9 +366,12 @@ fn timeout_of(args: &SessionsCaptureArgs) -> Result<Duration, CommandError> {
             "invalid-timeout",
             format!("--timeout is a number of seconds from 1 to {WAIT_MAX_SECS}"),
         )
-        .with_fix(format!(
-            "teapot sessions capture {} --wait --timeout {WAIT_DEFAULT_SECS}",
-            args.name
+        .with_fix(CommandLine::with_classed(
+            "teapot sessions capture {} --wait --timeout {}",
+            &[
+                (ArgClass::Filter, &args.name),
+                (ArgClass::Filter, &WAIT_DEFAULT_SECS),
+            ],
         )));
     }
     Ok(Duration::from_secs(secs))
@@ -384,24 +394,27 @@ fn check_args(args: &SessionsCaptureArgs) -> Result<SessionName, CommandError> {
             "invalid-arguments",
             "give --from FLOW or --wait, not both",
         )
-        .with_fix(format!(
-            "teapot sessions capture {name} --from @last --dry-run"
+        .with_fix(CommandLine::with_classed(
+            "teapot sessions capture {} --from @last --dry-run",
+            &[(ArgClass::Filter, &name)],
         ))),
         (None, false) => Err(CommandError::usage(
             "invalid-arguments",
             "say which login: --from FLOW (a stored flow) or --wait (the next one seen)",
         )
-        .with_fix(format!(
-            "teapot sessions capture {name} --from @last --dry-run"
+        .with_fix(CommandLine::with_classed(
+            "teapot sessions capture {} --from @last --dry-run",
+            &[(ArgClass::Filter, &name)],
         ))),
         (None, true) if args.timeout.is_some() => timeout_of(args).map(|_| name),
-        (Some(_), false) if args.timeout.is_some() => {
-            Err(
-                CommandError::usage("invalid-arguments", "--timeout goes with --wait").with_fix(
-                    format!("teapot sessions capture {name} --wait --timeout 60"),
-                ),
-            )
-        }
+        (Some(_), false) if args.timeout.is_some() => Err(CommandError::usage(
+            "invalid-arguments",
+            "--timeout goes with --wait",
+        )
+        .with_fix(CommandLine::with_classed(
+            "teapot sessions capture {} --wait --timeout 60",
+            &[(ArgClass::Filter, &name)],
+        ))),
         _ => Ok(name),
     }
 }
@@ -451,7 +464,10 @@ fn not_a_login(
             "not-a-login",
             format!("{error}; flow {id} looks like the login: {what}"),
         )
-        .with_fix(format!("teapot sessions capture {name} --from {id}")),
+        .with_fix(CommandLine::with_classed(
+            "teapot sessions capture {} --from {}",
+            &[(ArgClass::Filter, &name), (ArgClass::Filter, &id)],
+        )),
         None => refused.with_fix("teapot flows list method:POST --limit 20"),
     }
 }
@@ -489,7 +505,7 @@ fn refuse_unsafe_origin(
         "capture-leak",
         "the target's origin holds a value the session sends (a credential, a cookie or a token); nothing was written",
     )
-    .with_fix(format!("teapot flows show {flow}")))
+    .with_fix(CommandLine::with_ids("teapot flows show {}", &[&flow])))
 }
 
 /// The origin rule of a capture: the login's origin set when the session
@@ -524,7 +540,7 @@ fn settle_origin(
                 origin_texts(session).join(", ")
             ),
         )
-        .with_fix(format!("teapot sessions set {name} --add-origin {origin}")));
+        .with_fix(CommandLine::with_classed("teapot sessions set {} --add-origin {}", &[(ArgClass::Filter, &name), (ArgClass::Filter, &origin)])));
     }
     Ok(false)
 }
@@ -748,19 +764,28 @@ async fn capture_header(
         reply = reply.advise(advice);
     }
     if args.dry_run {
-        let mut command = format!("teapot sessions capture {name} --from {flow}");
+        let mut command = CommandLine::with_classed(
+            "teapot sessions capture {} --from {}",
+            &[(ArgClass::Filter, &name), (ArgClass::Filter, &flow)],
+        );
         if args.replace {
-            command.push_str(" --replace");
+            command = command.with_tail("--replace");
         }
         Ok(reply.next(command))
     } else {
-        Ok(reply.next(format!("teapot sessions show {name}")))
+        Ok(reply.next(CommandLine::with_classed(
+            "teapot sessions show {}",
+            &[(ArgClass::Filter, &name)],
+        )))
     }
 }
 
 /// The fix of a refusal: the same capture with `--replace`.
-fn replace_fix(name: &SessionName, flow: FlowId) -> String {
-    format!("teapot sessions capture {name} --from {flow} --replace")
+fn replace_fix(name: &SessionName, flow: FlowId) -> CommandLine {
+    CommandLine::with_classed(
+        "teapot sessions capture {} --from {} --replace",
+        &[(ArgClass::Filter, name), (ArgClass::Filter, &flow)],
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -915,14 +940,14 @@ async fn capture_flow(
             "capture-leak",
             "a captured credential (a password, a hidden field, a token or an Authorization value) is shorter than 4 bytes, so teapot cannot prove it is absent from the macro; nothing was written",
         )
-        .with_fix(format!("teapot flows show {flow}")));
+        .with_fix(CommandLine::with_ids("teapot flows show {}", &[&flow])));
     }
     if built.leaks(&mac, text.as_bytes()) {
         return Err(CommandError::system(
             "capture-leak",
             "the login macro would hold a value the capture saw (a credential, a cookie or a token, in a path, a query, a header or a body); nothing was written. Capture the login again against an endpoint that holds no such value",
         )
-        .with_fix(format!("teapot flows show {flow}")));
+        .with_fix(CommandLine::with_ids("teapot flows show {}", &[&flow])));
     }
     let values: Vec<SecretValue> = built
         .secrets
@@ -1126,7 +1151,10 @@ async fn capture_flow(
         reply = reply.advise(if args.dry_run {
             advice
         } else {
-            advice.with_command(format!("teapot macros check {mac_name}"))
+            advice.with_command(CommandLine::with_classed(
+                "teapot macros check {}",
+                &[(ArgClass::Filter, &mac_name)],
+            ))
         });
     }
     for flag in &built.login.flags {
@@ -1180,19 +1208,27 @@ async fn capture_flow(
         ));
     }
     if args.dry_run {
-        let mut command = format!("teapot sessions capture {name} --from {flow}");
+        let mut command = CommandLine::with_classed(
+            "teapot sessions capture {} --from {}",
+            &[(ArgClass::Filter, &name), (ArgClass::Filter, &flow)],
+        );
         for field in &args.hide_field {
-            command.push_str(" --hide-field ");
-            command.push_str(field);
+            command = command.with_tail_classed("--hide-field {}", &[(ArgClass::Filter, field)]);
         }
         if args.replace {
-            command.push_str(" --replace");
+            command = command.with_tail("--replace");
         }
         Ok(reply.next(command))
     } else {
         Ok(reply
-            .next(format!("teapot sessions show {name}"))
-            .next(format!("teapot macros show {mac_name}")))
+            .next(CommandLine::with_classed(
+                "teapot sessions show {}",
+                &[(ArgClass::Filter, &name)],
+            ))
+            .next(CommandLine::with_classed(
+                "teapot macros show {}",
+                &[(ArgClass::Filter, &mac_name)],
+            )))
     }
 }
 
@@ -1289,9 +1325,15 @@ async fn wait(
                     timeout.as_secs()
                 ),
             )
-            .with_fix(format!(
-                "teapot sessions capture {name} --wait --timeout {}",
-                (timeout.as_secs() * 2).min(WAIT_MAX_SECS)
+            .with_fix(CommandLine::with_classed(
+                "teapot sessions capture {} --wait --timeout {}",
+                &[
+                    (ArgClass::Filter, &name),
+                    (
+                        ArgClass::Filter,
+                        &(timeout.as_secs() * 2).min(WAIT_MAX_SECS),
+                    ),
+                ],
             )));
         }
         asupersync::time::sleep(cx.now(), WAIT_TICK).await;

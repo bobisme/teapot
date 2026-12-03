@@ -471,11 +471,25 @@ impl ScopeEntry {
         }
     }
 
+    /// What `teapot scope add` takes to add this entry: the target text,
+    /// whether it is `--subdomains`, and the `--path` when it is not the
+    /// default.
+    #[must_use]
+    pub fn add_parts(&self) -> (String, bool, Option<String>) {
+        (
+            self.target_text(),
+            matches!(self.host, HostPattern::WithSubdomains(_)),
+            (self.path.as_str() != DEFAULT_PATH).then(|| self.path.as_str().to_owned()),
+        )
+    }
+
     /// The exact command that adds this entry:
     /// `teapot scope add example.com --subdomains --path '/api/*'`. Arguments
-    /// that a shell would read specially are single-quoted.
+    /// that a shell would read specially are single-quoted. (The engine
+    /// builds a `CommandLine` from [`add_parts`](Self::add_parts) instead.)
     #[must_use]
     pub fn add_command(&self) -> String {
+        // (the parts: `add_parts`)
         let mut out = format!("teapot scope add {}", shell_word(&self.target_text()));
         if matches!(self.host, HostPattern::WithSubdomains(_)) {
             out.push_str(" --subdomains");

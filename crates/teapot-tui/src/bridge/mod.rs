@@ -681,7 +681,7 @@ impl ItemSink for Feed {
         if self.is_closed() {
             return Err(StreamClosed);
         }
-        match serde_json::from_value::<TailItem>(item) {
+        match teapot_api::registry::from_wire::<TailItem>(item) {
             Ok(TailItem::Flow(row)) => self.commit(vec![*row]),
             Ok(TailItem::Gap(gap)) => self.gap(&gap),
             Ok(TailItem::Intercept(notice)) => self.intercept(notice),

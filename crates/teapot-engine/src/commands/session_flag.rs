@@ -34,6 +34,7 @@ use teapot_api::commands::sessions::{
     CsrfEditUsed, CsrfUsed, SessionSource, SessionUsed, WithheldHeaders,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError};
+use teapot_api::registry::{ArgClass, CommandLine};
 use teapot_core::session::SessionRef;
 
 use crate::sessions::{Sessions, Withheld};
@@ -196,9 +197,7 @@ pub fn withheld_advice(
             withheld.names.join(", ")
         ),
     )
-    .with_command(format!(
-        "teapot sessions set {session} --add-origin {destination}"
-    ))
+    .with_command(CommandLine::with_classed("teapot sessions set {} --add-origin {}", &[(ArgClass::Filter, &session), (ArgClass::Filter, &destination)]))
 }
 
 #[cfg(test)]

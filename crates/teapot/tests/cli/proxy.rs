@@ -1130,8 +1130,13 @@ fn pass_show_and_check_say_first_that_a_loopback_pass_cannot_be_enforced() {
 }
 
 /// bn-2803: `teapot run` starts its engine through `proxy start --detach`;
-/// refused for a loopback pass, its fix is the `run` command itself with
-/// `--no-enforce` among the options before `--`, and it works.
+/// refused for a loopback pass, its fix is a command with `--no-enforce` that
+/// works.
+///
+/// bn-3o32: the words of the program are typed values (the audit log records
+/// them as references), so the `run` line is not repeated as a fix; the fix
+/// is the engine start without enforcement, and the message names the line
+/// that was left out, with the note.
 #[test]
 fn run_with_a_loopback_pass_is_refused_with_its_own_command_as_the_fix() {
     let world = World::new();
@@ -1147,6 +1152,7 @@ fn run_with_a_loopback_pass_is_refused_with_its_own_command_as_the_fix() {
         "/bin/sh",
         "-c",
         "exit 0",
+        crate::markers::OPAQUE,
     ];
     let out = world.bare_command(&run[..]).output().expect("run");
     assert_eq!(code(&out), 4, "{}", stderr(&out));
@@ -1162,28 +1168,38 @@ fn run_with_a_loopback_pass_is_refused_with_its_own_command_as_the_fix() {
         refused["error"]["reason"], "pass-not-enforceable",
         "{refused:#}"
     );
+    // The program's words are typed values: none of them is printed.
+    assert!(
+        !stderr(&out).contains(crate::markers::OPAQUE)
+            && !stdout(&out).contains(crate::markers::OPAQUE),
+        "{}",
+        stderr(&out)
+    );
+    let message = refused["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("redacted in that command") && !message.contains("exit 0"),
+        "{refused:#}"
+    );
     let words = fix_words(&refused);
     assert_eq!(
         words,
         [
             "teapot",
-            "run",
+            "proxy",
+            "start",
+            "--detach",
             "--project",
             project.as_str(),
-            "--json",
-            "--no-enforce",
-            "--",
-            "/bin/sh",
-            "-c",
-            "exit 0"
+            "--no-enforce"
         ]
     );
     assert!(!world.playpen_mark().exists(), "playpen was run");
-    // The fix works: the command runs on teapot's own gate.
-    let out = world.bare_command(&words[1..]).output().expect("run");
+    // The fix works: the engine starts on teapot's own gate.
+    let out = world.bare_command(&words[1..]).output().expect("start");
     assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
     assert!(!world.playpen_mark().exists(), "playpen was run");
-    assert_eq!(world.status()["running"], false);
+    assert_eq!(world.status()["running"], true);
+    world.stop();
     world.assert_no_leftovers();
 }
 

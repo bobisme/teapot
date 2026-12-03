@@ -265,7 +265,7 @@ pub fn fetch_window(
     );
     let envelope = client.call(&call)?;
     let bad = |why: String| CommandError::system("bad-reply", why);
-    let detail: FlowDetail = serde_json::from_value(envelope.value)
+    let detail: FlowDetail = teapot_api::registry::from_wire(envelope.value)
         .map_err(|e| bad(format!("flows.show answered something else: {e}")))?;
     let (base64, text, info) = pick(&detail, target);
     let max = usize::try_from(len).unwrap_or(usize::MAX);

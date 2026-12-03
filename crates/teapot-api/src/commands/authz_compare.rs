@@ -129,7 +129,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
 
 /// The dotted name.
 pub const NAME: &str = "authz.compare";
@@ -319,7 +319,7 @@ pub struct CompareRow {
     pub candidate: Option<u64>,
     /// For `same`, `own-data` and `different`: the command that shows the
     /// difference (`teapot flows diff <reference> <candidate>`).
-    pub diff: Option<String>,
+    pub diff: Option<crate::registry::CommandLine>,
     /// On a `same` of a session other than the reference, a cell with the
     /// reason `other-identity`, or one flagged `identity_partial`: the code of `surprise`, then what it
     /// means (`check: another session got the same answer`); null
@@ -454,7 +454,7 @@ impl Command for AuthzCompare {
     .args(&[
         ArgHint::flag("ref").value_name("REF"),
         ArgHint::flag("run").value_name("RUN"),
-        ArgHint::positional("filter").value_name("FILTER"),
+        ArgHint::positional("filter").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::flag("sessions").value_name("SESSIONS"),
         ArgHint::flag("reference").value_name("SESSION"),
         ArgHint::flag("max_requests").value_name("N"),

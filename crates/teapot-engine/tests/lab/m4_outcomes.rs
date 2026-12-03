@@ -1306,7 +1306,7 @@ fn a_crawl_with_forms_all_submits_act_then_drop_once() {
                     used,
                     vec![start.clone()],
                     settings,
-                    "teapot sitemap show".to_owned(),
+                    teapot_api::registry::CommandLine::fixed("teapot sitemap show"),
                 ),
             );
             let env = CrawlEnv {

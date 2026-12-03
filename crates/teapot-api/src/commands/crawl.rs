@@ -429,8 +429,9 @@ pub struct CrawlReport {
     pub started: Option<String>,
     /// When it ended; null while it runs.
     pub ended: Option<String>,
-    /// The command that shows what the crawl found.
-    pub sitemap: String,
+    /// The command that shows what the crawl found; null when the line
+    /// was changed by recording (it is never a command then).
+    pub sitemap: Option<crate::registry::CommandLine>,
     // bn-1lsm: the retry rules.
     /// What the retry rules sent and ran for the crawl; absent when nothing
     /// was retried and no login ran.
@@ -471,8 +472,31 @@ pub struct ModeGuess {
     /// Why browser mode was indicated but not used: the browser's own
     /// message and fix. Null otherwise.
     pub browser_unavailable: Option<String>,
-    /// The commands that run this crawl in either mode.
-    pub overrides: Vec<String>,
+    /// The commands that run this crawl in either mode: `http`, then
+    /// `browser`. A line that recording changed (a target with user
+    /// information or a secret value) is never a command: its slot is null
+    /// and `overrides_redacted` says so.
+    pub overrides: Vec<Option<crate::registry::CommandLine>>,
+    /// An override was left out because it holds a credential.
+    #[serde(default)]
+    pub overrides_redacted: bool,
+}
+
+impl ModeGuess {
+    /// A guess read from a job row (bn-3o32): an override the current rules
+    /// class as changed (or could not class: a row an older teapot wrote with
+    /// a plain string) becomes null and is flagged.
+    pub fn settle(&mut self) {
+        for slot in &mut self.overrides {
+            if slot
+                .as_ref()
+                .is_some_and(crate::registry::CommandLine::is_redacted)
+            {
+                *slot = None;
+                self.overrides_redacted = true;
+            }
+        }
+    }
 }
 
 /// What the shell reading found (`teapot_core::crawl::shell::Facts`).
@@ -754,7 +778,7 @@ impl Command for CrawlStart {
         ArgHint::flag("run").value_name("RUN"),
         ArgHint::positional("url")
                 .redact(Redaction::Url).value_name("URL"),
-        ArgHint::flag("from").value_name("FILTER"),
+        ArgHint::flag("from").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::flag("mode").value_name("http|browser"),
         ArgHint::flag("session").value_name("NAME|anon|none"),
         ArgHint::flag("max_requests").value_name("N"),

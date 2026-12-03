@@ -55,7 +55,7 @@ use teapot_core::minimise::{Item, ItemNote};
 
 pub use super::authz_compare::Methods;
 use super::sessions::SessionUsed;
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
 
 /// The dotted name.
 pub const NAME: &str = "flows.minimise";
@@ -241,7 +241,7 @@ impl Command for FlowsMinimise {
     .ascii_text()
     .args(&[
         ArgHint::positional("flow").flow().value_name("FLOW"),
-        ArgHint::flag("keep").value_name("FILTER"),
+        ArgHint::flag("keep").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::flag("max_requests").value_name("N"),
         ArgHint::flag("session").value_name("NAME|anon|none"),
     ])

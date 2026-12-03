@@ -501,7 +501,7 @@ fn run_inner(
         .with_bridge(bridge)
         .with_client(client.clone())
         .with_project_path(dir.root().display().to_string())
-        .with_printed_project(printed_project)
+        .with_printed_project(printed_project.map(|flag| flag.text().to_owned()))
         // bn-zt85: the `:` line's results as the CLI prints them.
         .with_result_text(result_text::renderer())
         .with_filter_values(CommandValues::new(client))

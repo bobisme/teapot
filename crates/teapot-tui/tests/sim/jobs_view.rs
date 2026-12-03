@@ -21,6 +21,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use teapot_api::registry::ArgClass;
 
 use serde_json::{Value, json};
 use teapot_api::commands::crawl::{CrawlAuth, CrawlCut, CrawlReport, CrawlSettings, ReasonCount};
@@ -37,7 +38,7 @@ use teapot_api::commands::scan::{
     ScanReport, ScanRepros, ScanSelection, ScanSettings,
 };
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
-use teapot_api::registry::{CommandError, Confirmation, Envelope, ItemSink};
+use teapot_api::registry::{CommandError, CommandLine, Confirmation, Envelope, ItemSink};
 use teapot_tui::app::App;
 use teapot_tui::app::actions::ACTIONS;
 use teapot_tui::app::client::{Call, CommandClient, SharedClient};
@@ -454,7 +455,7 @@ fn fuzz_report(job: u64, state: &str, rows: u64, matched: u64) -> FuzzReport {
         extract: Vec::new(),
         started: Some("2026-11-22T10:00:00Z".to_owned()),
         ended: None,
-        results: format!("teapot fuzz results {job}"),
+        results: CommandLine::with_ids("teapot fuzz results {}", &[&job]),
         notes: Vec::new(),
     }
 }
@@ -553,7 +554,7 @@ fn scan_report(job: u64) -> ScanReport {
         units_left: None,
         methods: MethodSkips {
             points: 4,
-            command: Some("teapot scan start --methods all --yes".to_owned()),
+            command: Some(CommandLine::fixed("teapot scan start --methods all --yes")),
             ..MethodSkips::default()
         },
         findings: ScanFindings {
@@ -626,7 +627,7 @@ fn crawl_report(job: u64) -> CrawlReport {
         }),
         started: Some("2026-11-22T09:00:00Z".to_owned()),
         ended: Some("2026-11-22T09:04:00Z".to_owned()),
-        sitemap: "teapot sitemap show".to_owned(),
+        sitemap: Some(CommandLine::fixed("teapot sitemap show")),
         retries: None,
         browser: None,
         mode_guess: None,
@@ -1291,6 +1292,42 @@ fn a_scan_shows_its_endpoints_and_findings_so_far() {
     }
     assert_snapshot("jobs_scan_80x24", &small);
     assert_snapshot("jobs_scan_160x48", &sim.screen(LARGE.0, LARGE.1));
+}
+
+/// bn-3o32: a rerun command that recording changed (a target with user
+/// information and a secret query value) is never a command field: the job
+/// view shows the note, not a line to run.
+#[test]
+fn a_scan_rerun_that_recording_changed_is_no_command_on_the_screen() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        let scan = e.scans.get_mut(&8).expect("scan 8");
+        let rerun = || {
+            CommandLine::with_classed(
+                "teapot scan start {} --methods all --yes",
+                &[(
+                    ArgClass::Url,
+                    &"http://bob:K9userpw@shop.test/a?token=zq8Lw2vT0pOpaqueMarker",
+                )],
+            )
+        };
+        assert!(rerun().is_redacted());
+        scan.methods.command = Some(rerun());
+        scan.methods.command_redacted = true;
+        scan.probe.command = Some(rerun());
+        scan.probe.command_redacted = true;
+    });
+    let (mut sim, _feed) = opened(&fake);
+    select(&mut sim, 8);
+    for (w, h) in [SMALL, LARGE] {
+        let words = flat(&sim.screen(w, h));
+        assert!(!words.contains("teapot scan start"), "{words}");
+        assert!(!words.contains("K9userpw") && !words.contains("zq8Lw2vT0pOpaqueMarker"));
+    }
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(words.contains("skipped for their method"), "{words}");
+    assert!(words.contains("no command is shown"), "{words}");
 }
 
 #[test]
@@ -2038,11 +2075,17 @@ fn hostile_text_is_escaped_and_bounded_everywhere_it_is_drawn() {
         scan.endpoints[0].template = format!("/{evil}{huge}");
         scan.endpoints[0].origin = evil.to_owned();
         scan.blocked_hosts = vec![evil.to_owned(), huge.clone()];
-        scan.methods.command = Some(format!("teapot scan start {evil}"));
+        scan.methods.command = Some(CommandLine::with_classed(
+            "teapot scan start {}",
+            &[(ArgClass::Filter, &evil)],
+        ));
         e.scans.insert(8, scan);
         let mut crawl = crawl_report(7);
         crawl.seeds = vec![huge.clone()];
-        crawl.sitemap = evil.to_owned();
+        crawl.sitemap = Some(CommandLine::with_classed(
+            "{}",
+            &[(ArgClass::Filter, &evil)],
+        ));
         e.crawls.insert(7, crawl);
     });
     let (mut sim, _feed) = opened(&fake);
@@ -2090,7 +2133,7 @@ fn a_field_the_view_does_not_know_is_never_drawn() {
         e.jobs.push(j);
         let mut report = fuzz_report(13, "completed", 1, 0);
         report.notes = vec![MARKER.to_owned()];
-        report.results = MARKER.to_owned();
+        report.results = CommandLine::with_classed("{}", &[(ArgClass::Filter, &MARKER)]);
         e.fuzz.insert(13, report);
         e.rows.insert(13, Rows::Held(fuzz_rows(1)));
     });

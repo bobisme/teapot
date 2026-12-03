@@ -222,7 +222,7 @@ fn engine_script_commands(
         confirmation: Confirmation::None,
     };
     let envelope = engine.invoke(&call, &mut teapot_api::registry::NoItems)?;
-    serde_json::from_value(envelope.value)
+    teapot_api::registry::from_wire(envelope.value)
         .map(Some)
         .map_err(|e| {
             CommandError::system(

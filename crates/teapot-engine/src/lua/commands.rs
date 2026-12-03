@@ -44,6 +44,7 @@
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
+use teapot_api::registry::CommandLine;
 
 use asupersync::Cx;
 use asupersync::channel::oneshot;
@@ -445,7 +446,7 @@ pub fn refused(op: OpError, prefix: &str) -> CommandError {
         "script-refused",
         format!("{prefix}{}", op.message),
     );
-    match op.fix {
+    match op.fix.as_deref().and_then(CommandLine::stored_hint) {
         Some(fix) => error.with_fix(fix),
         None => error,
     }

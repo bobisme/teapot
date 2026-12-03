@@ -33,6 +33,7 @@ use std::fs;
 use std::future::{Future, ready};
 use std::str::FromStr;
 use std::sync::Arc;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::macros_record::{
     MAX_FROM, MAX_RECORD_FLOWS, MacroRecorded, MacrosCreate, MacrosCreateArgs, MacrosRecord,
@@ -136,7 +137,7 @@ fn no_such_session(name: &str) -> CommandError {
             esc(name)
         ),
     )
-    .with_fix(format!("teapot sessions create {name}"))
+    .with_fix(CommandLine::with_classed("teapot sessions create {}", &[(ArgClass::Filter, &name)]))
 }
 
 fn session_name(raw: &str) -> Result<SessionName, CommandError> {
@@ -553,7 +554,7 @@ struct Make<'a> {
     replace: bool,
     dry_run: bool,
     /// The command to run again, for fixes (`teapot macros stop`).
-    again: String,
+    again: CommandLine,
     /// The flows considered.
     flows: usize,
     cut: Option<Cut>,
@@ -657,7 +658,7 @@ fn origins_for(
                 outside.iter().map(|t| esc(t)).collect::<Vec<_>>().join(", ")
             ),
         )
-        .with_fix(format!("teapot sessions set {name} --add-origin {first}")));
+        .with_fix(CommandLine::with_classed("teapot sessions set {} --add-origin {}", &[(ArgClass::Filter, &name), (ArgClass::Filter, &first)])));
     }
     Ok(Vec::new())
 }
@@ -795,7 +796,7 @@ async fn make(
                 make.name
             ),
         )
-        .with_fix(format!("{} --replace", make.again)));
+        .with_fix(make.again.clone().with_tail("--replace")));
     }
     let flows = step_flows(&reader, candidates, recording, &mut tally)?;
     let session = match &make.session {
@@ -815,7 +816,7 @@ async fn make(
             rules: &rules,
         },
     )
-    .map_err(|e| build_error(&e, &make.again))?;
+    .map_err(|e| build_error(&e, make.again.as_str()))?;
     let origins_set = match &session {
         Some((s, _)) => origins_for(s, &built.origins)?,
         None => Vec::new(),
@@ -940,7 +941,10 @@ async fn make(
             .map(u64::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        reply.next(format!("teapot macros check {} --flows {flows}", make.name))
+        reply.next(CommandLine::with_classed(
+            "teapot macros check {} --flows {}",
+            &[(ArgClass::Filter, &make.name), (ArgClass::Filter, &flows)],
+        ))
     })
 }
 
@@ -1048,7 +1052,10 @@ async fn stop(
             unexplained: Vec::new(),
             compute_needed: Vec::new(),
         };
-        return Ok(Reply::new(view).next(format!("teapot macros record {}", recording.name)));
+        return Ok(Reply::new(view).next(CommandLine::with_classed(
+            "teapot macros record {}",
+            &[(ArgClass::Filter, &recording.name)],
+        )));
     }
     let reader = open_reader(ctx)?;
     let span = window(&reader, &recording)?;
@@ -1059,12 +1066,12 @@ async fn stop(
         &span.not_browser.1,
     );
     let session = args.session.clone().or_else(|| recording.session.clone());
-    let mut again = "teapot macros stop".to_owned();
-    if let Some(s) = &args.session {
-        let _ = write!(again, " --session {s}");
-    }
+    let mut again = args.session.as_ref().map_or_else(
+        || CommandLine::fixed("teapot macros stop"),
+        |s| CommandLine::with_classed("teapot macros stop --session {}", &[(ArgClass::Filter, s)]),
+    );
     if args.keep_literals {
-        again.push_str(" --keep-literals");
+        again = again.with_tail("--keep-literals");
     }
     let total = span.candidates.len() + usize::try_from(span.not_browser.0).unwrap_or_default();
     let options = Make {
@@ -1109,12 +1116,15 @@ async fn create(
     ids.sort_unstable();
     let candidates = named(&reader, &ids)?;
     let from = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-    let mut again = format!("teapot macros create {} --from {from}", args.name);
+    let mut again = CommandLine::with_classed(
+        "teapot macros create {} --from {}",
+        &[(ArgClass::Filter, &args.name), (ArgClass::Filter, &from)],
+    );
     if let Some(s) = &args.session {
-        let _ = write!(again, " --session {s}");
+        again = again.with_tail_classed("--session {}", &[(ArgClass::Filter, s)]);
     }
     if args.keep_literals {
-        again.push_str(" --keep-literals");
+        again = again.with_tail("--keep-literals");
     }
     let options = Make {
         name: &args.name,

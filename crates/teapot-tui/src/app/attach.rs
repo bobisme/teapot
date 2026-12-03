@@ -237,7 +237,7 @@ impl Snapshot for SocketSnapshot {
                 &mut NoItems,
             )?;
             let next_after = next_page_after(&envelope)?;
-            let listed: FlowsListed = serde_json::from_value(envelope.value)
+            let listed: FlowsListed = teapot_api::registry::from_wire(envelope.value)
                 .map_err(|e| CommandError::system("malformed-reply", format!("flows list: {e}")))?;
             let FlowsListed::Rows(mut got) = listed else {
                 break;
@@ -1095,7 +1095,7 @@ impl Attachment {
                 .with_fix("teapot proxy status"),
             }
         })?;
-        let client = serde_json::from_value::<Attached>(first)
+        let client = teapot_api::registry::from_wire::<Attached>(first)
             .map_err(|e| CommandError::system("malformed-reply", format!("clients attach: {e}")))?
             .client;
 
@@ -1405,7 +1405,7 @@ fn load_pages(
             complete = false;
         }
         let next_after = next_page_after(&envelope)?;
-        let listed: FlowsListed = serde_json::from_value(envelope.value)
+        let listed: FlowsListed = teapot_api::registry::from_wire(envelope.value)
             .map_err(|e| CommandError::system("malformed-reply", format!("flows list: {e}")))?;
         let FlowsListed::Rows(mut page) = listed else {
             return Err(CommandError::system(
@@ -1559,7 +1559,7 @@ fn load_pages(
             }
             Err(error) => return Err(error),
         };
-        let listed: FlowsListed = serde_json::from_value(envelope.value)
+        let listed: FlowsListed = teapot_api::registry::from_wire(envelope.value)
             .map_err(|e| CommandError::system("malformed-reply", format!("flows list: {e}")))?;
         let FlowsListed::Rows(rows) = listed else {
             return Err(CommandError::system(
@@ -1653,7 +1653,7 @@ impl ItemSink for ChangeFollow {
         if self.feed.is_closed() {
             return Err(StreamClosed);
         }
-        match serde_json::from_value::<TailItem>(item) {
+        match teapot_api::registry::from_wire::<TailItem>(item) {
             Ok(TailItem::Ready { watermark }) if self.loader.is_none() => {
                 {
                     let mut state = lock(&self.state.pending);
@@ -2100,7 +2100,7 @@ mod tests {
     }
 
     fn paused_notice(id: u64) -> Value {
-        let row: FlowRow = serde_json::from_value(json!({
+        let row: FlowRow = teapot_api::registry::from_wire(json!({
             "id": id, "state": "intercepted", "started_at": "2026-11-20T10:00:00Z",
             "websocket": false, "method": "POST", "scheme": "http", "host": "127.0.0.1",
             "port": 80, "path": "/v1/orders", "in_scope": false, "origin": "proxy",
@@ -2148,7 +2148,7 @@ mod tests {
     }
 
     fn paused_row(id: u64) -> FlowRow {
-        match serde_json::from_value::<TailItem>(paused_notice(id)).expect("notice") {
+        match teapot_api::registry::from_wire::<TailItem>(paused_notice(id)).expect("notice") {
             TailItem::Intercept(notice) => *notice.row.expect("row"),
             _ => panic!("intercept"),
         }
@@ -2399,6 +2399,7 @@ mod tests {
             first: None,
             last: None,
             command: None,
+            command_redacted: false,
         });
         assert!(sink.send(serde_json::to_value(gap).expect("gap")).is_err());
         assert!(lock(&other.pending).invalid);
@@ -2467,6 +2468,7 @@ mod tests {
             first: None,
             last: None,
             command: None,
+            command_redacted: false,
         });
         assert!(
             sink.send(serde_json::to_value(reset).expect("reset"))

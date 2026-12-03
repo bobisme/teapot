@@ -1,3 +1,7 @@
+// base blob: c078837209f4d40ed20adcc60aa0dece31ead5ab
+// side epoch blob: f0c47d2637df4f5133cb98151b2fea2166615bee
+// side bn-3o32 blob: 480a2b62162539b442f4d338a578c5a3e926b275
+
 //! Handlers of `scan start|status|stop`.
 //!
 //! Types: `teapot_api::commands::scan`. The job: `crate::scan::run`.
@@ -42,6 +46,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use teapot_api::registry::redacted_note;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use crate::text::stamp;
 use asupersync::Cx;
@@ -55,10 +61,10 @@ use teapot_api::commands::scan::{
     ScanStop, ScanStopArgs, ScanWaiting, ScanWall, reasons,
 };
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
-use teapot_api::registry::url_for_record;
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Failure as _, Handler, REQUESTS_SENT, Reply, reason,
 };
+use teapot_api::registry::{filter_for_record, url_for_record};
 use teapot_core::filter::Filter;
 use teapot_core::findings::{FindingState, Severity};
 use teapot_core::flow::{FlowId, FlowState, Origin};
@@ -80,7 +86,7 @@ use teapot_store::query::ListOptions;
 use time::OffsetDateTime;
 
 use super::Offline;
-use super::flows::{filter_error, open_reader, query_error, shell_word, written};
+use super::flows::{filter_error, open_reader, query_error, written};
 use super::flows_replay::resolve;
 use super::jobs::{
     JobsCtx, Live as LiveJobs, challenge_advice, challenge_error, challenge_result, counters_shown,
@@ -310,15 +316,16 @@ fn macro_endpoint(
                 clip(name)
             ),
         );
-        if let Some((line, _)) = methods_command(args) {
+        if let Some(line) = methods_command(args) {
             error = error.with_fix(line);
         }
         return Err(error);
     }
     let link = Arc::new(MacroLink::new(mac, step, checked, each, options.clone()));
     let planned = link.planned(built).map_err(|e| {
-        CommandError::usage(reasons::BAD_MACRO, e.message().to_owned())
-            .with_fix(format!("teapot macros show {}", shell_word(name)))
+        CommandError::usage(reasons::BAD_MACRO, e.message().to_owned()).with_fix(
+            CommandLine::with_classed("teapot macros show {}", &[(ArgClass::Filter, &name)]),
+        )
     })?;
     let request = &planned.request;
     let dest = &planned.destination;
@@ -349,7 +356,10 @@ fn macro_endpoint(
                 clip(&host)
             ),
         )
-        .with_fix(format!("teapot scope add {}", shell_word(&host)))
+        .with_fix(CommandLine::with_classed(
+            "teapot scope add {}",
+            &[(ArgClass::Filter, &host)],
+        ))
         // bn-e3up: refused before the scan sent anything.
         .with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, "0")));
     }
@@ -404,13 +414,13 @@ fn asked(target: Option<&str>) -> Result<Asked, CommandError> {
         let url = Url::parse(text).map_err(|e| {
             usage(
                 "bad-url",
-                format!("`{}` is not a URL: {e}", clip(&url_for_record(text))),
+                format!("`{}` is not a URL: {e}", clip(&filter_for_record(text))),
             )
         })?;
         if url.host_str().is_none() {
             return Err(usage(
                 "bad-url",
-                format!("`{}` has no host", clip(&url_for_record(text))),
+                format!("`{}` has no host", clip(&filter_for_record(text))),
             ));
         }
         return Ok(Asked::Url(url));
@@ -584,7 +594,7 @@ fn select(
     Ok(Selection {
         flows,
         shown: ScanSelection {
-            asked: clip(text),
+            asked: clip(&teapot_api::registry::filter_for_record(text)),
             kind: kind.to_owned(),
             flows: count,
             cut,
@@ -735,43 +745,34 @@ struct Prepared {
 
 /// The same scan with every method (the lead's rule: always said, with
 /// the command that includes them). bn-36jp: in its recorded form, and
-/// whether that changed it ([`teapot_api::registry::call_line_redacted`]).
-fn methods_command(args: &ScanStartArgs) -> Option<(String, bool)> {
-    teapot_api::registry::call_line_redacted::<ScanStart>(&ScanStartArgs {
+/// whether that changed it ([`teapot_api::registry::call_command`]).
+fn methods_command(args: &ScanStartArgs) -> Option<CommandLine> {
+    teapot_api::registry::call_command::<ScanStart>(&ScanStartArgs {
         methods: Some("all".to_owned()),
         dry_run: false,
         wait: false,
         fail_on: None,
         ..args.clone()
     })
-    .map(|(line, redacted)| (format!("{line} --yes"), redacted))
+    .map(|line| line.with_tail("--yes"))
 }
 
 /// bn-36jp: the same scan in the thorough profile, which sends the checks
 /// that wait for a probe reaction to every point; `None` when no planned
 /// work item waits for one. In its recorded form (never a credential of
 /// the target), and whether that changed it.
-fn thorough_command(args: &ScanStartArgs, plan: &ScanPlan) -> Option<(String, bool)> {
+fn thorough_command(args: &ScanStartArgs, plan: &ScanPlan) -> Option<CommandLine> {
     if !plan.work().any(|w| w.gated) {
         return None;
     }
-    teapot_api::registry::call_line_redacted::<ScanStart>(&ScanStartArgs {
+    teapot_api::registry::call_command::<ScanStart>(&ScanStartArgs {
         profile: Some(Profile::Thorough.as_str().to_owned()),
         dry_run: false,
         wait: false,
         fail_on: None,
         ..args.clone()
     })
-    .map(|(line, redacted)| (format!("{line} --yes"), redacted))
-}
-
-/// bn-36jp: what advice says after a derived command whose target lost
-/// its credentials or secret values to the record.
-const REDACTED_COMMAND: &str = " (credentials and secret values of the target are redacted in \
-     that command; give the target as you gave it to this scan)";
-
-const fn redacted_note(redacted: bool) -> &'static str {
-    if redacted { REDACTED_COMMAND } else { "" }
+    .map(|line| line.with_tail("--yes"))
 }
 
 /// bn-36jp: the plan's wall time at `rate` requests a second per host: the
@@ -891,7 +892,10 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
                 clip(&recorded)
             ),
         )
-        .with_fix(format!("teapot crawl start {}", shell_word(&recorded))));
+        .with_fix(CommandLine::with_classed(
+            "teapot crawl start {}",
+            &[(ArgClass::Filter, &recorded)],
+        )));
     }
     if !selection.flows.is_empty() && selection.flows.iter().all(|f| !f.meta.in_scope) {
         let host = selection
@@ -908,7 +912,10 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
                 clip(&host)
             ),
         )
-        .with_fix(format!("teapot scope add {}", shell_word(&host)))
+        .with_fix(CommandLine::with_classed(
+            "teapot scope add {}",
+            &[(ArgClass::Filter, &host)],
+        ))
         // bn-e3up: refused before the scan sent anything.
         .with_advice(Advice::new(AdviceLevel::Info, REQUESTS_SENT, "0")));
     }
@@ -1030,7 +1037,10 @@ fn finish(
     let (method_command, method_redacted) = (skipped_method > 0 || method_endpoints > 0)
         .then(|| methods_command(args))
         .flatten()
-        .map_or((None, false), |(line, redacted)| (Some(line), redacted));
+        .map_or((None, false), |c| {
+            let redacted = c.is_redacted();
+            (Some(c), redacted)
+        });
     let methods = MethodSkips {
         points: skipped_method,
         endpoints: method_endpoints,
@@ -1057,7 +1067,7 @@ fn finish(
         // bn-36jp: the selection as the audit log records a URL, in the
         // reply as in the job row and the stored result.
         selection: ScanSelection {
-            asked: teapot_api::registry::url_for_record(&shown.asked),
+            asked: teapot_api::registry::filter_for_record(&shown.asked),
             ..shown
         },
         settings: ScanSettings {
@@ -1111,10 +1121,14 @@ fn finish(
         check_error_details: Vec::new(),
         check_errors_omitted: 0,
         probe: {
-            let thorough = thorough_command(args, &plan);
+            let (command, command_redacted) =
+                thorough_command(args, &plan).map_or((None, false), |c| {
+                    let redacted = c.is_redacted();
+                    (Some(c), redacted)
+                });
             ScanProbe {
-                command_redacted: thorough.as_ref().is_some_and(|t| t.1),
-                command: thorough.map(|t| t.0),
+                command_redacted,
+                command,
                 ..ScanProbe::default()
             }
         },
@@ -1214,15 +1228,29 @@ fn over_pass_advice(plan: &ScanPlan, max_requests: u64, left: Option<u64>) -> Op
     })
 }
 
+/// How a message names a derived rerun command (bn-3o32): the line in
+/// backticks when the report holds it (a redacted one is only text there),
+/// and, when a stored report holds none because it was redacted, a phrase.
+fn rerun_words(command: Option<&CommandLine>, redacted: bool) -> Option<String> {
+    command.map_or_else(
+        || redacted.then(|| "the command that does it (its line holds a credential)".to_owned()),
+        |command| Some(format!("`{command}`")),
+    )
+}
+
 fn method_advice(report: &ScanReport) -> Option<Advice> {
-    report.methods.command.as_ref().map(|command| {
+    rerun_words(
+        report.methods.command.as_ref(),
+        report.methods.command_redacted,
+    )
+    .map(|command| {
         Advice::new(
             AdviceLevel::Info,
             "methods-skipped",
             if report.methods.endpoints > 0 {
                 format!(
                     "{} endpoint(s) were skipped because their method is not GET or HEAD ({} \
-                     point(s) not tested); `{command}` includes them (state-changing requests \
+                     point(s) not tested); {command} includes them (state-changing requests \
                      are repeated){}",
                     report.methods.endpoints,
                     report.methods.points,
@@ -1232,7 +1260,7 @@ fn method_advice(report: &ScanReport) -> Option<Advice> {
                 // A report stored before endpoints were counted.
                 format!(
                     "{} point(s) of endpoints that are not GET or HEAD were not tested; \
-                     `{command}` includes them (state-changing requests are repeated){}",
+                     {command} includes them (state-changing requests are repeated){}",
                     report.methods.points,
                     redacted_note(report.methods.command_redacted)
                 )
@@ -1266,7 +1294,7 @@ fn wall_advice(report: &ScanReport) -> Option<Advice> {
 
 /// bn-36jp: the dry run's word on the work that waits for a reaction.
 fn gated_advice(report: &ScanReport, plan: &ScanPlan) -> Option<Advice> {
-    let command = report.probe.command.as_ref()?;
+    let command = rerun_words(report.probe.command.as_ref(), report.probe.command_redacted)?;
     let gated = plan.work().filter(|w| w.gated).count();
     Some(Advice::new(
         AdviceLevel::Info,
@@ -1274,7 +1302,7 @@ fn gated_advice(report: &ScanReport, plan: &ScanPlan) -> Option<Advice> {
         format!(
             "{gated} work item(s) wait for a reaction: their payloads go only to points where \
              the probe stage sees the point reflect, error or change the answer, so they count \
-             in the upper bound only; `{command}` sends them to every point{}",
+             in the upper bound only; {command} sends them to every point{}",
             redacted_note(report.probe.command_redacted)
         ),
     ))
@@ -1283,14 +1311,14 @@ fn gated_advice(report: &ScanReport, plan: &ScanPlan) -> Option<Advice> {
 /// bn-36jp: the silent points a check that waits for a reaction skipped,
 /// and the command that sends to them.
 fn silent_advice(report: &ScanReport) -> Option<Advice> {
-    let command = report.probe.command.as_ref()?;
+    let command = rerun_words(report.probe.command.as_ref(), report.probe.command_redacted)?;
     (report.probe.skipped_silent > 0).then(|| {
         Advice::new(
             AdviceLevel::Info,
             "skipped-silent",
             format!(
                 "{} silent point(s) were not sent the payloads of the checks that wait for a \
-                 probe reaction; `{command}` sends them{}",
+                 probe reaction; {command} sends them{}",
                 report.probe.skipped_silent,
                 redacted_note(report.probe.command_redacted)
             ),
@@ -1448,9 +1476,7 @@ fn dry_run(prepared: &Prepared) -> Reply<ScanReport> {
 
 fn start_error(e: &crate::jobs::StartError) -> CommandError {
     let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
-    if let Some(fix) = e.fix() {
-        error = error.with_fix(fix);
-    }
+    error = error.with_failure_fix(&e);
     error
 }
 
@@ -1585,7 +1611,7 @@ fn nothing_to_scan(prepared: &Prepared) -> CommandError {
             .methods
             .command
             .clone()
-            .unwrap_or_else(|| "teapot checks list".to_owned()),
+            .unwrap_or_else(|| CommandLine::fixed("teapot checks list")),
     )
 }
 
@@ -1631,6 +1657,8 @@ fn gated(
     Ok(reply)
 }
 
+// bn-3o32: the command lines are typed `CommandLine`s, which takes lines.
+#[allow(clippy::too_many_lines)]
 async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>, CommandError> {
     let prepared = prepare(ctx, &args).await?;
     if args.dry_run {
@@ -1718,13 +1746,21 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
         reply = reply.advise(note);
     }
     if !args.wait {
-        return challenge_result(ctx, id, Ok(reply.next(format!("teapot scan status {id}"))));
+        return challenge_result(
+            ctx,
+            id,
+            Ok(reply.next(CommandLine::with_ids("teapot scan status {}", &[&id]))),
+        );
     }
     challenge_result(
         ctx,
         id,
-        gated(ctx, reply, &report, fail_on)
-            .map(|reply| reply.next(format!("teapot findings list --job {id}"))),
+        gated(ctx, reply, &report, fail_on).map(|reply| {
+            reply.next(CommandLine::with_ids(
+                "teapot findings list --job {}",
+                &[&id],
+            ))
+        }),
     )
 }
 
@@ -1735,7 +1771,7 @@ fn scan_reply(
     ctx: &(impl JobsCtx + SessionHost),
     id: u64,
     mut reply: Reply<ScanReport>,
-    next: String,
+    next: CommandLine,
 ) -> Reply<ScanReport> {
     if let Some(note) = session_logged_out(ctx, &reply) {
         reply = reply.advise(note);
@@ -1767,6 +1803,8 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> ScanReport {
         .or_else(|| serde_json::from_value::<ScanReport>(row.settings.clone()).ok())
         .unwrap_or_else(|| empty(row));
     report.job = Some(row.id);
+    // bn-3o32: a row is untrusted until the current rules have classed it.
+    report.settle();
     report.started = Some(stamp(at(row.started_at_ns)));
     // bn-2i7m: the job's live account, not the row's last periodic write,
     // and not the live report (it is set between tests).
@@ -1954,7 +1992,7 @@ fn status(
         ctx,
         id,
         reply,
-        format!("teapot findings list --job {id}"),
+        CommandLine::with_ids("teapot findings list --job {}", &[&id]),
     ))
 }
 
@@ -1981,7 +2019,7 @@ async fn stop(ctx: &EngineCtx, args: ScanStopArgs) -> Result<Reply<ScanReport>, 
             ctx,
             id,
             reply,
-            format!("teapot findings list --job {id}"),
+            CommandLine::with_ids("teapot findings list --job {}", &[&id]),
         ));
     }
     let stopped = ctx.jobs.stop_job(JobId(id), "teapot scan stop").is_some();
@@ -2005,7 +2043,7 @@ async fn stop(ctx: &EngineCtx, args: ScanStopArgs) -> Result<Reply<ScanReport>, 
         ctx,
         id,
         reply,
-        format!("teapot findings list --job {id}"),
+        CommandLine::with_ids("teapot findings list --job {}", &[&id]),
     ))
 }
 
@@ -2085,7 +2123,9 @@ mod tests {
             host: "app.example.test".to_owned(),
             vendor: "cloudflare".to_owned(),
             outcome: crate::challenge::SwitchOutcome::Switched,
-            undo: Some(crate::challenge::AUTO_IMPERSONATE_OFF.to_owned()),
+            undo: Some(teapot_api::registry::CommandLine::fixed(
+                crate::challenge::AUTO_IMPERSONATE_OFF,
+            )),
         };
         let advice = crate::challenge::switch_advice(&notice);
         assert_eq!(advice.kind, "challenge-backend");

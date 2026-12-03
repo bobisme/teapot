@@ -54,6 +54,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use crate::gate::load::PassSnapshot;
 use crate::text::display_safe;
@@ -362,7 +363,10 @@ fn attach<C: PassCtx>(ctx: &C, args: &PassAttachArgs) -> Result<Reply<PassChange
             refusal.code(),
             safe(&format!("{} cannot be attached: {e}", file.display())),
         )
-        .with_fix(format!("hallpass check --pass {}", file.display()))
+        .with_fix(CommandLine::with_classed(
+            "hallpass check --pass {}",
+            &[(ArgClass::Filter, &file.display())],
+        ))
     })?;
     let dir = existing(ctx)?;
     let mut config =
@@ -1183,11 +1187,14 @@ fn resolve_target(
                                 "{name} does not resolve; under enforcement an unpinned name never does"
                             ),
                         )
-                        .with_fix(format!("teapot hosts add {name}=ADDR")));
+                        .with_fix(CommandLine::with_classed("teapot hosts add {}=ADDR", &[(ArgClass::Filter, &name)])));
                     }
                     Err(e) => {
                         return Err(CommandError::system("lookup-failed", safe(&e.to_string()))
-                            .with_fix(format!("teapot hosts add {name}=ADDR")));
+                            .with_fix(CommandLine::with_classed(
+                                "teapot hosts add {}=ADDR",
+                                &[(ArgClass::Filter, &name)],
+                            )));
                     }
                 },
             };

@@ -499,11 +499,11 @@ fn the_testbed_spa_shell_goes_on_in_browser_mode_when_a_chromium_is_found() {
     // bn-2u26: each override names the project the call named, after its own
     // words (the working directory of these runs does not lead to it).
     assert!(
-        overrides[0].contains("--mode http --project "),
+        overrides[0].contains("--mode http ") && overrides[0].contains(" --project "),
         "{overrides:?}"
     );
     assert!(
-        overrides[1].contains("--mode browser --project "),
+        overrides[1].contains("--mode browser ") && overrides[1].contains(" --project "),
         "{overrides:?}"
     );
     assert!(overrides.iter().all(|o| o.contains(&url)), "{overrides:?}");
@@ -852,5 +852,163 @@ fn real_chromium_a_switched_crawl_with_max_requests_5_sends_at_most_5_in_all() {
     let sent = testbed.recorder().request_count() - before;
     assert!(sent <= 5, "{sent} requests reached the peer");
     assert!(w.profiles().is_empty(), "{:?}", w.profiles());
+    drop(testbed);
+}
+
+// ---- bn-3o32: a credential in the target never reaches an override line ---------------------
+
+/// The seed with the three kinds of credential a target can hold: the user
+/// information's password, a sensitive query name and a secret format under
+/// a neutral name.
+fn marked(base: &str) -> String {
+    use crate::markers::{AKIA, TOKEN, USERINFO};
+    let (scheme, rest) = base.split_once("://").expect("a url");
+    format!("{scheme}://bob:{USERINFO}@{rest}?token={TOKEN}&ref={AKIA}")
+}
+
+/// Every override slot is null and the block says so (and carries the note).
+fn assert_overrides_withheld(value: &Value, what: &str) {
+    let g = guess(value);
+    let slots = g["overrides"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{what}: {value:#}"));
+    assert_eq!(slots.len(), 2, "{what}: {value:#}");
+    assert!(slots.iter().all(Value::is_null), "{what}: {value:#}");
+    assert_eq!(g["overrides_redacted"], true, "{what}: {value:#}");
+}
+
+/// No marker anywhere in `value` but in `seeds` (the plan's echo of the
+/// target as typed, which is not a command and is not this test's subject).
+fn assert_no_marker_outside_seeds(value: &Value, what: &str) {
+    fn walk(value: &Value, at: &str, what: &str) {
+        match value {
+            Value::String(text) => {
+                for m in crate::markers::MARKERS {
+                    assert!(!text.contains(m), "{what}: `{m}` at {at}: {text}");
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, at, what)),
+            Value::Object(map) => map
+                .iter()
+                .filter(|(k, _)| k.as_str() != "seeds")
+                .for_each(|(k, v)| walk(v, &format!("{at}.{k}"), what)),
+            _ => {}
+        }
+    }
+    walk(value, "$", what);
+}
+
+#[test]
+fn a_credential_in_the_target_leaves_every_mode_override_null_in_every_surface() {
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], true, None);
+    session(&w, "alice", &log_in(at));
+    let url = marked(&format!("http://{at}/app/spa"));
+    let note = "redacted in that command";
+
+    // Pending: a dry run (the mode is decided at the first fetch), as JSON
+    // and as text.
+    let (exit, dry) = w.json(&["crawl", "start", &url, "--dry-run"]);
+    assert_eq!(exit, 0, "{dry:#}");
+    assert_overrides_withheld(&dry, "dry run");
+    assert_no_marker_outside_seeds(&dry, "dry run");
+    let advice = dry["advice"].to_string();
+    assert!(advice.contains(note), "{advice}");
+    let text = w.text(&["crawl", "start", &url, "--dry-run"], 0);
+    assert!(text.contains(note), "{text}");
+
+    // Decided: the crawl goes on in browser mode in the same job, and its
+    // result and its persisted status carry the same withheld slots.
+    let (_, started) = w.json(&["crawl", "start", &url, "--session", "alice", "--wait"]);
+    assert_no_marker_outside_seeds(&started, "crawl start");
+    let (exit, status) = w.json(&["crawl", "status"]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(guess(&status)["decided"], true, "{status:#}");
+    assert_overrides_withheld(&status, "persisted job");
+    assert_no_marker_outside_seeds(&status, "crawl status");
+    drop(w);
+
+    // Decided in HTTP with no browser found: the advice says the browser was
+    // indicated and what forces it; that line is withheld with the note.
+    let w = World::new(&[at.port()], false, None);
+    session(&w, "alice", &log_in(at));
+    let (exit, done) = w.json(&["crawl", "start", &url, "--session", "alice", "--wait"]);
+    assert_eq!(exit, 0, "{done:#}");
+    assert_no_marker_outside_seeds(&done, "decided in http");
+    let advice = done["advice"].to_string();
+    assert!(advice.contains(note), "{advice}");
+    let (_, status) = w.json(&["crawl", "status"]);
+    assert_overrides_withheld(&status, "persisted http job");
+    assert_no_marker_outside_seeds(&status, "http crawl status");
+    let text = w.text(&["crawl", "start", &url, "--session", "alice", "--wait"], 0);
+    assert!(text.contains(note), "{text}");
+    for m in crate::markers::MARKERS {
+        assert!(!advice.contains(m) && !text.contains(m), "{m}");
+    }
+    drop(testbed);
+}
+
+/// A credential as an older teapot wrote it into a crawl job row's override
+/// slots (plain strings).
+const LEGACY_TOKEN: &str = "L8legacy-token-3c1d97";
+
+/// bn-3o32: a value read from storage is untrusted until the current rules
+/// have classed it. A crawl job row in the shape an older teapot wrote (the
+/// mode overrides as plain strings, no `overrides_redacted`) holds a token in
+/// a query and a username alone in a second URL. `crawl status` (JSON and
+/// text) never shows it; the slots are null and the flag is set.
+#[test]
+fn an_older_crawl_row_with_plain_string_overrides_never_shows_a_credential_again() {
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, None);
+    session(&w, "alice", &log_in(at));
+    let url = format!("http://{at}/app/spa");
+    let (exit, done) = w.json(&["crawl", "start", &url, "--session", "alice", "--wait"]);
+    assert_eq!(exit, 0, "{done:#}");
+    let job = i64::try_from(done["crawl"]["job"].as_u64().expect("a job")).expect("small");
+    let (exit, stopped) = w.json(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(exit, 0, "{stopped:#}");
+    {
+        let dir = teapot_store::project::ProjectDir::new(w.root().join("p"));
+        let acquired = dir.acquire("test").expect("acquire");
+        let conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+        let text: String = conn
+            .query_row("SELECT result FROM jobs WHERE id = ?1", [job], |r| r.get(0))
+            .expect("a result");
+        let mut result: Value = serde_json::from_str(&text).expect("json");
+        let guess = result["mode_guess"].as_object_mut().expect("a mode guess");
+        guess.insert(
+            "overrides".to_owned(),
+            serde_json::json!([
+                format!("teapot crawl start {url}?token={LEGACY_TOKEN} --mode http"),
+                "teapot crawl start 'url:http://a.test/* or url:http://L8legacy-user-1f2e@b.test/*' --mode browser",
+            ]),
+        );
+        guess.remove("overrides_redacted");
+        conn.execute(
+            "UPDATE jobs SET result = ?1 WHERE id = ?2",
+            (result.to_string(), job),
+        )
+        .expect("rewrite");
+    }
+    let id = job.to_string();
+    let (exit, status) = w.json(&["crawl", "status", &id]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_overrides_withheld(&status, "an older row");
+    let text = w.text(&["crawl", "status", &id], 0);
+    for shown in [status.to_string(), text] {
+        assert!(
+            !shown.contains(LEGACY_TOKEN) && !shown.contains("L8legacy-user-1f2e"),
+            "{shown}"
+        );
+    }
     drop(testbed);
 }

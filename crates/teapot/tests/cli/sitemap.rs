@@ -402,10 +402,10 @@ fn a_directory_with_many_literal_children_is_folded_with_exact_counts() {
     assert_eq!(fold[0]["hidden_nodes"], 5);
     assert_eq!(json["sitemap"]["folded"], 5);
     let command = bare(fold[0]["command"].as_str().expect("command"));
-    assert_eq!(command, "teapot sitemap show shop.test --path /users --all");
+    assert_eq!(command, "teapot sitemap show shop.test --all --path /users");
     let text = fx.text(&["sitemap", "show", "shop.test"], 0);
     assert!(
-        text.contains("... and 5 more (teapot sitemap show shop.test --path /users --all)"),
+        text.contains("... and 5 more (teapot sitemap show shop.test --all --path /users)"),
         "{text}"
     );
     // The command runs as printed and shows every child.
@@ -972,4 +972,38 @@ fn scan_and_fuzz_probe_paths_that_found_nothing_are_hidden_by_default() {
         10,
         "{listed:#}"
     );
+}
+
+/// The hidden-host and hidden-probe advice repeat the call as the
+/// audit log records it, whatever credential a filter holds, given as
+/// positionals after the host or as `--filter`.
+#[test]
+fn the_unhide_commands_never_print_a_filters_credentials() {
+    use crate::markers::{credential_words, forms, grouped, observe, tables};
+    let fixture = Fixture::with(
+        &[
+            n("shop.test", "GET", "/"),
+            N {
+                in_scope: Some(0),
+                ..n("ads.test", "GET", "/pixel")
+            },
+            N {
+                origins: r#"["scan"]"#,
+                statuses: r#"{"404":1}"#,
+                ..n("shop.test", "GET", "/admin")
+            },
+        ],
+        true,
+    );
+    let dir = ProjectDir::new(&fixture.root);
+    let run = |a: &[&str]| fixture.run(a);
+    let held = || tables(&teapot_store::open::open_read(&dir).expect("open"));
+    let words = grouped(&credential_words("method:GET"));
+    for (host, kind) in [("ads.test", "hosts-hidden"), ("shop.test", "probes-hidden")] {
+        for (form, argv) in forms(&["sitemap", "show", host], &words, &[]) {
+            let seen = observe(&run, &held, &argv);
+            assert_eq!(seen.exit, 0, "{form}: {:#}", seen.envelope);
+            seen.assert_not_runnable(kind);
+        }
+    }
 }

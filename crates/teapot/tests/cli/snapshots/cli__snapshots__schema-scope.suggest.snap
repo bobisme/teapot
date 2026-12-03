@@ -33,11 +33,15 @@ expression: pretty(schema)
         "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
         "properties": {
           "command": {
-            "description": "The command that acts on this advice, if any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
           },
           "level": {
             "$ref": "#/$defs/AdviceLevel",
@@ -79,6 +83,10 @@ expression: pretty(schema)
           }
         ]
       },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
       "ErrorBody": {
         "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
         "properties": {
@@ -87,11 +95,15 @@ expression: pretty(schema)
             "description": "Exit code, 1 to 4."
           },
           "fix": {
-            "description": "The command that fixes it.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
           },
           "message": {
             "description": "One line for people.",
@@ -148,11 +160,15 @@ expression: pretty(schema)
         "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
         "properties": {
           "command": {
-            "description": "The command that acts on this advice, if any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
           },
           "level": {
             "$ref": "#/$defs/AdviceLevel",
@@ -194,22 +210,34 @@ expression: pretty(schema)
           }
         ]
       },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
       "Suggestion": {
         "description": "One offer.",
         "properties": {
           "add": {
-            "description": "The exact command that adds the entry. Null when an attached pass\ncannot cover the host (`refused` says why): scope never grants\nanything the pass does not, so no add command is offered.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The exact command that adds the entry. Null when an attached pass\ncannot cover the host (`refused` says why): scope never grants\nanything the pass does not, so no add command is offered."
           },
           "add_subdomains": {
-            "description": "The separate command that adds the host and its subdomains. Null for\nan address, and when the pass cannot cover the subdomains.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The separate command that adds the host and its subdomains. Null for\nan address, and when the pass cannot cover the subdomains."
           },
           "entry": {
             "description": "What the offer is, as `scope add` reads it back: the exact origin\n(`https://app.example.test`, `http://app.example.test:8080`) for a host\nseen in traffic, the host alone for one only the pass names.",

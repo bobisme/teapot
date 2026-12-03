@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use teapot_api::registry::Exit;
+use teapot_api::registry::{CommandLine, Exit};
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
 use time::{Duration, OffsetDateTime};
@@ -840,7 +840,7 @@ fn the_reply_is_a_failed_gate_exactly_when_a_check_failed() {
         status,
         ok: status != CheckStatus::Fail,
         detail: "d".to_owned(),
-        fix: (status != CheckStatus::Ok).then(|| "teapot ca regenerate".to_owned()),
+        fix: (status != CheckStatus::Ok).then(|| CommandLine::fixed("teapot ca regenerate")),
         target: None,
     };
     let clean = reply(vec![

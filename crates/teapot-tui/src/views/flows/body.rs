@@ -160,7 +160,7 @@ fn completeness(info: &BodyInfo) -> Vec<Pieces> {
     if let Some(rest) = &info.rest {
         out.push(muted(format!(
             "more: {}",
-            rest.chars().take(200).collect::<String>()
+            rest.as_str().chars().take(200).collect::<String>()
         )));
     }
     out

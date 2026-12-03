@@ -235,7 +235,7 @@ pub fn blank(
     session: SessionUsed,
     seeds: Vec<String>,
     settings: CrawlSettings,
-    sitemap: String,
+    sitemap: teapot_api::registry::CommandLine,
 ) -> CrawlReport {
     CrawlReport {
         job: None,
@@ -269,7 +269,7 @@ pub fn blank(
         auth: None,
         started: None,
         ended: None,
-        sitemap,
+        sitemap: Some(sitemap),
         // bn-1lsm: the retry rules.
         retries: None,
         browser: None,

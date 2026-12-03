@@ -10,6 +10,7 @@
 //! nothing else.
 
 use std::future::{Future, ready};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::flows_values::{
     FlowsValues, FlowsValuesArgs, MAX_VALUES_LIMIT, ValueCount, ValuesField,
@@ -18,7 +19,7 @@ use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, re
 use teapot_store::query::DistinctField;
 
 use super::Offline;
-use super::flows::{open_reader, query_error, shell_word};
+use super::flows::{open_reader, query_error};
 use super::projects::ProjectCtx;
 use crate::engine::EngineCtx;
 
@@ -32,7 +33,10 @@ fn values(
             reason::INVALID_ARGUMENTS,
             format!("--limit must be 1 to {MAX_VALUES_LIMIT}"),
         )
-        .with_fix(format!("teapot flows values {field} --limit 200")));
+        .with_fix(CommandLine::with_classed(
+            "teapot flows values {} --limit 200",
+            &[(ArgClass::Filter, &field)],
+        )));
     }
     let reader = open_reader(ctx)?;
     let prefix = args.prefix.as_deref().unwrap_or("");
@@ -52,9 +56,12 @@ fn values(
     found.truncate(args.limit as usize);
     let mut reply = Reply::new(found);
     if more {
-        let narrower = format!(
-            "teapot flows values {field} --prefix {}",
-            shell_word(&format!("{prefix}..."))
+        let narrower = CommandLine::with_classed(
+            "teapot flows values {} --prefix {}",
+            &[
+                (ArgClass::Filter, &field),
+                (ArgClass::Filter, &format!("{prefix}...")),
+            ],
         );
         reply = reply.advise(
             Advice::new(

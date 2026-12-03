@@ -118,6 +118,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Mutex, PoisonError};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use asupersync::channel::oneshot;
@@ -443,10 +444,13 @@ fn foreign_secret(mac: &Macro, others: &BTreeSet<&str>, runs_as: &str) -> Comman
     );
     // bn-slr6: a Next line is a command only (it was prose before it), so
     // it runs as printed; the steps that name them are in `macros show`.
-    let show = format!("teapot macros show {}", mac.name);
+    let show = CommandLine::with_classed("teapot macros show {}", &[(ArgClass::Filter, &mac.name)]);
     if let [only] = list.as_slice() {
         error
-            .with_fix(format!("teapot macros run {} --session {only}", mac.name))
+            .with_fix(CommandLine::with_classed(
+                "teapot macros run {} --session {}",
+                &[(ArgClass::Filter, &mac.name), (ArgClass::Filter, &only)],
+            ))
             .with_advice(Advice::next(show))
     } else {
         error.with_fix(show)
@@ -569,7 +573,7 @@ pub fn check(
                             mac.name
                         ),
                     )
-                    .with_fix(format!("teapot sessions set {name} --secret {secret}=-")),
+                    .with_fix(CommandLine::with_classed("teapot sessions set {} --secret {}=-", &[(ArgClass::Filter, &name), (ArgClass::Filter, &secret)])),
                 ));
             }
             Err(why) => {
@@ -763,7 +767,7 @@ fn resolver_for<'a>(
                 show(destination)
             ),
         )
-        .with_fix(format!("teapot sessions show {name}")));
+        .with_fix(CommandLine::with_classed("teapot sessions show {}", &[(ArgClass::Filter, &name)])));
     }
     resolver.headers = headers;
     resolver.cookies = cookies;
@@ -1329,7 +1333,10 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
                 "refused",
                 format!("{} was not sent: {}", step_words(index, step), e.message()),
             )
-            .with_fix(e.fix().unwrap_or("teapot scope list").to_owned()));
+            .with_fix(
+                e.fix_line()
+                    .unwrap_or_else(|| CommandLine::fixed("teapot scope list")),
+            ));
         }
     };
     admission.sent();
@@ -1369,7 +1376,10 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
         |id| format!("flow {}", id.0),
     );
     let with_flow = |e: CommandError| match hop.flow {
-        Some(id) => e.with_advice(Advice::next(format!("teapot flows show {}", id.0))),
+        Some(id) => e.with_advice(Advice::next(CommandLine::with_ids(
+            "teapot flows show {}",
+            &[&id.0],
+        ))),
         None => e,
     };
     match &hop.outcome {
@@ -1428,7 +1438,10 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
                 step_words(index, step)
             ),
         )
-        .with_fix(format!("teapot macros run {}", mac.name));
+        .with_fix(CommandLine::with_classed(
+            "teapot macros run {}",
+            &[(ArgClass::Filter, &mac.name)],
+        ));
         fail(report, e.reason());
         return Err(with_flow(e));
     }
@@ -1461,7 +1474,7 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
                         mac.steps.len()
                     ),
                 )
-                .with_fix(format!("teapot macros show {}", mac.name));
+                .with_fix(CommandLine::with_classed("teapot macros show {}", &[(ArgClass::Filter, &mac.name)]));
                 fail(report, e.reason());
                 return Err(with_flow(e));
             };

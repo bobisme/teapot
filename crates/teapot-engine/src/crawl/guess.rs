@@ -50,6 +50,7 @@
 //! Owner: bn-2jcp (M4).
 
 use teapot_api::commands::crawl::{CrawlMode, ModeGuess, ShellFacts};
+use teapot_api::registry::{CommandLine, redacted_note};
 use teapot_core::crawl::shell::Inspection;
 
 /// Most redirect hops of the seed followed before the guess gives up and
@@ -77,7 +78,10 @@ pub enum SeedRead {
 /// The guess before the seed is read: whether a Chromium is usable (and, if
 /// not, why), and the commands that force either mode.
 #[must_use]
-pub const fn pending(unavailable: Option<String>, overrides: Vec<String>) -> ModeGuess {
+pub fn pending(unavailable: Option<String>, overrides: Vec<CommandLine>) -> ModeGuess {
+    // bn-3o32: a line recording changed is no command: its slot is null.
+    let overrides_redacted = overrides.iter().any(CommandLine::is_redacted);
+    let overrides = overrides.into_iter().map(Some).collect();
     ModeGuess {
         decided: false,
         mode: None,
@@ -87,6 +91,7 @@ pub const fn pending(unavailable: Option<String>, overrides: Vec<String>) -> Mod
         browser_available: unavailable.is_none(),
         browser_unavailable: unavailable,
         overrides,
+        overrides_redacted,
     }
 }
 
@@ -142,21 +147,49 @@ pub fn describe(guess: &ModeGuess) -> String {
         let overrides = guess
             .overrides
             .iter()
-            .map(|o| format!("`{o}`"))
+            .map(|o| override_words(o.as_ref(), guess.overrides_redacted))
             .collect::<Vec<_>>()
             .join(" or ");
-        return format!("mode: decided at the first fetch; to choose one: {overrides}");
+        return format!(
+            "mode: decided at the first fetch; to choose one: {overrides}{}",
+            redacted_note(guess.overrides_redacted)
+        );
     }
     let mode = guess.mode.as_deref().unwrap_or("http");
     let reason = guess.reason.as_deref().unwrap_or("-");
     let other = if mode == "browser" { "http" } else { "browser" };
     let suffix = format!("--mode {other}");
-    let force = guess
-        .overrides
-        .iter()
-        .find(|o| o.ends_with(&suffix))
-        .map_or_else(String::new, |o| format!("; to force {other}: `{o}`"));
-    format!("mode: {mode} ({reason}){force}")
+    // The overrides are `http` then `browser`; a redacted one has no text.
+    let at = usize::from(other == "browser");
+    let force = match guess.overrides.get(at) {
+        Some(Some(o)) if o.as_str().contains(&suffix) => {
+            format!("; to force {other}: {}", override_words(Some(o), false))
+        }
+        Some(None) if guess.overrides_redacted => {
+            format!("; to force {other}: {}", override_words(None, true))
+        }
+        _ => String::new(),
+    };
+    format!(
+        "mode: {mode} ({reason}){force}{}",
+        redacted_note(guess.overrides_redacted && !force.is_empty())
+    )
+}
+
+/// One override in a sentence (bn-3o32): the line in backticks (a redacted
+/// one is only text here, with the note after the sentence), or a phrase for
+/// a slot that is null because it was redacted.
+fn override_words(line: Option<&CommandLine>, redacted: bool) -> String {
+    line.map_or_else(
+        || {
+            if redacted {
+                "the command that forces it (its line holds a credential)".to_owned()
+            } else {
+                "the command that forces it".to_owned()
+            }
+        },
+        |line| format!("`{line}`"),
+    )
 }
 
 #[cfg(test)]
@@ -169,8 +202,8 @@ mod tests {
         pending(
             unavailable.map(str::to_owned),
             vec![
-                "teapot crawl start u --mode http".to_owned(),
-                "teapot crawl start u --mode browser".to_owned(),
+                CommandLine::fixed("teapot crawl start u --mode http"),
+                CommandLine::fixed("teapot crawl start u --mode browser"),
             ],
         )
     }

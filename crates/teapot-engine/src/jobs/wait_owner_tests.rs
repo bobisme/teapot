@@ -482,7 +482,9 @@ fn challenge_notice_bound_preserves_a_dropped_switch_and_error_undo() {
             host: "switched-after-bound.example.test".to_owned(),
             vendor: "cloudflare".to_owned(),
             outcome: crate::challenge::SwitchOutcome::Switched,
-            undo: Some(crate::challenge::AUTO_IMPERSONATE_OFF.to_owned()),
+            undo: Some(teapot_api::registry::CommandLine::fixed(
+                crate::challenge::AUTO_IMPERSONATE_OFF,
+            )),
         });
         let live = jobs.challenge_notice_summary(id);
         assert_eq!(live.notices.len(), CHALLENGE_NOTICES_LISTED);

@@ -394,7 +394,7 @@ fn lock(inbox: &Mutex<Vec<Arrival>>) -> MutexGuard<'_, Vec<Arrival>> {
 macro_rules! call {
     ($client:expr, $command:expr, $args:expr $(,)?) => {
         call_value($client, $command, $args).and_then(|value| {
-            serde_json::from_value(value).map_err(|e| {
+            teapot_api::registry::from_wire(value).map_err(|e| {
                 CommandError::system(
                     "bad-reply",
                     format!("{} answered something else: {e}", $command),
@@ -2121,7 +2121,7 @@ mod tests {
                 v.insert(k.clone(), x.clone());
             }
         }
-        serde_json::from_value(v).expect("a detail")
+        teapot_api::registry::from_wire(v).expect("a detail")
     }
 
     #[test]

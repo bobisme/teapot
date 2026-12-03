@@ -48,6 +48,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use asupersync::signal::ShutdownReceiver;
@@ -890,9 +891,9 @@ pub fn finish_stop_until(
                 found.holder.pid
             ),
         )
-        .with_fix(format!(
+        .with_fix(CommandLine::with_classed(
             "teapot proxy stop --timeout {}",
-            timeout.saturating_mul(2).max(1)
+            &[(ArgClass::Filter, &timeout.saturating_mul(2).max(1))],
         )));
     }
     if let Value::Object(map) = &mut envelope.value {

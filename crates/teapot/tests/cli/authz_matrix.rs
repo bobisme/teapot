@@ -928,3 +928,60 @@ fn a_trailing_star_is_a_prefix_and_a_shared_note_is_printed_once() {
         "{text}"
     );
 }
+
+/// The next page of a matrix offers the call as the audit log
+/// records it. The matrix answers `host:` and `path:` terms from the site
+/// map, so the credentials sit in a path term's value (a template can hold
+/// any text); each of the four kinds is in a word of its own or spans two.
+#[test]
+fn a_matrix_next_page_never_prints_a_filters_credentials() {
+    use crate::markers::{AKIA, BEARER, TOKEN, USERINFO, forms, observe};
+    let lab = Lab::new();
+    let prefix =
+        format!("/r?token={TOKEN}&ref={AKIA}&u=http://bob:{USERINFO}@h.test/&h=bearer {BEARER}");
+    lab.write(|conn| {
+        job(conn, 1, Some("alice"));
+        for i in 0..3 {
+            node(
+                conn,
+                &format!("s1-{i:04}"),
+                "h0.test",
+                "GET",
+                &format!("{prefix}/{i}"),
+                &["alice"],
+            );
+        }
+        insert(
+            conn,
+            &(0..3)
+                .map(|i| result(1, &format!("s1-{i:04}"), "bob", "denied", None))
+                .collect::<Vec<_>>(),
+        );
+    });
+    let dir = ProjectDir::new(lab.project());
+    let run = |a: &[&str]| lab.run(a);
+    let tables = || crate::markers::tables(&teapot_store::open::open_read(&dir).expect("open"));
+    // One word holding the credentials, and the credentials split over
+    // several words (`bearer` and its token apart).
+    let one = vec!["host:h0.test".to_owned(), format!("path:{prefix}")];
+    let apart = vec![
+        "host:h0.test".to_owned(),
+        format!("path:/r?token={TOKEN}"),
+        format!("ref={AKIA}"),
+        format!("http://bob:{USERINFO}@h.test/"),
+        "bearer".to_owned(),
+        BEARER.to_owned(),
+    ];
+    for words in [one, apart] {
+        for (form, argv) in forms(&["authz", "matrix"], &words, &["--limit", "1"]) {
+            let seen = observe(&run, &tables, &argv);
+            // Either the page offers the next one (marked, not runnable) or
+            // the filter is refused; no marker is in either.
+            if seen.exit == 0 && seen.advice("next-page").is_some() {
+                seen.assert_not_runnable("next-page");
+            }
+            seen.assert_no_command_with("--after");
+            let _ = form;
+        }
+    }
+}

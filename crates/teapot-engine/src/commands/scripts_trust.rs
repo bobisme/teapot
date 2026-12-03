@@ -38,6 +38,7 @@ mod texts;
 
 use std::future::{Future, ready};
 use std::path::PathBuf;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use crate::text::display_safe;
 use asupersync::Cx;
@@ -552,7 +553,7 @@ async fn trust<C: TrustCtx>(
             "digest-required",
             "--changed re-trusts exactly the revision whose diff you read: give its --digest from --dry-run; nothing was trusted",
         )
-        .with_fix(format!("teapot scripts trust {} --dry-run", wanted.join(" "))));
+        .with_fix(CommandLine::with_classed("teapot scripts trust {} --dry-run", &[(ArgClass::Filter, &wanted.join(" "))])));
     }
     let (store, dir) = ctx.script_trust()?;
     let kept = Texts::new(&store.state_dir());
@@ -579,7 +580,7 @@ async fn trust<C: TrustCtx>(
                 wanted.join(" "),
             ),
         )
-        .with_fix(format!("teapot scripts trust {} --dry-run", wanted.join(" "))));
+        .with_fix(CommandLine::with_classed("teapot scripts trust {} --dry-run", &[(ArgClass::Filter, &wanted.join(" "))])));
     }
     for (at, name) in wanted.iter().enumerate() {
         let file = find(&found, name)?;
@@ -592,7 +593,7 @@ async fn trust<C: TrustCtx>(
                     "project script `{name}` is not at the digest you gave: it is {digest} now, so it changed since you looked; nothing was trusted"
                 ),
             )
-            .with_fix(format!("teapot scripts trust {name} --dry-run")));
+            .with_fix(CommandLine::with_classed("teapot scripts trust {} --dry-run", &[(ArgClass::Filter, &name)])));
         }
         files.push((file, look(&store, &kept, file)));
     }
@@ -717,7 +718,7 @@ fn refuse_level_two(name: &str, look: &Look) -> Result<(), CommandError> {
                 "project script `{name}` was never trusted in this project at this path, so --changed cannot trust it: a person trusts a script the first time, at a terminal; nothing was trusted"
             ),
         )
-        .with_fix(format!("teapot scripts trust {name} --dry-run"))),
+        .with_fix(CommandLine::with_classed("teapot scripts trust {} --dry-run", &[(ArgClass::Filter, &name)]))),
         (Verdict::Changed, _) => Err(CommandError::refused(
             "re-trust-needs-a-person",
             format!(
@@ -725,7 +726,7 @@ fn refuse_level_two(name: &str, look: &Look) -> Result<(), CommandError> {
                 look.level_note.as_deref().unwrap_or("its diff is not shown in full")
             ),
         )
-        .with_fix(format!("teapot scripts trust {name} --dry-run"))),
+        .with_fix(CommandLine::with_classed("teapot scripts trust {} --dry-run", &[(ArgClass::Filter, &name)]))),
     }
 }
 
@@ -777,17 +778,9 @@ fn dry_run<C: TrustCtx>(
                 "re-trust",
                 "each script changed since it was trusted and its whole diff is shown: --changed re-trusts exactly these digests at level 2 (--yes off a terminal)",
             ))
-            .next(format!(
-                "teapot scripts trust {} --changed {}",
-                wanted.join(" "),
-                pins.join(" ")
-            ));
+            .next(trust_line(wanted, &pins, true));
     } else {
-        reply = reply.next(format!(
-            "teapot scripts trust {} {}",
-            wanted.join(" "),
-            pins.join(" ")
-        ));
+        reply = reply.next(trust_line(wanted, &pins, false));
     }
     reply
 }
@@ -916,3 +909,20 @@ macro_rules! trust_handlers {
 
 trust_handlers!(Offline);
 trust_handlers!(EngineCtx);
+
+/// `teapot scripts trust` with the names and then the pins, each word recorded
+/// and quoted of its own; `--changed` between them at level 2.
+fn trust_line(wanted: &[String], pins: &[String], changed: bool) -> CommandLine {
+    let mut line = CommandLine::fixed("teapot scripts trust");
+    for word in wanted {
+        line = line.with_tail_classed("{}", &[(ArgClass::Filter, word)]);
+    }
+    if changed {
+        line = line.with_tail("--changed");
+    }
+    // A pin is the flag and its digest (`--digest HEX`): word by word.
+    for word in pins.iter().flat_map(|pin| pin.split(' ')) {
+        line = line.with_tail_classed("{}", &[(ArgClass::Filter, &word)]);
+    }
+    line
+}

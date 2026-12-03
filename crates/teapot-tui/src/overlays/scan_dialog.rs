@@ -192,7 +192,8 @@ fn report_of(value: Value) -> Result<ScanReport, String> {
         }
         other => other,
     };
-    serde_json::from_value(value).map_err(|e| format!("scan start answered something else: {e}"))
+    teapot_api::registry::from_wire(value)
+        .map_err(|e| format!("scan start answered something else: {e}"))
 }
 
 /// [`ARRIVED`]: takes in what the workers left.

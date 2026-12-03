@@ -1537,7 +1537,7 @@ fn tail_without_recovery_reports_the_gap_with_the_command_that_lists_it() {
     assert_eq!(gap["last"], stored[5].0);
     let command = gap["command"].as_str().expect("command");
     assert!(
-        command.starts_with("teapot flows list status:200 --order oldest --after "),
+        command.starts_with("teapot flows list status:200 --after "),
         "{command}"
     );
     assert_eq!(reply.value.gaps, 1);
@@ -2309,4 +2309,49 @@ fn diff_uses_client_form_when_the_sent_request_is_missing_or_incomplete() {
     sent.body = Some(Body::complete_bytes(Vec::new()));
     f.request_sent = Some(sent);
     assert!(super::super::flows_diff::is_edited(&f));
+}
+
+/// Every command line `flows list` and `flows tail` print repeats
+/// the filter as the audit log records it, also when a credential spans two
+/// words (`bearer TOKEN`).
+#[test]
+fn the_flows_list_lines_never_carry_a_filters_credentials() {
+    let words: Vec<String> = [
+        "host:h.test",
+        "or",
+        "authorization:bearer",
+        "L1token-4d8b2f6a9c",
+        "url:http://bob:L2user-9b4e2c7a1d@h.test/?token=L3tok-7e3a9c1d5b",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let marks = [
+        "L1token-4d8b2f6a9c",
+        "L2user-9b4e2c7a1d",
+        "L3tok-7e3a9c1d5b",
+    ];
+    let args = FlowsListArgs {
+        filter: words.clone(),
+        limit: 1,
+        ..FlowsListArgs::default()
+    };
+    let line = list_command(&args, None);
+    assert!(line.is_redacted());
+    for m in marks {
+        assert!(!line.as_str().contains(m), "{m} in {}", line.as_str());
+    }
+    let gap = continue_line(&words, 7);
+    assert!(gap.is_redacted());
+    for m in marks {
+        assert!(!gap.as_str().contains(m), "{m} in {}", gap.as_str());
+    }
+    // A gap's command is absent when recording changed it.
+    assert_eq!(gap.runnable().0, None);
+    // A filter with nothing to hide stays a runnable line.
+    let plain = continue_line(&["host:h.test".to_owned()], 7);
+    assert_eq!(
+        plain.as_str(),
+        "teapot flows list host:h.test --after 7 --order oldest"
+    );
+    assert!(!plain.is_redacted());
 }

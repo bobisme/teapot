@@ -100,7 +100,7 @@ pub(super) fn read_page(
     let envelope = client
         .call(&Call::new("findings.list", value))
         .map_err(|e| refusal("findings.list", &e))?;
-    serde_json::from_value(envelope.value).map_err(|e| odd("findings.list", &e))
+    teapot_api::registry::from_wire(envelope.value).map_err(|e| odd("findings.list", &e))
 }
 
 /// `findings show ID`, never with `--values`.
@@ -111,7 +111,7 @@ pub(super) fn read_detail(client: &SharedClient, id: i64) -> Result<FindingDetai
             json!({ "target": id.to_string() }),
         ))
         .map_err(|e| refusal("findings.show", &e))?;
-    serde_json::from_value(envelope.value).map_err(|e| odd("findings.show", &e))
+    teapot_api::registry::from_wire(envelope.value).map_err(|e| odd("findings.show", &e))
 }
 
 /// The arguments of `findings dismiss`, `findings fix` and `findings reopen`.

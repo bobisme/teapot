@@ -26,6 +26,7 @@
 use std::fs;
 use std::future::{Future, ready};
 use std::io;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::macros::{
     BROKEN, MacroRemoved, MacroRow, MacroShown, MacrosList, MacrosListArgs, MacrosRemove,
@@ -225,7 +226,10 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<MacroRow>>, CommandError> {
         ));
     }
     if let Some(first) = rows.iter().find(|r| r.status != BROKEN) {
-        reply = reply.next(format!("teapot macros show {}", first.name));
+        reply = reply.next(CommandLine::with_classed(
+            "teapot macros show {}",
+            &[(ArgClass::Filter, &first.name)],
+        ));
     }
     Ok(reply)
 }
@@ -493,7 +497,10 @@ fn remove(
                 sessions.join(", ")
             ),
         )
-        .with_fix(format!("teapot sessions set {first} --login none")));
+        .with_fix(CommandLine::with_classed(
+            "teapot sessions set {} --login none",
+            &[(ArgClass::Filter, &first)],
+        )));
     }
     if !args.dry_run {
         dir.remove(name).map_err(|e| name_error(name, &e))?;

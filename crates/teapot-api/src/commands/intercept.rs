@@ -162,7 +162,7 @@ impl Command for InterceptRulesAdd {
     .mutating()
     .offline()
     .args(&[
-        ArgHint::positional("filter").value_name("FILTER"),
+        ArgHint::positional("filter").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::flag("direction").value_name("DIRECTION"),
         ArgHint::flag("name").value_name("NAME"),
     ])
@@ -257,7 +257,7 @@ impl Command for InterceptRulesRemove {
     )
     .mutating()
     .offline()
-    .args(&[ArgHint::positional("rule").value_name("N|NAME|FILTER")])
+    .args(&[ArgHint::positional("rule").value_name("N|NAME|FILTER").redact(Redaction::Filter)])
     .columns(CHANGE_COLUMNS)
     .examples(&[
         Example::new("By number", "teapot intercept rules remove 1"),

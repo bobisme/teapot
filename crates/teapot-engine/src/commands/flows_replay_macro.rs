@@ -46,6 +46,7 @@
 //! rule kept off step N (`withheld`, names only).
 
 use std::fmt::Write as _;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use serde_json::json;
@@ -98,8 +99,9 @@ fn check_args(args: &FlowsReplayArgs) -> Result<(String, u32), CommandError> {
         ));
     }
     let Some(step) = args.step else {
-        return Err(usage("--macro NAME needs --step N (from 1)")
-            .with_fix(format!("teapot macros show {name}")));
+        return Err(usage("--macro NAME needs --step N (from 1)").with_fix(
+            CommandLine::with_classed("teapot macros show {}", &[(ArgClass::Filter, &name)]),
+        ));
     };
     if args.headed && !args.solve {
         return Err(usage("--headed needs --solve for a macro replay"));
@@ -544,7 +546,10 @@ pub(super) async fn replay_macro(
             "bad-step",
             format!("--step {step_no}: macro {name} has steps 1 to {n}"),
         )
-        .with_fix(format!("teapot macros show {name}")));
+        .with_fix(CommandLine::with_classed(
+            "teapot macros show {}",
+            &[(ArgClass::Filter, &name)],
+        )));
     }
     let list = parse(&args)?;
     // bn-2ife: `--session NAME|anon|none`, else the project default.
@@ -572,9 +577,7 @@ pub(super) async fn replay_macro(
     }
     let job = ctx.jobs.start(&cx, spec).await.map_err(|e| {
         let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
-        if let Some(fix) = e.fix() {
-            error = error.with_fix(fix);
-        }
+        error = error.with_failure_fix(&e);
         error
     })?;
     let env = MacroEnv {
@@ -726,7 +729,7 @@ pub(super) async fn replay_macro(
         ctx,
         ended.id,
         Ok(match flow {
-            Some(flow) => answer.next(format!("teapot flows show {flow}")),
+            Some(flow) => answer.next(CommandLine::with_ids("teapot flows show {}", &[&flow])),
             None => answer.next("teapot jobs list"),
         }),
     )

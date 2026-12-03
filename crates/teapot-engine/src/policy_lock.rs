@@ -1126,8 +1126,8 @@ impl Failure for PolicyLockError {
         REASON
     }
 
-    fn fix(&self) -> Option<String> {
-        Some(FIX.to_owned())
+    fn fix(&self) -> Option<teapot_api::registry::CommandLine> {
+        Some(teapot_api::registry::CommandLine::fixed(FIX))
     }
 }
 

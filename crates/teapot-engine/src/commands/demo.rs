@@ -8,6 +8,7 @@ use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use std::future::{Future, Ready, ready};
 
@@ -220,7 +221,10 @@ pub fn resume(path: &Path, origin: SocketAddr) -> Result<ProjectDir, CommandErro
                 "demo-running",
                 format!("the demo project {} is already running", path.display()),
             )
-            .with_fix(format!("teapot proxy stop --project {}", path.display())),
+            .with_fix(CommandLine::with_classed(
+                "teapot proxy stop --project {}",
+                &[(ArgClass::Filter, &path.display())],
+            )),
             e => CommandError::system("demo-project", format!("resuming {}: {e}", path.display())),
         })?;
     let failed = |error: &dyn std::fmt::Display| {

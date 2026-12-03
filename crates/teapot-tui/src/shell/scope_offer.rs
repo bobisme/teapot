@@ -217,7 +217,7 @@ fn suggestions_of(value: &Value) -> Option<Vec<Suggestion>> {
         Value::Object(map) => map.get("suggestions").cloned().unwrap_or(Value::Null),
         other => other.clone(),
     };
-    serde_json::from_value(value).ok()
+    teapot_api::registry::from_wire(value).ok()
 }
 
 /// The tick: the first reads at once, then every [`POLL_EVERY`].

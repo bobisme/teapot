@@ -146,7 +146,7 @@ pub(super) fn read_page(
     let value = serde_json::to_value(&args).map_err(|e| e.to_string())?;
     let envelope = ask(client, "jobs.list", value)?;
     let more_advised = envelope.advice.iter().any(|a| a.kind == "more");
-    let rows: Vec<JobListed> = serde_json::from_value(rows_value(envelope.value, "jobs"))
+    let rows: Vec<JobListed> = teapot_api::registry::from_wire(rows_value(envelope.value, "jobs"))
         .map_err(|e| odd("jobs.list", &e))?;
     let more = more_advised || rows.len() >= usize::try_from(PAGE).unwrap_or(usize::MAX);
     Ok(Listed { rows, more })
@@ -178,16 +178,16 @@ pub(super) fn read_detail(client: &SharedClient, id: u64, kind: &str) -> Result<
     let envelope = ask(client, command, args)?;
     let bad = |e: &serde_json::Error| odd(command, e);
     match kind {
-        "crawl" => serde_json::from_value(envelope.value)
+        "crawl" => teapot_api::registry::from_wire(envelope.value)
             .map(|r| Detail::Crawl(Box::new(r)))
             .map_err(|e| bad(&e)),
-        "scan" => serde_json::from_value(envelope.value)
+        "scan" => teapot_api::registry::from_wire(envelope.value)
             .map(|r| Detail::Scan(Box::new(r)))
             .map_err(|e| bad(&e)),
-        "race" => serde_json::from_value(envelope.value)
+        "race" => teapot_api::registry::from_wire(envelope.value)
             .map(|r| Detail::Race(Box::new(r)))
             .map_err(|e| bad(&e)),
-        _ => serde_json::from_value(envelope.value)
+        _ => teapot_api::registry::from_wire(envelope.value)
             .map(|r| Detail::Fuzz(Box::new(r)))
             .map_err(|e| bad(&e)),
     }
@@ -242,7 +242,7 @@ pub(super) fn read_results(
     let value = serde_json::to_value(&args).map_err(|e| e.to_string())?;
     let envelope = ask(client, "fuzz.results", value)?;
     let mut results: FuzzResults =
-        serde_json::from_value(envelope.value).map_err(|e| odd("fuzz.results", &e))?;
+        teapot_api::registry::from_wire(envelope.value).map_err(|e| odd("fuzz.results", &e))?;
     results.rows.truncate(limit);
     results.rows.iter_mut().for_each(bound);
     Ok(results)
@@ -259,7 +259,7 @@ pub(super) fn stop_args(id: u64) -> Value {
 
 /// What `jobs stop` answered, in a line.
 pub(super) fn stopped_line(id: u64, value: Value) -> String {
-    let Ok(stopped) = serde_json::from_value::<JobsStopped>(value) else {
+    let Ok(stopped) = teapot_api::registry::from_wire::<JobsStopped>(value) else {
         return format!("jobs stop {id}: done");
     };
     let mut parts = Vec::new();

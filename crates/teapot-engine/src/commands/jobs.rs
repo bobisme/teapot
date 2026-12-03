@@ -34,9 +34,9 @@
 //! wait on. The result reports kind `script`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::future::Future;
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use crate::text::stamp;
 use asupersync::Cx;
@@ -55,7 +55,6 @@ use teapot_store::send_refs::Accounting;
 use time::OffsetDateTime;
 
 use super::Offline;
-use super::flows::shell_word;
 use super::projects::{ProjectCtx, existing};
 use crate::allocator::evidence::Evidence;
 use crate::allocator::{HallpassSpender, dedicated};
@@ -215,7 +214,7 @@ fn stored_challenge_summary(ctx: &impl JobsCtx, id: u64) -> ChallengeNotices {
     for notice in &mut notices {
         notice.undo = notice
             .switched()
-            .then(|| crate::challenge::AUTO_IMPERSONATE_OFF.to_owned());
+            .then(|| CommandLine::fixed(crate::challenge::AUTO_IMPERSONATE_OFF));
     }
     ChallengeNotices {
         notices,
@@ -873,20 +872,12 @@ fn state_matches(wanted: Option<StateFilter>, row: &JobListed) -> bool {
 // ---- list -------------------------------------------------------------------------
 
 /// The command that shows the page after `last`, with the same filters.
-fn more_command(args: &JobsListArgs, last: u64) -> String {
-    let mut out = format!("teapot jobs list --before {last}");
-    if let Some(state) = args.state {
-        out.push_str(" --state ");
-        out.push_str(state.as_str());
-    }
-    if let Some(kind) = &args.kind {
-        out.push_str(" --kind ");
-        out.push_str(&shell_word(kind));
-    }
-    if args.limit != DEFAULT_LIST_LIMIT {
-        let _ = write!(out, " --limit {}", args.limit);
-    }
-    out
+fn more_command(args: &JobsListArgs, last: u64) -> CommandLine {
+    teapot_api::registry::call_command::<JobsList>(&JobsListArgs {
+        before: Some(last),
+        ..args.clone()
+    })
+    .unwrap_or_else(|| CommandLine::fixed("teapot jobs list --help"))
 }
 
 fn list(ctx: &impl JobsCtx, args: &JobsListArgs) -> Result<Reply<Vec<JobListed>>, CommandError> {
@@ -895,7 +886,10 @@ fn list(ctx: &impl JobsCtx, args: &JobsListArgs) -> Result<Reply<Vec<JobListed>>
             "invalid-limit",
             format!("--limit must be 1 to {MAX_LIST_LIMIT}, not {}", args.limit),
         )
-        .with_fix(format!("teapot jobs list --limit {DEFAULT_LIST_LIMIT}")));
+        .with_fix(CommandLine::with_classed(
+            "teapot jobs list --limit {}",
+            &[(ArgClass::Filter, &DEFAULT_LIST_LIMIT)],
+        )));
     }
     let conn = open_store(ctx)?;
     let live = ctx.live();
@@ -976,7 +970,7 @@ fn list(ctx: &impl JobsCtx, args: &JobsListArgs) -> Result<Reply<Vec<JobListed>>
         reply = reply.advise(Advice::new(AdviceLevel::Info, "no-jobs", message));
     }
     Ok(match next_stop {
-        Some(id) => reply.next(format!("teapot jobs stop {id}")),
+        Some(id) => reply.next(CommandLine::with_ids("teapot jobs stop {}", &[&id])),
         None => reply,
     })
 }

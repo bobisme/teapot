@@ -23,6 +23,7 @@
 //! Engine-only: it sends.
 
 use std::future::Future;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use serde_json::{Value, json};
@@ -47,7 +48,7 @@ use teapot_store::query::BodyRead;
 use teapot_store::record::MessageKind;
 
 use super::findings::FindingsHost;
-use super::flows::{open_reader, shell_word, written};
+use super::flows::{open_reader, written};
 use super::flows_minimise::request_body;
 use super::flows_replay::{destination, origin_text, resolve};
 use super::session_flag::{Chosen, choose};
@@ -137,14 +138,14 @@ fn endpoint_of(destination: &Destination, request: &Request) -> Option<Endpoint>
     })
 }
 
-fn size_error(requested: usize, line: &str) -> CommandError {
+fn size_error(requested: usize, line: CommandLine) -> CommandError {
     CommandError::usage(
         reasons::RACE_SIZE,
         format!(
             "a race needs {MIN_RACE} to {MAX_RACE} requests; {requested} were asked for; nothing was sent"
         ),
     )
-    .with_fix(line.to_owned())
+    .with_fix(line)
 }
 
 fn race_protocol(args: &FlowsRaceArgs, recorded: Option<FlowHttpVersion>) -> RaceProtocol {
@@ -211,9 +212,9 @@ async fn plan_flows(
     let written = written(ctx).await?;
     let reader = open_reader(ctx)?;
     let (id, main, _) = resolve(&reader, &written, given)?;
-    let line = format!("teapot flows race {id} --times 20 --dry-run");
     if !(MIN_RACE..=MAX_RACE).contains(&requested) {
-        return Err(size_error(requested, &line));
+        let line = CommandLine::with_ids("teapot flows race {} --times 20 --dry-run", &[&id]);
+        return Err(size_error(requested, line));
     }
     let session = chosen.reference.as_ref();
     let mut sends = Vec::with_capacity(requested);
@@ -308,16 +309,19 @@ fn plan_macro(
             "bad-step",
             format!("--step {step_no}: macro {name} has steps 1 to {n}"),
         )
-        .with_fix(format!("teapot macros show {}", shell_word(name))));
+        .with_fix(CommandLine::with_classed(
+            "teapot macros show {}",
+            &[(ArgClass::Filter, &name)],
+        )));
     }
     let times = args.times.unwrap_or(DEFAULT_TIMES);
     let requested = times as usize;
     if !(MIN_RACE..=MAX_RACE).contains(&requested) {
         return Err(size_error(
             requested,
-            &format!(
-                "teapot flows race --macro {} --step {step_no} --times 20 --dry-run",
-                shell_word(name)
+            CommandLine::with_classed(
+                "teapot flows race --macro {} --step {} --times 20 --dry-run",
+                &[(ArgClass::Filter, &name), (ArgClass::Filter, &step_no)],
             ),
         ));
     }
@@ -482,9 +486,7 @@ fn dry_run(mut out: FlowRaced) -> Reply<FlowRaced> {
 
 fn start_error(e: &StartError) -> CommandError {
     let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
-    if let Some(fix) = e.fix() {
-        error = error.with_fix(fix);
-    }
+    error = error.with_failure_fix(&e);
     error
 }
 
@@ -741,9 +743,14 @@ async fn record_finding(
     // bn-26qq: the reproduction is the race itself: the same flows, count and
     // session, so `findings repro` and the report can re-run it.
     let line = once_line(p, args);
+    let line_redacted = line.is_redacted();
     let at = done.recorded.id;
     let stored = FindingsHost::write(ctx, move |conn| {
-        let note = json!({"command": line});
+        let note = if line_redacted {
+            json!({"command": line, "command_redacted": true})
+        } else {
+            json!({"command": line})
+        };
         let repro = Repro {
             flow: None,
             state: REPRO_STATE,
@@ -765,30 +772,36 @@ async fn record_finding(
 }
 
 /// `teapot flows race ... --once --yes`: the call again with `--once`.
-fn once_line(p: &Planned, args: &FlowsRaceArgs) -> String {
-    let mut words: Vec<String> = Vec::new();
+///
+/// `--success` is a filter, so it is written as the audit log
+/// records a filter; the flag is `true` when that changed it (the line is
+/// then not the call as typed).
+fn once_line(p: &Planned, args: &FlowsRaceArgs) -> CommandLine {
+    let mut line = CommandLine::fixed("teapot flows race");
     if let Some(m) = &p.mac {
-        words.push(format!(
-            "--macro {} --step {}",
-            shell_word(&m.mac.name),
-            m.step
-        ));
+        line = line
+            .with_tail_classed("--macro {}", &[(ArgClass::Filter, &m.mac.name)])
+            .with_tail_ids("--step {}", &[&m.step]);
     } else {
-        words.extend(p.flow.map(|f| f.0.to_string()));
-        words.extend(p.with.iter().map(|w| format!("--with {}", w.0)));
+        if let Some(flow) = p.flow {
+            line = line.with_tail_ids("{}", &[&flow]);
+        }
+        for with in &p.with {
+            line = line.with_tail_ids("--with {}", &[with]);
+        }
     }
-    words.push(format!("--times {}", p.times));
+    line = line.with_tail_ids("--times {}", &[&p.times]);
     if let Some(name) = &p.chosen.used.name {
-        words.push(format!("--session {}", shell_word(name)));
+        line = line.with_tail_classed("--session {}", &[(ArgClass::Filter, name)]);
     }
     // bn-26qq: what makes the race the same race.
     if args.http2 {
-        words.push("--http2".to_owned());
+        line = line.with_tail("--http2");
     }
     if let Some(rule) = &args.success {
-        words.push(format!("--success {}", shell_word(rule)));
+        line = line.with_tail_classed("--success {}", &[(ArgClass::Filter, rule)]);
     }
-    format!("teapot flows race {} --once --yes", words.join(" "))
+    line.with_tail("--once --yes")
 }
 
 fn error_of(e: &RaceError) -> CommandError {
@@ -962,9 +975,7 @@ async fn race_flows(
             Ok(held) => Some(ReservedUnits::new(held)),
             Err(e) => {
                 let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
-                if let Some(fix) = e.fix() {
-                    error = error.with_fix(fix);
-                }
+                error = error.with_failure_fix(&e);
                 return Err(failed((ctx, &cx), job, error, sofar()).await);
             }
         }
@@ -1139,7 +1150,7 @@ async fn race_flows(
             )),
             _ => match record_finding(ctx, &cx, (&planned, &args), endpoint, &out, &result, &flags).await {
                 Ok(finding) => {
-                    next = Some(format!("teapot findings show {}", finding.id));
+                    next = Some(CommandLine::with_ids("teapot findings show {}", &[&finding.id]));
                     advice.push(Advice::new(
                         AdviceLevel::Warn,
                         "race-condition",

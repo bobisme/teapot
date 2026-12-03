@@ -74,7 +74,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, Redaction};
 
 /// Most node rows `--limit` accepts.
 pub const MAX_LIMIT: u32 = 10_000;
@@ -206,7 +206,7 @@ pub struct SitemapRow {
     /// For a node: its shape key (`s1-...`).
     pub shape_key: Option<String>,
     /// For a node: the command that lists its flows.
-    pub flows_command: Option<String>,
+    pub flows_command: Option<crate::registry::CommandLine>,
     /// For a node: flows that got their own answer.
     pub count: Option<u64>,
     /// For a node: refused flows of this shape.
@@ -244,7 +244,11 @@ pub struct SitemapRow {
     /// For a `fold` row: the nodes below them.
     pub hidden_nodes: Option<u64>,
     /// For a `fold` row: the command that shows them.
-    pub command: Option<String>,
+    pub command: Option<crate::registry::CommandLine>,
+    /// The filter in `command` was recorded (user information or a
+    /// secret value masked): it is not the call as typed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_redacted: bool,
 }
 
 /// The result of `sitemap show`.
@@ -331,7 +335,7 @@ impl Command for SitemapShow {
     .args(&[
         ArgHint::positional("host").value_name("HOST"),
         ArgHint::flag("path").value_name("PATH"),
-        ArgHint::positional("filter").value_name("FILTER").also_flag(),
+        ArgHint::positional("filter").value_name("FILTER").also_flag().redact(Redaction::Filter),
         ArgHint::flag("depth").value_name("N"),
         ArgHint::flag("limit").short('n'),
         ArgHint::flag("fold").value_name("N"),

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use signal_hook::consts::{SIGINT, SIGTERM};
 use teapot_api::commands::demo::{DemoArgs, DemoStarted};
@@ -408,7 +409,10 @@ pub fn run(
                 engine.started.listener
             ),
         ),
-        Advice::next(format!("teapot --project {project_arg} flows list")),
+        Advice::next(CommandLine::with_classed(
+            "teapot --project {} flows list",
+            &[(ArgClass::Filter, &project_arg)],
+        )),
     ];
     // bn-245u: the resumed project's port was taken by something else, so the
     // practice app moved. Say so: captured URLs and a pass naming the old port
@@ -441,7 +445,10 @@ pub fn run(
                 "demo-stop",
                 "Stop the demo and its loopback target with this command",
             )
-            .with_command(format!("teapot proxy stop --project {project_arg}")),
+            .with_command(CommandLine::with_classed(
+                "teapot proxy stop --project {}",
+                &[(ArgClass::Filter, &project_arg)],
+            )),
         );
     }
     let envelope = Envelope {

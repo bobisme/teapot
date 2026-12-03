@@ -14,7 +14,7 @@ use thiserror::Error;
 
 use super::dir::ProjectKey;
 use super::protocol::{BUILD_VERSION, Hello, PROTOCOL_VERSION, Welcome, reason};
-use crate::registry::{ClientKind, ErrorClass, Failure};
+use crate::registry::{ClientKind, CommandLine, ErrorClass, Failure};
 
 /// Who the engine is, as it tells clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,13 +119,13 @@ impl Failure for HandshakeError {
         }
     }
 
-    fn fix(&self) -> Option<String> {
+    fn fix(&self) -> Option<CommandLine> {
         match self {
-            Self::ProtocolMismatch { .. } => {
-                Some("teapot proxy stop && teapot proxy start".to_owned())
-            }
+            Self::ProtocolMismatch { .. } => Some(CommandLine::fixed(
+                "teapot proxy stop && teapot proxy start",
+            )),
             Self::WrongProject { .. } | Self::WrongEngine { .. } => {
-                Some("teapot proxy status".to_owned())
+                Some(CommandLine::fixed("teapot proxy status"))
             }
             Self::ClientKindRefused { .. } => None,
         }

@@ -82,8 +82,8 @@
 //!
 //! Owner: bn-1xl.
 
-use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::registry::{Advice, CommandError};
 use teapot_core::flow::{
@@ -245,7 +245,7 @@ fn check_originated_with(
                     RefusalCode::OutOfScope,
                     "a request authority is outside scope or could not be checked. Review the request authorities and edit again",
                 );
-                refusal.fix = Some(Cow::Borrowed("teapot intercept queue resume --help"));
+                refusal.fix = Some(CommandLine::fixed("teapot intercept queue resume --help"));
                 refusal
             }
         })
@@ -328,9 +328,10 @@ fn not_canonical(extraction: &Extraction, diagnostics: Diagnostics) -> Result<()
              another host, so teapot does not send it",
             source.describe()
         )),
-        fix: Some(Cow::Owned(format!(
-            "write the host as `{name}` (ASCII, no trailing dot; letter case does not matter)"
-        ))),
+        fix: Some(CommandLine::with_classed(
+            "write the host as `{}` (ASCII, no trailing dot; letter case does not matter)",
+            &[(ArgClass::Filter, &name)],
+        )),
         address: None,
         name: Some(name.into_boxed_str()),
     })
@@ -340,9 +341,9 @@ fn not_canonical(extraction: &Extraction, diagnostics: Diagnostics) -> Result<()
 /// it came from, and the exact `teapot scope add <host>` as the fix.
 #[must_use]
 pub fn out_of_scope(out: &OutOfScope, destination: &Destination) -> Refusal {
-    let fix = out.advice().map_or(
-        Cow::Borrowed("name the host plainly, then add it with `teapot scope add <host>`"),
-        |command| Cow::Owned(safe(&command)),
+    let fix = out.fix().as_ref().map_or_else(
+        || CommandLine::fixed("name the host plainly, then add it with `teapot scope add <host>`"),
+        crate::commands::scope::add_line,
     );
     // bn-3akz: the fix widens the scope; say so, and to whom it applies.
     let widen = out.host.as_ref().map_or_else(String::new, |host| {
@@ -620,9 +621,9 @@ impl From<&Refusal> for CommandError {
         message.push_str(&refusal.message);
         let mut error = Self::refused(refusal.code(), message);
         if let Some(fix) = &refusal.fix {
-            error = error.with_fix(fix.as_ref());
+            error = error.with_fix(fix.clone());
             if refusal.code == RefusalCode::OutOfScope {
-                error = error.with_advice(Advice::next(fix.as_ref()));
+                error = error.with_advice(Advice::next(fix.clone()));
             }
         }
         error

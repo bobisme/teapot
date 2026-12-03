@@ -51,11 +51,11 @@ impl SuggestCtx for EngineCtx {
 fn row(rank: u32, c: &Candidate, pass: Option<&Pass>) -> Suggestion {
     let cover = pass.map(|p| pass_cover(p, &c.host, c.port));
     let refused = cover.as_ref().and_then(|c| c.refused.clone());
-    let add = refused.is_none().then(|| c.entry.add_command());
+    let add = refused.is_none().then(|| super::scope::add_line(&c.entry));
     let add_subdomains = c
         .subdomains_entry()
         .filter(|_| cover.as_ref().is_none_or(|c| c.subdomains))
-        .map(|e| e.add_command());
+        .map(|e| super::scope::add_line(&e));
     Suggestion {
         rank,
         entry: c.entry.target_text(),

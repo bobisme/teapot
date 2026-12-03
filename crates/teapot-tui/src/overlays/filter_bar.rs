@@ -691,7 +691,7 @@ impl Job {
             count: true,
             ..FlowsListArgs::default()
         })?;
-        serde_json::from_value(envelope.value).map_err(|e| bad_reply(&e))
+        teapot_api::registry::from_wire(envelope.value).map_err(|e| bad_reply(&e))
     }
 
     #[allow(
@@ -758,7 +758,7 @@ impl Job {
             })?;
             let next = next_page(&envelope);
             let page: Vec<FlowRow> =
-                serde_json::from_value(envelope.value).map_err(|e| bad_reply(&e))?;
+                teapot_api::registry::from_wire(envelope.value).map_err(|e| bad_reply(&e))?;
             let got = page.len();
             for row in &page {
                 if let Some(h) = &row.host
@@ -1102,7 +1102,7 @@ mod tests {
             _items: &mut (dyn teapot_api::registry::ItemSink + Send),
         ) -> Result<Envelope, CommandError> {
             let args: FlowsListArgs =
-                serde_json::from_value(call.args.clone()).expect("flows.list args");
+                teapot_api::registry::from_wire(call.args.clone()).expect("flows.list args");
             let value = if args.count {
                 serde_json::json!({"matched": 1, "at_most": 1, "complete": true})
             } else {
@@ -1129,7 +1129,7 @@ mod tests {
     fn a_superseded_query_stops_at_its_next_page_and_leaves_the_store() {
         let (bridge, feed) = crate::bridge::Bridge::new(10_000);
         feed.commit(vec![
-            serde_json::from_value(
+            teapot_api::registry::from_wire(
                 serde_json::json!({"id": 9, "state": "complete", "started_at": "", "websocket": false}),
             )
             .expect("row"),

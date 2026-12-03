@@ -992,22 +992,23 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
             reread_sessions(app)
         }
         (DoneKind::Use(name), Ok(envelope)) => {
-            let line = serde_json::from_value::<DefaultChange>(envelope.value).map_or_else(
-                |_| format!("sessions use {name}: done"),
-                |c| {
-                    let previous = c.previous.unwrap_or_else(|| "none".to_owned());
-                    format!(
-                        "default session: {} (was {previous}); written to {}",
-                        c.default.as_deref().unwrap_or("none"),
-                        c.config
-                    )
-                },
-            );
+            let line = teapot_api::registry::from_wire::<DefaultChange>(envelope.value)
+                .map_or_else(
+                    |_| format!("sessions use {name}: done"),
+                    |c| {
+                        let previous = c.previous.unwrap_or_else(|| "none".to_owned());
+                        format!(
+                            "default session: {} (was {previous}); written to {}",
+                            c.default.as_deref().unwrap_or("none"),
+                            c.config
+                        )
+                    },
+                );
             app.show_result(Role::Success, &line);
             reread_sessions(app)
         }
         (DoneKind::Resume(name), Ok(envelope)) => {
-            let line = serde_json::from_value::<SessionResumed>(envelope.value)
+            let line = teapot_api::registry::from_wire::<SessionResumed>(envelope.value)
                 .map_or_else(|_| format!("sessions resume {name}: done"), |r| r.text());
             app.show_result(Role::Success, &line);
             reread_sessions(app)
@@ -1020,7 +1021,7 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
             },
             Ok(envelope),
         ) => {
-            match serde_json::from_value::<AuthzCompared>(envelope.value) {
+            match teapot_api::registry::from_wire::<AuthzCompared>(envelope.value) {
                 Ok(plan) => ask_compare(app, sessions, filter, reference, &plan),
                 Err(e) => app.show_result(
                     Role::Error,
@@ -1030,7 +1031,7 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
             Cmd::None
         }
         (DoneKind::CompareRun, Ok(envelope)) => {
-            match serde_json::from_value::<AuthzCompared>(envelope.value) {
+            match teapot_api::registry::from_wire::<AuthzCompared>(envelope.value) {
                 Ok(run) => compare_started(app, &run),
                 Err(e) => {
                     app.show_result(
@@ -1042,7 +1043,7 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
             }
         }
         (DoneKind::MacroAsk { name, .. } | DoneKind::MacroRun(name), Ok(envelope)) => {
-            let line = serde_json::from_value::<MacroRun>(envelope.value).map_or_else(
+            let line = teapot_api::registry::from_wire::<MacroRun>(envelope.value).map_or_else(
                 |e| format!("macros run {name} answered something else: {e}"),
                 |run| macro_line(&run),
             );
@@ -1099,7 +1100,7 @@ fn reread_sessions(app: &mut App) -> Cmd<Msg> {
 }
 
 fn check_line(name: &str, envelope: &Envelope) -> String {
-    let Ok(c) = serde_json::from_value::<SessionCheck>(envelope.value.clone()) else {
+    let Ok(c) = teapot_api::registry::from_wire::<SessionCheck>(envelope.value.clone()) else {
         return format!("sessions check {name}: done");
     };
     let state = match (

@@ -29,7 +29,8 @@ use teapot_api::commands::scan::{
 };
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, Confirmation, Envelope, ItemSink, WILL_DO, reason,
+    Advice, AdviceLevel, CommandError, CommandLine, Confirmation, Envelope, ItemSink, WILL_DO,
+    reason,
 };
 use teapot_core::scan::Bound;
 use teapot_tui::app::App;
@@ -136,7 +137,9 @@ fn lead(id: i64, rule: &str, rank: f64, path: &str) -> LeadListRow {
         point: Some("id".to_owned()),
         seen: 2,
         tested: false,
-        follow_up: Some("teapot scan start 41".to_owned()),
+        follow_up: Some(teapot_api::registry::CommandLine::fixed(
+            "teapot scan start 41",
+        )),
         finding: None,
         last_seen: "2026-11-22T10:00:00Z".to_owned(),
     }
@@ -267,7 +270,8 @@ fn scan_report(job: Option<u64>, methods_all: bool) -> ScanReport {
         units_left: Some(5000),
         methods: MethodSkips {
             points: if methods_all { 0 } else { 17 },
-            command: (!methods_all).then(|| "teapot scan start 41 --methods all --yes".to_owned()),
+            command: (!methods_all)
+                .then(|| CommandLine::fixed("teapot scan start 41 --methods all --yes")),
             ..MethodSkips::default()
         },
         findings: ScanFindings::default(),

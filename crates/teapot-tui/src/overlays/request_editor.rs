@@ -1,3 +1,7 @@
+// base blob: 7ae62879e6189fc9b8e487dd95b62604e5df37b4
+// side epoch blob: 9313118e3398be83a71da990a775b593ce1d008d
+// side bn-3o32 blob: d6a8bdab84ab81f91d24056ff948474015892d6d
+
 //! The request editor: edit a captured request, send it, see the response
 //! under the editor and compare it with the original, without leaving the
 //! TUI (the Repeater of plan 3.2 in the TUI).
@@ -783,7 +787,7 @@ fn fetch(client: &SharedClient, id: u64) -> Result<FlowDetail, CommandError> {
         json!({ "flow": id.to_string(), "max_body": FETCH_REQUEST }),
     );
     let envelope = client.call(&call)?;
-    serde_json::from_value(envelope.value).map_err(|e| {
+    teapot_api::registry::from_wire(envelope.value).map_err(|e| {
         CommandError::system(
             "bad-reply",
             format!("flows.show answered something else: {e}"),
@@ -1654,7 +1658,7 @@ pub fn refresh(app: &mut App) -> Cmd<Msg> {
 fn spawn_send(client: SharedClient, inbox: Inbox, call: Call, text: String) -> Cmd<Msg> {
     Cmd::task(move || {
         let result = client.call(&call).and_then(|envelope| {
-            serde_json::from_value::<FlowReplayed>(envelope.value)
+            teapot_api::registry::from_wire::<FlowReplayed>(envelope.value)
                 .map(Box::new)
                 .map_err(|e| {
                     CommandError::system(
@@ -1874,7 +1878,7 @@ mod tests {
     }
 
     fn detail(head: &str, body: Option<&str>, info: Option<&serde_json::Value>) -> FlowDetail {
-        serde_json::from_value(json!({
+        teapot_api::registry::from_wire(json!({
             "id": 7, "state": "complete", "origin": "proxy",
             "started_at": "2026-11-20T10:00:00Z", "tags": [],
             "request_head": head, "request_body": body,

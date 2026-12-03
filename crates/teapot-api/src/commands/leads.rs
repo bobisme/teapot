@@ -228,7 +228,7 @@ pub struct LeadListRow {
     pub tested: bool,
     /// The command that follows the lead up, as the rule wrote it; null for
     /// none.
-    pub follow_up: Option<String>,
+    pub follow_up: Option<crate::registry::CommandLine>,
     /// The finding it became (state `promoted`).
     pub finding: Option<i64>,
     /// When it was last raised (RFC 3339).
@@ -393,7 +393,7 @@ pub struct LeadDetail {
     /// What the rule recorded (masked).
     pub detail: serde_json::Value,
     /// The command that follows the lead up; null for none.
-    pub follow_up: Option<String>,
+    pub follow_up: Option<crate::registry::CommandLine>,
     /// How many times it was raised.
     pub seen: u64,
     /// When it was first raised (RFC 3339).

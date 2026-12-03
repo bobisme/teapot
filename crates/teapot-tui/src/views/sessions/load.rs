@@ -116,8 +116,9 @@ fn odd(command: &str, e: &serde_json::Error) -> String {
 /// session, at most [`MAX_SHOWN_PAUSED`] of them.
 pub(super) fn read_sessions(client: &SharedClient) -> Result<Vec<SessionItem>, String> {
     let envelope = ask(client, "sessions.list", json!({}))?;
-    let rows: Vec<SessionRow> = serde_json::from_value(rows_value(envelope.value, "sessions"))
-        .map_err(|e| odd("sessions.list", &e))?;
+    let rows: Vec<SessionRow> =
+        teapot_api::registry::from_wire(rows_value(envelope.value, "sessions"))
+            .map_err(|e| odd("sessions.list", &e))?;
     let mut shown = 0;
     let mut items = Vec::new();
     for row in rows.into_iter().take(MAX_SESSIONS) {
@@ -131,13 +132,15 @@ pub(super) fn read_sessions(client: &SharedClient) -> Result<Vec<SessionItem>, S
             shown += 1;
             // Never `--values`: the view has no way to ask for them.
             match ask(client, "sessions.show", json!({ "name": item.row.name })) {
-                Ok(envelope) => match serde_json::from_value::<SessionInfo>(envelope.value) {
-                    Ok(info) => {
-                        item.reason = info.paused_reason;
-                        item.evidence = info.paused_evidence;
+                Ok(envelope) => {
+                    match teapot_api::registry::from_wire::<SessionInfo>(envelope.value) {
+                        Ok(info) => {
+                            item.reason = info.paused_reason;
+                            item.evidence = info.paused_evidence;
+                        }
+                        Err(e) => item.detail_problem = Some(odd("sessions.show", &e)),
                     }
-                    Err(e) => item.detail_problem = Some(odd("sessions.show", &e)),
-                },
+                }
                 Err(why) => item.detail_problem = Some(why),
             }
         }
@@ -163,15 +166,16 @@ pub(super) fn read_matrix(
     let envelope = ask(client, "authz.matrix", value)?;
     let advice = envelope.advice.iter().map(|a| a.message.clone()).collect();
     let matrix: AuthzMatrix =
-        serde_json::from_value(envelope.value).map_err(|e| odd("authz.matrix", &e))?;
+        teapot_api::registry::from_wire(envelope.value).map_err(|e| odd("authz.matrix", &e))?;
     Ok((matrix, advice))
 }
 
 /// `macros list`, at most [`MAX_MACROS`] rows.
 pub(super) fn read_macros(client: &SharedClient) -> Result<Vec<MacroRow>, String> {
     let envelope = ask(client, "macros.list", json!({}))?;
-    let mut rows: Vec<MacroRow> = serde_json::from_value(rows_value(envelope.value, "macros"))
-        .map_err(|e| odd("macros.list", &e))?;
+    let mut rows: Vec<MacroRow> =
+        teapot_api::registry::from_wire(rows_value(envelope.value, "macros"))
+            .map_err(|e| odd("macros.list", &e))?;
     rows.truncate(MAX_MACROS);
     Ok(rows)
 }
@@ -180,7 +184,7 @@ pub(super) fn read_macros(client: &SharedClient) -> Result<Vec<MacroRow>, String
 pub(super) fn read_steps(client: &SharedClient, name: &str) -> Result<Vec<StepView>, String> {
     let envelope = ask(client, "macros.show", json!({ "name": name }))?;
     let mut shown: MacroShown =
-        serde_json::from_value(envelope.value).map_err(|e| odd("macros.show", &e))?;
+        teapot_api::registry::from_wire(envelope.value).map_err(|e| odd("macros.show", &e))?;
     shown.steps.truncate(MAX_STEPS);
     Ok(shown.steps)
 }

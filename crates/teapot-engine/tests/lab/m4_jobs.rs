@@ -1351,7 +1351,7 @@ async fn crawl(cx: &Cx, ctl: &Ctl, seed: &str, spec: JobSpec) -> Crawled {
             used,
             vec![seed.to_owned()],
             shown,
-            "teapot sitemap show".to_owned(),
+            teapot_api::registry::CommandLine::fixed("teapot sitemap show"),
         ),
     );
     let env = CrawlEnv {

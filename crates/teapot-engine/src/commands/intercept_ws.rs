@@ -1,6 +1,7 @@
 //! WebSocket rules and queued-message decision handlers (bn-2je8).
 
 use std::io::Read as _;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -322,7 +323,10 @@ impl Handler<EngineCtx> for WsQueueList {
             .collect();
         let mut reply = Reply::new(rows);
         if let Some(first) = ctx.intercept.queue().websocket_list().first() {
-            reply = reply.next(format!("teapot intercept ws queue show {}", first.id));
+            reply = reply.next(CommandLine::with_classed(
+                "teapot intercept ws queue show {}",
+                &[(ArgClass::Filter, &first.id)],
+            ));
         }
         std::future::ready(Ok(reply))
     }
@@ -373,7 +377,10 @@ impl Handler<EngineCtx> for WsQueueShow {
         args: WsQueueTargetArgs,
     ) -> impl Future<Output = Result<Reply<PausedWsDetail>, CommandError>> {
         let result = held(ctx, args.id).map(|held| {
-            Reply::new(detail(ctx, &held)).next(format!("teapot intercept ws forward {}", args.id))
+            Reply::new(detail(ctx, &held)).next(CommandLine::with_classed(
+                "teapot intercept ws forward {}",
+                &[(ArgClass::Filter, &args.id)],
+            ))
         });
         std::future::ready(result)
     }

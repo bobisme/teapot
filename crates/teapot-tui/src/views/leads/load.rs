@@ -28,7 +28,7 @@ pub(super) struct Page {
 pub(super) struct Rules {
     pub kind: RulesKind,
     pub message: String,
-    pub command: Option<String>,
+    pub command: Option<teapot_api::registry::CommandLine>,
 }
 
 /// Which advice about the lead rules the answer carried.
@@ -162,7 +162,8 @@ pub(super) fn read_page(
         .call(&Call::new("leads.list", value))
         .map_err(|e| refusal("leads.list", &e))?;
     let rules = rules_of(&envelope.advice);
-    let listed = serde_json::from_value(envelope.value).map_err(|e| odd("leads.list", &e))?;
+    let listed =
+        teapot_api::registry::from_wire(envelope.value).map_err(|e| odd("leads.list", &e))?;
     Ok((listed, rules))
 }
 
@@ -174,7 +175,7 @@ pub(super) fn read_detail(client: &SharedClient, id: i64) -> Result<LeadDetail, 
             json!({ "target": id.to_string() }),
         ))
         .map_err(|e| refusal("leads.show", &e))?;
-    serde_json::from_value(envelope.value).map_err(|e| odd("leads.show", &e))
+    teapot_api::registry::from_wire(envelope.value).map_err(|e| odd("leads.show", &e))
 }
 
 /// The arguments of `leads dismiss`; an empty reason is left out.
@@ -188,7 +189,7 @@ pub(super) fn dismiss_args(d: &Dismissal) -> Value {
 
 /// What `leads dismiss` answered, in a line.
 pub(super) fn dismissed_line(id: i64, value: Value) -> String {
-    serde_json::from_value::<LeadDismissed>(value).map_or_else(
+    teapot_api::registry::from_wire::<LeadDismissed>(value).map_or_else(
         |_| format!("leads dismiss {id}: done"),
         |d| {
             format!(

@@ -13,6 +13,7 @@ use std::future::{Future, ready};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::scripts_new::{NewScript, ScriptsNew, ScriptsNewArgs, reasons};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
@@ -49,10 +50,12 @@ fn new_script(
     })?;
     let name = args.name.as_deref().unwrap_or_else(|| kind.default_name());
     let text = templates::render(kind, name).map_err(|why| {
-        CommandError::usage(reasons::BAD_NAME, why).with_fix(format!(
+        CommandError::usage(reasons::BAD_NAME, why).with_fix(CommandLine::with_classed(
             "teapot scripts new {} {}",
-            kind.as_str(),
-            kind.default_name()
+            &[
+                (ArgClass::Filter, &kind.as_str()),
+                (ArgClass::Filter, &kind.default_name()),
+            ],
         ))
     })?;
     let dir = directory(ctx, args.in_project)?;
@@ -110,9 +113,13 @@ fn new_script(
         "written",
         format!("wrote {shown}{why}; edit it, then check it"),
     ));
-    reply = reply.next(format!("teapot scripts check {name}"));
+    reply = reply.next(CommandLine::with_classed(
+        "teapot scripts check {}",
+        &[(ArgClass::Filter, &name)],
+    ));
     if args.in_project {
-        let trust = format!("teapot scripts trust {name}");
+        let trust =
+            CommandLine::with_classed("teapot scripts trust {}", &[(ArgClass::Filter, &name)]);
         reply = reply.advise(
             Advice::new(
                 AdviceLevel::Warn,
@@ -130,9 +137,12 @@ fn exists_error(name: &str, kind: Kind, file: &str) -> CommandError {
         reasons::EXISTS,
         format!("{file} already exists; teapot never overwrites a script"),
     )
-    .with_fix(format!(
-        "teapot scripts new {} <another-name>  (or delete {name}.lua first)",
-        kind.as_str()
+    .with_fix(CommandLine::with_classed(
+        "teapot scripts new {} <another-name>  (or delete {}.lua first)",
+        &[
+            (ArgClass::Filter, &kind.as_str()),
+            (ArgClass::Filter, &name),
+        ],
     ))
 }
 

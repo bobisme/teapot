@@ -18,6 +18,7 @@
 //! Engine-only: it sends.
 
 use std::future::Future;
+use teapot_api::registry::CommandLine;
 
 use asupersync::Cx;
 use serde_json::json;
@@ -88,7 +89,8 @@ pub(super) fn request_body(
         return Ok(None);
     };
     if body.completeness != Completeness::Complete {
-        return Err(incomplete(body.completeness).with_fix(format!("teapot flows show {id}")));
+        return Err(incomplete(body.completeness)
+            .with_fix(CommandLine::with_ids("teapot flows show {}", &[&id])));
     }
     match &body.content {
         BodyRef::Bytes(held) => Ok(Some(held.as_bytes().to_vec())),
@@ -135,8 +137,9 @@ fn judge(id: FlowId, keep: Option<&str>) -> Result<Judge, CommandError> {
         return Ok(Judge::Baseline);
     };
     CompiledRule::parse(text).map(Judge::Keep).map_err(|e| {
-        CommandError::usage(reasons::BAD_KEEP, format!("--keep: {e}"))
-            .with_fix(format!("teapot flows minimise {id} --keep 'status:200'"))
+        CommandError::usage(reasons::BAD_KEEP, format!("--keep: {e}")).with_fix(
+            CommandLine::with_ids("teapot flows minimise {} --keep 'status:200'", &[&id]),
+        )
     })
 }
 
@@ -163,7 +166,7 @@ async fn plan(ctx: &EngineCtx, args: &FlowsMinimiseArgs) -> Result<Planned, Comm
                 shown(&method, 16)
             ),
         )
-        .with_fix(format!("teapot flows minimise {id} --methods all --yes")));
+        .with_fix(CommandLine::with_ids("teapot flows minimise {} --methods all --yes", &[&id])));
     }
     let chosen = choose(ctx.sessions.sessions(), args.session.as_deref(), false)?;
     let decoded_body = body
@@ -187,7 +190,7 @@ async fn plan(ctx: &EngineCtx, args: &FlowsMinimiseArgs) -> Result<Planned, Comm
                 "--max-requests {max_requests} leaves no candidate after the {samples} answers to the original: give more than {samples}"
             ),
         )
-        .with_fix(format!("teapot flows minimise {id} --max-requests 64")));
+        .with_fix(CommandLine::with_ids("teapot flows minimise {} --max-requests 64", &[&id])));
     }
     let candidate_ceiling = if items.is_empty() {
         0
@@ -330,9 +333,7 @@ fn dry_run(mut out: FlowMinimised, items: &Items) -> Reply<FlowMinimised> {
 
 fn start_error(e: &StartError) -> CommandError {
     let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
-    if let Some(fix) = e.fix() {
-        error = error.with_fix(fix);
-    }
+    error = error.with_failure_fix(&e);
     error
 }
 
@@ -379,10 +380,11 @@ fn stored(out: &FlowMinimised) -> serde_json::Value {
 fn run_error(id: FlowId, done: &RunOutcome) -> Option<CommandError> {
     if let Some(refusal) = &done.refusal {
         let fix = match (refusal.reason, refusal.status) {
-            (reasons::ORIGINAL_UNSTABLE, Some(status)) => {
-                format!("teapot flows minimise {id} --keep 'status:{status}'")
-            }
-            _ => format!("teapot flows show {id}"),
+            (reasons::ORIGINAL_UNSTABLE, Some(status)) => CommandLine::with_ids(
+                "teapot flows minimise {} --keep 'status:{}'",
+                &[&id, &status],
+            ),
+            _ => CommandLine::with_ids("teapot flows show {}", &[&id]),
         };
         return Some(
             CommandError::new(
@@ -396,16 +398,16 @@ fn run_error(id: FlowId, done: &RunOutcome) -> Option<CommandError> {
     let stop = done.stop.as_ref()?;
     let error = match stop {
         Stop::Refused(e) => {
-            let mut error = CommandError::with_reason(
+            let error = CommandError::with_reason(
                 e.class(),
                 e.reason().to_owned(),
                 SEND_REFUSED,
                 format!("a send was refused, so the run stopped: {}", e.message()),
             );
-            if let Some(fix) = e.fix() {
-                error = error.with_fix(fix.to_owned());
+            match e.fix_line() {
+                Some(fix) => error.with_fix(fix),
+                None => error,
             }
-            error
         }
         Stop::Blocked { reason, flow } => CommandError::refused(
             reason,
@@ -531,7 +533,7 @@ fn finished(
         ));
     }
     Ok(match out.minimised {
-        Some(f) => reply.next(format!("teapot flows show {f}")),
+        Some(f) => reply.next(CommandLine::with_ids("teapot flows show {}", &[&f])),
         None => reply.advise(Advice::new(
             AdviceLevel::Warn,
             "not-captured",

@@ -57,6 +57,7 @@
 use asupersync::Cx;
 use serde::Serialize;
 use teapot_api::commands::sessions::ReloginUsed;
+use teapot_api::registry::{ArgClass, CommandLine};
 use teapot_api::registry::{CommandError, ErrorClass};
 use teapot_core::flow::FlowId;
 use teapot_core::session::{SessionName, SessionRef};
@@ -893,7 +894,10 @@ const PAUSED_ACTION: &str = super::login::PAUSED;
 pub fn advice(used: &ReloginUsed, session: &str) -> Vec<teapot_api::registry::Advice> {
     use teapot_api::registry::{Advice, AdviceLevel};
     let mut out = Vec::new();
-    let capture = format!("teapot sessions capture {session} --wait --replace");
+    let capture = CommandLine::with_classed(
+        "teapot sessions capture {} --wait --replace",
+        &[(ArgClass::Filter, &session)],
+    );
     if used.paused {
         out.push(
             Advice::new(
@@ -904,17 +908,23 @@ pub fn advice(used: &ReloginUsed, session: &str) -> Vec<teapot_api::registry::Ad
                     used.reason.as_deref().unwrap_or(PAUSED_ACTION)
                 ),
             )
-            .with_command(format!("teapot sessions resume {session}")),
+            .with_command(CommandLine::with_classed("teapot sessions resume {}", &[(ArgClass::Filter, &session)])),
         );
-        out.push(Advice::next(format!("teapot sessions show {session}")));
+        out.push(Advice::next(CommandLine::with_classed(
+            "teapot sessions show {}",
+            &[(ArgClass::Filter, &session)],
+        )));
         return out;
     }
     match used.not_retried.as_deref() {
         None => {}
         Some("state-changing" | "times") => {
-            let again = used
-                .logged_out_flow
-                .map(|f| format!("teapot flows replay {f} --session {session}"));
+            let again = used.logged_out_flow.map(|f| {
+                CommandLine::with_classed(
+                    "teapot flows replay {} --session {}",
+                    &[(ArgClass::Filter, &f), (ArgClass::Filter, &session)],
+                )
+            });
             let mut advice = Advice::new(
                 AdviceLevel::Warn,
                 "not-retried",

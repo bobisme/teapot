@@ -275,10 +275,17 @@ impl LaneError {
 
     /// The fix: ask for less, or raise the key.
     #[must_use]
-    pub fn fix(&self) -> String {
-        format!(
+    pub fn fix(&self) -> teapot_api::registry::CommandLine {
+        use teapot_api::registry::{ArgClass, CommandLine};
+        CommandLine::with_classed(
             "ask for at most {} (--{} {}), or raise the limit: teapot config set jobs.{} {}",
-            self.most, self.key, self.most, self.key, self.asked
+            &[
+                (ArgClass::Kept, &self.most),
+                (ArgClass::Kept, &self.key),
+                (ArgClass::Kept, &self.most),
+                (ArgClass::Kept, &self.key),
+                (ArgClass::Kept, &self.asked),
+            ],
         )
     }
 }

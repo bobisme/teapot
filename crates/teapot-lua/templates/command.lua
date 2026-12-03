@@ -29,16 +29,18 @@ local t = require("teapot")
 --          | "boolean" | "flow", required = false, positional = false, help = "..." }
 --          A string that can hold a credential (under a name like `key` or `auth`)
 --          adds secret = true, or redact = "header" | "body" | "set" | "url" |
---          "cookie" so the audit log never holds its value; redact = "kept" says
---          it is no value (an id, a filter). A name like token, password, header,
---          body or url is recorded safely without either.
+--          "cookie" | "filter" so the audit log never holds its value;
+--          redact = "kept" says it is no value (an id, a count), never a filter:
+--          a filter can hold a URL or a credential term. A name like token,
+--          password, header, body, url or filter is recorded safely without
+--          either.
 -- mutates: false for a command that only reads (the default is true).
 -- level:   1 runs without asking; 2 (the default) needs --yes off a terminal.
 -- What the function returns is the command's JSON result.
 t.command("@CMD@.count", {
   help = "Count the recorded flows that match a filter",
   args = {
-    { name = "filter", type = "string", positional = true, help = "A `teapot flows list` filter (default: in:scope)" },
+    { name = "filter", type = "string", positional = true, redact = "filter", help = "A `teapot flows list` filter (default: in:scope)" },
   },
   mutates = false,
   level = 1,

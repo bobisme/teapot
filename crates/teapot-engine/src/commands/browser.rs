@@ -19,6 +19,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use asupersync::time::sleep;
@@ -42,7 +43,6 @@ use teapot_store::project::ProjectDir;
 
 use super::Offline;
 use super::doctor::{Check, DoctorCx, Outcome, ProbeLimits};
-use super::flows::shell_word;
 use super::projects::existing;
 use crate::browser::approval;
 use crate::browser::discover::{self, Found, NOT_FOUND_FIX};
@@ -69,12 +69,14 @@ pub const APPROVE_FIX: &str =
 /// `None` when `browser.path` is unset (`browser.args` alone are approved at
 /// a terminal, [`APPROVE_FIX`]).
 #[must_use]
-pub fn approve_command(config: &BrowserConfig) -> Option<String> {
+pub fn approve_command(config: &BrowserConfig) -> Option<CommandLine> {
     let path = config.path.as_deref()?;
-    Some(format!(
+    Some(CommandLine::with_classed(
         "teapot browser approve {} --digest {} --yes",
-        shell_word(path),
-        approval::digest(config)
+        &[
+            (ArgClass::Filter, &path),
+            (ArgClass::Filter, &approval::digest(config)),
+        ],
     ))
 }
 
@@ -180,7 +182,11 @@ fn process_env() -> Env {
     std::env::vars_os().collect()
 }
 
-fn system(reason: &'static str, message: impl Into<String>, fix: &str) -> CommandError {
+fn system(
+    reason: &'static str,
+    message: impl Into<String>,
+    fix: impl Into<CommandLine>,
+) -> CommandError {
     CommandError::system(reason, message).with_fix(fix)
 }
 
@@ -290,7 +296,7 @@ fn approved(
         // bn-3rgp: the fix is the exact command, pinned to these values, that
         // approves them with no terminal; the typed form is named too.
         let (fix, also) = approve_command(config).map_or_else(
-            || (APPROVE_FIX.to_owned(), String::new()),
+            || (CommandLine::fixed(APPROVE_FIX), String::new()),
             |command| {
                 (
                     command,
@@ -518,8 +524,8 @@ fn finish(
         let hosts = reply.value.refused_unknown_hosts.join(", ");
         let add = teapot_core::names::canonical::canonicalize_server_name(first.as_bytes())
             .map_or_else(
-                |_| format!("teapot scope add {first}"),
-                |host| teapot_core::scope::ScopeEntry::exact(&host).add_command(),
+                |_| CommandLine::with_classed("teapot scope add {}", &[(ArgClass::Filter, first)]),
+                |host| super::scope::add_line(&teapot_core::scope::ScopeEntry::exact(&host)),
             );
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
@@ -727,11 +733,11 @@ impl Handler<EngineCtx> for BrowserApprove {
 
 // ---- doctor ---------------------------------------------------------------
 
-fn outcome(status: CheckStatus, detail: impl Into<String>, fix: Option<&str>) -> Outcome {
+fn outcome(status: CheckStatus, detail: impl Into<String>, fix: Option<CommandLine>) -> Outcome {
     Outcome {
         status,
         detail: detail.into(),
-        fix: fix.map(str::to_owned),
+        fix,
     }
 }
 
@@ -746,7 +752,7 @@ enum Chosen {
     /// The browser to look at.
     Run(Found),
     /// None to run: what doctor says, and the fix.
-    Not { detail: String, fix: String },
+    Not { detail: String, fix: CommandLine },
 }
 
 /// The project's `browser` section; the defaults (discovery) when there is
@@ -807,7 +813,7 @@ fn choose(cx: &DoctorCx) -> Chosen {
         return discover::discover(&cx.env).map_or_else(
             || Chosen::Not {
                 detail: NO_BROWSER.to_owned(),
-                fix: NOT_FOUND_FIX.to_owned(),
+                fix: CommandLine::fixed(NOT_FOUND_FIX),
             },
             Chosen::Run,
         );
@@ -827,7 +833,7 @@ fn choose(cx: &DoctorCx) -> Chosen {
                 detail: format!(
                     "{set} in this project's config.toml; approval not checked: the project has an unfinished write-ahead log (project.db-wal) and no engine runs, and reading it would write a file beside the database; doctor ran no browser"
                 ),
-                fix: NOT_CHECKED_FIX.to_owned(),
+                fix: CommandLine::fixed(NOT_CHECKED_FIX),
             };
         }
         Approval::Yes => Ok(true),
@@ -841,12 +847,12 @@ fn choose(cx: &DoctorCx) -> Chosen {
                 detail: format!(
                     "browser.path is approved, but teapot browser and the browser crawl cannot start it: {e}"
                 ),
-                fix: set_path.to_owned(),
+                fix: CommandLine::fixed(set_path),
             },
             None => discover::discover(&cx.env).map_or_else(
                 || Chosen::Not {
                     detail: NO_BROWSER.to_owned(),
-                    fix: NOT_FOUND_FIX.to_owned(),
+                    fix: CommandLine::fixed(NOT_FOUND_FIX),
                 },
                 Chosen::Run,
             ),
@@ -861,7 +867,7 @@ fn choose(cx: &DoctorCx) -> Chosen {
                         "browser.args {:?} are set in this project's config.toml but not approved{cannot_tell}, so teapot browser and the browser crawl refuse to start a browser; doctor ran none",
                         config.args
                     ),
-                    fix: APPROVE_FIX.to_owned(),
+                    fix: CommandLine::fixed(APPROVE_FIX),
                 };
             };
             let set = format!(
@@ -872,13 +878,14 @@ fn choose(cx: &DoctorCx) -> Chosen {
             match usable {
                 Some(Err(e)) => Chosen::Not {
                     detail: format!("{set}; it is not usable either: {e}"),
-                    fix: set_path.to_owned(),
+                    fix: CommandLine::fixed(set_path),
                 },
                 _ => Chosen::Not {
                     detail: format!(
                         "{set}; approve it if you chose it (or, at a terminal, teapot browser --approve-config)"
                     ),
-                    fix: approve_command(&config).unwrap_or_else(|| APPROVE_FIX.to_owned()),
+                    fix: approve_command(&config)
+                        .unwrap_or_else(|| CommandLine::fixed(APPROVE_FIX)),
                 },
             }
         }
@@ -899,7 +906,7 @@ impl Check for BrowserCheck {
         let found = match choose(cx) {
             Chosen::Run(found) => found,
             Chosen::Not { detail, fix } => {
-                return outcome(CheckStatus::Warn, detail, Some(&fix));
+                return outcome(CheckStatus::Warn, detail, Some(fix));
             }
         };
         let exe = found.executable.display();
@@ -912,7 +919,9 @@ impl Check for BrowserCheck {
             Err(why) => outcome(
                 CheckStatus::Warn,
                 format!("{exe} was found but `--version` failed: {why}"),
-                Some("check that it runs: <browser> --version"),
+                Some(CommandLine::fixed(
+                    "check that it runs: <browser> --version",
+                )),
             ),
         }
     }
@@ -954,7 +963,7 @@ impl Check for BrowserSandboxCheck {
                 return outcome(
                     CheckStatus::Warn,
                     format!("not checked: {detail}"),
-                    Some(&fix),
+                    Some(fix),
                 );
             }
         };
@@ -974,7 +983,9 @@ impl Check for BrowserSandboxCheck {
                     found.executable.display(),
                     report.detail
                 ),
-                Some("run teapot doctor again; if it stays, report it"),
+                Some(CommandLine::fixed(
+                    "run teapot doctor again; if it stays, report it",
+                )),
             ),
             Err(why) => outcome(
                 CheckStatus::Warn,
@@ -983,7 +994,7 @@ impl Check for BrowserSandboxCheck {
                     found.executable.display(),
                     sandbox_detail(&why)
                 ),
-                Some(SANDBOX_FIX),
+                Some(CommandLine::fixed(SANDBOX_FIX)),
             ),
         }
     }

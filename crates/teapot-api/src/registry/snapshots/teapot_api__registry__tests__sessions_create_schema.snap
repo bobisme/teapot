@@ -74,11 +74,15 @@ expression: info.schema()
         "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
         "properties": {
           "command": {
-            "description": "The command that acts on this advice, if any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
           },
           "level": {
             "$ref": "#/$defs/AdviceLevel",
@@ -119,6 +123,10 @@ expression: info.schema()
             "type": "string"
           }
         ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
       },
       "Session": {
         "description": "A created session.",

@@ -33,11 +33,15 @@ expression: pretty(schema)
         "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
         "properties": {
           "command": {
-            "description": "The command that acts on this advice, if any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
           },
           "level": {
             "$ref": "#/$defs/AdviceLevel",
@@ -79,6 +83,10 @@ expression: pretty(schema)
           }
         ]
       },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
       "ErrorBody": {
         "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
         "properties": {
@@ -87,11 +95,15 @@ expression: pretty(schema)
             "description": "Exit code, 1 to 4."
           },
           "fix": {
-            "description": "The command that fixes it.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
           },
           "message": {
             "description": "One line for people.",
@@ -148,11 +160,15 @@ expression: pretty(schema)
         "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
         "properties": {
           "command": {
-            "description": "The command that acts on this advice, if any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
           },
           "level": {
             "$ref": "#/$defs/AdviceLevel",
@@ -444,6 +460,10 @@ expression: pretty(schema)
           "relaunches"
         ],
         "type": "object"
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
       },
       "CrawlAuth": {
         "description": "How the crawl's session authenticates in the crawl's mode (bn-3pp4).\nNames and counts, never a value.",
@@ -741,8 +761,15 @@ expression: pretty(schema)
             "type": "integer"
           },
           "sitemap": {
-            "description": "The command that shows what the crawl found.",
-            "type": "string"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that shows what the crawl found; null when the line\nwas changed by recording (it is never a command then)."
           },
           "skipped": {
             "description": "Candidates the frontier did not queue, by reason (destructive ones\nare `avoided`).",
@@ -816,8 +843,7 @@ expression: pretty(schema)
           "redirects",
           "login_redirects",
           "blocked_hosts",
-          "units",
-          "sitemap"
+          "units"
         ],
         "type": "object"
       },
@@ -1026,11 +1052,23 @@ expression: pretty(schema)
             ]
           },
           "overrides": {
-            "description": "The commands that run this crawl in either mode.",
+            "description": "The commands that run this crawl in either mode: `http`, then\n`browser`. A line that recording changed (a target with user\ninformation or a secret value) is never a command: its slot is null\nand `overrides_redacted` says so.",
             "items": {
-              "type": "string"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CommandLine"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "type": "array"
+          },
+          "overrides_redacted": {
+            "default": false,
+            "description": "An override was left out because it holds a credential.",
+            "type": "boolean"
           },
           "reason": {
             "description": "Why: a shell reason code (`mount-element`, `noscript-hint`,\n`little-text`), or `not-a-shell`, `seed-not-html` (not an HTML page),\n`seed-failed` (no answer to read).",

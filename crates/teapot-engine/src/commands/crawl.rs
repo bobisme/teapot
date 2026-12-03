@@ -32,6 +32,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use crate::text::stamp;
 use asupersync::Cx;
@@ -138,17 +139,20 @@ fn usage(reason: &'static str, message: impl Into<String>) -> CommandError {
 }
 
 /// The `sitemap show` command for what a crawl from `seeds` found.
-fn sitemap_command(seeds: &[String]) -> String {
+fn sitemap_command(seeds: &[String]) -> CommandLine {
     let host = seeds
         .first()
         .and_then(|s| Url::parse(s).ok())
         .and_then(|u| u.host_str().map(str::to_owned));
     host.map_or_else(
-        || "teapot sitemap show".to_owned(),
+        || CommandLine::fixed("teapot sitemap show"),
         |h| {
-            format!(
+            CommandLine::with_classed(
                 "teapot sitemap show {}",
-                shell_word(h.trim_start_matches('[').trim_end_matches(']'))
+                &[(
+                    ArgClass::Filter,
+                    &h.trim_start_matches('[').trim_end_matches(']'),
+                )],
             )
         },
     )
@@ -329,14 +333,19 @@ fn auto_prep(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<AutoPrep, Command
     // bn-2u5h: the call's own words and arguments (its session and budgets
     // with it; secret arguments left out) with --mode set, so the line run
     // as printed is the same crawl in the mode it names.
-    let call = teapot_api::registry::call_line::<CrawlStart>(&CrawlStartArgs {
-        mode: None,
-        ..args.clone()
-    })
-    .unwrap_or_else(|| "teapot crawl start".to_owned());
-    let overrides = ["http", "browser"]
-        .iter()
-        .map(|mode| format!("{call} --mode {mode}"))
+    // bn-3o32: the line keeps its redaction state: a target that recording
+    // changed makes both overrides non-runnable (null in the result).
+    // The line is the call itself with `mode` set, in the registry's own
+    // word order, so the row that stores it classes it again to the same text.
+    let overrides = [CrawlMode::Http, CrawlMode::Browser]
+        .into_iter()
+        .map(|mode| {
+            teapot_api::registry::call_command::<CrawlStart>(&CrawlStartArgs {
+                mode: Some(mode),
+                ..args.clone()
+            })
+            .unwrap_or_else(|| CommandLine::fixed("teapot crawl start"))
+        })
         .collect();
     let (prep, unavailable) = match browser_prep(ctx, args) {
         Ok(prep) => (Some(prep), None),
@@ -431,7 +440,10 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
                 clip(host)
             ),
         )
-        .with_fix(format!("teapot scope add {}", shell_word(host))));
+        .with_fix(CommandLine::with_classed(
+            "teapot scope add {}",
+            &[(ArgClass::Filter, &host)],
+        )));
     }
     if !outside.is_empty() {
         advice.push(Advice::new(
@@ -578,7 +590,10 @@ fn session_auth(
             "session-no-credential",
             format!("{}; nothing was sent", auth.how),
         )
-        .with_fix(format!("teapot sessions show {}", shell_word(name))));
+        .with_fix(CommandLine::with_classed(
+            "teapot sessions show {}",
+            &[(ArgClass::Filter, &name)],
+        )));
     }
     let seeds_n = u64::try_from(urls.len()).unwrap_or(u64::MAX);
     if !auth.headers.is_empty() && auth.header_seeds < seeds_n && mode != AuthMode::Http {
@@ -754,9 +769,7 @@ fn dry_run(ctx: &EngineCtx, prepared: Prepared) -> Reply<CrawlReport> {
 
 fn start_error(e: &crate::jobs::StartError) -> CommandError {
     let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
-    if let Some(fix) = e.fix() {
-        error = error.with_fix(fix);
-    }
+    error = error.with_failure_fix(&e);
     error
 }
 
@@ -1028,7 +1041,10 @@ fn header_rejected(id: u64, report: &CrawlReport) -> Option<CommandError> {
                 report.pages
             ),
         )
-        .with_fix(format!("teapot sessions show {}", shell_word(session))),
+        .with_fix(CommandLine::with_classed(
+            "teapot sessions show {}",
+            &[(ArgClass::Filter, &session)],
+        )),
     )
 }
 
@@ -1103,9 +1119,9 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
         ctx,
         id,
         Ok(if args.wait {
-            reply.next(report.sitemap)
+            reply.next_opt(report.sitemap)
         } else {
-            reply.next(format!("teapot crawl status {id}"))
+            reply.next(CommandLine::with_ids("teapot crawl status {}", &[&id]))
         }),
     )
 }
@@ -1124,7 +1140,7 @@ fn waited_failure(id: u64, report: &CrawlReport) -> Option<CommandError> {
                     report.pages
                 ),
             )
-            .with_fix(format!("teapot crawl status {id}")),
+            .with_fix(CommandLine::with_ids("teapot crawl status {}", &[&id])),
         );
     }
     if let Some(error) = header_rejected(id, report) {
@@ -1200,6 +1216,10 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> CrawlReport {
         r
     };
     report.job = Some(row.id);
+    // bn-3o32: a row is untrusted until the current rules have classed it.
+    if let Some(guess) = &mut report.mode_guess {
+        guess.settle();
+    }
     report.started = Some(stamp(at(row.started_at_ns)));
     // bn-2i7m: the job's live account, not the row's last periodic write.
     report.refused_total = report.refused_total.max(counters.refused);
@@ -1283,7 +1303,7 @@ fn status(ctx: &impl JobsCtx, args: &CrawlStatusArgs) -> Result<Reply<CrawlRepor
     for note in logged_out::advice(&report) {
         reply = reply.advise(note);
     }
-    Ok(challenge_advice(ctx, row.id, reply).next(report.sitemap))
+    Ok(challenge_advice(ctx, row.id, reply).next_opt(report.sitemap))
 }
 
 // ---- stop -------------------------------------------------------------------------
@@ -1308,7 +1328,7 @@ async fn stop(ctx: &EngineCtx, args: CrawlStopArgs) -> Result<Reply<CrawlReport>
                 report.state
             ),
         ));
-        return Ok(challenge_advice(ctx, id, reply).next(report.sitemap));
+        return Ok(challenge_advice(ctx, id, reply).next_opt(report.sitemap));
     }
     let stopped = ctx.jobs.stop_job(JobId(id), "teapot crawl stop").is_some();
     let dir: ProjectDir = existing(ctx)?;
@@ -1331,7 +1351,7 @@ async fn stop(ctx: &EngineCtx, args: CrawlStopArgs) -> Result<Reply<CrawlReport>
     for note in logged_out::advice(&report) {
         reply = reply.advise(note);
     }
-    Ok(challenge_advice(ctx, id, reply).next(report.sitemap))
+    Ok(challenge_advice(ctx, id, reply).next_opt(report.sitemap))
 }
 
 impl Handler<EngineCtx> for CrawlStart {
@@ -1405,7 +1425,7 @@ impl Handler<Offline> for CrawlStatus {
 /// is reported as a warning and nothing is marked.
 mod logged_out {
     use teapot_api::commands::crawl::CrawlReport;
-    use teapot_api::registry::{Advice, AdviceLevel};
+    use teapot_api::registry::{Advice, AdviceLevel, ArgClass, CommandLine};
     use teapot_core::session::SessionRef;
 
     use super::shell_word;
@@ -1449,15 +1469,18 @@ mod logged_out {
                      `teapot sessions check {word} --save` proposes a rule and saves it"
                 ),
             )
-            .with_command(format!("teapot sessions check {word} --save")),
+            .with_command(CommandLine::with_classed(
+                "teapot sessions check {} --save",
+                &[(ArgClass::Filter, &word)],
+            )),
         )
     }
 
     /// The command that logs `name` in again.
-    pub(super) fn capture(name: &str) -> String {
-        format!(
+    pub(super) fn capture(name: &str) -> CommandLine {
+        CommandLine::with_classed(
             "teapot sessions capture {} --wait --replace",
-            shell_word(name)
+            &[(ArgClass::Filter, &name)],
         )
     }
 

@@ -28,7 +28,7 @@ use teapot_api::commands::flows::FlowRow;
 use teapot_api::commands::leads::{
     LeadDetail, LeadDismissal, LeadDismissed, LeadEndpoint, LeadListRow, LeadPoint, LeadsListed,
 };
-use teapot_api::registry::{Advice, AdviceLevel, CommandError, Envelope, ItemSink};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, CommandLine, Envelope, ItemSink};
 use teapot_tui::app::App;
 use teapot_tui::app::client::{Call, CommandClient, SharedClient};
 use teapot_tui::bridge::{Bridge, Feed};
@@ -90,6 +90,12 @@ impl Fake {
     fn handle(&self) -> SharedClient {
         SharedClient::new(self.clone())
     }
+}
+
+/// A command line of exactly this text (a hostile one: the screen must make
+/// it safe, whatever the engine sent).
+fn kept(text: impl std::fmt::Display) -> CommandLine {
+    teapot_api::registry::from_wire(serde_json::Value::String(text.to_string())).expect("a line")
 }
 
 fn envelope(value: Value) -> Envelope {
@@ -320,7 +326,7 @@ fn lead(
         point: point.map(str::to_owned),
         seen: 2,
         tested: false,
-        follow_up: follow_up.map(str::to_owned),
+        follow_up: follow_up.map(kept),
         finding: None,
         last_seen: "2026-11-22T10:00:00.987654321Z".to_owned(),
     }
@@ -729,10 +735,10 @@ fn a_follow_up_with_a_control_byte_or_that_is_not_a_teapot_command_is_not_put_on
     fake.with(|e| {
         for r in &mut e.rows {
             r.follow_up = Some(match r.id {
-                2 => "teapot flows show 42\u{1b}[2J".to_owned(),
-                1 => "teapot flows show 41\u{202e}".to_owned(),
-                3 => "rm -rf /".to_owned(),
-                _ => format!("teapot scan {}", "x".repeat(5_000)),
+                2 => kept("teapot flows show 42\u{1b}[2J"),
+                1 => kept("teapot flows show 41\u{202e}"),
+                3 => kept("rm -rf /"),
+                _ => kept(format!("teapot scan {}", "x".repeat(5_000))),
             });
         }
     });
@@ -1094,13 +1100,13 @@ fn hostile_text_is_escaped_and_bounded() {
         top.path = format!("/{hostile}");
         top.host = "h".repeat(100_000);
         top.point = Some(hostile.to_owned());
-        top.follow_up = Some(format!("teapot flows show 42 {hostile}"));
+        top.follow_up = Some(kept(format!("teapot flows show 42 {hostile}")));
         let mut d = e.detail_of(&top);
         e.rows.retain(|r| r.id != 2);
         e.rows.push(top);
         d.title = hostile.to_owned();
         d.detail = json!({hostile: format!("{hostile}\n{}", "A".repeat(1_000_000))});
-        d.follow_up = Some(format!("{hostile}\n{}", "B".repeat(1_000_000)));
+        d.follow_up = Some(kept(format!("{hostile}\n{}", "B".repeat(1_000_000))));
         d.dismissals = vec![LeadDismissal {
             scope: hostile.to_owned(),
             reason: hostile.to_owned(),

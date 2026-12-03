@@ -541,7 +541,7 @@ impl Command for SessionsCreate {
         ArgHint::flag("header").value_name("'NAME: @FILE'"),
         ArgHint::flag("secret").value_name("NAME=@FILE"),
         ArgHint::flag("login").value_name("MACRO"),
-        ArgHint::flag("logged_out").value_name("FILTER"),
+        ArgHint::flag("logged_out").value_name("FILTER").redact(Redaction::Filter),
     ])
     .examples(&[
         Example::new(
@@ -741,7 +741,9 @@ impl Command for SessionsSet {
             .redact(Redaction::Url)
             .value_name("ORIGIN"),
         ArgHint::flag("login").value_name("MACRO|none"),
-        ArgHint::flag("logged_out").value_name("FILTER|none"),
+        ArgHint::flag("logged_out")
+            .value_name("FILTER|none")
+            .redact(Redaction::Filter),
         ArgHint::flag("identity")
             .redact(Redaction::Body)
             .value_name("VALUES|none"),

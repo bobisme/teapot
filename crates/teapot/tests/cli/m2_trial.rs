@@ -464,16 +464,34 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
         post(w.origin, r#"{"items":[{"sku":"tea","qty":2}]}"#),
     );
     let (queued, paused_flow) = w.wait_paused();
-    // `queue show`'s next step runs as printed (finding 6).
+    // bn-3o32: `queue show`'s next step repeats a value of the paused body
+    // (finding 6), which a `--set` records as a reference: the line is shown
+    // with the note and no command, and the dry run is typed by hand.
     let (exit, detail) = w.json(&["intercept", "queue", "show", &queued]);
     assert_eq!(exit, 0, "{detail:#}");
-    let next = next_args(&detail);
+    let next = detail["advice"]
+        .as_array()
+        .and_then(|a| a.iter().find(|a| a["type"] == "next"))
+        .unwrap_or_else(|| panic!("no next step: {detail:#}"));
+    assert!(next["command"].is_null(), "{next:#}");
+    let message = next["message"].as_str().expect("a message");
     assert!(
-        next.iter().any(|a| a == "--dry-run") && !next.iter().any(|a| a.contains("path=value")),
-        "{next:?}"
+        message.contains("--dry-run")
+            && message.contains("[REDACTED]")
+            && message.contains("redacted in that command")
+            && !message.contains("qty=2"),
+        "{next:#}"
     );
-    let (exit, tried) = w.json(&refs(&next));
-    assert_eq!(exit, 0, "the next step runs: {next:?} {tried:#}");
+    let (exit, tried) = w.json(&[
+        "intercept",
+        "queue",
+        "resume",
+        &queued,
+        "--set",
+        "json:items[0].qty=-1",
+        "--dry-run",
+    ]);
+    assert_eq!(exit, 0, "the dry run: {tried:#}");
     assert_eq!(
         tried["resumed"]["decision"], "would-send-edited",
         "{tried:#}"

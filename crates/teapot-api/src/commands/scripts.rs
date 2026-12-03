@@ -133,7 +133,7 @@ pub struct ScriptRow {
     /// The command that makes it run, when one does: `teapot scripts trust
     /// <name>` for an `untrusted` project script (bn-2o5i), `teapot
     /// scripts reload` for a `disabled` one (bn-30oe).
-    pub fix: Option<String>,
+    pub fix: Option<crate::registry::CommandLine>,
     /// Hook calls that included the script since the last load (0 offline).
     #[serde(default)]
     pub calls: u64,

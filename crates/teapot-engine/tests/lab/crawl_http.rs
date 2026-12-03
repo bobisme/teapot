@@ -801,7 +801,7 @@ async fn crawl(
             used,
             vec![seed.to_owned()],
             settings(max_requests),
-            "teapot sitemap show".to_owned(),
+            teapot_api::registry::CommandLine::fixed("teapot sitemap show"),
         ),
     );
     let env = CrawlEnv {
@@ -1442,8 +1442,14 @@ async fn crawl_auto(
     let pending = guess::pending(
         chromium.map(str::to_owned),
         vec![
-            format!("teapot crawl start {seed} --mode http"),
-            format!("teapot crawl start {seed} --mode browser"),
+            teapot_api::registry::CommandLine::with_classed(
+                "teapot crawl start {} --mode http",
+                &[(teapot_api::registry::ArgClass::Url, &seed)],
+            ),
+            teapot_api::registry::CommandLine::with_classed(
+                "teapot crawl start {} --mode browser",
+                &[(teapot_api::registry::ArgClass::Url, &seed)],
+            ),
         ],
     );
     let mut first = blank(
@@ -1453,7 +1459,7 @@ async fn crawl_auto(
             mode: "auto".to_owned(),
             ..settings(max_requests)
         },
-        "teapot sitemap show".to_owned(),
+        teapot_api::registry::CommandLine::fixed("teapot sitemap show"),
     );
     first.mode_guess = Some(pending.clone());
     let live = Live::register(id, first);

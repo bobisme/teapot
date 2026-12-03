@@ -658,7 +658,7 @@ fn check_command_args(toks: &[Token], open: usize, out: &mut Vec<Finding>) {
                 f.fix = suggestion.map(|n| format!("{{ {n} = ... }}"));
                 out.push(f);
             } else if key == "redact" && fe - fs == 3 && toks[fs + 2].kind == Kind::Str {
-                // bn-f11l: the six words of the loader (the load fails on another).
+                // bn-f11l: the seven words of the loader (the load fails on another).
                 let word = &toks[fs + 2].text;
                 if crate::registrations::Redact::parse(word).is_none() {
                     let words =

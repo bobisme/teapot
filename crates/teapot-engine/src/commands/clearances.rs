@@ -8,7 +8,7 @@ use teapot_api::commands::clearances::{
     ClearanceDropped, ClearanceInfo, ClearancesDrop, ClearancesDropArgs, ClearancesList,
     ClearancesShow, ClearancesShowArgs,
 };
-use teapot_api::registry::{CommandError, Handler, NoArgs, Reply};
+use teapot_api::registry::{ArgClass, CommandError, CommandLine, Handler, NoArgs, Reply};
 use teapot_core::session::Clearance;
 use teapot_store::lock::{EngineLock, LockError};
 use teapot_store::open::{self, OpenError};
@@ -71,9 +71,12 @@ fn list(ctx: &impl SessionHost) -> Result<Reply<Vec<ClearanceInfo>>, CommandErro
         .iter()
         .map(|clearance| info(clearance, now))
         .collect();
-    let next = rows
-        .first()
-        .map(|row| format!("teapot clearances show {}", row.host));
+    let next = rows.first().map(|row| {
+        CommandLine::with_classed(
+            "teapot clearances show {}",
+            &[(ArgClass::Filter, &row.host)],
+        )
+    });
     let reply = Reply::new(rows);
     Ok(match next {
         Some(line) => reply.next(line),
@@ -106,10 +109,16 @@ fn show(
                 "this clearance was stored before teapot recorded its ALPN offer and is never \
                  sent; drop it and earn it again",
             )
-            .with_command(format!("teapot clearances drop {host}")),
+            .with_command(CommandLine::with_classed(
+                "teapot clearances drop {}",
+                &[(ArgClass::Filter, &host)],
+            )),
         )
     } else {
-        reply.next(format!("teapot clearances drop {host}"))
+        reply.next(CommandLine::with_classed(
+            "teapot clearances drop {}",
+            &[(ArgClass::Filter, &host)],
+        ))
     })
 }
 

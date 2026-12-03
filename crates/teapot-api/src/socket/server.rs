@@ -88,8 +88,8 @@ use super::protocol::{
     encode, reason,
 };
 use crate::registry::{
-    Client, ClientKind, CommandError, Confirmation, ErrorClass, Failure, ItemSink, Registry,
-    Request, StreamClosed,
+    Client, ClientKind, CommandError, CommandLine, Confirmation, ErrorClass, Failure, ItemSink,
+    Registry, Request, StreamClosed,
 };
 
 /// The engine's UTC clock (`teapot-engine`'s `SharedClock`), used to stamp
@@ -201,10 +201,10 @@ impl Failure for ServerError {
         }
     }
 
-    fn fix(&self) -> Option<String> {
+    fn fix(&self) -> Option<CommandLine> {
         match self {
             Self::Dir(e) => e.fix(),
-            Self::AlreadyServed { .. } => Some("teapot proxy status".to_owned()),
+            Self::AlreadyServed { .. } => Some(CommandLine::fixed("teapot proxy status")),
             _ => None,
         }
     }

@@ -26,6 +26,7 @@ use std::process::{Child, Command, ExitStatus};
 use std::sync::OnceLock;
 use std::task::Poll;
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use asupersync::signal::{Signal, SignalKind, signal};
@@ -353,9 +354,15 @@ pub fn exit_code_of(status: ExitStatus) -> u8 {
 fn spawn_error(program: &OsStr, error: &io::Error) -> CommandError {
     let shown = program.to_string_lossy();
     let (why, fix) = match error.kind() {
-        io::ErrorKind::NotFound => ("not found", format!("check that {shown} is on PATH")),
-        io::ErrorKind::PermissionDenied => ("not executable", format!("chmod +x {shown}")),
-        _ => ("cannot be started", "teapot doctor".to_owned()),
+        io::ErrorKind::NotFound => (
+            "not found",
+            CommandLine::with_classed("check that {} is on PATH", &[(ArgClass::Filter, &shown)]),
+        ),
+        io::ErrorKind::PermissionDenied => (
+            "not executable",
+            CommandLine::with_classed("chmod +x {}", &[(ArgClass::Filter, &shown)]),
+        ),
+        _ => ("cannot be started", CommandLine::fixed("teapot doctor")),
     };
     CommandError::usage(
         "command-failed-to-start",

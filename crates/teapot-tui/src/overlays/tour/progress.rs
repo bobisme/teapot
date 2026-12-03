@@ -184,7 +184,7 @@ fn read(path: &std::path::Path) -> Option<[bool; 6]> {
 }
 
 fn rows(value: Value) -> Option<Vec<FlowRow>> {
-    match serde_json::from_value::<FlowsListed>(value).ok()? {
+    match teapot_api::registry::from_wire::<FlowsListed>(value).ok()? {
         FlowsListed::Rows(rows) => Some(rows),
         FlowsListed::Count(_) => None,
     }

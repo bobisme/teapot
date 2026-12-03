@@ -1,3 +1,7 @@
+// base blob: 1c0bbd81ccbc702d96ab1ffa1b41a4a47f859374
+// side epoch blob: df5cb228ec07ef88033c88deeb54e972f7607f5d
+// side bn-3o32 blob: dd04c93574656a476e4a055b0001a3c59f4fd9f1
+
 //! Process tests of `projects` and `config` (bn-lxs): the built binary, no
 //! engine, a project in a temporary directory.
 
@@ -424,4 +428,59 @@ fn a_declared_identity_is_redacted_in_every_config_output() {
             "{marker} reached the database"
         );
     }
+}
+
+/// bn-3o32: the `--project` a printed command carries is recorded like any
+/// other argument. A project outside the working directory whose path has a
+/// secret-format component is in no output, and the command that would carry
+/// it is withheld (null in JSON, absent in text); the guidance stays.
+#[test]
+fn a_project_path_with_a_secret_is_never_in_a_printed_command() {
+    const MARK: &str = "AKIAP5MARKQ7Z3X9W2V4";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join(MARK).join("acme");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let out = run(&dir, tmp.path(), &["projects", "init"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let typo = ["config", "set", "budget.max-store-mb", "12"];
+
+    // JSON: the error's fix is null, nothing holds the marker, the message
+    // keeps the guidance.
+    let out = run(&dir, tmp.path(), &typo);
+    assert_eq!(code(&out), 1);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!all.contains(MARK), "{all}");
+    let body: Value = serde_json::from_str(all.lines().last().expect("a line")).expect("json");
+    assert!(body["error"]["fix"].is_null(), "{body:#}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("did you mean `budget.max-store-mib`?")),
+        "{body:#}"
+    );
+
+    // Text: the same, with no Fix line that holds a command.
+    let text = Command::new(env!("CARGO_BIN_EXE_teapot"))
+        .args(typo)
+        .arg("--project")
+        .arg(&dir)
+        .env("HOME", tmp.path())
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("TEAPOT_FORMAT")
+        .env_remove("FORMAT")
+        .env("TERM", "xterm")
+        .stdin(Stdio::null())
+        .output()
+        .expect("teapot runs");
+    let all = format!("{}{}", stdout(&text), stderr(&text));
+    assert!(!all.contains(MARK), "{all}");
+    assert!(
+        all.contains("did you mean `budget.max-store-mib`?"),
+        "{all}"
+    );
+    assert!(
+        !all.lines()
+            .any(|l| l.contains("teapot config set budget.max-store-mib <value> --project")),
+        "{all}"
+    );
 }

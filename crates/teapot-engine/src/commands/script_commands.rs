@@ -9,6 +9,7 @@
 //! Owner: bn-6keo.
 
 use std::future::{Future, ready};
+use teapot_api::registry::CommandLine;
 
 use teapot_api::commands::script_commands::{CommandsList, ScriptCommand};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, NoArgs, Reply};
@@ -35,7 +36,7 @@ impl Handler<EngineCtx> for CommandsList {
             ))
         } else {
             let first = rows[0].words();
-            Reply::new(rows).next(format!("teapot {first} --help"))
+            Reply::new(rows).next(CommandLine::for_command(&first).with_tail("--help"))
         };
         ready(Ok(reply))
     }

@@ -236,7 +236,7 @@ pub struct WouldRefuse {
     /// The refusal's message.
     pub message: String,
     /// The command that fixes it, when there is one.
-    pub fix: Option<String>,
+    pub fix: Option<crate::registry::CommandLine>,
 }
 
 /// `requests send`: what was sent, or with `--dry-run` what would be.

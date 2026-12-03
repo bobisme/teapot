@@ -79,6 +79,7 @@ pub const SURFACE: Surface = Surface {
     real_output,
     printed_as_is: &[
         ("teapot findings list", 0),
+        ("teapot findings list --help", 0),
         ("teapot projects verify", 0),
         ("teapot proxy stop", 0),
     ],
@@ -582,7 +583,7 @@ fn pages_follow_the_cursor_and_the_next_line_runs_as_printed() {
     assert_eq!(ids(&v), [1, 2]);
     let line = command_of(&v, "next-page").expect("a cursor");
     assert!(
-        line.contains("--check xss.reflected,headers.csp") && line.ends_with("--after 2"),
+        line.contains("--check xss.reflected,headers.csp") && line.contains("--after 2"),
         "{line}"
     );
     let (_, next) = run_printed(&w, &line);

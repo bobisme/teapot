@@ -258,16 +258,14 @@ impl From<&RaceError> for CommandError {
                 let inner = Self::from(inner);
                 let mut out =
                     Self::new(inner.class(), reason_of_command(&inner), error.to_string());
-                if let Some(fix) = inner.fix() {
+                if let Some(fix) = inner.fix_line() {
                     out = out.with_fix(fix);
                 }
                 out
             }
             RaceError::Units { error: alloc, .. } => {
                 let mut out = Self::new(alloc.class(), alloc.reason(), error.to_string());
-                if let Some(fix) = alloc.fix() {
-                    out = out.with_fix(fix);
-                }
+                out = out.with_failure_fix(&alloc);
                 out
             }
             RaceError::Job(AdmitError::Skipped(skipped)) => {

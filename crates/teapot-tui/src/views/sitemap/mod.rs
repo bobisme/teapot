@@ -937,7 +937,7 @@ fn ask(client: &SharedClient, args: &SitemapShowArgs) -> Result<SitemapShown, St
     let envelope = client
         .call(&Call::new(COMMAND, value))
         .map_err(|e| e.message().to_owned())?;
-    serde_json::from_value(envelope.value)
+    teapot_api::registry::from_wire(envelope.value)
         .map_err(|e| format!("sitemap show answered something else: {e}"))
 }
 
@@ -970,7 +970,7 @@ fn read_flows(client: &SharedClient, shape: &str) -> Result<(Vec<FlowRow>, bool)
             .call(&Call::new("flows.list", value))
             .map_err(|e| e.message().to_owned())?;
         let next = next_page(&envelope);
-        let page: Vec<FlowRow> = serde_json::from_value(envelope.value)
+        let page: Vec<FlowRow> = teapot_api::registry::from_wire(envelope.value)
             .map_err(|e| format!("flows list answered something else: {e}"))?;
         let got = page.len();
         rows.extend(page);

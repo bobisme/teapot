@@ -423,21 +423,28 @@ impl StopRefused {
     /// The fixing step.
     #[must_use]
     pub fn fix_text(&self) -> String {
+        self.fix_line().as_str().to_owned()
+    }
+
+    /// [`fix_text`](Self::fix_text) as a command line.
+    #[must_use]
+    pub fn fix_line(&self) -> teapot_api::registry::CommandLine {
+        use teapot_api::registry::CommandLine;
         if !self.resumable || self.reason == StopReason::PassExpired {
-            return "start the engine again under a valid pass (`teapot proxy stop`, then `teapot proxy start`)"
-                .to_owned();
+            return CommandLine::fixed(
+                "start the engine again under a valid pass (`teapot proxy stop`, then `teapot proxy start`)",
+            );
         }
         if self.reason == StopReason::PassRevoked {
-            return "once the owner restores approval, run `teapot resume`".to_owned();
+            return CommandLine::fixed("once the owner restores approval, run `teapot resume`");
         }
         if self.refusal.code == RefusalCode::Pass(hallpass::RefusalCode::NotYetValid) {
-            return "once the approval window opens, run `teapot resume`".to_owned();
+            return CommandLine::fixed("once the approval window opens, run `teapot resume`");
         }
         self.refusal
             .fix
-            .as_deref()
-            .unwrap_or("teapot resume")
-            .to_owned()
+            .clone()
+            .unwrap_or_else(|| CommandLine::fixed("teapot resume"))
     }
 }
 
@@ -450,8 +457,8 @@ impl Failure for StopRefused {
         self.reason.as_str()
     }
 
-    fn fix(&self) -> Option<String> {
-        Some(self.fix_text())
+    fn fix(&self) -> Option<teapot_api::registry::CommandLine> {
+        Some(self.fix_line())
     }
 }
 
@@ -499,7 +506,7 @@ pub struct Latched {
     /// Whether `teapot resume` can lift it once the pass is valid again.
     pub resumable: bool,
     /// The fixing step.
-    pub fix: String,
+    pub fix: teapot_api::registry::CommandLine,
 }
 
 /// The stop state for `proxy status` (`health.stop`).
@@ -1203,7 +1210,7 @@ fn latched_of(stop: &Stop) -> Latched {
         message: stop.refusal.line_without_fix(),
         at: stop.at.clone(),
         resumable: stop.resumable,
-        fix: refused.fix_text(),
+        fix: refused.fix_line(),
     }
 }
 

@@ -848,3 +848,65 @@ fn flows_diff_of_an_edited_flow_compares_the_request_as_sent_upstream() {
     assert_eq!(exit, 0, "{none:#}");
     assert!(none["diff"]["request_note"].is_null(), "{none:#}");
 }
+
+/// bn-3o32: the `--set` line `queue show` offers repeats a scalar of the
+/// paused body, and a `--set` value is a reference in the audit log. A body
+/// whose scalar is an opaque credential (no format detector knows it, no name
+/// marks it) never reaches the line: it is text with the note, not a command.
+#[test]
+fn queue_show_never_repeats_a_paused_bodys_value_as_a_command() {
+    let w = World::new(b"ok");
+    w.scope_origin();
+    let (exit, value) = w.json(&[
+        "intercept",
+        "rules",
+        "add",
+        &format!("host:127.0.0.1 port:{} method:POST", w.addr.port()),
+        "--name",
+        "orders",
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    let (exit, value) = w.json(&["intercept", "on"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let body = format!(r#"{{"token":"{}"}}"#, crate::markers::OPAQUE);
+    let (queued, client) = w.pause(body.as_bytes());
+    let (exit, shown) = w.json(&["intercept", "queue", "show", &queued]);
+    assert_eq!(exit, 0, "{shown:#}");
+    let advice = shown["advice"].as_array().expect("advice");
+    for a in advice {
+        let text = a.to_string();
+        assert!(!text.contains(crate::markers::OPAQUE), "{text}");
+    }
+    let next = advice
+        .iter()
+        .find(|a| a["type"] == "next")
+        .unwrap_or_else(|| panic!("{shown:#}"));
+    assert!(next["command"].is_null(), "{next:#}");
+    assert!(
+        next["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("--set") && m.contains("redacted in that command")),
+        "{next:#}"
+    );
+    // The text view's `Next:` line is the same.
+    let out = w.run(&["intercept", "queue", "show", &queued]);
+    for line in stdout(&out)
+        .lines()
+        .chain(stderr(&out).lines())
+        .filter(|l| l.contains("teapot intercept"))
+    {
+        assert!(!line.contains(crate::markers::OPAQUE), "{line}");
+    }
+    // Nothing the engine recorded about the commands holds it.
+    let conn =
+        teapot_store::open::open_read(&teapot_store::project::ProjectDir::new(w.root().join("p")))
+            .expect("open");
+    let recorded = format!(
+        "{:?}",
+        teapot_store::audit::recent(&conn, 1000).expect("audit rows")
+    );
+    assert!(!recorded.contains(crate::markers::OPAQUE), "{recorded}");
+    let _ = w.run(&["intercept", "queue", "drop", &queued]);
+    let _ = w.run(&["intercept", "off"]);
+    let _ = client.recv_timeout(GUARD);
+}

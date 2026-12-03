@@ -30,6 +30,7 @@
 //! Engine-only: it sends.
 
 use std::future::Future;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use serde_json::json;
@@ -120,7 +121,7 @@ fn api_finding(f: &Finding) -> VerifyFinding {
         name: f.name.clone(),
         size: f.size.map(size_text),
         detail: f.detail.clone(),
-        fix: f.fix.clone(),
+        fix: f.fix.as_deref().and_then(CommandLine::stored_hint),
     }
 }
 
@@ -183,12 +184,15 @@ fn verify_load_error(mac: &Macro, error: CommandError) -> CommandError {
     if let Some(session) = sessions.next()
         && sessions.all(|other| other == session)
     {
-        return error.with_fix(format!(
-            "teapot macros verify {} --session {session} --dry-run",
-            mac.name
+        return error.with_fix(CommandLine::with_classed(
+            "teapot macros verify {} --session {} --dry-run",
+            &[(ArgClass::Filter, &mac.name), (ArgClass::Filter, &session)],
         ));
     }
-    error.with_fix(format!("teapot macros show {}", mac.name))
+    error.with_fix(CommandLine::with_classed(
+        "teapot macros show {}",
+        &[(ArgClass::Filter, &mac.name)],
+    ))
 }
 
 /// `--dry-run`: the load checks, the steps, the two runs' units; nothing
@@ -349,9 +353,7 @@ async fn verify(
     }
     let job = ctx.jobs.start(&cx, spec).await.map_err(|e| {
         let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
-        if let Some(fix) = e.fix() {
-            error = error.with_fix(fix);
-        }
+        error = error.with_failure_fix(&e);
         error
     })?;
     let job_id = job.id().0;
@@ -560,7 +562,10 @@ async fn verify(
                     .to_owned()
                 },
             )
-            .next(format!("teapot macros show {}", esc(name)))
+            .next(CommandLine::with_classed(
+                "teapot macros show {}",
+                &[(ArgClass::Filter, &esc(name))],
+            ))
     };
     challenge_result(ctx, ended.id, Ok(reply))
 }

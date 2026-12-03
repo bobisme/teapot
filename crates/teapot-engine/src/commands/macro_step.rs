@@ -7,12 +7,12 @@
 
 use teapot_api::commands::fuzz::reasons;
 use teapot_api::registry::CommandError;
+use teapot_api::registry::{ArgClass, CommandLine};
 use teapot_core::macros::Macro;
 use teapot_core::session::SessionRef;
 use teapot_store::export::redact::Redactor;
 use teapot_store::macros::MacroDir;
 
-use super::flows::shell_word;
 use crate::clock::Clock as _;
 use crate::engine::EngineCtx;
 use crate::macros::run::{Built, Checked, StoreSecrets, build_placeholder, check};
@@ -58,7 +58,10 @@ pub(crate) fn load(
             reasons::BAD_STEP,
             format!("--step {step_no}: macro {name} has steps 1 to {n}"),
         )
-        .with_fix(format!("teapot macros show {}", shell_word(name))));
+        .with_fix(CommandLine::with_classed(
+            "teapot macros show {}",
+            &[(ArgClass::Filter, &name)],
+        )));
     }
     let secrets = StoreSecrets(ctx.project.clone());
     let checked = check(&mac, session, ctx.sessions.sessions(), &secrets).map_err(|f| f.error)?;
@@ -74,7 +77,10 @@ pub(crate) fn load(
                 e.message()
             ),
         )
-        .with_fix(format!("teapot macros show {}", shell_word(name)))
+        .with_fix(CommandLine::with_classed(
+            "teapot macros show {}",
+            &[(ArgClass::Filter, &name)],
+        ))
     })?;
     let (method, path) = built.request.line.as_ref().map_or_else(
         || (mac.steps[index].request.method.clone(), String::new()),

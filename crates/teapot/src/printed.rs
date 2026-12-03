@@ -22,30 +22,61 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use teapot_api::registry::{CommandError, Envelope};
+use teapot_api::registry::{CommandError, Envelope, Recorded, redacted_note};
 use teapot_store::project::{Found, locate};
 
 /// The text to add to a printed command: ` --project <dir>`, the directory
-/// quoted for a shell; `None` when the command finds the project unaided.
+/// recorded (bn-3o32: a secret-format component masked, a control character
+/// withheld) and quoted for a shell, and whether recording changed it. A
+/// command that carries a changed path is not runnable: it is withheld.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flag {
+    part: Recorded,
+    text: String,
+}
+
+impl Flag {
+    fn of(root: &Path) -> Self {
+        let part = Recorded::path(&root.to_string_lossy());
+        let text = format!(" --project {}", shell_quote(part.as_str()));
+        Self { part, text }
+    }
+
+    /// The text to add: ` --project <dir>`, the recorded directory.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether the directory was changed by recording: no command that
+    /// carries it is runnable.
+    #[must_use]
+    pub const fn redacted(&self) -> bool {
+        self.part.changed()
+    }
+}
+
+/// The flag to add to a printed command; `None` when the command finds the
+/// project unaided.
 #[must_use]
 pub fn project_flag(
     explicit: Option<&Path>,
     cwd: &Path,
     env: &teapot_core::dirs::Env,
-) -> Option<String> {
+) -> Option<Flag> {
     let used = locate(explicit, cwd, env).ok()?;
     let root = canonical(used.dir.root());
     // Without `--project` the same command typed here finds the same
     // project (the nearest `.teapot/`, or the default one): nothing to add.
     let needed = used.found == Found::Explicit
         && locate(None, cwd, env).map_or(true, |own| canonical(own.dir.root()) != root);
-    needed.then(|| format!(" --project {}", shell_quote(&root.to_string_lossy())))
+    needed.then(|| Flag::of(&root))
 }
 
 /// The rule for one run: the flag its printed commands need, if any.
 #[derive(Debug, Clone, Default)]
 pub struct Printed {
-    flag: Option<String>,
+    flag: Option<Flag>,
 }
 
 impl Printed {
@@ -179,23 +210,31 @@ const COMMAND_LISTS: &[&str] = &["overrides"];
 
 /// Adds `flag` to the commands in a result's value: string fields named in
 /// [`COMMAND_FIELDS`], at any depth, including commands quoted in a `fix`.
-fn value(value: &mut Value, flag: &str) {
+/// A flag that recording changed makes every such command non-runnable: the
+/// field is null (bn-3o32).
+fn value(value: &mut Value, flag: &Flag) {
     match value {
         Value::Object(map) => {
             for (key, field) in map.iter_mut() {
                 match field {
                     Value::String(s) if COMMAND_FIELDS.contains(&key.as_str()) => {
-                        let printed = command(s, flag);
+                        if flag.redacted() {
+                            *field = Value::Null;
+                            continue;
+                        }
+                        let printed = command(s, flag.text());
                         if key == "fix" && s.contains('`') {
-                            *s = message(&printed, flag);
+                            *s = message(&printed, flag.text());
                         } else if let Cow::Owned(new) = printed {
                             *s = new;
                         }
                     }
                     Value::Array(items) if COMMAND_LISTS.contains(&key.as_str()) => {
                         for item in items {
-                            if let Value::String(s) = item
-                                && let Cow::Owned(new) = command(s, flag)
+                            if flag.redacted() {
+                                *item = Value::Null;
+                            } else if let Value::String(s) = item
+                                && let Cow::Owned(new) = command(s, flag.text())
                             {
                                 *s = new;
                             }
@@ -210,20 +249,39 @@ fn value(value: &mut Value, flag: &str) {
     }
 }
 
+/// A message with `flag` in its commands; with the note when the flag's
+/// directory was changed by recording (the command it names is not runnable).
+fn message_with(text: &str, flag: &Flag) -> String {
+    let printed = message(text, flag.text());
+    if flag.redacted() && printed != text {
+        format!("{printed}{}", redacted_note(true))
+    } else {
+        printed
+    }
+}
+
 /// Adds `flag` to every command a result prints.
-pub fn envelope(env: &mut Envelope, flag: &str) {
+pub fn envelope(env: &mut Envelope, flag: &Flag) {
     for advice in &mut env.advice {
         // `Next:` advice: the message is the command itself.
         let next = advice.command.as_deref() == Some(advice.message.as_str());
-        if let Some(cmd) = &mut advice.command
-            && let Cow::Owned(new) = command(cmd, flag)
-        {
-            *cmd = new;
+        if let Some(cmd) = advice.command.take() {
+            let cmd = cmd.reworded(&flag.part, |line, part| {
+                command(line, &format!(" --project {}", shell_quote(part))).into_owned()
+            });
+            // A line the recording changed is not a command field: the
+            // message keeps the guidance, the field is null.
+            advice.command = (!cmd.is_redacted()).then_some(cmd);
         }
         advice.message = if next {
-            command(&advice.message, flag).into_owned()
+            let printed = command(&advice.message, flag.text()).into_owned();
+            if flag.redacted() {
+                format!("{printed}{}", redacted_note(true))
+            } else {
+                printed
+            }
         } else {
-            message(&advice.message, flag)
+            message_with(&advice.message, flag)
         };
     }
     value(&mut env.value, flag);
@@ -232,13 +290,13 @@ pub fn envelope(env: &mut Envelope, flag: &str) {
 /// Adds `flag` to an error's fix, the commands its message quotes and its
 /// advice.
 #[must_use]
-pub fn error(err: &CommandError, flag: &str) -> CommandError {
+pub fn error(err: &CommandError, flag: &Flag) -> CommandError {
     let mut env = err.to_envelope();
     envelope(&mut env, flag);
     if let Value::Object(body) = &mut env.value
         && let Some(Value::String(text)) = body.get_mut("message")
     {
-        *text = message(text, flag);
+        *text = message_with(text, flag);
     }
     CommandError::from_envelope(&env).unwrap_or_else(|| err.clone())
 }
@@ -248,7 +306,7 @@ mod tests {
     use std::borrow::Cow;
 
     use serde_json::json;
-    use teapot_api::registry::{Advice, AdviceLevel, Exit};
+    use teapot_api::registry::{Advice, AdviceLevel, ArgClass, CommandLine, Exit};
 
     use super::*;
 
@@ -298,7 +356,7 @@ mod tests {
             ],
             exit: Exit::Success,
         };
-        envelope(&mut env, FLAG);
+        envelope(&mut env, &project_flag_for("/p"));
         assert_eq!(env.value[0]["fix"], "teapot scripts trust a --project /p");
         assert_eq!(env.value[0]["note"], "teapot x", "only commands");
         assert_eq!(
@@ -315,7 +373,7 @@ mod tests {
             "run `teapot scripts trust a --project /p`"
         );
         let err = CommandError::usage("bad", "see `teapot doctor`").with_fix("teapot proxy start");
-        let err = error(&err, FLAG);
+        let err = error(&err, &project_flag_for("/p"));
         assert_eq!(err.fix(), Some("teapot proxy start --project /p"));
         assert_eq!(err.message(), "see `teapot doctor --project /p`");
     }
@@ -325,15 +383,21 @@ mod tests {
     #[test]
     fn the_crawl_mode_override_keeps_the_project_path() {
         let flag = project_flag_for("/work dir/p q");
-        let overrides: Vec<String> = ["http", "browser"]
-            .iter()
-            .map(|m| format!("teapot crawl start 'http://x.test/a b' --session alice --mode {m}"))
+        let overrides: Vec<CommandLine> = ["--mode http", "--mode browser"]
+            .into_iter()
+            .map(|m| {
+                CommandLine::with_classed(
+                    "teapot crawl start {} --session alice",
+                    &[(ArgClass::Url, &"http://x.test/a b")],
+                )
+                .with_tail(m)
+            })
             .collect();
         let guess = teapot_api::commands::crawl::ModeGuess {
             decided: true,
             mode: Some("http".to_owned()),
             reason: Some("static-html".to_owned()),
-            overrides: overrides.clone(),
+            overrides: overrides.iter().cloned().map(Some).collect(),
             ..Default::default()
         };
         let mut env = Envelope {
@@ -361,8 +425,61 @@ mod tests {
         );
     }
 
-    fn project_flag_for(path: &str) -> String {
-        format!(" --project {}", shell_quote(path))
+    fn project_flag_for(path: &str) -> Flag {
+        Flag::of(Path::new(path))
+    }
+
+    /// bn-3o32: a project path that recording changes (a secret-format
+    /// component, a newline) is never in a runnable command: the advice
+    /// command and the result's command fields are null, and the guidance
+    /// message and the error's message keep the recorded path with the note.
+    #[test]
+    fn a_project_path_that_recording_changes_withholds_every_command() {
+        for path in ["/w/AKIAM3MARKQ7Z3X9W2V4/p", "/w/a\nb/p"] {
+            let flag = project_flag_for(path);
+            assert!(flag.redacted(), "{path:?}");
+            let mut env = Envelope {
+                key: Cow::Borrowed("rows"),
+                value: json!([{"fix": "teapot scripts trust a", "gap": {"command": "teapot flows list"}}]),
+                advice: vec![
+                    Advice::next("teapot scripts list"),
+                    Advice::new(AdviceLevel::Warn, "w", "run `teapot scripts trust a`")
+                        .with_command("teapot scripts trust a"),
+                ],
+                exit: Exit::Success,
+            };
+            envelope(&mut env, &flag);
+            let all = serde_json::to_string(&env.value).expect("json");
+            assert!(
+                env.value[0]["fix"].is_null() && env.value[0]["gap"]["command"].is_null(),
+                "{all}"
+            );
+            for advice in &env.advice {
+                assert!(advice.command.is_none(), "{advice:?}");
+                assert!(
+                    advice.message.contains("redacted in that command"),
+                    "{advice:?}"
+                );
+                assert!(
+                    !advice.message.contains("AKIAM3MARKQ7Z3X9W2V4"),
+                    "{advice:?}"
+                );
+            }
+            let err =
+                CommandError::usage("bad", "see `teapot doctor`").with_fix("teapot proxy start");
+            let err = error(&err, &flag);
+            assert_eq!(err.fix(), None);
+            assert!(
+                !err.message().contains("AKIAM3MARKQ7Z3X9W2V4"),
+                "{}",
+                err.message()
+            );
+            assert!(
+                err.message().contains("redacted in that command"),
+                "{}",
+                err.message()
+            );
+        }
     }
 
     #[test]
@@ -380,12 +497,12 @@ mod tests {
         assert_eq!(project_flag(None, &project.join(".teapot"), &env), None);
         // Given, and the working directory leads elsewhere.
         assert_eq!(
-            project_flag(Some(&project), &elsewhere, &env),
+            project_flag(Some(&project), &elsewhere, &env).map(|f| f.text().to_owned()),
             Some(format!(" --project {}", project.display()))
         );
         // A relative --project is made absolute.
         assert_eq!(
-            project_flag(Some(Path::new("../p")), &elsewhere, &env),
+            project_flag(Some(Path::new("../p")), &elsewhere, &env).map(|f| f.text().to_owned()),
             Some(format!(" --project {}", project.display()))
         );
         // The default project, no `--project`: typed here again, the command

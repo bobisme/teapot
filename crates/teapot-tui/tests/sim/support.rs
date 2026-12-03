@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::registry::{CommandError, Envelope, Exit, ItemSink};
 use teapot_tui::app::App;
@@ -32,8 +33,9 @@ pub fn long_scope_refusal() -> CommandError {
         "out-of-scope",
         format!("{LONG_SCOPE_HOST} is in scope only for another scheme, port or path"),
     )
-    .with_fix(format!(
-        "teapot scope add https://{LONG_SCOPE_HOST}:8443 --path '/v1/orders/*'"
+    .with_fix(CommandLine::with_classed(
+        "teapot scope add https://{}:8443 --path '/v1/orders/*'",
+        &[(ArgClass::Filter, &LONG_SCOPE_HOST)],
     ))
 }
 

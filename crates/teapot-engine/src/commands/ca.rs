@@ -48,7 +48,9 @@ use teapot_api::commands::ca::{
     CaExportArgs, CaExported, CaFile, CaInfo, CaInstallArgs, CaInstructions, CaRegenerateArgs,
     CaRegenerated, CaSummary, ExportedKey, InstallTarget, Platform,
 };
-use teapot_api::registry::{Advice, AdviceLevel, CommandError, ErrorClass, Failure, Reply};
+use teapot_api::registry::{
+    Advice, AdviceLevel, ArgClass, CommandError, CommandLine, ErrorClass, Failure, Reply,
+};
 use teapot_core::dirs::{DirsError, Env};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -230,18 +232,25 @@ impl Failure for CaCommandError {
         }
     }
 
-    fn fix(&self) -> Option<String> {
+    fn fix(&self) -> Option<CommandLine> {
         match self {
-            Self::Location(_) => Some("set HOME or XDG_DATA_HOME".to_owned()),
+            Self::Location(_) => Some(CommandLine::fixed("set HOME or XDG_DATA_HOME")),
             Self::Missing { .. } | Self::Unreadable { .. } => {
-                Some("teapot ca regenerate".to_owned())
+                Some(CommandLine::fixed("teapot ca regenerate"))
             }
-            Self::KeyDestinationRequired => {
-                Some("teapot ca export --with-key --key-out ./teapot-ca.key".to_owned())
+            Self::KeyDestinationRequired => Some(CommandLine::fixed(
+                "teapot ca export --with-key --key-out ./teapot-ca.key",
+            )),
+            Self::KeyOutWithoutKey => Some(CommandLine::fixed(
+                "teapot ca export --with-key --key-out PATH",
+            )),
+            Self::Exists { .. } => {
+                Some(CommandLine::fixed("choose a path that does not exist yet"))
             }
-            Self::KeyOutWithoutKey => Some("teapot ca export --with-key --key-out PATH".to_owned()),
-            Self::Exists { .. } => Some("choose a path that does not exist yet".to_owned()),
-            Self::RelativePath { path } => Some(format!("use an absolute path for {path}")),
+            Self::RelativePath { path } => Some(CommandLine::with_classed(
+                "use an absolute path for {}",
+                &[(ArgClass::Filter, path)],
+            )),
             _ => None,
         }
     }

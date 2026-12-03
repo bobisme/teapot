@@ -1039,7 +1039,7 @@ expression: redacted
       {
         "below": null,
         "blocked": null,
-        "command": "teapot sitemap show shop.test --path /users --all --project <project>",
+        "command": "teapot sitemap show shop.test --all --path /users --project <project>",
         "content_types": [],
         "count": null,
         "depth": 2,
@@ -1062,7 +1062,7 @@ expression: redacted
         "sessions": [],
         "shape_key": null,
         "statuses": null,
-        "tree": "    ... and 5 more (teapot sitemap show shop.test --path /users --all)"
+        "tree": "    ... and 5 more (teapot sitemap show shop.test --all --path /users)"
       }
     ],
     "shown": 27,

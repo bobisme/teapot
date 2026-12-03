@@ -93,6 +93,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use teapot_api::registry::ArgClass;
 
 use asupersync::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use base64::Engine as _;
@@ -590,14 +591,22 @@ impl ProxyStartError {
 
     /// The fix, as a command or an instruction.
     #[must_use]
-    pub fn fix(&self) -> String {
+    pub fn fix(&self) -> teapot_api::registry::CommandLine {
+        use teapot_api::registry::CommandLine;
         match self {
             Self::BadHost { .. } | Self::Loop { .. } => {
-                "teapot proxy start --mode upstream:http://<proxy host>:<port>".to_owned()
+                CommandLine::fixed("teapot proxy start --mode upstream:http://<proxy host>:<port>")
             }
-            Self::Unresolved { name, .. } => format!("teapot hosts add {name}=ADDR"),
-            Self::Refused { .. } => "add the proxy's address and port to the pass (ask its owner), or start with --mode regular".to_owned(),
-            Self::Auth(_) => format!("set {AUTH_ENV}=user:password in the engine's environment, or unset it"),
+            Self::Unresolved { name, .. } => {
+                CommandLine::with_classed("teapot hosts add {}=ADDR", &[(ArgClass::Filter, name)])
+            }
+            Self::Refused { .. } => CommandLine::fixed(
+                "add the proxy's address and port to the pass (ask its owner), or start with --mode regular",
+            ),
+            Self::Auth(_) => CommandLine::with_classed(
+                "set {}=user:password in the engine's environment, or unset it",
+                &[(ArgClass::Filter, &AUTH_ENV)],
+            ),
         }
     }
 

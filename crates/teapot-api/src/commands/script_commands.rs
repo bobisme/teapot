@@ -130,7 +130,7 @@ pub enum DescribeError {
         /// The type given.
         kind: String,
     },
-    /// A `redact` word that is not one of the six.
+    /// A `redact` word that is not one of the seven.
     #[error("script command {command}: argument {arg} has unknown redact {word:?}")]
     BadRedact {
         /// The command.
@@ -278,6 +278,7 @@ impl ScriptCommand {
             Some("set") => Some(Redaction::Set),
             Some("url") => Some(Redaction::Url),
             Some("cookie") => Some(Redaction::Cookie),
+            Some("filter") => Some(Redaction::Filter),
             Some("kept") => Some(Redaction::Kept),
             Some(other) => {
                 return Err(DescribeError::BadRedact {
@@ -296,7 +297,13 @@ impl ScriptCommand {
             return Ok((true, None));
         }
         let redaction = if text {
-            declared.or_else(|| crate::registry::class_by_name(&a.name))
+            // bn-3o32: a filter can hold a URL or a credential term, so an
+            // argument named like one is never `kept`.
+            let by_name = crate::registry::class_by_name(&a.name);
+            match (declared, by_name) {
+                (Some(Redaction::Kept), Some(Redaction::Filter)) => by_name,
+                (declared, by_name) => declared.or(by_name),
+            }
         } else {
             None
         };
@@ -628,6 +635,41 @@ mod tests {
             props["password"].get("x-teapot-secret").is_none(),
             "{props}"
         );
+    }
+
+    /// A script command's filter argument (the template's
+    /// `filter`) is recorded as a filter, declared or by its name, and never
+    /// holds user information, a secret query value or a spaced credential.
+    #[test]
+    fn a_script_commands_filter_argument_is_recorded_as_a_filter() {
+        let arg = |name: &str, redact: Option<&str>| ScriptArg {
+            name: name.into(),
+            kind: "string".into(),
+            required: false,
+            positional: true,
+            help: String::new(),
+            secret: None,
+            redact: redact.map(str::to_owned),
+        };
+        let mut c = dump();
+        c.args = vec![
+            arg("filter", None),
+            arg("query", None),
+            arg("scope_terms", Some("filter")),
+            arg("match", Some("kept")),
+        ];
+        let info = c.info().expect("valid");
+        let row = info.redact(&json!({
+            "filter": "host:h.test url:http://bob:F1@h.test/?token=F2&ref=AKIAF3MARKQ7Z3X9W2V4",
+            "query": "bearer F4token-123456",
+            "scope_terms": "res.header:x=http://u:F5@h/",
+            "match": "res.body:\"ok\" path:/a?api_key=F6",
+        }));
+        let printed = row.to_string();
+        for marker in ["F1", "F2", "AKIAF3MARKQ7Z3X9W2V4", "F4token", "F5", "F6"] {
+            assert!(!printed.contains(marker), "{marker} in {printed}");
+        }
+        assert!(printed.contains("host:h.test"), "{printed}");
     }
 
     #[test]

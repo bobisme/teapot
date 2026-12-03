@@ -443,7 +443,8 @@ pub fn decode<'a, T: Deserialize<'a>>(frame: &'a [u8], max: usize) -> Result<T, 
     if frame.len() > max {
         return Err(FrameError::TooLarge { max });
     }
-    serde_json::from_slice(frame).map_err(|e| FrameError::Malformed(short(&e.to_string())))
+    crate::registry::reading_wire(|| serde_json::from_slice(frame))
+        .map_err(|e| FrameError::Malformed(short(&e.to_string())))
 }
 
 /// A parse error message cut to a sensible length (it may quote input).

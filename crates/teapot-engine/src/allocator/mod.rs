@@ -140,7 +140,7 @@ use asupersync::Cx;
 use asupersync::channel::oneshot;
 use hallpass::{Charge, RefusalCode, SpendRequest, Target};
 use serde::Serialize;
-use teapot_api::registry::{ErrorClass, Failure};
+use teapot_api::registry::{ArgClass, CommandLine, ErrorClass, Failure};
 use teapot_store::project::ProjectDir;
 
 pub use book::{BLOCK, Book, Plan, block_size};
@@ -275,7 +275,7 @@ pub enum AllocError {
         /// hallpass's error, in its words (what happened and the next step).
         message: String,
         /// The hallpass command that starts the recovery.
-        fix: String,
+        fix: CommandLine,
     },
     /// The spend thread's queue is full.
     #[error("too many reservations are waiting for the spend thread; nothing was sent")]
@@ -305,20 +305,22 @@ impl AllocError {
     /// [`AllocError::Spend`].
     #[must_use]
     pub fn from_hallpass(error: &hallpass::Error, pass: &Path) -> Self {
-        let pass = teapot_api::registry::argv::shell_quote(&pass.to_string_lossy());
+        let pass_path = pass.to_string_lossy();
         let fix = match error {
             hallpass::Error::LedgerUnwitnessed { .. }
             | hallpass::Error::LedgerChanged { .. }
-            | hallpass::Error::LedgerMissing(_) => {
-                format!("hallpass ledger adopt --pass {pass} --preview")
-            }
+            | hallpass::Error::LedgerMissing(_) => CommandLine::with_classed(
+                "hallpass ledger adopt --pass {} --preview",
+                &[(ArgClass::Filter, &pass_path)],
+            ),
             hallpass::Error::LedgerCorrupt { .. }
             | hallpass::Error::LedgerElsewhere(_)
             | hallpass::Error::LedgerForeign { .. }
             | hallpass::Error::LedgerClockMix { .. }
-            | hallpass::Error::WitnessUnavailable { .. } => {
-                format!("hallpass doctor --pass {pass}")
-            }
+            | hallpass::Error::WitnessUnavailable { .. } => CommandLine::with_classed(
+                "hallpass doctor --pass {}",
+                &[(ArgClass::Filter, &pass_path)],
+            ),
             _ => return Self::Spend(error.to_string()),
         };
         Self::LedgerRecovery {
@@ -358,15 +360,15 @@ impl Failure for AllocError {
         }
     }
 
-    fn fix(&self) -> Option<String> {
+    fn fix(&self) -> Option<CommandLine> {
         match self {
             Self::Stopped(stop) => stop.fix(),
-            Self::CeilingReached { .. } => Some("teapot pass show".to_owned()),
+            Self::CeilingReached { .. } => Some(CommandLine::fixed("teapot pass show")),
             Self::LedgerRecovery { fix, .. } => Some(fix.clone()),
             // bn-6e58: hallpass's own codes, the new ones of a dedicated
             // debit included, get their fix line.
             Self::Refused { code, .. } => {
-                crate::gate::refusal::hallpass_fix(*code).map(str::to_owned)
+                crate::gate::refusal::hallpass_fix(*code).map(CommandLine::fixed)
             }
             _ => None,
         }

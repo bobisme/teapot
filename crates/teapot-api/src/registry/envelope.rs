@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use super::command::Redaction as ArgClass;
 use super::error::{Exit, is_kebab};
 
 /// How much an advice entry matters.
@@ -44,7 +45,7 @@ pub struct Advice {
     pub message: String,
     /// The command that acts on this advice, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
+    pub command: Option<CommandLine>,
 }
 
 /// The command a UI offers as the default action for `advice` (Enter on a
@@ -63,7 +64,468 @@ pub fn default_command(advice: &[Advice]) -> Option<&str> {
         .or_else(|| advice.iter().find_map(|a| a.command.as_deref()))
 }
 
+/// A command line teapot prints for a person or an agent to run.
+///
+/// It is built from the arguments as the audit log records them (user
+/// information removed, secret values masked). A line that recording changed
+/// is not offered as a command: it is shown in a message with a note instead.
+// There is no way to make one from a `String`. The constructors are:
+// `fixed` (a `&'static str` literal), `with_ids` (a literal template and
+// numbers), `with_classed` (a literal template and values, each with its
+// argument class, recorded as the audit log records that class, then
+// quoted), `call_command` (a registered command's call), `from_words` and
+// `stored` (a line parsed as a registered command and recorded by its
+// declared classes) and `withheld` (a literal whose arguments are left
+// out). `with_tail*` and `then` add to a line. A line that recording
+// changed serializes as null: it is never a command field.
+#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[serde(transparent)]
+pub struct CommandLine {
+    // A boxed string: the type stays the size of a `String`, so the errors
+    // that hold one stay small.
+    line: Box<str>,
+    #[serde(skip)]
+    redacted: bool,
+}
+
+// bn-3o32: a redacted line is never a command field. Every result, job row,
+// stored record and event that holds one writes null; the line is in the
+// text of a message, with the note.
+impl Serialize for CommandLine {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.redacted {
+            serializer.serialize_none()
+        } else {
+            serializer.serialize_str(&self.line)
+        }
+    }
+}
+
+/// A number a command line may carry: an ID, a count, an offset. Not text.
+pub trait CommandId {
+    /// The number as it is written in a command.
+    fn command_id(&self) -> String;
+}
+
+macro_rules! command_ids {
+    ($($t:ty),*) => {$(impl CommandId for $t {
+        fn command_id(&self) -> String { self.to_string() }
+    })*};
+}
+command_ids!(u8, u16, u32, u64, usize, i32, i64);
+
+impl CommandId for teapot_core::flow::FlowId {
+    fn command_id(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl<T: CommandId + ?Sized> CommandId for &T {
+    fn command_id(&self) -> String {
+        (**self).command_id()
+    }
+}
+
+/// Fills the `{}` of `template` in order.
+fn fill(template: &'static str, values: &[String]) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut rest = template;
+    let mut it = values.iter();
+    while let Some(i) = rest.find("{}") {
+        out.push_str(&rest[..i]);
+        out.push_str(it.next().map_or("", String::as_str));
+        rest = &rest[i + 2..];
+    }
+    out.push_str(rest);
+    let spare = it.next().is_some();
+    debug_assert!(!spare, "more values than `{{}}` in {template:?}");
+    out
+}
+
+/// Single-quotes `word` for a POSIX shell, unless it needs no quotes.
+fn quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b',' | b'=' | b'+' | b'%'
+                )
+        });
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// A `String` is not a command line (compile-time guard; hidden, since the
+/// docs of [`CommandLine`] are the schema's description):
+///
+/// ```compile_fail
+/// use teapot_api::registry::CommandLine;
+/// let text = String::from("teapot scope add secret.example");
+/// let _line: CommandLine = text.into();
+/// ```
+///
+/// ```compile_fail
+/// use teapot_api::registry::CommandLine;
+/// let text = String::from("teapot scope add secret.example");
+/// let _line = CommandLine::fixed(&text);
+/// ```
+///
+/// ```compile_fail
+/// use teapot_api::registry::{Advice, CommandLine};
+/// let text = format!("teapot flows show {}", 7);
+/// let _ = Advice::next(text);
+/// ```
+#[doc(hidden)]
+pub const fn string_is_not_a_command_line() {}
+
+impl CommandLine {
+    /// A literal line with no argument in it.
+    #[must_use]
+    pub fn fixed(line: &'static str) -> Self {
+        Self {
+            line: line.into(),
+            redacted: false,
+        }
+    }
+
+    /// A line a rule or an earlier call stored (a lead's `follow_up`): one
+    /// line of printable ASCII that starts with `teapot ` and parses as a
+    /// registered command. It is recorded by that command's declared
+    /// argument classes ([`from_words`](Self::from_words)) and marked when
+    /// that changed it. `None` for anything else.
+    #[must_use]
+    pub fn stored(line: &str) -> Option<Self> {
+        if !line.starts_with("teapot ") || !line.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+            return None;
+        }
+        crate::commands::line_of_text(line)
+    }
+
+    /// A one-line fix hint that crossed a boundary as text (a Lua operation's
+    /// refusal): no control character. A hint that is a `teapot` line is
+    /// recorded as [`stored`](Self::stored) records it; any other hint is
+    /// prose and is recorded as text. `None` for anything else.
+    #[must_use]
+    pub fn stored_hint(line: &str) -> Option<Self> {
+        if line.is_empty() || line.chars().any(char::is_control) {
+            return None;
+        }
+        if line.starts_with("teapot ") {
+            return Self::stored(line);
+        }
+        let recorded = super::redaction::filter_for_record(line);
+        Some(Self {
+            redacted: recorded != line,
+            line: recorded.into_boxed_str(),
+        })
+    }
+
+    /// The command-line words of a `teapot` call (without the program
+    /// name), parsed as a registered command and recorded by its declared
+    /// argument classes: a value a class records as a reference (a header,
+    /// a body, a setting, a rule's words, a program's words) is left out and
+    /// the line is marked redacted. `None` when the words are no registered
+    /// command; the caller then prints [`withheld`](Self::withheld).
+    #[must_use]
+    pub fn from_words(words: &[String]) -> Option<Self> {
+        Self::from_words_with(words, |_| {})
+    }
+
+    /// [`from_words`](Self::from_words) with the global flags changed
+    /// first (the launcher's `--no-enforce` and `--project`).
+    #[must_use]
+    pub fn from_words_with(
+        words: &[String],
+        globals: impl FnOnce(&mut super::argv::GlobalFlags),
+    ) -> Option<Self> {
+        crate::commands::line_of_words(words, globals)
+    }
+
+    /// A literal line whose arguments are left out: it is marked redacted,
+    /// so it is shown in a message with the note and never as a command.
+    #[must_use]
+    pub fn withheld(line: &'static str) -> Self {
+        Self {
+            line: line.into(),
+            redacted: true,
+        }
+    }
+
+    /// `teapot` followed by the space-separated `words` of a command's name
+    /// (`flows list`), each recorded and quoted of its own.
+    #[must_use]
+    pub fn for_command(words: &str) -> Self {
+        words
+            .split(' ')
+            .filter(|w| !w.is_empty())
+            .fold(Self::fixed("teapot"), |line, word| {
+                line.with_tail_classed("{}", &[(ArgClass::Filter, &word)])
+            })
+    }
+
+    /// A literal `template` whose `{}` are numbers.
+    #[must_use]
+    pub fn with_ids(template: &'static str, ids: &[&dyn CommandId]) -> Self {
+        let values: Vec<String> = ids.iter().map(|i| CommandId::command_id(*i)).collect();
+        Self {
+            line: fill(template, &values).into_boxed_str(),
+            redacted: false,
+        }
+    }
+
+    /// A literal `template` whose `{}` are values, each with the class of
+    /// the argument it fills: recorded as the audit log records that class
+    /// ([`ArgClass`]; a header, a body, a setting or a word list becomes a
+    /// placeholder, a URL or a filter loses user information and secrets),
+    /// then quoted for a shell. The line is marked redacted when recording
+    /// changed a value.
+    #[must_use]
+    pub fn with_classed(
+        template: &'static str,
+        values: &[(ArgClass, &dyn std::fmt::Display)],
+    ) -> Self {
+        let mut redacted = false;
+        let values: Vec<String> = values
+            .iter()
+            .map(|(class, v)| {
+                let v = v.to_string();
+                let recorded = super::redaction::text_for_line(*class, &v);
+                redacted |= recorded != v;
+                quote(&recorded)
+            })
+            .collect();
+        Self {
+            line: fill(template, &values).into_boxed_str(),
+            redacted,
+        }
+    }
+
+    /// The line from a registered command's recorded call (the registry's
+    /// [`call_command`](super::call_command)).
+    pub(crate) fn from_call(line: String, redacted: bool) -> Self {
+        Self {
+            line: line.into_boxed_str(),
+            redacted,
+        }
+    }
+
+    /// A line of this crate's own: its words come from the command
+    /// declarations and its ids and names from the registry, never from an
+    /// argument a person typed.
+    pub(crate) fn from_call_clean(line: impl Into<String>) -> Self {
+        Self {
+            line: line.into().into_boxed_str(),
+            redacted: false,
+        }
+    }
+
+    /// The line with a literal `template` added after it, its `{}` numbers.
+    #[must_use]
+    pub fn with_tail_ids(mut self, template: &'static str, ids: &[&dyn CommandId]) -> Self {
+        let values: Vec<String> = ids.iter().map(|i| CommandId::command_id(*i)).collect();
+        self.push(&fill(template, &values));
+        self
+    }
+
+    /// Adds a space and `tail` to the line.
+    fn push(&mut self, tail: &str) {
+        let mut line = std::mem::take(&mut self.line).into_string();
+        line.push(' ');
+        line.push_str(tail);
+        self.line = line.into_boxed_str();
+    }
+
+    /// The line with a literal `template` added after it, its `{}` values
+    /// recorded by their classes and quoted
+    /// ([`with_classed`](Self::with_classed)).
+    #[must_use]
+    pub fn with_tail_classed(
+        mut self,
+        template: &'static str,
+        values: &[(ArgClass, &dyn std::fmt::Display)],
+    ) -> Self {
+        let tail = Self::with_classed(template, values);
+        self.redacted |= tail.redacted;
+        self.push(&tail.line);
+        self
+    }
+
+    /// The line with the words of another line added after it (recording
+    /// that changed either one marks the whole line).
+    #[must_use]
+    pub fn then(mut self, tail: &Self) -> Self {
+        self.redacted |= tail.redacted;
+        self.push(&tail.line);
+        self
+    }
+
+    /// The line with a literal added after it.
+    #[must_use]
+    pub fn with_tail(mut self, tail: &'static str) -> Self {
+        self.push(tail);
+        self
+    }
+
+    /// The same line after a front end added a recorded `part` of its own
+    /// (the CLI adds `--project DIR` to the commands it prints): `change`
+    /// gets the line and the part's text. The line is redacted when it was or
+    /// when recording changed the part.
+    #[must_use]
+    pub fn reworded(
+        mut self,
+        part: &super::redaction::Recorded,
+        change: impl FnOnce(&str, &str) -> String,
+    ) -> Self {
+        self.line = change(&self.line, part.as_str()).into_boxed_str();
+        self.redacted |= part.changed();
+        self
+    }
+
+    /// The line.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.line
+    }
+
+    /// The line when it can be run as printed (recording did not change it),
+    /// and whether it was changed: for a result field that is absent when the
+    /// line is not runnable.
+    #[must_use]
+    pub fn runnable(self) -> (Option<Self>, bool) {
+        let redacted = self.redacted;
+        ((!redacted).then_some(self), redacted)
+    }
+
+    /// Whether recording changed the line.
+    #[must_use]
+    pub const fn is_redacted(&self) -> bool {
+        self.redacted
+    }
+}
+
+// bn-3o32: a value read from storage or the wire is untrusted until the
+// current rules have classed it. A string is never taken as it stands: a
+// `teapot` line is parsed as a registered command and recorded by its declared
+// classes (`stored`), any other text goes through the record rule
+// (`stored_hint`), and a line that does not parse, holds a control character
+// or is changed by recording is marked redacted (it serializes as null and is
+// never offered as a command). A job row an older teapot wrote with a plain
+// command string therefore cannot show a credential again.
+impl<'de> Deserialize<'de> for CommandLine {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        // The one exception: text a front end reads from the engine's own
+        // reply (`from_wire`), which the engine wrote with the current rules
+        // and serialized as null when it was redacted.
+        if FROM_WIRE.with(std::cell::Cell::get) {
+            return Ok(Self {
+                line: text.into_boxed_str(),
+                redacted: false,
+            });
+        }
+        Ok(Self::untrusted(&text))
+    }
+}
+
+thread_local! {
+    static FROM_WIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `value` read as `T` from a reply of the engine (bn-3o32).
+///
+/// This is the only place a command line's text is taken as it stands.
+/// Everything else that reads a `CommandLine` (a job row, a stored result, a
+/// fixture) classes the text again by the current rules, so a value an older
+/// teapot stored cannot come back as a command.
+///
+/// # Errors
+///
+/// The error of `serde_json::from_value`.
+pub fn from_wire<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, serde_json::Error> {
+    reading_wire(|| serde_json::from_value(value))
+}
+
+/// Runs `read` with command lines taken as they stand: for a decoder of the
+/// engine's reply frames ([`from_wire`] is the same for one value).
+pub fn reading_wire<R>(read: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FROM_WIRE.with(|w| w.set(self.0));
+        }
+    }
+    let _reset = Reset(FROM_WIRE.with(|w| w.replace(true)));
+    read()
+}
+
+impl CommandLine {
+    /// `text` as read from storage or the wire: recorded by the current
+    /// rules, redacted when they cannot class it or change it.
+    #[must_use]
+    fn untrusted(text: &str) -> Self {
+        let recorded = if text.starts_with("teapot ") {
+            Self::stored(text)
+        } else {
+            Self::stored_hint(text)
+        };
+        // Text no current rule can class is never shown: only the mark.
+        recorded.unwrap_or_else(|| Self {
+            line: super::redaction::WITHHELD.into(),
+            redacted: true,
+        })
+    }
+}
+
+impl std::ops::Deref for CommandLine {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.line
+    }
+}
+
+impl AsRef<str> for CommandLine {
+    fn as_ref(&self) -> &str {
+        &self.line
+    }
+}
+
+impl std::fmt::Display for CommandLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.line)
+    }
+}
+
+impl PartialEq<str> for CommandLine {
+    fn eq(&self, other: &str) -> bool {
+        &*self.line == other
+    }
+}
+
+impl PartialEq<&str> for CommandLine {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.line == *other
+    }
+}
+
+impl From<&'static str> for CommandLine {
+    fn from(line: &'static str) -> Self {
+        Self::fixed(line)
+    }
+}
+
 impl Advice {
+    /// The command of this advice as a [`CommandLine`], to carry it on.
+    #[must_use]
+    pub fn command_line(&self) -> Option<CommandLine> {
+        self.command
+            .as_deref()
+            .map(|c| CommandLine::from_call(c.to_owned(), false))
+    }
+
     /// Advice with the given level, type and message.
     ///
     /// `kind` should be kebab-case; this is checked in debug builds.
@@ -78,20 +540,44 @@ impl Advice {
     }
 
     /// The `Next:` advice: the command to run next.
-    pub fn next(command: impl Into<String>) -> Self {
+    ///
+    /// A [`CommandLine`] that recording changed is not runnable: the
+    /// advice is an `Info` entry with the line and the note in its message
+    /// and no `command`.
+    pub fn next(command: impl Into<CommandLine>) -> Self {
         let command = command.into();
+        if command.redacted {
+            return Self {
+                level: AdviceLevel::Info,
+                kind: Cow::Borrowed("next"),
+                message: format!("{}{}", command.line, super::REDACTED_COMMAND_NOTE),
+                command: None,
+            };
+        }
         Self {
             level: AdviceLevel::Info,
             kind: Cow::Borrowed("next"),
-            message: command.clone(),
+            message: command.line.to_string(),
             command: Some(command),
         }
     }
 
-    /// Adds the command that acts on this advice.
+    /// Adds the command that acts on this advice. A [`CommandLine`] that
+    /// recording changed is shown in the message with the note, not as a
+    /// command.
     #[must_use]
-    pub fn with_command(mut self, command: impl Into<String>) -> Self {
-        self.command = Some(command.into());
+    pub fn with_command(mut self, command: impl Into<CommandLine>) -> Self {
+        let command = command.into();
+        if command.redacted {
+            self.message = format!(
+                "{}; `{}`{}",
+                self.message,
+                command.line,
+                super::REDACTED_COMMAND_NOTE
+            );
+        } else {
+            self.command = Some(command);
+        }
         self
     }
 }
@@ -137,8 +623,17 @@ impl<T> Reply<T> {
 
     /// Adds the `Next:` advice.
     #[must_use]
-    pub fn next(self, command: impl Into<String>) -> Self {
+    pub fn next(self, command: impl Into<CommandLine>) -> Self {
         self.advise(Advice::next(command))
+    }
+
+    /// [`next`](Self::next) when there is a command.
+    #[must_use]
+    pub fn next_opt(self, command: Option<impl Into<CommandLine>>) -> Self {
+        match command {
+            Some(command) => self.next(command),
+            None => self,
+        }
     }
 
     /// Marks a failed gate: exit 3, and an error advice entry of type
@@ -228,7 +723,7 @@ impl Envelope {
         };
         let advice = map.remove("advice").ok_or(EnvelopeError::NoAdvice)?;
         let advice: Vec<Advice> =
-            serde_json::from_value(advice).map_err(|e| EnvelopeError::Advice(e.to_string()))?;
+            from_wire(advice).map_err(|e| EnvelopeError::Advice(e.to_string()))?;
         if map.len() != 1 {
             return Err(EnvelopeError::CollectionKeys(map.len()));
         }
@@ -260,5 +755,168 @@ impl Serialize for Envelope {
         map.serialize_entry(self.key.as_ref(), &self.value)?;
         map.serialize_entry("advice", &self.advice)?;
         map.end()
+    }
+}
+
+#[cfg(test)]
+mod command_line_guard {
+    //! The public constructors of `CommandLine` are a closed list: a new one
+    //! that takes text must be added here on purpose, with its reason, and
+    //! none takes a value without the class that says how it is recorded.
+
+    /// Constructors that take text, and why each is safe: `stored` and
+    /// `stored_hint` parse a line as a registered command and record it by
+    /// the command's classes (a hint that is not a command line is prose,
+    /// recorded as text); `from_words` and `from_words_with` do the same
+    /// for the words of a call; `for_command` takes command names, each
+    /// recorded as a filter value.
+    const TEXT_TAKING: &[&str] = &[
+        "stored",
+        "stored_hint",
+        "from_words",
+        "from_words_with",
+        "for_command",
+    ];
+
+    /// Every `pub fn` of the `impl CommandLine` block: its name and its
+    /// whole signature.
+    fn signatures() -> Vec<(String, String)> {
+        let source = include_str!("envelope.rs");
+        let impl_start = source
+            .find("impl CommandLine {")
+            .expect("the CommandLine impl");
+        let body = &source[impl_start..];
+        let end = body.find("\n}\n").expect("the impl ends");
+        let body = &body[..end];
+        let mut out = Vec::new();
+        let mut rest = body;
+        while let Some(at) = rest.find("    pub fn ") {
+            let from = &rest[at + "    pub fn ".len()..];
+            let upto = from.find(" {\n").expect("a body");
+            let signature = from[..upto].to_owned();
+            let name = signature
+                .split(['(', '<'])
+                .next()
+                .expect("a name")
+                .to_owned();
+            out.push((name, signature));
+            rest = &from[upto..];
+        }
+        out
+    }
+
+    #[test]
+    fn no_public_constructor_takes_a_string_unless_it_records_what_it_takes() {
+        let all = signatures();
+        assert!(
+            all.len() >= 8,
+            "the scan saw the constructors ({})",
+            all.len()
+        );
+        for (name, signature) in &all {
+            let takes_text = signature.contains("String")
+                || signature.contains("&str")
+                || signature.contains("impl Into")
+                || signature.contains("AsRef");
+            let returns_self =
+                signature.contains("-> Self") || signature.contains("-> Option<Self>");
+            let takes_static = signature.contains("&'static str");
+            let takes_self = signature.contains("self");
+            if returns_self && takes_text && !takes_static && !takes_self {
+                assert!(
+                    TEXT_TAKING.contains(&name.as_str()),
+                    "`CommandLine::{name}` takes text: record it and list it in TEXT_TAKING, \
+                     or take a `&'static str` template"
+                );
+            }
+        }
+        let source = include_str!("envelope.rs");
+        for from in ["String", "&str", "&String", "Cow<'_, str>"] {
+            let forbidden = format!("impl From<{from}> for {}", "CommandLine");
+            assert!(!source.contains(&forbidden), "{forbidden}");
+        }
+    }
+
+    /// bn-3o32: a value that goes into a line carries the class that says
+    /// how the audit log records it. No constructor takes a bare value (a
+    /// `Display`, a `ToString`, a `&dyn`) without it.
+    #[test]
+    fn no_public_constructor_takes_a_value_without_its_class() {
+        let mut classed = 0;
+        for (name, signature) in signatures() {
+            let bare = signature.contains("Display")
+                || signature.contains("ToString")
+                || signature.contains("&dyn");
+            if bare && !signature.contains("CommandId") {
+                assert!(
+                    signature.contains("(ArgClass,"),
+                    "`CommandLine::{name}` takes a value with no argument class: {signature}"
+                );
+                classed += 1;
+            }
+        }
+        assert!(
+            classed >= 2,
+            "the scan saw with_classed and with_tail_classed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod classed_values {
+    use super::*;
+    use crate::registry::CommandError;
+
+    /// A credential no format detector knows.
+    const OPAQUE: &str = "zq8Lw2vT0pOpaqueMarker";
+
+    #[test]
+    fn a_value_is_recorded_by_the_class_of_its_argument() {
+        for (class, value) in [
+            (ArgClass::Header, format!("X-Custom: {OPAQUE}")),
+            (ArgClass::Set, format!("json:a.b={OPAQUE}")),
+            (ArgClass::Body, OPAQUE.to_owned()),
+            (ArgClass::Words, OPAQUE.to_owned()),
+            (ArgClass::RuleArgs, OPAQUE.to_owned()),
+            (ArgClass::Program, OPAQUE.to_owned()),
+            (ArgClass::Cookie, format!("sid={OPAQUE}")),
+        ] {
+            let line = CommandLine::with_classed("teapot x {}", &[(class, &value)]);
+            assert!(line.is_redacted(), "{class:?}: {}", line.as_str());
+            assert!(
+                !line.as_str().contains(OPAQUE),
+                "{class:?}: {}",
+                line.as_str()
+            );
+        }
+        // A file or standard input is not the bytes: kept.
+        let line = CommandLine::with_classed("teapot x {}", &[(ArgClass::Body, &"@body.json")]);
+        assert!(!line.is_redacted(), "{}", line.as_str());
+        // A header keeps its name; a plain id is kept by any class that keeps.
+        let header = CommandLine::with_classed("teapot x {}", &[(ArgClass::Header, &"X-A: v")]);
+        assert!(header.as_str().contains("X-A"), "{}", header.as_str());
+        let kept =
+            CommandLine::with_classed("teapot x {}", &[(ArgClass::Filter, &"host:a.example")]);
+        assert!(!kept.is_redacted());
+    }
+
+    #[test]
+    fn a_redacted_line_serializes_as_null_and_is_never_a_command() {
+        let line = CommandLine::with_classed("teapot x {}", &[(ArgClass::Words, &OPAQUE)]);
+        assert_eq!(serde_json::to_value(&line).expect("json"), Value::Null);
+        let held = serde_json::to_value(Some(&line)).expect("json");
+        assert_eq!(held, Value::Null);
+        let plain = CommandLine::fixed("teapot flows list");
+        assert_eq!(
+            serde_json::to_value(&plain).expect("json"),
+            Value::String("teapot flows list".into())
+        );
+        let next = Advice::next(line.clone());
+        assert!(next.command.is_none());
+        assert!(!next.message.contains(OPAQUE), "{}", next.message);
+        let fix = CommandError::refused("x-reason", "no").with_fix(line);
+        assert!(fix.fix_line().is_none());
+        let shown = format!("{fix:?}");
+        assert!(!shown.contains(OPAQUE), "{shown}");
     }
 }

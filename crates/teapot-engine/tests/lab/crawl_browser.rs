@@ -368,7 +368,7 @@ fn crawl(mode: Mode, renderers: Renderers, end: End, spec: JobSpec, plan: Browse
             used,
             Vec::new(),
             settings(),
-            "teapot sitemap show".to_owned(),
+            teapot_api::registry::CommandLine::fixed("teapot sitemap show"),
         );
         let live = Live::register(id, base);
         let env = BrowserEnv {

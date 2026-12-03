@@ -387,7 +387,7 @@ impl Shell {
 
     /// What the stop key cancelled: a toast, the status line and the header.
     fn stop_report(&mut self, value: &Value) {
-        let Ok(stopped) = serde_json::from_value::<Stopped>(value.clone()) else {
+        let Ok(stopped) = teapot_api::registry::from_wire::<Stopped>(value.clone()) else {
             self.toasts.push(Level::Info, "stop sent");
             return;
         };

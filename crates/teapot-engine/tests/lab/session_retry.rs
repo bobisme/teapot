@@ -953,7 +953,8 @@ fn a_state_changing_request_is_logged_in_again_but_not_sent_again() {
     let next: Vec<_> = advice.iter().filter_map(|a| a.command.clone()).collect();
     let flow = used.logged_out_flow.expect("flow");
     assert!(
-        next.contains(&format!("teapot flows replay {flow} --session alice")),
+        next.iter()
+            .any(|c| c.as_str() == format!("teapot flows replay {flow} --session alice")),
         "{next:?}"
     );
     assert_eq!(logins, 1);

@@ -76,7 +76,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use teapot_core::authz::Surprise;
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, Redaction};
 
 /// The dotted name.
 pub const NAME: &str = "authz.matrix";
@@ -175,7 +175,7 @@ pub struct MatrixCell {
     pub evidence: Vec<u64>,
     /// The command that shows the difference (`teapot flows diff
     /// <reference> <candidate>`), when both were recorded.
-    pub diff: Option<String>,
+    pub diff: Option<crate::registry::CommandLine>,
     /// The cell is surprising.
     pub surprising: bool,
     /// Why: `other-identity`, `public`, `seen-only-as` or `check`; null
@@ -211,7 +211,7 @@ pub struct MatrixRow {
     /// One cell per column, in the column order.
     pub cells: Vec<MatrixCell>,
     /// The command that lists the shape's flows.
-    pub flows_command: String,
+    pub flows_command: Option<crate::registry::CommandLine>,
 }
 
 /// One line of the legend.
@@ -289,7 +289,7 @@ impl Command for AuthzMatrixCommand {
     )
     .document("text")
     .args(&[
-        ArgHint::positional("filter").value_name("FILTER"),
+        ArgHint::positional("filter").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::flag("sessions").value_name("SESSIONS"),
         ArgHint::flag("limit").short('n'),
         ArgHint::flag("after").value_name("CURSOR"),

@@ -60,18 +60,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Poll, Waker};
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use teapot_api::commands::decode::JwtSummary;
 use teapot_api::commands::flows::{
-    BodyInfo, DEFAULT_EXPORT_LIMIT, DEFAULT_LIST_LIMIT, DEFAULT_MAX_BODY, ExportFormat, ExportPart,
-    ExportResult, FlowCount, FlowDetail, FlowRow, FlowsExport, FlowsExportArgs, FlowsList,
-    FlowsListArgs, FlowsListed, FlowsShow, FlowsShowArgs, FlowsTail, FlowsTailArgs, HeaderJwt,
-    MAX_CHANGE_BATCH, MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_SHOW_BODY, Order, Part,
-    RequestRepresentation, ResponseRepresentation, SortBy, TailEnd, TailGap, TailIntercept,
-    TailItem, TailLead,
+    BodyInfo, DEFAULT_EXPORT_LIMIT, DEFAULT_MAX_BODY, ExportFormat, ExportPart, ExportResult,
+    FlowCount, FlowDetail, FlowRow, FlowsExport, FlowsExportArgs, FlowsList, FlowsListArgs,
+    FlowsListed, FlowsShow, FlowsShowArgs, FlowsTail, FlowsTailArgs, HeaderJwt, MAX_CHANGE_BATCH,
+    MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_SHOW_BODY, Order, Part, RequestRepresentation,
+    ResponseRepresentation, SortBy, TailEnd, TailGap, TailIntercept, TailItem, TailLead,
 };
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Handler, Items, Reply, StreamHandler, reason,
@@ -178,8 +178,11 @@ pub(crate) fn query_error(error: QueryError) -> CommandError {
 
 pub(crate) fn selector_error(error: &SelectorError, verb: &str) -> CommandError {
     match error {
-        SelectorError::Invalid(_) => CommandError::usage("invalid-selector", error.to_string())
-            .with_fix(format!("teapot flows {verb} @last")),
+        SelectorError::Invalid(_) => {
+            CommandError::usage("invalid-selector", error.to_string()).with_fix(
+                CommandLine::with_classed("teapot flows {} @last", &[(ArgClass::Filter, &verb)]),
+            )
+        }
         SelectorError::NoSuchFlow(_) | SelectorError::NotEnoughFlows { .. } => {
             CommandError::usage("no-such-flow", error.to_string()).with_fix("teapot flows list")
         }
@@ -215,14 +218,6 @@ pub(super) fn shell_word(word: &str) -> String {
     }
 }
 
-fn words(terms: &[String]) -> String {
-    terms
-        .iter()
-        .map(|t| shell_word(t))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// Parses the filter words. A parse error is a usage error that names the
 /// column, the offending text, the nearest valid name, and shows the filter
 /// with the offending text marked `»…«` (error messages are one line).
@@ -256,16 +251,33 @@ pub(crate) fn filter_error(source: &str, error: &ParseError, verb: &str) -> Comm
     if let Some(help) = &report.help {
         let _ = write!(message, " ({help})");
     }
-    let fix = match &report.suggestion {
+    // bn-3o32: the message and the fix show the filter as the audit log
+    // records a filter (user information, sensitive and secret-formatted
+    // values masked); a fix whose filter recording changed is no fix.
+    let message = teapot_api::registry::redaction::filter_for_record(&message);
+    let fixed = match &report.suggestion {
         Some(suggestion)
             if start < end && source.is_char_boundary(start) && source.is_char_boundary(end) =>
         {
-            let fixed = format!("{}{suggestion}{}", &source[..start], &source[end..]);
-            format!("teapot flows {verb} {}", shell_word(&fixed))
+            Some(format!(
+                "{}{suggestion}{}",
+                &source[..start],
+                &source[end..]
+            ))
         }
-        _ => format!("teapot flows {verb} --help"),
+        _ => None,
     };
-    CommandError::usage("invalid-filter", message).with_fix(fix)
+    let error = CommandError::usage("invalid-filter", message);
+    match fixed {
+        Some(fixed) => error.with_fix(CommandLine::with_classed(
+            "teapot flows {} {}",
+            &[(ArgClass::Filter, &verb), (ArgClass::Filter, &fixed)],
+        )),
+        None => error.with_fix(CommandLine::with_classed(
+            "teapot flows {} --help",
+            &[(ArgClass::Filter, &verb)],
+        )),
+    }
 }
 
 fn check_fields(fields: &[String], verb: &str) -> Result<(), CommandError> {
@@ -278,8 +290,9 @@ fn check_fields(fields: &[String], verb: &str) -> Result<(), CommandError> {
                 ROW_FIELDS.join(", ")
             ),
         )
-        .with_fix(format!(
-            "teapot flows {verb} --fields id,method,host,path,status"
+        .with_fix(CommandLine::with_classed(
+            "teapot flows {} --fields id,method,host,path,status",
+            &[(ArgClass::Filter, &verb)],
         )));
     }
     Ok(())
@@ -459,35 +472,14 @@ const fn store_order(order: Order) -> teapot_store::query::Order {
     }
 }
 
-/// `teapot flows list ...` with the same filter, sort, order and limit.
-fn list_command(args: &FlowsListArgs, after: Option<&Cursor>) -> String {
-    let mut out = "teapot flows list".to_owned();
-    if !args.filter.is_empty() {
-        out.push(' ');
-        out.push_str(&words(&args.filter));
-    }
-    if args.sort != SortBy::Id {
-        let _ = write!(out, " --sort {}", sort_name(args.sort));
-    }
-    if args.order == Order::Oldest {
-        out.push_str(" --order oldest");
-    }
-    if args.limit != DEFAULT_LIST_LIMIT {
-        let _ = write!(out, " --limit {}", args.limit);
-    }
-    if let Some(after) = after {
-        let _ = write!(out, " --after {after}");
-    }
-    out
-}
-
-const fn sort_name(sort: SortBy) -> &'static str {
-    match sort {
-        SortBy::Id => "id",
-        SortBy::Time => "time",
-        SortBy::Size => "size",
-        SortBy::Status => "status",
-    }
+/// `teapot flows list ...` with the same filter, sort, order and limit, built
+/// from the call as the audit log records it.
+fn list_command(args: &FlowsListArgs, after: Option<&Cursor>) -> CommandLine {
+    teapot_api::registry::call_command::<FlowsList>(&FlowsListArgs {
+        after: after.map(ToString::to_string),
+        ..args.clone()
+    })
+    .unwrap_or_else(|| CommandLine::fixed("teapot flows list --help"))
 }
 
 const fn stop_text(stop: Stop) -> &'static str {
@@ -587,7 +579,7 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
         );
     }
     if let Some(id) = first {
-        return Ok(reply.next(format!("teapot flows show {id}")));
+        return Ok(reply.next(CommandLine::with_ids("teapot flows show {}", &[&id])));
     }
     let reply = reply.advise(Advice::new(
         AdviceLevel::Info,
@@ -994,7 +986,10 @@ fn capture_advice(id: FlowId, side: &str, body: &Body) -> Vec<Advice> {
                     body.captured_len
                 ),
             )
-            .with_command(format!("teapot flows show {id} --part {side}")),
+            .with_command(CommandLine::with_classed(
+                "teapot flows show {} --part {}",
+                &[(ArgClass::Filter, &id), (ArgClass::Filter, &side)],
+            )),
         ),
     }
     advice
@@ -1007,18 +1002,35 @@ fn cut_advice(
     args: &FlowsShowArgs,
     got: &teapot_store::query::BodyBytes,
     decoding: &str,
-) -> (String, Advice) {
+) -> (CommandLine, Advice) {
     let rest = if args.offset > 0 {
         // bn-1ti: a window of a long body; the next one follows it.
-        format!(
-            "teapot flows show {id} --part {side} --offset {} --max-body {}",
-            args.offset.saturating_add(got.bytes.len() as u64),
-            args.max_body
+        CommandLine::with_classed(
+            "teapot flows show {} --part {}",
+            &[(ArgClass::Filter, &id), (ArgClass::Filter, &side)],
+        )
+        .with_tail_ids(
+            "--offset {} --max-body {}",
+            &[
+                &args.offset.saturating_add(got.bytes.len() as u64),
+                &args.max_body,
+            ],
         )
     } else if args.max_body < MAX_SHOW_BODY && got.stored_len <= MAX_SHOW_BODY {
-        format!("teapot flows show {id} --part {side} --max-body {MAX_SHOW_BODY}")
+        CommandLine::with_classed(
+            "teapot flows show {} --part {}",
+            &[(ArgClass::Filter, &id), (ArgClass::Filter, &side)],
+        )
+        .with_tail_ids("--max-body {}", &[&MAX_SHOW_BODY])
     } else {
-        format!("teapot flows export {id} --as raw --part {side} --output /tmp/flow-{id}.http")
+        CommandLine::with_classed(
+            "teapot flows export {} --as raw --part {} --output /tmp/flow-{}.http",
+            &[
+                (ArgClass::Filter, &id),
+                (ArgClass::Filter, &side),
+                (ArgClass::Filter, &id),
+            ],
+        )
     };
     let warning = Advice::new(
         AdviceLevel::Warn,
@@ -1127,7 +1139,10 @@ fn body_view(
             base64 = Some(STANDARD.encode(&got.bytes));
         } else {
             included = false;
-            let rest = format!("teapot flows show {id} --part {side} --binary --json");
+            let rest = CommandLine::with_classed(
+                "teapot flows show {} --part {} --binary --json",
+                &[(ArgClass::Filter, &id), (ArgClass::Filter, &side)],
+            );
             info.omitted = Some(format!(
                 "binary ({}) body: left out of text; --binary includes it as base64",
                 info.kind
@@ -1275,7 +1290,7 @@ pub fn outcome_unknown_advice(flow: u64) -> Advice {
              target before sending it again"
         ),
     )
-    .with_command(format!("teapot flows replay {flow}"))
+    .with_command(CommandLine::with_ids("teapot flows replay {}", &[&flow]))
 }
 
 /// bn-32pm: [`outcome_unknown_advice`] for a flow whose outcome is unknown
@@ -1445,8 +1460,9 @@ fn head_cut_advice(id: FlowId) -> Advice {
         "head-cut",
         format!("flow {id}: a header value or head is too long to show whole"),
     )
-    .with_command(format!(
-        "teapot flows export {id} --as raw --output /tmp/flow-{id}.http"
+    .with_command(CommandLine::with_ids(
+        "teapot flows export {} --as raw --output /tmp/flow-{}.http",
+        &[&id, &id],
     ))
 }
 
@@ -1457,9 +1473,12 @@ fn check_max_body(args: &FlowsShowArgs) -> Result<(), CommandError> {
             reason::INVALID_ARGUMENTS,
             format!("--max-body must be 1 to {MAX_SHOW_BODY}"),
         )
-        .with_fix(format!(
-            "teapot flows show {} --max-body {DEFAULT_MAX_BODY}",
-            shell_word(&args.flow)
+        .with_fix(CommandLine::with_classed(
+            "teapot flows show {} --max-body {}",
+            &[
+                (ArgClass::Filter, &args.flow),
+                (ArgClass::Filter, &DEFAULT_MAX_BODY),
+            ],
         )));
     }
     Ok(())
@@ -1674,6 +1693,8 @@ fn changed_advice(flow: &Flow, detail: &FlowDetail, id: FlowId, advice: &mut Vec
     }
 }
 
+// bn-3o32: the command lines are typed `CommandLine`s, which takes lines.
+#[allow(clippy::too_many_lines)]
 fn show(
     ctx: &impl ProjectCtx,
     written: &Written,
@@ -1781,7 +1802,10 @@ fn show(
         reply = reply.advise(a);
     }
     // bn-3akz: the next step is the redacted export; curl keeps credentials.
-    Ok(reply.next(format!("teapot flows export {id} --as har")))
+    Ok(reply.next(CommandLine::with_ids(
+        "teapot flows export {} --as har",
+        &[&id],
+    )))
 }
 
 // ---- export ---------------------------------------------------------------------
@@ -1816,8 +1840,10 @@ fn export_error(error: &ExportError) -> CommandError {
         ExportError::OneFlowOnly(_) => CommandError::usage("one-flow-only", error.to_string())
             .with_fix("teapot flows export @last --as raw"),
         ExportError::NoSuchPart { flow, .. } => {
-            CommandError::usage("no-such-part", error.to_string())
-                .with_fix(format!("teapot flows show {flow} --part headers"))
+            CommandError::usage("no-such-part", error.to_string()).with_fix(CommandLine::with_ids(
+                "teapot flows show {} --part headers",
+                &[&flow],
+            ))
         }
         _ => CommandError::system("export-failed", error.to_string()),
     }
@@ -1954,11 +1980,7 @@ fn deliver(
                         "binary-export",
                         "the export is not text, so it is given as base64; write the bytes to a file with --output",
                     )
-                    .with_command(format!(
-                        "teapot flows export {} --as {} --output /tmp/export.bin",
-                        result.flows.first().copied().unwrap_or_default(),
-                        format.as_str()
-                    )),
+                    .with_command(CommandLine::with_classed("teapot flows export {} --as {} --output /tmp/export.bin", &[(ArgClass::Filter, &result.flows.first().copied().unwrap_or_default()), (ArgClass::Filter, &format.as_str())])),
                 );
             }
         }
@@ -1976,8 +1998,9 @@ fn export_flows(
             reason::INVALID_ARGUMENTS,
             format!("--limit must be 1 to {MAX_EXPORT_LIMIT}"),
         )
-        .with_fix(format!(
-            "teapot flows export --limit {DEFAULT_EXPORT_LIMIT}"
+        .with_fix(CommandLine::with_classed(
+            "teapot flows export --limit {}",
+            &[(ArgClass::Filter, &DEFAULT_EXPORT_LIMIT)],
         )));
     }
     let path = args
@@ -2219,6 +2242,18 @@ impl TailOut for Items<'_, TailItem> {
     }
 }
 
+/// The `flows list` that carries on after flow `after`, with the
+/// filter as the audit log records it.
+fn continue_line(filter_words: &[String], after: u64) -> CommandLine {
+    teapot_api::registry::call_command::<FlowsList>(&FlowsListArgs {
+        filter: filter_words.to_vec(),
+        order: Order::Oldest,
+        after: Some(after.to_string()),
+        ..FlowsListArgs::default()
+    })
+    .unwrap_or_else(|| CommandLine::fixed("teapot flows list --help"))
+}
+
 /// What sending one item did.
 enum Sent {
     Ok,
@@ -2366,14 +2401,10 @@ impl<'a> Tail<'a> {
         Ok(ids)
     }
 
-    fn continue_command(&self, after: u64) -> String {
-        let mut out = "teapot flows list".to_owned();
-        if !self.filter_words.is_empty() {
-            out.push(' ');
-            out.push_str(&words(self.filter_words));
-        }
-        let _ = write!(out, " --order oldest --after {after}");
-        out
+    /// The command that lists what a gap missed, and whether recording the
+    /// filter changed it.
+    fn continue_command(&self, after: u64) -> (Option<CommandLine>, bool) {
+        continue_line(self.filter_words, after).runnable()
     }
 
     /// Sends the finished flows in `from..=to` (at most `cap`); past the cap,
@@ -2401,11 +2432,13 @@ impl<'a> Tail<'a> {
         if more {
             let after = ids.get(cap - 1).map_or(from, |id| id.0);
             self.gaps += 1;
+            let (command, command_redacted) = self.continue_command(after);
             let gap = TailGap {
                 missed,
                 first: Some(after + 1),
                 last: (to != u64::MAX).then_some(to),
-                command: Some(self.continue_command(after)),
+                command,
+                command_redacted,
             };
             if !items.put(&TailItem::Gap(gap)) {
                 return Ok(Sent::Gone);
@@ -2429,11 +2462,13 @@ impl<'a> Tail<'a> {
         // says which row it was for: say so, so the reader reads its rows
         // again (the TUI does). A `gap` item with no flow range.
         self.gaps += 1;
+        let (command, command_redacted) = self.continue_command(0);
         let item = TailItem::Gap(TailGap {
             missed: gap.missed,
             first: None,
             last: None,
-            command: Some(self.continue_command(0)),
+            command,
+            command_redacted,
         });
         Ok(if items.put(&item) {
             Sent::Ok
@@ -2458,11 +2493,13 @@ impl<'a> Tail<'a> {
             return self.catch_up(lo.0, hi.0, RECOVER_MAX, true, gap.missed, items);
         }
         self.gaps += 1;
+        let (command, command_redacted) = self.continue_command(lo.0.saturating_sub(1));
         let item = TailItem::Gap(TailGap {
             missed: gap.missed,
             first: Some(lo.0),
             last: Some(hi.0),
-            command: Some(self.continue_command(lo.0.saturating_sub(1))),
+            command,
+            command_redacted,
         });
         Ok(if items.put(&item) {
             Sent::Ok
@@ -2723,6 +2760,7 @@ pub(crate) async fn run_tail<S: TailSource>(
                         first: None,
                         last: None,
                         command: None,
+                        command_redacted: false,
                     },
                 ),
                 EventKind::Flow(FlowEvent {
@@ -2746,6 +2784,7 @@ pub(crate) async fn run_tail<S: TailSource>(
                     first: gap.flows.map(|r| r.0.0),
                     last: gap.flows.map(|r| r.1.0),
                     command: None,
+                    command_redacted: false,
                 },
             ),
             Item::Gap(gap) => match tail.gap(&gap, args.recover, &mut items)? {
@@ -2763,7 +2802,9 @@ pub(crate) async fn run_tail<S: TailSource>(
 
 fn finish(tail: &Tail<'_>, ended: &str) -> Reply<TailEnd> {
     let end = tail.end(ended);
-    let next = end.last.map(|l| format!("teapot flows tail --since {l}"));
+    let next = end
+        .last
+        .map(|l| CommandLine::with_ids("teapot flows tail --since {}", &[&l]));
     let mut reply = Reply::new(end);
     if tail.gaps > 0 {
         reply = reply.advise(Advice::new(

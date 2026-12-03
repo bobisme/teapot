@@ -123,6 +123,7 @@ pub const SURFACE: Surface = Surface {
     real_output,
     printed_as_is: &[
         ("teapot leads list", 0),
+        ("teapot leads list --help", 0),
         ("teapot projects verify", 0),
         ("teapot proxy capture resume", 0),
         // bn-3li3: the Next line while the lead rules are behind, and the

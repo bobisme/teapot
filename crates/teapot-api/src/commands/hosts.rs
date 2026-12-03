@@ -178,7 +178,7 @@ pub struct Suggestion {
     pub from: String,
     /// The command that pins it. Running it is the confirmation: nothing is
     /// pinned until you do.
-    pub command: Option<String>,
+    pub command: Option<crate::registry::CommandLine>,
     /// Why, for the statuses that need it.
     pub detail: Option<String>,
 }

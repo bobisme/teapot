@@ -13,6 +13,7 @@
 use asupersync::Cx;
 use teapot_api::commands::sessions_check::{SessionCheck, SessionsCheck, SessionsCheckArgs};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
+use teapot_api::registry::{ArgClass, CommandLine};
 use teapot_core::session::SessionName;
 use teapot_store::config::sessions::Sessions;
 use teapot_store::config::{Config, ConfigError, SECTIONS};
@@ -151,14 +152,17 @@ impl Handler<EngineCtx> for SessionsCheck {
         }
         let next = check
             .session_flow
-            .map(|flow| format!("teapot flows show {flow}"));
+            .map(|flow| CommandLine::with_ids("teapot flows show {}", &[&flow]));
         let name = check.name.clone();
         let advice = advise(&check, args.save);
         let mut reply = Reply::new(check);
         for item in advice {
             reply = reply.advise(item);
         }
-        reply = reply.next(format!("teapot sessions show {name}"));
+        reply = reply.next(CommandLine::with_classed(
+            "teapot sessions show {}",
+            &[(ArgClass::Filter, &name)],
+        ));
         if let Some(next) = next {
             reply = reply.next(next);
         }

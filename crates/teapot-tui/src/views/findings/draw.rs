@@ -646,7 +646,7 @@ mod tests {
     use super::*;
 
     fn row(check: &str, host: &str) -> FindingListRow {
-        serde_json::from_value(serde_json::json!({
+        teapot_api::registry::from_wire(serde_json::json!({
             "id": 3, "fingerprint": "f", "check": check, "severity": "low",
             "confidence": "firm", "state": "open", "title": "t", "host": host,
             "method": "GET", "path": "/", "findings": 1, "point": null, "seen": 1,

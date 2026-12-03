@@ -139,8 +139,8 @@ impl Failure for SampleError {
     fn reason(&self) -> &'static str {
         "disk-full"
     }
-    fn fix(&self) -> Option<String> {
-        Some("teapot doctor".to_owned())
+    fn fix(&self) -> Option<CommandLine> {
+        Some(CommandLine::fixed("teapot doctor"))
     }
 }
 
@@ -1218,4 +1218,165 @@ fn a_command_dropped_before_it_ends_is_audited_as_cancelled() {
     invoke(&r, &request("sessions.create", json!({"name": "admin"}))).expect("runs");
     assert_eq!(sink.records().len(), 2);
     assert_eq!(sink.records()[1].reason, None);
+}
+
+// ---- bn-3o32: a confirmation error repeats the call as the audit log records it
+
+const T1: &str = "T1user-3c7e1a9d5b";
+const T2: &str = "T2token-8a2d6f4b0c";
+const T3: &str = "T3akia-AKIAK6MARKQ7Z3X9W2V4";
+
+fn marked(text: &str) -> Vec<&'static str> {
+    [T1, T2, T3, "AKIAK6MARKQ7Z3X9W2V4"]
+        .into_iter()
+        .filter(|m| text.contains(m))
+        .collect()
+}
+
+#[test]
+fn a_confirmation_error_shows_the_call_as_recorded_and_says_it_is_not_runnable() {
+    use crate::commands::flows_annotate::FlowsDelete;
+    use crate::commands::rules::RulesAdd;
+    // A filter with user information, a sensitive parameter name and a
+    // secret-formatted value under a neutral name.
+    let filter = format!("url:http://bob:{T1}@h.test/a?token={T2}&ref=AKIAK6MARKQ7Z3X9W2V4");
+    let info = CommandInfo::of::<FlowsDelete>().expect("flows delete");
+    let err = confirm(
+        &info,
+        Destructive::Confirm,
+        &request("flows.delete", json!({ "target": filter })),
+    )
+    .expect_err("needs --yes");
+    let shown = format!("{} {:?}", err.message(), err.fix());
+    assert!(marked(&shown).is_empty(), "{shown}");
+    assert_eq!(err.fix(), None, "a changed line is no fix: {shown}");
+    assert!(shown.contains("teapot flows delete"), "{shown}");
+    assert!(shown.contains("redacted in that command"), "{shown}");
+    // Control: a filter with nothing to redact keeps its runnable fix.
+    let err = confirm(
+        &info,
+        Destructive::Confirm,
+        &request("flows.delete", json!({ "target": "host:h.test" })),
+    )
+    .expect_err("needs --yes");
+    assert_eq!(err.fix(), Some("teapot flows delete host:h.test --yes"));
+
+    // A command only a person confirms: the destination of a rule.
+    let info = CommandInfo::of::<RulesAdd>().expect("rules add");
+    let args = json!({
+        "kind": "map-remote",
+        "filter": "host:h.test",
+        "args": [format!("http://bob:{T1}@staging.test/?token={T2}")],
+    });
+    let err =
+        confirm(&info, Destructive::HumanOnly, &request("rules.add", args)).expect_err("a person");
+    let shown = format!("{} {:?}", err.message(), err.fix());
+    assert!(marked(&shown).is_empty(), "{shown}");
+    assert_eq!(err.fix(), None, "{shown}");
+    assert!(shown.contains("redacted in that command"), "{shown}");
+}
+
+#[test]
+fn a_filter_is_recorded_without_user_information_or_secret_values() {
+    let filter = format!(
+        "host:h.test path:/a?token={T2}&x=1 res.header.authorization:\"Bearer {T1}\" url:http://bob:{T1}@h.test/ ref=AKIAK6MARKQ7Z3X9W2V4"
+    );
+    let recorded = redaction::filter_for_record(&filter);
+    assert!(marked(&recorded).is_empty(), "{recorded}");
+    // What names no credential is kept, so a filter stays readable.
+    assert!(
+        recorded.contains("host:h.test path:/a?token="),
+        "{recorded}"
+    );
+    assert_eq!(
+        redaction::filter_for_record("host:h.test status:200"),
+        "host:h.test status:200"
+    );
+}
+
+#[test]
+fn the_words_of_a_filter_are_one_text_to_the_record() {
+    use crate::commands::flows::FlowsList;
+    let info = CommandInfo::of::<FlowsList>().expect("flows list");
+    // `bearer` and its token come as two words: neither alone is a credential.
+    let row = info.redact(&json!({ "filter": ["bearer", "opaque-token-123456"] }));
+    let shown = row.to_string();
+    assert!(!shown.contains("opaque-token-123456"), "{shown}");
+    // Words that hold nothing stay words.
+    let row = info.redact(&json!({ "filter": ["host:h.test", "status:200"] }));
+    assert_eq!(row["filter"], json!(["host:h.test", "status:200"]));
+    // A change in the word count is one record.
+    let (words, changed) = redaction::filter_words_for_record(&[
+        "authorization:bearer".to_owned(),
+        "T9secret-abcdef".to_owned(),
+    ]);
+    assert!(changed);
+    assert!(
+        words.iter().all(|w| !w.contains("T9secret-abcdef")),
+        "{words:?}"
+    );
+}
+
+/// Every printed command line is built from a call's arguments in the
+/// registry's order of flags. For every example of every registered command:
+/// parse it, build the line the registry prints for those arguments, parse
+/// that, and require the same arguments back (values compared, not order)
+/// and the same line again. A line the CLI's parser would read differently,
+/// or refuse, fails here.
+#[test]
+fn every_registered_commands_printed_line_parses_back_to_its_arguments() {
+    let infos = crate::commands::all().expect("registry");
+    let catalog = argv::Catalog::new(infos.clone(), Vec::new()).expect("catalog");
+    let (mut checked, mut commands) = (0, std::collections::BTreeSet::new());
+    for info in &infos {
+        for example in info.spec().examples {
+            let Some(text) = example.command.strip_prefix("teapot ") else {
+                continue;
+            };
+            // Placeholders and shell syntax are not a line to parse.
+            let Ok(first) = catalog.parse_line(text) else {
+                continue;
+            };
+            let (line, redacted) = recorded_line(first.info, &first.args, false);
+            // A line recording changed is marked and never offered to run.
+            if redacted {
+                continue;
+            }
+            // A secret argument is left out of a printed line by design.
+            let left_out = first
+                .info
+                .args()
+                .iter()
+                .any(|a| a.secret && first.args.get(&a.name).is_some_and(|v| !v.is_null()));
+            if left_out {
+                continue;
+            }
+            let text2 = line.strip_prefix("teapot ").expect("a teapot line");
+            let again = catalog.parse_line(text2).unwrap_or_else(|e| {
+                panic!(
+                    "`{line}` (from `{}`) does not parse: {e:?}",
+                    example.command
+                )
+            });
+            assert_eq!(again.info.name(), first.info.name(), "{line}");
+            let (want, got) = (
+                first.args.as_object().cloned().unwrap_or_default(),
+                again.args.as_object().cloned().unwrap_or_default(),
+            );
+            for (key, value) in &got {
+                assert_eq!(
+                    want.get(key),
+                    Some(value),
+                    "{key} in `{line}` (from `{}`)",
+                    example.command
+                );
+            }
+            let (line2, _) = recorded_line(again.info, &again.args, false);
+            assert_eq!(line, line2, "from `{}`", example.command);
+            commands.insert(info.name());
+            checked += 1;
+        }
+    }
+    assert!(checked > 100, "only {checked} examples round-tripped");
+    assert!(commands.len() > 80, "only {} commands", commands.len());
 }

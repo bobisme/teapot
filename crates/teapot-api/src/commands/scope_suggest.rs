@@ -43,10 +43,10 @@ pub struct Suggestion {
     /// The exact command that adds the entry. Null when an attached pass
     /// cannot cover the host (`refused` says why): scope never grants
     /// anything the pass does not, so no add command is offered.
-    pub add: Option<String>,
+    pub add: Option<crate::registry::CommandLine>,
     /// The separate command that adds the host and its subdomains. Null for
     /// an address, and when the pass cannot cover the subdomains.
-    pub add_subdomains: Option<String>,
+    pub add_subdomains: Option<crate::registry::CommandLine>,
     /// Why the pass cannot cover this host, as a pass refusal code
     /// (`name-not-listed`, `port-not-listed`, `address-not-listed`) and text.
     /// Null when nothing stops the add.

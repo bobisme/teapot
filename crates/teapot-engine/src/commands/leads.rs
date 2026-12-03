@@ -50,12 +50,13 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::future::{Future, ready};
 use std::time::Duration;
+use teapot_api::registry::CommandLine;
 
 use teapot_api::commands::leads::{
-    DEFAULT_LIMIT, LeadDetail, LeadDismissal, LeadDismissed, LeadEndpoint, LeadListRow, LeadPoint,
-    LeadPromoted, LeadsDismiss, LeadsDismissArgs, LeadsList, LeadsListArgs, LeadsListed,
-    LeadsPromote, LeadsPromoteArgs, LeadsShow, LeadsShowArgs, LeadsStatus, LeadsStatusResult,
-    MAX_FLOWS, MAX_LIMIT, MAX_TEXT, WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
+    LeadDetail, LeadDismissal, LeadDismissed, LeadEndpoint, LeadListRow, LeadPoint, LeadPromoted,
+    LeadsDismiss, LeadsDismissArgs, LeadsList, LeadsListArgs, LeadsListed, LeadsPromote,
+    LeadsPromoteArgs, LeadsShow, LeadsShowArgs, LeadsStatus, LeadsStatusResult, MAX_FLOWS,
+    MAX_LIMIT, MAX_TEXT, WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, NoArgs, Reply};
 use teapot_core::filter::error::nearest;
@@ -70,7 +71,7 @@ use super::Offline;
 use super::findings::{
     FindingsHost, Mask, WIDTH, compact, fact, plain, reader, section, sql_error, time_text, wrap,
 };
-use super::flows::{Settle as _, shell_word};
+use super::flows::Settle as _;
 use crate::engine::EngineCtx;
 use crate::leads::LeadsError;
 use crate::leads::progress::{self, Caught};
@@ -242,14 +243,6 @@ impl<'a> Tested<'a> {
     }
 }
 
-/// A follow-up that may be printed as a `Next:` line: one line of printable
-/// ASCII that is a `teapot` command.
-fn runnable(line: &str) -> bool {
-    line.len() <= MAX_FOLLOW_UP
-        && line.starts_with("teapot ")
-        && line.bytes().all(|b| (0x20..0x7f).contains(&b))
-}
-
 fn list_row(row: &LeadRow, tested: bool, mask: &Mask) -> LeadListRow {
     LeadListRow {
         id: row.id,
@@ -265,7 +258,7 @@ fn list_row(row: &LeadRow, tested: bool, mask: &Mask) -> LeadListRow {
         point: point_text(row.point.as_ref(), "name"),
         seen: row.seen,
         tested,
-        follow_up: row.follow_up.clone(),
+        follow_up: row.follow_up.as_deref().and_then(CommandLine::stored),
         finding: row.promoted_finding,
         last_seen: time_text(row.last_at),
     }
@@ -274,43 +267,25 @@ fn list_row(row: &LeadRow, tested: bool, mask: &Mask) -> LeadListRow {
 // ---- list -----------------------------------------------------------------------
 
 /// The command for the page after lead `after`, with the filters of `args`.
-fn page_command(args: &LeadsListArgs, after: i64) -> String {
-    let mut cmd = filtered_command(args);
-    let _ = write!(cmd, " --after {after}");
-    cmd
+fn page_command(args: &LeadsListArgs, after: i64) -> CommandLine {
+    list_line(&LeadsListArgs {
+        after: u64::try_from(after).ok(),
+        ..args.clone()
+    })
 }
 
 /// bn-3li3: the list of `args` that waits for the lead rules.
-fn wait_command(args: &LeadsListArgs) -> String {
-    let mut cmd = filtered_command(args);
-    cmd.push_str(" --wait");
-    if let Some(secs) = args.wait_timeout.filter(|s| *s != WAIT_DEFAULT_SECS) {
-        let _ = write!(cmd, " --wait-timeout {secs}");
-    }
-    cmd
+fn wait_command(args: &LeadsListArgs) -> CommandLine {
+    list_line(&LeadsListArgs {
+        wait: true,
+        ..args.clone()
+    })
 }
 
-/// `teapot leads list` with the filters and the limit of `args`.
-fn filtered_command(args: &LeadsListArgs) -> String {
-    let mut cmd = String::from("teapot leads list");
-    for (flag, value) in [("--rule", &args.rule), ("--host", &args.host)] {
-        if let Some(v) = value {
-            let _ = write!(cmd, " {flag} {}", shell_word(v));
-        }
-    }
-    for v in &args.state {
-        let _ = write!(cmd, " --state {}", shell_word(v));
-    }
-    if args.untested {
-        cmd.push_str(" --untested");
-    }
-    if args.tested {
-        cmd.push_str(" --tested");
-    }
-    if args.limit != DEFAULT_LIMIT {
-        let _ = write!(cmd, " --limit {}", args.limit);
-    }
-    cmd
+/// `teapot leads list` as the audit log records `args`.
+fn list_line(args: &LeadsListArgs) -> CommandLine {
+    teapot_api::registry::call_command::<LeadsList>(args)
+        .unwrap_or_else(|| CommandLine::fixed("teapot leads list --help"))
 }
 
 /// bn-3li3: how long `--wait` waits. `--wait-timeout` without `--wait`, or
@@ -497,9 +472,9 @@ pub fn list_reply(
     match first {
         Some(_) if wait_next => {}
         Some(top) => {
-            reply = match top.follow_up.as_deref() {
-                Some(line) if runnable(line) => reply.next(line.to_owned()),
-                _ => reply.next(format!("teapot leads show {}", top.id)),
+            reply = match top.follow_up.as_deref().and_then(CommandLine::stored) {
+                Some(line) if line.as_str().len() <= MAX_FOLLOW_UP => reply.next(line),
+                _ => reply.next(CommandLine::with_ids("teapot leads show {}", &[&top.id])),
             };
         }
         None => {
@@ -658,7 +633,7 @@ pub fn show_reply(
             class: point_text(Some(p), "class"),
         }),
         detail: mask.json(&lead.detail),
-        follow_up: lead.follow_up.clone(),
+        follow_up: lead.follow_up.as_deref().and_then(CommandLine::stored),
         seen: lead.seen,
         first_seen: time_text(lead.first_at),
         last_seen: time_text(lead.last_at),
@@ -669,10 +644,15 @@ pub fn show_reply(
         text: String::new(),
     };
     detail.text = detail_page(&detail);
-    let next = match (&detail.follow_up, detail.flows.first()) {
-        (Some(line), _) if runnable(line) => line.clone(),
-        (_, Some(flow)) => format!("teapot flows show {flow}"),
-        _ => "teapot leads list".to_owned(),
+    let stored = detail
+        .follow_up
+        .as_deref()
+        .and_then(CommandLine::stored)
+        .filter(|l| l.as_str().len() <= MAX_FOLLOW_UP);
+    let next = match (stored, detail.flows.first()) {
+        (Some(line), _) => line,
+        (_, Some(flow)) => CommandLine::with_ids("teapot flows show {}", &[flow]),
+        _ => CommandLine::fixed("teapot leads list"),
     };
     let mut reply = Reply::new(detail).next(next);
     if args.values {
@@ -835,7 +815,7 @@ async fn promote_reply(
             result: "promoted".to_owned(),
         }
     };
-    let next = format!("teapot findings show {}", out.finding);
+    let next = CommandLine::with_ids("teapot findings show {}", &[&out.finding]);
     let mut reply = Reply::new(out);
     if !reply.value.changed {
         reply = reply.advise(Advice::new(

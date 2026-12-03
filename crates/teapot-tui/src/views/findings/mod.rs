@@ -842,19 +842,21 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
             Cmd::None
         }
         (DoneKind::Dismiss(id), Ok(envelope)) => {
-            let line = serde_json::from_value::<FindingDismissed>(envelope.value).map_or_else(
-                |_| format!("findings dismiss {id}: done"),
-                |d| format!("finding #{}: {}", d.id, d.result),
-            );
+            let line = teapot_api::registry::from_wire::<FindingDismissed>(envelope.value)
+                .map_or_else(
+                    |_| format!("findings dismiss {id}: done"),
+                    |d| format!("finding #{}: {}", d.id, d.result),
+                );
             app.show_result(Role::Success, &line);
             app.findings.detail = None;
             read_all(app)
         }
         (DoneKind::Fix(id) | DoneKind::Reopen(id), Ok(envelope)) => {
-            let line = serde_json::from_value::<FindingStateChanged>(envelope.value).map_or_else(
-                |_| format!("{} {id}: done", command.replace('.', " ")),
-                |d| format!("finding #{}: {}", d.id, d.result),
-            );
+            let line = teapot_api::registry::from_wire::<FindingStateChanged>(envelope.value)
+                .map_or_else(
+                    |_| format!("{} {id}: done", command.replace('.', " ")),
+                    |d| format!("finding #{}: {}", d.id, d.result),
+                );
             app.show_result(Role::Success, &line);
             app.findings.detail = None;
             // The header's count follows at once, not at the next poll.

@@ -15,6 +15,7 @@
 //! Each is checked at 80x24 and 160x48.
 
 use std::borrow::Cow;
+use teapot_api::registry::CommandLine;
 
 use serde_json::{Value, json};
 use teapot_api::commands::crawl::{CrawlCut, CrawlReport, CrawlSettings};
@@ -82,7 +83,7 @@ fn needs_yes(detail: &str, fix: &str) -> CommandError {
         format!("teapot macros verify is destructive; confirm it with --yes: {detail}"),
     )
     .with_advice(Advice::new(AdviceLevel::Info, WILL_DO, detail))
-    .with_fix(fix)
+    .with_fix(CommandLine::stored(fix).expect("a line"))
 }
 
 #[test]
@@ -249,7 +250,7 @@ fn crawl_report() -> CrawlReport {
         auth: None,
         started: Some("2026-11-21T10:00:00Z".to_owned()),
         ended: None,
-        sitemap: "teapot sitemap show 127.0.0.1".to_owned(),
+        sitemap: Some(CommandLine::fixed("teapot sitemap show 127.0.0.1")),
         retries: None,
         browser: None,
         mode_guess: None,

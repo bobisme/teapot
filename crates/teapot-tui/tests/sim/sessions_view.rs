@@ -25,6 +25,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use serde_json::{Value, json};
 use teapot_api::registry::{
@@ -149,6 +150,7 @@ impl Engine {
         env
     }
 
+    #[allow(clippy::too_many_lines)]
     fn answer(&mut self, call: &Call) -> Result<Envelope, CommandError> {
         if let Some(error) = self.refuse.get(&call.command) {
             return Err(error.clone());
@@ -223,7 +225,10 @@ impl Engine {
                         format!("macros run asks for a confirmation: {words}"),
                     )
                     .with_advice(Advice::new(AdviceLevel::Info, WILL_DO, words))
-                    .with_fix(format!("teapot macros run {name} --yes")));
+                    .with_fix(CommandLine::with_classed(
+                        "teapot macros run {} --yes",
+                        &[(ArgClass::Filter, &name)],
+                    )));
                 }
                 let steps: Vec<Value> = [1_u64, 2, 3]
                     .iter()
@@ -1317,8 +1322,9 @@ fn hostile_names_in_the_macro_dialog_and_its_confirm_are_escaped() {
 
 // ---- refusals ----------------------------------------------------------------------
 
-fn refusal(reason: &'static str, fix: &str) -> CommandError {
-    CommandError::refused(reason, format!("refused because {reason}")).with_fix(fix)
+fn refusal(reason: &'static str, fix: &'static str) -> CommandError {
+    CommandError::refused(reason, format!("refused because {reason}"))
+        .with_fix(CommandLine::fixed(fix))
 }
 
 #[test]

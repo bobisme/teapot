@@ -234,7 +234,9 @@ pub(crate) fn on_done(app: &mut App, done: &CommandDone) -> bool {
             }
             match &done.result {
                 Ok(envelope) => {
-                    match serde_json::from_value::<Vec<WsMessageRow>>(envelope.value.clone()) {
+                    match teapot_api::registry::from_wire::<Vec<WsMessageRow>>(
+                        envelope.value.clone(),
+                    ) {
                         Ok(rows) => {
                             history.next = envelope
                                 .advice
@@ -255,7 +257,8 @@ pub(crate) fn on_done(app: &mut App, done: &CommandDone) -> bool {
         QUEUE => {
             history.paused = false;
             if let Ok(reply) = &done.result
-                && let Ok(rows) = serde_json::from_value::<Vec<PausedWsRow>>(reply.value.clone())
+                && let Ok(rows) =
+                    teapot_api::registry::from_wire::<Vec<PausedWsRow>>(reply.value.clone())
             {
                 let selected = history.queue.get(history.cursor).map(|r| r.id);
                 let old_len = history.queue.len();

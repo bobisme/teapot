@@ -373,7 +373,7 @@ fn loopback_trial_covers_fingerprint_clearance_and_rechallenge_cases() {
             impersonate["advice"][0]["command"]
                 .as_str()
                 .expect("browser command")
-                .starts_with("teapot browser '")
+                .starts_with("teapot browser http")
         );
     }
     assert_eq!(testbed.recorder().request_count(), 6);

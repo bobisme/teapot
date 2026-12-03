@@ -1,7 +1,7 @@
 //! Shared CLI and TUI handlers for WebSocket message commands (bn-2je8).
 
-use std::fmt::Write as _;
 use std::io::Read as _;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use base64::Engine as _;
@@ -64,9 +64,12 @@ fn list(
             "bad-limit",
             format!("--limit must be 1 to {MAX_LIST_LIMIT}"),
         )
-        .with_fix(format!(
-            "teapot flows ws list {} --limit {DEFAULT_LIST_LIMIT}",
-            args.flow
+        .with_fix(CommandLine::with_classed(
+            "teapot flows ws list {} --limit {}",
+            &[
+                (ArgClass::Filter, &args.flow),
+                (ArgClass::Filter, &DEFAULT_LIST_LIMIT),
+            ],
         )));
     }
     let (reader, id) = resolve(ctx, &args.flow, "ws list")?;
@@ -89,21 +92,21 @@ fn list(
     }
     let mut reply = Reply::new(rows);
     if let Some(after) = page.next {
-        let mut command = format!("teapot flows ws list {id}");
-        if args.limit != DEFAULT_LIST_LIMIT {
-            let _ = write!(command, " --limit {}", args.limit);
-        }
-        let _ = write!(command, " --after {after}");
-        if args.preview {
-            command.push_str(" --preview");
-        }
+        let command = teapot_api::registry::call_command::<FlowsWsList>(&FlowsWsListArgs {
+            after: Some(after),
+            ..args.clone()
+        })
+        .unwrap_or_else(|| CommandLine::fixed("teapot flows ws list --help"));
         reply = reply.advise(
             Advice::new(AdviceLevel::Info, "next-page", format!("after {after}"))
                 .with_command(command),
         );
     }
     if let Some(first) = page.messages.first() {
-        reply = reply.next(format!("teapot flows ws show {id} {}", first.seq));
+        reply = reply.next(CommandLine::with_classed(
+            "teapot flows ws show {} {}",
+            &[(ArgClass::Filter, &id), (ArgClass::Filter, &first.seq)],
+        ));
     }
     Ok(reply)
 }
@@ -152,7 +155,7 @@ fn show(
                 "no-such-message",
                 format!("flow {id} has no WebSocket message {}", args.seq),
             )
-            .with_fix(format!("teapot flows ws list {id}"))
+            .with_fix(CommandLine::with_ids("teapot flows ws list {}", &[&id]))
         })?;
     let payload = reader
         .read_websocket_payload(id, args.seq, false, MAX_PAYLOAD_BYTES)
@@ -417,9 +420,12 @@ impl Handler<EngineCtx> for FlowsWsSend {
             bytes: receipt.payload_bytes,
             status: "sent".to_owned(),
         })
-        .next(format!(
+        .next(CommandLine::with_classed(
             "teapot flows ws show {} {}",
-            receipt.flow, receipt.seq
+            &[
+                (ArgClass::Filter, &receipt.flow),
+                (ArgClass::Filter, &receipt.seq),
+            ],
         )))
     }
 }

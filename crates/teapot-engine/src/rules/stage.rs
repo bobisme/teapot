@@ -369,7 +369,10 @@ fn refuse_edit(rule: &str, refusal: &Refusal) -> LocalReply {
         &Problem {
             code: refusal.code(),
             message: &message,
-            fix: refusal.fix.as_deref(),
+            fix: refusal
+                .fix
+                .as_ref()
+                .map(teapot_api::registry::CommandLine::as_str),
         },
     )
 }

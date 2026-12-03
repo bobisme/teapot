@@ -36,14 +36,14 @@ fn the_rerun_line_quotes_every_value_and_adds_what_is_asked() {
     a.max_requests = Some(50);
     a.session = Some("alice".to_owned());
     assert_eq!(
-        rerun(&a, "--methods all --yes"),
-        "teapot fuzz start 412 --at query:id --payloads range:1-10 --mode pitchfork \
-         --match 'status:200 res.body:\"admin\"' --max-requests 50 --session alice \
+        rerun(&a, &Rerun::MethodsAllYes).as_str(),
+        "teapot fuzz start 412 --at query:id --match 'status:200 res.body:\"admin\"' \
+         --max-requests 50 --mode pitchfork --payloads range:1-10 --session alice \
          --methods all --yes"
     );
     assert_eq!(
-        rerun(&args("@last"), ""),
-        "teapot fuzz start @last --at query:id --payloads range:1-10"
+        rerun(&args("@last"), &Rerun::NoBaseline).as_str(),
+        "teapot fuzz start @last --at query:id --baseline 0 --payloads range:1-10"
     );
 }
 

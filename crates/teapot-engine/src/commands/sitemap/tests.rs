@@ -197,7 +197,7 @@ fn a_chain_of_directories_is_one_row() {
         host_name: "https://a.test".to_owned(),
         nodes: &nodes,
         shown: &w.shown,
-        filter_words: "",
+        filter: &[],
         rows: Vec::new(),
     };
     let mut path = Vec::new();
@@ -259,5 +259,34 @@ fn the_filter_stops_at_its_time_bound_or_its_check_bound() {
     assert_eq!(
         (b.checks, b.stopped),
         (FILTER_CHECKS, Some(FilterStop::Checks))
+    );
+}
+
+/// The command a sitemap result offers repeats the filter as the
+/// audit log records it, also when a credential spans two words.
+#[test]
+fn the_sitemap_command_never_carries_a_filters_credentials() {
+    let args = SitemapShowArgs {
+        filter: [
+            "authorization:bearer",
+            "M1token-4d8b2f6a9c",
+            "url:http://bob:M2user-9b4e2c7a1d@h.test/?token=M3tok-7e3a9c1d5b",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        ..SitemapShowArgs::default()
+    };
+    let line = command(&args, Some(500), true);
+    assert!(line.is_redacted());
+    for m in [
+        "M1token-4d8b2f6a9c",
+        "M2user-9b4e2c7a1d",
+        "M3tok-7e3a9c1d5b",
+    ] {
+        assert!(!line.as_str().contains(m), "{m} in {}", line.as_str());
+    }
+    assert_eq!(
+        command(&SitemapShowArgs::default(), None, false).as_str(),
+        "teapot sitemap show"
     );
 }

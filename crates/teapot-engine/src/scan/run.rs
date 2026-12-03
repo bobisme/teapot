@@ -1729,7 +1729,7 @@ pub fn end(
     }
     // bn-37b2: the stored result holds the selection as the audit log
     // records a URL.
-    report.selection.asked = teapot_api::registry::url_for_record(&report.selection.asked);
+    report.selection.asked = teapot_api::registry::filter_for_record(&report.selection.asked);
     let stored = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
     let _ = match failed {
         Some(e) => job.fail(e.reason(), e.message(), stored),

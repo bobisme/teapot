@@ -1,3 +1,7 @@
+// base blob: 87087e9f44eaf228b2e515940272c9b4aaff5502
+// side epoch blob: 4c97fde74bf171a812406a2d1b10d9336d979528
+// side bn-3o32 blob: 4b43c6c4c0f41f2277d249f77ac1205cca8b89d7
+
 //! Handlers of `sessions create|list|show|set|use|remove`.
 //!
 //! Owner: bn-4rt6 (M4, notes/m4-layout.md). Types:
@@ -53,6 +57,7 @@
 
 use std::collections::BTreeMap;
 use std::future::{Future, ready};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::sessions::{
     CookieInfo, CookieValue, DefaultChange, NamedValue, SessionInfo, SessionRemoved,
@@ -346,7 +351,10 @@ pub(super) fn store_error(error: &SessionStoreError) -> CommandError {
     match error {
         SessionStoreError::Exists(name) => {
             CommandError::usage("session-exists", format!("session {name} exists already"))
-                .with_fix(format!("teapot sessions show {name}"))
+                .with_fix(CommandLine::with_classed(
+                    "teapot sessions show {}",
+                    &[(ArgClass::Filter, &name)],
+                ))
         }
         SessionStoreError::NotFound(name) => no_such_session(name),
         SessionStoreError::TooManySessions | SessionStoreError::TooManySecrets => {
@@ -378,7 +386,7 @@ pub(super) fn origins_changed(name: &SessionName) -> CommandError {
 /// The refusal of the origin rule (exit 1): `what` values with no origin to
 /// send them to. The fix is the one flag to add; the caller says to which
 /// command.
-fn no_origin_for_values(name: &str, what: &str, fix: String) -> CommandError {
+fn no_origin_for_values(name: &str, what: &str, fix: CommandLine) -> CommandError {
     CommandError::usage(
         "session-no-origin",
         format!(
@@ -648,7 +656,7 @@ async fn create(
             name.as_str(),
             holds,
             // bn-slr6: no made-up origin in a fix (the message has the example).
-            "teapot sessions create --help".to_owned(),
+            CommandLine::fixed("teapot sessions create --help"),
         ));
     }
 
@@ -695,8 +703,11 @@ async fn create(
         })
         .await?;
     }
-    Ok(Reply::new(written(&session, &secret_names, !args.dry_run))
-        .next(format!("teapot sessions show {name}")))
+    Ok(
+        Reply::new(written(&session, &secret_names, !args.dry_run)).next(
+            CommandLine::with_classed("teapot sessions show {}", &[(ArgClass::Filter, &name)]),
+        ),
+    )
 }
 
 // ---- list and show ----------------------------------------------------------------
@@ -753,8 +764,10 @@ fn list(ctx: &impl SessionHost) -> Result<Reply<Vec<SessionRow>>, CommandError> 
         .collect::<Result<Vec<_>, CommandError>>()?;
     // A runnable next step: the first session, or how to make one.
     let next = rows.first().map_or_else(
-        || "teapot sessions create --help".to_owned(),
-        |row| format!("teapot sessions show {}", row.name),
+        || CommandLine::fixed("teapot sessions create --help"),
+        |row| {
+            CommandLine::with_classed("teapot sessions show {}", &[(ArgClass::Filter, &row.name)])
+        },
     );
     let advice = logged_out_advice(&rows);
     let mut reply = Reply::new(rows);
@@ -793,7 +806,10 @@ fn logged_out_notice(
         let ids: Vec<String> = evidence.iter().map(ToString::to_string).collect();
         format!(" (flow {})", ids.join(", "))
     };
-    let capture = format!("teapot sessions capture {name} --wait --replace");
+    let capture = CommandLine::with_classed(
+        "teapot sessions capture {} --wait --replace",
+        &[(ArgClass::Filter, &name)],
+    );
     teapot_api::registry::Advice::new(
         teapot_api::registry::AdviceLevel::Warn,
         "session-logged-out",
@@ -848,7 +864,10 @@ fn logged_out_advice(rows: &[SessionRow]) -> Vec<teapot_api::registry::Advice> {
         .map(|r| r.name.as_str())
         .collect();
     if let Some(first) = unwatched.first() {
-        let check = format!("teapot sessions check {first} --save");
+        let check = CommandLine::with_classed(
+            "teapot sessions check {} --save",
+            &[(ArgClass::Filter, first)],
+        );
         out.push(
             Advice::new(
                 AdviceLevel::Info,
@@ -878,10 +897,10 @@ fn paused_advice<T>(reply: Reply<T>, name: &SessionName) -> Reply<T> {
                     "session {name} is paused: its sends are refused; resume it once the reason is dealt with, or log in again"
                 ),
             )
-            .with_command(format!("teapot sessions resume {name}")),
+            .with_command(CommandLine::with_classed("teapot sessions resume {}", &[(ArgClass::Filter, &name)])),
         )
-        .next(format!("teapot sessions resume {name}"))
-        .next(format!("teapot sessions capture {name} --wait --replace"))
+        .next(CommandLine::with_classed("teapot sessions resume {}", &[(ArgClass::Filter, &name)]))
+        .next(CommandLine::with_classed("teapot sessions capture {} --wait --replace", &[(ArgClass::Filter, &name)]))
 }
 
 fn clearance_hosts(ctx: &impl SessionHost, conn: &Connection) -> Result<Vec<String>, CommandError> {
@@ -1018,7 +1037,10 @@ fn change_origins(
                 "no-such-origin",
                 format!("session {name} has no origin {gone}"),
             )
-            .with_fix(format!("teapot sessions show {name}")));
+            .with_fix(CommandLine::with_classed(
+                "teapot sessions show {}",
+                &[(ArgClass::Filter, &name)],
+            )));
         }
     }
     session.set_origins(origins).map_err(|e| session_error(&e))
@@ -1059,6 +1081,8 @@ fn identity_list(text: &str) -> Result<Vec<String>, CommandError> {
     Ok(values)
 }
 
+// bn-3o32: the command lines are typed `CommandLine`s, which takes lines.
+#[allow(clippy::too_many_lines)]
 async fn set(
     ctx: &impl SessionHost,
     args: &SessionsSetArgs,
@@ -1087,7 +1111,7 @@ async fn set(
             } else {
                 "headers"
             },
-            "teapot sessions set --help".to_owned(),
+            CommandLine::fixed("teapot sessions set --help"),
         ));
     }
     if let Some(login) = &args.login {
@@ -1160,8 +1184,11 @@ async fn set(
         })
         .await?;
     }
-    Ok(Reply::new(written(&session, &secret_names, !args.dry_run))
-        .next(format!("teapot sessions show {name}")))
+    Ok(
+        Reply::new(written(&session, &secret_names, !args.dry_run)).next(
+            CommandLine::with_classed("teapot sessions show {}", &[(ArgClass::Filter, &name)]),
+        ),
+    )
 }
 
 // ---- use ------------------------------------------------------------------------------
@@ -1261,7 +1288,10 @@ async fn remove(
         default_cleared,
     };
     if args.dry_run {
-        return Ok(Reply::new(result).next(format!("teapot sessions remove {name} --yes")));
+        return Ok(Reply::new(result).next(CommandLine::with_classed(
+            "teapot sessions remove {} --yes",
+            &[(ArgClass::Filter, &name)],
+        )));
     }
     let changed = name.clone();
     let (declaration, default_cleared) = ctx
@@ -1334,9 +1364,15 @@ async fn resume(
         text,
     ));
     reply = if was_paused && args.dry_run {
-        reply.next(format!("teapot sessions resume {name}"))
+        reply.next(CommandLine::with_classed(
+            "teapot sessions resume {}",
+            &[(ArgClass::Filter, &name)],
+        ))
     } else {
-        reply.next(format!("teapot sessions check {name}"))
+        reply.next(CommandLine::with_classed(
+            "teapot sessions check {}",
+            &[(ArgClass::Filter, &name)],
+        ))
     };
     Ok(reply)
 }

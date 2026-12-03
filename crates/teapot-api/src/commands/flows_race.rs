@@ -315,7 +315,7 @@ impl Command for FlowsRace {
                 .redact(Redaction::Kept).value_name("FLOW"),
         ArgHint::flag("macro").value_name("NAME"),
         ArgHint::flag("step").value_name("N"),
-        ArgHint::flag("success").value_name("FILTER"),
+        ArgHint::flag("success").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::flag("http2"),
         ArgHint::flag("session").value_name("NAME|anon|none"),
     ])

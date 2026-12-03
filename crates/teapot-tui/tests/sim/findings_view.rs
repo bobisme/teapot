@@ -26,6 +26,7 @@ use std::io::{Read as _, Write as _};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use teapot_api::registry::CommandLine;
 
 use serde_json::{Value, json};
 use teapot_api::commands::findings_repro::{FindingReproduced, ReproVerified};
@@ -199,7 +200,10 @@ impl Engine {
                 "finding-dismissed",
                 format!("finding #{id} is dismissed, not open"),
             )
-            .with_fix(format!("teapot findings reopen {id} --reason TEXT")));
+            .with_fix(CommandLine::with_ids(
+                "teapot findings reopen {} --reason TEXT",
+                &[&id],
+            )));
         }
         let changed = previous != to;
         row["state"] = json!(to);
@@ -226,7 +230,10 @@ impl Engine {
                 format!("findings repro --verify asks for a confirmation: {words}"),
             )
             .with_advice(Advice::new(AdviceLevel::Info, WILL_DO, words))
-            .with_fix(format!("teapot findings repro {id} --verify --yes")));
+            .with_fix(CommandLine::with_ids(
+                "teapot findings repro {} --verify --yes",
+                &[&id],
+            )));
         }
         // The real result type (bn-29js): the view reads `verify.verdict`,
         // and a change of the type's shape fails here, not on a screen.

@@ -274,13 +274,13 @@ pub struct ScanPlanned {
     /// Extraction notes (`body-too-large`, ...) by note, counted in
     /// endpoints.
     pub notes: Vec<ReasonCount>,
-    /// bn-36jp: how long the plan takes at the rate in force; absent from
+    /// How long the plan takes at the rate in force; absent from
     /// a report stored before it was counted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall: Option<ScanWall>,
 }
 
-/// bn-36jp: the plan's wall time at the rate in force.
+/// The plan's wall time at the rate in force.
 ///
 /// The requests to the busiest host (hosts are paced side by side) divided
 /// by the requests a second one host is sent. Timing delays and slow
@@ -373,17 +373,39 @@ pub struct ScanProbe {
     pub skipped_silent: u64,
     /// Requests the stage wrote, baselines included.
     pub requests: u64,
-    /// bn-36jp: the same scan in the thorough profile, which sends the
+    /// The same scan in the thorough profile, which sends the
     /// checks that need a reaction to silent points too; absent when no
     /// planned check waits for one. Built from the arguments as they are
     /// recorded (a URL target without user information, secret values
     /// masked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    /// bn-36jp: the recorded form of the arguments changed `command`: it is
+    pub command: Option<crate::registry::CommandLine>,
+    /// The recorded form of the arguments changed `command`: it is
     /// not the call as typed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command_redacted: bool,
+}
+
+impl ScanReport {
+    /// A report read from a job row (bn-3o32): a command slot the current
+    /// rules class as changed (or could not class: a row an older teapot
+    /// wrote with a plain string) is dropped and flagged, so nothing offers
+    /// it as a command.
+    pub fn settle(&mut self) {
+        settle_slot(&mut self.probe.command, &mut self.probe.command_redacted);
+        settle_slot(
+            &mut self.methods.command,
+            &mut self.methods.command_redacted,
+        );
+    }
+}
+
+fn settle_slot(slot: &mut Option<crate::registry::CommandLine>, flag: &mut bool) {
+    if let Some(line) = slot.take() {
+        let (kept, redacted) = line.runnable();
+        *slot = kept;
+        *flag |= redacted;
+    }
 }
 
 /// The findings this scan reported.
@@ -451,10 +473,10 @@ pub struct MethodSkips {
     #[serde(default)]
     pub endpoints: u64,
     /// The same scan with `--methods all --yes`; null when none were
-    /// skipped. bn-36jp: built from the arguments as they are recorded (a
+    /// skipped. Built from the arguments as they are recorded (a
     /// URL target without user information, secret values masked).
-    pub command: Option<String>,
-    /// bn-36jp: the recorded form of the arguments changed `command` (user
+    pub command: Option<crate::registry::CommandLine>,
+    /// The recorded form of the arguments changed `command` (user
     /// information removed or a value masked): it is not the call as typed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command_redacted: bool,
@@ -831,7 +853,7 @@ impl Command for ScanStart {
         ArgHint::flag("ref").value_name("REF"),
         ArgHint::flag("run").value_name("RUN"),
         ArgHint::positional("target").flow()
-                .redact(Redaction::Url).value_name("FILTER|URL|FLOW"),
+                .redact(Redaction::Filter).value_name("FILTER|URL|FLOW"),
         ArgHint::flag("checks").value_name("IDS"),
         ArgHint::flag("profile").value_name("quick|standard|thorough"),
         ArgHint::flag("points").value_name("CLASSES"),

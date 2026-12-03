@@ -62,7 +62,7 @@ pub struct DoctorCheck {
     pub detail: String,
     /// The command or step that fixes it; absent when the status is `ok`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fix: Option<String>,
+    pub fix: Option<crate::registry::CommandLine>,
     /// `doctor --target`'s bounded traffic report. Absent from installation
     /// checks and from `doctor` without a target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,7 +80,7 @@ pub struct DoctorTargetAdvice {
     pub message: String,
     /// The exact next command, when teapot has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
+    pub command: Option<crate::registry::CommandLine>,
 }
 
 /// What one explicitly selected upstream backend observed.

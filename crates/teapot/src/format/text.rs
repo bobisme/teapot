@@ -150,7 +150,7 @@ pub fn advice_item(value: &Value, style: &Style) -> Option<String> {
     if value.get("item").and_then(Value::as_str) != Some("advice") {
         return None;
     }
-    let advice: Advice = serde_json::from_value(value.clone()).ok()?;
+    let advice: Advice = teapot_api::registry::from_wire(value.clone()).ok()?;
     let mut out = String::new();
     advice_line(&mut out, &advice, style);
     Some(out)

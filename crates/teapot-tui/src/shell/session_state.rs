@@ -113,7 +113,7 @@ fn briefs_of(value: &Value) -> Option<Vec<Brief>> {
         Value::Object(map) => map.get("sessions").cloned().unwrap_or(Value::Null),
         other => other.clone(),
     };
-    let rows: Vec<SessionRow> = serde_json::from_value(value).ok()?;
+    let rows: Vec<SessionRow> = teapot_api::registry::from_wire(value).ok()?;
     Some(
         rows.into_iter()
             .take(MAX_SESSIONS)

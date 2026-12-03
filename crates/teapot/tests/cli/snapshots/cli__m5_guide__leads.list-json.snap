@@ -53,7 +53,7 @@ expression: body
       },
       {
         "finding": null,
-        "follow_up": "teapot flows replay <flow-1> --set query:next=https://example.invalid/",
+        "follow_up": null,
         "host": "127.0.0.1",
         "id": 4,
         "last_seen": "<time>",

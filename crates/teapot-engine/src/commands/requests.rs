@@ -19,6 +19,7 @@ use std::future::Future;
 use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use teapot_api::commands::flows::RequestRepresentation;
@@ -359,7 +360,7 @@ fn scope_verdict(ctx: &EngineCtx, built: &Built) -> Option<WouldRefuse> {
             WouldRefuse {
                 reason: error.reason().to_owned(),
                 message: error.message().to_owned(),
-                fix: error.fix().map(str::to_owned),
+                fix: error.fix_line(),
             }
         })
 }
@@ -390,7 +391,10 @@ fn outcome_exit(replayed: &Replayed) -> Result<(), CommandError> {
                 ),
             );
             if let Some(last) = ids.last() {
-                error = error.with_advice(Advice::next(format!("teapot flows show {last}")));
+                error = error.with_advice(Advice::next(CommandLine::with_classed(
+                    "teapot flows show {}",
+                    &[(ArgClass::Filter, &last)],
+                )));
             }
             return Err(error);
         }
@@ -418,7 +422,10 @@ fn outcome_exit(replayed: &Replayed) -> Result<(), CommandError> {
         if !matches!(hop.outcome, Outcome::Stopped { .. }) {
             error = error.with_advice(super::flows::outcome_unknown_advice(id.0));
         }
-        error = error.with_advice(Advice::next(format!("teapot flows show {}", id.0)));
+        error = error.with_advice(Advice::next(CommandLine::with_ids(
+            "teapot flows show {}",
+            &[&id.0],
+        )));
     }
     Err(error)
 }
@@ -487,7 +494,7 @@ fn reply(
         );
     }
     if let Some(flow) = first {
-        out = out.next(format!("teapot flows show {flow}"));
+        out = out.next(CommandLine::with_ids("teapot flows show {}", &[&flow]));
     }
     out
 }

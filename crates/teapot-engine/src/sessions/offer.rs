@@ -43,6 +43,7 @@
 //! Owner: bn-oy72.
 
 use std::collections::{BTreeMap, BTreeSet};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::registry::{Advice, AdviceLevel};
 use teapot_core::flow::{Flow, FlowId, Origin};
@@ -89,8 +90,14 @@ pub struct Offer {
 impl Offer {
     /// The command that saves it.
     #[must_use]
-    pub fn command(&self) -> String {
-        format!("teapot sessions capture {} --from {}", self.name, self.flow)
+    pub fn command(&self) -> CommandLine {
+        CommandLine::with_classed(
+            "teapot sessions capture {} --from {}",
+            &[
+                (ArgClass::Filter, &self.name),
+                (ArgClass::Filter, &self.flow),
+            ],
+        )
     }
 
     /// The advice line.

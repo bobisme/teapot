@@ -228,7 +228,7 @@ pub struct WouldRefuse {
     /// The refusal in words.
     pub message: String,
     /// The command that fixes it (`teapot scope add HOST`).
-    pub fix: Option<String>,
+    pub fix: Option<crate::registry::CommandLine>,
 }
 
 /// What `--dry-run` found: the request and the scope verdict; nothing sent,

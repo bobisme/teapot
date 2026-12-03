@@ -48,18 +48,20 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
 pub use audit::{AuditError, AuditLog, AuditRecord, AuditSink, MemorySink, PassInForce};
+pub use command::Redaction as ArgClass;
 pub use command::{
     ArgHint, CollectItems, Command, CommandSpec, Confirmation, Destructive, Digested, Effect,
     Example, Handler, ItemSink, Items, NoArgs, NoItems, PathForm, Preview, Redaction, Secret,
     SelectorKind, StreamClosed, StreamHandler, Streaming, ValueHint,
 };
 pub use envelope::{
-    Advice, AdviceLevel, Envelope, EnvelopeError, GateFailed, Reply, default_command,
+    Advice, AdviceLevel, CommandLine, Envelope, EnvelopeError, GateFailed, Reply, default_command,
+    from_wire, reading_wire,
 };
 pub use error::{CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryError, reason};
 pub use middleware::{Invocation, Middleware, Outcome, Prepare, Prepared, Replacement};
 pub use paths::resolve_paths;
-pub use redaction::{class_by_name, reference, url_for_record};
+pub use redaction::{Recorded, class_by_name, filter_for_record, reference, url_for_record};
 pub use schema::{ArgKind, ArgSpec, CommandInfo, CommandSchema, ValueType, error_schema};
 
 /// Which front end a request came from.
@@ -431,7 +433,7 @@ impl<C: Sync + 'static> Registry<C> {
                 .map_or_else(Vec::new, |(name, _)| vec![name.to_owned()]);
             CommandError::usage(reason::INVALID_ARGUMENTS, message)
                 .with_missing(missing)
-                .with_fix(help.clone())
+                .with_fix(crate::registry::CommandLine::from_call_clean(help.clone()))
         })?;
         // bn-29js: a context may lower the level, never raise it.
         let destructive = (entry.level)(ctx, &parsed, declared).min(declared);
@@ -486,7 +488,10 @@ impl<C: Sync + 'static> Registry<C> {
                     reason::UNKNOWN_COMMAND,
                     format!("no command named {name}; did you mean {near}?"),
                 )
-                .with_fix(format!("teapot {} --help", near.replace('.', " ")))
+                .with_fix(crate::registry::CommandLine::from_call_clean(format!(
+                    "teapot {} --help",
+                    near.replace('.', " ")
+                )))
             },
         )
     }
@@ -544,7 +549,7 @@ fn check_values(info: &CommandInfo, args: Value) -> Result<Value, CommandError> 
                     reason::INVALID_ARGUMENTS,
                     format!("{} needs --{}", info.name(), arg.long),
                 )
-                .with_fix(help));
+                .with_fix(crate::registry::CommandLine::from_call_clean(help)));
             }
             continue;
         };
@@ -573,7 +578,7 @@ fn check_values(info: &CommandInfo, args: Value) -> Result<Value, CommandError> 
                     }
                 ),
             )
-            .with_fix(help));
+            .with_fix(crate::registry::CommandLine::from_call_clean(help)));
         }
     }
     Ok(Value::Object(map))
@@ -591,7 +596,7 @@ fn check_args(info: &CommandInfo, args: &Value) -> Result<Value, CommandError> {
                 reason::INVALID_ARGUMENTS,
                 "arguments must be a JSON object",
             )
-            .with_fix(help));
+            .with_fix(crate::registry::CommandLine::from_call_clean(help)));
         }
     };
     if let Some(unknown) = map.keys().find(|k| info.arg(k).is_none()) {
@@ -612,7 +617,7 @@ fn check_args(info: &CommandInfo, args: &Value) -> Result<Value, CommandError> {
                 info.name()
             ),
         )
-        .with_fix(help));
+        .with_fix(crate::registry::CommandLine::from_call_clean(help)));
     }
     Ok(args.clone())
 }
@@ -622,23 +627,36 @@ fn check_args(info: &CommandInfo, args: &Value) -> Result<Value, CommandError> {
 /// command has a look (`Preview`, as `scripts trust` has), the look first:
 /// the same line with `--dry-run`, which an agent may run and show a person
 /// before the person confirms.
-fn person_command(info: &CommandInfo, args: &Value) -> String {
-    command_line(info, args, true)
+fn person_command(info: &CommandInfo, args: &Value) -> (String, bool) {
+    recorded_line(info, args, true)
 }
 
-/// The command line of a call of `K` with `args`, as the CLI takes it, in
-/// its recorded form ([`call_line_redacted`]).
+/// What a printed command says after a redacted line.
 ///
-/// bn-2u5h: secret arguments are left out and defaults not written; for a
-/// line a command prints that repeats the call with one thing changed
-/// (`crawl start`'s mode-guess overrides). `None` only if the declaration
-/// or the arguments do not describe (never for a registered command).
+/// A line is redacted when its arguments lost something to the record (user information of a URL, a masked value, a
+/// header or body left out): the line is not the call as typed. One text
+/// for every derived command (bn-36jp's scan and crawl, the confirmation
+/// errors, advice).
+pub const REDACTED_COMMAND_NOTE: &str = " (credentials and secret values are redacted in \
+     that command; give the arguments as you gave them)";
+
+/// [`REDACTED_COMMAND_NOTE`] when `redacted`, else nothing.
 #[must_use]
-pub fn call_line<K: Command>(args: &K::Args) -> Option<String> {
-    call_line_redacted::<K>(args).map(|(line, _)| line)
+pub const fn redacted_note(redacted: bool) -> &'static str {
+    if redacted { REDACTED_COMMAND_NOTE } else { "" }
 }
 
-/// [`call_line`], and whether recording changed it.
+/// The line for `args` in the form the audit log records them, and
+/// whether recording changed it ([`call_command`] for a value).
+pub(crate) fn recorded_line(info: &CommandInfo, args: &Value, preview: bool) -> (String, bool) {
+    let recorded = info.redact(args);
+    let line = command_line(info, &recorded, preview);
+    let redacted = line != command_line(info, args, preview);
+    (line, redacted)
+}
+
+/// The line of a call of `K` with `args`, as the CLI takes it, in its
+/// recorded form, that says whether recording changed it.
 ///
 /// bn-36jp: a derived command is printed, stored in job rows and results
 /// and repeated in advice, so it is built from the arguments as the audit
@@ -649,13 +667,11 @@ pub fn call_line<K: Command>(args: &K::Args) -> Option<String> {
 /// out. `true` when any argument lost something, so the caller can say the
 /// line is not the call as typed.
 #[must_use]
-pub fn call_line_redacted<K: Command>(args: &K::Args) -> Option<(String, bool)> {
+pub fn call_command<K: Command>(args: &K::Args) -> Option<CommandLine> {
     let info = CommandInfo::of::<K>().ok()?;
     let value = serde_json::to_value(args).ok()?;
-    let recorded = info.redact(&value);
-    let line = command_line(&info, &recorded, false);
-    let redacted = line != command_line(&info, &value, false);
-    Some((line, redacted))
+    let (line, redacted) = recorded_line(&info, &value, false);
+    Some(CommandLine::from_call(line, redacted))
 }
 
 /// The call's own words and arguments as the CLI takes them (secret
@@ -698,12 +714,22 @@ fn command_line(info: &CommandInfo, args: &Value, preview: bool) -> String {
         .filter(|a| a.position.is_some() && !a.secret)
         .collect();
     positional.sort_by_key(|a| a.position);
+    // A positional after one that is absent would be read as the absent one
+    // (`sitemap show status:5xx` is host `status:5xx`): it is given by its
+    // flag instead.
+    let mut gap = false;
     for arg in positional {
-        if let Some(value) = map.get(&arg.name) {
-            for word in words(value) {
-                line.push(' ');
-                line.push_str(&word);
+        let given = map.get(&arg.name).map(words).filter(|w| !w.is_empty());
+        let Some(given) = given else {
+            gap = true;
+            continue;
+        };
+        for word in given {
+            line.push(' ');
+            if gap {
+                let _ = write!(line, "--{} ", arg.name.replace('_', "-"));
             }
+            line.push_str(&word);
         }
     }
     if let Some(look) = spec.preview.as_ref().filter(|_| preview) {
@@ -742,22 +768,30 @@ fn confirm(info: &CommandInfo, level: Destructive, request: &Request) -> Result<
         return Ok(());
     }
     let words = info.spec().words();
+    // bn-3o32: the line is built from the arguments as the audit log records
+    // them. When recording changed it, it is not runnable: it is shown in the
+    // message with the note, and no fix is given.
     Err(match level {
-        Destructive::HumanOnly => CommandError::refused(
-            reason::HUMAN_CONFIRMATION_REQUIRED,
-            format!("teapot {words} needs a person to confirm it at a terminal"),
-        )
-        .with_fix(person_command(info, &request.args)),
-        Destructive::Confirm | Destructive::Reversible => CommandError::usage(
-            reason::CONFIRMATION_REQUIRED,
-            format!("teapot {words} is destructive; confirm it with --yes"),
-        )
-        // bn-slr6 (bn-7121): the whole call with --yes, so the fix runs as
-        // printed (it was the command's words alone).
-        .with_fix(format!(
-            "{} --yes",
-            command_line(info, &request.args, false)
-        )),
+        Destructive::HumanOnly => {
+            let (line, redacted) = person_command(info, &request.args);
+            let line = CommandLine::from_call(line, redacted);
+            CommandError::refused(
+                reason::HUMAN_CONFIRMATION_REQUIRED,
+                format!("teapot {words} needs a person to confirm it at a terminal"),
+            )
+            .with_fix(line)
+        }
+        Destructive::Confirm | Destructive::Reversible => {
+            // bn-slr6 (bn-7121): the whole call with --yes, so the fix runs as
+            // printed (it was the command's words alone).
+            let (line, redacted) = recorded_line(info, &request.args, false);
+            let line = CommandLine::from_call(format!("{line} --yes"), redacted);
+            CommandError::usage(
+                reason::CONFIRMATION_REQUIRED,
+                format!("teapot {words} is destructive; confirm it with --yes"),
+            )
+            .with_fix(line)
+        }
     })
 }
 
@@ -783,7 +817,7 @@ fn with_requirements(error: CommandError, needs: &[String]) -> CommandError {
 
 /// `error` with its fix replaced (everything else kept).
 fn rewrite_fix(error: CommandError, fix: String) -> CommandError {
-    error.with_fix(fix)
+    error.set_fix(fix)
 }
 
 /// bn-2vhz: a failed call's fix that reruns this same command, on a call
@@ -828,7 +862,7 @@ fn explain(error: CommandError, detail: Option<String>) -> CommandError {
     )
     .with_advice(Advice::new(AdviceLevel::Info, WILL_DO, detail));
     if let Some(fix) = fix {
-        out = out.with_fix(fix);
+        out = out.with_fix(crate::registry::CommandLine::from_call_clean(fix));
     }
     out
 }

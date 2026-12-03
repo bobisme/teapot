@@ -31,6 +31,7 @@ use std::future::{Future, ready};
 use std::net::IpAddr;
 use std::sync::mpsc;
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use crate::text::display_safe;
 use teapot_api::commands::hosts::{
@@ -197,9 +198,12 @@ fn add(ctx: &impl ProjectCtx, args: &HostsAddArgs) -> Result<Reply<PinChange>, C
                 texts(old).join(",")
             ),
         )
-        .with_fix(format!(
-            "teapot hosts add {name}={} --replace",
-            texts(&addrs).join(",")
+        .with_fix(CommandLine::with_classed(
+            "teapot hosts add {}={} --replace",
+            &[
+                (ArgClass::Filter, &name),
+                (ArgClass::Filter, &texts(&addrs).join(",")),
+            ],
         )));
     }
     let previous = set_pin(&mut config, &name, &addrs).map_err(|e| config_error(&e))?;
@@ -423,13 +427,18 @@ pub(crate) fn suggestions(
                     "pinned".clone_into(&mut s.status);
                 } else {
                     "suggested".clone_into(&mut s.status);
-                    s.command = Some(format!(
-                        "teapot hosts add {name}={}",
-                        texts(&listed).join(",")
-                    ));
+                    let pin = CommandLine::with_classed(
+                        "teapot hosts add {}",
+                        &[(
+                            ArgClass::Filter,
+                            &format!("{name}={}", texts(&listed).join(",")),
+                        )],
+                    );
                     if hosts.get(&name).is_some() {
                         s.detail = Some("pinned to other addresses now".to_owned());
-                        s.command = s.command.map(|c| format!("{c} --replace"));
+                        s.command = Some(pin.with_tail("--replace"));
+                    } else {
+                        s.command = Some(pin);
                     }
                 }
             }

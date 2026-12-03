@@ -88,6 +88,7 @@ use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
 use asupersync::sync::OwnedMutexGuard;
@@ -333,7 +334,10 @@ impl Login<ProductionResolver, TcpDialer> for EngineLogin {
                     "login-macro-unreadable",
                     format!("the login macro {name} cannot be used: {e}"),
                 )
-                .with_fix(format!("teapot macros show {name}"))
+                .with_fix(CommandLine::with_classed(
+                    "teapot macros show {}",
+                    &[(ArgClass::Filter, &name)],
+                ))
             })
     }
 

@@ -34,6 +34,7 @@
 
 use std::fmt::Write as _;
 use std::future::{Future, ready};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::flows_annotate::{
     FlowsDelete, FlowsDeleteArgs, FlowsDeleted, FlowsNote, FlowsNoteArgs, FlowsNoted, FlowsTag,
@@ -55,9 +56,7 @@ use teapot_store::selector::Selector;
 use teapot_store::writer::WriterJobOutcome;
 
 use super::Offline;
-use super::flows::{
-    Written, filter_error, open_reader, query_error, selector_error, shell_word, written,
-};
+use super::flows::{Written, filter_error, open_reader, query_error, selector_error, written};
 use super::projects::{ProjectCtx, existing};
 use crate::engine::EngineCtx;
 
@@ -209,11 +208,6 @@ fn delete_error(error: &DeleteError) -> CommandError {
 
 // ---- Naming flows -------------------------------------------------------------
 
-/// `text` quoted for a POSIX shell (shared with `flows list`: one rule).
-fn words(text: &str) -> String {
-    shell_word(text)
-}
-
 /// Parses a filter: the error is the one `flows list` gives.
 fn parse_filter(source: &str, verb: &str) -> Result<Filter, CommandError> {
     Filter::parse(source).map_err(|error| filter_error(source, &error, verb))
@@ -242,7 +236,10 @@ fn resolve(
             "no-target",
             "name the flows: IDs, @last, @-n, or a filter",
         )
-        .with_fix(format!("teapot flows {verb} @last")));
+        .with_fix(CommandLine::with_classed(
+            "teapot flows {} @last",
+            &[(ArgClass::Filter, &verb)],
+        )));
     }
     let mut ids: Vec<FlowId> = Vec::new();
     if let Some(selectors) = selectors(target) {
@@ -391,13 +388,18 @@ async fn tag(
     }
     let next = if args.remove {
         match ids.as_slice() {
-            [only] => format!("teapot flows show {}", only.0),
-            _ => "teapot flows list".to_owned(),
+            [only] => CommandLine::with_ids("teapot flows show {}", &[&only.0]),
+            _ => CommandLine::fixed("teapot flows list"),
         }
     } else {
         args.tags.first().map_or_else(
-            || "teapot flows list".to_owned(),
-            |t| format!("teapot flows list {}", words(&format!("tag:{t}"))),
+            || CommandLine::fixed("teapot flows list"),
+            |t| {
+                CommandLine::with_classed(
+                    "teapot flows list {}",
+                    &[(ArgClass::Filter, &format!("tag:{t}"))],
+                )
+            },
         )
     };
     Ok(reply.next(next))
@@ -418,11 +420,20 @@ async fn note(
             ));
         }
         (None, false) => {
-            return Err(CommandError::usage(
+            // bn-3o32: the selector as the audit log records it.
+            let error = CommandError::usage(
                 "no-note",
                 "give the note text, or --clear to remove the note",
-            )
-            .with_fix(format!("teapot flows note {} 'text'", words(&args.flow))));
+            );
+            let line = teapot_api::registry::call_command::<FlowsNote>(&FlowsNoteArgs {
+                flow: args.flow.clone(),
+                text: None,
+                clear: false,
+            });
+            return Err(match line {
+                Some(line) => error.with_fix(line.with_tail("'text'")),
+                None => error,
+            });
         }
         (text, _) => text.clone(),
     };
@@ -448,7 +459,7 @@ async fn note(
         note: text,
         previous: report.previous,
     })
-    .next(format!("teapot flows show {id}")))
+    .next(CommandLine::with_ids("teapot flows show {}", &[&id])))
 }
 
 // ---- delete -------------------------------------------------------------------
@@ -475,6 +486,27 @@ fn delete_outcome(
             None => WriterJobOutcome::invalidated(result),
         },
         Err(_) => WriterJobOutcome::no_flow_change(result),
+    }
+}
+
+/// The dry run's advice, with the command that deletes. The command
+/// is built from the recorded form of the target (a filter may carry a URL
+/// or a credential term); when recording changed it, it is shown with the
+/// note, not as a command.
+fn dry_run_advice(count: usize, args: &FlowsDeleteArgs) -> Advice {
+    let dry = Advice::new(
+        AdviceLevel::Info,
+        "dry-run",
+        format!("{count} flow(s) would be deleted; nothing was"),
+    );
+    let line = teapot_api::registry::call_command::<FlowsDelete>(&FlowsDeleteArgs {
+        dry_run: false,
+        ..args.clone()
+    });
+    match line {
+        // A line recording changed is shown in the message, with the note.
+        Some(line) => dry.with_command(line.with_tail("--yes")),
+        None => dry,
     }
 }
 
@@ -513,14 +545,7 @@ async fn delete(
     };
     let mut reply_advice = advice;
     if args.dry_run {
-        reply_advice.push(
-            Advice::new(
-                AdviceLevel::Info,
-                "dry-run",
-                format!("{} flow(s) would be deleted; nothing was", ids.len()),
-            )
-            .with_command(format!("teapot flows delete {} --yes", words(&args.target))),
-        );
+        reply_advice.push(dry_run_advice(ids.len(), args));
         let mut reply = Reply::new(result);
         for a in reply_advice {
             reply = reply.advise(a);

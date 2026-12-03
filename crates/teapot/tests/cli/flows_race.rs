@@ -65,13 +65,13 @@ pub const SURFACE: Surface = Surface {
             "teapot flows race --macro {} --step {} --times 20 --dry-run",
             "teapot/tests/cli/flows_race.rs",
         ),
-        (
-            "teapot flows race {} --once --yes",
-            "teapot/tests/cli/flows_race.rs",
-        ),
         ("teapot findings show {}", "teapot/tests/cli/flows_race.rs"),
         ("teapot macros show {}", "teapot/tests/cli/flows_race.rs"),
     ],
+    not_printed: &[(
+        "teapot flows race",
+        "the start of the line `flows race` builds (the flow, then its flags, as the audit log records them); flows_race.rs runs the whole line",
+    )],
     ..Surface::EMPTY
 };
 

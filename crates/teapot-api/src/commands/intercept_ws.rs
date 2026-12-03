@@ -90,7 +90,7 @@ impl Command for WsRulesAdd {
     const SPEC: CommandSpec = CommandSpec::new("intercept.ws.rules.add", "Pause matching WebSocket messages", "added")
         .about("Adds a WebSocket intercept rule. Matching is performed on the upgrade flow, explicit wire direction and data opcode; an optional literal matches only valid UTF-8 text. Control frames never pause. Rules are saved atomically and a running engine uses the next message. Works offline.")
         .mutating().offline()
-        .args(&[ArgHint::positional("filter").value_name("FILTER"), ArgHint::flag("direction").value_name("DIRECTION"), ArgHint::flag("opcode").value_name("OPCODE"), ArgHint::flag("payload_contains").value_name("TEXT").redact(Redaction::Body), ArgHint::flag("name").value_name("NAME")])
+        .args(&[ArgHint::positional("filter").value_name("FILTER").redact(Redaction::Filter), ArgHint::flag("direction").value_name("DIRECTION"), ArgHint::flag("opcode").value_name("OPCODE"), ArgHint::flag("payload_contains").value_name("TEXT").redact(Redaction::Body), ArgHint::flag("name").value_name("NAME")])
         .columns(RULE_COLUMNS)
         .examples(&[Example::new("Pause client chat commands", "teapot intercept ws rules add 'host:chat.example.test' --direction client-to-server --opcode text --payload-contains command="), Example::new("Pause in-scope binary messages", "teapot intercept ws rules add - --opcode binary")])
         .workflow(&[Example::new("Add a rule", "teapot intercept ws rules add 'host:chat.example.test' --opcode text --json"), Example::new("Watch the queue", "teapot intercept ws queue list --json"), Example::new("Forward one", "teapot intercept ws forward 1 --json")]);

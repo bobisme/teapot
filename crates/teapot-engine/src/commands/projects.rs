@@ -30,6 +30,7 @@ use std::fs;
 use std::future::{Future, ready};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::projects::{
     ProjectBackup, ProjectEntry, ProjectInfo, ProjectInit, ProjectRemoved, ProjectsBackup,
@@ -137,7 +138,10 @@ fn path_arg(ctx: &impl ProjectCtx, arg: &str) -> Result<PathBuf, CommandError> {
             "absolute-path-needed",
             format!("`{arg}` is relative, and the engine runs in another directory"),
         )
-        .with_fix(format!("teapot {} <absolute path>", "projects backup")));
+        .with_fix(CommandLine::with_classed(
+            "teapot {} <absolute path>",
+            &[(ArgClass::Filter, &"projects backup")],
+        )));
     }
     Ok(cwd()?.join(path))
 }
@@ -209,7 +213,10 @@ fn no_project(dir: &ProjectDir) -> CommandError {
         "no-project",
         format!("there is no teapot project at {}", dir.root().display()),
     )
-    .with_fix(format!("teapot projects init {}", dir.root().display()))
+    .with_fix(CommandLine::with_classed(
+        "teapot projects init {}",
+        &[(ArgClass::Filter, &dir.root().display())],
+    ))
 }
 
 /// The project that must already exist.
@@ -293,7 +300,10 @@ fn init(
             ),
         ));
     }
-    Ok(reply.next(format!("teapot projects show --project {root}")))
+    Ok(reply.next(CommandLine::with_classed(
+        "teapot projects show --project {}",
+        &[(ArgClass::Filter, &root)],
+    )))
 }
 
 /// Where `init` creates the project: the argument, else `--project`, else
@@ -493,7 +503,10 @@ fn show(ctx: &impl ProjectCtx) -> Result<Reply<ProjectInfo>, CommandError> {
         blob_bytes: 0,
     };
     if !info.exists {
-        let init = format!("teapot projects init {}", dir.root().display());
+        let init = CommandLine::with_classed(
+            "teapot projects init {}",
+            &[(ArgClass::Filter, &dir.root().display())],
+        );
         return Ok(Reply::new(info).next(init));
     }
     let conn = open::open_read(&dir).map_err(|e| open_error(&e, &dir))?;
@@ -581,7 +594,10 @@ pub fn backup_project(
         None => backup::backup_offline(project, dest, &mut quiet),
     }
     .map_err(|e| backup_error(&e, project))?;
-    let next = format!("teapot projects verify --project {}", report.dest.display());
+    let next = CommandLine::with_classed(
+        "teapot projects verify --project {}",
+        &[(ArgClass::Filter, &report.dest.display())],
+    );
     Ok(Reply::new(ProjectBackup {
         dest: text(&report.dest),
         db_bytes: report.db_bytes,

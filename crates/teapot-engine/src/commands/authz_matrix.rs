@@ -39,6 +39,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::future::{Future, ready};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::authz_matrix::{
     AuthzMatrix, AuthzMatrixArgs, AuthzMatrixCommand, LegendEntry, MAX_COLUMNS, MAX_LIMIT,
@@ -56,7 +57,7 @@ use teapot_store::authz::{
 use time::format_description::well_known::Rfc3339;
 
 use super::Offline;
-use super::flows::{filter_error, open_reader, shell_word, written};
+use super::flows::{filter_error, open_reader, written};
 use super::projects::ProjectCtx;
 use crate::discovery::{SITEMAP_WAIT, behind_notice};
 use crate::engine::EngineCtx;
@@ -139,11 +140,7 @@ fn cut_prefix(text: &str) -> Option<String> {
 
 /// A wildcard the matrix cannot answer: refused; the fix, when the term
 /// cut at the wildcard leaves a usable prefix, is the same call with it.
-fn wildcard(
-    text: &str,
-    prefix: Option<&str>,
-    call: &dyn Fn(&str) -> Option<String>,
-) -> CommandError {
+fn wildcard(text: &str, prefix: Option<&str>, call: &dyn Fn(&str) -> CallLine) -> CommandError {
     let terms = "the matrix takes host: (a host, no wildcard), path: (a template prefix; a trailing \
                  /* is the same prefix), method: and shape:";
     let message = format!(
@@ -151,11 +148,15 @@ fn wildcard(
          `teapot flows list` takes every term"
     );
     let error = CommandError::usage(reason::INVALID_ARGUMENTS, message);
+    // bn-3o32: the call line is built from the recorded form of the filter.
     match prefix.and_then(|p| call(&format!("path:{p}"))) {
-        Some(fix) => error.with_fix(fix),
+        Some(line) => error.with_fix(line),
         None => error,
     }
 }
+
+/// A call line and whether recording changed it.
+type CallLine = Option<CommandLine>;
 
 /// The filter's terms (module docs of the types: an AND of host:, path:,
 /// method: and shape:, each once, no wildcards but a path's trailing `/*`),
@@ -163,7 +164,7 @@ fn wildcard(
 /// wildcard) replaced, for a refusal's fix.
 fn terms_with(
     filter: &[String],
-    call: &dyn Fn(&str, &str) -> Option<String>,
+    call: &dyn Fn(&str, &str) -> CallLine,
 ) -> Result<Terms, CommandError> {
     let source = filter.join(" ");
     if source.len() > MAX_FILTER {
@@ -174,6 +175,7 @@ fn terms_with(
     }
     let parsed = teapot_core::filter::parse(&source)
         .map_err(|e| filter_error(&source, &e, "authz matrix"))?;
+    let recorded = teapot_api::registry::redaction::filter_for_record(&source);
     let mut out = Terms::default();
     let Some(root) = parsed.root else {
         return Ok(out);
@@ -186,7 +188,17 @@ fn terms_with(
         }],
     };
     for item in list {
-        let text = item.span.slice(&source).to_owned();
+        // bn-3o32: `raw` finds the term in the filter; every message names
+        // `text`, the term as the audit log records a filter.
+        let raw = item.span.slice(&source).to_owned();
+        // A credential can span words (`bearer TOKEN`), so one term alone
+        // may not show it: when recording changes the filter, the messages
+        // name the whole recorded filter instead of a term.
+        let text = if recorded == source {
+            raw.clone()
+        } else {
+            recorded.clone()
+        };
         let ExprKind::Term(term) = item.kind else {
             return Err(refused(&format!("`{text}` (or, not, parentheses)")));
         };
@@ -205,7 +217,7 @@ fn terms_with(
                         continue;
                     }
                     let prefix = cut_prefix(&pattern.text).filter(|_| path);
-                    return Err(wildcard(&text, prefix.as_deref(), &|new| call(&text, new)));
+                    return Err(wildcard(&text, prefix.as_deref(), &|new| call(&raw, new)));
                 }
                 match s.field {
                     StrField::Host => set_once(&mut out.host, &pattern.text, "host")?,
@@ -452,9 +464,10 @@ fn cell_of(
     let mut evidence = row.reference_flows.clone();
     evidence.extend(row.candidate_flow);
     let diff = match (row.reference_flows.first(), row.candidate_flow) {
-        (Some(reference), Some(candidate)) => {
-            Some(format!("teapot flows diff {reference} {candidate}"))
-        }
+        (Some(reference), Some(candidate)) => Some(CommandLine::with_ids(
+            "teapot flows diff {} {}",
+            &[reference, &candidate],
+        )),
         _ => None,
     };
     MatrixCell {
@@ -540,7 +553,10 @@ fn row_of(
         surprising: cells.iter().any(|c| c.surprising),
         reasons,
         cells,
-        flows_command: format!("teapot flows list shape:{}", shell_word(&shape.shape_key)),
+        flows_command: Some(CommandLine::with_classed(
+            "teapot flows list shape:{}",
+            &[(ArgClass::Filter, &shape.shape_key)],
+        )),
     }
 }
 
@@ -594,7 +610,7 @@ pub fn build(
     let source = args.filter.join(" ");
     let call = |old: &str, new: &str| {
         let filter = source.replacen(old, new, 1);
-        teapot_api::registry::call_line::<AuthzMatrixCommand>(&AuthzMatrixArgs {
+        teapot_api::registry::call_command::<AuthzMatrixCommand>(&AuthzMatrixArgs {
             filter: vec![filter],
             ..args.clone()
         })
@@ -745,24 +761,14 @@ fn first_surprise(rows: &[MatrixRow]) -> Option<&MatrixCell> {
 
 /// The command for the page after this one: the same filter, columns and
 /// `--surprising`.
-fn more_command(args: &AuthzMatrixArgs, columns: &[String], cursor: &str) -> String {
-    let mut command = String::from("teapot authz matrix");
-    for term in &args.filter {
-        let _ = write!(command, " {}", shell_word(term));
-    }
-    if args.sessions.is_some() {
-        let _ = write!(command, " --sessions {}", shell_word(&columns.join(",")));
-    }
-    if args.surprising {
-        command.push_str(" --surprising");
-    }
-    let _ = write!(
-        command,
-        " --limit {} --after {}",
-        args.limit,
-        shell_word(cursor)
-    );
-    command
+fn more_command(args: &AuthzMatrixArgs, columns: &[String], cursor: &str) -> CommandLine {
+    // bn-3o32: the call as the audit log records it (the filter words as one text).
+    teapot_api::registry::call_command::<AuthzMatrixCommand>(&AuthzMatrixArgs {
+        sessions: args.sessions.as_ref().map(|_| columns.join(",")),
+        after: Some(cursor.to_owned()),
+        ..args.clone()
+    })
+    .unwrap_or_else(|| CommandLine::fixed("teapot authz matrix --help"))
 }
 
 // ---- Text ----------------------------------------------------------------------
@@ -1113,10 +1119,33 @@ impl Handler<EngineCtx> for AuthzMatrixCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teapot_api::registry::ArgClass;
 
     /// [`terms_with`] with no call to build a fix from.
     fn terms(filter: &[String]) -> Result<Terms, CommandError> {
         terms_with(filter, &|_, _| None)
+    }
+
+    /// The next-page command repeats the filter as the audit log
+    /// records it, also when a credential spans two words.
+    #[test]
+    fn the_next_page_command_never_carries_a_filters_credentials() {
+        let args = AuthzMatrixArgs {
+            filter: [
+                "authorization:bearer",
+                "A1token-4d8b2f6a9c",
+                "path:/a?token=A2tok-7e3a9c1d5b",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..AuthzMatrixArgs::default()
+        };
+        let line = more_command(&args, &["alice".to_owned()], "k1");
+        assert!(line.is_redacted());
+        for m in ["A1token-4d8b2f6a9c", "A2tok-7e3a9c1d5b"] {
+            assert!(!line.as_str().contains(m), "{m} in {}", line.as_str());
+        }
+        assert!(line.as_str().contains("--after k1"), "{}", line.as_str());
     }
 
     #[test]
@@ -1207,9 +1236,9 @@ mod tests {
         );
         // Another wildcard: the fix is the call with the term cut.
         let call = |old: &str, new: &str| {
-            Some(format!(
+            Some(CommandLine::with_classed(
                 "teapot authz matrix {}",
-                "path:/app/*/x".replacen(old, new, 1)
+                &[(ArgClass::Filter, &"path:/app/*/x".replacen(old, new, 1))],
             ))
         };
         let e = terms_with(&["path:/app/*/x".to_owned()], &call).expect_err("refused");

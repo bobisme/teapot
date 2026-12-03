@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
+use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::flows_import::{
     FlowsImport, FlowsImportArgs, ImportResult, SkippedEntry,
@@ -218,8 +219,11 @@ fn reply(result: ImportResult) -> Reply<ImportResult> {
         ));
     }
     let next = match (result.dry_run, result.last_flow) {
-        (true, _) => Some(format!("teapot flows import {}", result.file)),
-        (false, Some(_)) => Some("teapot flows list --limit 20".to_owned()),
+        (true, _) => Some(CommandLine::with_classed(
+            "teapot flows import {}",
+            &[(ArgClass::Filter, &result.file)],
+        )),
+        (false, Some(_)) => Some(CommandLine::fixed("teapot flows list --limit 20")),
         (false, None) => None,
     };
     let mut reply = Reply::new(result);

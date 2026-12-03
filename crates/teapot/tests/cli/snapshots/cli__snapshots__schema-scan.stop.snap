@@ -33,11 +33,15 @@ expression: pretty(schema)
         "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
         "properties": {
           "command": {
-            "description": "The command that acts on this advice, if any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
           },
           "level": {
             "$ref": "#/$defs/AdviceLevel",
@@ -79,6 +83,10 @@ expression: pretty(schema)
           }
         ]
       },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
       "ErrorBody": {
         "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
         "properties": {
@@ -87,11 +95,15 @@ expression: pretty(schema)
             "description": "Exit code, 1 to 4."
           },
           "fix": {
-            "description": "The command that fixes it.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
           },
           "message": {
             "description": "One line for people.",
@@ -148,11 +160,15 @@ expression: pretty(schema)
         "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
         "properties": {
           "command": {
-            "description": "The command that acts on this advice, if any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
           },
           "level": {
             "$ref": "#/$defs/AdviceLevel",
@@ -216,18 +232,26 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
       "MethodSkips": {
         "description": "Points skipped for their method (lead decision: always said, with the\ncommand that includes them).",
         "properties": {
           "command": {
-            "description": "The same scan with `--methods all --yes`; null when none were\nskipped. bn-36jp: built from the arguments as they are recorded (a\nURL target without user information, secret values masked).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The same scan with `--methods all --yes`; null when none were\nskipped. Built from the arguments as they are recorded (a\nURL target without user information, secret values masked)."
           },
           "command_redacted": {
-            "description": "bn-36jp: the recorded form of the arguments changed `command` (user\ninformation removed or a value masked): it is not the call as typed.",
+            "description": "The recorded form of the arguments changed `command` (user\ninformation removed or a value masked): it is not the call as typed.",
             "type": "boolean"
           },
           "endpoints": {
@@ -622,7 +646,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "bn-36jp: how long the plan takes at the rate in force; absent from\na report stored before it was counted."
+            "description": "How long the plan takes at the rate in force; absent from\na report stored before it was counted."
           },
           "work": {
             "description": "Work items: (point, check) pairs and endpoint checks.",
@@ -656,14 +680,18 @@ expression: pretty(schema)
             "type": "integer"
           },
           "command": {
-            "description": "bn-36jp: the same scan in the thorough profile, which sends the\nchecks that need a reaction to silent points too; absent when no\nplanned check waits for one. Built from the arguments as they are\nrecorded (a URL target without user information, secret values\nmasked).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The same scan in the thorough profile, which sends the\nchecks that need a reaction to silent points too; absent when no\nplanned check waits for one. Built from the arguments as they are\nrecorded (a URL target without user information, secret values\nmasked)."
           },
           "command_redacted": {
-            "description": "bn-36jp: the recorded form of the arguments changed `command`: it is\nnot the call as typed.",
+            "description": "The recorded form of the arguments changed `command`: it is\nnot the call as typed.",
             "type": "boolean"
           },
           "incomplete": {
@@ -1312,7 +1340,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "ScanWall": {
-        "description": "bn-36jp: the plan's wall time at the rate in force.\n\nThe requests to the busiest host (hosts are paced side by side) divided\nby the requests a second one host is sent. Timing delays and slow\nanswers come on top.",
+        "description": "The plan's wall time at the rate in force.\n\nThe requests to the busiest host (hosts are paced side by side) divided\nby the requests a second one host is sent. Timing delays and slow\nanswers come on top.",
         "properties": {
           "rate": {
             "description": "Requests a second per host: `--rate`, else `[jobs] rate`.",
