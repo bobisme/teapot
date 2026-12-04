@@ -59,8 +59,9 @@ const LEFT_TO_THE_LAB: &[&str] = &[
 
 /// The testbed listeners (hosts) the controls are spread over, in
 /// catalogue order, each scanned by its own `scan start` beside the others:
-/// a scan takes its endpoints one after another, so one host of 47
-/// controls is a 25-35 s scan.
+/// a scan overlaps its endpoints (bn-1b46), but the timing controls wait for
+/// real on every request, so the controls are spread over hosts that scan
+/// side by side.
 const LISTENERS: usize = 6;
 
 /// Clean controls that must share a host: the later page is clean because

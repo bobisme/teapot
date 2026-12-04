@@ -105,9 +105,13 @@ clearance-bound flows are ineligible for exact stored replay.
   reported enforcement state.
   [Playpen](https://github.com/bobisme/playpen)
 - **Stop.** `teapot stop` halts every job and all traffic teapot originates.
-- **Credentials.** Session credentials stay in the project database. Macro
-  files, command output, logs and the audit log carry names and sizes, not
-  values.
+- **Credentials.** Session credentials stay in the project database. The
+  default output of the session, macro and audit commands, macro files and
+  logs carry names and sizes, not values. Two things are the exception.
+  `sessions show --values --yes` prints cookie, header and secret values on
+  purpose (sensitive output, audited). Captured flows are not covered either:
+  `flows show` prints the headers a flow carried, including a `Cookie` header
+  a session injected, in full.
 - **Confirmation.** Commands that change state on a target or delete data ask
   first, or need `--yes`; `--dry-run` shows what would be sent.
 

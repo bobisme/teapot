@@ -4,7 +4,7 @@ expression: text
 ---
 Test a login form
 
-1. Log in once in a browser through the proxy, then find the login request
+1. Log in once in a browser through the proxy, then find the login request (with scope set, `flows list in:scope` also offers `sessions capture` for a login or bearer token no session holds; the TUI shows the same offer on its offer row)
    teapot flows list 'method:post'
 
 2. See what capturing that login would store: the cookies it set, its password as a session secret, a login macro of references

@@ -577,7 +577,7 @@ JSON output carries a stable `reason` beside the code. hallpass and playpen use 
 **Destructive commands**, by the convention's levels:
 
 - Level 2 (`--yes` when not interactive): `flows delete`, `projects remove`, `ca regenerate`, `pass detach`, `flows minimise` and `macros verify` on requests that are not `GET` or `HEAD`; `scan start --methods all`, and `fuzz start`, `flows race` and `findings repro --verify` on a request that is not `GET` or `HEAD` (M5).
-- Level 3 (typed confirmation at a terminal, no flag skips it): `ca export --with-key`, `smuggle probe --confirm`, `scripts trust` for a project not trusted before, `browser --unsafe-no-sandbox`.
+- Level 3 (typed confirmation at a terminal, no flag skips it): `ca export --with-key`, `smuggle probe --confirm`, `scripts trust` for a project not trusted before. `browser --unsafe-no-sandbox` was planned and is not built (9.1).
 
 One deliberate difference: you asked for `--json` everywhere, so `--json` is a documented flag on every command (equal to `--format json`), not a hidden alias.
 
@@ -594,7 +594,7 @@ teapot resume                            lift a pass stop once the pass is valid
 
 teapot proxy start|stop|status           run the engine headless; --listen, --mode, --detach
 teapot proxy qr                          QR code for phone setup (1.1)
-teapot engine pipe                       bridge standard input and output to the control socket; used by --remote
+teapot engine pipe                       (1.1) bridge standard input and output to the control socket; used by --remote
 teapot pass attach <file>|show|detach    hallpass pass for this project
 teapot pass check <url|host:port>        would the pass allow this, and why not
 teapot hosts add|remove|list|suggest     pin what a name resolves to
@@ -604,7 +604,7 @@ teapot run -- <cmd…>                     run a command through the proxy
 teapot ca show|export|install|regenerate
 
 teapot flows list [filter]               history; --filter, --limit, --sort, --fields
-teapot flows show <id>                   --part request|response|headers|body, --raw, --decoded
+teapot flows show <id>                   --part request|response|headers|body, --raw; bodies are decoded unless --stored
 teapot flows tail [filter]               stream new flows as they complete
 teapot flows replay <id>                 resend; --set, --header, --body, --session, --times
 teapot flows diff <a> <b>
@@ -613,7 +613,7 @@ teapot flows import <file.har>
 teapot flows tag|note|delete …
 teapot flows minimise <id>               smallest request with the same response; --keep <filter>
 teapot flows race <id> --times 20        stage copies and release them together
-teapot requests send <method> <url>      send a new request (curl-like), or --raw <file>
+teapot requests send <method> <url>      send a new request (curl-like), or --raw-file <file>
 
 teapot intercept rules add|list|remove   pause flows matching a filter
 teapot intercept queue list              flows currently paused
@@ -661,7 +661,7 @@ teapot decode|encode <text>              auto-detects on decode; --as base64|url
 
 teapot projects init|list|show|remove|backup|verify
 teapot config list|get|set|unset|path|reload
-teapot doctor [--fix] [--target <url>]
+teapot doctor [--target <url>] [--dry-run]   plain doctor and `--target ... --dry-run` are read-only; live `--target` sends one native GET and spends one request unit; with `--fingerprint-trial` (loopback hostnames only) it sends and spends two; it is classed mutating and audited; `--dry-run` sends none; there is no --fix
 teapot version
 ```
 
@@ -797,7 +797,7 @@ Common to both:
 - Even with all of these, a few Google requests (accounts.google.com, android.clients.google.com) still arrive at the job's listener as `CONNECT`s. They never go around it. The listener refuses them as out-of-scope originated traffic; they do not count against the job's budget and never appear as target traffic or findings.
 - For a headless browser, teapot clears `DISPLAY` and `WAYLAND_DISPLAY` in the child's environment; otherwise Chromium still tries the inherited X display.
 - Profiles live under the user's cache directory (not the runtime directory, which is memory-backed, and a profile is tens to hundreds of megabytes), are removed on exit, and stale ones are swept at start-up. Crashpad does not respect `--user-data-dir`: it writes under `~/.config/<product>/Crash Reports` in every run. Redirecting it (a candidate is `XDG_CONFIG_HOME` for the child) is to be tested in M1.
-- The browser's own sandbox stays on. Target pages are hostile, and a renderer bug with the sandbox off is code running as the user. Spike 5 showed it starts inside playpen, headless and headed: renderers run under seccomp-bpf in their own nested user, PID and network namespaces. If the sandbox cannot start on some other system, the browser is not launched; `--unsafe-no-sandbox` is the explicit, confirmed way to do it anyway. `doctor` checks that the found Chromium starts its sandbox (renderer seccomp mode, read from `/proc`).
+- The browser's own sandbox stays on. Target pages are hostile, and a renderer bug with the sandbox off is code running as the user. Spike 5 showed it starts inside playpen, headless and headed: renderers run under seccomp-bpf in their own nested user, PID and network namespaces. If the sandbox cannot start on some other system, the command fails with the fix. No flag turns the sandbox off: there is no `--unsafe-no-sandbox` (decided not to build it, M1). Today the crawl refuses to proceed until a renderer is seen sandboxed. Headless `browser` opens a blank page and checks renderers before it navigates to the target and again after, but both checks pass when no renderer is seen yet. Headed `browser` checks only after it navigates to the target, with the same pass on none seen. Both are a known gap, tracked by bn-3a3c. `doctor` checks that the found Chromium starts its sandbox (renderer seccomp mode, read from `/proc`).
 - Per page: wait for the network to go quiet, collect links and client-side routes, then work through interactive elements (buttons, menu items, tabs, inputs, forms) and watch for new requests, route changes or DOM changes after each.
 - A page state is identified by route plus a hash of its interactive elements, so the crawl terminates on apps that render the same view under many URLs.
 - Version 1 is deliberately shallow: one interaction deep from each state, forms filled with typed dummy values, hard time and action budgets. Multi-step state exploration (wizards, drag and drop, canvas apps) comes later.
@@ -953,7 +953,8 @@ One gate covers every backend. Through an upstream proxy, teapot resolves the na
   - so from M2 the gate asks two questions per request: the pass loaded at start and the latest valid pass the watch read must both allow it. M1 loads the pass once at start and has no watch;
   - stops are reserved for revocation, the end of the window, and a pass that is unreadable or invalid.
 - Ceilings: hallpass reads them under the ledger lock at each spend, so a lowered total applies at the next block spend. A raised total is ignored: the allocator never draws past the total loaded at start.
-- One second, against playpen's two, so that under playpen teapot normally stops itself and records why before playpen's SIGTERM arrives. Normally, not always: the two polls are not aligned, so the SIGTERM path (below) must be complete on its own. playpen still stops the engine when a destination in use is changed or removed, where teapot alone would only narrow; that SIGTERM path covers it.
+- hallpass 0.2.0 (pinned) waits `PASS_SETTLE` (250 ms) before it trusts a pass file that was just modified. When the file's modification time has no fractional second (a filesystem with coarse timestamps), it adds a 2 s allowance (`COARSE_TIMESTAMP`). teapot polls every second (`gate/watch.rs`, `RECHECK_PERIOD`). So an edit is seen after about 1 s + 250 ms = 1.25 s on a filesystem with fractional timestamps, and after up to about 1 s + 2.25 s = 3.25 s on one with coarse timestamps. These are the figures the code gives for the poll plus the settle; they leave out the time to read and judge. Against playpen's 2 s poll: with fractional timestamps teapot's 1.25 s is below that poll, but on a coarse-timestamp filesystem teapot can be slower than playpen's poll.
+- One second, against playpen's two (the settle above adds to teapot's), so that under playpen teapot normally stops itself and records why before playpen's SIGTERM arrives. Normally, not always: the two polls are not aligned, so the SIGTERM path (below) must be complete on its own. playpen still stops the engine when a destination in use is changed or removed, where teapot alone would only narrow; that SIGTERM path covers it.
 - This judgement exists today inside playpen (`pass::PassWatch`). Two consumers should not each carry a copy; moving it into the hallpass library is the better home, and is a change to ask for there.
 - So the kill switch for a whole engagement is one line in the pass, `revoked = true`, and it stops every hallpass-aware tool, not only teapot. `teapot stop` is the local one.
 

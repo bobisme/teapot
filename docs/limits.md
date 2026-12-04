@@ -437,10 +437,12 @@ first challenge prints the command that does. See
   new endpoints and counts them in `teapot leads status`. See `bn-ya5k`
   (`f970e9d9`), [Plan §12](../notes/plan.md#12-risks) and
   [M5 exit](../notes/m5-exit.md#moved-to-m6-bn-pze0).
-- Active scan still runs serially across endpoints. Capture a focused set of
-  authorized flows and inspect `scan status` for progress and skip reasons.
-  `bn-2ybe` (`f27d8816`) removed the fixed writer wait on each completed send.
-  Endpoint overlap is pending `bn-1b46`. The HTTPS-only catalogue rows were
+- Active scan overlaps endpoints up to `[jobs] concurrency` (`bn-1b46`).
+  Within one endpoint its requests still go in order, and every request to a
+  host takes its turn in that host's lane (rate, concurrency). Capture a
+  focused set of authorized flows and inspect `scan status` for progress and
+  skip reasons. `bn-2ybe` (`f27d8816`) removed the fixed writer wait on each
+  completed send. The HTTPS-only catalogue rows were
   covered by passive tests and excluded from the plain-HTTP M5 exit comparison.
   See [M5 exit §9](../notes/m5-exit.md#9-decisions-and-deviations-of-m5).
 - Captures, raw exports, replay material and the project database can hold

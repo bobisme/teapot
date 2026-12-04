@@ -715,7 +715,7 @@ pub const TOPICS: &[Topic] = &[
         summary: "capture a login as a session, check it, and send requests as it",
         steps: &[
             step(
-                "Log in once in a browser through the proxy, then find the login request",
+                "Log in once in a browser through the proxy, then find the login request (with scope set, `flows list in:scope` also offers `sessions capture` for a login or bearer token no session holds; the TUI shows the same offer on its offer row)",
                 "teapot flows list 'method:post'",
             ),
             // bn-17hn: sessions capture.

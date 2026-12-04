@@ -37,9 +37,9 @@ default filter (so out of `just check` and the CI slices), `just exit-tests`
 runs it, and CI runs it in a job of its own (`exit tests`) on every code
 change, beside the slices and from the same archive. Every part of it has a
 faster test: the vulnerable section against the catalogue exactly and every
-clean control (`m5_false_positives`, which bn-1ud0 moved out of the ordinary
-run into `just exit-tests` and the same CI job: it set `just check`'s test
-time and was a sixth of a CI slice's CPU; notes/build-speed.md), and in the
+clean control (`m5_false_positives`; bn-1ud0 moved it out of the ordinary
+run into `just exit-tests` and the same CI job, and bn-jcn9 put it back in the
+ordinary run on 2026-12-03, so it now runs in both; notes/build-speed.md), and in the
 ordinary run the passive packs against their catalogue rows
 (`passive_disclosure`, `passive_tokens`), the budget and ledger suites,
 `findings_repro`, the race and the export tests.
@@ -56,9 +56,13 @@ from a profile of this run: the 23 172 sends themselves take about 30 s at
 the measured 800 a second, and the rest is real delay taken one request at
 a time on one host — the planted sleeps (`cmd/ping` GET and POST, `sqli/time`)
 and the two timing controls (the constant 400 ms page and the jitter), each
-of which the suite measured at 12 to 30 s alone at `thorough`. A scan that
-overlaps endpoints (bn-1b46, M6) is what shortens it; when that lands the
-test goes back into the ordinary run.
+of which the suite measured at 12 to 30 s alone at `thorough`. At the time
+we expected a scan that overlaps endpoints (bn-1b46, M6) to shorten it and
+return it to the ordinary run. **Later (2026-12-03, bn-jcn9):** bn-1b46 landed
+and the test still took about 125 s alone, because its delays are real; it
+stays out of `just check` (102 s without it, 160 s with it) and runs in
+`just exit-tests` and CI's exit tests job (`.config/nextest.toml`). The
+serial-runner description below is the record of runs 4 to 6.
 
 The numbers of run 5, before bn-2ybe: 156 s for the whole test (run 5, alone): history 1.6 s, the scan 140 s, 65
 reproductions verified in 11.7 s. Everything else (two crawls, 65

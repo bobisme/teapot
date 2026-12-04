@@ -3,22 +3,20 @@
 # side by side, so the slowest test bounds the run instead of the slowest binary.
 
 [profile.default]
-# bn-1vd4: the milestone exit demonstration (one real scan of the whole
-# testbed, about 150 s of mostly real delays taken one at a time) is not part
-# of an ordinary run. `just exit-tests` runs it; CI runs it in a job of its
-# own on every code change. Every part of it has a fast test in the ordinary
-# run (notes/m5-exit.md, "Wall time"). Back into the ordinary run when a scan
-# overlaps endpoints (bn-1b46).
+# bn-jcn9: `m5_exit::` is not in the default run. It is one test of about
+# 125 s (the milestone exit demonstration: one real scan of the whole testbed),
+# and it would set `just check`'s wall time: 102 s without it, 160 s with it
+# (measured 2026-12-03, `CARGO_BUILD_JOBS=8`, warm build). `just exit-tests`
+# runs it, and CI's "exit tests" job runs it on every code change
+# (notes/build-speed.md). Every part of it has a faster test in the ordinary
+# run (notes/m5-exit.md, "Wall time"). It passed 3 of 3 runs alone with
+# `--retries 0`, so it is slow, not flaky. Scans overlap endpoints since
+# bn-1b46, which did not shorten it: its delays are real.
 #
-# bn-1ud0: THE FALSE-POSITIVE SUITE IS NOT IN THE ORDINARY RUN EITHER, so
-# `just check` does not run it before a commit. `m5_false_positives::` (the
-# lab's and the CLI's, plan 14's M5 exit criteria) is the longest part of an
-# ordinary run: 31.6 s for one test whose floor is 30 s of real 400 ms waits
-# (bn-1d92), against 15.8 s for the next test, so it set `just check`'s test
-# time (39 s), and it was 17 % of the CPU of CI's slice 2 (measured here).
-# `just exit-tests` runs it with m5_exit, and CI's "exit tests" job runs it on
-# every code change (notes/build-speed.md, "CI slices at 4 cores").
-default-filter = 'not (test(/^m5_exit::/) | test(/^m5_false_positives::/))'
+# `m5_false_positives::` (the lab's and the CLI's) is in the default run again:
+# it adds almost nothing to `just check`. CI's exit tests job runs it too;
+# that duplication is fine.
+default-filter = 'not test(/^m5_exit::/)'
 # A test running for 60 s is reported slow; at 5 periods (5 minutes) it is
 # killed and fails. That is the hang guard: no test needs a minute here, and the
 # CI runner is a few times slower than the 64-core workstation.

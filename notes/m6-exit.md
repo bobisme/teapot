@@ -34,6 +34,11 @@ lead after merge. The prior v0.1.0-rc.1 hosted workflow succeeded and has
 draft prerelease `461050543`; it does not qualify this `f3cef69a` local
 candidate.
 
+Note (2026-12-03, bn-jcn9): hosted CI was red from 2026-11-25 through this
+exit. Only the local `just check` above gates this record. The 6,526 figure
+counts the default build only: it leaves out the feature-gated tests (for
+example those of the `impersonate` feature, run by `just check-impersonate`).
+
 The integrated `just browser-tests` run passed all 21 real-Chromium cases with
 zero skips or unsupported cases (Nextest `f7c7b86a-4aed-44fc-ad3a-f96c3ce090e4`,
 `target/browser-tests/run-20261128T102148Z.log`). This includes HTTP/2,
@@ -287,7 +292,7 @@ acceptance gates. Test names refer to
 | HTTP/1.1 | `interop::curl_python_node_and_bun_through_teapot_run_plain_and_tls_are_captured`; final installed order flow 2 |
 | HTTP/2 | `m6_http2_interop::installed_h2_clients_are_captured_and_h2c_is_refused`; final installed curl flows 5/6, `proto:h2` |
 | WebSocket capture | `m6_websocket::hostile_payloads_are_escaped_unless_raw`; final installed flow 4 and `flows ws list 4` |
-| WebSocket intercept, edit, inject | `m6_websocket::hostile_payloads_are_escaped_unless_raw`; final installed flow 4 edit, drop, forward and server injection |
+| WebSocket intercept, edit, inject | `m6_ws_intercept::fragmented_edit_releases_control_first_and_store_keeps_both_payloads`, `m6_ws_intercept::server_to_client_edit_uses_the_right_direction_and_is_never_masked`, `m6_ws_inject::injections_wait_for_a_message_boundary_are_masked_and_audited_in_order`; final installed flow 4 edit, drop, forward and server injection |
 | Intercept pause, edit, resume, drop | `intercept::an_agent_intercepts_edits_and_resumes_a_request_with_json_only`; final installed CLI flow 2 and WebSocket flow 4 |
 | Replay with edits | `replay::an_edited_target_moves_the_replay_and_every_fix_works`; final installed CLI flow 3 and TUI flow 23 |
 | Modify headers and body by rule | `rules::a_running_engine_applies_a_rule_to_the_next_request`, `lab::rules::replace_rewrites_buffered_bodies_both_ways_and_skips_streamed_ones`; installed anti-cache header changes |

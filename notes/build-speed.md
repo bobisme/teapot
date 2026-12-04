@@ -1067,6 +1067,9 @@ schemas of each, which only `teapot schema` and the tests read. 305 of the
    floor is 30 s of real 400 ms waits on the timing lane (bn-1d92), against
    15.8 s for the next test. Run `just exit-tests` before a commit that touches
    a check, the scan runner, the testbed catalogue or the passive runner.
+   **Later (2026-12-03, bn-jcn9):** this is history. `m5_false_positives::`
+   is back in the ordinary run, so `just check` runs it again (and so does
+   `just exit-tests`); only `m5_exit::` stays out (`.config/nextest.toml`).
 4. `ci.yml`: the `runner size` step; the exit job's comment (it measured
    3 min 47 s to 3 min 59 s with m5_exit alone).
 

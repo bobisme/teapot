@@ -12,11 +12,11 @@ default:
 # TEAPOT_CHECK=serial runs lint, then test. A pass on a tree that did not change
 # while it ran writes target/.check-ok (the tree's hash); the land script
 # skips its own check of that same tree.
-# NOT RUN BY `check` (bn-1ud0, .config/nextest.toml `default-filter`): the M5
-# exit demonstration `m5_exit::` and the false-positive suite
-# `m5_false_positives::` (lab and CLI). They are `just exit-tests`, and CI's
-# "exit tests" job on every code change. Run it before a commit that touches
-# a check, the scan runner, the testbed catalogue or the passive runner.
+# NOT RUN BY `check` (.config/nextest.toml `default-filter`): the M5 exit
+# demonstration `m5_exit::`, one test of about 125 s that would set `check`'s
+# wall time. `just exit-tests` and CI's "exit tests" job run it. Run it before
+# a commit that touches a check, the scan runner, the testbed catalogue or the
+# passive runner. The false-positive suite `m5_false_positives::` is in `check`.
 # fmt, clippy, the tests and the doctests; on a pass, the stamp target/.check-ok.
 check: _nextest
     scripts/check.sh
@@ -113,10 +113,9 @@ soak runs="5" archive="":
 # ordinary run). CI runs it on every code change, from the archive
 # (`just exit-tests <archive>`); run it before a milestone sign-off and after
 # a change to the scan runner, the catalogue or a bundled check's identity.
-# bn-1ud0: with it, the false-positive suite (`m5_false_positives::`, the lab's
-# and the CLI's: plan 14's M5 exit criteria), which `check` no longer runs
-# either: about 60 s of CPU here, and the longest tests of an ordinary run (a
-# 30 s floor of real 400 ms waits). The two run side by side; about 150 s.
+# It also runs the false-positive suite (`m5_false_positives::`, the lab's and
+# the CLI's: plan 14's M5 exit criteria). bn-1ud0 took that suite out of
+# `check`; bn-jcn9 (2026-12-03) put it back, so it now runs in both places.
 exit-tests archive="":
     #!/usr/bin/env bash
     set -euo pipefail
