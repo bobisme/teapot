@@ -146,6 +146,56 @@ fn content_headers(step: &Step) -> Headers {
     h
 }
 
+/// Whether [`Redactor::body_bytes`] reads `body` as JSON: no form,
+/// multipart or XML content type, and a JSON one or an object or array
+/// first.
+fn json_routed(headers: &Headers, body: &[u8]) -> bool {
+    let kind = headers.get(b"content-type").map_or_else(String::new, |v| {
+        String::from_utf8_lossy(v).to_ascii_lowercase()
+    });
+    if ["x-www-form-urlencoded", "multipart/form-data", "xml"]
+        .iter()
+        .any(|k| kind.contains(k))
+    {
+        return false;
+    }
+    let first = body.iter().find(|b| !b.is_ascii_whitespace());
+    kind.contains("json") || matches!(first, Some(b'{' | b'['))
+}
+
+/// `body` with each mask outside a JSON string written as the JSON string
+/// mask (bn-oex6, th-3696t2). A reference in an unquoted JSON position
+/// (`"n": {{count}}`) is masked bare, and a bare mask is no JSON value:
+/// the JSON walker masks the rest of the body from it. Quoted, the body is
+/// read as the template means it, and [`normalise`] reads both as one.
+fn quote_bare_masks(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut in_string = false;
+    let mut i = 0;
+    while let Some(&b) = body.get(i) {
+        if in_string {
+            out.push(b);
+            if b == b'\\' {
+                if let Some(&next) = body.get(i + 1) {
+                    out.push(next);
+                    i += 1;
+                }
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+        } else if body.get(i..).is_some_and(|rest| rest.starts_with(MASK)) {
+            out.extend_from_slice(b"\"[REDACTED]\"");
+            i += MASK.len();
+        } else {
+            in_string = b == b'"';
+            out.push(b);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// The name of the field a body difference falls in: the nearest
 /// `name=` or `"name":` before `offset`.
 fn field_near(text: &[u8], offset: usize) -> Option<String> {
@@ -208,6 +258,11 @@ fn literal_in_step(i: usize, step: &Step, rules: &Redactor) -> Option<Site> {
             false
         } else if is_authorization(name) {
             authorization_is_literal(&masked)
+        } else if only_masks(&masked) {
+            // References only (`{{secret:a.p}}{{secret:b.t}}`): no literal.
+            // bn-oex6: redaction no longer leaves a value of masks as it
+            // stands; it masks it to one mask.
+            false
         } else {
             rules
                 .header_value(name.as_bytes(), masked.as_bytes())
@@ -225,6 +280,11 @@ fn literal_in_step(i: usize, step: &Step, rules: &Redactor) -> Option<Site> {
         None => None,
     };
     if let Some(body) = body {
+        let body = if json_routed(&headers, &body) {
+            quote_bare_masks(&body)
+        } else {
+            body
+        };
         let redacted = rules.body_bytes(&headers, &body);
         if differs(&body, &redacted) {
             let at = first_difference(&normalise(&body), &normalise(&redacted));

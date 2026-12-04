@@ -48,39 +48,42 @@ pub const REDACTED: &str = "[redacted]";
 pub fn mask(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
     let redactor = Redactor::standard();
-    // (start, end) byte ranges to replace.
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for key in scan::keys(bytes) {
+    // (range, extent) of each value to replace ([`scan::union`]).
+    let mut spans: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
+    let reader = scan::Reader::new(bytes);
+    // th-yscks1: what is kept per value is charged to the reader.
+    let span_bytes = 2 * std::mem::size_of::<(std::ops::Range<usize>, std::ops::Range<usize>)>()
+        + scan::UNION_PER_SPAN;
+    for key in reader.keys() {
         let kind = key
             .name
             .as_deref()
             .map_or(HeaderKind::Word, |n| redactor.header_kind(n.as_bytes()));
         if kind.is_field() {
             // Policy: a field is hidden to the end of the line.
-            let start = scan::value_start(bytes, &key);
+            let start = reader.value_start(&key);
             if start < text.len() {
-                spans.push((start, text.len()));
+                reader.hold(span_bytes);
+                spans.push((start..text.len(), start..text.len()));
             }
         } else if kind != HeaderKind::NotSensitive
-            && let Some(value) = scan::value(bytes, &key, End::Word)
+            && let Some(value) = reader.value(&key, End::Word)
         {
-            spans.push((value.range.start, value.range.end));
+            reader.hold(span_bytes);
+            spans.push((value.range, value.extent));
         }
     }
-    spans.extend(scheme_tokens(text));
+    spans.extend(scheme_tokens(text).into_iter().map(|(s, e)| (s..e, s..e)));
     if spans.is_empty() {
         return Cow::Borrowed(text);
     }
-    spans.sort_unstable();
+    // th-27rme1: the union of the values; no value hides another.
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
-    for (start, end) in spans {
-        if start < from {
-            continue;
-        }
-        out.push_str(&text[from..start]);
+    for (region, _, _) in scan::union(&spans) {
+        out.push_str(&text[from..region.start]);
         out.push_str(REDACTED);
-        from = end;
+        from = region.end;
     }
     out.push_str(&text[from..]);
     Cow::Owned(out)
@@ -425,6 +428,80 @@ mod tests {
             leaked.len(),
             cases.len(),
             leaked[..leaked.len().min(10)].join("\n")
+        );
+    }
+
+    /// bn-oex6: a sensitive key's container value (`["s"]`, `{"a":"s"}`,
+    /// nested, quotes and brackets inside strings, cut or unbalanced) is
+    /// hidden whole; a non-sensitive key's is kept; masking twice changes
+    /// nothing (TESTMARKER-oex6-log-view-containers).
+    #[test]
+    fn every_container_value_is_masked_whole() {
+        use teapot_core::redact::scan;
+        let cases: Vec<scan::ContainerCase> = scan::container_cases()
+            .into_iter()
+            .chain(scan::wrapper_count_cases())
+            .chain(scan::backslash_cases())
+            .chain(scan::unproven_cases())
+            .chain(scan::fragment_cases())
+            .collect();
+        assert!(cases.len() > 4_000, "{}", cases.len());
+        let (mut leaked, mut widened, mut unstable) = (Vec::new(), Vec::new(), Vec::new());
+        for case in &cases {
+            let shown = mask(&case.text);
+            match (case.withheld, shown.contains(scan::CONTAINER_SECRET)) {
+                (true, true) => leaked.push(format!("{:?} -> {shown:?}", case.text)),
+                (false, false) => widened.push(format!("{:?} -> {shown:?}", case.text)),
+                _ => {}
+            }
+            if mask(&shown) != shown {
+                unstable.push(format!("{:?} -> {shown:?}", case.text));
+            }
+        }
+        assert!(
+            leaked.is_empty() && widened.is_empty() && unstable.is_empty(),
+            "{} of {} leak, {} widen, {} not idempotent:\n{:#?}\n{:#?}\n{:#?}",
+            leaked.len(),
+            cases.len(),
+            widened.len(),
+            unstable.len(),
+            &leaked[..leaked.len().min(5)],
+            &widened[..widened.len().min(5)],
+            &unstable[..unstable.len().min(5)]
+        );
+    }
+
+    /// th-1p6cny: a value of parts glued with no delimiter between them
+    /// is masked whole: no canary survives, the kept text after an
+    /// allowlisted delimiter does where every part closes, and a second
+    /// pass changes nothing. Generated cases (`PROPTEST_CASES`, else 5,000).
+    #[test]
+    fn every_part_of_a_value_is_masked() {
+        use teapot_core::redact::scan;
+        let wanted = scan::parts_cases_wanted(5_000);
+        let (mut leaked, mut widened, mut unstable) = (Vec::new(), Vec::new(), Vec::new());
+        for seed in 0..wanted {
+            let case = scan::seeded_parts_case(seed);
+            let shown = mask(&case.text);
+            if shown.contains(scan::PART_SECRET) {
+                leaked.push(format!("{:?} -> {shown:?}", case.text));
+            }
+            if case.provable && !shown.contains(scan::PART_KEPT) {
+                widened.push(format!("{:?} -> {shown:?}", case.text));
+            }
+            if mask(&shown) != shown {
+                unstable.push(format!("{:?} -> {shown:?}", case.text));
+            }
+        }
+        assert!(
+            leaked.is_empty() && widened.is_empty() && unstable.is_empty(),
+            "{} of {wanted} leak, {} widen, {} not idempotent:\n{:#?}\n{:#?}\n{:#?}",
+            leaked.len(),
+            widened.len(),
+            unstable.len(),
+            &leaked[..leaked.len().min(5)],
+            &widened[..widened.len().min(5)],
+            &unstable[..unstable.len().min(5)]
         );
     }
 

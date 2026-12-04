@@ -167,6 +167,9 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 # Tests only (dev-dependencies).
 tempfile = "3.27.0"
 proptest = "1.12.0"
+# th-yscks1: the redaction memory tests count the heap with dhat's global
+# allocator (no `unsafe` here), each in a test binary of its own.
+dhat = "0.3.3"
 insta = { version = "1.49.0", features = ["json"] }
 # bn-3a3c: the CLI tests' fake renderer installs a real seccomp filter
 # (crates/teapot/tests/cli/fake_renderer.rs) without unsafe code.

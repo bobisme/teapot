@@ -757,6 +757,177 @@ fn supplied_bodies_are_redacted_like_inline_ones() {
     assert!(render(Format::Raw, &item, &options).is_err());
 }
 
+/// bn-oex6: the input the JSON property once shrank to. A string holding an
+/// escaped quote and a colon (`"\n\":"`) after one holding an escaped quote
+/// (`"\""`) was read by the text fallback as an escaped key across the
+/// document's own quotes, and the masked body was no longer JSON.
+#[test]
+fn an_escaped_quote_and_colon_in_a_json_string_keep_the_body_json() {
+    let value = serde_json::json!([{"note": ["\""]}, ["\n\":"]]);
+    let compact = concat!(r#"[{"note":["\""]},"#, r#"["\n\":"]]"#);
+    assert_eq!(serde_json::to_string(&value).expect("json"), compact);
+    let headers = super::fixtures::headers(&[(b"Content-Type", b"application/json")]);
+    let r = Redactor::standard();
+    for text in [
+        serde_json::to_vec(&value).expect("json"),
+        serde_json::to_vec_pretty(&value).expect("json"),
+    ] {
+        let out = r.body_bytes(&headers, &text);
+        let back: Value = serde_json::from_slice(&out)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out)));
+        assert_eq!(back, value);
+        assert_eq!(out, text, "nothing sensitive: the body is as it was");
+    }
+}
+
+/// bn-oex6 (th-2bh6sf): the cases of the JSON walker: `(body, whether it
+/// is valid JSON)`. The canary is `LEAK-oex6` (or the card number
+/// `4111111111111111`) under a sensitive name everywhere.
+fn json_walker_cases() -> Vec<(Vec<u8>, bool)> {
+    use serde_json::json;
+    const C: &str = "LEAK-oex6";
+    let mut out = Vec::new();
+    // The reviewer's inner document, shown inside a string 1 to 7 times
+    // (the cap is 4 levels): as the string itself, and as a document in a
+    // string of a document, each level.
+    let inner = json!(["\"", format!("password={C}"), "\":"]);
+    let (mut doc, mut chain) = (inner.clone(), inner.clone());
+    for _ in 0..7 {
+        doc = Value::String(doc.to_string());
+        chain = json!([chain.to_string()]);
+        out.push((json!({ "note": doc }).to_string().into_bytes(), true));
+        out.push((doc.to_string().into_bytes(), true));
+        out.push((chain.to_string().into_bytes(), true));
+        out.push((json!({ "note": chain }).to_string().into_bytes(), true));
+    }
+    out.push((inner.to_string().into_bytes(), true));
+    // Nested past serde's 128 levels, and 10,000 deep.
+    for n in [129, 10_000] {
+        let open = "[".repeat(n);
+        let close = "]".repeat(n);
+        out.push((
+            format!(r#"{open}{{"password":"{C}"}}{close}"#).into_bytes(),
+            true,
+        ));
+        out.push((format!(r#"{open}"password={C}"{close}"#).into_bytes(), true));
+        out.push((
+            format!(r#"{open}["\"", "password={C}", "\":"]{close}"#).into_bytes(),
+            true,
+        ));
+        out.push((format!(r#"{open}"password={C}""#).into_bytes(), false));
+    }
+    // Cut: mid-key, mid-string, mid-escape, after a sensitive key's `:`,
+    // inside a sensitive value; and stray bytes mid-document.
+    for body in [
+        format!(r#"{{"a":"password={C}","pass"#),
+        format!(r#"{{"a":"x","b":"password={C}"#),
+        format!(r#"{{"a":"password={C} \"#),
+        format!(r#"{{"a":"password={C}\u00"#),
+        format!(r#"{{"password": "{C}"#),
+        format!(r#"{{"password": ["{C}", "#),
+        format!(r#"{{"password": {{"a": [{{"b": "{C}"}}"#),
+        format!(r#"{{"password":{C}"#),
+        "{\"password\":".to_owned() + "\n" + C,
+        format!(r#"{{"a": 1, @ "password": "{C}"}}"#),
+        format!(r#"{{"a": [1}}, "password": "{C}"}}"#),
+        format!(r#"{{"a": tru "password": "{C}"}}"#),
+        format!(r#"["\"", "password={C}", "\":" "#),
+        format!(r#"x["\"", "password={C}", "\":"]"#),
+        // th-3696t2: a token out of place after a sensitive value, or
+        // anywhere: string+string, string+container, container+number,
+        // literal+string, white space between, nested, two roots, trailing
+        // garbage, a missing `:` or `,`.
+        format!(r#"{{"password":"prefix""{C}"}}"#),
+        format!(r#"{{"password":"prefix"["{C}"]}}"#),
+        format!(r#"{{"password":[]"{C}"}}"#),
+        "{\"password\":[]4111111111111111}".to_owned(),
+        format!(r#"{{"password":null"{C}"}}"#),
+        format!(r#"{{"password":true "{C}"}}"#),
+        format!(r#"{{"password": "a" "{C}"}}"#),
+        format!(r#"[{{"a":[{{"password":"a""{C}"}}]}}]"#),
+        format!(r#"{{"a":{{"b":[1,{{"password":{{}}"{C}"}}]}}}}"#),
+        format!(r#"{{"a":"b" "password":"{C}"}}"#),
+        format!(r#"{{"a" "password":"{C}"}}"#),
+        format!(r#"{{"a":1}}{{"password":"{C}"}}"#),
+        format!(r#"{{"a":1}} {{"password":"{C}"}}"#),
+        format!(r#"{{"a":1}} password={C}"#),
+        format!(r#"["a" "password={C}"]"#),
+        format!(r#"["a",,"password={C}"]"#),
+        format!(r#"{{"a":1,,"password":"{C}"}}"#),
+        format!(r#"{{"password"::"{C}"}}"#),
+        format!(r#"{{"password":"{C}",}}"#),
+    ] {
+        out.push((body.into_bytes(), false));
+    }
+    // th-27rme1: a string that decodes to JSON fragments that do not start
+    // a document (a word, a BOM, a no-break or ideographic space, a log
+    // prefix before them), whose escaped quotes read as a quoted key across
+    // the fragments around a bare sensitive pair.
+    for prefix in ["x", "\u{feff}", "\u{a0}", "\u{3000}", "log: ", " "] {
+        let inner = format!(r#"{prefix}["\"", "password={C}", "\":"]"#);
+        out.push((json!({ "note": inner }).to_string().into_bytes(), true));
+        out.push((json!([inner]).to_string().into_bytes(), true));
+        out.push((Value::String(inner).to_string().into_bytes(), true));
+    }
+    // th-3696t2: the same breaks inside an embedded-JSON string, in a
+    // valid body.
+    for inner in [
+        format!(r#"{{"password":"prefix""{C}"}}"#),
+        format!(r#"{{"password":[]"{C}"}}"#),
+        format!(r#"["a" "password={C}"]"#),
+        format!(r#"{{"a":1}} {{"password":"{C}"}}"#),
+    ] {
+        out.push((json!({ "note": inner }).to_string().into_bytes(), true));
+    }
+    out
+}
+
+/// bn-oex6 (th-2bh6sf): every JSON-routed body is read by the one JSON
+/// walker however deep or broken it is: no canary survives, a valid body
+/// stays valid, and a second pass changes nothing. Every case is counted
+/// before the test fails.
+#[test]
+fn the_json_walker_withholds_every_canary_however_deep_or_cut() {
+    let r = Redactor::standard();
+    let headers = super::fixtures::headers(&[(b"Content-Type", b"application/json")]);
+    let cases = json_walker_cases();
+    let (mut leaked, mut broken, mut unstable) = (Vec::new(), Vec::new(), Vec::new());
+    for (body, valid) in &cases {
+        let out = r.body_bytes(&headers, body);
+        let shown = String::from_utf8_lossy(&out);
+        let short = |t: &str| t.chars().take(160).collect::<String>();
+        if contains(&out, "LEAK-oex6") || contains(&out, "4111111111111111") {
+            leaked.push(short(&shown));
+        }
+        // serde reads 128 levels: a deeper valid body is checked by its
+        // brackets (the walker's own stack), not by serde.
+        let n = body.iter().take_while(|&&b| b == b'[').count();
+        if *valid && n <= 100 && serde_json::from_slice::<Value>(&out).is_err() {
+            broken.push(short(&shown));
+        }
+        let shape = |b: &[u8]| {
+            (
+                b.iter().take_while(|&&c| c == b'[').count(),
+                b.iter().rev().take_while(|&&c| c == b']').count(),
+            )
+        };
+        if *valid && n > 100 && shape(&out) != shape(body) {
+            broken.push(short(&shown));
+        }
+        if r.body_bytes(&headers, &out) != out {
+            unstable.push(short(&shown));
+        }
+    }
+    assert!(
+        leaked.is_empty() && broken.is_empty() && unstable.is_empty(),
+        "{} of {} leak, {} no longer JSON, {} not idempotent:\nleak: {leaked:#?}\nbroken: {broken:#?}\nunstable: {unstable:#?}",
+        leaked.len(),
+        cases.len(),
+        broken.len(),
+        unstable.len()
+    );
+}
+
 // ---- property tests ------------------------------------------------------
 
 mod props {
@@ -772,7 +943,39 @@ mod props {
             Just("note".to_owned()),
             "[a-z]{1,6}",
             "[ -~]{0,6}",
+            tricky(),
         ]
+    }
+
+    /// bn-oex6: a string made of the pieces that look like structure to the
+    /// text tokenizer: quotes, escaped quotes (`\"`, `\\\"` once encoded),
+    /// a quote or escaped quote before `:` or `=`, separators, brackets and
+    /// sensitive names. A third of the leaves and some keys are one, so
+    /// nearly every case holds several and this class runs on every run.
+    fn tricky() -> impl Strategy<Value = String> {
+        let piece = prop_oneof![
+            Just("\""),
+            Just("\\\""),
+            Just("\\\\\""),
+            Just("\":"),
+            Just("\\\":"),
+            Just("\\\"="),
+            Just(":"),
+            Just("="),
+            Just("\\"),
+            Just("\n"),
+            Just(" "),
+            Just(","),
+            Just("{"),
+            Just("}"),
+            Just("["),
+            Just("]"),
+            Just("password"),
+            Just("token"),
+            Just("note"),
+            Just("x"),
+        ];
+        proptest::collection::vec(piece, 1..8).prop_map(|p| p.concat())
     }
 
     fn json() -> impl Strategy<Value = Value> {
@@ -781,6 +984,8 @@ mod props {
             any::<bool>().prop_map(Value::from),
             any::<i32>().prop_map(Value::from),
             "[ -~é\n\"\\\\]{0,12}".prop_map(Value::from),
+            tricky().prop_map(Value::from),
+            tricky().prop_map(Value::from),
         ];
         leaf.prop_recursive(4, 24, 4, |inner| {
             prop_oneof![

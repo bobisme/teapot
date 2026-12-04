@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3acfc204bd091f83f2c721048ed834cf933c0d582cd3b24a3fe08fc30437f1df # shrinks to value = Object {"note": String("\""), "o": Array [String("\":")]}, pretty = true
+cc f0d17acdf41b15c3f2fe1648e32cc5c76f8eee0c34e7342aa53563ceeb76cc75 # shrinks to value = Object {"note": String("password:{:")}, pretty = false
+cc 7cb7b40fbeda3aedd78b57e08bf7f0e1738c2dfced020d46dfaf74666dd6169f # shrinks to value = Object {"note": Object {"\\\":password\\\":[password": Null}}, pretty = false
+cc 3c7a5e2aa85d551ed7113bdd8dc58d542fef7a6f46f2453c371253aa5ff7213d # shrinks to value = Array [Array [String("password:[}password")]], pretty = false
+cc 9aad5ecc9ea10496a7b622a7b7086d3fb5f1bbdacee97f2eb89430e1b964e664 # shrinks to value = Object {"note": String("\\\":password:\\\\\"::")}, pretty = false
+cc 549e4b98a58766bc08e7cc4f22a0db52bc356dae9cf9aa1c6e9fe1c9b39ca2a4 # shrinks to value = Object {"note": String("password:}\\\":\\\":")}, pretty = false
+cc b1d2fc490509cb38d1305fd19d33770d77a205625da5ba9db831293d44db1b02 # shrinks to value = Array [String("\\\"password:\\\":\\\"")], pretty = false

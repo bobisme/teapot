@@ -843,6 +843,50 @@ Set-Cookie: sid=FLDSC13yf; Path=/; HttpOnly
     );
 }
 
+/// bn-oex6: a sensitive key whose value is a container, in a finding's
+/// text (`password: ["s"]`, `token={"a":"s"}`, and the same shown inside a
+/// string): every redacted format withholds the whole container
+/// (TESTMARKER-oex6-export-containers). Unredacted, it is there.
+#[test]
+fn a_container_value_under_a_sensitive_key_is_withheld_in_every_format() {
+    const SECRET: &str = "SECRETox6";
+    let text = format!(
+        r#"saw password: ["{SECRET}"] and token={{"a":"{SECRET}"}} and "{{\"secret\": [{{\"b\": \"{SECRET}\"}}]}}" here"#
+    );
+    let w = World::new();
+    w.fill(&[], |conn| {
+        job(conn, 1);
+        let mut f = finding(
+            "xss.reflected",
+            Severity::High,
+            "Container values",
+            &text,
+            endpoint(SHAPE_A, "shop.example.test", "GET", "/p"),
+            Some("query:q"),
+            &[],
+        );
+        f.remediation = format!("Stop echoing {text}.");
+        f.detail = json!({ "seen": text });
+        record(conn, &f, Some(1), 1);
+    });
+    let mut held = Vec::new();
+    for format in ["json", "sarif", "markdown"] {
+        let out = w.export(&["--as", format]);
+        assert!(out.contains("saw password:"), "{format}: {out}");
+        let n = out.matches(SECRET).count();
+        if n > 0 {
+            held.push(format!("{format}: {n} x {SECRET}"));
+        }
+    }
+    assert!(
+        held.is_empty(),
+        "the redacted export holds:\n{}",
+        held.join("\n")
+    );
+    let out = w.export(&["--no-redact"]);
+    assert!(out.matches(SECRET).count() >= 3, "{out}");
+}
+
 #[test]
 fn a_default_export_holds_no_marker_credential_in_any_format() {
     let w = fixture();

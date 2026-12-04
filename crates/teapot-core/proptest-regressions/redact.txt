@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7c0b1d7016f559c3d9adc9fa4fe11511d23f123ec644ec1afcc50884b605f4fb # shrinks to v = Object {":\\\"\\\\": String("LEAK-oex6"), "note": Object {"\\\\\"\"\\password\":\\\":\\\"": Number(0.0), "password": Null}}, w = Null, piece = "\"", op = 0, at = 8558382254671142808, pretty = false

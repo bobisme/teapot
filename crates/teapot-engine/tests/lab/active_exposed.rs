@@ -337,7 +337,10 @@ fn the_planted_files_are_found_each_once_and_no_value_is_kept() {
         .filter_map(Value::as_str)
         .collect();
     assert!(names.contains(&"DB_PASSWORD"), "{names:?}");
-    assert_eq!(env.detail["masked"], "KEY=****");
+    // The check writes `KEY=****`; a recorded finding goes through the
+    // redactor, which masks the value under `KEY` (bn-oex6: a run of `*`
+    // is no longer taken for withheld).
+    assert_eq!(env.detail["masked"], "KEY=[REDACTED]");
     let text = lab.everything(&rows);
     for secret in [pages::ENV_SECRET_MARKER, "db.internal.test", "testbed-salt"] {
         assert!(!text.contains(secret), "{secret} leaked into a finding");

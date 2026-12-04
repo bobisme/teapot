@@ -22,9 +22,10 @@
 //!   to its escaped closing quote ([`escaped_closing_quote`]), or bare
 //!   ([`End`]); a quote that never closes runs to the end of the text.
 
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
-
-use super::MASK;
 
 /// Most bytes of a quoted key read; a longer one has no name (fail closed).
 pub const KEY_MOST: usize = 256;
@@ -212,6 +213,11 @@ pub struct Key {
     /// For a bare name: the quote (or backtick) just before it, which the
     /// field it starts stands in (`'Authorization: v'`).
     pub enclosing: Option<u8>,
+    /// The contexts open where it starts (th-2vw1tg), read by [`keys`].
+    context: Context,
+    /// The key a reader out of budget reads the rest of the text as
+    /// (th-yscks1): its value is everything from its start.
+    rest: bool,
 }
 
 impl Key {
@@ -258,136 +264,67 @@ fn name_char_before(text: &[u8], i: usize) -> bool {
     })
 }
 
-/// Every key of `text`, in order of [`Key::start`].
-///
-/// Quoted keys (a quoted
-/// string followed by a separator, whatever its length) and bare names
-/// followed by one, a bare name inside a quoted key not counted. A key may
-/// stand inside the value of another; callers skip those inside a value they
-/// withhold.
+/// Every key of `text`, in order of [`Key::start`] ([`Reader::keys`]).
 #[must_use]
 pub fn keys(text: &[u8]) -> Vec<Key> {
-    let mut out = quoted_keys(text);
-    let quoted = out.len();
-    let inside =
-        |at: usize, out: &[Key]| out[..quoted].iter().any(|k| (k.start..k.end).contains(&at));
-    let mut i = 0;
-    while i < text.len() {
-        if name_char(text, i) == 0 || name_char_before(text, i) || inside(i, &out) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < text.len() {
-            let n = name_char(text, i);
-            if n == 0 {
-                break;
-            }
-            i += n;
-        }
-        // bn-13yf round 15: a name wrapped in text (`` `password` ``,
-        // `**Authorization**`, `[token]`, `«pin»`) closes its wrapper before
-        // the separator: a run of at most `WRAP_MOST` wrapper characters.
-        let wrap = wrapper_run(text, i);
-        let opener =
-            (start > 0 && matches!(text[start - 1], b'"' | b'\'' | b'`')).then(|| text[start - 1]);
-        let escaped = opener.is_some() && start > 1 && text[start - 2] == b'\\';
-        // A field stands in its quote (`'Authorization: v'`) only when the
-        // quote does not close around the name.
-        let enclosing = opener.filter(|_| wrap == 0);
-        let k = skip_space(text, i + wrap, escaped);
-        if !matches!(text.get(k), Some(b'=' | b':')) {
-            continue;
-        }
-        let ident = String::from_utf8_lossy(&text[start..i]);
-        // `_name_` (Markdown emphasis): the name inside the underscores.
-        let name = if ident.len() > 2 && ident.starts_with('_') && ident.ends_with('_') {
-            ident.trim_matches('_').to_owned()
-        } else {
-            ident.into_owned()
-        };
-        out.push(Key {
-            start,
-            end: i + wrap,
-            separator: k,
-            name: Some(name),
-            quote: None,
-            escaped,
-            enclosing,
-        });
-    }
-    out.sort_by_key(|k| k.start);
-    out
+    Reader::new(text).keys().collect()
 }
 
-/// The quoted keys of `text`, in order.
+/// The union of the values masked in one text (th-27rme1): no value
+/// hides another.
 ///
-/// A quoted string that is no key is still a string: its closing quote
-/// opens a key only when that key's name reads cleanly (`"", ": "` holds
-/// no key; `''token'=v` does), and escaped quoted strings inside it are
-/// read (`"{\"password\": 1}"`).
-fn quoted_keys(text: &[u8]) -> Vec<Key> {
-    let mut out = Vec::new();
-    // The quote bytes that closed a string that was no key.
-    let mut closers = std::collections::BTreeSet::new();
-    let mut i = 0;
-    while i < text.len() {
-        let q = text[i];
-        if !matches!(q, b'"' | b'\'') {
-            i += 1;
+/// Each span is a value's `(range, extent)`: the bytes masked, and the
+/// bytes it takes with its quotes ([`Value::extent`]). A span whose range
+/// lies inside another's range is dropped (the other masks it). Spans whose
+/// extents overlap are one group, masked over the union of their extents.
+/// Returns each region masked, the index of its first span (the one whose
+/// extent starts first) and how many spans it has: one span masks its range
+/// as it is written; a group masks its whole region once. It allocates
+/// [`UNION_PER_SPAN`] bytes per span (a caller charges them to its
+/// [`Reader::hold`]).
+#[must_use]
+pub fn union(spans: &[(Range<usize>, Range<usize>)]) -> Vec<(Range<usize>, usize, usize)> {
+    let mut by_range: Vec<usize> = (0..spans.len()).collect();
+    by_range.sort_by_key(|&i| (spans[i].0.start, std::cmp::Reverse(spans[i].0.end)));
+    let mut kept = Vec::with_capacity(spans.len());
+    let mut reach = 0;
+    for i in by_range {
+        let range = &spans[i].0;
+        if !kept.is_empty() && range.end <= reach {
             continue;
         }
-        let closer = closers.contains(&i);
-        let escaped = i > 0 && text[i - 1] == b'\\';
-        let close = if escaped {
-            escaped_closing_quote(text, i + 1, q)
-        } else {
-            closing_quote(text, i + 1, q)
-        };
-        let Some(close) = close else {
-            i += 1;
-            continue;
-        };
-        let end = close + if escaped { 2 } else { 1 };
-        let k = skip_space(text, end, escaped);
-        if !matches!(text.get(k), Some(b':' | b'=')) {
-            closers.insert(end - 1);
-            i += 1;
-            continue;
-        }
-        let name = decode_key(&text[i + 1..close], escaped);
-        // A quote that closed a string opens a key only when the key reads
-        // as one (`''k'=v`, a word quoted in a message); never one that
-        // hides its name (`"", ": "` is no key).
-        if closer && name.is_none() {
-            i += 1;
-            continue;
-        }
-        out.push(Key {
-            start: if escaped { i - 1 } else { i },
-            end,
-            separator: k,
-            name,
-            quote: Some(q),
-            escaped,
-            enclosing: None,
-        });
-        i = end;
+        reach = reach.max(range.end);
+        kept.push(i);
     }
-    out
+    kept.sort_by_key(|&i| (spans[i].1.start, std::cmp::Reverse(spans[i].1.end)));
+    // Each region, its first span, how many, and the union of their
+    // extents.
+    let mut out: Vec<(Range<usize>, usize, usize, Range<usize>)> = Vec::with_capacity(kept.len());
+    for i in kept {
+        let (range, extent) = &spans[i];
+        match out.last_mut() {
+            Some((region, _, count, reach)) if extent.start < reach.end => {
+                reach.end = reach.end.max(extent.end);
+                *region = reach.clone();
+                *count += 1;
+            }
+            _ => out.push((range.clone(), i, 1, extent.clone())),
+        }
+    }
+    out.into_iter()
+        .map(|(region, first, count, _)| (region, first, count))
+        .collect()
 }
 
-/// Where a bare value ends.
+/// Which delimiters end a value ([`value`]; th-1p6cny: its parts are read
+/// the same way for both).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
-    /// One word: to white space, `&`, `,`, `;`, a quote, a backtick, a
-    /// closing bracket, `>`, or a backslash before a quote. A mask in it
-    /// (`sid=[REDACTED]`) is one piece.
+    /// A word's: white space (ASCII or not), `,`, `;` or `&`.
     Word,
-    /// A header field's value: to the quote the field stands in
-    /// ([`Key::enclosing`]), or else past line breaks up to a line that
-    /// starts a new `Name:` field or is blank, or the end of the text
-    /// ([`field_end`]).
+    /// A header field's: the end of its lines, past continued ones, up to a
+    /// line that starts a new `Name:` field or is blank ([`field_end`]); a
+    /// field that opens with a quoted string ends as a word does.
     Field,
 }
 
@@ -400,150 +337,1311 @@ pub struct Value {
     pub after: usize,
     /// Its quote, when it is quoted (escaped or not).
     pub quote: Option<u8>,
+    /// The bytes it takes, its quotes included: from its start to
+    /// [`Value::after`] (th-27rme1, [`union`]).
+    pub extent: Range<usize>,
+    /// It opens with a container (`[..]`, `{..}`) or is read in more than
+    /// one part (bn-oex6, th-1p6cny).
+    pub container: bool,
 }
 
-/// The byte where the value of `key` starts, its opening quote included:
-/// past the separator and any white space after it.
+/// Most brackets a container value nests (bn-oex6); a deeper one runs to
+/// the end of the text (fail closed).
+pub const CONTAINER_MOST: usize = 64;
+
+/// The byte after the bracket that closes the container opened at `at`.
+///
+/// The container opens with `[` or `{`; brackets counted by kind, those inside quoted strings
+/// skipped ([`closing_quote`]; inside an escaped string, `\"..\"`, by
+/// [`escaped_closing_quote`]). `None` when it does not close: a string or
+/// bracket never closed, a closing bracket of the other kind, more than
+/// [`CONTAINER_MOST`] levels, a backslash outside a quoted string (it
+/// escapes nothing there: ambiguous), or, inside an escaped string, a bare
+/// `"` (the string that holds it ends there: the text is cut).
+///
+/// One question of one text; [`Reader::container_end`] answers many of the
+/// same text, each once.
+#[must_use]
+pub fn container_end(text: &[u8], at: usize, escaped: bool) -> Option<usize> {
+    Reader::new(text).container_end(at, escaped)
+}
+
+/// The byte where the value of `key` starts, its opening quote included.
+///
+/// Past the separator and any white space after it; for the key a reader
+/// out of budget reads the rest of the text as ([`Reader::keys`]), its
+/// first byte.
 #[must_use]
 pub fn value_start(text: &[u8], key: &Key) -> usize {
-    skip_space(text, key.separator + 1, key.escaped)
+    if key.rest {
+        key.start
+    } else {
+        skip_space(text, key.separator + 1, key.escaped)
+    }
 }
 
-/// The value of `key` in `text`, its bare end by `end`; `None` when it is
-/// empty.
+/// The value of `key` in `text`, read by the one value-end rule
+/// ([`Reader::value`]); `None` when it is empty. One value of one text: a
+/// caller that reads every key's value reads them through one [`Reader`].
 #[must_use]
 pub fn value(text: &[u8], key: &Key, end: End) -> Option<Value> {
-    let k = value_start(text, key);
-    let found = match (text.get(k), text.get(k + 1)) {
-        (None, _) => return None,
-        (Some(b'\\'), Some(&q @ (b'"' | b'\''))) => {
-            let (range, after) = escaped_closing_quote(text, k + 2, q)
-                .map_or((k + 2..text.len(), text.len()), |e| (k + 2..e, e + 2));
-            Value {
-                range,
-                after,
-                quote: Some(q),
+    Reader::new(text).value(key, end)
+}
+
+/// The contexts open where a key starts (th-2vw1tg).
+///
+/// Read in the one forward pass over the text that finds the keys
+/// ([`Keys`]): the innermost `[`/`{`, `(` and `<` not yet closed, and the
+/// last `"`, `'` and backtick after an even run of backslashes and the last
+/// `"` and `'` after exactly one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Context {
+    bracket: Option<usize>,
+    paren: Option<usize>,
+    angle: Option<usize>,
+    /// `"`, `'`, backtick; escaped `\"`, `\'`.
+    quotes: [Option<usize>; 5],
+}
+
+/// Most proven closers a key has ([`Reader::proofs`]): its bracket, paren
+/// and angle, and its five quotes.
+const PROOFS_MOST: usize = 8;
+
+/// A value read on from the end of one of its parts: what decides where it
+/// stops ([`Reader::value_end`]). Ordered by `at` first, so that the walks
+/// behind the key being read are dropped first ([`Reader::prune`]).
+///
+/// th-yscks1: the proven closers at or after `at` are kept as two 64-bit
+/// hashes of them under the reader's own random keys (24 bytes a walk, not
+/// 40): two walks with other closers share an answer only when both
+/// hashes collide, which no text can aim at.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Walk {
+    at: u32,
+    /// Escaped, a field's, opened by a quoted string.
+    flags: u8,
+    proofs: [u64; 2],
+}
+
+impl Walk {
+    fn new(hashers: &[RandomState; 2], at: usize, flags: [bool; 3], proofs: &[usize]) -> Self {
+        let mut ahead = [u32::MAX; PROOFS_MOST];
+        for (slot, &p) in ahead.iter_mut().zip(proofs.iter().filter(|&&p| p >= at)) {
+            *slot = pos(p);
+        }
+        Self {
+            at: pos(at),
+            flags: u8::from(flags[0]) | u8::from(flags[1]) << 1 | u8::from(flags[2]) << 2,
+            proofs: [hashers[0].hash_one(ahead), hashers[1].hash_one(ahead)],
+        }
+    }
+}
+
+/// The bytes a value walk goes on between two answers it keeps
+/// ([`Reader::value_end`], th-yscks1): another walk that joins it goes at
+/// most this far (and one part) before it finds one.
+const WALK_STRIDE: usize = 128;
+
+/// The fewest bytes a word run, a backslash run, a container or a bracket
+/// takes for its end to be kept (th-yscks1): a shorter one is read again
+/// when asked again, at most this many bytes.
+const MEMO_MIN: usize = 32;
+
+/// Most brackets of each kind a key's context keeps open
+/// ([`Keys`], th-yscks1); past it the oldest is forgotten: a key then
+/// stands in no bracket (it proves nothing, its value runs on).
+const STACK_MOST: usize = 4 * CONTAINER_MOST;
+
+/// Work a [`Reader`] may do per byte of its text before it reads every
+/// value left to the end of the text (fail closed, th-2vw1tg).
+const WORK_PER_BYTE: u64 = 64;
+
+/// The memory a [`Reader`] may hold beside its text, past twice the
+/// text's length (th-yscks1): [`memory_budget`].
+pub const MEMORY_SLACK: usize = 1 << 20;
+
+/// The bytes of memory a reader of a text of `len` bytes may hold beside it.
+///
+/// Its callers' spans included (th-yscks1): twice the text and
+/// [`MEMORY_SLACK`]. Past it the reader reads the rest of the text as one
+/// secret ([`Reader::keys`]), as past its work.
+#[must_use]
+pub const fn memory_budget(len: usize) -> usize {
+    len.saturating_mul(2).saturating_add(MEMORY_SLACK)
+}
+
+/// The bytes charged for one entry of a tree or a hash map of `K` to `V`:
+/// twice the pair (half-full nodes, a table not yet grown) and a word.
+const fn entry<K, V>() -> usize {
+    2 * std::mem::size_of::<(K, V)>() + 8
+}
+
+/// The bytes [`union`] allocates per span: its two orders of the spans and
+/// one region each.
+pub const UNION_PER_SPAN: usize = 2 * std::mem::size_of::<usize>()
+    + std::mem::size_of::<(Range<usize>, usize, usize, Range<usize>)>();
+
+/// A byte offset as kept in a reader's tables: a reader of a text longer
+/// than `u32::MAX` bytes reads none of it ([`Reader::spent`]).
+fn pos(i: usize) -> u32 {
+    u32::try_from(i).unwrap_or(u32::MAX)
+}
+
+/// A quote, a bracket or a run that does not close or end, in a reader's
+/// tables.
+const NONE: u32 = u32::MAX;
+
+/// The answers a [`Reader`] keeps, each found once; every entry is charged
+/// to its memory ([`Reader::hold`]), and those behind the key being read
+/// are dropped ([`Reader::prune`]).
+#[derive(Default)]
+struct Memo {
+    /// [`Reader::container_end`] by `(at, escaped)`: the byte after the
+    /// close ([`NONE`]: none), and the levels nested (with itself).
+    containers: HashMap<(u32, bool), (u32, u8)>,
+    /// The `)` or `>` that closes the `(` or `<` at a byte ([`NONE`]: none).
+    brackets: HashMap<u32, u32>,
+    /// The last starts asked whether a string opens there
+    /// ([`Reader::opens`]): the quote asked about per kind only moves on.
+    opens: [Option<(u32, bool)>; 8],
+    /// The next slot of `opens` to write.
+    open_slot: usize,
+    /// The byte past white space from a byte, escaped or not
+    /// ([`Reader::skip_space`]); none behind the byte the keys are read at.
+    spaces: BTreeMap<(u32, bool), u32>,
+    /// The bytes of the run of backslashes at a byte.
+    runs: BTreeMap<u32, u32>,
+    /// Word runs read: start to end (the ends only grow with the starts).
+    words: BTreeMap<u32, u32>,
+    /// The last header field's lines read: a line break and the end of the
+    /// field ([`field_end`]) from it.
+    field: Option<(usize, usize)>,
+    /// Where a value read on from a part end stops, and where its last part
+    /// ends ([`Reader::value_end`]).
+    walks: BTreeMap<Walk, (u32, u32)>,
+    work: u64,
+    /// The bytes held ([`Reader::hold`]).
+    held: usize,
+    /// The bytes held went past the budget once: the reader stays spent.
+    over: bool,
+}
+
+/// The quote kinds whose closes a [`Quotes`] keeps.
+const KINDS: [u8; 3] = *b"\"'`";
+
+/// Where the quotes of one text close (th-2vw1tg, th-yscks1): per kind, the
+/// sorted offsets of the quotes that can close a string, found in one
+/// forward pass. Its size is four bytes per such quote, never per byte.
+struct Quotes {
+    /// By kind: the quotes with an even run of backslashes before them
+    /// (the ones [`closing_quote`] stops at).
+    plain: [Vec<u32>; 3],
+    /// By kind: the quotes with a run of 1, 5, 9.. backslashes before them
+    /// (the ones [`escaped_closing_quote`] stops at).
+    escaped: [Vec<u32>; 3],
+}
+
+impl Quotes {
+    /// Calls `each(kind, escaped, at)` for every quote of `text` that can
+    /// close a string.
+    fn each(text: &[u8], mut each: impl FnMut(usize, bool, usize)) {
+        let mut run = 0usize;
+        for (i, &b) in text.iter().enumerate() {
+            if let Some(kind) = KINDS.iter().position(|&q| q == b) {
+                if run.is_multiple_of(2) {
+                    each(kind, false, i);
+                } else if run % 4 == 1 {
+                    each(kind, true, i);
+                }
+            }
+            run = if b == b'\\' { run + 1 } else { 0 };
+        }
+    }
+}
+
+/// The reader of one text (bn-oex6, th-2vw1tg): its keys, and their values.
+///
+/// Every value of every key of `text` read through it shares one answer to
+/// each question about the text (where a container, a bracket or a quote
+/// closes, where a word ends), so reading the keys and all their values
+/// takes work linear in the text. Every byte any of its scans steps over is
+/// counted ([`Reader::work`]), and every byte of memory it and its callers
+/// keep beside the text ([`Reader::hold`], th-yscks1). A reader that has done
+/// [`WORK_PER_BYTE`] work per byte or holds more than [`memory_budget`]
+/// reads no key past the byte it is at and every value left to the end of
+/// the text (fail closed); one of a text longer than `u32::MAX` bytes reads
+/// it all as one secret.
+pub struct Reader<'a> {
+    text: &'a [u8],
+    quotes: OnceCell<Option<Quotes>>,
+    memo: RefCell<Memo>,
+    /// The keys of the hashes of a walk's proofs ([`Walk`]).
+    hashers: [RandomState; 2],
+}
+
+impl<'a> Reader<'a> {
+    /// A reader of `text`.
+    #[must_use]
+    pub fn new(text: &'a [u8]) -> Self {
+        Self {
+            text,
+            quotes: OnceCell::new(),
+            memo: RefCell::new(Memo::default()),
+            hashers: [RandomState::new(), RandomState::new()],
+        }
+    }
+
+    /// Every key of the text, in order of [`Key::start`], read as the
+    /// caller asks for them.
+    ///
+    /// Quoted keys (a quoted string followed by a separator, whatever its
+    /// length) and bare names followed by one, each read on its own over
+    /// the whole text: no key hides another (th-27rme1). A bare name inside
+    /// a quoted key, a quoted key inside another, a key inside the value of
+    /// another: every one is a key, and a caller masks the union of the
+    /// values of the sensitive ones ([`union`]).
+    ///
+    /// th-2vw1tg, th-yscks1: read in one pass, every step counted with the
+    /// values' work and every table it keeps with their memory: where a
+    /// quote closes is looked up ([`Quotes`]), the white space after a
+    /// closing quote read once. A caller reads each key's value before it
+    /// asks for the next key: the answers behind it are dropped. A reader
+    /// out of work or memory at a byte reads no key there or past it:
+    /// everything from it on is the value of one last key with no name
+    /// (sensitive to every caller), masked to the end of the text (fail
+    /// closed).
+    pub fn keys(&self) -> Keys<'_, 'a> {
+        let _ = self.quotes();
+        Keys {
+            reader: self,
+            at: 0,
+            closers: BTreeSet::new(),
+            brackets: VecDeque::new(),
+            parens: VecDeque::new(),
+            angles: VecDeque::new(),
+            quotes: [None; 5],
+            run: 0,
+            done: false,
+        }
+    }
+
+    /// The quoted key whose quote is at `i`, when one opens there.
+    ///
+    /// A quoted string that is no key is still a string: its closing quote
+    /// opens a key only when that key's name reads cleanly (`"", ": "`
+    /// holds no key; `''token'=v` does), and escaped quoted strings inside
+    /// it are read (`"{\"password\": 1}"`). `closers` holds the quotes ahead
+    /// that closed a string or a key.
+    fn quoted_key(&self, i: usize, closers: &mut BTreeSet<u32>) -> Option<Key> {
+        let text = self.text;
+        let q = text[i];
+        let closer = closers.contains(&pos(i));
+        let escaped = i > 0 && text[i - 1] == b'\\';
+        let close = self.quote_close(i, escaped)?;
+        let end = close + if escaped { 2 } else { 1 };
+        let k = self.skip_space(end, escaped);
+        let mut close_here = || {
+            if closers.insert(pos(end - 1)) {
+                self.hold(entry::<u32, ()>());
+            }
+        };
+        if !matches!(text.get(k), Some(b':' | b'=')) {
+            close_here();
+            return None;
+        }
+        // decode_key reads a name of at most KEY_MOST bytes; a longer one
+        // it refuses unread.
+        let raw = close - (i + 1);
+        self.charge(if raw > KEY_MOST { 1 } else { raw + 1 });
+        let name = decode_key(&text[i + 1..close], escaped);
+        // A quote that closed a string opens a key only when the key reads
+        // as one (`''k'=v`, a word quoted in a message); never one that
+        // hides its name (`"", ": "` is no key).
+        if closer && name.is_none() {
+            return None;
+        }
+        // th-27rme1: the key hides nothing: what is inside it is read too,
+        // and its closing quote opens a key only as a closer does.
+        close_here();
+        Some(Key {
+            start: if escaped { i - 1 } else { i },
+            end,
+            separator: k,
+            name,
+            quote: Some(q),
+            escaped,
+            enclosing: None,
+            context: Context::default(),
+            rest: false,
+        })
+    }
+
+    /// The bare key whose name starts at `start`, when a separator follows
+    /// it.
+    fn bare_key(&self, start: usize) -> Option<Key> {
+        let text = self.text;
+        let mut i = start;
+        while i < text.len() {
+            let n = name_char(text, i);
+            if n == 0 {
+                break;
+            }
+            i += n;
+        }
+        // bn-13yf round 15: a name wrapped in text (`` `password` ``,
+        // `**Authorization**`, `[token]`, `«pin»`) closes its wrapper before
+        // the separator: a run of at most `WRAP_MOST` wrapper characters.
+        // bn-oex6: a longer run is read through to the separator (the
+        // name is judged as written: a sensitive one is withheld).
+        let wrap = wrapper_run_whole(text, i);
+        let opener =
+            (start > 0 && matches!(text[start - 1], b'"' | b'\'' | b'`')).then(|| text[start - 1]);
+        let escaped = opener.is_some() && start > 1 && text[start - 2] == b'\\';
+        // A field stands in its quote (`'Authorization: v'`) only when the
+        // quote does not close around the name.
+        let enclosing = opener.filter(|_| wrap == 0);
+        // The white space after one name is read for no other.
+        let k = skip_space(text, i + wrap, escaped);
+        self.charge(k - start + 1);
+        if !matches!(text.get(k), Some(b'=' | b':')) {
+            return None;
+        }
+        let ident = String::from_utf8_lossy(&text[start..i]);
+        // `_name_` (Markdown emphasis): the name inside the underscores.
+        let name = if ident.len() > 2 && ident.starts_with('_') && ident.ends_with('_') {
+            ident.trim_matches('_').to_owned()
+        } else {
+            ident.into_owned()
+        };
+        Some(Key {
+            start,
+            end: i + wrap,
+            separator: k,
+            name: Some(name),
+            quote: None,
+            escaped,
+            enclosing,
+            context: Context::default(),
+            rest: false,
+        })
+    }
+
+    /// The work done so far: bytes stepped over by every scan, the keys'
+    /// and the values'.
+    #[must_use]
+    pub fn work(&self) -> u64 {
+        self.memo.borrow().work
+    }
+
+    /// The bytes of memory held so far beside the text ([`Reader::hold`]).
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.memo.borrow().held
+    }
+
+    /// Whether the reader has done all the work it may or holds all the
+    /// memory it may ([`memory_budget`]), or its text is too long to read.
+    #[must_use]
+    pub fn spent(&self) -> bool {
+        let memo = self.memo.borrow();
+        let len = self.text.len();
+        u32::try_from(len).is_err() || memo.over || memo.work > WORK_PER_BYTE * len as u64 + 4096
+    }
+
+    fn charge(&self, n: usize) {
+        self.memo.borrow_mut().work += n as u64;
+    }
+
+    /// Charges `bytes` of memory kept for the text to the reader, before
+    /// they are allocated: its own tables, and what a caller keeps per
+    /// value (its spans, and their [`UNION_PER_SPAN`]). False when that is
+    /// past [`memory_budget`]: the caller allocates nothing, and the reader
+    /// is [`Reader::spent`] (th-yscks1).
+    pub fn hold(&self, bytes: usize) -> bool {
+        let mut memo = self.memo.borrow_mut();
+        memo.held = memo.held.saturating_add(bytes);
+        memo.over |= memo.held > memory_budget(self.text.len());
+        !memo.over
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut memo = self.memo.borrow_mut();
+        memo.held = memo.held.saturating_sub(bytes);
+    }
+
+    /// Drops the answers no value read from `start` on asks for: word runs
+    /// that end there or before, and the runs and walks before it.
+    fn prune(&self, start: usize) {
+        let s = pos(start);
+        let mut memo = self.memo.borrow_mut();
+        let mut freed = 0;
+        while memo.words.first_key_value().is_some_and(|(_, &to)| to <= s) {
+            memo.words.pop_first();
+            freed += entry::<u32, u32>();
+        }
+        while memo.runs.first_key_value().is_some_and(|(&at, _)| at < s) {
+            memo.runs.pop_first();
+            freed += entry::<u32, u32>();
+        }
+        while memo.walks.first_key_value().is_some_and(|(w, _)| w.at < s) {
+            memo.walks.pop_first();
+            freed += entry::<Walk, (u32, u32)>();
+        }
+        memo.held = memo.held.saturating_sub(freed);
+    }
+
+    /// Drops the white space read from at or before `i`: the keys are read
+    /// past it, and every value read starts after its key.
+    fn prune_spaces(&self, i: usize) {
+        let s = pos(i);
+        let mut memo = self.memo.borrow_mut();
+        let mut freed = 0;
+        while memo
+            .spaces
+            .first_key_value()
+            .is_some_and(|(&(from, _), _)| from <= s)
+        {
+            memo.spaces.pop_first();
+            freed += entry::<(u32, bool), u32>();
+        }
+        memo.held = memo.held.saturating_sub(freed);
+    }
+
+    /// The value of `key`, read by the one value-end rule
+    /// ([`Reader::value_end`]); `None` when it is empty.
+    #[must_use]
+    pub fn value(&self, key: &Key, end: End) -> Option<Value> {
+        let k = self.value_start(key);
+        let found = self.value_end(key, k, end);
+        (!found.range.is_empty()).then_some(found)
+    }
+
+    /// [`value_start`] of `key`: keys that share a separator share it,
+    /// read once.
+    #[must_use]
+    pub fn value_start(&self, key: &Key) -> usize {
+        if key.rest {
+            key.start
+        } else {
+            self.skip_space(key.separator + 1, key.escaped)
+        }
+    }
+
+    /// [`skip_space`] from `from`, read once.
+    fn skip_space(&self, from: usize, escaped: bool) -> usize {
+        let known = self
+            .memo
+            .borrow()
+            .spaces
+            .get(&(pos(from), escaped))
+            .copied();
+        if let Some(k) = known {
+            self.charge(1);
+            return k as usize;
+        }
+        let k = skip_space(self.text, from, escaped);
+        self.charge(k.saturating_sub(from) + 1);
+        if self.hold(entry::<(u32, bool), u32>()) {
+            self.memo
+                .borrow_mut()
+                .spaces
+                .insert((pos(from), escaped), pos(k));
+        }
+        k
+    }
+
+    /// Where the quotes of the text close, found the first time it is
+    /// asked; `None` when they do not fit in the reader's memory (it is
+    /// then [`Reader::spent`]).
+    fn quotes(&self) -> Option<&Quotes> {
+        self.quotes
+            .get_or_init(|| {
+                if u32::try_from(self.text.len()).is_err() {
+                    return None;
+                }
+                let mut counts = [[0usize; 3]; 2];
+                Quotes::each(self.text, |kind, escaped, _| {
+                    counts[usize::from(escaped)][kind] += 1;
+                });
+                self.charge(self.text.len());
+                let total: usize = counts.iter().flatten().sum();
+                if !self.hold(total * std::mem::size_of::<u32>()) {
+                    return None;
+                }
+                let mut quotes = Quotes {
+                    plain: counts[0].map(Vec::with_capacity),
+                    escaped: counts[1].map(Vec::with_capacity),
+                };
+                Quotes::each(self.text, |kind, escaped, at| {
+                    let list = if escaped {
+                        &mut quotes.escaped[kind]
+                    } else {
+                        &mut quotes.plain[kind]
+                    };
+                    list.push(pos(at));
+                });
+                self.charge(self.text.len());
+                Some(quotes)
+            })
+            .as_ref()
+    }
+
+    /// The bytes of the run of backslashes at `i`, read once.
+    fn backslash_run(&self, i: usize) -> usize {
+        let known = self.memo.borrow().runs.get(&pos(i)).copied();
+        if let Some(run) = known {
+            self.charge(1);
+            return run as usize;
+        }
+        let run = self
+            .text
+            .iter()
+            .skip(i)
+            .take_while(|&&c| c == b'\\')
+            .count();
+        self.charge(run + 1);
+        if run >= MEMO_MIN && self.hold(entry::<u32, u32>()) {
+            self.memo.borrow_mut().runs.insert(pos(i), pos(run));
+        }
+        run
+    }
+
+    /// bn-oex6 (th-1p6cny): the one value-end rule. Every value (bare,
+    /// wrapped, under a quoted or an escaped key, a header field's) is read
+    /// here: a sequence of parts ([`Reader::part_end`]: a word run, a
+    /// container, a quoted string of any kind, a backslash run, a mask),
+    /// and after each part the next byte decides. The value ends only at an
+    /// explicit delimiter: for [`End::Word`] white space (ASCII or not),
+    /// `,`, `;` or `&`; for [`End::Field`] the end of the field's lines
+    /// ([`field_end`]) (and, for a field that opens with a quoted string, a
+    /// word's delimiters); for both the closer of an enclosing context the
+    /// scanner has proven ([`Reader::proofs`]) or the end of the
+    /// text. Anything else (a quote, a backtick, a bracket, a letter, a
+    /// backslash, a mask) starts another part of the same value. A part
+    /// whose own end cannot be proven (a string or a container never
+    /// closed) runs the value to the end of the text, and so does every
+    /// value read once the reader is [`Reader::spent`].
+    ///
+    /// A value of one quoted string is read inside its quotes; any other is
+    /// read whole from `k`.
+    fn value_end(&self, key: &Key, k: usize, end: End) -> Value {
+        let text = self.text;
+        let rest = Value {
+            range: k..text.len(),
+            after: text.len(),
+            quote: None,
+            extent: k..text.len(),
+            container: true,
+        };
+        if key.rest || self.spent() {
+            return rest;
+        }
+        let proofs = self.proofs(key);
+        let mut i = k;
+        // The first part, and how many there are (no list of them).
+        let mut first = None;
+        let mut parts = 0usize;
+        // The end of the last part (a field's white space after its last
+        // part is not taken).
+        let mut last = k;
+        // The part ends this walk passed and keeps, one at least every
+        // WALK_STRIDE bytes: where another walk with the same proofs that
+        // reaches one goes on the same way (th-2vw1tg, th-yscks1).
+        let mut passed: Vec<Walk> = Vec::new();
+        let mut keep_at = k;
+        let mut more = false;
+        while i < text.len() {
+            self.charge(1);
+            if self.spent() {
+                return rest;
+            }
+            // A field reads through its white space and separators to its
+            // line end, unless it opens with a quoted string: then it ends as
+            // a word does.
+            let quoted_first = matches!(first, Some(Part::Quoted(..)));
+            if i == last && parts > 0 {
+                let flags = [key.escaped, end == End::Field, quoted_first];
+                let walk = Walk::new(&self.hashers, i, flags, &proofs);
+                let known = self.memo.borrow().walks.get(&walk).copied();
+                if let Some((stop, end_of_parts)) = known {
+                    more = end_of_parts as usize > i;
+                    i = stop as usize;
+                    last = end_of_parts as usize;
+                    break;
+                }
+                if i >= keep_at {
+                    if !self.hold(entry::<Walk, (u32, u32)>()) {
+                        return rest;
+                    }
+                    passed.push(walk);
+                    keep_at = i + WALK_STRIDE;
+                }
+            }
+            if self.delimiter(i, end) || proofs.binary_search(&i).is_ok() {
+                break;
+            }
+            if end == End::Field && filler(text[i]) {
+                if quoted_first && self.delimiter(i, End::Word) {
+                    break;
+                }
+                i += 1;
+                continue;
+            }
+            let (stop, part) = self.part_end(i, key.escaped);
+            first.get_or_insert(part);
+            parts += 1;
+            i = stop;
+            last = stop;
+        }
+        let mut doubled = 0;
+        {
+            let mut memo = self.memo.borrow_mut();
+            for walk in passed {
+                if memo.walks.insert(walk, (pos(i), pos(last))).is_some() {
+                    doubled += 1;
+                }
             }
         }
-        (Some(&q @ (b'"' | b'\'')), _) => {
-            let (range, after) = closing_quote(text, k + 1, q)
-                .map_or((k + 1..text.len(), text.len()), |e| (k + 1..e, e + 1));
-            Value {
-                range,
-                after,
+        self.release(doubled * entry::<Walk, (u32, u32)>());
+        let stop = if end == End::Field { last } else { i };
+        match first {
+            Some(Part::Quoted(q, from, to)) if parts == 1 && !more => Value {
+                range: from..to,
+                after: stop,
                 quote: Some(q),
-            }
-        }
-        _ => {
-            // bn-13yf round 15: a bare word in a wrapper (`` `v` ``, `**v**`)
-            // starts inside it.
-            let wrap = wrapper_run(text, k);
-            let k = if end == End::Word
-                && wrap > 0
-                && !text[k..].starts_with(MASK)
-                && word_end(text, k + wrap) > k + wrap
-            {
-                k + wrap
-            } else {
-                k
-            };
-            let stop = match end {
-                End::Word => word_end(text, k),
-                End::Field => key.enclosing.map_or_else(
-                    || field_end(text, k),
-                    |q| {
-                        if key.escaped {
-                            escaped_closing_quote(text, k, q)
-                        } else {
-                            closing_quote(text, k, q)
-                        }
-                        .unwrap_or(text.len())
-                    },
-                ),
-            };
-            Value {
+                extent: k..stop.max(to),
+                container: false,
+            },
+            _ => Value {
                 range: k..stop,
                 after: stop,
                 quote: None,
+                extent: k..stop,
+                container: more || parts > 1 || matches!(text.get(k), Some(b'[' | b'{')),
+            },
+        }
+    }
+
+    /// The bytes at which a value of `key` ends by the closer of a context
+    /// that encloses the key, proven (th-1p6cny), sorted; each question
+    /// answered once (th-2vw1tg). A `]` or `}` that closes, by
+    /// [`Reader::container_end`], the innermost container open where the
+    /// key starts ([`Context`]); a `)` or `>` that closes the innermost `(`
+    /// or `<` open there; a quote (`"`, `'`, backtick, or an escaped
+    /// `\"`/`\'`, its backslash) that closes, by its quote reader, the last
+    /// one before the key, when that one stands where a string opens
+    /// ([`Reader::opens`]; the quote the key's name stands just inside also
+    /// after white space). In every case the byte after the closer must be
+    /// white space, `,`, `;`, `&`, a closing bracket or the end of the text
+    /// (in an escaped context also `"`, the string that shows it): a closer
+    /// glued to more text proves nothing.
+    fn proofs(&self, key: &Key) -> Vec<usize> {
+        let text = self.text;
+        let ctx = &key.context;
+        let glued = |p: usize, width: usize| {
+            !text.get(p + width).is_none_or(|&b| {
+                b.is_ascii_whitespace()
+                    || matches!(b, b',' | b';' | b'&' | b']' | b'}' | b')' | b'>')
+                    || (key.escaped && b == b'"')
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(close) = ctx.bracket.and_then(|o| self.container_end(o, key.escaped)) {
+            out.push((close - 1, 1));
+        }
+        for o in [ctx.paren, ctx.angle].into_iter().flatten() {
+            if let Some(close) = self.bracket_close(o) {
+                out.push((close, 1));
             }
         }
-    };
-    (!found.range.is_empty()).then_some(found)
+        for (kind, o) in ctx.quotes.iter().enumerate() {
+            let Some(o) = *o else {
+                continue;
+            };
+            let escaped = kind >= 3;
+            let start = if escaped { o - 1 } else { o };
+            // The quote the key's name stands just inside
+            // ([`Key::enclosing`]) opens after white space too
+            // (`--header 'Authorization: v'`).
+            let adjacent = key.enclosing == Some(text[o])
+                && o + 1 == key.start
+                && start > 0
+                && text[start - 1].is_ascii_whitespace();
+            if (adjacent || self.opens(start))
+                && let Some(close) = self.quote_close(o, escaped)
+            {
+                out.push((close, if escaped { 2 } else { 1 }));
+            }
+        }
+        let mut out: Vec<usize> = out
+            .into_iter()
+            .filter(|&(p, width)| !glued(p, width))
+            .map(|(p, _)| p)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether a value ends at `i` by its delimiters ([`Reader::value_end`]).
+    fn delimiter(&self, i: usize, end: End) -> bool {
+        let text = self.text;
+        match end {
+            End::Word => {
+                let b = text[i];
+                b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'&') || unicode_space(text, i)
+            }
+            End::Field => matches!(text[i], b'\r' | b'\n') && self.field_end(i) == i,
+        }
+    }
+
+    /// [`field_end`] from the line break at `i`: every line break inside
+    /// one field's lines ends the field at the same byte, found once.
+    fn field_end(&self, i: usize) -> usize {
+        if let Some((from, to)) = self.memo.borrow().field
+            && (from..=to).contains(&i)
+        {
+            return to;
+        }
+        let to = field_end(self.text, i);
+        self.charge(to - i + 1);
+        self.memo.borrow_mut().field = Some((i, to));
+        to
+    }
+
+    /// The end of the part of a value that starts at `i` (past `i`), and
+    /// what it is: a container to its matching bracket
+    /// ([`Reader::container_end`], with `escaped` its string grammar); a
+    /// `"`, `'` or backtick string to its closing quote ([`closing_quote`]);
+    /// a run of backslashes, with an escaped string after an odd one
+    /// ([`escaped_closing_quote`]); else a word run, up to a delimiter or
+    /// the start of another part. A container or string that does not
+    /// close runs to the end of the text (fail closed).
+    fn part_end(&self, i: usize, escaped: bool) -> (usize, Part) {
+        let text = self.text;
+        let len = text.len();
+        match text[i] {
+            b'[' | b'{' => (self.container_end(i, escaped).unwrap_or(len), Part::Other),
+            q @ (b'"' | b'\'') => self
+                .quote_close(i, false)
+                .map_or((len, Part::Other), |e| (e + 1, Part::Quoted(q, i + 1, e))),
+            b'`' => (
+                self.quote_close(i, false).map_or(len, |e| e + 1),
+                Part::Other,
+            ),
+            b'\\' => {
+                let run = self.backslash_run(i);
+                match text.get(i + run) {
+                    Some(&q @ (b'"' | b'\'')) if run % 2 == 1 => {
+                        let open = i + run + 1;
+                        self.quote_close(i + run, true)
+                            .map_or((len, Part::Other), |e| {
+                                let part = if run == 1 {
+                                    Part::Quoted(q, open, e)
+                                } else {
+                                    Part::Other
+                                };
+                                (e + 2, part)
+                            })
+                    }
+                    _ => (i + run, Part::Other),
+                }
+            }
+            _ => (self.word_end(i), Part::Other),
+        }
+    }
+
+    /// The end of the word run at `i`: its first character, then up to a
+    /// delimiter or the start of another part. A run read once is not read
+    /// again from inside it.
+    fn word_end(&self, i: usize) -> usize {
+        let text = self.text;
+        let len = text.len();
+        let at = pos(i);
+        let known = self
+            .memo
+            .borrow()
+            .words
+            .range(..=at)
+            .next_back()
+            .map(|(&f, &t)| (f, t));
+        if let Some((from, to)) = known
+            && from < at
+            && at < to
+        {
+            self.charge(1);
+            return to as usize;
+        }
+        let mut j = i + utf8_len(text[i]).min(len - i);
+        while j < len {
+            let c = text[j];
+            let next_part = matches!(
+                c,
+                b'[' | b'{' | b'"' | b'\'' | b'`' | b'\\' | b']' | b'}' | b')' | b'>'
+            );
+            if next_part
+                || c.is_ascii_whitespace()
+                || matches!(c, b',' | b';' | b'&')
+                || unicode_space(text, j)
+            {
+                break;
+            }
+            j += utf8_len(c).min(len - j);
+        }
+        self.charge(j - i);
+        if j - i >= MEMO_MIN
+            && self.hold(entry::<u32, u32>())
+            && self.memo.borrow_mut().words.insert(at, pos(j)).is_some()
+        {
+            self.release(entry::<u32, u32>());
+        }
+        j
+    }
+
+    /// Where the quote at `o` closes: the byte of its closing quote
+    /// ([`closing_quote`]), or escaped (the quote after one backslash) the
+    /// byte of the backslash before its closing one
+    /// ([`escaped_closing_quote`]); looked up in the sorted closers of its
+    /// kind ([`Quotes`]). `None` when it does not close, or the closers did
+    /// not fit in the reader's memory.
+    fn quote_close(&self, o: usize, escaped: bool) -> Option<usize> {
+        self.charge(1);
+        let kind = KINDS.iter().position(|&q| q == self.text[o])?;
+        let quotes = self.quotes()?;
+        let list = if escaped {
+            &quotes.escaped[kind]
+        } else {
+            &quotes.plain[kind]
+        };
+        let at = pos(o);
+        let close = *list.get(list.partition_point(|&c| c <= at))? as usize;
+        Some(if escaped { close - 1 } else { close })
+    }
+
+    /// The byte after the bracket that closes the container opened at `at`
+    /// ([`container_end`]), each container read once: a container nested
+    /// in one already read is not read again (th-2vw1tg), and the
+    /// containers open are kept on a stack of their own, at most
+    /// [`CONTAINER_MOST`] + 1 deep (th-yscks1: past that none of them
+    /// closes, fail closed).
+    #[must_use]
+    pub fn container_end(&self, at: usize, escaped: bool) -> Option<usize> {
+        if self.spent() {
+            return None;
+        }
+        let known = |start: usize| {
+            self.memo
+                .borrow()
+                .containers
+                .get(&(pos(start), escaped))
+                .copied()
+        };
+        if let Some((close, _)) = known(at) {
+            return (close != NONE).then_some(close as usize);
+        }
+        let text = self.text;
+        // A container that closes within MEMO_MIN bytes is read again when
+        // asked again; one that does not close is kept.
+        let remember = |start: usize, close: Option<usize>, levels: usize| {
+            if close.is_none_or(|c| c - start >= MEMO_MIN)
+                && self.hold(entry::<(u32, bool), (u32, u8)>())
+            {
+                let levels = u8::try_from(levels).unwrap_or(u8::MAX);
+                let close = close.map_or(NONE, pos);
+                self.memo
+                    .borrow_mut()
+                    .containers
+                    .insert((pos(start), escaped), (close, levels));
+            }
+        };
+        // Open containers: start, the byte reached, the most levels below.
+        let mut frames: Vec<(usize, usize, usize)> = vec![(at, at + 1, 0)];
+        let fail = |frames: &[(usize, usize, usize)]| {
+            for &(start, _, _) in frames {
+                remember(start, None, 0);
+            }
+            None
+        };
+        'frames: while let Some(&(start, mut i, mut below)) = frames.last() {
+            let closer = if text[start] == b'[' { b']' } else { b'}' };
+            while i < text.len() {
+                self.charge(1);
+                match text[i] {
+                    b'[' | b'{' => match known(i) {
+                        Some((close, levels)) if close != NONE => {
+                            below = below.max(usize::from(levels));
+                            i = close as usize;
+                        }
+                        Some(_) => return fail(&frames),
+                        None => {
+                            if frames.len() > CONTAINER_MOST {
+                                return fail(&frames);
+                            }
+                            let top = frames.len() - 1;
+                            frames[top] = (start, i, below);
+                            frames.push((i, i + 1, 0));
+                            continue 'frames;
+                        }
+                    },
+                    c @ (b']' | b'}') => {
+                        if c != closer {
+                            return fail(&frames);
+                        }
+                        let levels = below + 1;
+                        let close = (levels <= CONTAINER_MOST).then_some(i + 1);
+                        remember(start, close, levels);
+                        frames.pop();
+                        let Some(close) = close else {
+                            return fail(&frames);
+                        };
+                        let Some(parent) = frames.last_mut() else {
+                            return Some(close);
+                        };
+                        parent.1 = close;
+                        parent.2 = parent.2.max(levels);
+                        continue 'frames;
+                    }
+                    b'\\' if escaped && matches!(text.get(i + 1), Some(b'"' | b'\'')) => {
+                        let Some(close) = self.quote_close(i + 1, true) else {
+                            return fail(&frames);
+                        };
+                        i = close + 2;
+                    }
+                    // bn-oex6 (th-rvg6ax): a backslash means something only
+                    // in a quoted string; outside one the container is
+                    // ambiguous (`[\[x]` reads as one level or two): not
+                    // closed.
+                    b'\\' => return fail(&frames),
+                    b'"' if escaped => return fail(&frames),
+                    b'"' | b'\'' => {
+                        let Some(close) = self.quote_close(i, false) else {
+                            return fail(&frames);
+                        };
+                        i = close + 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            return fail(&frames);
+        }
+        None
+    }
+
+    /// The `)` or `>` that closes the `(` or `<` at `o`, its kind counted
+    /// from there; each bracket read once, at most [`CONTAINER_MOST`] + 1
+    /// open at a time (th-yscks1: past that none of them closes, and
+    /// proves nothing).
+    fn bracket_close(&self, o: usize) -> Option<usize> {
+        let known = |at: usize| self.memo.borrow().brackets.get(&pos(at)).copied();
+        if let Some(close) = known(o) {
+            return (close != NONE).then_some(close as usize);
+        }
+        let remember = |start: usize, close: Option<usize>| {
+            if close.is_none_or(|c| c - start >= MEMO_MIN) && self.hold(entry::<u32, u32>()) {
+                self.memo
+                    .borrow_mut()
+                    .brackets
+                    .insert(pos(start), close.map_or(NONE, pos));
+            }
+        };
+        let text = self.text;
+        let open = text[o];
+        let closer = if open == b'(' { b')' } else { b'>' };
+        let mut frames: Vec<(usize, usize)> = vec![(o, o + 1)];
+        'frames: while let Some(&(start, mut i)) = frames.last() {
+            while i < text.len() {
+                self.charge(1);
+                let b = text[i];
+                if b == open {
+                    match known(i) {
+                        Some(close) if close != NONE => {
+                            i = close as usize + 1;
+                            continue;
+                        }
+                        Some(_) => break,
+                        None if frames.len() > CONTAINER_MOST => break,
+                        None => {
+                            let top = frames.len() - 1;
+                            frames[top] = (start, i);
+                            frames.push((i, i + 1));
+                            continue 'frames;
+                        }
+                    }
+                }
+                if b == closer {
+                    remember(start, Some(i));
+                    frames.pop();
+                    let Some(parent) = frames.last_mut() else {
+                        return Some(i);
+                    };
+                    parent.1 = i + 1;
+                    continue 'frames;
+                }
+                i += 1;
+            }
+            // Never closed (or too deep): neither is any bracket open
+            // around it.
+            for &(start, _) in &frames {
+                remember(start, None);
+            }
+            return None;
+        }
+        None
+    }
+
+    /// Whether a string opens at `start` (a quote, or the backslash of an
+    /// escaped one): the start of the text, or after `=`, `:`, `,`, `(`,
+    /// `[` or `{` and white space. The last starts asked are kept: the
+    /// quote of a kind a key stands after only moves on.
+    fn opens(&self, start: usize) -> bool {
+        let at = pos(start);
+        let known = self
+            .memo
+            .borrow()
+            .opens
+            .iter()
+            .flatten()
+            .find(|(s, _)| *s == at)
+            .map(|&(_, opens)| opens);
+        if let Some(opens) = known {
+            return opens;
+        }
+        let before = self.text.iter().take(start).rev();
+        let spaces = before
+            .clone()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        self.charge(spaces + 1);
+        let opens = before
+            .clone()
+            .nth(spaces)
+            .is_none_or(|b| matches!(b, b'=' | b':' | b',' | b'(' | b'[' | b'{'));
+        let mut memo = self.memo.borrow_mut();
+        let slot = memo.open_slot;
+        memo.opens[slot] = Some((at, opens));
+        memo.open_slot = (slot + 1) % memo.opens.len();
+        opens
+    }
+}
+
+/// The keys of a text, read as they are asked for ([`Reader::keys`]).
+pub struct Keys<'r, 'a> {
+    reader: &'r Reader<'a>,
+    /// The next byte to read.
+    at: usize,
+    /// The quote bytes ahead that closed a string that was no key, or a
+    /// key.
+    closers: BTreeSet<u32>,
+    /// The `[`/`{`, `(` and `<` open ([`Context`]), the last
+    /// [`STACK_MOST`] of each.
+    brackets: VecDeque<u32>,
+    parens: VecDeque<u32>,
+    angles: VecDeque<u32>,
+    /// The last `"`, `'`, backtick after an even run of backslashes, and
+    /// `"`, `'` after one.
+    quotes: [Option<usize>; 5],
+    /// The backslashes just read.
+    run: usize,
+    done: bool,
+}
+
+impl Keys<'_, '_> {
+    /// Pushes the bracket at `i` on `stack`, its growth charged first (it
+    /// is [`STACK_MOST`] at most: past it the oldest is forgotten); over
+    /// budget it is not pushed (the reader is spent: no key is read on).
+    fn push(reader: &Reader<'_>, stack: &mut VecDeque<u32>, i: usize) {
+        if stack.len() == STACK_MOST {
+            stack.pop_front();
+        } else if stack.len() == stack.capacity() {
+            let more = stack.capacity().max(4).min(STACK_MOST - stack.len());
+            if !reader.hold(more * std::mem::size_of::<u32>()) {
+                return;
+            }
+            stack.reserve_exact(more);
+        }
+        stack.push_back(pos(i));
+    }
+
+    /// The contexts open before the byte at `self.at`.
+    fn context(&self) -> Context {
+        let last = |stack: &VecDeque<u32>| stack.back().map(|&o| o as usize);
+        Context {
+            bracket: last(&self.brackets),
+            paren: last(&self.parens),
+            angle: last(&self.angles),
+            quotes: self.quotes,
+        }
+    }
+
+    /// Reads the byte at `i` into the contexts.
+    fn step(&mut self, i: usize) {
+        let reader = self.reader;
+        let b = reader.text[i];
+        match b {
+            b'[' | b'{' => Self::push(reader, &mut self.brackets, i),
+            b']' | b'}' => {
+                self.brackets.pop_back();
+            }
+            b'(' => Self::push(reader, &mut self.parens, i),
+            b')' => {
+                self.parens.pop_back();
+            }
+            b'<' => Self::push(reader, &mut self.angles, i),
+            b'>' => {
+                self.angles.pop_back();
+            }
+            b'"' | b'\'' | b'`' => {
+                let kind = match b {
+                    b'"' => 0,
+                    b'\'' => 1,
+                    _ => 2,
+                };
+                if self.run.is_multiple_of(2) {
+                    self.quotes[kind] = Some(i);
+                }
+                if self.run == 1 && kind < 2 {
+                    self.quotes[kind + 3] = Some(i);
+                }
+            }
+            _ => {}
+        }
+        self.run = if b == b'\\' { self.run + 1 } else { 0 };
+    }
+
+    /// Drops the closers behind `i`.
+    fn pass_closers(&mut self, i: usize) {
+        let at = pos(i);
+        let mut freed = 0;
+        while self.closers.first().is_some_and(|&c| c < at) {
+            self.closers.pop_first();
+            freed += entry::<u32, ()>();
+        }
+        self.reader.release(freed);
+    }
+}
+
+impl Iterator for Keys<'_, '_> {
+    type Item = Key;
+
+    fn next(&mut self) -> Option<Key> {
+        let reader = self.reader;
+        let text = reader.text;
+        while !self.done && self.at < text.len() {
+            let i = self.at;
+            reader.prune_spaces(i);
+            if reader.spent() {
+                self.done = true;
+                return Some(Key {
+                    start: i,
+                    end: i,
+                    separator: i,
+                    name: None,
+                    quote: None,
+                    escaped: false,
+                    enclosing: None,
+                    context: Context::default(),
+                    rest: true,
+                });
+            }
+            reader.charge(1);
+            self.pass_closers(i);
+            let mut found = if matches!(text[i], b'"' | b'\'') {
+                reader.quoted_key(i, &mut self.closers)
+            } else if name_char(text, i) != 0 && !name_char_before(text, i) {
+                reader.bare_key(i)
+            } else {
+                None
+            };
+            // The contexts before `i` are the ones before the backslash of
+            // an escaped key at `i - 1`: a backslash opens or closes none.
+            if let Some(key) = &mut found {
+                key.context = self.context();
+            }
+            self.step(i);
+            self.at = i + 1;
+            if let Some(key) = found {
+                reader.prune(key.start);
+                return Some(key);
+            }
+        }
+        self.done = true;
+        None
+    }
+}
+
+/// One part of a value ([`Reader::part_end`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// A quoted string (`"v"`, `'v'`), or an escaped one (`\"v\"`): its
+    /// quote and the bytes inside.
+    Quoted(u8, usize, usize),
+    /// Anything else: a word run, a container, a backtick string, a
+    /// backslash run, a mask.
+    Other,
+}
+
+/// Bytes a header field's value reads through between its parts.
+const fn filler(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'&')
+}
+
+/// Whether a white space character outside ASCII (a no-break space, an em
+/// space) starts at `i`, as a word splitter sees it.
+fn unicode_space(text: &[u8], i: usize) -> bool {
+    let len = utf8_len(text[i]);
+    len > 1
+        && text
+            .get(i..i + len)
+            .and_then(|c| std::str::from_utf8(c).ok())
+            .and_then(|c| c.chars().next())
+            .is_some_and(char::is_whitespace)
+}
+
+/// The bytes of the UTF-8 character a lead byte `b` starts (1 for any
+/// other byte).
+const fn utf8_len(b: u8) -> usize {
+    match b {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    }
 }
 
 /// Most wrapper characters read around a bare name or value
 /// ([`super::WRAPPERS`]).
 pub const WRAP_MOST: usize = 4;
 
-/// The bytes of the run of wrapper characters ([`super::WRAPPERS`]) at
-/// `at`, at most [`WRAP_MOST`] of them.
-fn wrapper_run(text: &[u8], at: usize) -> usize {
+/// The bytes of the whole run of wrapper characters at `at`, past
+/// [`WRAP_MOST`] (bn-oex6: a run longer than the cap is read through, never
+/// stopped in).
+fn wrapper_run_whole(text: &[u8], at: usize) -> usize {
     let mut len = 0;
-    for _ in 0..WRAP_MOST {
-        let rest = &text[(at + len).min(text.len())..];
-        let width = match rest.first() {
-            None => break,
-            Some(b) if b.is_ascii() => 1,
-            Some(0xC0..=0xDF) => 2,
-            Some(0xE0..=0xEF) => 3,
-            Some(_) => 4,
-        };
-        let Some(c) = rest
-            .get(..width)
-            .and_then(|c| std::str::from_utf8(c).ok())
-            .and_then(|c| c.chars().next())
-        else {
-            break;
-        };
-        if !super::WRAPPERS.contains(&c) {
-            break;
+    loop {
+        let width = wrapper_char(text, at + len);
+        if width == 0 {
+            return len;
         }
         len += width;
     }
-    len
 }
 
-/// The end of a bare one-word value that starts at `k` ([`End::Word`]).
-fn word_end(text: &[u8], k: usize) -> usize {
-    let mut end = k;
-    while end < text.len() {
-        if text[end..].starts_with(MASK) {
-            end += MASK.len();
-            continue;
-        }
-        let b = text[end];
-        let stops = b.is_ascii_whitespace()
-            || matches!(
-                b,
-                b'&' | b',' | b';' | b'"' | b'\'' | b')' | b']' | b'}' | b'>' | b'`'
-            )
-            || (b == b'\\' && matches!(text.get(end + 1), Some(b'"' | b'\'')));
-        if stops {
-            break;
-        }
-        // White space outside ASCII (a no-break space, an em space) ends it
-        // too, as a word splitter sees it.
-        if b >= 0x80 {
-            let len = match b {
-                0xC0..=0xDF => 2,
-                0xE0..=0xEF => 3,
-                0xF0..=0xF7 => 4,
-                _ => 1,
-            };
-            let unicode_space = text
-                .get(end..end + len)
-                .and_then(|c| std::str::from_utf8(c).ok())
-                .and_then(|c| c.chars().next())
-                .is_some_and(char::is_whitespace);
-            if unicode_space {
-                break;
-            }
-            end += len.min(text.len() - end);
-            continue;
-        }
-        end += 1;
-    }
-    end
+/// The bytes of the wrapper character ([`super::WRAPPERS`]) at `at`; 0 when
+/// there is none.
+fn wrapper_char(text: &[u8], at: usize) -> usize {
+    let rest = &text[at.min(text.len())..];
+    let width = match rest.first() {
+        None => return 0,
+        Some(b) if b.is_ascii() => 1,
+        Some(0xC0..=0xDF) => 2,
+        Some(0xE0..=0xEF) => 3,
+        Some(_) => 4,
+    };
+    rest.get(..width)
+        .and_then(|c| std::str::from_utf8(c).ok())
+        .and_then(|c| c.chars().next())
+        .filter(|c| super::WRAPPERS.contains(c))
+        .map_or(0, |_| width)
 }
 
 /// The end of a header field's bare value that starts at `k`.
@@ -909,6 +2007,260 @@ pub fn field_cases() -> Vec<FieldCase> {
     out
 }
 
+/// The secret of the container matrix ([`container_cases`]).
+pub const CONTAINER_SECRET: &str = "CTNR0X6";
+
+/// One case of the container matrix (bn-oex6).
+#[derive(Debug, Clone)]
+pub struct ContainerCase {
+    /// The text a layer is given.
+    pub text: String,
+    /// Whether [`CONTAINER_SECRET`] must be withheld (a sensitive key) or
+    /// kept (a word of [`KEPT_WORDS`]).
+    pub withheld: bool,
+}
+
+/// Container values (`S` is the secret): a list, a list after another item,
+/// an object, a list of objects, three levels and more, quotes, escaped
+/// quotes, a backslash run and brackets inside strings, spacing, bare
+/// items, single quotes, lines; and ones that never close (cut, the other
+/// kind of bracket, nested past [`CONTAINER_MOST`]).
+fn container_values() -> Vec<String> {
+    let deep = CONTAINER_MOST + 6;
+    [
+        r#"["S"]"#.to_owned(),
+        r#"["a","S"]"#.to_owned(),
+        r#"{"a":"S"}"#.to_owned(),
+        r#"[{"t":"S"}]"#.to_owned(),
+        r#"{"a":[{"b":["S"]}]}"#.to_owned(),
+        r#"["x\"]","S"]"#.to_owned(),
+        r#"{"a":"}{][","b":"S"}"#.to_owned(),
+        r#"["\\","S"]"#.to_owned(),
+        r#"[ "a" , "S" ]"#.to_owned(),
+        "[a, S]".to_owned(),
+        "{a: S}".to_owned(),
+        "['x]', 'S']".to_owned(),
+        "[\n  \"a\",\n  \"S\"\n]".to_owned(),
+        r#"["a", "S""#.to_owned(),
+        r#"[{"a":"S"]"#.to_owned(),
+        format!("{}\"S\"{}", "[".repeat(deep), "]".repeat(deep)),
+    ]
+    .into_iter()
+    .map(|v| v.replace('S', CONTAINER_SECRET))
+    .collect()
+}
+
+/// The container matrix (bn-oex6).
+///
+/// Every sensitive name (and the words of
+/// [`KEPT_WORDS`], which keep the value) by every container value
+/// ([`container_values`]), the key bare with `:`, `=` and spacing, wrapped,
+/// quoted as JSON and escaped-quoted (JSON shown inside a string), and the
+/// value wrapped.
+#[must_use]
+pub fn container_cases() -> Vec<ContainerCase> {
+    let sensitive = super::sensitive_exact_names()
+        .iter()
+        .chain(super::sensitive_name_parts())
+        .map(|n| (*n, true));
+    let kept = KEPT_WORDS.iter().map(|n| (*n, false));
+    let mut out = Vec::new();
+    for (name, withheld) in sensitive.chain(kept) {
+        for value in container_values() {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            for text in [
+                format!("see {name}: {value} ok"),
+                format!("see {name}={value} ok"),
+                format!("see {name} :{value} ok"),
+                format!("see **{name}**: {value} ok"),
+                format!("see {name}: **{value}** ok"),
+                format!("got {{\"{name}\": {value}}} ok"),
+                format!("got \"{{\\\"{name}\\\": {escaped}}}\" ok"),
+            ] {
+                out.push(ContainerCase { text, withheld });
+            }
+        }
+    }
+    out
+}
+
+/// The wrapper-count matrix (bn-oex6, th-iio7gz).
+///
+/// Every sensitive name (and the words of [`KEPT_WORDS`], which keep the
+/// value) with 0 to [`WRAP_MOST`] + 2 wrapper characters (`*`, `_`, `~`,
+/// `«`, `「`) before the value, and as many after a bare key; the value a
+/// list or an object, closed or cut, a word, a quoted string, or a mask
+/// already there; the key bare, quoted as JSON and escaped-quoted (JSON
+/// shown inside a string).
+#[must_use]
+pub fn wrapper_count_cases() -> Vec<ContainerCase> {
+    let sensitive = super::sensitive_exact_names()
+        .iter()
+        .chain(super::sensitive_name_parts())
+        .map(|n| (*n, true));
+    let kept = KEPT_WORDS.iter().map(|n| (*n, false));
+    let values = [
+        r#"["S"]"#,
+        r#"{"a":"S"}"#,
+        r#"["a", "S""#,
+        r#"{"a":"S""#,
+        "S",
+        r#""S""#,
+        "[REDACTED]",
+    ]
+    .map(|v| v.replace('S', CONTAINER_SECRET));
+    let mut out = Vec::new();
+    for (name, withheld) in sensitive.chain(kept) {
+        for wrapper in ["*", "_", "~", "\u{ab}", "\u{300c}"] {
+            for count in 0..=WRAP_MOST + 2 {
+                let run = wrapper.repeat(count);
+                for value in &values {
+                    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+                    // A mask holds no secret: it is there for idempotence,
+                    // under a sensitive name.
+                    if !withheld && !value.contains(CONTAINER_SECRET) {
+                        continue;
+                    }
+                    for text in [
+                        format!("see {name}: {run}{value} ok"),
+                        format!("see {name}={run}{value} ok"),
+                        format!("see {run}{name}{run}: {value} ok"),
+                        format!("got {{\"{name}\": {run}{value}}} ok"),
+                        format!("got \"{{\\\"{name}\\\": {run}{escaped}}}\" ok"),
+                    ] {
+                        out.push(ContainerCase { text, withheld });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The backslash matrix (bn-oex6, th-rvg6ax).
+///
+/// Every sensitive name (and the words of [`KEPT_WORDS`], which keep the
+/// value) with a container value holding a run of 1 to 4 backslashes
+/// before `[`, `{`, `]`, `}`, `"` or `'`, outside and inside a quoted
+/// string, in a list and in an object, closed, closed by the other kind,
+/// cut, and nested past [`CONTAINER_MOST`]; the key bare, quoted as JSON
+/// and escaped-quoted (JSON shown inside a string).
+#[must_use]
+pub fn backslash_cases() -> Vec<ContainerCase> {
+    let sensitive = super::sensitive_exact_names()
+        .iter()
+        .chain(super::sensitive_name_parts())
+        .map(|n| (*n, true));
+    let kept = KEPT_WORDS.iter().map(|n| (*n, false));
+    let s = CONTAINER_SECRET;
+    let deep = CONTAINER_MOST + 6;
+    let mut values = Vec::new();
+    for run in 1..=4 {
+        let run = "\\".repeat(run);
+        for c in ['[', '{', ']', '}', '"', '\''] {
+            let hole = format!("{run}{c}x");
+            for (shape, close) in [
+                (format!("[{hole}] {s}"), ']'),
+                (format!("[\"{hole}\", \"{s}\""), ']'),
+                (format!("{{\"a\": {hole}, \"b\": \"{s}\""), '}'),
+                (format!("{{\"a\": \"{hole}\", \"b\": \"{s}\""), '}'),
+            ] {
+                let other = if close == ']' { '}' } else { ']' };
+                values.push(format!("{shape}{close}"));
+                values.push(format!("{shape}{other}"));
+                values.push(shape.clone());
+                values.push(format!(
+                    "{}{shape}{close}{}",
+                    "[".repeat(deep),
+                    "]".repeat(deep)
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (name, withheld) in sensitive.chain(kept) {
+        for value in &values {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            for text in [
+                format!("see {name}: {value} ok"),
+                format!("got {{\"{name}\": {value}}} ok"),
+                format!("got \"{{\\\"{name}\\\": {escaped}}}\" ok"),
+            ] {
+                out.push(ContainerCase { text, withheld });
+            }
+        }
+    }
+    out
+}
+
+/// The unproven-value matrix (bn-oex6, th-1ewnco and th-18kb3v).
+///
+/// Every sensitive name (and the words of [`KEPT_WORDS`], which keep the
+/// value) with a value whose close cannot be proven, the secret on the
+/// second or a later line (a container cut, closed by the other kind,
+/// nested past [`CONTAINER_MOST`], holding a backslash outside a string;
+/// a quoted string after wrappers never closed), and values that start
+/// with a mask and go on (`[REDACTED]X`, `*[REDACTED]X`,
+/// `[REDACTED][REDACTED]X`, a non-ASCII letter after it, a mask in a
+/// wrapper, quoted); the key bare, wrapped, quoted as JSON and
+/// escaped-quoted (JSON shown inside a string).
+#[must_use]
+pub fn unproven_cases() -> Vec<ContainerCase> {
+    let sensitive = super::sensitive_exact_names()
+        .iter()
+        .chain(super::sensitive_name_parts())
+        .map(|n| (*n, true));
+    let kept = KEPT_WORDS.iter().map(|n| (*n, false));
+    let s = CONTAINER_SECRET;
+    let deep = "[".repeat(CONTAINER_MOST + 6);
+    let mut values = Vec::new();
+    for gap in ["\n", "\n\n", "\r\n", "\nnext line\n"] {
+        values.extend([
+            format!("[{gap}\"{s}\""),
+            format!("[\"a\",{gap}\"{s}\""),
+            format!("{{\"a\":{gap}\"{s}\""),
+            format!("[{gap}\"{s}\"}}"),
+            format!("{{\"a\": [{gap}\"{s}\"}}"),
+            format!("{deep}{gap}\"{s}\""),
+            format!("[\\[x]{gap}{s}]"),
+            format!("[x\\{gap}{s}]"),
+            format!("**\"x{gap}{s}"),
+            format!("*'x{gap}{s}"),
+            format!("\"x{gap}{s}"),
+        ]);
+    }
+    for mark in [
+        "[REDACTED]",
+        "[REDACTED][REDACTED]",
+        "*[REDACTED]",
+        "**[REDACTED]",
+    ] {
+        values.extend([
+            format!("{mark}{s}"),
+            format!("{mark}\u{e9}{s}"),
+            format!("{mark}[{s}]"),
+            format!("\"{mark}{s}\""),
+            format!("`{mark}{s}`"),
+        ]);
+    }
+    let mut out = Vec::new();
+    for (name, withheld) in sensitive.chain(kept) {
+        for value in &values {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            for text in [
+                format!("see {name}: {value} ok"),
+                format!("see {name}={value}"),
+                format!("see **{name}**: {value} ok"),
+                format!("got {{\"{name}\": {value}}} ok"),
+                format!("got \"{{\\\"{name}\\\": {escaped}}}\" ok"),
+            ] {
+                out.push(ContainerCase { text, withheld });
+            }
+        }
+    }
+    out
+}
+
 /// Keys that are other names, not lookalikes (bn-13yf round 14).
 ///
 /// Non-ASCII
@@ -949,6 +2301,181 @@ pub fn kept_spellings() -> Vec<Spelling> {
     out
 }
 
+/// th-27rme1: JSON fragments shown as text, around a bare sensitive pair.
+///
+/// Their escaped quotes read as a quoted key across the fragments:
+/// `x["\"", "password=S", "\":"]`, after each prefix (none, a word, a BOM,
+/// a no-break space, an ideographic space, a log prefix), bare and as the
+/// string of a JSON document. The canary is [`CONTAINER_SECRET`]; each is
+/// withheld.
+#[must_use]
+pub fn fragment_cases() -> Vec<ContainerCase> {
+    let s = CONTAINER_SECRET;
+    let mut out = Vec::new();
+    for prefix in ["", "x", "\u{feff}", "\u{a0}", "\u{3000}", "log: "] {
+        for inner in [
+            format!(r#"{prefix}["\"", "password={s}", "\":"]"#),
+            format!(r#"{prefix}["\"", "password={s}"]"#),
+            format!(r#"{prefix}["\"", "note password={s} x", "\":"]"#),
+            format!(r#"{prefix}{{"a":"\"", "b":"token={s}", "c":"\":"}}"#),
+        ] {
+            let shown = serde_json::to_string(&inner).unwrap_or_default();
+            out.push(ContainerCase {
+                text: format!(r#"{{"note":{shown}}}"#),
+                withheld: true,
+            });
+            out.push(ContainerCase {
+                text: inner,
+                withheld: true,
+            });
+        }
+    }
+    out
+}
+
+/// The canary every part of a generated value carries (th-1p6cny,
+/// [`parts_case`]).
+pub const PART_SECRET: &str = "PRT0X7";
+
+/// The kept text after a generated value's delimiter ([`parts_case`]).
+pub const PART_KEPT: &str = "KEEP0X7";
+
+/// The sensitive name forms of [`parts_case`]: bare, wrapped (Markdown,
+/// backtick), JSON-quoted and escaped.
+pub const PART_NAMES: &[&str] = &[
+    "password",
+    "**password**",
+    "`token`",
+    "\"password\"",
+    "\\\"password\\\"",
+    "'api_key'",
+];
+
+/// The separators of [`parts_case`].
+pub const PART_SEPARATORS: &[&str] = &["=", ":", ": ", " = "];
+
+/// The delimiters that end a generated value ([`parts_case`]).
+pub const PART_DELIMITERS: &[&str] = &[" ", ",", ";", "&", "\n", "\t", "\u{a0}"];
+
+/// The parts of [`parts_case`]: its text (`#` is the canary), and whether
+/// it closes in plain text and in escaped text (JSON shown inside a
+/// string).
+pub const PARTS: &[(&str, bool, bool)] = &[
+    // Words, plain and not ASCII.
+    ("a#b", true, true),
+    ("\u{e9}#\u{fc}", true, true),
+    ("#\u{2014}x", true, true),
+    // Containers of both kinds, closed and cut.
+    ("[#]", true, true),
+    ("{a:#}", true, true),
+    ("[\"#\"]", true, false),
+    ("{\"a\":\"#\"}", true, false),
+    ("{\\\"a\\\":\\\"#\\\"}", false, true),
+    ("[#", false, false),
+    ("{\"a\":\"#", false, false),
+    // Strings of every quote, closed and cut.
+    ("\"#\"", true, true),
+    ("\"#", false, false),
+    ("'#'", true, true),
+    ("'#", false, false),
+    ("`#`", true, true),
+    ("`#", false, false),
+    ("\\\"#\\\"", true, true),
+    ("\\\"#", false, false),
+    // Wrapper runs.
+    ("**#", true, true),
+    ("\u{ab}#\u{bb}", true, true),
+    ("__#__", true, true),
+    // A mask.
+    ("[REDACTED]#", true, true),
+    // Backslash runs.
+    ("\\#", true, true),
+    ("\\\\#", true, true),
+    ("\\\\\\#", true, true),
+    // th-27rme1: a prefix and a JSON fragment list with escaped quotes
+    // around a bare sensitive pair (its escaped quotes read as a key whose
+    // value is a quote never closed: the end is not provable).
+    ("x[\"\\\"\", \"password=#\", \"\\\":\"]", false, false),
+    // Closing brackets no context opened.
+    ("]#", true, true),
+    ("}#", true, true),
+    (")#", true, true),
+    (">#", true, true),
+];
+
+/// One generated value under a sensitive name (th-1p6cny).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartsCase {
+    /// `name` `separator` the parts glued with no delimiter between them,
+    /// a delimiter, then `ok=` [`PART_KEPT`].
+    pub text: String,
+    /// Every part closes, so the value's end is provable and the kept text
+    /// must survive.
+    pub provable: bool,
+    /// The delimiter is white space: a path that reads the text as words
+    /// (a word with `=` read as a query, where `,` and `;` join) keeps the
+    /// kept text only then.
+    pub spaced: bool,
+}
+
+/// The case of name form `name`, separator `separator`, the parts
+/// `parts` and the delimiter `delimiter` (each an index into its list,
+/// taken modulo its length): every part carries [`PART_SECRET`].
+#[must_use]
+pub fn parts_case(name: usize, separator: usize, parts: &[usize], delimiter: usize) -> PartsCase {
+    let name = PART_NAMES[name % PART_NAMES.len()];
+    let escaped = name.starts_with('\\');
+    let mut text = format!(
+        "{name}{}",
+        PART_SEPARATORS[separator % PART_SEPARATORS.len()]
+    );
+    let mut provable = true;
+    for &p in parts {
+        let (part, plain, esc) = PARTS[p % PARTS.len()];
+        text.push_str(&part.replace('#', PART_SECRET));
+        provable &= if escaped { esc } else { plain };
+    }
+    let delimiter = PART_DELIMITERS[delimiter % PART_DELIMITERS.len()];
+    text.push_str(delimiter);
+    text.push_str("ok=");
+    text.push_str(PART_KEPT);
+    PartsCase {
+        text,
+        provable,
+        spaced: delimiter.chars().all(char::is_whitespace),
+    }
+}
+
+/// A [`parts_case`] drawn from `seed` (1 to 6 parts), for the callers
+/// without a property-test generator.
+#[must_use]
+pub fn seeded_parts_case(seed: u64) -> PartsCase {
+    // splitmix64.
+    let mut state = seed;
+    let mut next = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        usize::try_from((z ^ (z >> 31)) % 1_000_003).unwrap_or(0)
+    };
+    let name = next();
+    let separator = next();
+    let count = 1 + next() % 6;
+    let parts: Vec<usize> = (0..count).map(|_| next()).collect();
+    let delimiter = next();
+    parts_case(name, separator, &parts, delimiter)
+}
+
+/// How many generated cases a run reads: `PROPTEST_CASES`, else `default`.
+#[must_use]
+pub fn parts_cases_wanted(default: u64) -> u64 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,6 +2508,231 @@ mod tests {
         );
     }
 
+    /// bn-oex6: the JSON text `[{"note":["\""]},["\n\":"]]` (a string that
+    /// is one quote, then a string of a line break, a quote and a colon).
+    /// The text tokenizer knows no document: it pairs the escaped quote of
+    /// the first string with the one of the second, across the structural
+    /// quotes between them, and reads an escaped key that hides its name
+    /// (fail closed). So it must never run over a JSON body's raw text; the
+    /// JSON path walks the real strings and scans each one decoded.
+    #[test]
+    fn an_escaped_quote_and_colon_in_json_text_is_read_across_strings() {
+        let text = concat!(r#"[{"note":["\""]},"#, r#"["\n\":"]]"#).as_bytes();
+        let value = serde_json::json!([{"note": ["\""]}, ["\n\":"]]);
+        assert_eq!(serde_json::to_vec(&value).expect("json"), text);
+        let all = keys(text);
+        let escaped: Vec<&Key> = all.iter().filter(|k| k.escaped).collect();
+        assert_eq!(escaped.len(), 1, "{escaped:?}");
+        assert_eq!(escaped[0].name, None);
+        assert!(text[escaped[0].start..escaped[0].end].contains(&b'['));
+        // Each string of the document, read on its own, holds no key.
+        for s in ["\"", "\n\":"] {
+            assert!(keys(s.as_bytes()).is_empty(), "{s:?}");
+        }
+        // The redactor keeps the document a document, and as it was.
+        let r = super::super::Redactor::standard();
+        let out = r.body_bytes(&crate::flow::Headers::new(), text);
+        let back: serde_json::Value = serde_json::from_slice(&out)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out)));
+        assert_eq!(back, value);
+    }
+
+    /// bn-oex6: a mask after a wrapper (`*[REDACTED]`) is one value with
+    /// it (th-1p6cny: parts glued together are one value); a bracket that
+    /// opens no mask opens a container, withheld to its match or the end of
+    /// the text: redaction is idempotent.
+    #[test]
+    fn a_mask_after_a_wrapper_is_read_whole() {
+        let text = b"password:*[REDACTED]";
+        let v = value(text, &keys(text)[0], End::Word).expect("value");
+        assert_eq!(&text[v.range], b"*[REDACTED]");
+        let text = b"password:{[REDACTED]";
+        let v = value(text, &keys(text)[0], End::Word).expect("value");
+        assert_eq!(&text[v.range], b"{[REDACTED]");
+        assert!(v.container);
+        let r = super::super::Redactor::standard();
+        for (input, want) in [
+            (&b"password:{:"[..], &b"password:[REDACTED]"[..]),
+            (b"password:[}x", b"password:[REDACTED]"),
+            (b"password:[[x", b"password:[REDACTED]"),
+            // th-1ewnco: a container that does not close runs to the end
+            // of the text, past line breaks.
+            (b"password:*[x\nnext", b"password:[REDACTED]"),
+            (b"password:{[REDACTED]", b"password:[REDACTED]"),
+            (b"password: [[REDACTED], s2] ok", b"password: [REDACTED] ok"),
+            // th-1p6cny: a backslash run is a part of the value, and so is
+            // the string after it (cut: to the end of the text).
+            (br#"\":password:\\"::"#, br#"\":password:[REDACTED]"#),
+            (br#"password=ab\\"c"#, b"password=[REDACTED]"),
+            (br"password=ab\\c d", b"password=[REDACTED] d"),
+        ] {
+            let once = r.scrub(input);
+            assert_eq!(once, want, "{}", String::from_utf8_lossy(&once));
+            assert_eq!(r.scrub(&once), once, "{}", String::from_utf8_lossy(input));
+        }
+    }
+
+    /// bn-oex6 (th-iio7gz, th-1p6cny): a run of wrappers, however long, is
+    /// a part of the value and what is glued after it (a container, a
+    /// quoted string, a word) is another: the value is withheld whole, to
+    /// its delimiter; a key after a longer run is read through it. Each is
+    /// stable.
+    #[test]
+    fn the_byte_after_the_most_wrappers_is_read() {
+        let r = super::super::Redactor::standard();
+        for (input, want) in [
+            // `[` is a wrapper too: the run is longer than the most read.
+            (
+                &br#"password: ****["LEAK"] ok"#[..],
+                &b"password: [REDACTED] ok"[..],
+            ),
+            (br#"password: ***["LEAK"] ok"#, b"password: [REDACTED] ok"),
+            (br#"password: *****["LEAK"] ok"#, b"password: [REDACTED] ok"),
+            (b"password: ****LEAK ok", b"password: [REDACTED] ok"),
+            (br#"password: **"LEAK" ok"#, b"password: [REDACTED] ok"),
+            (
+                b"see **password*****: LEAK ok",
+                b"see **password*****: [REDACTED] ok",
+            ),
+        ] {
+            let once = r.scrub(input);
+            assert_eq!(
+                String::from_utf8_lossy(&once),
+                String::from_utf8_lossy(want),
+                "{}",
+                String::from_utf8_lossy(input)
+            );
+            assert_eq!(r.scrub(&once), once, "{}", String::from_utf8_lossy(input));
+        }
+        let wide = "password: \u{ab}\u{ab}\u{ab}\u{ab}{\"a\":\"LEAK\"} ok";
+        let once = r.scrub(wide.as_bytes());
+        assert_eq!(String::from_utf8_lossy(&once), "password: [REDACTED] ok");
+        assert_eq!(r.scrub(&once), once);
+    }
+
+    /// bn-oex6 (th-rvg6ax): a backslash escapes only inside a quoted
+    /// string. Outside one it makes the container ambiguous, so the value
+    /// runs to the end of its line; inside one the string reads as before.
+    #[test]
+    fn a_backslash_outside_a_string_makes_the_container_run_to_the_line_end() {
+        assert_eq!(container_end(br"[\[x] s]", 0, false), None);
+        assert_eq!(container_end(br#"["\[x", "s"] t"#, 0, false), Some(12));
+        assert_eq!(container_end(br#"[\"a\", \"s\"] t"#, 0, true), Some(14));
+        assert_eq!(container_end(br#"[\n \"s\"] t"#, 0, true), None);
+        let r = super::super::Redactor::standard();
+        for (input, want) in [
+            (
+                &br"password: [\[x] LEAK-oex6] ok"[..],
+                &b"password: [REDACTED]"[..],
+            ),
+            (
+                br#"password: ["\[x", "LEAK-oex6"] ok"#,
+                b"password: [REDACTED] ok",
+            ),
+        ] {
+            let once = r.scrub(input);
+            assert_eq!(
+                String::from_utf8_lossy(&once),
+                String::from_utf8_lossy(want)
+            );
+            assert_eq!(r.scrub(&once), once);
+        }
+    }
+
+    /// bn-oex6 (th-1ewnco, th-18kb3v): a value whose close is not proven
+    /// runs to the end of the text, past line breaks; a value that starts
+    /// with a mask is masked whole like any other, and a mask masks to
+    /// itself.
+    #[test]
+    fn an_unproven_value_runs_to_the_end_and_a_mask_is_plain_text() {
+        let r = super::super::Redactor::standard();
+        for (input, want) in [
+            (
+                &b"password: [\n\"LEAK-oex6\"\nmore"[..],
+                &b"password: [REDACTED]"[..],
+            ),
+            (b"password: **\"x\nLEAK-oex6\nmore", b"password: [REDACTED]"),
+            (
+                b"password:[REDACTED]LEAK-oex6 ok",
+                b"password:[REDACTED] ok",
+            ),
+            (
+                b"password:*[REDACTED]LEAK-oex6 ok",
+                b"password:[REDACTED] ok",
+            ),
+            (
+                b"password:[REDACTED][REDACTED]LEAK-oex6 ok",
+                b"password:[REDACTED] ok",
+            ),
+            (b"password: [REDACTED] ok", b"password: [REDACTED] ok"),
+            (
+                b"Authorization: [\n\nLEAK-oex6",
+                b"Authorization: [REDACTED]",
+            ),
+        ] {
+            let once = r.scrub(input);
+            assert_eq!(
+                String::from_utf8_lossy(&once),
+                String::from_utf8_lossy(want),
+                "{}",
+                String::from_utf8_lossy(input)
+            );
+            assert_eq!(r.scrub(&once), once);
+        }
+    }
+
+    /// th-2vw1tg: reading every key's value of a text takes work linear
+    /// in it, counted by the reader, never by the budget that masks the
+    /// rest: the reviewer's shape (`[password=` and many closers it cannot
+    /// prove), and its nested, escaped, paren, quote and many-keys
+    /// variants, at 1k, 10k and 100k.
+    #[test]
+    fn reading_every_value_is_linear() {
+        type Shape = fn(usize) -> String;
+        let shapes: [(&str, Shape); 7] = [
+            ("closers", |n| {
+                format!("[password={}{}", "a".repeat(n), "]x".repeat(n))
+            }),
+            ("nested", |n| {
+                format!("{{\"a\":[{{password={}{}", "a".repeat(n), "}x]x".repeat(n))
+            }),
+            ("escaped", |n| {
+                format!(r#"[\"password\":{}{}"#, "a".repeat(n), "]x".repeat(n))
+            }),
+            ("parens", |n| {
+                format!("(password={}{}", "a".repeat(n), ")x".repeat(n))
+            }),
+            ("quotes", |n| {
+                format!("\"password={}{}", "a".repeat(n), "\"x".repeat(n))
+            }),
+            ("keys in a value", |n| "password=".repeat(n / 9 + 1)),
+            ("keys in brackets", |n| {
+                format!(
+                    "{}{}",
+                    "[password=".repeat(n / 10 + 1),
+                    "]x".repeat(n / 10 + 1)
+                )
+            }),
+        ];
+        for (what, shape) in shapes {
+            for n in [1_000, 10_000, 100_000] {
+                let text = shape(n);
+                let reader = Reader::new(text.as_bytes());
+                for key in reader.keys() {
+                    let _ = reader.value(&key, End::Word);
+                    let _ = reader.value(&key, End::Field);
+                }
+                let len = text.len() as u64;
+                assert!(!reader.spent(), "{what} at {n}: the budget was spent");
+                assert!(
+                    reader.work() <= 24 * len,
+                    "{what} at {n}: work {} for {len} bytes",
+                    reader.work()
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_spelling_decodes_to_what_it_says() {
         for name in ["password", "pin", "x_api_key", "authenticity_token"] {
@@ -989,5 +2741,204 @@ mod tests {
                 assert_eq!(decode_key(s.escaped().as_bytes(), true), s.decoded, "{s:?}");
             }
         }
+    }
+
+    /// splitmix64 from `seed`: the draws of the generated texts below.
+    fn draws(seed: u64) -> impl FnMut(usize) -> usize {
+        let mut state = seed;
+        move |below| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            usize::try_from((z ^ (z >> 31)) % below as u64).unwrap_or(0)
+        }
+    }
+
+    /// Fragments of the adversarial texts: quotes of every kind after runs
+    /// of backslashes of every length, separators, keys, brackets, white
+    /// space and escapes.
+    const ADVERSARIAL: [&str; 24] = [
+        "\"",
+        "'",
+        "`",
+        "\\",
+        r#"\""#,
+        r#"\\""#,
+        r#"\\\""#,
+        r#"\\\\\""#,
+        r"\'",
+        r"\\\'",
+        "\\`",
+        ": ",
+        "=",
+        "password",
+        " ",
+        "\n",
+        "[",
+        "]",
+        "{",
+        "}",
+        "(",
+        ")",
+        "<",
+        "\\n",
+    ];
+
+    /// A text of `len` or a few more bytes drawn from [`ADVERSARIAL`].
+    fn adversarial(seed: u64, len: usize) -> String {
+        let mut draw = draws(seed);
+        let mut text = String::new();
+        while text.len() < len {
+            text.push_str(ADVERSARIAL[draw(ADVERSARIAL.len())]);
+        }
+        text
+    }
+
+    /// th-2vw1tg, th-yscks1: the closes looked up are the closes the quote
+    /// readers find, for every quote of texts made of quotes and
+    /// backslashes; the closers kept are four bytes each.
+    #[test]
+    fn every_quote_closes_where_its_reader_finds() {
+        let alphabet = *b"\"'`\\a ";
+        let mut draw = draws(7);
+        for _ in 0..3_000 {
+            let len = draw(40);
+            let text: Vec<u8> = (0..len).map(|_| alphabet[draw(alphabet.len())]).collect();
+            let reader = Reader::new(&text);
+            let quotes = text.iter().filter(|b| KINDS.contains(b)).count();
+            for (o, &q) in text.iter().enumerate() {
+                if !KINDS.contains(&q) {
+                    continue;
+                }
+                let shown = String::from_utf8_lossy(&text);
+                assert_eq!(
+                    reader.quote_close(o, false),
+                    closing_quote(&text, o + 1, q),
+                    "{shown} at {o}"
+                );
+                assert_eq!(
+                    reader.quote_close(o, true),
+                    escaped_closing_quote(&text, o + 1, q),
+                    "{shown} at {o}, escaped"
+                );
+            }
+            assert!(
+                reader.held() <= 4 * quotes,
+                "{} for {quotes}",
+                reader.held()
+            );
+            assert!(reader.work() <= 2 * len as u64 + 2 * 2 * quotes as u64 + 4);
+        }
+    }
+
+    /// th-2vw1tg: reading every key of a text and every value of each
+    /// takes work linear in it, all counted with one counter, and never
+    /// the budget that masks the rest: the reviewer's shape (a quote, many
+    /// `\\\"` it cannot close at, its close and a separator), its `'`,
+    /// backtick and escaped variants, keys sharing one close and one long
+    /// separator, and generated adversarial texts, at 1k, 10k and 100k.
+    #[test]
+    fn reading_every_key_and_value_is_linear() {
+        type Shape = fn(usize) -> String;
+        let shapes: [(&str, Shape); 8] = [
+            ("reviewer's", |n| {
+                format!("\"{}\": x", r#"\\\""#.repeat(n / 4))
+            }),
+            ("single quotes", |n| {
+                format!("'{}': x", r"\\\'".repeat(n / 4))
+            }),
+            ("backticks", |n| {
+                format!("password=`{}` x", r"\\\`".repeat(n / 4))
+            }),
+            ("backticks around keys", |n| {
+                format!("`{}`: x", r"\\\` a=".repeat(n / 7))
+            }),
+            ("escaped", |n| {
+                format!(r#"\"{}\": x"#, r#"\\\""#.repeat(n / 4))
+            }),
+            ("escaped, one long separator", |n| {
+                format!(r#"\"{}\"{}: x"#, r#"\\\""#.repeat(n / 8), " ".repeat(n / 2))
+            }),
+            ("escaped, a short name each", |n| {
+                format!(r#"\"{}\": x"#, r#"\\\"a"#.repeat(n / 5))
+            }),
+            ("keys in quotes", |n| {
+                format!("\"{}\": x", r#"\\\" password="#.repeat(n / 14))
+            }),
+        ];
+        let read = |what: &str, text: &str| {
+            let reader = Reader::new(text.as_bytes());
+            for key in reader.keys() {
+                let _ = reader.value(&key, End::Word);
+                let _ = reader.value(&key, End::Field);
+            }
+            let len = text.len() as u64;
+            assert!(!reader.spent(), "{what}: the budget was spent");
+            assert!(
+                reader.work() <= 24 * len,
+                "{what}: work {} for {len} bytes",
+                reader.work()
+            );
+        };
+        for n in [1_000, 10_000, 100_000] {
+            for (what, shape) in shapes {
+                read(&format!("{what} at {n}"), &shape(n));
+            }
+            for seed in 0..8 {
+                read(&format!("adversarial {seed} at {n}"), &adversarial(seed, n));
+            }
+        }
+    }
+
+    /// th-2vw1tg: a reader that runs out of work before it reads keys reads
+    /// none; the whole text is the value of a key with no name.
+    #[test]
+    fn a_reader_out_of_work_reads_the_rest_as_a_secret() {
+        let text = b"a password=s1 token=s2";
+        let reader = Reader::new(text);
+        reader.charge(usize::try_from(WORK_PER_BYTE).unwrap_or(64) * text.len() + 4096);
+        let keys: Vec<Key> = reader.keys().collect();
+        assert_eq!(keys.len(), 1, "{keys:?}");
+        assert!(keys[0].is_sensitive(|_| false));
+        let value = reader.value(&keys[0], End::Word).expect("value");
+        assert_eq!(value.range, 0..text.len());
+    }
+
+    /// th-yscks1: a reader whose memory runs out while its keys are read
+    /// reads no key past the byte it is at: everything from there is the
+    /// value of a key with no name, to the end of the text.
+    #[test]
+    fn a_reader_out_of_memory_reads_the_rest_as_a_secret() {
+        let text = b"a=1 password=s1 token=s2";
+        let reader = Reader::new(text);
+        let mut keys = reader.keys();
+        let first = keys.next().expect("a key");
+        assert_eq!(first.name.as_deref(), Some("a"));
+        assert!(!reader.hold(memory_budget(text.len()) + 1));
+        let rest: Vec<Key> = keys.collect();
+        assert_eq!(rest.len(), 1, "{rest:?}");
+        assert!(rest[0].is_sensitive(|_| false));
+        let value = reader.value(&rest[0], End::Word).expect("value");
+        assert_eq!(value.range, 1..text.len());
+    }
+
+    /// th-yscks1: the tables a reader keeps are sized by what it finds
+    /// (quotes, brackets, keys), never by the bytes of the text: a long
+    /// text of words, keys and values holds little beyond the slack.
+    #[test]
+    fn a_reader_holds_what_it_finds() {
+        let text = "a=1 b=\"two\" c=[3] the rest of a line\n".repeat(20_000);
+        let reader = Reader::new(text.as_bytes());
+        let mut most = 0;
+        for key in reader.keys() {
+            let _ = reader.value(&key, End::Word);
+            most = most.max(reader.held());
+        }
+        assert!(!reader.spent());
+        // The quotes (four bytes each, two per line) and what one line's
+        // keys keep.
+        let quotes = 2 * 20_000 * std::mem::size_of::<u32>();
+        assert!(most <= quotes + 4096, "{most} held, {quotes} of quotes");
     }
 }

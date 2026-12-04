@@ -238,9 +238,13 @@ fn record_words(redactor: &Redactor, text: &str, out: &mut String) {
         // wherever the word stands (after a backtick, in a quote).
         if core.contains("://") || core.starts_with("//") || core.contains('?') {
             out.push_str(&url_for_record(core));
-        } else if core.contains('=') {
+        } else if core.contains('=') && (!core.contains(['"', '\'', '`']) || core.contains('%')) {
             // `name=value&name2=value2` read as a query: each value under a
-            // sensitive name masked.
+            // sensitive name masked. bn-oex6 (th-1p6cny): not a word with
+            // quotes and no percent escape; the one tokenizer read its
+            // pairs ([`secret_params`]), and a query reading takes a
+            // value's opening quote into the mask and leaves its closing
+            // one glued after it, which a second pass reads as more value.
             let as_query =
                 String::from_utf8_lossy(&redactor.url(format!("?{core}").as_bytes())).into_owned();
             out.push_str(as_query.strip_prefix('?').unwrap_or(&as_query));
@@ -273,7 +277,8 @@ struct HeaderPair {
 fn header_pairs(redactor: &Redactor, text: &str) -> Vec<HeaderPair> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
-    for key in scan::keys(bytes) {
+    let reader = scan::Reader::new(bytes);
+    for key in reader.keys() {
         // bn-13yf round 14: a non-ASCII name is judged by the name it
         // imitates (`ascii_projection`, the one rule of teapot-core).
         let name = key.name.as_deref().map(|n| {
@@ -296,26 +301,44 @@ fn header_pairs(redactor: &Redactor, text: &str) -> Vec<HeaderPair> {
                 _ => continue,
             },
         };
-        if let Some(value) = scan::value(bytes, &key, End::Field) {
-            found.push(HeaderPair {
-                kind,
-                key: key.start,
-                value: value.range,
-            });
+        if let Some(value) = reader.value(&key, End::Field) {
+            // th-yscks1: what is kept per value is charged to the reader.
+            reader.hold(
+                2 * std::mem::size_of::<(HeaderPair, std::ops::Range<usize>)>()
+                    + std::mem::size_of::<(std::ops::Range<usize>, std::ops::Range<usize>)>()
+                    + scan::UNION_PER_SPAN,
+            );
+            found.push((
+                HeaderPair {
+                    kind,
+                    key: key.start,
+                    value: value.range.clone(),
+                },
+                value.extent,
+            ));
         }
     }
-    // In order, none inside another.
-    found.sort_by_key(|p| p.value.start);
-    let mut out: Vec<HeaderPair> = Vec::with_capacity(found.len());
-    for pair in found {
-        if out
-            .last()
-            .is_none_or(|last| pair.value.start >= last.value.end)
-        {
-            out.push(pair);
-        }
-    }
-    out
+    // In order, their union (th-27rme1, [`scan::union`]): one inside
+    // another is dropped, and pairs that overlap are one, withheld whole.
+    let spans: Vec<_> = found
+        .iter()
+        .map(|(p, extent)| (p.value.clone(), extent.clone()))
+        .collect();
+    scan::union(&spans)
+        .into_iter()
+        .map(|(region, first, count)| {
+            let (first, _) = &found[first];
+            HeaderPair {
+                kind: if count == 1 {
+                    first.kind
+                } else {
+                    HeaderKind::Word
+                },
+                key: first.key,
+                value: region,
+            }
+        })
+        .collect()
 }
 
 /// The names whose value is a credential only where an authentication
@@ -340,12 +363,13 @@ fn auth_context(text: &str) -> bool {
 /// the redactor's sensitive-name rules match (`token`, `password`,
 /// `signature`, `credential`, `client_secret`, `api_key`, ...), or an
 /// [`AUTH_PARAMS`] name where `auth` (the text quotes an authentication
-/// value). Values already withheld are left.
+/// value). A value that is a mask already masks to itself.
 fn secret_params(redactor: &Redactor, text: &str, auth: bool) -> Vec<std::ops::Range<usize>> {
     let bytes = text.as_bytes();
     let auth_param = |name: &str| auth && AUTH_PARAMS.iter().any(|p| name.eq_ignore_ascii_case(p));
     let mut found = Vec::new();
-    for key in scan::keys(bytes) {
+    let reader = scan::Reader::new(bytes);
+    for key in reader.keys() {
         // A key that hides its name is secret (fail closed).
         if !key.is_sensitive(|name| redactor.is_sensitive_name(name.as_bytes()) || auth_param(name))
         {
@@ -353,22 +377,23 @@ fn secret_params(redactor: &Redactor, text: &str, auth: bool) -> Vec<std::ops::R
         }
         // bn-13yf: one predicate for every form (`k=v`, `k: v`, `"k": v`):
         // a bare `name: value` that reads as prose (`the session: alice`)
-        // is withheld too, fail closed. A value already withheld (a bare
-        // `[REDACTED]` is cut at its `]`) is left.
-        if let Some(value) = scan::value(bytes, &key, End::Word)
-            && !text[value.range.start..].starts_with(&WITHHELD[..WITHHELD.len() - 1])
-        {
-            found.push(value.range);
+        // is withheld too, fail closed. bn-oex6 (th-18kb3v): a value that
+        // starts with a mask is masked whole like any other (a mask masks
+        // to itself).
+        if let Some(value) = reader.value(&key, End::Word) {
+            // th-yscks1: what is kept per value is charged to the reader.
+            reader.hold(
+                2 * std::mem::size_of::<(std::ops::Range<usize>, std::ops::Range<usize>)>()
+                    + scan::UNION_PER_SPAN,
+            );
+            found.push((value.range, value.extent));
         }
     }
-    found.sort_by_key(|v| v.start);
-    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(found.len());
-    for value in found {
-        if out.last().is_none_or(|last| value.start >= last.end) {
-            out.push(value);
-        }
-    }
-    out
+    // th-27rme1: their union; no value hides another.
+    scan::union(&found)
+        .into_iter()
+        .map(|(region, _, _)| region)
+        .collect()
 }
 
 /// The value of a credential header written to `out` by its kind.
@@ -1415,10 +1440,11 @@ mod tests {
             )),
             r#"session name "{\"Authorization\" : \"Digest [REDACTED]\"}" is not valid"#
         );
-        // A quote that never closes: withheld to the end of the text.
+        // A quote that never closes: withheld to the end of the text,
+        // whole (th-1p6cny: a part not proven closed).
         assert_eq!(
             message_for_record(&format!("{{\"Authorization\": \"{digest_plain}\nmore P1u")),
-            "{\"Authorization\": \"Digest [REDACTED]"
+            "{\"Authorization\": [REDACTED]"
         );
     }
 

@@ -44,4 +44,5 @@ zstd.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+dhat.workspace = true
 proptest.workspace = true

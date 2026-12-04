@@ -684,12 +684,7 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "teapot-core/src/redact/scan.rs",
-        "keys",
-        "slices the key name the tokenizer found to compare it; nothing it cuts is shown unredacted",
-    ),
-    (
-        "teapot-core/src/redact/scan.rs",
-        "wrapper_run",
+        "wrapper_char",
         "slices one character at an offset it measured to compare it with the wrapper set; nothing it cuts is shown",
     ),
     (
@@ -773,11 +768,6 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     (
         "teapot-api/src/registry/redaction.rs",
         "record_words",
-        RECORDED,
-    ),
-    (
-        "teapot-api/src/registry/redaction.rs",
-        "secret_params",
         RECORDED,
     ),
     (

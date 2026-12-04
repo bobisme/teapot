@@ -19,7 +19,10 @@
 //!   sensitive path parameter (`;jsessionid=...`).
 //! - **Bodies.** Form bodies and the fields of `multipart/form-data` by field
 //!   name; JSON by key, at any depth (a sensitive key's whole value is
-//!   masked); XML by element name. A coded body (gzip and the like) is
+//!   masked); XML by element name. A body that is a JSON document is read
+//!   as one: the secret formats and `password=...` pairs below are looked
+//!   for in each of its strings, decoded (and a string that is itself a JSON
+//!   document is redacted as one), never across its quotes. A coded body (gzip and the like) is
 //!   decoded first so the rules can see inside; one that cannot be decoded
 //!   completely is replaced whole, because it cannot be checked.
 //! - **Secret formats**, anywhere in a header value, a URL or a body, whatever
@@ -75,6 +78,14 @@ pub const MASK: &[u8] = b"[REDACTED]";
 pub const MAX_NESTING: u8 = 3;
 /// Most bytes of a decoded nested value it reads; a longer one is masked.
 const MAX_NESTED: usize = 16 * 1024;
+
+/// Most levels of JSON shown inside a JSON string that a JSON body is
+/// redacted through as JSON (bn-oex6); a string that starts a deeper one
+/// is masked whole (th-2bh6sf).
+const MAX_JSON_NESTING: u8 = 4;
+
+/// A JSON string that holds the mask.
+const QUOTED_MASK: &[u8] = b"\"[REDACTED]\"";
 
 /// `text` for an error message, at most `max` characters (bn-13yf).
 ///
@@ -502,27 +513,6 @@ fn normalise(name: &[u8]) -> String {
         .replace('-', "_")
 }
 
-fn mask_if_new(value: &[u8], f: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
-    if withheld(value) { value.to_vec() } else { f() }
-}
-
-/// Whether `value` is withheld already: masks only (`[REDACTED]`, two
-/// references masked side by side, with white space between), or a run of
-/// `*` (another masker's).
-fn withheld(value: &[u8]) -> bool {
-    if !value.is_empty() && value.iter().all(|&b| b == b'*') {
-        return true;
-    }
-    let mut rest = value.trim_ascii();
-    if rest.is_empty() {
-        return false;
-    }
-    while let Some(after) = rest.strip_prefix(MASK) {
-        rest = after.trim_ascii_start();
-    }
-    rest.is_empty()
-}
-
 impl Redactor {
     /// The built-in rules.
     #[must_use]
@@ -666,11 +656,42 @@ impl Redactor {
     /// hides its name is sensitive), the one separator rule, a value quoted
     /// to its closing quote ([`closing_quote`]) or the end, escaped-quoted,
     /// or one bare word ([`End::Word`]).
+    ///
+    /// th-27rme1: every key is read on its own and the values of the
+    /// sensitive ones are masked as their union ([`scan::union`]): a key
+    /// inside another key or inside a value hides nothing.
     fn named_values(&self, text: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(text.len());
-        let mut last = 0;
-        for key in scan::keys(text) {
-            if key.start < last || !key.is_sensitive(|n| self.is_sensitive_name(n.as_bytes())) {
+        type Span = (
+            std::ops::Range<usize>,
+            std::ops::Range<usize>,
+            Vec<u8>,
+            Option<bool>,
+        );
+        // The mask of a bare value that ends at `end`, under a `"` key
+        // (`Some(escaped)`) or not: under a `"` key a string (an escaped
+        // key's an escaped string, `\"k\": \"[REDACTED]\"`: the string that
+        // shows it goes on), so JSON stays JSON, unless a quote follows.
+        let bare_mask = |json: Option<bool>, end: usize| {
+            let quote_after = matches!(text.get(end), Some(b'"' | b'\''));
+            match json {
+                Some(escaped) if !quote_after => {
+                    let quote: &[u8] = if escaped { b"\\\"" } else { b"\"" };
+                    [quote, MASK, quote].concat()
+                }
+                _ => MASK.to_vec(),
+            }
+        };
+        let reader = scan::Reader::new(text);
+        // th-yscks1: what is kept per value is charged to the reader's
+        // memory (the span, the slack of the list it is in, and what the
+        // union allocates for it); past its budget the reader reads the
+        // rest of the text as one secret.
+        let span_bytes = 2 * std::mem::size_of::<Span>()
+            + std::mem::size_of::<(std::ops::Range<usize>, std::ops::Range<usize>)>()
+            + scan::UNION_PER_SPAN;
+        let mut spans: Vec<Span> = Vec::new();
+        for key in reader.keys() {
+            if !key.is_sensitive(|n| self.is_sensitive_name(n.as_bytes())) {
                 continue;
             }
             // bn-13yf round 16: the one header-kind decision. A field
@@ -682,20 +703,18 @@ impl Redactor {
                 .as_deref()
                 .map_or(HeaderKind::Word, |n| self.header_kind(n.as_bytes()));
             if kind.is_field() {
-                let Some(found) = scan::value(text, &key, End::Field) else {
+                let Some(found) = reader.value(&key, End::Field) else {
                     continue;
                 };
                 let v = &text[found.range.clone()];
                 let masked = mask_field(kind, v, MASK);
-                if masked == v {
-                    continue;
+                if masked != v {
+                    reader.hold(span_bytes + masked.capacity());
+                    spans.push((found.range, found.extent, masked, None));
                 }
-                out.extend_from_slice(&text[last..found.range.start]);
-                out.extend_from_slice(&masked);
-                last = found.range.end;
                 continue;
             }
-            let Some(found) = scan::value(text, &key, End::Word) else {
+            let Some(found) = reader.value(&key, End::Word) else {
                 continue;
             };
             let value = found.range;
@@ -706,25 +725,47 @@ impl Redactor {
             // keeps `null` and booleans).
             let json_literal =
                 quoted_key && !value_quoted && matches!(v, b"null" | b"true" | b"false");
-            // A value a finer rule withheld in part (`sid=[REDACTED]` of a
-            // cookie, `Digest [REDACTED]`), or a credential header's scheme
-            // before a value withheld already (`Authorization: Digest
-            // [REDACTED]`): its shape is kept.
-            let scheme = v.windows(MASK.len()).any(|w| w == MASK);
-            if withheld(v) || text[value.start..].starts_with(MASK) || json_literal || scheme {
+            // bn-oex6 (th-18kb3v): no value is taken for withheld because
+            // it holds or starts with a mask: the whole value is masked, and
+            // a mask masks to itself (idempotent).
+            if json_literal {
                 continue;
             }
-            out.extend_from_slice(&text[last..value.start]);
             // A bare value under a quoted key (JSON) is masked as a string,
-            // so JSON stays JSON.
-            if quoted_key && !value_quoted {
-                out.push(b'"');
-                out.extend_from_slice(MASK);
-                out.push(b'"');
+            // so JSON stays JSON. bn-oex6: not one read inside a wrapper
+            // (`"k":[v`, no JSON scalar): quotes there would be read as a
+            // new value on a second pass.
+            // bn-oex6 (th-18kb3v): only under a `"` key (JSON), and not
+            // before a quote (`'k'=[REDACTED]'`): quotes there would be
+            // read as a new value on a second pass.
+            let wrapped = value.start > reader.value_start(&key);
+            let json_key = key.quote == Some(b'"');
+            let json = json_key.then_some(key.escaped);
+            let written = if !value_quoted && !wrapped {
+                bare_mask(json, value.end)
             } else {
-                out.extend_from_slice(MASK);
+                MASK.to_vec()
+            };
+            reader.hold(span_bytes + written.capacity());
+            spans.push((value, found.extent, written, json));
+        }
+        let ranges: Vec<_> = spans
+            .iter()
+            .map(|(r, e, _, _)| (r.clone(), e.clone()))
+            .collect();
+        let mut out = Vec::with_capacity(text.len());
+        let mut last = 0;
+        for (region, first, count) in scan::union(&ranges) {
+            out.extend_from_slice(&text[last..region.start]);
+            let (_, _, written, json) = &spans[first];
+            if count == 1 {
+                out.extend_from_slice(written);
+            } else {
+                // th-27rme1: values that overlap are one, masked as the first
+                // key's bare value is, as a second pass reads it.
+                out.extend_from_slice(&bare_mask(*json, region.end));
             }
-            last = value.end;
+            last = region.end;
         }
         out.extend_from_slice(&text[last..]);
         out
@@ -894,17 +935,17 @@ impl Redactor {
     pub fn header_value(&self, name: &[u8], value: &[u8]) -> Option<Vec<u8>> {
         let n = normalise(name);
         let new = match n.as_str() {
-            "user_agent" if self.clearance_identity => mask_if_new(value, || MASK.to_vec()),
+            "user_agent" if self.clearance_identity => MASK.to_vec(),
             hint if self.clearance_identity
                 && (hint == "sec_ch_ua" || hint.starts_with("sec_ch_ua_")) =>
             {
-                mask_if_new(value, || MASK.to_vec())
+                MASK.to_vec()
             }
             other if URL_HEADERS.contains(&other) => self.url(value),
             // bn-13yf round 16: the one header-kind decision and field masker.
             _ => match self.header_kind(name) {
                 HeaderKind::NotSensitive => self.scrub(value),
-                HeaderKind::Word => mask_if_new(value, || MASK.to_vec()),
+                HeaderKind::Word => MASK.to_vec(),
                 kind => mask_field(kind, value, MASK),
             },
         };
@@ -946,11 +987,47 @@ impl Redactor {
         } else if content_type.contains("xml") {
             self.xml(bytes)
         } else if content_type.contains("json") || matches!(first, Some(b'{' | b'[')) {
-            self.json(bytes)
+            // bn-oex6 (th-2bh6sf): a JSON-routed body is read by the one
+            // JSON walker ([`Redactor::json`]), valid or not, however deep:
+            // the whole-text scanner never runs over it, where it cannot
+            // tell a structural quote from an escaped one.
+            return self.json(bytes, 0).0;
         } else {
             bytes.to_vec()
         };
         self.scrub(&shaped)
+    }
+
+    /// One JSON string token (with its quotes) as written back
+    /// (bn-oex6): decoded, then a text that starts a JSON document (`{` or
+    /// `[`) is redacted as one ([`Redactor::json`], to [`MAX_JSON_NESTING`]
+    /// levels) and any other text is scrubbed ([`Redactor::scrub`]); written
+    /// back as a JSON string, or as it was when nothing changed. Masked
+    /// whole (fail closed): a string deeper than the cap, and one that
+    /// starts a document that is not one whole JSON value (th-2bh6sf: never
+    /// handed to the text scanner). `None` when `token` is no JSON string.
+    fn json_string(&self, token: &[u8], depth: u8) -> Option<Vec<u8>> {
+        let text = serde_json::from_slice::<String>(token).ok()?;
+        let scrubbed = if text.trim_ascii_start().starts_with(['{', '[']) {
+            if depth >= MAX_JSON_NESTING {
+                return Some(QUOTED_MASK.to_vec());
+            }
+            let (inner, whole) = self.json(text.as_bytes(), depth + 1);
+            if !whole {
+                return Some(QUOTED_MASK.to_vec());
+            }
+            inner
+        } else {
+            self.scrub(text.as_bytes())
+        };
+        if scrubbed == text.as_bytes() {
+            return Some(token.to_vec());
+        }
+        // Writing a `str` as JSON cannot fail.
+        Some(
+            serde_json::to_vec(&String::from_utf8_lossy(&scrubbed))
+                .unwrap_or_else(|_| QUOTED_MASK.to_vec()),
+        )
     }
 
     fn xml(&self, text: &[u8]) -> Vec<u8> {
@@ -969,39 +1046,37 @@ impl Redactor {
             .into_owned()
     }
 
-    /// JSON: the value of every sensitive key becomes the string mask. A
-    /// scanner, not a parser, so the text keeps its layout and key order and a
-    /// malformed document is still scanned.
-    fn json(&self, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(input.len());
+    /// The one JSON walker (bn-oex6, th-2bh6sf, th-3696t2): `input` with
+    /// the value of every sensitive key masked as the string mask (`null`,
+    /// `true` and `false` kept), and every other string, key or value,
+    /// written back by [`Redactor::json_string`]; and whether `input` was
+    /// exactly one valid JSON value.
+    ///
+    /// A recogniser of the JSON grammar ([`JsonWalk`]) with its open
+    /// containers on a stack of its own: no parse tree and no depth bound
+    /// but the memory budget (th-yscks1, [`scan::memory_budget`]).
+    /// Every token is checked against what may come next before it is
+    /// written. At the first token in the wrong place or that is no JSON
+    /// token (a stray byte, two values side by side, a missing `:` or `,`,
+    /// a cut string, a second root), the rest of `input` is the string mask
+    /// (fail closed), and a sensitive value cut by the end is masked. Valid
+    /// JSON comes out valid.
+    fn json(&self, input: &[u8], depth: u8) -> (Vec<u8>, bool) {
+        let mut walk = JsonWalk::new(input.len());
         let mut i = 0;
-        while i < input.len() {
-            if input[i] != b'"' {
-                out.push(input[i]);
-                i += 1;
-                continue;
-            }
-            let end = json_string_end(input, i);
-            let colon = skip_ws(input, end);
-            let is_key = input.get(colon) == Some(&b':');
-            if is_key && self.json_key_is_sensitive(&input[i..end]) {
-                out.extend_from_slice(&input[i..=colon]);
-                let start = skip_ws(input, colon + 1);
-                out.extend_from_slice(&input[colon + 1..start]);
-                let stop = json_value_end(input, start);
-                let literal = &input[start..stop];
-                if matches!(literal, b"null" | b"true" | b"false") {
-                    out.extend_from_slice(literal);
-                } else if start < stop {
-                    out.extend_from_slice(b"\"[REDACTED]\"");
-                }
-                i = stop;
-            } else {
-                out.extend_from_slice(&input[i..end]);
-                i = end;
-            }
+        while let Some(&b) = input.get(i) {
+            let Some(next) = walk.step(self, input, i, b, depth) else {
+                walk.out.extend_from_slice(QUOTED_MASK);
+                return (walk.out, false);
+            };
+            i = next;
         }
-        out
+        if walk.masking.is_some() {
+            walk.out.extend_from_slice(QUOTED_MASK);
+            return (walk.out, false);
+        }
+        let whole = walk.expect == Expect::End;
+        (walk.out, whole)
     }
 
     /// Whether a JSON key token (with its quotes) names a secret: decoded by
@@ -1096,51 +1171,218 @@ fn multipart_boundary(content_type: &str, headers: &Headers) -> Option<Vec<u8>> 
     (!boundary.is_empty()).then(|| boundary.to_vec())
 }
 
-fn skip_ws(input: &[u8], mut i: usize) -> usize {
-    while input.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
-    }
-    i
+/// What the JSON grammar lets come next ([`JsonWalk`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Expect {
+    /// A value (the root, after a `:`, after a `,` in an array).
+    Value,
+    /// A value or `]` (after `[`).
+    ValueOrClose,
+    /// A key (after a `,` in an object).
+    Key,
+    /// A key or `}` (after `{`).
+    KeyOrClose,
+    /// The `:` after a key.
+    Colon,
+    /// A `,` or the open container's closer (after a value inside one).
+    CommaOrClose,
+    /// Only white space (after the root value).
+    End,
 }
 
-/// The index just past the string that starts at `start` (an unterminated one
-/// runs to the end).
-fn json_string_end(input: &[u8], start: usize) -> usize {
-    closing_quote(input, start + 1, b'"').map_or(input.len(), |end| end + 1)
+/// The state of [`Redactor::json`]: what is written, the closers of the
+/// open containers (on the heap), what may come next, whether the value
+/// expected is a sensitive key's, and the stack height a masked container
+/// value opened at.
+struct JsonWalk {
+    out: Vec<u8>,
+    open: Vec<u8>,
+    /// The bytes `open` may grow to (th-yscks1, [`scan::memory_budget`]);
+    /// past it the rest of the input is masked (fail closed).
+    budget: usize,
+    expect: Expect,
+    sensitive: bool,
+    masking: Option<usize>,
 }
 
-/// The end of the JSON value that starts at `start`.
-fn json_value_end(input: &[u8], start: usize) -> usize {
-    match input.get(start) {
-        None => start,
-        Some(b'"') => json_string_end(input, start),
-        Some(b'{' | b'[') => {
-            let mut depth = 0usize;
-            let mut i = start;
-            while let Some(&b) = input.get(i) {
-                match b {
-                    b'"' => {
-                        i = json_string_end(input, i);
-                        continue;
-                    }
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            return i + 1;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            input.len()
+impl JsonWalk {
+    fn new(len: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(len),
+            open: Vec::new(),
+            budget: scan::memory_budget(len),
+            expect: Expect::Value,
+            sensitive: false,
+            masking: None,
         }
-        Some(_) => input[start..]
-            .iter()
-            .position(|b| matches!(b, b',' | b'}' | b']') || b.is_ascii_whitespace())
-            .map_or(input.len(), |p| start + p),
     }
+
+    /// Writes `bytes` unless inside a masked value.
+    fn emit(&mut self, bytes: &[u8]) {
+        if self.masking.is_none() {
+            self.out.extend_from_slice(bytes);
+        }
+    }
+
+    /// What may come after a whole value.
+    const fn after_value(&mut self) {
+        self.expect = if self.open.is_empty() {
+            Expect::End
+        } else {
+            Expect::CommaOrClose
+        };
+    }
+
+    /// Reads the token at `i` (first byte `b`) against the grammar and
+    /// writes it; the index past it, or `None` when it is out of place or
+    /// no JSON token.
+    fn step(&mut self, r: &Redactor, input: &[u8], i: usize, b: u8, depth: u8) -> Option<usize> {
+        let value_here = matches!(self.expect, Expect::Value | Expect::ValueOrClose);
+        match b {
+            b' ' | b'\t' | b'\n' | b'\r' => self.emit(&[b]),
+            b'{' | b'[' if value_here => {
+                if std::mem::take(&mut self.sensitive) && self.masking.is_none() {
+                    self.masking = Some(self.open.len());
+                }
+                self.emit(&[b]);
+                let (closer, next) = if b == b'{' {
+                    (b'}', Expect::KeyOrClose)
+                } else {
+                    (b']', Expect::ValueOrClose)
+                };
+                if self.open.len() == self.open.capacity() {
+                    let more = self.open.capacity().max(8);
+                    if self.open.capacity() + more > self.budget {
+                        return None;
+                    }
+                    self.open.reserve_exact(more);
+                }
+                self.open.push(closer);
+                self.expect = next;
+            }
+            b'}' | b']' => {
+                let empty = if b == b'}' {
+                    Expect::KeyOrClose
+                } else {
+                    Expect::ValueOrClose
+                };
+                let here = self.expect == Expect::CommaOrClose || self.expect == empty;
+                if !here || self.open.last() != Some(&b) {
+                    return None;
+                }
+                self.emit(&[b]);
+                self.open.pop();
+                if self.masking == Some(self.open.len()) {
+                    self.masking = None;
+                    self.out.extend_from_slice(QUOTED_MASK);
+                }
+                self.after_value();
+            }
+            b',' if self.expect == Expect::CommaOrClose => {
+                self.emit(&[b]);
+                self.expect = if self.open.last() == Some(&b'}') {
+                    Expect::Key
+                } else {
+                    Expect::Value
+                };
+            }
+            b':' if self.expect == Expect::Colon => {
+                self.emit(&[b]);
+                self.expect = Expect::Value;
+            }
+            b'"' if value_here || matches!(self.expect, Expect::Key | Expect::KeyOrClose) => {
+                let end = json_string_end(input, i)?;
+                let token = input.get(i..end)?;
+                self.string(r, token, value_here, depth)?;
+                return Some(end);
+            }
+            _ if value_here => {
+                let (end, literal) = json_scalar_end(input, i)?;
+                if std::mem::take(&mut self.sensitive) && !literal {
+                    self.emit(QUOTED_MASK);
+                } else {
+                    self.emit(input.get(i..end)?);
+                }
+                self.after_value();
+                return Some(end);
+            }
+            _ => return None,
+        }
+        Some(i + 1)
+    }
+
+    /// Writes the string `token`, a value when `value` (else a key);
+    /// `None` when it is no JSON string.
+    fn string(&mut self, r: &Redactor, token: &[u8], value: bool, depth: u8) -> Option<()> {
+        if self.masking.is_some() || (value && self.sensitive) {
+            serde_json::from_slice::<String>(token).ok()?;
+            if std::mem::take(&mut self.sensitive) {
+                self.emit(QUOTED_MASK);
+            }
+        } else {
+            let written = r.json_string(token, depth)?;
+            self.out.extend_from_slice(&written);
+        }
+        if value {
+            self.after_value();
+        } else {
+            self.sensitive = self.masking.is_none() && r.json_key_is_sensitive(token);
+            self.expect = Expect::Colon;
+        }
+        Some(())
+    }
+}
+
+/// The index just past the JSON string that starts at `start`; `None` when
+/// it never closes.
+fn json_string_end(input: &[u8], start: usize) -> Option<usize> {
+    closing_quote(input, start + 1, b'"').map(|end| end + 1)
+}
+
+/// The count of ASCII digits at `at`.
+fn digits(input: &[u8], at: usize) -> usize {
+    input
+        .iter()
+        .skip(at)
+        .take_while(|b| b.is_ascii_digit())
+        .count()
+}
+
+/// The end of the JSON number or literal (`true`, `false`, `null`) at
+/// `start`, and whether it is a literal; `None` when the bytes there are
+/// none, or a number too large for `serde_json` (it reads them as `f64`).
+fn json_scalar_end(input: &[u8], start: usize) -> Option<(usize, bool)> {
+    for word in [&b"true"[..], b"false", b"null"] {
+        if input.get(start..)?.starts_with(word) {
+            return Some((start + word.len(), true));
+        }
+    }
+    let mut j = start + usize::from(input.get(start) == Some(&b'-'));
+    match input.get(j) {
+        Some(b'0') => j += 1,
+        Some(b'1'..=b'9') => j += digits(input, j),
+        _ => return None,
+    }
+    if input.get(j) == Some(&b'.') {
+        let n = digits(input, j + 1);
+        if n == 0 {
+            return None;
+        }
+        j += 1 + n;
+    }
+    if matches!(input.get(j), Some(b'e' | b'E')) {
+        j += 1 + usize::from(matches!(input.get(j + 1), Some(b'+' | b'-')));
+        let n = digits(input, j);
+        if n == 0 {
+            return None;
+        }
+        j += n;
+    }
+    let number: f64 = std::str::from_utf8(input.get(start..j)?)
+        .ok()?
+        .parse()
+        .ok()?;
+    number.is_finite().then_some((j, false))
 }
 
 /// Percent-decodes `text` (and `+` as a space when `plus`), leniently: a bad
@@ -1185,6 +1427,180 @@ const fn hex(digit: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// th-3696t2: the JSON walker reports `whole` for exactly the inputs
+    /// `serde_json` reads as one value, and a second pass changes nothing.
+    mod json_grammar {
+        use super::*;
+        use proptest::prelude::*;
+        use serde_json::Value;
+
+        /// The pieces the store's `tricky()` strategy is made of.
+        fn tricky() -> impl Strategy<Value = String> {
+            let piece = prop_oneof![
+                Just("\""),
+                Just("\\\""),
+                Just("\\\\\""),
+                Just("\":"),
+                Just("\\\":"),
+                Just("\\\"="),
+                Just(":"),
+                Just("="),
+                Just("\\"),
+                Just("\n"),
+                Just(" "),
+                Just(","),
+                Just("{"),
+                Just("}"),
+                Just("["),
+                Just("]"),
+                Just("password"),
+                Just("token"),
+                Just("note"),
+                Just("x"),
+            ];
+            proptest::collection::vec(piece, 1..8).prop_map(|p| p.concat())
+        }
+
+        fn value() -> impl Strategy<Value = Value> {
+            let leaf = prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::from),
+                any::<i32>().prop_map(Value::from),
+                (-1e9f64..1e9).prop_map(Value::from),
+                tricky().prop_map(Value::from),
+                Just(Value::from("LEAK-oex6")),
+            ];
+            leaf.prop_recursive(4, 24, 4, |inner| {
+                prop_oneof![
+                    proptest::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+                    proptest::collection::vec(
+                        (
+                            prop_oneof![
+                                tricky(),
+                                Just("password".to_owned()),
+                                Just("note".to_owned())
+                            ],
+                            inner
+                        ),
+                        0..4
+                    )
+                    .prop_map(|kv| Value::Object(kv.into_iter().collect())),
+                ]
+            })
+        }
+
+        /// One adjacent-token mutation of `text`: a `,` or `:` dropped or
+        /// doubled, a second value glued in, a second root, trailing
+        /// garbage, a tricky piece spliced in, a byte range cut out; or none.
+        fn mutate(text: &[u8], op: usize, at: usize, other: &[u8], piece: &[u8]) -> Vec<u8> {
+            let marks: Vec<usize> = (0..text.len())
+                .filter(|&i| matches!(text[i], b',' | b':'))
+                .collect();
+            let pos = if text.is_empty() {
+                0
+            } else {
+                at % (text.len() + 1)
+            };
+            let mut out = text.to_vec();
+            match op {
+                0 | 1 if !marks.is_empty() => {
+                    let m = marks[at % marks.len()];
+                    if op == 0 {
+                        out.remove(m);
+                    } else {
+                        out.insert(m, text[m]);
+                    }
+                }
+                2 => {
+                    out.splice(pos..pos, other.iter().copied());
+                }
+                3 => {
+                    out.push(b' ');
+                    out.extend_from_slice(other);
+                }
+                4 => out.extend_from_slice(piece),
+                5 => {
+                    out.splice(pos..pos, piece.iter().copied());
+                }
+                6 => {
+                    let end = (pos + at % 7).min(out.len());
+                    out.drain(pos..end);
+                }
+                _ => {}
+            }
+            out
+        }
+
+        proptest! {
+            #[test]
+            fn whole_is_serde_ok_and_a_second_pass_is_the_same(
+                v in value(),
+                w in value(),
+                piece in tricky(),
+                op in 0usize..8,
+                at in any::<usize>(),
+                pretty in any::<bool>(),
+            ) {
+                let text = if pretty {
+                    serde_json::to_vec_pretty(&v)
+                } else {
+                    serde_json::to_vec(&v)
+                }
+                .expect("json");
+                let other = serde_json::to_vec(&w).expect("json");
+                let input = mutate(&text, op, at, &other, piece.as_bytes());
+                let r = Redactor::standard();
+                let (out, whole) = r.json(&input, 0);
+                let ok = serde_json::from_slice::<Value>(&input).is_ok();
+                prop_assert_eq!(
+                    whole,
+                    ok,
+                    "input {:?} out {:?}",
+                    String::from_utf8_lossy(&input),
+                    String::from_utf8_lossy(&out)
+                );
+                if ok {
+                    prop_assert!(serde_json::from_slice::<Value>(&out).is_ok());
+                }
+                prop_assert_eq!(r.json(&out, 0).0, out);
+            }
+        }
+    }
+
+    /// bn-oex6: the JSON path owns a JSON body, and still masks what the
+    /// text fallback found in its strings: a pair in text, JSON shown in a
+    /// string, JSON shown in that, a credential format; the body stays JSON.
+    #[test]
+    fn a_json_body_keeps_masking_inside_its_strings() {
+        let value = serde_json::json!({
+            "log": "user=bob password=PW1 next",
+            "inner": "{\"password\":\"PW2\",\"a\":\"\\\"\"}",
+            "deeper": "{\"x\":\"{\\\"api_key\\\":\\\"PW3\\\"}\"}",
+            "auth": "Authorization: Bearer PW4",
+            "Bearer PW5abcdefgh": 1,
+            "quote": ["\"", "\n\":PW6"],
+            "token": {"k": "PW7"},
+            "doc": "{\"password\": [\"PW8\"], \"t\": \"[{\\\"secret\\\": {\\\"a\\\": \\\"PW9\\\"}}]\"}",
+        });
+        let r = Redactor::standard();
+        for text in [
+            serde_json::to_vec(&value).expect("json"),
+            serde_json::to_vec_pretty(&value).expect("json"),
+        ] {
+            let out = r.body_bytes(&Headers::new(), &text);
+            let back: serde_json::Value = serde_json::from_slice(&out)
+                .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out)));
+            let shown = back.to_string();
+            for pw in ["PW1", "PW2", "PW3", "PW4", "PW5", "PW7", "PW8", "PW9"] {
+                assert!(!shown.contains(pw), "{pw}: {shown}");
+            }
+            // Not a key: a string of a line break, a quote, a colon and text.
+            assert_eq!(back["quote"], value["quote"]);
+            assert_eq!(back["log"], "user=bob password=[REDACTED] next");
+            assert_eq!(r.body_bytes(&Headers::new(), &out), out, "idempotent");
+        }
+    }
 
     /// bn-td0z: a network-path reference (`//user:pass@host/`) has an
     /// authority, so its user information goes like a `scheme://` URL's.

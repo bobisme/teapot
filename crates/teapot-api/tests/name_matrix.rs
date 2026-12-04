@@ -422,6 +422,140 @@ fn every_path_masks_every_field_by_its_kind() {
     );
 }
 
+// ---- Container values (bn-oex6) ----------------------------------------------------
+
+/// TESTMARKER-oex6-containers: every path withholds a sensitive key's
+/// container value whole (`["s"]`, `{"a":"s"}`, nested, quotes and
+/// brackets inside strings, cut or unbalanced: to the end of the line) and
+/// keeps a non-sensitive key's ([`scan::container_cases`]); with 0 to
+/// `WRAP_MOST` + 2 wrapper characters before the value or after a bare key
+/// ([`scan::wrapper_count_cases`], th-iio7gz); with backslash runs before
+/// brackets and quotes, in and out of strings ([`scan::backslash_cases`],
+/// th-rvg6ax); each path that returns the text is idempotent on every case.
+/// th-1p6cny: a sensitive value is every part glued after its separator,
+/// to an allowlisted delimiter. For every name form and separator, a value
+/// of 1 to 6 parts glued with no delimiter (words, containers of both
+/// kinds, strings of every quote, wrapper runs, a mask, backslash runs,
+/// stray closers, text outside ASCII, closed or cut), each part carrying
+/// the canary, then a delimiter and `ok=KEEP`: on every path no canary
+/// survives, the kept text does where every part closes (on the paths
+/// that read a word with `=` as a query, where `,` and `;` join, when the
+/// delimiter is white space), and a second pass changes nothing.
+mod parts {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn every_path_withholds_every_part_of_a_value(
+            name in 0..scan::PART_NAMES.len(),
+            separator in 0..scan::PART_SEPARATORS.len(),
+            parts in proptest::collection::vec(0..scan::PARTS.len(), 1..=6),
+            delimiter in 0..scan::PART_DELIMITERS.len(),
+        ) {
+            let case = scan::parts_case(name, separator, &parts, delimiter);
+            let redactor = Redactor::standard();
+            let line_error = |t: &str| {
+                let e = LineError::new(LineErrorKind::Extra(t.to_owned()), 0..t.len());
+                format!("{e} {:?}", e.kind)
+            };
+            let scrub =
+                |t: &str| String::from_utf8_lossy(&redactor.scrub(t.as_bytes())).into_owned();
+            let text = |t: &str| redactor.text(t);
+            // (path, shown, idempotent, reads words as queries).
+            let paths: [(&str, Shown<'_>, bool, bool); 4] = [
+                ("message_for_record", &message_for_record, true, true),
+                ("line error", &line_error, false, true),
+                ("scrub", &scrub, true, false),
+                ("Redactor::text", &text, true, false),
+            ];
+            for (what, shown, idempotent, queries) in paths {
+                let out = shown(&case.text);
+                prop_assert!(
+                    !out.contains(scan::PART_SECRET),
+                    "{what}: {:?} -> {out:?}",
+                    case.text
+                );
+                let keeps = case.provable && (case.spaced || !queries);
+                prop_assert!(
+                    !keeps || out.contains(scan::PART_KEPT),
+                    "{what} widens: {:?} -> {out:?}",
+                    case.text
+                );
+                if idempotent {
+                    prop_assert_eq!(shown(&out), out, "{}: {:?}", what, case.text);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_path_withholds_every_container_value() {
+    let redactor = Redactor::standard();
+    let line_error = |t: &str| {
+        let e = LineError::new(LineErrorKind::Extra(t.to_owned()), 0..t.len());
+        format!("{e} {:?}", e.kind)
+    };
+    let scrub = |t: &str| String::from_utf8_lossy(&redactor.scrub(t.as_bytes())).into_owned();
+    let text = |t: &str| redactor.text(t);
+    // (path, shown, whether showing the shown text again changes nothing).
+    let paths: [(&str, Shown<'_>, bool); 4] = [
+        ("message_for_record", &message_for_record, true),
+        ("line error", &line_error, false),
+        ("scrub", &scrub, true),
+        ("Redactor::text", &text, true),
+    ];
+    let cases: Vec<scan::ContainerCase> = scan::container_cases()
+        .into_iter()
+        .chain(scan::wrapper_count_cases())
+        .chain(scan::backslash_cases())
+        .chain(scan::unproven_cases())
+        .chain(scan::fragment_cases())
+        .collect();
+    let kept = cases.iter().filter(|c| !c.withheld).count();
+    assert!(
+        kept >= 400 && cases.len() > 4_000,
+        "{kept} of {}",
+        cases.len()
+    );
+    let mut report = Vec::new();
+    let mut detail = Vec::new();
+    for (what, shown, idempotent) in paths {
+        let (mut leaked, mut widened, mut unstable) = (Vec::new(), Vec::new(), Vec::new());
+        for case in &cases {
+            let out = shown(&case.text);
+            match (case.withheld, out.contains(scan::CONTAINER_SECRET)) {
+                (true, true) => leaked.push(format!("{:?} -> {out:?}", case.text)),
+                (false, false) => widened.push(format!("{:?} -> {out:?}", case.text)),
+                _ => {}
+            }
+            if idempotent && shown(&out) != out {
+                unstable.push(format!("{:?} -> {out:?} -> {:?}", case.text, shown(&out)));
+            }
+        }
+        if leaked.is_empty() && widened.is_empty() && unstable.is_empty() {
+            continue;
+        }
+        report.push(format!(
+            "{what}: {} of {} leak, {} of {kept} widen, {} not idempotent",
+            leaked.len(),
+            cases.len(),
+            widened.len(),
+            unstable.len()
+        ));
+        detail.extend(leaked.into_iter().take(5));
+        detail.extend(widened.into_iter().take(5));
+        detail.extend(unstable.into_iter().take(5));
+    }
+    assert!(
+        report.is_empty(),
+        "{}\n--\n{}",
+        report.join("\n"),
+        detail.join("\n")
+    );
+}
+
 // ---- One name list ----------------------------------------------------------------
 
 /// `(file, list, why)`: lists of production source that hold sensitive

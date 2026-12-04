@@ -794,6 +794,106 @@ mod tests {
         );
     }
 
+    /// th-1p6cny: a clap error never shows a part of a sensitive value
+    /// glued after another, and keeps the text after a white space
+    /// delimiter where every part closes (it reads a word with `=` as a
+    /// query, where `,` and `;` join). Generated cases
+    /// (`PROPTEST_CASES`, else 2,000).
+    #[test]
+    fn a_clap_error_withholds_every_part_of_a_value() {
+        use teapot_core::redact::scan;
+        let catalog = catalog().expect("builds");
+        let wanted = scan::parts_cases_wanted(2_000);
+        let (mut leaked, mut widened) = (Vec::new(), Vec::new());
+        for seed in 0..wanted {
+            let case = scan::seeded_parts_case(seed);
+            let args: Vec<OsString> = ["teapot", "flows", "show", "1", case.text.as_str()]
+                .iter()
+                .map(OsString::from)
+                .collect();
+            let early = globals::prescan(&args, &Env::default());
+            let Err(e) = catalog.parse(&args) else {
+                panic!("{:?} parses", case.text);
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let _ =
+                errors::clap_failure(&e, &catalog, &cli::words(&args), &early, &mut out, &mut err);
+            let shown = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+            if shown.contains(scan::PART_SECRET) {
+                leaked.push(format!("{:?}: {shown}", case.text));
+            }
+            if case.provable && case.spaced && !shown.contains(scan::PART_KEPT) {
+                widened.push(format!("{:?}: {shown}", case.text));
+            }
+        }
+        assert!(
+            leaked.is_empty() && widened.is_empty(),
+            "{} of {wanted} clap errors leave a part, {} withhold the kept text:\n{}\n--\n{}",
+            leaked.len(),
+            widened.len(),
+            leaked[..leaked.len().min(5)].join("\n"),
+            widened[..widened.len().min(5)].join("\n")
+        );
+    }
+
+    /// bn-oex6: a clap error quoting a sensitive key's container value
+    /// withholds it whole and keeps a non-sensitive key's
+    /// (TESTMARKER-oex6-clap-containers), with any count of wrapper
+    /// characters before it (th-iio7gz). A slice: every 53rd case of the three
+    /// matrices (with the backslash one, th-rvg6ax), the key form, wrapper,
+    /// count and backslash run turning with them.
+    #[test]
+    fn a_clap_error_withholds_every_container_value() {
+        use teapot_core::redact::scan;
+        let catalog = catalog().expect("builds");
+        let cases: Vec<scan::ContainerCase> = scan::container_cases()
+            .into_iter()
+            .chain(scan::wrapper_count_cases())
+            .chain(scan::backslash_cases())
+            .chain(scan::unproven_cases())
+            .step_by(53)
+            .chain(scan::fragment_cases())
+            .collect();
+        assert!(cases.len() > 900, "{}", cases.len());
+        let (mut leaked, mut widened) = (Vec::new(), Vec::new());
+        for case in &cases {
+            let args: Vec<OsString> = ["teapot", "flows", "show", "1", case.text.as_str()]
+                .iter()
+                .map(OsString::from)
+                .collect();
+            let early = globals::prescan(&args, &Env::default());
+            let Err(e) = catalog.parse(&args) else {
+                panic!("{:?} parses", case.text);
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let _ =
+                errors::clap_failure(&e, &catalog, &cli::words(&args), &early, &mut out, &mut err);
+            let shown = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+            match (case.withheld, shown.contains(scan::CONTAINER_SECRET)) {
+                (true, true) => leaked.push(format!("{:?}: {shown}", case.text)),
+                (false, false) => widened.push(format!("{:?}: {shown}", case.text)),
+                _ => {}
+            }
+        }
+        assert!(
+            leaked.is_empty() && widened.is_empty(),
+            "{} of {} clap errors leave the value, {} withhold a kept one:\n{}\n--\n{}",
+            leaked.len(),
+            cases.len(),
+            widened.len(),
+            leaked[..leaked.len().min(5)].join("\n"),
+            widened[..widened.len().min(5)].join("\n")
+        );
+    }
+
     #[test]
     fn a_clap_error_reads_every_wrapped_key() {
         use teapot_core::redact::{scan, sensitive_exact_names, sensitive_name_parts};
