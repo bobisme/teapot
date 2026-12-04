@@ -126,8 +126,15 @@ pub fn cut_for_message(text: &str, max: usize) -> String {
 
 /// `text` with the user information (everything up to the last `@` of the
 /// authority, a name alone included) removed from every `scheme://`.
+///
+/// bn-3jfd: the secret of every `user:secret@host` token is masked first
+/// ([`mask_userinfo`]), so a secret that holds a byte that ends an
+/// authority here (`'`, `)`) is masked all the same, and the authority then
+/// reads to the mask's `@` (one pass is all it takes).
 #[must_use]
 pub fn strip_userinfo(text: &[u8]) -> Vec<u8> {
+    let masked = mask_userinfo(text);
+    let text = masked.as_slice();
     let mut out = Vec::with_capacity(text.len());
     let mut i = 0;
     let mut last = 0;
@@ -168,6 +175,27 @@ pub fn strip_userinfo(text: &[u8]) -> Vec<u8> {
         }
         i = after + end;
         last = i;
+    }
+    out.extend_from_slice(&text[last..]);
+    out
+}
+
+/// `text` with the secret of every `user:secret@host` token masked.
+///
+/// `user:[REDACTED]@host` (bn-3jfd): the one free-text rule of user
+/// information ([`scan::Reader::userinfo_secrets`]), wherever the token
+/// stands, with or without a scheme before it. [`Redactor::scrub`] applies
+/// it with its other rules; this is it alone, for a text no other rule
+/// reads. Idempotent.
+#[must_use]
+pub fn mask_userinfo(text: &[u8]) -> Vec<u8> {
+    let reader = scan::Reader::new(text);
+    let mut out = Vec::with_capacity(text.len());
+    let mut last = 0;
+    for secret in reader.userinfo_secrets() {
+        out.extend_from_slice(&text[last..secret.start]);
+        out.extend_from_slice(MASK);
+        last = secret.end;
     }
     out.extend_from_slice(&text[last..]);
     out
@@ -468,7 +496,6 @@ struct Patterns {
     google: Regex,
     pem: Regex,
     scheme_credential: Regex,
-    userinfo: Regex,
     path_param: Regex,
     xml: Regex,
     disposition_name: Regex,
@@ -489,7 +516,6 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
             r#"-----BEGIN [A-Z ]*PRIVATE KEY-----[^"]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
         ),
         scheme_credential: re(r"(?i)\b(bearer|basic)([ \t]+)[A-Za-z0-9._~+/=-]{8,}"),
-        userinfo: re(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@?#]*):([^/\s@?#]+)@"),
         // bn-13yf round 12: any `;name=value` path parameter; the name is
         // judged by `is_sensitive_name`, the one list.
         path_param: re(r";([A-Za-z0-9_.-]+)=([^;/?#\s]*)"),
@@ -620,7 +646,9 @@ impl Redactor {
             || SUBSTRINGS.iter().any(|s| n.contains(s))
     }
 
-    /// Masks every secret format in `text`, and any added pattern.
+    /// Masks every secret format in `text`, and any added pattern, the
+    /// value of every sensitive name, and the secret of every
+    /// `user:secret@host` token (bn-3jfd, [`mask_userinfo`]'s rule).
     #[must_use]
     pub fn scrub(&self, text: &[u8]) -> Vec<u8> {
         self.named_values(&self.formats(text))
@@ -640,22 +668,11 @@ impl Redactor {
                 cur = Cow::Owned(next);
             }
         }
-        let next = p
-            .scheme_credential
+        p.scheme_credential
             .replace_all(&cur, |c: &Captures<'_>| {
                 let mut out = c[1].to_vec();
                 out.extend_from_slice(&c[2]);
                 out.extend_from_slice(MASK);
-                out
-            })
-            .into_owned();
-        p.userinfo
-            .replace_all(&next, |c: &Captures<'_>| {
-                let mut out = c[1].to_vec();
-                out.extend_from_slice(&c[2]);
-                out.push(b':');
-                out.extend_from_slice(MASK);
-                out.push(b'@');
                 out
             })
             .into_owned()
@@ -720,7 +737,13 @@ impl Redactor {
                 let v = &text[found.range.clone()];
                 let masked = mask_field(kind, v, MASK);
                 if masked != v {
-                    reader.hold(span_bytes + masked.capacity());
+                    // th-29jt70: past the budget, the rest of the text from
+                    // this value on is withheld (fail closed).
+                    if !reader.hold(span_bytes + masked.capacity()) {
+                        let rest = found.range.start..text.len();
+                        spans.push((rest.clone(), rest, MASK.to_vec(), None));
+                        break;
+                    }
                     spans.push((found.range, found.extent, masked, None));
                 }
                 continue;
@@ -757,7 +780,13 @@ impl Redactor {
             } else {
                 MASK.to_vec()
             };
-            reader.hold(span_bytes + written.capacity());
+            // th-29jt70: past the budget, the rest of the text from this
+            // value on is withheld (fail closed).
+            if !reader.hold(span_bytes + written.capacity()) {
+                let rest = value.start..text.len();
+                spans.push((rest.clone(), rest, MASK.to_vec(), None));
+                break;
+            }
             spans.push((value, found.extent, written, json));
         }
         let ranges: Vec<_> = spans
@@ -766,18 +795,26 @@ impl Redactor {
             .collect();
         let mut out = Vec::with_capacity(text.len());
         let mut last = 0;
-        for (region, first, count) in scan::union(&ranges) {
-            out.extend_from_slice(&text[last..region.start]);
-            let (_, _, written, json) = &spans[first];
-            if count == 1 {
-                out.extend_from_slice(written);
-            } else {
-                // th-27rme1: values that overlap are one, masked as the first
-                // key's bare value is, as a second pass reads it.
-                out.extend_from_slice(&bare_mask(*json, region.end));
-            }
-            last = region.end;
-        }
+        // bn-3jfd, th-29jt70: the secret of every `user:secret@host` token,
+        // wherever it stands, read by the same reader (its work counted with
+        // the keys') as a stream, merged with the values' regions in one
+        // pass: nothing is kept or sorted per secret.
+        scan::merged(
+            &scan::union(&ranges),
+            reader.userinfo_secrets(),
+            |region, first, count| {
+                out.extend_from_slice(&text[last..region.start]);
+                match first.map(|first| &spans[first]) {
+                    Some((_, _, written, _)) if count == 1 => out.extend_from_slice(written),
+                    // th-27rme1: values that overlap are one, masked as the
+                    // first key's bare value is, as a second pass reads it.
+                    Some((_, _, _, json)) => out.extend_from_slice(&bare_mask(*json, region.end)),
+                    None if count == 1 => out.extend_from_slice(MASK),
+                    None => out.extend_from_slice(&bare_mask(None, region.end)),
+                }
+                last = region.end;
+            },
+        );
         out.extend_from_slice(&text[last..]);
         out
     }
@@ -814,9 +851,10 @@ impl Redactor {
             out.extend_from_slice(&rest[..after]);
             if let Some(at) = authority.iter().rposition(|&b| b == b'@') {
                 let user = &authority[..at];
-                match user.iter().position(|&b| b == b':') {
-                    Some(colon) => {
-                        out.extend_from_slice(&user[..=colon]);
+                // bn-3jfd: the one reading of `user:secret` (free text too).
+                match scan::userinfo_secret(user) {
+                    Some(secret) => {
+                        out.extend_from_slice(&user[..secret.start]);
                         out.extend_from_slice(MASK);
                     }
                     None => out.extend_from_slice(MASK),
@@ -1687,5 +1725,139 @@ mod tests {
             String::from_utf8(strip_userinfo(b"/a//b@c/d?x=1")).expect("utf8"),
             "/a//b@c/d?x=1"
         );
+    }
+
+    /// bn-3jfd: the secret of a `user:secret@host` token is masked
+    /// wherever it stands, with or without a scheme, by every free-text
+    /// recorder of the core (scrub, `Redactor::text`, the recorder of
+    /// messages, `mask_userinfo` alone, and the URL grammar's: a secret may
+    /// hold a byte that splits a URL's parts); kept texts are kept, and a second
+    /// pass changes nothing (the matrix: `scan::userinfo_cases`).
+    #[test]
+    fn every_userinfo_secret_in_free_text_is_masked() {
+        type Record<'a> = Box<dyn Fn(&str) -> String + 'a>;
+        let r = Redactor::standard();
+        eprintln!("sample offset {}", scan::sample_offset());
+        let recorders: [(&str, Record<'_>); 6] = [
+            (
+                "Redactor::url",
+                Box::new(|t: &str| String::from_utf8_lossy(&r.url(t.as_bytes())).into_owned()),
+            ),
+            ("url_for_record", Box::new(url_for_record)),
+            (
+                "scrub",
+                Box::new(|t: &str| String::from_utf8_lossy(&r.scrub(t.as_bytes())).into_owned()),
+            ),
+            ("Redactor::text", Box::new(|t: &str| r.text(t))),
+            ("message_for_record", Box::new(message_for_record)),
+            (
+                "mask_userinfo",
+                Box::new(|t: &str| {
+                    String::from_utf8_lossy(&mask_userinfo(t.as_bytes())).into_owned()
+                }),
+            ),
+        ];
+        // Every recorder is read before the verdict: each one's counts show.
+        let failed: Vec<String> = recorders
+            .into_iter()
+            .map(|(what, record)| (what, scan::userinfo_failures(true, record)))
+            .filter(|(_, failures)| !failures.is_empty())
+            .map(|(what, failures)| format!("{what}: {}", failures.report()))
+            .collect();
+        assert!(failed.is_empty(), "{}", failed.join("\n==\n"));
+    }
+
+    /// bn-3jfd: the shapes, by hand: the secret masked and the rest kept.
+    #[test]
+    fn a_userinfo_secret_is_masked_and_the_rest_kept() {
+        let r = Redactor::standard();
+        for (input, want) in [
+            (
+                "proxy=bob:pw@10.0.0.1:3128",
+                "proxy=bob:[REDACTED]@10.0.0.1:3128",
+            ),
+            (
+                "git push bob:pw@git.example.com:org/repo",
+                "git push bob:[REDACTED]@git.example.com:org/repo",
+            ),
+            (
+                "ftp bob:a:b@[::1]:21 failed",
+                "ftp bob:[REDACTED]@[::1]:21 failed",
+            ),
+            ("bob:p@ss@db.example.com", "bob:[REDACTED]@db.example.com"),
+            ("(bob:pw@localhost)", "(bob:[REDACTED]@localhost)"),
+            (
+                "postgres://bob:pw@db/app",
+                "postgres://bob:[REDACTED]@db/app",
+            ),
+            ("bob:pw@db:5432", "bob:[REDACTED]@db:5432"),
+            ("bob:pw@db", "bob:[REDACTED]@db"),
+            ("u:pw@redis", "u:[REDACTED]@redis"),
+            ("a:b@c", "a:[REDACTED]@c"),
+            (
+                "proxy=u:pw@%65xample.com",
+                "proxy=u:[REDACTED]@%65xample.com",
+            ),
+            ("u:pw@[v1.example]", "u:[REDACTED]@[v1.example]"),
+            ("x:y@-host", "x:[REDACTED]@-host"),
+            ("u:p@!x", "u:[REDACTED]@!x"),
+            ("ends at 9:15@", "ends at 9:15@"),
+            ("time 10:00 @ example.com", "time 10:00 @ example.com"),
+            ("at 12:30@ the meeting", "at 12:30@ the meeting"),
+            ("mail alice@example.com", "mail alice@example.com"),
+            ("git@github.com:org/repo.git", "git@github.com:org/repo.git"),
+        ] {
+            assert_eq!(r.text(input), want, "{input}");
+            assert_eq!(r.text(want), want, "{want}: a second pass");
+        }
+    }
+
+    /// th-29jt70: the production callers (`scrub`, `Redactor::text`,
+    /// `mask_userinfo`) over the hostile user-information shapes take
+    /// steps linear in the text: the scan's bytes and the merge's spans,
+    /// counted apart from any budget ([`scan::steps`]), at 1k, 10k, 100k.
+    #[test]
+    fn redacting_hostile_user_information_is_linear() {
+        type Run<'a> = &'a dyn Fn(&str);
+        let r = Redactor::standard();
+        for n in [1_000, 10_000, 100_000] {
+            for (what, text) in scan::userinfo_hostile_shapes(n) {
+                let len = text.len() as u64;
+                let callers: [(&str, Run<'_>); 3] = [
+                    ("scrub", &|t| drop(r.scrub(t.as_bytes()))),
+                    ("Redactor::text", &|t| drop(r.text(t))),
+                    ("mask_userinfo", &|t| drop(mask_userinfo(t.as_bytes()))),
+                ];
+                for (caller, run) in callers {
+                    let before = scan::steps();
+                    run(&text);
+                    let counted = scan::steps() - before;
+                    assert!(
+                        counted <= 8 * len + 8,
+                        "{caller}, {what} at {n}: {counted} steps for {len} bytes"
+                    );
+                }
+            }
+        }
+    }
+
+    /// bn-3jfd (th-2cwf26): the time `scrub` takes over 1 MiB of each
+    /// hostile user-information shape, printed. A hand run, in release:
+    /// `cargo test --release -p teapot-core scrub_time_of_userinfo_shapes
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing, run by hand in release"]
+    fn scrub_time_of_userinfo_shapes() {
+        for (what, text) in scan::userinfo_hostile_shapes(1 << 20) {
+            let r = Redactor::standard();
+            let start = std::time::Instant::now();
+            let out = r.scrub(text.as_bytes());
+            eprintln!(
+                "{what}: {} bytes in {:?} ({} out)",
+                text.len(),
+                start.elapsed(),
+                out.len()
+            );
+        }
     }
 }

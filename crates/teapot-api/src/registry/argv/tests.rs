@@ -500,3 +500,35 @@ fn a_line_error_withholds_a_header_value_on_the_next_line() {
         assert!(!shown.contains("Z10tok"), "{line}: {shown}");
     }
 }
+
+/// bn-3jfd: a line error never repeats the secret of a `user:secret@host`
+/// token (no scheme, `git` or proxy style, quoted, bracketed, after `=`)
+/// typed as an extra word, and keeps a kept text (`user@host`, a time
+/// before `@`); a refusal made elsewhere and shown is recorded the same way,
+/// and a second showing changes nothing (the matrix:
+/// `teapot_core::redact::scan::userinfo_cases`).
+#[test]
+fn a_line_error_never_repeats_a_userinfo_secret() {
+    use teapot_core::redact::scan;
+    let c = catalog();
+    eprintln!("sample offset {}", scan::sample_offset());
+    let parsed = scan::userinfo_failures(false, |text| {
+        let line = format!("flows show 1 {}", super::shell_quote(text));
+        let e = c.parse_line(&line).expect_err("refused");
+        format!("{e} {:?}", e.kind)
+    });
+    let made = scan::userinfo_failures(true, |text| {
+        LineError {
+            kind: LineErrorKind::NotHere(text.to_owned()),
+            span: 0..1,
+            help: None,
+        }
+        .to_string()
+    });
+    assert!(
+        parsed.is_empty() && made.is_empty(),
+        "parsed: {}\n==\nmade: {}",
+        parsed.report(),
+        made.report()
+    );
+}

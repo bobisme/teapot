@@ -35,7 +35,7 @@
 
 use std::ops::Range;
 
-use super::{MASK, Redactor, percent_decode};
+use super::{MASK, Redactor, percent_decode, scan};
 
 /// The parts of a URL: byte ranges into it.
 struct Parts {
@@ -57,7 +57,9 @@ fn written_as_url(url: &[u8]) -> bool {
     };
     text.chars().all(|c| {
         if c.is_ascii() {
-            c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c)
+            // bn-3jfd: the host bytes of the one class (unreserved, `%`,
+            // sub-delims, `[`), and the other gen-delims.
+            u8::try_from(c).is_ok_and(scan::host_start_byte) || ":/?#]@".contains(c)
         } else {
             !(c.is_whitespace() || c.is_control())
         }
@@ -130,8 +132,10 @@ impl Redactor {
         // The secret formats first, over the whole URL: a match is bounded
         // by its own format, and one that crosses a delimiter (a PEM's
         // base64 holds `/`) is masked whole. A mask holds no delimiter, so
-        // the parts read after are the same.
-        let url_formatted = self.formats(url);
+        // the parts read after are the same. bn-3jfd: so is the secret of
+        // every `user:secret@host` token, wherever it stands in the URL (a
+        // secret may hold `;`, `&` or `=`, which split the parts below).
+        let url_formatted = super::mask_userinfo(&self.formats(url));
         let Some(parts) = parse(&url_formatted) else {
             return self.text_url_at(url, depth);
         };
@@ -177,8 +181,10 @@ impl Redactor {
         let at = authority.iter().rposition(|&b| b == b'@');
         if let Some(at) = at {
             let user = &authority[..at];
-            if let Some(colon) = user.iter().position(|&b| b == b':') {
-                out.extend_from_slice(&user[..=colon]);
+            // bn-3jfd: the one reading of `user:secret`, shared with the
+            // free-text rule ([`scan::Reader::userinfo_secrets`]).
+            if let Some(secret) = scan::userinfo_secret(user) {
+                out.extend_from_slice(&user[..secret.start]);
             }
             out.extend_from_slice(MASK);
             out.push(b'@');

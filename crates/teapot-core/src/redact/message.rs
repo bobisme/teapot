@@ -180,19 +180,32 @@ pub fn header_pairs(redactor: &Redactor, text: &str) -> Vec<HeaderPair> {
         };
         if let Some(value) = reader.value(&key, End::Field) {
             // th-yscks1: what is kept per value is charged to the reader.
-            reader.hold(
+            // th-29jt70: past the budget, the rest of the text from this
+            // value on is withheld (fail closed).
+            let held = reader.hold(
                 2 * std::mem::size_of::<(HeaderPair, std::ops::Range<usize>)>()
                     + std::mem::size_of::<(std::ops::Range<usize>, std::ops::Range<usize>)>()
                     + scan::UNION_PER_SPAN,
             );
+            let (range, extent) = if held {
+                (value.range, value.extent)
+            } else {
+                (
+                    value.range.start..bytes.len(),
+                    value.range.start..bytes.len(),
+                )
+            };
             found.push((
                 HeaderPair {
-                    kind,
+                    kind: if held { kind } else { HeaderKind::Word },
                     key: key.start,
-                    value: value.range.clone(),
+                    value: range,
                 },
-                value.extent,
+                extent,
             ));
+            if !held {
+                break;
+            }
         }
     }
     // In order, their union (th-27rme1, [`scan::union`]): one inside
@@ -261,10 +274,16 @@ pub fn secret_params(redactor: &Redactor, text: &str, auth: bool) -> Vec<std::op
         // to itself).
         if let Some(value) = reader.value(&key, End::Word) {
             // th-yscks1: what is kept per value is charged to the reader.
-            reader.hold(
+            // th-29jt70: past the budget, the rest of the text from this
+            // value on is withheld (fail closed).
+            if !reader.hold(
                 2 * std::mem::size_of::<(std::ops::Range<usize>, std::ops::Range<usize>)>()
                     + scan::UNION_PER_SPAN,
-            );
+            ) {
+                let rest = value.range.start..bytes.len();
+                found.push((rest.clone(), rest));
+                break;
+            }
             found.push((value.range, value.extent));
         }
     }

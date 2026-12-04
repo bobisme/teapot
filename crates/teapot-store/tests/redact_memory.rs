@@ -133,6 +133,18 @@ fn exporting_hostile_bodies_holds_the_budget_and_withholds_the_canaries() {
             text(&fill(r#""\q":1 "\u12":2 "#)),
         ),
         ("nested brackets", plain, text(&fill("[[[[(((("))),
+        // th-29jt70: one user-information secret per 8 bytes, and the same
+        // mixed with keys and values.
+        (
+            "dense separated user information",
+            plain,
+            text(&fill("a:b@c.d ")),
+        ),
+        (
+            "dense keys and user information",
+            plain,
+            text(&fill("a=1 u:p@h.x token=t ")),
+        ),
         (
             "keys in brackets (th-2vw1tg)",
             plain,

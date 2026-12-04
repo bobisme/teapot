@@ -91,11 +91,15 @@ pub fn url_for_record(url: &str) -> String {
 /// Free text that may hold URLs, as the record holds it (bn-td0z).
 ///
 /// A failure message or a refusal's subject. Each word with a `://` is recorded as a
-/// URL, the rest is kept. The creation sites record the URL before they
-/// build a sentence; this is the guard where a sentence is stored.
+/// URL, the rest is kept, but for the secret of a `user:secret@host` token
+/// (bn-3jfd, `git` or proxy style, no scheme), masked wherever it stands.
+/// The creation sites record the URL before they build a sentence; this is
+/// the guard where a sentence is stored.
 #[must_use]
 pub fn text_for_record(text: &str) -> String {
-    text.split_inclusive(char::is_whitespace)
+    let masked = teapot_core::redact::mask_userinfo(text.as_bytes());
+    String::from_utf8_lossy(&masked)
+        .split_inclusive(char::is_whitespace)
         .map(|word| {
             if word.contains("://") || word.starts_with("//") {
                 let body = word.trim_end();
@@ -1676,5 +1680,34 @@ mod tests {
             }
         }
         assert_eq!(url_for_record("/a//b@c/d?x=1"), "/a//b@c/d?x=1");
+    }
+
+    /// bn-3jfd: a stored sentence ([`text_for_record`]) and an unclassed
+    /// argument ([`unclassed`]) never keep the secret of a
+    /// `user:secret@host` token, with a scheme or without; kept texts are
+    /// kept and a second pass changes nothing.
+    #[test]
+    fn every_userinfo_secret_in_a_stored_text_is_masked() {
+        use teapot_core::redact::scan;
+        type Record<'a> = &'a dyn Fn(&str) -> String;
+        eprintln!("sample offset {}", scan::sample_offset());
+        let recorders: [(&str, Record<'_>); 3] = [
+            ("text_for_record", &text_for_record),
+            ("clipped_for_record", &|t| clipped_for_record(t, 10_000)),
+            ("unclassed", &|t| {
+                unclassed(&Value::String(t.to_owned()))
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            }),
+        ];
+        // Every recorder is read before the verdict: each one's counts show.
+        let failed: Vec<String> = recorders
+            .into_iter()
+            .map(|(what, record)| (what, scan::userinfo_failures(true, record)))
+            .filter(|(_, failures)| !failures.is_empty())
+            .map(|(what, failures)| format!("{what}: {}", failures.report()))
+            .collect();
+        assert!(failed.is_empty(), "{}", failed.join("\n==\n"));
     }
 }

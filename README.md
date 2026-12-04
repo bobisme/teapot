@@ -112,8 +112,11 @@ clearance-bound flows are ineligible for exact stored replay.
   purpose (sensitive output, audited). Captured flows are not covered either:
   `flows show` prints the headers a flow carried, including a `Cookie` header
   a session injected, in full. An error that quotes a typed argument
-  shows it without URL user information, values under sensitive names or
-  secret-formatted values, and never shows a typed header or `--set` value.
+  shows it without URL user information, the password of a bare
+  `user:password@host` (a `git` remote, a proxy setting; any host, one
+  label such as `db` included), values under
+  sensitive names or secret-formatted values, and never shows a typed header
+  or `--set` value.
 - **Confirmation.** Commands that change state on a target or delete data ask
   first, or need `--yes`; `--dry-run` shows what would be sent.
 

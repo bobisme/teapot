@@ -20,7 +20,11 @@
 //! - the **value**: quoted to its closing quote ([`closing_quote`]: only a
 //!   quote with an even run of backslashes before it ends it), escaped-quoted
 //!   to its escaped closing quote ([`escaped_closing_quote`]), or bare
-//!   ([`End`]); a quote that never closes runs to the end of the text.
+//!   ([`End`]); a quote that never closes runs to the end of the text;
+//! - the **user information** of a `user:secret@host` token, wherever it
+//!   stands, scheme or none ([`Reader::userinfo_secrets`], bn-3jfd), and the
+//!   one reading of `user:secret` a URL's authority shares
+//!   ([`userinfo_secret`]).
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -640,9 +644,12 @@ impl<'a> Reader<'a> {
         let close = self.quote_close(i, escaped)?;
         let end = close + if escaped { 2 } else { 1 };
         let k = self.skip_space(end, escaped);
+        // th-29jt70: a closer is kept only when its memory is held; past
+        // the budget it is not, and the reader is spent: the keys read the
+        // rest of the text as one secret ([`Reader::keys`]).
         let mut close_here = || {
-            if closers.insert(pos(end - 1)) {
-                self.hold(entry::<u32, ()>());
+            if !closers.contains(&pos(end - 1)) && self.hold(entry::<u32, ()>()) {
+                closers.insert(pos(end - 1));
             }
         };
         if !matches!(text.get(k), Some(b':' | b'=')) {
@@ -748,6 +755,13 @@ impl<'a> Reader<'a> {
         u32::try_from(len).is_err() || memo.over || memo.work > WORK_PER_BYTE * len as u64 + 4096
     }
 
+    /// th-2cwf26: counts `n` bytes compared, apart from the work charged
+    /// ([`steps`]).
+    #[allow(clippy::unused_self)]
+    fn step(&self, n: usize) {
+        count_steps(n);
+    }
+
     fn charge(&self, n: usize) {
         self.memo.borrow_mut().work += n as u64;
     }
@@ -756,7 +770,8 @@ impl<'a> Reader<'a> {
     /// they are allocated: its own tables, and what a caller keeps per
     /// value (its spans, and their [`UNION_PER_SPAN`]). False when that is
     /// past [`memory_budget`]: the caller allocates nothing, and the reader
-    /// is [`Reader::spent`] (th-yscks1).
+    /// is [`Reader::spent`] (th-yscks1). th-29jt70: no caller may ignore it.
+    #[must_use]
     pub fn hold(&self, bytes: usize) -> bool {
         let mut memo = self.memo.borrow_mut();
         memo.held = memo.held.saturating_add(bytes);
@@ -1423,6 +1438,272 @@ impl<'a> Reader<'a> {
         opens
     }
 }
+
+/// Where the secret of a URL's user information stands (bn-3jfd): the
+/// bytes after its first `:` (`user:secret`, the secret may hold more `:`),
+/// to its end. `None` when it has no `:` (a user name alone).
+///
+/// The one reading of `user:secret` that the URL with a scheme
+/// ([`super::Redactor::url`]) and the free-text rule
+/// ([`Reader::userinfo_secrets`]) share.
+#[must_use]
+pub fn userinfo_secret(userinfo: &[u8]) -> Option<Range<usize>> {
+    let colon = userinfo.iter().position(|&b| b == b':')?;
+    Some(secret_after(colon, userinfo.len()))
+}
+
+/// The secret of user information whose first `:` is at `colon`.
+///
+/// Its `@` is at `at`: the bytes between them ([`userinfo_secret`]'s reading,
+/// given the colon; th-2cwf26: the scanner keeps its run's first colon and
+/// never reads the run again).
+#[must_use]
+pub const fn secret_after(colon: usize, at: usize) -> Range<usize> {
+    colon + 1..at
+}
+
+/// Whether `b` may stand in an RFC 3986 host name.
+///
+/// `reg-name`: unreserved, `%` of a percent-encoding, sub-delims), or is a non-ASCII
+/// byte (an internationalised name; fail closed). bn-3jfd: the one byte
+/// class of a host, shared by the free-text rule and the URL grammar.
+#[must_use]
+pub const fn host_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || b >= 0x80
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'%'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
+}
+
+/// Whether an RFC 3986 host can start with `b`: a [`host_byte`], or the
+/// `[` of an IP literal (any bracket counts, closed or not: fail closed).
+#[must_use]
+pub const fn host_start_byte(b: u8) -> bool {
+    host_byte(b) || b == b'['
+}
+
+/// Whether `b` may stand in the user information of a `user:secret@host`
+/// token (bn-3jfd): RFC 3986 `userinfo` (the bytes of a host name and `:`),
+/// and any non-ASCII byte (an IRI's user name or password; fail closed).
+/// `@` is read apart.
+const fn userinfo_byte(b: u8) -> bool {
+    host_byte(b) || b == b':'
+}
+
+impl Reader<'_> {
+    /// The secret of every `user:secret@host` token of the text, in order
+    /// and apart (bn-3jfd): the one structural rule of user information in
+    /// free text, wherever the token stands (bare, quoted, in brackets,
+    /// after `=` or `:`, glued to punctuation, after a URL's `//`).
+    ///
+    /// A token is a run of user-information bytes ([`userinfo_byte`]; a
+    /// raw `@` in it is read through, as a password may hold one) up to an
+    /// `@` that a host follows directly ([`Reader::host_at`]: any byte an
+    /// RFC 3986 host may start with). After `//` (a URL's authority) any
+    /// host will do. The
+    /// secret is what follows the run's first `:` up to that `@`
+    /// ([`userinfo_secret`]); a run with no `:` (`user@host`, an e-mail
+    /// address) has none. A mask written in its place (`[REDACTED]`) holds
+    /// no user-information byte, so a second pass finds nothing.
+    ///
+    /// Linear (th-2vw1tg): every byte is read once by the run and at most
+    /// once more by a host (a host holds no `@`, so no two hosts overlap),
+    /// all charged to [`Reader::work`]; each span is charged to
+    /// [`Reader::hold`] before it is kept. A reader spent, or out of memory
+    /// for a span, reads the rest of the text from the secret it is at as
+    /// one secret (fail closed).
+    ///
+    /// th-29jt70: the secrets stream: nothing is kept per secret (the one
+    /// read last is held back to join the next when they touch), so a
+    /// caller merges them with its other spans as they come ([`merged`]).
+    #[must_use]
+    pub const fn userinfo_secrets(&self) -> Secrets<'_, '_> {
+        Secrets {
+            reader: self,
+            at: 0,
+            run: None,
+            pending: None,
+            done: false,
+        }
+    }
+
+    /// Whether a host starts right at `at` (after an `@`): the byte there
+    /// can start an RFC 3986 host ([`host_start_byte`]: a name of one label
+    /// or more, `%`, a mark or sub-delim, a bracket literal closed or not,
+    /// a non-ASCII byte). White space or the end of the text after the `@`
+    /// (`12:30@ the meeting`) is no host. One byte, charged to the work.
+    fn host_at(&self, at: usize) -> bool {
+        self.charge(1);
+        self.step(1);
+        self.text.get(at).is_some_and(|&b| host_start_byte(b))
+    }
+}
+
+/// The user-information secrets of a text, in order and apart, read as
+/// they are asked for ([`Reader::userinfo_secrets`]).
+pub struct Secrets<'r, 'a> {
+    reader: &'r Reader<'a>,
+    /// The next byte to read.
+    at: usize,
+    /// The run: its first `:`, and whether it starts a URL's authority.
+    run: Option<(Option<usize>, bool)>,
+    /// The secret read last, held back to join the next when they touch.
+    pending: Option<Range<usize>>,
+    done: bool,
+}
+
+impl Iterator for Secrets<'_, '_> {
+    type Item = Range<usize>;
+
+    fn next(&mut self) -> Option<Range<usize>> {
+        if self.done {
+            return None;
+        }
+        let reader = self.reader;
+        let text = reader.text;
+        while self.at < text.len() {
+            // A reader spent (its work or memory, by any caller) reads the
+            // rest of the text from where it is as one secret (fail closed).
+            if reader.spent() {
+                self.done = true;
+                let start = self.pending.take().map_or(self.at, |p| p.start);
+                return Some(start..text.len());
+            }
+            let i = self.at;
+            self.at += 1;
+            let b = text[i];
+            reader.charge(1);
+            reader.step(1);
+            if !(userinfo_byte(b) || b == b'@') {
+                self.run = None;
+                continue;
+            }
+            // th-2cwf26: the run keeps its first `:` (absolute) and whether
+            // a `//` opens it (two bytes, read once per run); no step reads
+            // back into it.
+            let (colon, authority) = self.run.get_or_insert_with(|| {
+                reader.charge(2);
+                reader.step(2);
+                (None, i >= 2 && &text[i - 2..i] == b"//")
+            });
+            if b == b':' && colon.is_none() {
+                *colon = Some(i);
+            }
+            if b == b'@'
+                && let Some(secret) = colon
+                    .map(|colon| secret_after(colon, i))
+                    .filter(|r| !r.is_empty())
+                && (*authority || reader.host_at(i + 1))
+            {
+                match &mut self.pending {
+                    Some(last) if last.end >= secret.start => last.end = last.end.max(secret.end),
+                    _ => {
+                        if let Some(out) = self.pending.replace(secret) {
+                            return Some(out);
+                        }
+                    }
+                }
+            }
+        }
+        self.done = true;
+        self.pending.take()
+    }
+}
+
+/// The masked regions of a text, from two streams in order (th-29jt70).
+///
+/// The regions of its values ([`union`]: each with its first span and count)
+/// and its user-information secrets ([`Reader::userinfo_secrets`]), merged
+/// in one pass, no sort, nothing kept but the region being built.
+///
+/// A region that lies inside the one being built is masked by it and
+/// dropped; one that overlaps it joins it (the count grows). `each` gets
+/// each region, the first value span in it (`None`: secrets only) and how
+/// many spans it has. Every item read is a step ([`steps`]).
+pub fn merged(
+    regions: &[(Range<usize>, usize, usize)],
+    secrets: impl Iterator<Item = Range<usize>>,
+    mut each: impl FnMut(Range<usize>, Option<usize>, usize),
+) {
+    let mut values = regions
+        .iter()
+        .map(|(r, first, count)| (r.clone(), Some(*first), *count))
+        .peekable();
+    let mut secrets = secrets.map(|r| (r, None, 1)).peekable();
+    let mut building: Option<(Range<usize>, Option<usize>, usize)> = None;
+    loop {
+        let value_first = match (values.peek(), secrets.peek()) {
+            (Some(v), Some(s)) => v.0.start <= s.0.start,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let item = if value_first {
+            values.next()
+        } else {
+            secrets.next()
+        };
+        let Some((range, first, count)) = item else {
+            break;
+        };
+        count_steps(1);
+        match &mut building {
+            Some((region, _, _)) if range.end <= region.end && range.start >= region.start => {}
+            Some((region, at, n)) if range.start < region.end => {
+                region.end = range.end;
+                *at = at.or(first);
+                *n += count;
+            }
+            _ => {
+                if let Some((region, at, n)) = building.replace((range, first, count)) {
+                    each(region, at, n);
+                }
+            }
+        }
+    }
+    if let Some((region, at, n)) = building {
+        each(region, at, n);
+    }
+}
+
+#[cfg(any(test, feature = "count-steps"))]
+thread_local! {
+    /// th-2cwf26, th-29jt70: the steps counted on this thread ([`steps`]).
+    static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes and spans the user-information scan and [`merged`] compared
+/// on this thread, counted apart from any reader's work (test builds and
+/// the `count-steps` feature): an uncharged loop shows.
+#[cfg(any(test, feature = "count-steps"))]
+#[must_use]
+pub fn steps() -> u64 {
+    STEPS.with(std::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "count-steps"))]
+fn count_steps(n: usize) {
+    STEPS.with(|s| s.set(s.get() + n as u64));
+}
+
+#[cfg(not(any(test, feature = "count-steps")))]
+const fn count_steps(_n: usize) {}
 
 /// The keys of a text, read as they are asked for ([`Reader::keys`]).
 pub struct Keys<'r, 'a> {
@@ -2548,6 +2829,291 @@ pub fn parts_cases_wanted(default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// bn-3jfd: the mark every piece of a [`userinfo_cases`] secret holds, and
+/// no other byte of a case: a recorded case that still holds it leaks.
+pub const USERINFO_SECRET: &str = "Q7";
+
+/// The user names of the user-information matrix: plain, dotted, every
+/// unreserved mark, percent-encoded, non-ASCII, sub-delims, and an e-mail
+/// address (a raw `@` in it).
+pub const USERINFO_USERS: &[&str] = &[
+    "alice",
+    "bob.smith",
+    "u-1_2~x",
+    "%75ser",
+    "jöhn",
+    "a!b$c",
+    "me@corp.example",
+];
+
+/// The secrets: plain, with `:` inside, a percent-encoded `@` and `:`,
+/// non-ASCII, every sub-delim, a raw `@`, the unreserved marks, ending in `:`.
+pub const USERINFO_SECRETS: &[&str] = &[
+    "Q7pw",
+    "Q7a:Q7b",
+    "Q7p%40Q7q",
+    "Q7p%3AQ7q",
+    "Q7ü€",
+    "Q7s!$&'()*+,;=Q7t",
+    "Q7p@Q7q",
+    "Q7-._~Q7",
+    "Q7z:",
+];
+
+/// The hosts of the user-information matrix.
+///
+/// Names, IPv4, IPv6, `localhost`, non-ASCII, ports, one label
+/// with a port and without one (a container's or internal host's name),
+/// a `git` remote's `host:path`, and a host that starts with every byte an
+/// RFC 3986 host may start with (`%`, every mark and sub-delim, any bracket
+/// literal, closed or not, a non-ASCII byte).
+pub const USERINFO_HOSTS: &[&str] = &[
+    "example.com",
+    "sub.example.co.uk",
+    "example.com:8080",
+    "10.0.0.1",
+    "10.0.0.1:3128",
+    "[::1]",
+    "[2001:db8::1]:443",
+    "localhost",
+    "localhost:5432",
+    "bücher.de",
+    "db:5432",
+    "github.com:org/repo.git",
+    "db",
+    "redis",
+    "c",
+    "%65xample.com",
+    "-x",
+    ".x",
+    "~x",
+    "!x",
+    "$x",
+    "'x'",
+    "(x)",
+    "*x",
+    "+x",
+    ",x",
+    ";x",
+    "=x",
+    "&x",
+    "[v1.example]",
+    "[unclosed",
+    "ébc.example",
+];
+
+/// Where a token stands (`{}` is the token): bare, quoted, in brackets,
+/// in JSON, after `=` or `:`, inside a sentence, at its end, glued to
+/// punctuation, before a path, and after a URL's scheme or `//`.
+pub const USERINFO_CONTEXTS: &[&str] = &[
+    "{}",
+    "\"{}\"",
+    "'{}'",
+    "({})",
+    "[{}]",
+    "<{}>",
+    "`{}`",
+    "{\"proxy\":\"{}\"}",
+    "proxy={}",
+    "remote: {}",
+    "url:{}",
+    "git clone {} now",
+    "failed at {}.",
+    "{},next",
+    "x;{};y",
+    "{}\n",
+    "ftp {}/pub",
+    "https://{}/x",
+    "//{}/x",
+    "socks5h://{}",
+    "http_proxy=http://{}",
+];
+
+/// Texts with an `@` that hold no user information, kept as written.
+///
+/// A user name alone (an e-mail address, a `git` remote), and a time or
+/// ratio before an `@` that no host follows directly (white space or the
+/// end of the text after it, or white space before it).
+pub const USERINFO_KEPT: &[&str] = &[
+    "alice@example.com",
+    "mail bob.smith@sub.example.co.uk now",
+    "\"carol@example.org\"",
+    "at 12:30@ the meeting",
+    "ratio 3:4@ noon",
+    "user@localhost",
+    "git@github.com:org/repo.git",
+    "time 10:00 @ example.com",
+    "ends at 9:15@",
+];
+
+/// One case of the user-information matrix: its text and its kind (the
+/// context and host it stands in).
+#[derive(Debug, Clone)]
+pub struct UserinfoCase {
+    /// The text.
+    pub text: String,
+    /// Its context and host: `context * hosts + host`.
+    pub kind: usize,
+}
+
+/// The user-information matrix (bn-3jfd).
+///
+/// Every user by every secret by every host by every context. A full run ([`full_tests`]) reads all of
+/// it; a default run every other context and host pair (turning with
+/// [`sample_offset`]), one user and one secret for each, so every user,
+/// secret, host and context is read.
+#[must_use]
+pub fn userinfo_cases() -> Vec<UserinfoCase> {
+    let (users, secrets, hosts) = (
+        USERINFO_USERS.len(),
+        USERINFO_SECRETS.len(),
+        USERINFO_HOSTS.len(),
+    );
+    let full = full_tests();
+    let offset = sample_offset();
+    let mut out = Vec::new();
+    for (c, context) in USERINFO_CONTEXTS.iter().enumerate() {
+        for (h, host) in USERINFO_HOSTS.iter().enumerate() {
+            let kind = c * hosts + h;
+            if !full && !(c + h + offset).is_multiple_of(2) {
+                continue;
+            }
+            for (u, user) in USERINFO_USERS.iter().enumerate() {
+                for (s, secret) in USERINFO_SECRETS.iter().enumerate() {
+                    if !full && (u != (kind + offset) % users || s != (kind + offset) % secrets) {
+                        continue;
+                    }
+                    let token = format!("{user}:{secret}@{host}");
+                    out.push(UserinfoCase {
+                        text: context.replace("{}", &token),
+                        kind,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What one recorder did with the user-information matrix.
+#[derive(Debug, Default)]
+pub struct UserinfoFailures {
+    /// Cases read.
+    pub cases: usize,
+    /// Recorded cases that still hold a piece of a secret.
+    pub leaked: Vec<String>,
+    /// Kept texts not kept.
+    pub widened: Vec<String>,
+    /// Recorded texts a second pass changes.
+    pub unstable: Vec<String>,
+}
+
+impl UserinfoFailures {
+    /// Whether nothing failed.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.leaked.is_empty() && self.widened.is_empty() && self.unstable.is_empty()
+    }
+
+    /// The counts and the first few of each failure.
+    #[must_use]
+    pub fn report(&self) -> String {
+        let first = |v: &[String]| v.iter().take(5).cloned().collect::<Vec<_>>().join("\n");
+        format!(
+            "{} of {} cases leak a secret, {} of {} kept texts are changed, {} change on a second pass:\n{}\n--\n{}\n--\n{}",
+            self.leaked.len(),
+            self.cases,
+            self.widened.len(),
+            USERINFO_KEPT.len(),
+            self.unstable.len(),
+            first(&self.leaked),
+            first(&self.widened),
+            first(&self.unstable)
+        )
+    }
+}
+
+/// Runs `record` over the user-information matrix ([`userinfo_cases`]) and
+/// [`USERINFO_KEPT`]: no recorded case may hold [`USERINFO_SECRET`], every
+/// kept text is in its record, and (`twice`) a second pass changes nothing.
+pub fn userinfo_failures(twice: bool, record: impl Fn(&str) -> String) -> UserinfoFailures {
+    userinfo_failures_in(twice, false, record)
+}
+
+/// [`userinfo_failures`] for a recorder that quotes its text.
+///
+/// A clap error writes `'text'`: a kept text whose `@` ends it is not checked there, as
+/// its `@` is then followed by the quote, a byte an RFC 3986 host may start
+/// with (`'x'` is a host form of the matrix): it is masked, fail closed.
+pub fn userinfo_failures_quoted(record: impl Fn(&str) -> String) -> UserinfoFailures {
+    userinfo_failures_in(false, true, record)
+}
+
+fn userinfo_failures_in(
+    twice: bool,
+    quoted: bool,
+    record: impl Fn(&str) -> String,
+) -> UserinfoFailures {
+    let mut failures = UserinfoFailures::default();
+    for case in userinfo_cases() {
+        failures.cases += 1;
+        let got = record(&case.text);
+        if got.contains(USERINFO_SECRET) {
+            failures.leaked.push(format!("{:?} -> {got:?}", case.text));
+        }
+        if twice {
+            let again = record(&got);
+            if again != got {
+                failures
+                    .unstable
+                    .push(format!("{:?} -> {got:?} -> {again:?}", case.text));
+            }
+        }
+    }
+    for kept in USERINFO_KEPT {
+        if quoted && kept.ends_with('@') {
+            continue;
+        }
+        let got = record(kept);
+        if !got.contains(kept) {
+            failures.widened.push(format!("{kept:?} -> {got:?}"));
+        }
+    }
+    failures
+}
+
+/// Hostile texts for the user-information scan (bn-3jfd, th-2cwf26).
+///
+/// Texts of about `n` bytes made to make a reader of user information
+/// slow: `@` after `@` with no `:`, a long user with a
+/// late `:` then `@` after `@`, the same with sub-delims, `[` never closed
+/// after `@`, long runs of `%`, and (th-29jt70) one secret per 8 bytes,
+/// alone and among keys and values.
+#[must_use]
+pub fn userinfo_hostile_shapes(n: usize) -> Vec<(&'static str, String)> {
+    vec![
+        ("a@ repeated", "a@".repeat(n / 2)),
+        (
+            "late colon, then @ repeated",
+            format!("{}:{}", "a".repeat(n / 2), "@".repeat(n / 2)),
+        ),
+        (
+            "late colon, sub-delims and @",
+            format!("{}:{}", "a!$&'()*+,;=".repeat(n / 24), "@=".repeat(n / 4)),
+        ),
+        ("@[ unclosed repeated", "u:p@[".repeat(n / 5)),
+        ("dense separated user information", "a:b@c.d ".repeat(n / 8)),
+        (
+            "dense keys and user information",
+            "a=1 u:p@h.x token=t ".repeat(n / 20),
+        ),
+        (
+            "runs of %",
+            format!("{}:{}", "%".repeat(n / 2), "%@".repeat(n / 4)),
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2803,6 +3369,94 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// bn-3jfd: a default run of the user-information matrix reads every
+    /// host form and every context at least once.
+    #[test]
+    fn a_sampled_userinfo_run_reads_every_host_and_context() {
+        let hosts = USERINFO_HOSTS.len();
+        let kinds: BTreeSet<usize> = userinfo_cases().iter().map(|c| c.kind).collect();
+        let seen_hosts: BTreeSet<usize> = kinds.iter().map(|k| k % hosts).collect();
+        let seen_contexts: BTreeSet<usize> = kinds.iter().map(|k| k / hosts).collect();
+        assert_eq!(seen_hosts.len(), hosts);
+        assert_eq!(seen_contexts.len(), USERINFO_CONTEXTS.len());
+    }
+
+    /// bn-3jfd: reading every `user:secret@host` token of a text takes
+    /// work linear in it, counted by the reader with the keys' and values'
+    /// work, and memory within its budget: one long run with many `@`
+    /// (each a host to read), many tokens (each a span held), long hosts,
+    /// unclosed IPv6 brackets, raw `@` in a long secret, and the same after
+    /// `//`, at 1k, 10k and 100k.
+    #[test]
+    fn reading_every_userinfo_secret_is_linear() {
+        type Shape = fn(usize) -> String;
+        let shapes: [(&str, Shape); 7] = [
+            ("one run, many hosts", |n| {
+                format!("a:{}", "b@c.d".repeat(n / 5))
+            }),
+            ("many tokens", |n| "a:b@c.d ".repeat(n / 8)),
+            ("long hosts", |n| format!("a:b@{}", "c.".repeat(n / 2))),
+            ("unclosed brackets", |n| "a:b@[::1".repeat(n / 8)),
+            ("raw @ in a secret", |n| format!("a:{}x@c.d", "@".repeat(n))),
+            ("no host", |n| "a:b@ ".repeat(n / 5)),
+            ("after //", |n| "//a:b@c/".repeat(n / 8)),
+        ];
+        for n in [1_000, 10_000, 100_000] {
+            // th-2cwf26: the reviewer's shapes too (`@` after `@`, a late
+            // `:` then `@` after `@`, sub-delims, `[` never closed, `%`).
+            let texts = shapes
+                .iter()
+                .map(|&(what, shape)| (what, shape(n)))
+                .chain(userinfo_hostile_shapes(n));
+            for (what, text) in texts {
+                let len = text.len() as u64;
+                // The scan alone: its charged work, and the bytes it
+                // compares counted apart ([`Reader::step`]), both linear.
+                let alone = Reader::new(text.as_bytes());
+                let before = steps();
+                let secrets: Vec<_> = alone.userinfo_secrets().collect();
+                let counted = steps() - before;
+                assert!(!alone.spent(), "{what} at {n}: the budget was spent");
+                assert!(
+                    alone.work() <= 4 * len + 4 && counted <= 4 * len + 4,
+                    "{what} at {n}: work {}, steps {counted} for {len} bytes",
+                    alone.work(),
+                );
+                assert!(
+                    secrets.windows(2).all(|w| w[0].end < w[1].start),
+                    "{what} at {n}: spans in order and apart"
+                );
+                // With the keys and values of the same reader.
+                let reader = Reader::new(text.as_bytes());
+                for key in reader.keys() {
+                    let _ = reader.value(&key, End::Word);
+                }
+                let _ = reader.userinfo_secrets().count();
+                assert!(!reader.spent(), "{what} at {n}: the budget was spent");
+                assert!(
+                    reader.work() <= 24 * len,
+                    "{what} at {n}: work {} for {len} bytes",
+                    reader.work()
+                );
+            }
+        }
+        // A reader out of memory (th-29jt70: any caller's) reads the whole
+        // text as one secret (fail closed).
+        let text = b"x a:b@c.d e:f@g.h";
+        let reader = Reader::new(text);
+        assert!(!reader.hold(memory_budget(text.len()) + 1));
+        assert_eq!(
+            reader.userinfo_secrets().collect::<Vec<_>>(),
+            vec![0..text.len()]
+        );
+        // A reader that runs out partway reads the rest from where it is.
+        let reader = Reader::new(text);
+        let mut secrets = reader.userinfo_secrets();
+        assert_eq!(secrets.next(), Some(4..5));
+        assert!(!reader.hold(memory_budget(text.len()) + 1));
+        assert_eq!(secrets.collect::<Vec<_>>(), vec![12..text.len()]);
     }
 
     #[test]

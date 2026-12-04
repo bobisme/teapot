@@ -43,7 +43,8 @@ pub const REDACTED: &str = "[redacted]";
 /// suffix forms) hides the rest of the line (the value may hold spaces:
 /// `Digest a=1, b=2`, `a=1; b=2`); any other sensitive name hides its
 /// value. A `Bearer`/`Basic` word followed by a
-/// token hides the token anywhere.
+/// token hides the token anywhere, and so does the secret of a
+/// `user:secret@host` token, with a scheme before it or not (bn-3jfd).
 #[must_use]
 pub fn mask(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
@@ -54,6 +55,18 @@ pub fn mask(text: &str) -> Cow<'_, str> {
     // th-yscks1: what is kept per value is charged to the reader.
     let span_bytes = 2 * std::mem::size_of::<(std::ops::Range<usize>, std::ops::Range<usize>)>()
         + scan::UNION_PER_SPAN;
+    // th-29jt70: every span kept is held first; past the budget, the rest
+    // of the line from that span on is hidden (fail closed).
+    let mut keep = |range: std::ops::Range<usize>, extent: std::ops::Range<usize>| {
+        if reader.hold(span_bytes) {
+            spans.push((range, extent));
+            true
+        } else {
+            let rest = range.start.min(extent.start)..text.len();
+            spans.push((rest.clone(), rest));
+            false
+        }
+    };
     for key in reader.keys() {
         let kind = key
             .name
@@ -62,28 +75,41 @@ pub fn mask(text: &str) -> Cow<'_, str> {
         if kind.is_field() {
             // Policy: a field is hidden to the end of the line.
             let start = reader.value_start(&key);
-            if start < text.len() {
-                reader.hold(span_bytes);
-                spans.push((start..text.len(), start..text.len()));
+            if start < text.len() && !keep(start..text.len(), start..text.len()) {
+                break;
             }
         } else if kind != HeaderKind::NotSensitive
             && let Some(value) = reader.value(&key, End::Word)
+            && !keep(value.range, value.extent)
         {
-            reader.hold(span_bytes);
-            spans.push((value.range, value.extent));
+            break;
         }
     }
-    spans.extend(scheme_tokens(text).into_iter().map(|(s, e)| (s..e, s..e)));
-    if spans.is_empty() {
-        return Cow::Borrowed(text);
+    for (s, e) in scheme_tokens(text) {
+        if !keep(s..e, s..e) {
+            break;
+        }
     }
-    // th-27rme1: the union of the values; no value hides another.
-    let mut out = String::with_capacity(text.len());
+    // th-27rme1: the union of the values; no value hides another. bn-3jfd,
+    // th-29jt70: the secret of every `user:secret@host` token, read by the
+    // same reader as a stream and merged in one pass (one rule with the
+    // export's and the recorder's).
+    let mut out = String::new();
     let mut from = 0;
-    for (region, _, _) in scan::union(&spans) {
-        out.push_str(&text[from..region.start]);
-        out.push_str(REDACTED);
-        from = region.end;
+    scan::merged(
+        &scan::union(&spans),
+        reader.userinfo_secrets(),
+        |region, _, _| {
+            if from == 0 && out.is_empty() {
+                out.reserve(text.len());
+            }
+            out.push_str(&text[from..region.start]);
+            out.push_str(REDACTED);
+            from = region.end;
+        },
+    );
+    if out.is_empty() && from == 0 {
+        return Cow::Borrowed(text);
     }
     out.push_str(&text[from..]);
     Cow::Owned(out)
@@ -584,5 +610,34 @@ mod tests {
         ] {
             let _ = mask(s);
         }
+    }
+
+    /// th-29jt70: the log view over the hostile user-information shapes
+    /// takes steps linear in the line (`scan::steps`: the scan's bytes and
+    /// the merge's spans, counted apart from any budget), at 1k, 10k, 100k.
+    #[test]
+    fn masking_hostile_user_information_is_linear() {
+        for n in [1_000, 10_000, 100_000] {
+            for (what, text) in scan::userinfo_hostile_shapes(n) {
+                let len = text.len() as u64;
+                let before = scan::steps();
+                let _ = mask(&text);
+                let counted = scan::steps() - before;
+                assert!(
+                    counted <= 8 * len + 8,
+                    "{what} at {n}: {counted} steps for {len} bytes"
+                );
+            }
+        }
+    }
+
+    /// bn-3jfd: the log view hides the secret of every `user:secret@host`
+    /// token (no scheme, `git` or proxy style, quoted, bracketed, after a
+    /// URL's scheme), keeps kept texts, and a second pass changes nothing
+    /// (the matrix: `scan::userinfo_cases`).
+    #[test]
+    fn every_userinfo_secret_is_masked() {
+        let failures = scan::userinfo_failures(true, |t| mask(t).into_owned());
+        assert!(failures.is_empty(), "{}", failures.report());
     }
 }

@@ -42,6 +42,11 @@ url.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
 
+[features]
+# th-29jt70: counts the steps of the user-information scan and its merge
+# (`redact::scan::steps`), for other crates' linearity tests.
+count-steps = []
+
 [dev-dependencies]
 insta.workspace = true
 dhat.workspace = true

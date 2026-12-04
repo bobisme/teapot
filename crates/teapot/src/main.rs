@@ -864,6 +864,39 @@ mod tests {
         );
     }
 
+    /// bn-3jfd: a clap error never repeats the secret of a
+    /// `user:secret@host` token (no scheme, `git` or proxy style, quoted,
+    /// bracketed, after `=` or a URL's scheme), and keeps a kept text
+    /// (`user@host`, a time before `@`). The matrix:
+    /// `scan::userinfo_cases` (a slice by default, all of it under
+    /// `TEAPOT_FULL_TESTS=1`).
+    #[test]
+    fn a_clap_error_never_repeats_a_userinfo_secret() {
+        use teapot_core::redact::scan;
+        let catalog = catalog().expect("builds");
+        eprintln!("sample offset {}", scan::sample_offset());
+        // clap quotes the word (`'text'`): `scan::userinfo_failures_quoted`.
+        let failures = scan::userinfo_failures_quoted(|text| {
+            let args: Vec<OsString> = ["teapot", "flows", "show", "1", text]
+                .iter()
+                .map(OsString::from)
+                .collect();
+            let early = globals::prescan(&args, &Env::default());
+            let Err(e) = catalog.parse(&args) else {
+                panic!("{text:?} parses");
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let _ =
+                errors::clap_failure(&e, &catalog, &cli::words(&args), &early, &mut out, &mut err);
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            )
+        });
+        assert!(failures.is_empty(), "{}", failures.report());
+    }
+
     /// bn-oex6: a clap error quoting a sensitive key's container value
     /// withholds it whole and keeps a non-sensitive key's
     /// (TESTMARKER-oex6-clap-containers), with any count of wrapper
