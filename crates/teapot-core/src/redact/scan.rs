@@ -1877,6 +1877,12 @@ pub struct FieldCase {
     /// Words a layer that masks a field by its kind keeps: the scheme word
     /// of an authorization field, a `Set-Cookie` field's attributes.
     pub kept: Vec<&'static str>,
+    /// The kind of the case: a field name in one spelling and one way of
+    /// writing the value after it. Every kind has one
+    /// case for each value; [`sampled_field_cases`] keeps one of them.
+    pub kind: usize,
+    /// Which value of the matrix the case carries.
+    pub value: usize,
 }
 
 /// The field names of the header-kind matrices: `(name, set_cookie,
@@ -1949,7 +1955,7 @@ type Shape = Box<dyn Fn(&str) -> String>;
 #[must_use]
 pub fn field_cases() -> Vec<FieldCase> {
     let mut out = Vec::new();
-    for &(name, set_cookie, authorization) in FIELD_NAMES {
+    for (name_index, &(name, set_cookie, authorization)) in FIELD_NAMES.iter().enumerate() {
         let spellings: Vec<Spelling> = spellings(name)
             .into_iter()
             .filter(|s| s.imitates || s.decoded.as_deref() == Some(name))
@@ -1987,7 +1993,8 @@ pub fn field_cases() -> Vec<FieldCase> {
                 format!("got \"{{\\\"{escaped}\\\": \\\"{v}\\\"}}\" ok")
             }));
         }
-        for &(value, secrets, scheme, attributes) in FIELD_VALUES {
+        for (value_index, &(value, secrets, scheme, attributes)) in FIELD_VALUES.iter().enumerate()
+        {
             let mut kept = Vec::new();
             if authorization {
                 kept.extend(scheme);
@@ -1995,16 +2002,81 @@ pub fn field_cases() -> Vec<FieldCase> {
             if set_cookie {
                 kept.extend(attributes);
             }
-            for text in &texts {
+            for (shape_index, text) in texts.iter().enumerate() {
                 out.push(FieldCase {
                     text: text(value),
                     secrets: secrets.to_vec(),
                     kept: kept.clone(),
+                    kind: name_index * 100_000 + shape_index,
+                    value: value_index,
                 });
             }
         }
     }
     out
+}
+
+/// Whether this run is a full one: `TEAPOT_FULL_TESTS` is set and not `0`.
+///
+/// (bn-2v9p) A default run reads a deterministic sample of each generated
+/// case set ([`sampled_field_cases`], [`sample`], [`parts_cases_wanted`]) and
+/// the hostile-body memory tests use small bodies; a full run reads every
+/// case at its full size. `just check` runs the default. The full run
+/// is `just soak` (the CI job "soak", on pushes to main), which sets
+/// `TEAPOT_FULL_TESTS=1` for these tests, and a hand run.
+#[must_use]
+pub fn full_tests() -> bool {
+    std::env::var_os("TEAPOT_FULL_TESTS").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// The rotating offset of a sampled run: `TEAPOT_SAMPLE_OFFSET`, else the
+/// day.
+///
+/// Days since the epoch: so a run is reproducible within a day and the
+/// sample turns from day to day. The tests print it, so a failure can be
+/// rerun with the same sample.
+#[must_use]
+pub fn sample_offset() -> usize {
+    std::env::var("TEAPOT_SAMPLE_OFFSET")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            usize::try_from(secs / 86_400).unwrap_or(0)
+        })
+}
+
+/// Every `stride`th case of `cases`, starting at [`sample_offset`] modulo
+/// the stride.
+#[must_use]
+pub fn sample<T>(cases: Vec<T>, stride: usize) -> Vec<T> {
+    let first = sample_offset() % stride.max(1);
+    cases
+        .into_iter()
+        .skip(first)
+        .step_by(stride.max(1))
+        .collect()
+}
+
+/// [`field_cases`] for a default run.
+///
+/// Of the cases of each kind, the one
+/// whose value index is the kind plus [`sample_offset`] modulo the number of
+/// values. Every kind (every name spelling in every wrapper and form) is in
+/// the sample once, every value turns through the kinds, and the offset
+/// turns which value a kind meets. A full run ([`full_tests`]): every case.
+#[must_use]
+pub fn sampled_field_cases() -> Vec<FieldCase> {
+    let all = field_cases();
+    if full_tests() {
+        return all;
+    }
+    let (values, offset) = (FIELD_VALUES.len(), sample_offset());
+    all.into_iter()
+        .filter(|c| c.value == (c.kind + offset) % values)
+        .collect()
 }
 
 /// The secret of the container matrix ([`container_cases`]).

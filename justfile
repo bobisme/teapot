@@ -95,15 +95,24 @@ doctests:
 # About 15 s a run on the workstation; CI runs it on pushes to main, from the
 # archive (`just soak 5 <archive>`).
 # The unit and property tests RUNS times over, each run with fresh random seeds.
+#
+# bn-2v9p: after the stress runs, the five tests that read a sample in `check`
+# run once at their full sizes, TEAPOT_FULL_TESTS=1 (the 20 MiB hostile bodies
+# of the core and store redact_memory tests, and the full clap case sets of
+# teapot's three). About 35 s more, in the debug build the archive holds.
 soak runs="5" archive="":
     #!/usr/bin/env bash
     set -euo pipefail
     filter='kind(lib) | binary(codec_props) | binary(discover)'
+    full='binary(redact_memory) | (binary(teapot) & (test(=tests::a_clap_error_masks_every_field_by_its_kind) | test(=tests::a_clap_error_withholds_every_container_value) | test(=tests::a_clap_error_withholds_every_part_of_a_value)))'
     if [ -z '{{archive}}' ]; then
         just _nextest
-        exec scripts/test-tmp.sh cargo nextest run --workspace --locked --stress-count '{{runs}}' -E "$filter"
+        scripts/test-tmp.sh cargo nextest run --workspace --locked --stress-count '{{runs}}' -E "$filter"
+        TEAPOT_FULL_TESTS=1 scripts/test-tmp.sh cargo nextest run --workspace --locked -E "$full"
+        exit
     fi
-    exec just _from-archive '{{archive}}' --stress-count '{{runs}}' -E "$filter"
+    just _from-archive '{{archive}}' --stress-count '{{runs}}' -E "$filter"
+    TEAPOT_FULL_TESTS=1 just _from-archive '{{archive}}' -E "$full"
 
 # bn-1vd4: the milestone exit demonstration (notes/m5-exit.md): one real
 # `scan start --wait` of the whole testbed against the catalogue, its budget

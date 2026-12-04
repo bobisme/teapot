@@ -761,8 +761,19 @@ mod tests {
     fn a_clap_error_masks_every_field_by_its_kind() {
         use teapot_core::redact::scan;
         let catalog = catalog().expect("builds");
-        let cases = scan::field_cases();
-        assert!(cases.len() > 5_000, "{}", cases.len());
+        // A default run reads one value of every kind (`scan::sampled_field_cases`);
+        // `TEAPOT_FULL_TESTS=1` reads every case (bn-2v9p).
+        let all = scan::field_cases();
+        assert!(all.len() > 5_000, "{}", all.len());
+        let kinds = |cases: &[scan::FieldCase]| {
+            cases
+                .iter()
+                .map(|c| c.kind)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let cases = scan::sampled_field_cases();
+        eprintln!("sample offset {}", scan::sample_offset());
+        assert_eq!(kinds(&cases), kinds(&all), "every kind is read");
         let mut leaked = Vec::new();
         for case in &cases {
             let args: Vec<OsString> = ["teapot", "flows", "show", "1", case.text.as_str()]
@@ -803,9 +814,18 @@ mod tests {
     fn a_clap_error_withholds_every_part_of_a_value() {
         use teapot_core::redact::scan;
         let catalog = catalog().expect("builds");
-        let wanted = scan::parts_cases_wanted(2_000);
+        // 2,000 seeds in a full run (`TEAPOT_FULL_TESTS=1`), else 300 from
+        // a rotating start (bn-2v9p); `PROPTEST_CASES` sets the count.
+        let wanted = scan::parts_cases_wanted(if scan::full_tests() { 2_000 } else { 300 });
+        let start = if scan::full_tests() {
+            0
+        } else {
+            scan::sample_offset() as u64 * 7_919
+        };
+        eprintln!("sample offset {}", scan::sample_offset());
         let (mut leaked, mut widened) = (Vec::new(), Vec::new());
-        for seed in 0..wanted {
+        let mut checked_kept = 0;
+        for seed in start..start + wanted {
             let case = scan::seeded_parts_case(seed);
             let args: Vec<OsString> = ["teapot", "flows", "show", "1", case.text.as_str()]
                 .iter()
@@ -826,10 +846,14 @@ mod tests {
             if shown.contains(scan::PART_SECRET) {
                 leaked.push(format!("{:?}: {shown}", case.text));
             }
-            if case.provable && case.spaced && !shown.contains(scan::PART_KEPT) {
-                widened.push(format!("{:?}: {shown}", case.text));
+            if case.provable && case.spaced {
+                checked_kept += 1;
+                if !shown.contains(scan::PART_KEPT) {
+                    widened.push(format!("{:?}: {shown}", case.text));
+                }
             }
         }
+        assert!(checked_kept > 0, "no case checks the kept text");
         assert!(
             leaked.is_empty() && widened.is_empty(),
             "{} of {wanted} clap errors leave a part, {} withhold the kept text:\n{}\n--\n{}",
@@ -850,15 +874,32 @@ mod tests {
     fn a_clap_error_withholds_every_container_value() {
         use teapot_core::redact::scan;
         let catalog = catalog().expect("builds");
-        let cases: Vec<scan::ContainerCase> = scan::container_cases()
-            .into_iter()
-            .chain(scan::wrapper_count_cases())
-            .chain(scan::backslash_cases())
-            .chain(scan::unproven_cases())
-            .step_by(53)
-            .chain(scan::fragment_cases())
-            .collect();
-        assert!(cases.len() > 900, "{}", cases.len());
+        // A full run (`TEAPOT_FULL_TESTS=1`) reads every 53rd case; a default
+        // one every 211th from a rotating start (bn-2v9p). The fragments are
+        // few and always all read. name_matrix.rs reads every case.
+        let (stride, floor) = if scan::full_tests() {
+            (53, 900)
+        } else {
+            (211, 220)
+        };
+        eprintln!("sample offset {}", scan::sample_offset());
+        let cases: Vec<scan::ContainerCase> = scan::sample(
+            scan::container_cases()
+                .into_iter()
+                .chain(scan::wrapper_count_cases())
+                .chain(scan::backslash_cases())
+                .chain(scan::unproven_cases())
+                .collect(),
+            stride,
+        )
+        .into_iter()
+        .chain(scan::fragment_cases())
+        .collect();
+        assert!(cases.len() > floor, "{}", cases.len());
+        assert!(
+            cases.iter().any(|c| c.withheld) && cases.iter().any(|c| !c.withheld),
+            "both a withheld and a kept case"
+        );
         let (mut leaked, mut widened) = (Vec::new(), Vec::new());
         for case in &cases {
             let args: Vec<OsString> = ["teapot", "flows", "show", "1", case.text.as_str()]

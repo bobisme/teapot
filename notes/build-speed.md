@@ -1527,3 +1527,60 @@ body and then its signature) did not reproduce it. If E0275 comes back on a
 `Send` bound, do not raise `recursion_limit`: put the next cut at the
 common trunk of the chain the error prints (for example the replay
 `exchange`, the next deepest at 100 levels).
+
+## Redaction tests after bn-oex6 (bn-2v9p)
+
+`just check` went from about 220 s to 360 s after bn-oex6 (8f9d66e0). Four
+tests did it. Their time is the test's own, alone in the filter, warm build,
+`CARGO_BUILD_JOBS=8`, machine load average 20-40 (so the numbers move by a
+third from run to run). The redaction code is not slow: the tests read much
+data in a debug build (13 bodies of 20 MiB; 5,000 clap parses).
+
+| Test | Before | After (default) | Full (`TEAPOT_FULL_TESTS=1`) |
+| --- | --- | --- | --- |
+| core `redact_memory` hostile bodies | 30.5 s (67 s in the lead's check) | 3.3 s | 29.7 s |
+| `a_clap_error_masks_every_field_by_its_kind` | 35.0 s (75 s in the check) | 5.0 s | 32.7 s |
+| `a_clap_error_withholds_every_container_value` | 16.0 s | 4.3 s | 15.5 s |
+| `a_clap_error_withholds_every_part_of_a_value` | 13.4 s | 1.9 s | 12.5 s |
+| store `redact_memory` hostile bodies | 5.3 s | 0.6 s | 5.6 s |
+
+The whole nextest run (7,488 tests, 8 build jobs, load 26-40) took 103 s
+before (the lead's `just check`: 360 s, under heavier load). With the change,
+`CARGO_BUILD_JOBS=8 just check` took 109 s, then 78 s on a quieter machine (lint and test side by side, load
+average 25-45, warm build).
+
+What changed (no assertion or bound was weakened; every case shape stays):
+
+- The two `redact_memory` tests build their 13 bodies at 2 MiB, not 20 MiB.
+  The bound is per byte (`memory_budget(len) + COPIES_PER_BYTE * len`), so
+  the same inequality is asserted. `TEAPOT_FULL_TESTS=1` builds 20 MiB.
+- `scan::sampled_field_cases` (the header-kind matrix, 5,000+ cases): every
+  kind (field name spelling in one wrapper or form) is read once, with one
+  of the 7 values chosen by the kind plus a rotating offset. The clap test
+  asserts the sample holds every kind of the full set.
+- The clap container test reads every 211th case of the four big matrices
+  from a rotating start (every 53rd before), all the fragment cases, and
+  asserts that withheld and kept cases are both in it. `name_matrix.rs` and
+  the TUI log view still read every case of every matrix.
+- The clap parts test reads 300 seeds from a rotating start (2,000 before)
+  and asserts that some case checks the kept text.
+- The offset is the day number, or `TEAPOT_SAMPLE_OFFSET=N`; the tests print
+  it (`--no-capture`, or in a failure's output).
+
+Where the full sizes run: `just soak` (the recipe of CI's "soak" job, on
+pushes to main) runs these five tests once more after its stress runs, with
+`TEAPOT_FULL_TESTS=1`, in the debug build of the test archive. Nothing else
+sets the variable. A guard test (`crates/teapot/tests/cli/soak_full_guard.rs`)
+fails if the recipe stops setting it or stops naming the five tests.
+
+Full sizes by hand (all pass):
+
+```
+TEAPOT_FULL_TESTS=1 cargo nextest run -p teapot -p teapot-core -p teapot-store \
+  -E 'binary(redact_memory) | test(/a_clap_error_(masks_every_field|withholds_every_container|withholds_every_part)/)'
+```
+
+Not mine to fix here, seen in the same run: `audit_redaction::a_legacy_crawl_row_is_recorded_when_it_is_read`
+(31.6 s), `lab_scripts allocator::handed_never_exceeds_the_ledger_across_engines_and_kills`
+(52.8 s), and `teapot-store budget::tests::a_collection_does_not_delay_commits_beyond_the_bound`
+(41.3 s) were the slowest tests of that run (under load).

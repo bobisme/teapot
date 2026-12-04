@@ -28,7 +28,17 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 const MIB: usize = 1024 * 1024;
 
 /// The size of every body.
-const LEN: usize = 20 * MIB;
+///
+/// 2 MiB by default, 20 MiB with `TEAPOT_FULL_TESTS=1` (bn-2v9p: the full size
+/// takes about a minute in debug; the bound is per byte, so the 2 MiB run
+/// asserts the same thing).
+fn len() -> usize {
+    if std::env::var_os("TEAPOT_FULL_TESTS").is_some_and(|v| v != "0" && !v.is_empty()) {
+        20 * MIB
+    } else {
+        2 * MIB
+    }
+}
 
 /// The secret written in every body, under a sensitive key.
 const CANARY: &str = "CANARY0X7SECRET";
@@ -96,9 +106,9 @@ fn flow(content_type: &str, body: Vec<u8>) -> Flow {
     }
 }
 
-/// `piece` repeated to about [`LEN`] bytes.
+/// `piece` repeated to about [`len`] bytes.
 fn fill(piece: &str) -> String {
-    piece.repeat(LEN / piece.len())
+    piece.repeat(len() / piece.len())
 }
 
 /// A text body: a canary at its start, the shape, a canary at its end.
@@ -109,7 +119,7 @@ fn text(shape: &str) -> Vec<u8> {
 #[test]
 fn exporting_hostile_bodies_holds_the_budget_and_withholds_the_canaries() {
     let plain = "text/plain";
-    let n = LEN / 4;
+    let n = len() / 4;
     let cases: Vec<(&str, &str, Vec<u8>)> = vec![
         (
             "a quote, many \\\\\\\" and its close (th-2vw1tg)",
@@ -128,14 +138,14 @@ fn exporting_hostile_bodies_holds_the_budget_and_withholds_the_canaries() {
             plain,
             text(&format!(
                 "{}{}",
-                "[password=".repeat(LEN / 20),
-                "]x".repeat(LEN / 20)
+                "[password=".repeat(len() / 20),
+                "]x".repeat(len() / 20)
             )),
         ),
         (
             "JSON: deep arrays",
             "application/json",
-            format!(r#"{{"password":"{CANARY}","x":{}"#, "[".repeat(LEN)).into_bytes(),
+            format!(r#"{{"password":"{CANARY}","x":{}"#, "[".repeat(len())).into_bytes(),
         ),
     ];
     let mut failures = Vec::new();
