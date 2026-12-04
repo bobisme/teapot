@@ -16,7 +16,10 @@
 //! - **URLs.** In the request target and in URL-valued headers: the password
 //!   of `user:password@` (or the whole user part when there is no colon), the
 //!   value of a sensitive query or fragment parameter, and the value of a
-//!   sensitive path parameter (`;jsessionid=...`).
+//!   sensitive path parameter (`;jsessionid=...`). A URL is read by its own
+//!   grammar (bn-20fp): each value ends at its URL delimiter, so masking a
+//!   path parameter keeps the query and fragment after it. Text that is not
+//!   a URL keeps the free-text rules.
 //! - **Bodies.** Form bodies and the fields of `multipart/form-data` by field
 //!   name; JSON by key, at any depth (a sensitive key's whole value is
 //!   masked); XML by element name. A body that is a JSON document is read
@@ -63,6 +66,7 @@ use crate::flow::Headers;
 pub mod message;
 pub mod recorded;
 pub mod scan;
+mod url;
 
 pub use message::message_for_record;
 pub use recorded::{
@@ -619,6 +623,13 @@ impl Redactor {
     /// Masks every secret format in `text`, and any added pattern.
     #[must_use]
     pub fn scrub(&self, text: &[u8]) -> Vec<u8> {
+        self.named_values(&self.formats(text))
+    }
+
+    /// The secret formats of [`Redactor::scrub`] (and the added patterns)
+    /// masked in `text`, without the name rule: each match is bounded by
+    /// its own format, not by the text around it.
+    fn formats(&self, text: &[u8]) -> Vec<u8> {
         let p = &*PATTERNS;
         let mut cur: Cow<'_, [u8]> = Cow::Borrowed(text);
         let simple = [
@@ -638,8 +649,7 @@ impl Redactor {
                 out
             })
             .into_owned();
-        let next = p
-            .userinfo
+        p.userinfo
             .replace_all(&next, |c: &Captures<'_>| {
                 let mut out = c[1].to_vec();
                 out.extend_from_slice(&c[2]);
@@ -648,8 +658,7 @@ impl Redactor {
                 out.push(b'@');
                 out
             })
-            .into_owned();
-        self.named_values(&next)
+            .into_owned()
     }
 
     /// `text` with the value after every sensitive name masked: the one
@@ -774,12 +783,22 @@ impl Redactor {
     }
 
     /// Redacts a URL, an origin-form target or a bare query string.
+    ///
+    /// bn-20fp: a URL is read by its own grammar: scheme, authority, path
+    /// segments with their `;name=value` parameters, query pairs and
+    /// fragment, and each value ends at its URL delimiter. Text that is not
+    /// a URL keeps the free-text rules (fail closed).
     #[must_use]
     pub fn url(&self, url: &[u8]) -> Vec<u8> {
         self.url_at(url, 0)
     }
 
-    fn url_at(&self, url: &[u8], depth: u8) -> Vec<u8> {
+    /// Text given as a URL that the URL grammar cannot read as one (white space, a
+    /// quote, a byte a URL is not written with, a `://` inside its path):
+    /// the URL rules where they find their places, then the whole text
+    /// through [`Redactor::scrub`], whose values end only at the free-text
+    /// delimiters (fail closed: a value may take what follows it).
+    fn text_url_at(&self, url: &[u8], depth: u8) -> Vec<u8> {
         let mut rest = url;
         let mut out = Vec::with_capacity(url.len());
         // Scheme and authority: mask user information.
