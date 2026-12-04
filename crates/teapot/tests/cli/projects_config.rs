@@ -1,7 +1,3 @@
-// base blob: 1c0bbd81ccbc702d96ab1ffa1b41a4a47f859374
-// side epoch blob: df5cb228ec07ef88033c88deeb54e972f7607f5d
-// side bn-3o32 blob: dd04c93574656a476e4a055b0001a3c59f4fd9f1
-
 //! Process tests of `projects` and `config` (bn-lxs): the built binary, no
 //! engine, a project in a temporary directory.
 

@@ -1,7 +1,3 @@
-// base blob: c078837209f4d40ed20adcc60aa0dece31ead5ab
-// side epoch blob: f0c47d2637df4f5133cb98151b2fea2166615bee
-// side bn-3o32 blob: 480a2b62162539b442f4d338a578c5a3e926b275
-
 //! Handlers of `scan start|status|stop`.
 //!
 //! Types: `teapot_api::commands::scan`. The job: `crate::scan::run`.

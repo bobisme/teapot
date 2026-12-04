@@ -1,7 +1,3 @@
-// base blob: 43e586855d8ccc037f4b3aa255f48a93c7e7bee7
-// side epoch blob: 61f1bbd9dac7222f3193e61ac58f1405af0e33b7
-// side bn-e3up blob: 4eabf435b762820fcae720829c5cdafd713c3e8b
-
 //! `teapot authz compare` against a real engine on loopback (bn-yur1).
 //!
 //! admin, alice and bob log in to the testbed out of band; their `sid`

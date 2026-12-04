@@ -1,7 +1,3 @@
-// base blob: fab862bc9114a62b2461b9b7deb86faa241affa0
-// side epoch blob: a152a8c9e8f8a31519a11689e2a607ba217be275
-// side bn-3o32 blob: 8ad29e8c599820d87949f01437861ad3f32c7d35
-
 //! `flows list|show|tail|export` arguments and results.
 //!
 //! Owner: bn-30v.

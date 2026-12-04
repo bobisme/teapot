@@ -1,7 +1,3 @@
-// base blob: 87087e9f44eaf228b2e515940272c9b4aaff5502
-// side epoch blob: 4c97fde74bf171a812406a2d1b10d9336d979528
-// side bn-3o32 blob: 4b43c6c4c0f41f2277d249f77ac1205cca8b89d7
-
 //! Handlers of `sessions create|list|show|set|use|remove`.
 //!
 //! Owner: bn-4rt6 (M4, notes/m4-layout.md). Types:

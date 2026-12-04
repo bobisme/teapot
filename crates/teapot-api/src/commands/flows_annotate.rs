@@ -1,7 +1,3 @@
-// base blob: 4ca2667c48ed7b24815d7ddc09a714c39ae46b4b
-// side epoch blob: 768eaaa5013e0d6e0f8aeacca7b09b76607e2c69
-// side bn-3o32 blob: 794e5731005a6779edb5b9572459c70c1803baa6
-
 //! `flows tag|note|delete` arguments and results (plan 6.4, 6.6, 7 levels, 7.1).
 //! `delete` is destructive level 2.
 //!

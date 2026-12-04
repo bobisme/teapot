@@ -1,7 +1,3 @@
-// base blob: 9123ecfb212d77cb74d982f64aa22ae697bd591b
-// side epoch blob: a571a8e5825a9bb8d9d4cf5e8e447cd7ce9e8932
-// side bn-e3up blob: 9e7c5ecd8217a2268eca7048ecd8d80d86f46b2b
-
 //! Lab tests of bn-1143 (M4, notes/m4-layout.md): a replayed form POST with
 //! a session gets the fresh token (and fails 403 without the stage); the
 //! substitution is in the flow's edit record; one source fetch when no
