@@ -18,6 +18,8 @@ cores, 125 GB RAM, shared with other workers' builds. Toolchain 1.100.0.
 - bn-2024: the workspace seed, the check stamp, lint and test side by side in
   `just check`, the lead's scripts in the repository ("Tooling", the last
   section).
+- bn-3tjt: E0275 on an incremental rebuild, and where the `Send` proof is
+  cut ("E0275 on an incremental rebuild").
 
 ## What changed
 
@@ -1473,3 +1475,55 @@ workstation while other workers built (load 40 to 60 at each start):
 Medians: 51 s and 51 s for the step, 40.8 s and 43.8 s for nextest; the
 spread of each is larger than the difference. What is still slower on disk
 is directory work (an `openat` 122 µs, against 12 µs on tmpfs).
+
+## E0275 on an incremental rebuild: deep `Send` proofs (bn-3tjt, 2026-12-04)
+
+Symptom: after a teapot-core change, an incremental `cargo build` or
+`cargo clippy` of teapot-engine failed with E0275, "overflow evaluating the
+requirement `PollFn<{closure@asupersync::net::tcp::stream::wait_for_connect_fallback…}>: Send`",
+at `commands/authz_compare.rs:864` (`try_spawn_with_cx`, which needs the
+task's future to be `Send`). A clean build and `CARGO_INCREMENTAL=0` built.
+Deleting `target/debug/incremental/teapot_engine-*` cleared it.
+
+Cause: rustc proves `Send` for an `async` future by looking into every
+future it holds, and `Box::pin(fut)` does not stop that (`Pin<Box<F>>` is
+`Send` only if `F` is). The proof from the authz compare task went down
+through authz, sessions, CSRF, replay, the connector, `TcpDialer::dial`,
+`Permitted` and asupersync's connect and TLS handshake. bn-3a3c added
+`Permitted<Pin<Box<…>>>` and `GateChecked`, and the proof reached 127 levels
+of the 128 that rustc allows. The order in which an incremental rebuild
+evaluates it can need one more level.
+
+Measured: the lowest `#![recursion_limit]` at which teapot-engine's lib
+checks (`CARGO_INCREMENTAL=0 cargo check -p teapot-engine --lib`, binary
+search): 127 on main, 101 after the fix. A cut at the dialer alone
+(`Permitted`) left it at 127: the TLS handshake branch is as deep.
+
+Fix (no behaviour change): the connect is boxed as
+`Pin<Box<dyn Future + Send + 'a>>` at two places, so `Send` is stated there
+and not proved again through it:
+
+- `Connector::run_negotiated` (every upstream connect: resolve, dial, proxy
+  tunnel, TLS). Its three callers boxed it already; the box moved into it.
+- `browser::gate::Permitted` (the gated TCP connect), which already boxed
+  the connect future.
+
+No allocation was added. A dial loop to a loopback listener (2,000 dials,
+4 rounds, dev profile) took 6.85-7.50 µs a dial on main and 6.79-7.07 µs
+after the fix.
+
+Repro (on main before the fix): build, then roll teapot-core and the rest of
+bn-13yf back, then lint again:
+
+```
+cargo clippy --workspace --all-targets
+git diff 5911ce75 a477e138 -- crates | git apply -R
+cargo clippy --workspace --all-targets   # E0275 before the fix, passes after
+git diff 5911ce75 a477e138 -- crates | git apply
+```
+
+A small edit to one teapot-core function (`redact::cut_for_message`, its
+body and then its signature) did not reproduce it. If E0275 comes back on a
+`Send` bound, do not raise `recursion_limit`: put the next cut at the
+common trunk of the chain the error prints (for example the replay
+`exchange`, the next deepest at 100 levels).

@@ -1063,6 +1063,10 @@ fn record_demo_backend_refusal(record: &mut ConnectRecord, selected: UpstreamBac
     }
 }
 
+/// A connect in progress, boxed with its `Send` stated (`run_negotiated`).
+type Connecting<'a, S> =
+    Pin<Box<dyn Future<Output = Result<Negotiated<S>, ConnectError>> + Send + 'a>>;
+
 impl<R: Resolve, D: Dial> Connector<R, D> {
     /// A connector with an empty pool.
     #[must_use]
@@ -1194,21 +1198,18 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                 Duration::ZERO,
             ));
         }
-        Box::pin(
-            self.run_negotiated(
-                cx,
-                target,
-                target.needs_tls(),
-                Some(permit),
-                Some(request),
-                Purpose::Http,
-                (target.needs_tls()
-                    && self.choice.for_host(&target.host) == UpstreamBackend::Native)
-                    .then_some(authority),
-                None,
-                expected_backend,
-                None,
-            ),
+        self.run_negotiated(
+            cx,
+            target,
+            target.needs_tls(),
+            Some(permit),
+            Some(request),
+            Purpose::Http,
+            (target.needs_tls() && self.choice.for_host(&target.host) == UpstreamBackend::Native)
+                .then_some(authority),
+            None,
+            expected_backend,
+            None,
         )
         .await
     }
@@ -1242,7 +1243,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                 Duration::ZERO,
             ));
         }
-        Box::pin(self.run_negotiated(
+        self.run_negotiated(
             cx,
             target,
             false,
@@ -1253,7 +1254,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             Some(permits),
             expected_backend,
             None,
-        ))
+        )
         .await
     }
 
@@ -1461,7 +1462,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         expected_backend: Option<UpstreamBackend>,
         pinned_addr: Option<SocketAddr>,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run_negotiated(
+        self.run_negotiated(
             cx,
             target,
             use_pool,
@@ -1472,13 +1473,54 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             None,
             expected_backend,
             pinned_addr,
-        ))
+        )
         .await
         .map(Negotiated::http1)
     }
 
+    /// The connect (`run_negotiated_unboxed`), boxed as `dyn Future + Send`
+    /// (bn-3tjt).
+    ///
+    /// Every upstream connect goes through here. The box states `Send` for
+    /// the whole connect (resolve, dial, proxy tunnel, TLS handshake), so a
+    /// future that holds a connect (a send, a session check, an authz
+    /// compare spawned as a task) does not prove `Send` again through
+    /// every level of it. Without this cut the proof from
+    /// `commands::authz_compare`'s spawn down to asupersync's connect and
+    /// TLS handshake sat one level under rustc's recursion limit (127 of
+    /// 128), and an incremental rebuild that evaluated it in another order
+    /// failed with E0275. Every caller boxed this future already; the box
+    /// moved in here, so a connect allocates no more than before.
+    #[allow(clippy::too_many_arguments)]
+    fn run_negotiated<'a>(
+        &'a self,
+        cx: &'a Cx,
+        target: &'a Target,
+        use_pool: bool,
+        permit: Option<&'a Permit>,
+        request: Option<RequestHead<'a>>,
+        purpose: Purpose,
+        h2_authority: Option<&'a str>,
+        batch_permits: Option<&'a [Permit]>,
+        expected_backend: Option<UpstreamBackend>,
+        pinned_addr: Option<SocketAddr>,
+    ) -> Connecting<'a, D::Stream> {
+        Box::pin(self.run_negotiated_unboxed(
+            cx,
+            target,
+            use_pool,
+            permit,
+            request,
+            purpose,
+            h2_authority,
+            batch_permits,
+            expected_backend,
+            pinned_addr,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    async fn run_negotiated(
+    async fn run_negotiated_unboxed(
         &self,
         cx: &Cx,
         target: &Target,

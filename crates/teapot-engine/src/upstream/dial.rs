@@ -145,7 +145,7 @@ impl Dial for TcpDialer {
             .map_err(|e| DialError::from_io(addr, e))?;
         // `TcpSocket::connect` takes a `SocketAddr`: no lookup can happen here.
         // The connect (its SYN) is a gated effect too (th-2lzhfc).
-        let connect = Permitted(Box::pin(socket.connect(addr)));
+        let connect = Permitted::new(socket.connect(addr));
         match asupersync::time::timeout(cx.now(), timeout, connect).await {
             Ok(Ok(stream)) => Ok(GateChecked(stream)),
             Ok(Err(e)) => Err(DialError::from_io(addr, e)),

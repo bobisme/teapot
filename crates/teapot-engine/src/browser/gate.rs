@@ -590,15 +590,35 @@ pub fn gated_effect<T>(effect: impl FnOnce() -> Poll<io::Result<T>>) -> Poll<io:
 
 /// A future (a connect) whose every poll is a permitted effect
 /// ([`gated_effect`]).
-#[derive(Debug)]
-pub struct Permitted<F>(pub F);
+///
+/// The inner future is boxed as `dyn Future + Send` (bn-3tjt): `Send` is
+/// proved here, once, for the connect alone (asupersync's
+/// `TcpSocket::connect` and its reactor fallback), and a future that holds
+/// a dial sees a type whose `Send` is stated instead of proving it again
+/// through every level of the connect. Deep `Send` proofs fail with E0275
+/// at rustc's recursion limit (the connector's `run_negotiated`). The box
+/// is the one allocation the connect already had.
+pub struct Permitted<'a, T>(Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>);
 
-impl<T, F: Future<Output = io::Result<T>> + Unpin> Future for Permitted<F> {
+impl<'a, T> Permitted<'a, T> {
+    /// `connect`, each of whose polls will be a permitted effect.
+    pub fn new(connect: impl Future<Output = io::Result<T>> + Send + 'a) -> Self {
+        Self(Box::pin(connect))
+    }
+}
+
+impl<T> std::fmt::Debug for Permitted<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Permitted").finish_non_exhaustive()
+    }
+}
+
+impl<T> Future for Permitted<'_, T> {
     type Output = io::Result<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let inner = &mut self.get_mut().0;
-        gated_effect(|| Pin::new(inner).poll(cx))
+        let inner = self.get_mut().0.as_mut();
+        gated_effect(|| inner.poll(cx))
     }
 }
 
