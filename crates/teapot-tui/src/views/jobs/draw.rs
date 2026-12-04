@@ -293,6 +293,13 @@ fn scan_method_lines(r: &ScanReport, lines: &mut Vec<DLine>) {
         ));
     } else if r.methods.command_redacted {
         lines.push(no_command_line());
+    } else if r.methods.command_held {
+        // bn-1fva: null only because it repeats text the record keeps as a
+        // size: say it is not stored, not that it holds a credential.
+        lines.push(DLine::new(
+            "  no command is shown: its line repeats what was typed, which is not stored",
+            Role::Muted,
+        ));
     }
 }
 

@@ -494,19 +494,18 @@ fn the_testbed_spa_shell_goes_on_in_browser_mode_when_a_chromium_is_found() {
     assert_eq!(g["facts"]["visible_chars"], 0);
     assert_eq!(g["browser_available"], true);
     assert!(g["browser_unavailable"].is_null(), "{g:#}");
-    // bn-13yf round 10: the overrides hold `--session alice`, text of no
-    // class: they are printed to the caller but the job row stores them as
-    // null, so the status read from it has two nulls and no text.
-    assert_eq!(
-        g["overrides"],
-        serde_json::json!([null, null]),
-        "{status:#}"
-    );
-    assert_eq!(overrides(&status), Vec::<&str>::new());
-    assert!(
-        !status.to_string().contains("--session alice"),
-        "{status:#}"
-    );
+    // bn-1fva: the overrides hold `--session alice`, a session the project
+    // has: the record keeps its name, so the job row stores both lines and
+    // the status read from it gives them back, runnable.
+    let lines = overrides(&status);
+    assert_eq!(lines.len(), 2, "{status:#}");
+    for (line, mode) in lines.iter().zip(["http", "browser"]) {
+        assert!(
+            line.contains(&format!("--mode {mode}")) && line.contains("--session alice"),
+            "{line}"
+        );
+    }
+    assert!(g.get("overrides_held").is_none(), "{g:#}");
     // The seed was requested once (the testbed's own count): the browser
     // never loaded a page. It was one unit and one page.
     assert_eq!(testbed.recorder().request_count() - before, 1);
@@ -562,14 +561,16 @@ fn the_same_seed_with_no_chromium_goes_on_in_http_and_says_so() {
         .find(|a| a["type"] == "mode-guess")
         .and_then(|a| a["message"].as_str())
         .expect("the mode-guess advice");
-    // bn-13yf round 10: the override holds `--session alice` (text of no
-    // class), so the stored guess has no line and the advice says so.
-    assert_eq!(
-        advice,
-        "mode: http (mount-element); to force browser: the same call with --mode set (its \
-         line repeats what you typed, which is not stored)",
+    // bn-1fva: the override holds `--session alice`, a session the project
+    // has, so the guess stores the line and the advice gives it.
+    assert!(
+        advice.starts_with(&format!(
+            "mode: http (mount-element); to force browser: `teapot crawl start {url} \
+             --max-requests 3 --mode browser --session alice --wait"
+        )),
         "{advice}"
     );
+    assert!(!advice.contains("not stored"), "{advice}");
     // The seed went once; the HTTP crawl went on within its three units.
     let paths = w.flow_paths();
     assert_eq!(
@@ -600,8 +601,9 @@ fn the_same_seed_with_no_chromium_goes_on_in_http_and_says_so() {
         "crawl_mode_http_fallback_text",
         w.steady(&text, &[at.port()])
     );
-    // bn-13yf round 10: the overrides hold `--session alice`: none stored.
-    assert!(!text.contains("--mode http") && !text.contains("--mode browser"));
+    // bn-1fva: the overrides hold `--session alice`, a session the project
+    // has: both are stored and shown.
+    assert!(text.contains("--mode http") && text.contains("--mode browser"));
     drop(testbed);
 }
 

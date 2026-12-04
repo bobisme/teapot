@@ -17,7 +17,7 @@ use sha2::{Digest as _, Sha256};
 use teapot_core::redact::scan::{self, End};
 use teapot_core::redact::{HeaderKind, Redactor, ascii_projection, mask_field};
 
-use super::command::Redaction;
+use super::command::{Kept, Redaction};
 
 /// The hex SHA-256 of `text`.
 pub(crate) fn sha256_hex(text: &[u8]) -> String {
@@ -479,6 +479,95 @@ pub fn unclassed(value: &Value) -> Value {
             Value::Array(items.iter().map(unclassed).collect())
         }
         other => other.clone(),
+    }
+}
+
+/// bn-1fva: the names a project holds that the record may keep.
+///
+/// For an argument of [`Kept`] class: its sessions (read from the session
+/// store) and its registered check ids (read from the check registry). The
+/// engine builds one per call from its stores; with none
+/// ([`Known::EMPTY`]) only the reserved and fixed words are kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Known {
+    sessions: Vec<teapot_core::session::SessionName>,
+    checks: Vec<String>,
+}
+
+impl Known {
+    /// Nothing known: a session or check name is recorded as its size.
+    pub const EMPTY: Self = Self {
+        sessions: Vec::new(),
+        checks: Vec::new(),
+    };
+
+    /// The project's sessions, as the session store names them.
+    #[must_use]
+    pub fn with_sessions(
+        mut self,
+        names: impl IntoIterator<Item = teapot_core::session::SessionName>,
+    ) -> Self {
+        self.sessions.extend(names);
+        self
+    }
+
+    /// The ids of the registered checks, as the check registry names them.
+    #[must_use]
+    pub fn with_checks(mut self, ids: impl IntoIterator<Item = String>) -> Self {
+        self.checks.extend(ids);
+        self
+    }
+
+    /// The store's name of the session `text` names: `anon` and `none` as
+    /// they are, a valid session name the project has as the store writes
+    /// it; `None` for anything else.
+    fn session(&self, text: &str) -> Option<&str> {
+        if matches!(text, "anon" | "none") {
+            return Some(if text == "anon" { "anon" } else { "none" });
+        }
+        let name = teapot_core::session::SessionName::new(text).ok()?;
+        self.sessions
+            .iter()
+            .find(|known| **known == name)
+            .map(teapot_core::session::SessionName::as_str)
+    }
+
+    /// The check id or family `text` names, when it is a registered id or
+    /// the part of one before a `.` (the same bytes); `None` otherwise.
+    fn check<'a>(&self, text: &'a str) -> Option<&'a str> {
+        self.checks
+            .iter()
+            .any(|id| {
+                id == text
+                    || id
+                        .strip_prefix(text)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+            .then_some(text)
+    }
+
+    /// `text` as an argument of class `kept` is recorded: each element the
+    /// class keeps is written as the known name, any other element as its
+    /// size alone ([`withheld_size`]).
+    #[must_use]
+    pub(crate) fn record(&self, kept: Kept, text: &str) -> String {
+        let one = |word: &str| -> Option<String> {
+            match kept {
+                Kept::Session | Kept::SessionList => self.session(word).map(str::to_owned),
+                Kept::CheckIds => self.check(word).map(str::to_owned),
+                Kept::WordList(words) => {
+                    words.iter().find(|w| **w == word).map(|w| (*w).to_owned())
+                }
+            }
+        };
+        let whole = |word: &str| one(word).unwrap_or_else(|| withheld_size(word));
+        match kept {
+            // One name: a comma is not split (no session name holds one).
+            Kept::Session => whole(text),
+            Kept::SessionList | Kept::CheckIds | Kept::WordList(_) => {
+                text.split(',').map(whole).collect::<Vec<_>>().join(",")
+            }
+        }
     }
 }
 

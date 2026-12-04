@@ -502,6 +502,40 @@ pub enum Redaction {
     Words,
 }
 
+/// bn-1fva: an argument of no class whose value the record keeps when it
+/// passes a check.
+///
+/// It records the value as its size (`[REDACTED N bytes]`) when it does
+/// not. Applied by [`CommandInfo::for_record_known`](super::CommandInfo::for_record_known)
+/// only: a printed line is not changed by it.
+///
+/// The check is against names teapot already holds, never against the
+/// shape of the text alone: a word a person typed is kept only when it is
+/// the name of something the project declared, so arbitrary typed text
+/// (a password given by mistake) is never kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kept {
+    /// One session: `anon` or `none` (reserved words), or a valid session
+    /// name ([`SessionName`](teapot_core::session::SessionName)) that names a
+    /// session the project has ([`Known`](super::Known)); recorded as the
+    /// store's name. Every argument named `session` has it (set where the
+    /// argument list is derived, not per command).
+    Session,
+    /// Comma-separated sessions (`--sessions alice,bob`): each element as
+    /// [`Session`](Self::Session) keeps it. Every argument named `sessions`
+    /// has it.
+    SessionList,
+    /// Comma-separated check ids or families (`--checks xss.reflected,sqli`):
+    /// an element is kept when it is a registered check's id or the family
+    /// above one (the part before a `.`), from the engine's check registry
+    /// ([`Known`](super::Known)).
+    CheckIds,
+    /// Comma-separated words of a fixed vocabulary of teapot's own
+    /// (`--points query,body`): an element is kept when it is one of them.
+    WordList(&'static [&'static str]),
+}
+
 /// CLI-only facts about one argument that cannot be derived from its type:
 /// whether it is positional, its short flag, its value name and value hint.
 ///
@@ -553,6 +587,10 @@ pub struct ArgHint {
     /// Not part of `teapot schema`.
     #[serde(skip)]
     pub words: Option<&'static [&'static str]>,
+    /// bn-1fva: how the record checks the value before it keeps it
+    /// ([`Kept`]). Not part of `teapot schema`.
+    #[serde(skip)]
+    pub kept: Option<Kept>,
 }
 
 /// What kind of flow selector an argument takes ([`ArgHint::selector`]).
@@ -580,6 +618,7 @@ impl ArgHint {
             path: None,
             selector: None,
             words: None,
+            kept: None,
         }
     }
 
@@ -666,6 +705,14 @@ impl ArgHint {
     #[must_use]
     pub const fn words(mut self, words: &'static [&'static str]) -> Self {
         self.words = Some(words);
+        self
+    }
+
+    /// bn-1fva: the record keeps the value when it passes `kept`'s check
+    /// ([`ArgHint::kept`]).
+    #[must_use]
+    pub const fn kept(mut self, kept: Kept) -> Self {
+        self.kept = Some(kept);
         self
     }
 }

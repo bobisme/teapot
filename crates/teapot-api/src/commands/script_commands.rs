@@ -375,6 +375,8 @@ impl ScriptCommand {
                 words: &[],
                 hint: ValueHint::Unknown,
                 redaction,
+                // bn-1fva: as for built-ins, from the name alone.
+                kept: crate::registry::kept_by_name(&a.name),
             });
         }
         // As for built-ins: positional ones first in order, then flags by name.

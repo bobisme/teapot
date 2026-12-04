@@ -51,7 +51,7 @@ pub use audit::{AuditError, AuditLog, AuditRecord, AuditSink, MemorySink, PassIn
 pub use command::Redaction as ArgClass;
 pub use command::{
     ArgHint, CollectItems, Command, CommandSpec, Confirmation, Destructive, Digested, Effect,
-    Example, Handler, ItemSink, Items, NoArgs, NoItems, PathForm, Preview, Redaction, Secret,
+    Example, Handler, ItemSink, Items, Kept, NoArgs, NoItems, PathForm, Preview, Redaction, Secret,
     SelectorKind, StreamClosed, StreamHandler, Streaming, ValueHint,
 };
 pub use envelope::{
@@ -62,10 +62,12 @@ pub use error::{CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryErro
 pub use middleware::{Invocation, Middleware, Outcome, Prepare, Prepared, Replacement};
 pub use paths::resolve_paths;
 pub use redaction::{
-    Recorded, class_by_name, clipped_for_record, filter_for_record, message_for_record, reference,
-    text_for_record, url_for_record,
+    Known, Recorded, class_by_name, clipped_for_record, filter_for_record, message_for_record,
+    reference, text_for_record, url_for_record,
 };
-pub use schema::{ArgKind, ArgSpec, CommandInfo, CommandSchema, ValueType, error_schema};
+pub use schema::{
+    ArgKind, ArgSpec, CommandInfo, CommandSchema, ValueType, error_schema, kept_by_name,
+};
 
 /// Which front end a request came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -631,7 +633,7 @@ fn check_args(info: &CommandInfo, args: &Value) -> Result<Value, CommandError> {
 /// the same line with `--dry-run`, which an agent may run and show a person
 /// before the person confirms.
 fn person_command(info: &CommandInfo, args: &Value) -> (String, bool, bool) {
-    recorded_line(info, args, true)
+    recorded_line(info, args, true, &Known::EMPTY)
 }
 
 /// What a printed command says after a redacted line.
@@ -652,18 +654,20 @@ pub const fn redacted_note(redacted: bool) -> &'static str {
 /// The line for `args` as it is printed back to its caller
 /// ([`CommandInfo::for_line`]), whether that changed it, and whether it
 /// holds text the record keeps as a size alone
-/// ([`CommandInfo::for_record`]; such a line is never stored).
+/// ([`CommandInfo::for_record_known`] with `known`; such a line is never
+/// stored).
 pub(crate) fn recorded_line(
     info: &CommandInfo,
     args: &Value,
     preview: bool,
+    known: &Known,
 ) -> (String, bool, bool) {
     let printed = info.for_line(args);
     let line = command_line(info, &printed, preview);
     let redacted = line != command_line(info, args, preview);
     // Held when the line shows text the record keeps as a size. A value equal
     // to its declared default is not on the line, so it is compared as it is.
-    let mut record = info.for_record(args);
+    let mut record = info.for_record_known(args, known);
     if let (Value::Object(record), Value::Object(printed)) = (&mut record, &printed) {
         for arg in info.args() {
             if let Some(value) = printed.get(&arg.name)
@@ -690,9 +694,20 @@ pub(crate) fn recorded_line(
 /// line is not the call as typed.
 #[must_use]
 pub fn call_command<K: Command>(args: &K::Args) -> Option<CommandLine> {
+    call_command_known::<K>(args, &Known::EMPTY)
+}
+
+/// bn-1fva: [`call_command`] whose line is stored when the record keeps
+/// every argument of no class on it.
+///
+/// Kept: a session the project has, a registered check id, a word of a
+/// fixed list ([`Known`], [`CommandInfo::for_record_known`]). A line with
+/// any other typed text is held, as with [`call_command`].
+#[must_use]
+pub fn call_command_known<K: Command>(args: &K::Args, known: &Known) -> Option<CommandLine> {
     let info = CommandInfo::of::<K>().ok()?;
     let value = serde_json::to_value(args).ok()?;
-    let (line, redacted, held) = recorded_line(&info, &value, false);
+    let (line, redacted, held) = recorded_line(&info, &value, false, known);
     Some(CommandLine::from_call_held(line, redacted, held))
 }
 
@@ -806,7 +821,7 @@ fn confirm(info: &CommandInfo, level: Destructive, request: &Request) -> Result<
         Destructive::Confirm | Destructive::Reversible => {
             // bn-slr6 (bn-7121): the whole call with --yes, so the fix runs as
             // printed (it was the command's words alone).
-            let (line, redacted, held) = recorded_line(info, &request.args, false);
+            let (line, redacted, held) = recorded_line(info, &request.args, false, &Known::EMPTY);
             let line = CommandLine::from_call_held(format!("{line} --yes"), redacted, held);
             CommandError::usage(
                 reason::CONFIRMATION_REQUIRED,

@@ -451,19 +451,24 @@ fn a_silent_point_at_standard_gets_the_probes_the_timing_screens_and_the_ungated
     for kind in ["wall-time", "reaction-gated"] {
         assert!(kinds(&plan).contains(&kind.to_owned()), "{:?}", plan.advice);
     }
-    // The skipped point is named with the command that sends to it, in the
-    // advice printed to the caller. bn-13yf round 10: the line holds the
-    // call's `checks` (text of no class), so the stored report has none.
-    assert!(report["probe"]["command"].is_null(), "{report}");
+    // The skipped point is named with the command that sends to it. bn-1fva:
+    // the line holds the call's `checks` (registered families) and
+    // `points` (a fixed class), which the record keeps, so the stored
+    // report has the line too.
+    let stored = report["probe"]["command"].as_str().expect("a stored line");
+    assert!(
+        stored.contains(&format!("--checks {BUNDLED}"))
+            && stored.contains("--points query")
+            && stored.contains("--profile thorough"),
+        "{report}"
+    );
     let silent = standard
         .advice
         .iter()
         .find(|a| a.kind == "skipped-silent")
         .unwrap_or_else(|| panic!("{:?}", standard.advice));
     assert!(
-        silent.message.contains(
-            "the same call with `--profile thorough --yes` (its line repeats what you typed"
-        ),
+        silent.message.contains(&format!("`{stored}`")),
         "{}",
         silent.message
     );

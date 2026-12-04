@@ -89,11 +89,21 @@ pub struct Live<'a> {
 pub trait JobsCtx: ProjectCtx {
     /// The running engine's jobs; `None` with no engine.
     fn live(&self) -> Option<Live<'_>>;
+
+    /// bn-1fva: the project's names a stored command line is checked
+    /// against when it is read ([`teapot_api::registry::CommandLine::verify`]).
+    /// With no engine: none, so a stored line that names a session or a
+    /// check is not shown (it fails closed).
+    fn known_names(&self) -> teapot_api::registry::Known;
 }
 
 impl JobsCtx for Offline {
     fn live(&self) -> Option<Live<'_>> {
         None
+    }
+
+    fn known_names(&self) -> teapot_api::registry::Known {
+        teapot_api::registry::Known::EMPTY
     }
 }
 
@@ -104,6 +114,10 @@ impl JobsCtx for EngineCtx {
             stop: &self.stop,
             clock: &self.clock,
         })
+    }
+
+    fn known_names(&self) -> teapot_api::registry::Known {
+        super::known_names(self)
     }
 }
 

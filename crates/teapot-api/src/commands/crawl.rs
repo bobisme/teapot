@@ -554,14 +554,17 @@ impl ModeGuess {
     /// A guess read from a job row (bn-3o32): an override the current rules
     /// class as changed (or could not class: a row an older teapot wrote with
     /// a plain string) becomes null and is flagged.
-    pub fn settle(&mut self) {
+    ///
+    /// bn-1fva: an override that holds text of no class is checked against
+    /// the project's names `known` (read now) and dropped, flagged held,
+    /// unless they record it to exactly its stored text.
+    pub fn settle(&mut self, known: &crate::registry::Known) {
         for slot in &mut self.overrides {
-            if slot
-                .as_ref()
-                .is_some_and(crate::registry::CommandLine::is_redacted)
-            {
-                *slot = None;
-                self.overrides_redacted = true;
+            if let Some(line) = slot.take() {
+                let (kept, redacted) = line.runnable_known(known);
+                self.overrides_redacted |= redacted;
+                self.overrides_held |= kept.is_none() && !redacted;
+                *slot = kept;
             }
         }
     }

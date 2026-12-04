@@ -41,6 +41,10 @@ impl crate::commands::jobs::JobsCtx for JobsCommandCtx {
             clock: &self.jobs.inner.parts.clock,
         })
     }
+
+    fn known_names(&self) -> teapot_api::registry::Known {
+        teapot_api::registry::Known::EMPTY
+    }
 }
 
 impl Clock for FixedClock {

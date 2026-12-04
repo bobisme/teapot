@@ -32,7 +32,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use teapot_api::registry::{ArgClass, CommandLine};
+use teapot_api::registry::{ArgClass, CommandLine, Known};
 
 use crate::text::stamp;
 use asupersync::Cx;
@@ -344,13 +344,18 @@ fn auto_prep(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<AutoPrep, Command
     // changed makes both overrides non-runnable (null in the result).
     // The line is the call itself with `mode` set, in the registry's own
     // word order, so the row that stores it classes it again to the same text.
+    // bn-1fva: a session the project has is kept on the stored line.
+    let known = super::known_names(ctx);
     let overrides = [CrawlMode::Http, CrawlMode::Browser]
         .into_iter()
         .map(|mode| {
-            teapot_api::registry::call_command::<CrawlStart>(&CrawlStartArgs {
-                mode: Some(mode),
-                ..args.clone()
-            })
+            teapot_api::registry::call_command_known::<CrawlStart>(
+                &CrawlStartArgs {
+                    mode: Some(mode),
+                    ..args.clone()
+                },
+                &known,
+            )
             .unwrap_or_else(|| CommandLine::fixed("teapot crawl start"))
         })
         .collect();
@@ -1189,7 +1194,7 @@ fn waited_failure(id: u64, report: &CrawlReport) -> Option<CommandError> {
 // ---- status -----------------------------------------------------------------------
 
 /// The crawl as its row and (if it runs here) its live report say.
-fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> CrawlReport {
+fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>, known: &Known) -> CrawlReport {
     let engine = live_jobs.is_some();
     let counters = counters_shown(row, live_jobs);
     let stored: Option<Stored> = serde_json::from_value(row.settings.clone()).ok();
@@ -1237,7 +1242,16 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> CrawlReport {
     report.job = Some(row.id);
     // bn-3o32: a row is untrusted until the current rules have classed it.
     if let Some(guess) = &mut report.mode_guess {
-        guess.settle();
+        guess.settle(known);
+    }
+    // bn-1fva: the sitemap line is made again from the recorded seeds, not
+    // taken from the row (a stored line is unverified until checked).
+    if report
+        .sitemap
+        .as_ref()
+        .is_some_and(CommandLine::is_unverified)
+    {
+        report.sitemap = Some(sitemap_command(&report.seeds));
     }
     report.started = Some(stamp(at(row.started_at_ns)));
     // bn-2i7m: the job's live account, not the row's last periodic write.
@@ -1305,12 +1319,12 @@ fn row_of(ctx: &impl JobsCtx, id: Option<u64>, running: bool) -> Result<JobRow, 
 
 fn report_of(ctx: &impl JobsCtx, id: u64) -> Result<CrawlReport, CommandError> {
     let row = row_of(ctx, Some(id), false)?;
-    Ok(shown(&row, ctx.live().as_ref()))
+    Ok(shown(&row, ctx.live().as_ref(), &ctx.known_names()))
 }
 
 fn status(ctx: &impl JobsCtx, args: &CrawlStatusArgs) -> Result<Reply<CrawlReport>, CommandError> {
     let row = row_of(ctx, args.job, false)?;
-    let report = shown(&row, ctx.live().as_ref());
+    let report = shown(&row, ctx.live().as_ref(), &ctx.known_names());
     let mut reply = Reply::new(report.clone());
     if report.state == "interrupted" {
         reply = reply.advise(Advice::new(
@@ -1338,7 +1352,7 @@ async fn stop(ctx: &EngineCtx, args: CrawlStopArgs) -> Result<Reply<CrawlReport>
     };
     let id = row.id;
     if row.state != JobState::Running.as_str() {
-        let report = shown(&row, ctx.live().as_ref());
+        let report = shown(&row, ctx.live().as_ref(), &ctx.known_names());
         let reply = Reply::new(report.clone()).advise(Advice::new(
             AdviceLevel::Info,
             "already-ended",

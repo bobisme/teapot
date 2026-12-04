@@ -727,9 +727,9 @@ fn the_crawl_guide_walks_from_the_scope_to_the_map_and_the_jobs() {
 /// printed, is the same crawl in 40. Run after the crawl examples, whose
 /// `crawl stop 7` wants no job 7.
 ///
-/// bn-13yf round 10: a stored line never holds text of no class. A call
-/// that names a session (`--session alice`, text of no class) stores its
-/// overrides as null, and the reply, read from the job row, names none.
+/// bn-13yf round 10: a stored line never holds text of no class. bn-1fva:
+/// a session the project has (`--session alice`) is kept by name, so its
+/// overrides are stored and the reply, read from the job row, names them.
 fn overrides_keep_the_call(w: &World) {
     let guessed = |line: &str| -> Value {
         let mut words = args_of(w, line, &[]);
@@ -748,12 +748,19 @@ fn overrides_keep_the_call(w: &World) {
     let value = guessed(
         "teapot crawl start https://app.example.test/ --session alice --max-requests 40 --wait",
     );
-    assert_eq!(
-        value["crawl"]["mode_guess"]["overrides"],
-        serde_json::json!([null, null]),
+    // bn-1fva: alice is a session of the project, so the record keeps her
+    // name and both overrides are stored.
+    let stored: Vec<&str> = value["crawl"]["mode_guess"]["overrides"]
+        .as_array()
+        .expect("overrides")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(stored.len(), 2, "{value:#}");
+    assert!(
+        stored.iter().all(|l| l.contains("--session alice")),
         "{value:#}"
     );
-    assert!(!value.to_string().contains("--session alice"), "{value:#}");
 
     let value = guessed("teapot crawl start https://app.example.test/ --max-requests 40 --wait");
     let overrides: Vec<String> = value["crawl"]["mode_guess"]["overrides"]

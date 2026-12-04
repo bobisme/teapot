@@ -1345,7 +1345,7 @@ fn every_registered_commands_printed_line_parses_back_to_its_arguments() {
             let Ok(first) = catalog.parse_line(text) else {
                 continue;
             };
-            let (line, redacted, _) = recorded_line(first.info, &first.args, false);
+            let (line, redacted, _) = recorded_line(first.info, &first.args, false, &Known::EMPTY);
             // A line recording changed is marked and never offered to run.
             if redacted {
                 continue;
@@ -1379,7 +1379,7 @@ fn every_registered_commands_printed_line_parses_back_to_its_arguments() {
                     example.command
                 );
             }
-            let (line2, _, _) = recorded_line(again.info, &again.args, false);
+            let (line2, _, _) = recorded_line(again.info, &again.args, false, &Known::EMPTY);
             assert_eq!(line, line2, "from `{}`", example.command);
             commands.insert(info.name());
             checked += 1;

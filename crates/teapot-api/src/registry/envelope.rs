@@ -92,6 +92,12 @@ pub struct CommandLine {
     /// is null, like a redacted line.
     #[serde(skip)]
     held: bool,
+    /// bn-1fva: read from storage and holding text of no class: not yet
+    /// checked against the project's names ([`verify`](Self::verify)).
+    /// Until then it is null everywhere, the person's reply included, is
+    /// never runnable and never stands in advice.
+    #[serde(skip)]
+    unverified: bool,
 }
 
 // bn-3o32: a redacted line is never a command field. Every result, job row,
@@ -99,7 +105,8 @@ pub struct CommandLine {
 // text of a message, with the note.
 impl Serialize for CommandLine {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.redacted || (self.held && !FOR_PERSON.with(std::cell::Cell::get)) {
+        if self.redacted || self.unverified || (self.held && !FOR_PERSON.with(std::cell::Cell::get))
+        {
             serializer.serialize_none()
         } else {
             serializer.serialize_str(&self.line)
@@ -196,6 +203,7 @@ impl CommandLine {
             line: line.into(),
             redacted: false,
             held: false,
+            unverified: false,
         }
     }
 
@@ -229,6 +237,7 @@ impl CommandLine {
             redacted: recorded != line,
             line: recorded.into_boxed_str(),
             held: false,
+            unverified: false,
         })
     }
 
@@ -261,6 +270,7 @@ impl CommandLine {
             line: line.into(),
             redacted: true,
             held: false,
+            unverified: false,
         }
     }
 
@@ -284,6 +294,7 @@ impl CommandLine {
             line: fill(template, &values).into_boxed_str(),
             redacted: false,
             held: false,
+            unverified: false,
         }
     }
 
@@ -312,6 +323,7 @@ impl CommandLine {
             line: fill(template, &values).into_boxed_str(),
             redacted,
             held: false,
+            unverified: false,
         }
     }
 
@@ -329,6 +341,7 @@ impl CommandLine {
             line: line.into_boxed_str(),
             redacted,
             held,
+            unverified: false,
         }
     }
 
@@ -340,6 +353,7 @@ impl CommandLine {
             line: line.into().into_boxed_str(),
             redacted: false,
             held: false,
+            unverified: false,
         }
     }
 
@@ -371,6 +385,7 @@ impl CommandLine {
         let tail = Self::with_classed(template, values);
         self.redacted |= tail.redacted;
         self.held |= tail.held;
+        self.unverified |= tail.unverified;
         self.push(&tail.line);
         self
     }
@@ -381,6 +396,7 @@ impl CommandLine {
     pub fn then(mut self, tail: &Self) -> Self {
         self.redacted |= tail.redacted;
         self.held |= tail.held;
+        self.unverified |= tail.unverified;
         self.push(&tail.line);
         self
     }
@@ -407,10 +423,15 @@ impl CommandLine {
         self
     }
 
-    /// The line.
+    /// The line. bn-1fva: an [unverified](Self::is_unverified) line shows
+    /// only the withheld mark: its text reaches no message, advice or fix.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.line
+        if self.unverified {
+            super::redaction::WITHHELD
+        } else {
+            &self.line
+        }
     }
 
     /// The line when it can be run as printed (recording did not change it),
@@ -419,7 +440,43 @@ impl CommandLine {
     #[must_use]
     pub fn runnable(self) -> (Option<Self>, bool) {
         let redacted = self.redacted;
-        ((!redacted).then_some(self), redacted)
+        ((!redacted && !self.unverified).then_some(self), redacted)
+    }
+
+    /// bn-1fva: [`runnable`](Self::runnable) for a line read from storage:
+    /// an unverified one is [`verify`](Self::verify)'d with `known` first.
+    /// `(None, false)` when that drops it.
+    #[must_use]
+    pub fn runnable_known(self, known: &super::Known) -> (Option<Self>, bool) {
+        if self.redacted {
+            return (None, true);
+        }
+        self.verify(known).map_or((None, false), Self::runnable)
+    }
+
+    /// bn-1fva: whether the line was read from storage holding text of no
+    /// class and is not yet [`verify`](Self::verify)'d: not a command.
+    #[must_use]
+    pub const fn is_unverified(&self) -> bool {
+        self.unverified
+    }
+
+    /// bn-1fva: a line read from storage, checked against the project's
+    /// names now (`known`: the sessions the store holds, the registered
+    /// checks). The words are parsed again and recorded with `known`; the
+    /// line comes back only when that records every argument to exactly the
+    /// stored text (nothing held, nothing redacted). `None` otherwise: a
+    /// session since removed, a check no longer registered, or any other
+    /// typed text a row holds (an older teapot's, or an edited row). A line
+    /// that needs no check is returned as it is.
+    #[must_use]
+    pub fn verify(self, known: &super::Known) -> Option<Self> {
+        if !self.unverified {
+            return Some(self);
+        }
+        let again = crate::commands::line_of_text_known(&self.line, known)?;
+        (!again.redacted && !again.held && !again.unverified && again.line == self.line)
+            .then_some(again)
     }
 
     /// Whether the line is null where it is stored: recording changed it, or
@@ -427,7 +484,7 @@ impl CommandLine {
     /// keeps this flag can still say a command exists.
     #[must_use]
     pub const fn is_unstored(&self) -> bool {
-        self.redacted || self.held
+        self.redacted || self.held || self.unverified
     }
 
     /// Whether recording changed the line.
@@ -456,6 +513,7 @@ impl<'de> Deserialize<'de> for CommandLine {
                 line: text.into_boxed_str(),
                 redacted: false,
                 held: false,
+                unverified: false,
             });
         }
         Ok(Self::untrusted(&text))
@@ -517,7 +575,15 @@ impl CommandLine {
     #[must_use]
     fn untrusted(text: &str) -> Self {
         let recorded = if text.starts_with("teapot ") {
-            Self::stored(text)
+            // bn-1fva: a stored line that holds text of no class is kept
+            // only as unverified: null, not runnable, until a reader checks
+            // it against the project's names (`verify`).
+            Self::stored(text).map(|mut line| {
+                if line.held {
+                    line.unverified = true;
+                }
+                line
+            })
         } else {
             Self::stored_hint(text)
         };
@@ -526,6 +592,7 @@ impl CommandLine {
             line: super::redaction::WITHHELD.into(),
             redacted: true,
             held: false,
+            unverified: false,
         })
     }
 }
@@ -533,31 +600,31 @@ impl CommandLine {
 impl std::ops::Deref for CommandLine {
     type Target = str;
     fn deref(&self) -> &str {
-        &self.line
+        self.as_str()
     }
 }
 
 impl AsRef<str> for CommandLine {
     fn as_ref(&self) -> &str {
-        &self.line
+        self.as_str()
     }
 }
 
 impl std::fmt::Display for CommandLine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.line)
+        f.write_str(self.as_str())
     }
 }
 
 impl PartialEq<str> for CommandLine {
     fn eq(&self, other: &str) -> bool {
-        &*self.line == other
+        self.as_str() == other
     }
 }
 
 impl PartialEq<&str> for CommandLine {
     fn eq(&self, other: &&str) -> bool {
-        &*self.line == *other
+        self.as_str() == *other
     }
 }
 
@@ -596,6 +663,18 @@ impl Advice {
     /// and no `command`.
     pub fn next(command: impl Into<CommandLine>) -> Self {
         let command = command.into();
+        // bn-1fva: a stored line not checked against the project's names is
+        // no command, and its text is not shown.
+        if command.unverified {
+            return Self {
+                level: AdviceLevel::Info,
+                kind: Cow::Borrowed("next"),
+                message: "the next command is not stored (its line held text the record \
+                          does not keep)"
+                    .to_owned(),
+                command: None,
+            };
+        }
         if command.redacted {
             return Self {
                 level: AdviceLevel::Info,

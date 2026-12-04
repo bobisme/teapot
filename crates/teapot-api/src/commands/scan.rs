@@ -62,7 +62,11 @@ use teapot_core::scan::{Bound, Stages};
 use super::crawl::ReasonCount;
 use super::findings::SeverityCounts;
 use super::sessions::SessionUsed;
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Kept, Redaction};
+
+/// bn-1fva: the point classes `--points` takes
+/// ([`teapot_core::points::PointClass`]), which the record keeps.
+pub const POINT_CLASSES: &[&str] = &["query", "body", "path", "cookie", "header", "ambient"];
 
 /// The kind of a scan's job (`jobs.kind`); `teapot_engine::scan::run`
 /// uses the same word.
@@ -395,20 +399,38 @@ impl ScanReport {
     /// rules class as changed (or could not class: a row an older teapot
     /// wrote with a plain string) is dropped and flagged, so nothing offers
     /// it as a command.
-    pub fn settle(&mut self) {
-        settle_slot(&mut self.probe.command, &mut self.probe.command_redacted);
+    ///
+    /// bn-1fva: a slot that holds text of no class is checked against the
+    /// project's names `known` (read now): it stays only when they record it
+    /// to exactly its stored text; otherwise it is dropped and flagged held,
+    /// so the advice says the line is not stored.
+    pub fn settle(&mut self, known: &crate::registry::Known) {
+        settle_slot(
+            &mut self.probe.command,
+            &mut self.probe.command_redacted,
+            &mut self.probe.command_held,
+            known,
+        );
         settle_slot(
             &mut self.methods.command,
             &mut self.methods.command_redacted,
+            &mut self.methods.command_held,
+            known,
         );
     }
 }
 
-fn settle_slot(slot: &mut Option<crate::registry::CommandLine>, flag: &mut bool) {
+fn settle_slot(
+    slot: &mut Option<crate::registry::CommandLine>,
+    redacted_flag: &mut bool,
+    held_flag: &mut bool,
+    known: &crate::registry::Known,
+) {
     if let Some(line) = slot.take() {
-        let (kept, redacted) = line.runnable();
+        let (kept, redacted) = line.runnable_known(known);
+        *redacted_flag |= redacted;
+        *held_flag |= kept.is_none() && !redacted;
         *slot = kept;
-        *flag |= redacted;
     }
 }
 
@@ -862,20 +884,24 @@ impl Command for ScanStart {
         ArgHint::flag("run").value_name("RUN"),
         ArgHint::positional("target").flow()
                 .redact(Redaction::Filter).value_name("FILTER|URL|FLOW"),
-        ArgHint::flag("checks").value_name("IDS"),
+        // bn-1fva: the record keeps ids of the check registry, the point
+        // classes, `--macro-each` and `--fail-on` words; any other text of
+        // these is its size.
+        ArgHint::flag("checks").value_name("IDS").kept(Kept::CheckIds),
         ArgHint::flag("profile").value_name("quick|standard|thorough")
             .words(&["quick", "standard", "thorough"]),
-        ArgHint::flag("points").value_name("CLASSES"),
+        ArgHint::flag("points").value_name("CLASSES").kept(Kept::WordList(POINT_CLASSES)),
         ArgHint::flag("methods").value_name("get|all").words(&["get", "all"]),
         ArgHint::flag("session").value_name("NAME|anon|none").words(&["anon", "none"]),
         ArgHint::flag("sessions").value_name("NAMES"),
         ArgHint::flag("macro").value_name("NAME"),
         ArgHint::flag("step").value_name("N"),
-        ArgHint::flag("macro_each").value_name("once|request"),
+        ArgHint::flag("macro_each").value_name("once|request").words(&["once", "request"]),
         ArgHint::flag("rate").value_name("PER_SEC"),
         ArgHint::flag("max_requests").value_name("N"),
         ArgHint::flag("max_time").value_name("SECS"),
-        ArgHint::flag("fail_on").value_name("SEVERITY"),
+        ArgHint::flag("fail_on").value_name("SEVERITY")
+            .words(&["info", "low", "medium", "high", "critical"]),
     ])
     .examples(&[
         Example::new(

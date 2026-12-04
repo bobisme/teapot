@@ -43,7 +43,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use teapot_api::registry::redacted_note;
-use teapot_api::registry::{ArgClass, CommandLine};
+use teapot_api::registry::{ArgClass, CommandLine, Known};
 
 use crate::text::stamp;
 use asupersync::Cx;
@@ -314,7 +314,7 @@ fn macro_endpoint(
                 clip(name)
             ),
         );
-        if let Some(line) = methods_command(args) {
+        if let Some(line) = methods_command(args, &super::known_names(ctx)) {
             error = error.with_fix(line);
         }
         return Err(error);
@@ -757,14 +757,19 @@ struct Prepared {
 /// The same scan with every method (the lead's rule: always said, with
 /// the command that includes them). bn-36jp: in its recorded form, and
 /// whether that changed it ([`teapot_api::registry::call_command`]).
-fn methods_command(args: &ScanStartArgs) -> Option<CommandLine> {
-    teapot_api::registry::call_command::<ScanStart>(&ScanStartArgs {
-        methods: Some("all".to_owned()),
-        dry_run: false,
-        wait: false,
-        fail_on: None,
-        ..args.clone()
-    })
+/// bn-1fva: built with the project's `known` names, so a line that names a
+/// session the project has or registered checks is stored.
+fn methods_command(args: &ScanStartArgs, known: &Known) -> Option<CommandLine> {
+    teapot_api::registry::call_command_known::<ScanStart>(
+        &ScanStartArgs {
+            methods: Some("all".to_owned()),
+            dry_run: false,
+            wait: false,
+            fail_on: None,
+            ..args.clone()
+        },
+        known,
+    )
     .map(|line| line.with_tail("--yes"))
 }
 
@@ -772,17 +777,20 @@ fn methods_command(args: &ScanStartArgs) -> Option<CommandLine> {
 /// that wait for a probe reaction to every point; `None` when no planned
 /// work item waits for one. In its recorded form (never a credential of
 /// the target), and whether that changed it.
-fn thorough_command(args: &ScanStartArgs, plan: &ScanPlan) -> Option<CommandLine> {
+fn thorough_command(args: &ScanStartArgs, plan: &ScanPlan, known: &Known) -> Option<CommandLine> {
     if !plan.work().any(|w| w.gated) {
         return None;
     }
-    teapot_api::registry::call_command::<ScanStart>(&ScanStartArgs {
-        profile: Some(Profile::Thorough.as_str().to_owned()),
-        dry_run: false,
-        wait: false,
-        fail_on: None,
-        ..args.clone()
-    })
+    teapot_api::registry::call_command_known::<ScanStart>(
+        &ScanStartArgs {
+            profile: Some(Profile::Thorough.as_str().to_owned()),
+            dry_run: false,
+            wait: false,
+            fail_on: None,
+            ..args.clone()
+        },
+        known,
+    )
     .map(|line| line.with_tail("--yes"))
 }
 
@@ -1089,11 +1097,13 @@ fn finish(
             .as_ref()
             .map(crate::checks::authz::Skipped::advice),
     );
+    // bn-1fva: the names the record keeps on the derived lines, read now.
+    let known = super::known_names(ctx);
     let skipped_method = plan.skipped_for_method();
     let method_endpoints = plan.skipped_method_endpoints;
     let (method_command, method_redacted, method_held) = (skipped_method > 0
         || method_endpoints > 0)
-        .then(|| methods_command(args))
+        .then(|| methods_command(args, &known))
         .flatten()
         .map_or((None, false, false), |c| {
             let (redacted, held) = (c.is_redacted(), c.is_unstored() && !c.is_redacted());
@@ -1180,8 +1190,8 @@ fn finish(
         check_error_details: Vec::new(),
         check_errors_omitted: 0,
         probe: {
-            let (command, command_redacted, command_held) =
-                thorough_command(args, &plan).map_or((None, false, false), |c| {
+            let (command, command_redacted, command_held) = thorough_command(args, &plan, &known)
+                .map_or((None, false, false), |c| {
                     let (redacted, held) = (c.is_redacted(), c.is_unstored() && !c.is_redacted());
                     (Some(c), redacted, held)
                 });
@@ -1291,17 +1301,25 @@ fn over_pass_advice(plan: &ScanPlan, max_requests: u64, left: Option<u64>) -> Op
 /// How a message names a derived rerun command (bn-3o32): the line in
 /// backticks when the report holds it (a redacted one is only text there),
 /// and, when a stored report holds none because it was redacted or held what
-/// was typed (bn-13yf round 10), a phrase; `flags` are what the rerun adds.
+/// was typed (bn-13yf round 10), a phrase that says the line is not stored
+/// (bn-1fva: never that it holds a credential, which a size-only or
+/// left-out value does not show); `flags` are what the rerun adds.
 fn rerun_words(
     command: Option<&CommandLine>,
     redacted: bool,
     held: bool,
     flags: &str,
 ) -> Option<String> {
-    command.map_or_else(
+    // bn-1fva: a stored line not checked against the project's names is no
+    // command: it stands as not stored.
+    let held = held || command.is_some_and(CommandLine::is_unverified);
+    command.filter(|c| !c.is_unverified()).map_or_else(
         || {
             if redacted {
-                Some("the command that does it (its line holds a credential)".to_owned())
+                Some(format!(
+                    "the same call with `{flags}` (its line is not stored: the record left \
+                     values of it out)"
+                ))
             } else {
                 // bn-13yf round 10: stored as null because it repeats what
                 // the caller typed.
@@ -1880,7 +1898,7 @@ fn session_logged_out(ctx: &impl SessionHost, reply: &Reply<ScanReport>) -> Opti
 }
 
 /// The scan as its row and (if it runs here) its live report say.
-fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> ScanReport {
+fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>, known: &Known) -> ScanReport {
     let engine = live_jobs.is_some();
     let counters = counters_shown(row, live_jobs);
     let live = (row.state == JobState::Running.as_str() && engine)
@@ -1896,7 +1914,7 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> ScanReport {
         .unwrap_or_else(|| empty(row));
     report.job = Some(row.id);
     // bn-3o32: a row is untrusted until the current rules have classed it.
-    report.settle();
+    report.settle(known);
     report.started = Some(stamp(at(row.started_at_ns)));
     // bn-2i7m: the job's live account, not the row's last periodic write,
     // and not the live report (it is set between tests).
@@ -2045,7 +2063,7 @@ fn row_of(ctx: &impl JobsCtx, id: Option<u64>, running: bool) -> Result<JobRow, 
 
 fn report_of(ctx: &impl JobsCtx, id: u64) -> Result<ScanReport, CommandError> {
     let row = row_of(ctx, Some(id), false)?;
-    Ok(shown(&row, ctx.live().as_ref()))
+    Ok(shown(&row, ctx.live().as_ref(), &ctx.known_names()))
 }
 
 fn status(
@@ -2053,7 +2071,7 @@ fn status(
     args: &ScanStatusArgs,
 ) -> Result<Reply<ScanReport>, CommandError> {
     let row = row_of(ctx, args.job, false)?;
-    let report = shown(&row, ctx.live().as_ref());
+    let report = shown(&row, ctx.live().as_ref(), &ctx.known_names());
     let id = row.id;
     let mut reply = Reply::new(report.clone());
     if report.state == "interrupted" {
@@ -2101,7 +2119,7 @@ async fn stop(ctx: &EngineCtx, args: ScanStopArgs) -> Result<Reply<ScanReport>, 
     };
     let id = row.id;
     if row.state != JobState::Running.as_str() {
-        let report = shown(&row, ctx.live().as_ref());
+        let report = shown(&row, ctx.live().as_ref(), &ctx.known_names());
         let reply = Reply::new(report.clone()).advise(Advice::new(
             AdviceLevel::Info,
             "already-ended",
@@ -2512,7 +2530,7 @@ mod tests {
         // The saved result, as `scan status` shows it later.
         let mut saved = row;
         saved.result = Some(serde_json::to_value(&report).expect("result"));
-        let shown = shown(&saved, None);
+        let shown = shown(&saved, None, &Known::EMPTY);
         assert!(!shown.complete);
         assert_eq!(shown.incomplete.as_deref(), Some("target-unreachable"));
         assert_eq!(shown.unreachable.len(), 1);
@@ -2562,7 +2580,7 @@ mod tests {
             });
             conclude(&mut report, "completed");
             row.result = Some(serde_json::to_value(&report).expect("persisted result"));
-            let shown = shown(&row, None);
+            let shown = shown(&row, None, &Known::EMPTY);
             let advice = passive_advice(&shown).expect("queue overload advice");
             assert!(!report.complete && !shown.complete);
             assert_eq!(shown.incomplete.as_deref(), Some("passive-queue-overload"));

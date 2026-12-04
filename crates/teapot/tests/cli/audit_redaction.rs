@@ -640,6 +640,14 @@ fn a_scan_targets_credentials_never_reach_its_derived_commands_rows_or_logs() {
         .find(|a| a["type"] == "methods-skipped")
         .unwrap_or_else(|| panic!("{status:#}"));
     assert!(skipped["command"].is_null(), "{skipped:#}");
+    // bn-1fva: the stored report has no line; the advice says it is not
+    // stored and what to add, never that it holds a credential.
+    let message = skipped["message"].as_str().expect("a message");
+    assert!(
+        message.contains("the same call with `--methods all --yes` (its line is not stored")
+            && !message.contains("holds a credential"),
+        "{message}"
+    );
     no_actionable_redacted_command(&started);
     let (exit, jobs) = world.json(&["jobs", "list"]);
     assert_eq!(exit, 0, "{jobs:#}");
@@ -867,6 +875,349 @@ fn an_older_scan_row_with_plain_string_commands_never_shows_a_credential_again()
     clean("jobs list", &jobs.to_string());
     let (_, shown) = world.json(&["jobs", "show", &id]);
     clean("jobs show", &shown.to_string());
+}
+
+/// bn-1fva: a scan as a session the project has, narrowed to registered
+/// checks, stores its rerun lines: the record keeps the session's name (read
+/// from the session store) and the check ids (from the check registry), so
+/// `scan status` and the job row hold the line the start printed,
+/// runnable as it stands, and nothing says it is not stored. The audit row
+/// of the call still records the typed session as its size.
+/// The text cells of every row of the `jobs` table.
+fn stored_texts(world: &World) -> String {
+    let conn = world.store();
+    let mut st = conn.prepare("SELECT * FROM jobs").expect("jobs");
+    let columns = st.column_count();
+    let mut out = String::new();
+    let mut q = st.query([]).expect("query");
+    while let Some(row) = q.next().expect("row") {
+        for c in 0..columns {
+            if let Ok(text) = row.get_ref(c).expect("cell").as_str() {
+                out.push_str(text);
+                out.push('|');
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn a_scan_as_an_existing_session_stores_its_rerun_lines() {
+    let world = World::new(&[]);
+    let tb = world.tb_origin();
+    // History: a silent GET point (the thorough rerun) and a POST (the
+    // methods rerun), as in the test above.
+    for method in ["GET", "POST"] {
+        let (exit, sent) = world.json(&[
+            "requests",
+            "send",
+            method,
+            &format!("{tb}/app/vuln/xss/html?page=1"),
+            "--session",
+            "none",
+        ]);
+        assert!(matches!(exit, 0 | 2), "{sent:#}");
+    }
+    let target = format!("{tb}/app/vuln/xss/html");
+    let (exit, started) = world.json(&[
+        "scan",
+        "start",
+        &target,
+        "--checks",
+        "xss",
+        "--session",
+        "alice",
+        "--wait",
+        "--yes",
+    ]);
+    assert!(matches!(exit, 0 | 3), "{started:#}");
+    assert_eq!(started["scan"]["session"]["name"], "alice", "{started:#}");
+    let printed = |value: &Value, slot: &str| -> String {
+        let block = &value["scan"][slot];
+        assert_ne!(block["command_held"], true, "{slot}: {value:#}");
+        assert_ne!(block["command_redacted"], true, "{slot}: {value:#}");
+        block["command"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{slot} has a line: {value:#}"))
+            .to_owned()
+    };
+    let probe = printed(&started, "probe");
+    let methods = printed(&started, "methods");
+    for line in [&probe, &methods] {
+        assert!(
+            line.contains("--session alice") && line.contains("--checks xss"),
+            "{line}"
+        );
+    }
+    assert!(probe.contains("--profile thorough"), "{probe}");
+    assert!(methods.contains("--methods all"), "{methods}");
+
+    // The stored result gives the same lines back.
+    let job = started["scan"]["job"].as_u64().expect("a job").to_string();
+    let (exit, status) = world.json(&["scan", "status", &job]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(printed(&status, "probe"), probe, "{status:#}");
+    assert_eq!(printed(&status, "methods"), methods, "{status:#}");
+    let advice = status["advice"].to_string();
+    assert!(!advice.contains("not stored"), "{advice}");
+    assert!(!advice.contains("holds a credential"), "{advice}");
+    assert!(
+        advice.contains(&probe) || advice.contains(&methods),
+        "{advice}"
+    );
+    // The job row's stored result holds the same lines.
+    let stored = stored_texts(&world);
+    // The CLI adds ` --project <dir>` last (the directory as the harness
+    // gave it); the engine stores the line without it.
+    let project = |line: &str| line.split(" --project ").next().unwrap_or(line).to_owned();
+    for line in [&probe, &methods] {
+        let line = project(line);
+        assert!(stored.contains(&format!("\"{line}\"")), "{line}: {stored}");
+    }
+
+    // The stored line runs as it stands: the same scan, as alice (the
+    // harness gives the project itself).
+    let probe = project(&probe);
+    let words: Vec<&str> = probe
+        .strip_prefix("teapot ")
+        .expect("a teapot line")
+        .split(' ')
+        .collect();
+    let mut dry = words.clone();
+    dry.retain(|w| *w != "--yes");
+    dry.push("--dry-run");
+    let (exit, again) = world.json(&dry);
+    assert_eq!(exit, 0, "{again:#}");
+    assert_eq!(again["scan"]["session"]["name"], "alice", "{again:#}");
+    assert_eq!(
+        again["scan"]["settings"]["profile"], "thorough",
+        "{again:#}"
+    );
+
+    // The audit row of the call keeps no typed text beyond what the record
+    // classes keep: its own arguments are recorded without the store's names.
+    let row = rows(&world, "scan.start")
+        .into_iter()
+        .find(|r| r["wait"] == true)
+        .expect("the audit row of the scan");
+    assert_eq!(row["session"], "[REDACTED 5 bytes]", "{row:#}");
+}
+
+/// Opaque text a tampered row plants in its stored lines.
+const OPAQUE: &str = "OPAQUE1fva";
+
+/// The printed line without the ` --project <dir>` the CLI adds last.
+fn without_project(line: &str) -> String {
+    line.split(" --project ").next().unwrap_or(line).to_owned()
+}
+
+/// The job's stored result, changed by `edit`, written with the engine
+/// stopped (it holds the project).
+fn rewrite_result(world: &World, job: u64, edit: impl FnOnce(&mut Value)) {
+    let dir = teapot_store::project::ProjectDir::new(world.project());
+    let acquired = dir.acquire("test").expect("acquire");
+    let conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+    let id = i64::try_from(job).expect("small");
+    let text: String = conn
+        .query_row("SELECT result FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+        .expect("a result");
+    let mut result: Value = serde_json::from_str(&text).expect("json");
+    edit(&mut result);
+    conn.execute(
+        "UPDATE jobs SET result = ?1 WHERE id = ?2",
+        (result.to_string(), id),
+    )
+    .expect("rewrite");
+}
+
+/// bn-1fva (review th-j02b72): a stored line is untrusted until it is
+/// checked, when read, against the names the project has then. A line the
+/// engine stored with `--session alice` (a session of the project) comes
+/// back runnable after the engine restarts, and is dropped once alice is
+/// removed. A row edited to hold other typed text in a scan's rerun lines
+/// or a crawl's overrides (a `--ref`, a `--session` that is no name, an
+/// `Authorization` value), with the flags of an older row (none), is never
+/// a command: `scan status` and `crawl status` (JSON and text) show no
+/// line and none of the text, and the advice says the line is not stored.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one engine, stored and tampered rows of both kinds, a restart and a removal"
+)]
+fn stored_lines_are_checked_against_the_projects_names_when_read() {
+    let world = World::new(&[]);
+    let tb = world.tb_origin();
+    for method in ["GET", "POST"] {
+        let (exit, sent) = world.json(&[
+            "requests",
+            "send",
+            method,
+            &format!("{tb}/app/vuln/xss/html?page=1"),
+            "--session",
+            "none",
+        ]);
+        assert!(matches!(exit, 0 | 2), "{sent:#}");
+    }
+    let target = format!("{tb}/app/vuln/xss/html");
+    let scan = || {
+        let (exit, started) = world.json(&[
+            "scan",
+            "start",
+            &target,
+            "--checks",
+            "xss",
+            "--session",
+            "alice",
+            "--wait",
+            "--yes",
+        ]);
+        assert!(matches!(exit, 0 | 3), "{started:#}");
+        started
+    };
+    let crawl = || {
+        let (exit, started) = world.json(&[
+            "crawl",
+            "start",
+            &format!("{tb}/app/vuln/xss/html?page=1"),
+            "--session",
+            "alice",
+            "--max-requests",
+            "2",
+            "--wait",
+        ]);
+        assert!(matches!(exit, 0 | 3), "{started:#}");
+        started
+    };
+    let job = |v: &Value, kind: &str| v[kind]["job"].as_u64().expect("a job");
+    let lines = |v: &Value| -> Vec<String> {
+        ["probe", "methods"]
+            .iter()
+            .map(|p| {
+                without_project(
+                    v["scan"][p]["command"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{p} has a line: {v:#}")),
+                )
+            })
+            .collect()
+    };
+    let overrides = |v: &Value| -> Vec<String> {
+        v["crawl"]["mode_guess"]["overrides"]
+            .as_array()
+            .expect("overrides")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(without_project)
+            .collect()
+    };
+    let (kept_scan, edited_scan) = (scan(), scan());
+    let (kept_crawl, edited_crawl) = (crawl(), crawl());
+    let scan_lines = lines(&kept_scan);
+    let crawl_lines = overrides(&kept_crawl);
+    assert_eq!(crawl_lines.len(), 2, "{kept_crawl:#}");
+    assert!(crawl_lines.iter().all(|l| l.contains("--session alice")));
+
+    // The engine stops; the rows are edited as an older teapot or a hand
+    // could have left them: no held flags, typed text in the lines.
+    let (exit, stopped) = world.json(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(exit, 0, "{stopped:#}");
+    let base = &scan_lines[0];
+    let planted_scan = [
+        format!("{base} --ref {OPAQUE}"),
+        base.replace("--session alice", &format!("--session '{OPAQUE}!'")),
+    ];
+    rewrite_result(&world, job(&edited_scan, "scan"), |r| {
+        for (part, line) in ["probe", "methods"].iter().zip(&planted_scan) {
+            let slot = r[*part].as_object_mut().expect("a stage");
+            slot.insert("command".to_owned(), Value::String(line.clone()));
+            slot.remove("command_held");
+            slot.remove("command_redacted");
+        }
+    });
+    let planted_crawl = [
+        format!("{} --ref {OPAQUE}", crawl_lines[0]),
+        format!("{} --ref 'Authorization: Bearer {OPAQUE}'", crawl_lines[1]),
+    ];
+    rewrite_result(&world, job(&edited_crawl, "crawl"), |r| {
+        let guess = r["mode_guess"].as_object_mut().expect("a guess");
+        guess.insert("overrides".to_owned(), serde_json::json!(planted_crawl));
+        guess.remove("overrides_held");
+        guess.insert("overrides_redacted".to_owned(), Value::Bool(false));
+    });
+    let pass = world.pass_path();
+    let (exit, started) = world.json(&[
+        "proxy",
+        "start",
+        "--detach",
+        "--listen",
+        "127.0.0.1:0",
+        "--pass",
+        &pass.to_string_lossy(),
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+
+    // After the restart the engine's own lines come back, runnable.
+    let status = |kind: &str, id: u64| -> (Value, String) {
+        let id = id.to_string();
+        let (exit, value) = world.json(&[kind, "status", &id]);
+        assert_eq!(exit, 0, "{value:#}");
+        let out = world.run(&[kind, "status", &id]);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (value, text)
+    };
+    let (kept, _) = status("scan", job(&kept_scan, "scan"));
+    assert_eq!(lines(&kept), scan_lines, "{kept:#}");
+    let (kept, _) = status("crawl", job(&kept_crawl, "crawl"));
+    assert_eq!(overrides(&kept), crawl_lines, "{kept:#}");
+
+    // The edited rows offer no command and none of their text.
+    let (edited, text) = status("scan", job(&edited_scan, "scan"));
+    for what in [edited.to_string(), text] {
+        assert!(!what.contains(OPAQUE), "{what}");
+    }
+    for part in ["probe", "methods"] {
+        let slot = &edited["scan"][part];
+        assert!(slot["command"].is_null(), "{part}: {edited:#}");
+        assert_eq!(slot["command_held"], true, "{part}: {edited:#}");
+    }
+    let advice = edited["advice"].to_string();
+    assert!(advice.contains("which is not stored"), "{advice}");
+    assert!(!advice.contains("teapot scan start"), "{advice}");
+    let (edited, text) = status("crawl", job(&edited_crawl, "crawl"));
+    for what in [edited.to_string(), text] {
+        assert!(!what.contains(OPAQUE), "{what}");
+    }
+    assert_eq!(
+        edited["crawl"]["mode_guess"]["overrides"],
+        serde_json::json!([null, null]),
+        "{edited:#}"
+    );
+    let advice = edited["advice"].to_string();
+    assert!(!advice.contains("teapot crawl start"), "{advice}");
+
+    // alice removed: her stored lines are dropped when read, and said so.
+    let (exit, removed) = world.json(&["sessions", "remove", "alice", "--yes"]);
+    assert_eq!(exit, 0, "{removed:#}");
+    let (gone, _) = status("scan", job(&kept_scan, "scan"));
+    for part in ["probe", "methods"] {
+        assert!(gone["scan"][part]["command"].is_null(), "{gone:#}");
+        assert_eq!(gone["scan"][part]["command_held"], true, "{gone:#}");
+    }
+    assert!(
+        gone["advice"].to_string().contains("which is not stored"),
+        "{gone:#}"
+    );
+    let (gone, _) = status("crawl", job(&kept_crawl, "crawl"));
+    assert_eq!(
+        gone["crawl"]["mode_guess"]["overrides"],
+        serde_json::json!([null, null]),
+        "{gone:#}"
+    );
 }
 
 // ---- bn-3o32: every other command teapot prints for a person to run ------

@@ -15,11 +15,11 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::command::{
-    ArgHint, Command, CommandSpec, DIGEST_MARK, Redaction, SECRET_MARK, Streaming, ValueHint,
+    ArgHint, Command, CommandSpec, DIGEST_MARK, Kept, Redaction, SECRET_MARK, Streaming, ValueHint,
 };
 use super::envelope::Advice;
 use super::error::{ErrorBody, RegistryError, is_kebab};
-use super::redaction;
+use super::redaction::{self, Known};
 
 /// A schema property available to socket clients but omitted from the command-line grammar.
 const SOCKET_ONLY_MARK: &str = "x-teapot-socket-only";
@@ -115,6 +115,23 @@ pub struct ArgSpec {
     /// `teapot schema`.
     #[serde(skip)]
     pub words: &'static [&'static str],
+    /// bn-1fva: how the record checks a value of no class before it keeps
+    /// it ([`Kept`]). Every argument named `session` or `sessions` has its
+    /// class from its name ([`kept_by_name`]); others from their hint. Not
+    /// part of `teapot schema`.
+    #[serde(skip)]
+    pub kept: Option<Kept>,
+}
+
+/// bn-1fva: the [`Kept`] class an argument has from its name alone, so
+/// every command's `--session` is recorded by one rule.
+#[must_use]
+pub fn kept_by_name(name: &str) -> Option<Kept> {
+    match name {
+        "session" => Some(Kept::Session),
+        "sessions" => Some(Kept::SessionList),
+        _ => None,
+    }
 }
 
 /// What `teapot schema <command>` prints for one command.
@@ -407,7 +424,17 @@ impl CommandInfo {
     /// rule has to see a credential in text nobody classed.
     #[must_use]
     pub fn for_record(&self, arguments: &Value) -> Value {
-        self.recorded(arguments, true)
+        self.recorded(arguments, Some(&Known::EMPTY))
+    }
+
+    /// bn-1fva: [`for_record`](Self::for_record), except that an argument of
+    /// a [`Kept`] class keeps each element that names something in `known`
+    /// (a session the project has, a registered check id) or a word of its
+    /// fixed list, as the store or the list writes it. Any other element is
+    /// its size, as in [`for_record`](Self::for_record).
+    #[must_use]
+    pub fn for_record_known(&self, arguments: &Value, known: &Known) -> Value {
+        self.recorded(arguments, Some(known))
     }
 
     /// `arguments` for the command line printed back to the person or agent
@@ -422,10 +449,12 @@ impl CommandInfo {
     /// [`for_person`](super::envelope::for_person).
     #[must_use]
     pub fn for_line(&self, arguments: &Value) -> Value {
-        self.recorded(arguments, false)
+        self.recorded(arguments, None)
     }
 
-    fn recorded(&self, arguments: &Value, record: bool) -> Value {
+    /// The record (`known` given) or the printed line's form (`None`).
+    fn recorded(&self, arguments: &Value, known: Option<&Known>) -> Value {
+        let record = known.is_some();
         let mut out = Map::new();
         if let Value::Object(map) = arguments {
             for (key, value) in map {
@@ -449,11 +478,10 @@ impl CommandInfo {
                     Some(arg) => {
                         let recorded = arg.redaction.map_or_else(
                             || {
-                                if record {
-                                    unclassed_for_record(arg, value)
-                                } else {
-                                    redaction::unclassed(value)
-                                }
+                                known.map_or_else(
+                                    || redaction::unclassed(value),
+                                    |known| unclassed_for_record(arg, value, known),
+                                )
                             },
                             |class| redaction::apply_in(class, value, map),
                         );
@@ -511,9 +539,10 @@ impl CommandInfo {
 }
 
 /// An argument of no class as it is recorded: a word of its fixed choice set
-/// or of the vocabulary it declares ([`ArgHint::words`]) as it is, any other
-/// text as its size alone.
-fn unclassed_for_record(arg: &ArgSpec, value: &Value) -> Value {
+/// or of the vocabulary it declares ([`ArgHint::words`]) as it is; with a
+/// [`Kept`] class, each element that class keeps (bn-1fva); any other text
+/// as its size alone.
+fn unclassed_for_record(arg: &ArgSpec, value: &Value, known: &Known) -> Value {
     let choices: &[String] = match &arg.value {
         ValueType::Choice(set) => set,
         _ => &[],
@@ -525,6 +554,16 @@ fn unclassed_for_record(arg: &ArgSpec, value: &Value) -> Value {
     match value {
         Value::String(_) if chosen(value) => value.clone(),
         Value::Array(words) if !words.is_empty() && words.iter().all(chosen) => value.clone(),
+        Value::String(text) if let Some(kept) = arg.kept => Value::String(known.record(kept, text)),
+        Value::Array(items) if let Some(kept) = arg.kept => Value::Array(
+            items
+                .iter()
+                .map(|item| match item {
+                    Value::String(text) => Value::String(known.record(kept, text)),
+                    other => redaction::unclassed_size(other),
+                })
+                .collect(),
+        ),
         _ => redaction::unclassed_size(value),
     }
 }
@@ -689,6 +728,9 @@ fn apply_hint(arg: &mut ArgSpec, hint: &ArgHint) {
     arg.hint = hint.hint;
     arg.redaction = hint.redact;
     arg.words = hint.words.unwrap_or(&[]);
+    if hint.kept.is_some() {
+        arg.kept = hint.kept;
+    }
     if let Some(v) = hint.value_name {
         v.clone_into(&mut arg.value_name);
     }
@@ -805,6 +847,7 @@ fn derive_one(
         hint: ValueHint::Unknown,
         redaction: None,
         words: &[],
+        kept: kept_by_name(field),
     })
 }
 

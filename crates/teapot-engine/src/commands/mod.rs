@@ -88,6 +88,20 @@ use teapot_api::registry::{AuditLog, Registry, RegistryError};
 
 use crate::engine::EngineCtx;
 
+/// bn-1fva: what the record may keep of a call's typed names.
+///
+/// [`teapot_api::registry::Known`]: the sessions the session store holds
+/// and the ids of the registered checks, read now. A derived line built with
+/// it ([`teapot_api::registry::call_command_known`]) is stored when every
+/// typed name on it is one of these; any other typed text keeps it held.
+#[must_use]
+pub fn known_names(ctx: &EngineCtx) -> teapot_api::registry::Known {
+    let registry = ctx.checks.registry(&ctx.lua.scripts());
+    teapot_api::registry::Known::default()
+        .with_sessions(ctx.sessions.sessions().names())
+        .with_checks(registry.running().map(|e| e.check.id.clone()))
+}
+
 /// The context of handlers the CLI runs in its own process when no engine runs.
 ///
 /// Read-only commands run against the project opened read-only, and

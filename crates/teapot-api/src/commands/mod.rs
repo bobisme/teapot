@@ -339,13 +339,22 @@ pub(crate) fn line_of_words(
     words: &[String],
     globals: impl FnOnce(&mut crate::registry::argv::GlobalFlags),
 ) -> Option<crate::registry::CommandLine> {
+    line_of_words_known(words, globals, &crate::registry::Known::EMPTY)
+}
+
+/// [`line_of_words`] recorded with the project's names `known` (bn-1fva).
+fn line_of_words_known(
+    words: &[String],
+    globals: impl FnOnce(&mut crate::registry::argv::GlobalFlags),
+    known: &crate::registry::Known,
+) -> Option<crate::registry::CommandLine> {
     use crate::registry::CommandLine;
     let len = words.iter().map(|w| w.len() + 1).sum();
     let parsed = catalog()?.parse(&crate::registry::argv::Word::from_args(words), len);
     let (line, mut flags) = match parsed {
         Ok(parsed) => {
             let (line, redacted, held) =
-                crate::registry::recorded_line(parsed.info, &parsed.args, false);
+                crate::registry::recorded_line(parsed.info, &parsed.args, false, known);
             (
                 CommandLine::from_call_held(line, redacted, held),
                 parsed.globals,
@@ -442,10 +451,19 @@ fn with_globals(
 
 /// [`line_of_words`] for a line of text (a stored follow-up).
 pub(crate) fn line_of_text(text: &str) -> Option<crate::registry::CommandLine> {
+    line_of_text_known(text, &crate::registry::Known::EMPTY)
+}
+
+/// [`line_of_text`] recorded with the project's names `known` (bn-1fva:
+/// a stored line checked when it is read).
+pub(crate) fn line_of_text_known(
+    text: &str,
+    known: &crate::registry::Known,
+) -> Option<crate::registry::CommandLine> {
     let words = crate::registry::argv::split(text).ok()?;
     let words: Vec<String> = words.into_iter().map(|w| w.text).collect();
     // The program name is `teapot`, not a word of the command.
-    line_of_words(words.get(1..)?, |_| {})
+    line_of_words_known(words.get(1..)?, |_| {}, known)
 }
 
 #[cfg(test)]
@@ -493,6 +511,257 @@ mod tests {
             }
         }
         assert!(checked > 50, "{checked}");
+    }
+
+    /// bn-1fva: the [`Kept`](crate::registry::Kept) classes keep a typed
+    /// text only when the project holds it as a name. With the marker known
+    /// as a session and as a check id, the record of every argument of no
+    /// class keeps it only where the argument's class is a session or check
+    /// class (every `session` and `sessions` argument by its name, `scan
+    /// start --checks`); every other argument still records its size. With
+    /// nothing known, no argument keeps it (the guard above).
+    #[test]
+    fn a_typed_text_is_kept_only_by_a_kept_class_that_knows_it() {
+        use crate::registry::{Kept, Known, ValueType};
+        use serde_json::json;
+        const MARK: &str = "OPAQUE1FVAGUARD";
+        let known = Known::default()
+            .with_sessions([teapot_core::session::SessionName::new(MARK).expect("a name")])
+            .with_checks([MARK.to_owned()]);
+        let mut infos = all().expect("declarations are valid");
+        infos.extend(debug::all().expect("debug declarations are valid"));
+        let mut kept = Vec::new();
+        let mut checked = 0;
+        for info in &infos {
+            for arg in info.args() {
+                if arg.secret || arg.redaction.is_some() {
+                    continue;
+                }
+                if let ValueType::Choice(set) = &arg.value {
+                    assert!(!set.iter().any(|w| w == MARK));
+                }
+                // One rule for every session argument, from its name.
+                match arg.name.as_str() {
+                    "session" => assert_eq!(arg.kept, Some(Kept::Session), "{}", info.name()),
+                    "sessions" => {
+                        assert_eq!(arg.kept, Some(Kept::SessionList), "{}", info.name());
+                    }
+                    _ => {}
+                }
+                let row = info.for_record_known(&json!({ arg.name.clone(): MARK }), &known);
+                let text = row.to_string();
+                let keeps = matches!(
+                    arg.kept,
+                    Some(Kept::Session | Kept::SessionList | Kept::CheckIds)
+                );
+                if keeps {
+                    assert_eq!(row[&arg.name], MARK, "{} {}: {text}", info.name(), arg.name);
+                    kept.push(format!("{} {}", info.name(), arg.name));
+                } else {
+                    assert!(
+                        !text.contains(MARK) && text.contains("[REDACTED 15 bytes]"),
+                        "{} {}: {text}",
+                        info.name(),
+                        arg.name
+                    );
+                }
+                // Text the project does not hold is its size, whatever the class.
+                let other =
+                    info.for_record_known(&json!({ arg.name.clone(): "OPAQUEOTHER1" }), &known);
+                assert!(
+                    !other.to_string().contains("OPAQUEOTHER1"),
+                    "{} {}: {other}",
+                    info.name(),
+                    arg.name
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 50, "{checked}");
+        assert!(kept.contains(&"scan.start session".to_owned()), "{kept:?}");
+        assert!(kept.contains(&"scan.start checks".to_owned()), "{kept:?}");
+        assert!(kept.contains(&"crawl.start session".to_owned()), "{kept:?}");
+    }
+
+    /// bn-1fva: each [`Kept`](crate::registry::Kept) class element by
+    /// element: a known name as the store writes it, anything else its size.
+    #[test]
+    fn kept_classes_keep_known_names_and_size_the_rest() {
+        use serde_json::json;
+        let info = CommandInfo::of::<scan::ScanStart>().expect("scan start");
+        let known = crate::registry::Known::default()
+            .with_sessions(
+                ["alice", "bob"]
+                    .map(|n| teapot_core::session::SessionName::new(n).expect("a name")),
+            )
+            .with_checks(["xss.reflected".to_owned(), "sqli.error".to_owned()]);
+        let row = |args: serde_json::Value| info.for_record_known(&args, &known);
+        // A session the project has, and the reserved words.
+        assert_eq!(row(json!({"session": "alice"}))["session"], "alice");
+        assert_eq!(row(json!({"session": "anon"}))["session"], "anon");
+        assert_eq!(row(json!({"session": "none"}))["session"], "none");
+        // A valid name the project does not have, an invalid one, a case
+        // variant and a list given where one name goes: the size.
+        for typed in ["carol", "hunter2!", "Alice", "alice,bob", "Bearer abc", ""] {
+            assert_eq!(
+                row(json!({"session": typed}))["session"],
+                format!("[REDACTED {} bytes]", typed.len()),
+                "{typed}"
+            );
+        }
+        // Without the store's names, a session is its size too.
+        assert_eq!(
+            info.for_record(&json!({"session": "alice"}))["session"],
+            "[REDACTED 5 bytes]"
+        );
+        // `--sessions`: element by element.
+        assert_eq!(
+            row(json!({"sessions": "alice,anon,s3cr3t"}))["sessions"],
+            "alice,anon,[REDACTED 6 bytes]"
+        );
+        // `--checks`: a registered id or a family above one is kept; an
+        // unknown element, a prefix that is not a family and spaced words
+        // are their size.
+        assert_eq!(
+            row(json!({"checks": "xss.reflected,sqli"}))["checks"],
+            "xss.reflected,sqli"
+        );
+        assert_eq!(
+            row(json!({"checks": "xss,tok3n-value,xs, sqli,xss.reflected.x"}))["checks"],
+            "xss,[REDACTED 11 bytes],[REDACTED 2 bytes],[REDACTED 5 bytes],[REDACTED 15 bytes]"
+        );
+        assert_eq!(
+            info.for_record(&json!({"checks": "xss"}))["checks"],
+            "[REDACTED 3 bytes]"
+        );
+        // `--points`: the fixed classes.
+        assert_eq!(
+            row(json!({"points": "query,body,secret"}))["points"],
+            "query,body,[REDACTED 6 bytes]"
+        );
+        // The fixed words of `--macro-each` and `--fail-on`.
+        assert_eq!(
+            row(json!({"macro_each": "request"}))["macro_each"],
+            "request"
+        );
+        assert_eq!(row(json!({"fail_on": "high"}))["fail_on"], "high");
+        assert_eq!(
+            row(json!({"fail_on": "hihg"}))["fail_on"],
+            "[REDACTED 4 bytes]"
+        );
+        // `--ref`, `--run` and `--macro` stay size-only.
+        let free = row(json!({"ref": "alice", "run": "alice", "macro": "alice"}));
+        for key in ["ref", "run", "macro"] {
+            assert_eq!(free[key], "[REDACTED 5 bytes]", "{key}");
+        }
+    }
+
+    /// bn-1fva: `--points` keeps exactly the classes the scan takes.
+    #[test]
+    fn the_point_words_are_the_point_classes() {
+        let classes: Vec<&str> = teapot_core::points::PointClass::ALL
+            .iter()
+            .map(|c| c.as_str())
+            .collect();
+        assert_eq!(scan::POINT_CLASSES, classes.as_slice());
+    }
+
+    /// bn-1fva: a derived line naming a session the project has and its
+    /// registered checks is stored (not held); with nothing known, or a name
+    /// the project does not have, it is held.
+    #[test]
+    fn a_line_with_known_names_is_not_held() {
+        use crate::registry::{Known, call_command, call_command_known};
+        let known = Known::default()
+            .with_sessions([teapot_core::session::SessionName::new("alice").expect("a name")])
+            .with_checks(["xss.reflected".to_owned()]);
+        let args = scan::ScanStartArgs {
+            target: Some("http://app.test/a".to_owned()),
+            checks: Some("xss".to_owned()),
+            session: Some("alice".to_owned()),
+            profile: Some("thorough".to_owned()),
+            ..Default::default()
+        };
+        let line = call_command_known::<scan::ScanStart>(&args, &known).expect("a line");
+        assert!(!line.is_unstored(), "{line}");
+        assert_eq!(
+            serde_json::to_value(&line).expect("json"),
+            serde_json::json!(line.as_str())
+        );
+        assert!(
+            line.contains("--session alice") && line.contains("--checks xss"),
+            "{line}"
+        );
+        let held = call_command::<scan::ScanStart>(&args).expect("a line");
+        assert!(held.is_unstored() && !held.is_redacted(), "{held}");
+        for session in ["carol", "Alice"] {
+            let other = scan::ScanStartArgs {
+                session: Some(session.to_owned()),
+                ..args.clone()
+            };
+            let line = call_command_known::<scan::ScanStart>(&other, &known).expect("a line");
+            assert!(line.is_unstored(), "{line}");
+            assert_eq!(
+                serde_json::to_value(&line).expect("json"),
+                serde_json::Value::Null
+            );
+        }
+    }
+
+    /// bn-1fva (review th-j02b72): a line read from storage that holds
+    /// text of no class is unverified: null even in the person's reply,
+    /// never runnable, until it is checked against the project's names now.
+    /// It comes back only when they record it to exactly its stored text.
+    #[test]
+    fn a_stored_line_with_typed_text_is_checked_against_the_names_when_read() {
+        use crate::registry::{CommandLine, Known, envelope::for_person};
+        let alice = || {
+            Known::default()
+                .with_sessions([teapot_core::session::SessionName::new("alice").expect("a name")])
+                .with_checks(["xss.reflected".to_owned()])
+        };
+        let read = |text: &str| -> CommandLine {
+            serde_json::from_value(serde_json::json!(text)).expect("a line")
+        };
+        let stored = "teapot scan start http://app.test/a --checks xss --session alice --yes";
+        let line = read(stored);
+        assert!(line.is_unverified() && line.is_unstored(), "{line}");
+        assert_eq!(
+            for_person(|| serde_json::to_value(&line)).expect("json"),
+            serde_json::Value::Null
+        );
+        assert_eq!(line.clone().runnable(), (None, false));
+        // Checked with the names the project has now: it comes back.
+        let verified = line.clone().verify(&alice()).expect("verified");
+        assert!(!verified.is_unstored(), "{verified}");
+        assert_eq!(verified.as_str(), stored);
+        assert_eq!(
+            serde_json::to_value(&verified).expect("json"),
+            serde_json::json!(stored)
+        );
+        // The session removed, or nothing known: dropped.
+        assert!(line.clone().verify(&Known::EMPTY).is_none());
+        let bob = Known::default()
+            .with_sessions([teapot_core::session::SessionName::new("bob").expect("a name")])
+            .with_checks(["xss.reflected".to_owned()]);
+        assert!(line.verify(&bob).is_none());
+        // Typed text no rule keeps, an invalid session, a credential word: dropped.
+        for tampered in [
+            "teapot scan start http://app.test/a --session alice --ref OPAQUE1fva --yes",
+            "teapot scan start http://app.test/a --session 'hunter2!' --yes",
+            "teapot scan start http://app.test/a --checks 'xss,OPAQUE1fva' --yes",
+            "teapot scan start http://app.test/a --ref 'Authorization: Bearer OPAQUE1fva' --yes",
+        ] {
+            let line = read(tampered);
+            assert!(line.is_unstored(), "{tampered}");
+            let shown = for_person(|| serde_json::to_value(&line)).expect("json");
+            assert_eq!(shown, serde_json::Value::Null, "{tampered}");
+            assert!(line.clone().verify(&alice()).is_none(), "{tampered}");
+            assert_eq!(line.runnable_known(&alice()).0, None, "{tampered}");
+        }
+        // A line with no typed text needs no check.
+        let plain = read("teapot scan start http://app.test/a --profile thorough --yes");
+        assert!(!plain.is_unverified() && !plain.is_unstored(), "{plain}");
     }
 
     #[test]

@@ -304,6 +304,11 @@ impl CommandError {
     #[must_use]
     pub fn with_fix(mut self, fix: impl Into<CommandLine>) -> Self {
         let fix = fix.into();
+        // bn-1fva: a stored line not checked against the project's names is
+        // no fix, and its text is not shown.
+        if fix.is_unverified() {
+            return self;
+        }
         if fix.is_redacted() {
             let _ = write!(
                 self.message,

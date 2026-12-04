@@ -1332,6 +1332,30 @@ fn a_scan_rerun_that_recording_changed_is_no_command_on_the_screen() {
     assert!(words.contains("no command is shown"), "{words}");
 }
 
+/// bn-1fva: a rerun command stored as null only because it repeats text the
+/// record keeps as a size says it is not stored, never that it holds a
+/// credential.
+#[test]
+fn a_scan_rerun_held_for_typed_text_says_it_is_not_stored() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        let scan = e.scans.get_mut(&8).expect("scan 8");
+        scan.methods.command = None;
+        scan.methods.command_redacted = false;
+        scan.methods.command_held = true;
+    });
+    let (mut sim, _feed) = opened(&fake);
+    select(&mut sim, 8);
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(words.contains("skipped for their method"), "{words}");
+    assert!(
+        words.contains("its line repeats what was typed, which is not stored"),
+        "{words}"
+    );
+    assert!(!words.contains("redacted"), "{words}");
+}
+
 #[test]
 fn a_crawl_shows_its_pages_and_refusals() {
     let fake = Fake::default();

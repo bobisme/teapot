@@ -189,10 +189,15 @@ pub fn describe(guess: &ModeGuess) -> String {
 /// one is only text here, with the note after the sentence), or a phrase for
 /// a slot that is null because it was redacted or held what was typed.
 fn override_words(line: Option<&CommandLine>, redacted: bool, held: bool) -> String {
-    line.map_or_else(
+    // bn-1fva: a stored line not checked against the project's names is no
+    // command: it stands as not stored.
+    let held = held || line.is_some_and(CommandLine::is_unverified);
+    line.filter(|l| !l.is_unverified()).map_or_else(
         || {
             if redacted {
-                "the command that forces it (its line holds a credential)".to_owned()
+                // bn-1fva: not stored, which is what is known; a value the
+                // record left out need not be a credential.
+                HELD_WORDS_REDACTED.to_owned()
             } else if held {
                 HELD_WORDS_FORCE.to_owned()
             } else {
@@ -202,6 +207,11 @@ fn override_words(line: Option<&CommandLine>, redacted: bool, held: bool) -> Str
         |line| format!("`{line}`"),
     )
 }
+
+/// The phrase for an override stored as null because recording changed it
+/// (bn-1fva: it says the line is not stored).
+const HELD_WORDS_REDACTED: &str =
+    "the same call with --mode set (its line is not stored: the record left values of it out)";
 
 /// The phrase for an override stored as null because it repeats what the
 /// caller typed (bn-13yf round 10).
@@ -283,5 +293,38 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("--mode http") && text.contains("--mode browser"));
+    }
+
+    /// bn-1fva: an override stored as null says it is not stored, whether
+    /// recording changed it or it held typed text; never that its line
+    /// holds a credential.
+    #[test]
+    fn a_null_override_says_it_is_not_stored() {
+        for (redacted, held, why) in [
+            (
+                true,
+                false,
+                "its line is not stored: the record left values of it out",
+            ),
+            (
+                false,
+                true,
+                "its line repeats what you typed, which is not stored",
+            ),
+        ] {
+            let mut guess = pend(None);
+            guess.overrides = vec![None, None];
+            guess.overrides_redacted = redacted;
+            guess.overrides_held = held;
+            let pending = describe(&guess);
+            let decided = describe(&decide(&guess, &SeedRead::NotHtml, true));
+            for text in [pending, decided] {
+                assert!(
+                    text.contains(&format!("the same call with --mode set ({why})")),
+                    "{text}"
+                );
+                assert!(!text.contains("credential)"), "{text}");
+            }
+        }
     }
 }

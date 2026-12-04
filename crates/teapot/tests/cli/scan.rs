@@ -1005,10 +1005,13 @@ fn a_waited_scan_in_json_is_one_envelope_and_says_which_endpoints_it_skipped() {
     let done: Value = serde_json::from_str(text.trim()).expect("one JSON value");
     let methods = &done["scan"]["methods"];
     assert_eq!(methods["endpoints"], 1, "{done:#}");
-    // bn-13yf round 10: the line holds `--checks lab.gated` (text of no
-    // class), so the result, read from the job row, has no line; the advice
-    // printed to the caller still names it.
-    assert!(methods["command"].is_null(), "{done:#}");
+    // bn-1fva: the line holds `--checks lab.gated`, a registered check the
+    // record keeps, so the result read from the job row has the line.
+    let stored = methods["command"].as_str().expect("a stored line");
+    assert!(
+        stored.contains("--checks lab.gated --methods all --yes"),
+        "{done:#}"
+    );
     let advice = done["advice"]
         .as_array()
         .expect("advice")

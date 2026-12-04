@@ -429,8 +429,10 @@ fn run_printed(world: &World, line: &str, want: i32) -> Output {
 /// bn-wg0a: the command a UI offers as the default action for the
 /// envelope's advice (the TUI's Enter), by the one rule.
 fn default_of(v: &Value) -> String {
+    // The reply of the engine, read as a front end reads it (bn-1fva: a line
+    // read as stored text is unverified and shows no text).
     let advice: Vec<teapot_api::registry::Advice> =
-        serde_json::from_value(v["advice"].clone()).expect("advice");
+        teapot_api::registry::from_wire(v["advice"].clone()).expect("advice");
     teapot_api::registry::default_command(&advice)
         .unwrap_or_else(|| panic!("no default command: {v:#}"))
         .to_owned()
