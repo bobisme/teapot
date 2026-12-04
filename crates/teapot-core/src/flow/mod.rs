@@ -137,7 +137,8 @@ impl UnknownName {
     fn new(kind: &'static str, name: &str) -> Self {
         Self {
             kind,
-            name: name.chars().take(64).collect(),
+            // bn-13yf: never cut before the record.
+            name: crate::redact::cut_for_message(name, 64),
         }
     }
 }

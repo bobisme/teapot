@@ -122,7 +122,7 @@ impl Declared {
                 .any(|n| n.eq_ignore_ascii_case(name))
             {
                 return Err(SessionError::BadHeaderName {
-                    name: name.chars().take(64).collect(),
+                    name: teapot_core::redact::cut_for_message(name, 64),
                     why: "it is listed twice",
                 });
             }

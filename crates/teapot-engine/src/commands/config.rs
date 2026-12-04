@@ -1147,7 +1147,8 @@ mod tests {
         assert_eq!(refused.reason.as_deref(), Some("secret-in-config"));
         assert_eq!(
             refused.args,
-            r#"{"key":"proxy.api-key","value":{"secret":"value"}}"#
+            // bn-13yf round 10: the key has no class: its size.
+            r#"{"key":"[REDACTED 13 bytes]","value":{"secret":"value"}}"#
         );
     }
 

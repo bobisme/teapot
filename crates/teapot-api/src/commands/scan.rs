@@ -384,6 +384,10 @@ pub struct ScanProbe {
     /// not the call as typed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command_redacted: bool,
+    /// `command` holds text of no class the caller typed (bn-13yf),
+    /// so it is printed to the caller and stored as null.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_held: bool,
 }
 
 impl ScanReport {
@@ -480,6 +484,10 @@ pub struct MethodSkips {
     /// information removed or a value masked): it is not the call as typed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command_redacted: bool,
+    /// `command` holds text of no class the caller typed (bn-13yf),
+    /// so it is printed to the caller and stored as null.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_held: bool,
 }
 
 /// `--macro NAME --step N` (bn-3w0b): what the steps before step N did.
@@ -616,7 +624,7 @@ impl ScanUnreachable {
     #[must_use]
     pub fn describe(&self) -> String {
         format!(
-            "{} stopped answering connects after {} failures in a row ({}): {} endpoint(s) and {} check(s) not tested",
+            "{} stopped answering connects after {} failures in a row ({}); {} endpoint(s) and {} check(s) not tested",
             self.target(),
             self.failures,
             self.last_error,
@@ -855,10 +863,11 @@ impl Command for ScanStart {
         ArgHint::positional("target").flow()
                 .redact(Redaction::Filter).value_name("FILTER|URL|FLOW"),
         ArgHint::flag("checks").value_name("IDS"),
-        ArgHint::flag("profile").value_name("quick|standard|thorough"),
+        ArgHint::flag("profile").value_name("quick|standard|thorough")
+            .words(&["quick", "standard", "thorough"]),
         ArgHint::flag("points").value_name("CLASSES"),
-        ArgHint::flag("methods").value_name("get|all"),
-        ArgHint::flag("session").value_name("NAME|anon|none"),
+        ArgHint::flag("methods").value_name("get|all").words(&["get", "all"]),
+        ArgHint::flag("session").value_name("NAME|anon|none").words(&["anon", "none"]),
         ArgHint::flag("sessions").value_name("NAMES"),
         ArgHint::flag("macro").value_name("NAME"),
         ArgHint::flag("step").value_name("N"),

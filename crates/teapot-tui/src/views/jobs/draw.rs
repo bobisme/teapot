@@ -573,7 +573,7 @@ fn race_lines(r: &FlowRaced, lines: &mut Vec<DLine>) {
     if let Some(f) = &r.finding {
         lines.push(DLine::new(
             format!(
-                "finding #{} ({}): teapot findings show {}",
+                "finding #{} ({}); teapot findings show {}",
                 f.id,
                 words(&f.check, 30),
                 f.id
@@ -818,7 +818,7 @@ impl JobsView {
         if let Some(f) = &race.finding {
             lines.push(DLine::new(
                 format!(
-                    "finding #{} ({}): teapot findings show {}",
+                    "finding #{} ({}); teapot findings show {}",
                     f.id,
                     words(&f.check, 30),
                     f.id

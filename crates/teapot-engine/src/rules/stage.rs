@@ -152,7 +152,7 @@ impl RulesStage {
                 check_originated(&scope, edit.request(), &facts, edit.destination())
             {
                 edit.tag(RULE_REFUSED_TAG);
-                let text = format!("refused ({}): {}", refusal.code(), refusal.message);
+                let text = format!("refused ({}); {}", refusal.code(), refusal.message);
                 return StageOutcome::Refuse(refuse_edit(&rule.name, &refusal), text);
             }
         }

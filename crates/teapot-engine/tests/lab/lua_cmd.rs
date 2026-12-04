@@ -262,7 +262,12 @@ fn a_script_command_replays_a_flow_and_both_commands_are_audited() {
     assert_eq!(inner.client, "lua");
     assert_eq!(inner.client_id.as_deref(), Some("script:replayer"));
     assert_eq!(inner.exit_code, 0);
-    assert!(inner.args.contains("\"flow\":\"1\""), "{}", inner.args);
+    // bn-13yf round 10: the flow argument has no class: its size.
+    assert!(
+        inner.args.contains("\"flow\":\"[REDACTED 1 bytes]\""),
+        "{}",
+        inner.args
+    );
 
     // Level 2 needs yes = true; then it runs. Level 3 never runs, even with
     // yes, and the fix is the terminal command.

@@ -132,7 +132,9 @@ macro_rules! names {
                     .find(|v| v.as_str() == text)
                     .ok_or_else(|| UnknownName {
                         what: $what,
-                        name: text.chars().take(32).collect(),
+                        // bn-13yf round 11: whole, or withheld when a
+                        // cut could hide a value (an `@` past the cut).
+                        name: crate::redact::cut_for_message(text, 32),
                         expected: $expected,
                     })
             }
@@ -347,7 +349,7 @@ macro_rules! key_type {
                 } else {
                     Err(BadKey {
                         what: $what,
-                        text: text.chars().take(48).collect(),
+                        text: crate::redact::cut_for_message(&text, 48),
                         form: $form,
                     })
                 }

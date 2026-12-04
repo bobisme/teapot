@@ -873,7 +873,8 @@ fn show_values_is_the_one_place_a_value_appears_and_it_is_marked() {
     );
     for row in &show_rows {
         assert!(
-            row.args.contains("alice") && row.args.contains("values"),
+            // bn-13yf round 10: the name has no class: its size.
+            row.args.contains("[REDACTED 5 bytes]") && row.args.contains("values"),
             "{}",
             row.args
         );

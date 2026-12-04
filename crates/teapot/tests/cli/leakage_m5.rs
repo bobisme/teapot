@@ -820,9 +820,11 @@ fn the_report_table_check_catches_a_marker_in_queued_text() {
     let url = format!("{}/app/api/catalog", world.tb_origin());
     let (exit, sent) = world.json(&["requests", "send", "GET", &url, "--session", "none"]);
     assert_eq!(exit, 0, "{sent:#}");
-    // The note puts the marker in the engine's next audit record.
-    let out = world.run(&["flows", "note", "@last", BEARER]);
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    // A finding target is recorded as typed (`Kept`): the marker is in the
+    // next audit record (bn-13yf round 10: a note has no class and is
+    // recorded as its size, so it no longer carries one).
+    let out = world.run(&["findings", "show", BEARER]);
+    assert_ne!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
     Lab::assert_clean_report_tables(&world.store());
 }
 

@@ -633,9 +633,7 @@ fn busy_disabling(names: &[String]) -> CommandError {
         .iter()
         .take(3)
         .map(|n| {
-            n.chars()
-                .take(64)
-                .collect::<String>()
+            teapot_api::registry::clipped_for_record(n, 64)
                 .escape_default()
                 .to_string()
         })
@@ -683,7 +681,7 @@ impl Handler<EngineCtx> for ScriptsReload {
                         "no-such-script",
                         format!(
                             "no script called `{}` was found",
-                            name.chars().take(128).collect::<String>()
+                            teapot_api::registry::clipped_for_record(name, 128)
                         ),
                     )
                     .with_fix("teapot scripts list"));
@@ -781,13 +779,15 @@ fn find_file(file: &Path, dirs: &ScriptDirs, project_root: &Path) -> Result<Foun
 }
 
 fn unreadable(error: Unreadable, arg: &str) -> CommandError {
-    let shown: String = arg.chars().take(256).collect();
+    // bn-13yf: recorded before it is cut, so a cut never hides a credential
+    // the path quotes from the rules.
+    let shown = teapot_api::registry::clipped_for_record(arg, 256);
     match error {
         Unreadable::Missing(path) => CommandError::usage(
             "no-such-file",
             format!(
                 "no file at `{}`",
-                path.chars().take(256).collect::<String>()
+                teapot_api::registry::clipped_for_record(&path, 256)
             ),
         )
         .with_fix("teapot scripts list"),
@@ -922,7 +922,7 @@ impl Handler<EngineCtx> for ScriptsRun {
                 "absolute-path-needed",
                 format!(
                     "`{}` is relative, and the engine runs in another directory",
-                    args.file.chars().take(256).collect::<String>()
+                    teapot_api::registry::clipped_for_record(&args.file, 256)
                 ),
             )
             .with_fix("teapot scripts run /absolute/path/to/file.lua"));

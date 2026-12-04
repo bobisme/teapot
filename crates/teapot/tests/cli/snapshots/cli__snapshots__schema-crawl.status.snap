@@ -1089,6 +1089,10 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "overrides_held": {
+            "description": "An override holds text of no class the caller typed (bn-13yf),\nso it is printed to the caller and stored as null.",
+            "type": "boolean"
+          },
           "overrides_redacted": {
             "default": false,
             "description": "An override was left out because it holds a credential.",

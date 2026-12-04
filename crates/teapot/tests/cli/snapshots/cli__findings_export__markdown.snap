@@ -39,7 +39,7 @@ Remediation:
 
 Escape the value before it is written into the page.
 
-Evidence (1 of 1 shown):
+Evidence, 1 of 1 shown:
 
 - flow 2, evidence: `POST https://shop.example.test/login`, status 200
 
@@ -60,7 +60,7 @@ Remediation:
 
 Escape the value before it is written into the page.
 
-Evidence (2 of 2 shown):
+Evidence, 2 of 2 shown:
 
 - flow 1, evidence: `GET https://shop.example.test/p?q=1&token=[REDACTED]`, status 200
 - flow 3, baseline: `GET https://shop.example.test/p?q=2`, status 200
@@ -80,7 +80,7 @@ Remediation:
 
 Escape the value before it is written into the page.
 
-Evidence (1 of 1 shown):
+Evidence, 1 of 1 shown:
 
 - flow 1, evidence: `GET https://shop.example.test/p?q=1&token=[REDACTED]`, status 200
 

@@ -171,6 +171,8 @@ fn rules(source: &Source<'_>) -> Result<BTreeMap<String, Value>, ExportError> {
         if rules.len() >= MAX_RULES && !rules.contains_key(&row.check_id) {
             return Ok(());
         }
+        // bn-13yf round 13: `rows` gives the row redacted as the export is;
+        // a rule quotes its title and remediation.
         rules.entry(row.check_id.clone()).or_insert_with(|| {
             let mut rule = serde_json::Map::new();
             rule.insert("id".into(), json!(row.check_id));

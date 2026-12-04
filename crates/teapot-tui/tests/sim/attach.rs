@@ -1316,3 +1316,44 @@ fn moving_the_cursor_makes_sel_resolve_to_that_flow() {
     drop(attached);
     served.join().expect("origin");
 }
+
+/// bn-13yf round 11: `findings list` and `findings export` typed on the
+/// command line against a real engine, with a `--severity`,
+/// `--min-severity` or `--state` value whose `@` is past the name parser's
+/// old 32-character cut: the screen shows the refusal and no prefix of the
+/// user information or the password (TESTMARKER-13yf-tui-severity-cut).
+#[test]
+fn a_severity_or_state_error_never_shows_a_cut_user_information() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let engine = Running::start(tmp.path());
+    let (bridge, feed) = Bridge::new(100);
+    let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+    let app = App::new(LogBuffer::default())
+        .with_bridge(bridge)
+        .with_client(SharedClient::new(attached.command_client()));
+    let mut sim = Simulator::new(app);
+    let user = format!("S13user{}", "x".repeat(40));
+    let value = format!("http://{user}:S13pass@h.test/a");
+    assert!(value.find('@').is_some_and(|at| at > 32), "{value}");
+    for command in ["list", "export"] {
+        for flag in ["--severity", "--min-severity", "--state"] {
+            sim.key(Key::char(':'));
+            sim.type_text(&format!("findings {command} {flag} {value}"));
+            sim.key(Key::new(KeyCode::Enter));
+            let mut text = String::new();
+            until("the refusal is shown", || {
+                sim.event(&Event::Dirty);
+                text = sim.screen(200, 30).text();
+                text.contains("is not a")
+            });
+            for marker in ["S13user", "S13pass", "xxxxxxxxxx"] {
+                assert!(
+                    !text.contains(marker),
+                    "{command} {flag}: {marker} in {text}"
+                );
+            }
+            sim.key(Key::new(KeyCode::Esc));
+        }
+    }
+    drop(attached);
+}

@@ -720,6 +720,129 @@ fn markdown_golden() {
 // ---------------------------------------------------------------------------
 // Redaction.
 
+/// bn-13yf round 13: a `token="..."` whose value holds an escaped quote, and
+/// a plain `password=`, in every text field of a finding (title,
+/// description, remediation, detail, point, group key, session, note,
+/// dismissal reason, an evidence note), and a JSON key spelled with an
+/// escape (`{"pass\u0077ord": ..}`, bn-13yf round 14) and keys wrapped as
+/// Markdown wraps them (`` `password`=v ``, `**Authorization**: Digest v`,
+/// round 15), and of its evidence flow (a request
+/// header, both bodies, the flow's error): every format of the redacted
+/// export, with and without bodies, holds neither, so a new field or a new
+/// format cannot skip redaction silently. Unredacted, both are there
+/// (TESTMARKER-13yf-export-every-field).
+#[test]
+fn a_quoted_token_with_an_escaped_quote_is_withheld_in_every_format() {
+    const SECRET: &str = "SECRET13yf";
+    // A plain one too: SARIF's rule list quoted the title unredacted before
+    // round 13.
+    const PLAIN: &str = "PLAINPW13yf";
+    // bn-13yf round 14: a JSON key spelled with an escape (`\u0077` for
+    // `w`, built here so no tool decodes it first), and plain.
+    const OPAQUE: &str = "OPAQUE13YF";
+    // bn-13yf round 15: keys wrapped as Markdown and prose wrap them, last
+    // (an authorization value runs to the end of its line).
+    const WRAPPED: &str = "WRAPPED13yf";
+    // bn-13yf round 16 (th-1b61vc): fields read by their header kind, each
+    // on its own line: every cookie of a `Cookie` field, every parameter of
+    // a lookalike `Authorization` (a Cyrillic `о`), a `Set-Cookie` value.
+    const FIELDS: [&str; 6] = [
+        "FLDCA13yf",
+        "FLDCB13yf",
+        "FLDRL13yf",
+        "FLDNC13yf",
+        "FLDRS13yf",
+        "FLDSC13yf",
+    ];
+    let key = format!("pass{}u0077ord", '\\');
+    let look = "Authorizati\u{43e}n";
+    let text = format!(
+        r#"saw token="pre\"{SECRET}" in it, password={PLAIN}, {{"{key}":"{OPAQUE}"}} {{"password":"{OPAQUE}"}} `password`={WRAPPED} and Cookie: first=FLDCA13yf; second=FLDCB13yf
+{look}: Digest realm=FLDRL13yf, nonce=FLDNC13yf, response=FLDRS13yf
+Set-Cookie: sid=FLDSC13yf; Path=/; HttpOnly
+**Authorization**: Digest {WRAPPED}"#
+    );
+    let mut evidence = flow(&Spec {
+        method: "POST",
+        target: b"/p",
+        request_headers: vec![
+            ("host", b"shop.example.test"),
+            ("content-type", b"text/plain"),
+            ("x-debug", text.as_bytes()),
+        ],
+        request_body: Some(text.as_bytes()),
+        status: 200,
+        response_headers: vec![("content-type", b"text/plain")],
+        response_body: Some(text.as_bytes()),
+    });
+    evidence.error = Some(text.clone());
+    let w = World::new();
+    w.fill(&[evidence], |conn| {
+        job(conn, 1);
+        let mut f = finding(
+            "xss.reflected",
+            Severity::High,
+            &text,
+            &format!("The page echoed {text}."),
+            endpoint(SHAPE_A, "shop.example.test", "GET", "/p"),
+            Some("query:q"),
+            &[(1, EvidenceRole::Evidence)],
+        );
+        f.remediation = format!("Stop echoing {text}.");
+        f.detail = json!({ "seen": text, "nested": [{ "said": text }] });
+        f.group_key = Some(text.clone());
+        // A session is at most 128 bytes.
+        f.session = Some(format!(
+            r#"token="pre\"{SECRET}" password={PLAIN} `password`={WRAPPED}"#
+        ));
+        if let Some(point) = &mut f.point {
+            point.point = json!({ "location": "query", "name": "q", "value": text });
+        }
+        for e in &mut f.evidence {
+            e.note = json!({ "shows": text });
+        }
+        let id = record(conn, &f, Some(1), 1);
+        findings::set_note(conn, id, Some(&text)).expect("note");
+        findings::dismiss(conn, id, &text, at(2)).expect("dismiss");
+    });
+    let mut held = Vec::new();
+    for format in ["json", "sarif", "markdown"] {
+        for bodies in [false, true] {
+            let mut args = vec!["--as", format];
+            if bodies {
+                args.push("--bodies");
+            }
+            let out = w.export(&args);
+            assert!(
+                out.contains("saw token="),
+                "{format}: the finding is there: {out}"
+            );
+            for marker in [SECRET, PLAIN, OPAQUE, WRAPPED].iter().chain(&FIELDS) {
+                let n = out.matches(marker).count();
+                if n > 0 {
+                    held.push(format!("{format} bodies={bodies}: {n} x {marker}"));
+                }
+            }
+        }
+    }
+    // Every format and marker is counted before the test fails.
+    assert!(
+        held.is_empty(),
+        "the redacted export holds:\n{}",
+        held.join("\n")
+    );
+    // Unredacted, the plant is there: the test proves something.
+    let out = w.export(&["--no-redact", "--bodies"]);
+    assert!(
+        out.contains(SECRET)
+            && out.contains(PLAIN)
+            && out.contains(OPAQUE)
+            && out.contains(WRAPPED)
+            && FIELDS.iter().all(|m| out.contains(m)),
+        "{out}"
+    );
+}
+
 #[test]
 fn a_default_export_holds_no_marker_credential_in_any_format() {
     let w = fixture();

@@ -81,6 +81,10 @@ pub enum SeedRead {
 pub fn pending(unavailable: Option<String>, overrides: Vec<CommandLine>) -> ModeGuess {
     // bn-3o32: a line recording changed is no command: its slot is null.
     let overrides_redacted = overrides.iter().any(CommandLine::is_redacted);
+    // bn-13yf round 10: one that holds text of no class is null where stored.
+    let overrides_held = overrides
+        .iter()
+        .any(|o| o.is_unstored() && !o.is_redacted());
     let overrides = overrides.into_iter().map(Some).collect();
     ModeGuess {
         decided: false,
@@ -92,6 +96,7 @@ pub fn pending(unavailable: Option<String>, overrides: Vec<CommandLine>) -> Mode
         browser_unavailable: unavailable,
         overrides,
         overrides_redacted,
+        overrides_held,
     }
 }
 
@@ -147,7 +152,7 @@ pub fn describe(guess: &ModeGuess) -> String {
         let overrides = guess
             .overrides
             .iter()
-            .map(|o| override_words(o.as_ref(), guess.overrides_redacted))
+            .map(|o| override_words(o.as_ref(), guess.overrides_redacted, guess.overrides_held))
             .collect::<Vec<_>>()
             .join(" or ");
         return format!(
@@ -163,11 +168,15 @@ pub fn describe(guess: &ModeGuess) -> String {
     let at = usize::from(other == "browser");
     let force = match guess.overrides.get(at) {
         Some(Some(o)) if o.as_str().contains(&suffix) => {
-            format!("; to force {other}: {}", override_words(Some(o), false))
+            format!(
+                "; to force {other}: {}",
+                override_words(Some(o), false, false)
+            )
         }
-        Some(None) if guess.overrides_redacted => {
-            format!("; to force {other}: {}", override_words(None, true))
-        }
+        Some(None) if guess.overrides_redacted || guess.overrides_held => format!(
+            "; to force {other}: {}",
+            override_words(None, guess.overrides_redacted, guess.overrides_held)
+        ),
         _ => String::new(),
     };
     format!(
@@ -178,12 +187,14 @@ pub fn describe(guess: &ModeGuess) -> String {
 
 /// One override in a sentence (bn-3o32): the line in backticks (a redacted
 /// one is only text here, with the note after the sentence), or a phrase for
-/// a slot that is null because it was redacted.
-fn override_words(line: Option<&CommandLine>, redacted: bool) -> String {
+/// a slot that is null because it was redacted or held what was typed.
+fn override_words(line: Option<&CommandLine>, redacted: bool, held: bool) -> String {
     line.map_or_else(
         || {
             if redacted {
                 "the command that forces it (its line holds a credential)".to_owned()
+            } else if held {
+                HELD_WORDS_FORCE.to_owned()
             } else {
                 "the command that forces it".to_owned()
             }
@@ -191,6 +202,11 @@ fn override_words(line: Option<&CommandLine>, redacted: bool) -> String {
         |line| format!("`{line}`"),
     )
 }
+
+/// The phrase for an override stored as null because it repeats what the
+/// caller typed (bn-13yf round 10).
+const HELD_WORDS_FORCE: &str =
+    "the same call with --mode set (its line repeats what you typed, which is not stored)";
 
 #[cfg(test)]
 mod tests {

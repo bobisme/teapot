@@ -1720,7 +1720,7 @@ pub fn run_macro(app: &mut App) -> Cmd<Msg> {
         app.show_result(
             Role::Warning,
             &format!(
-                "macro {} cannot be read ({}): fix its file first",
+                "macro {} cannot be read ({}); fix its file first",
                 row.name,
                 row.reason.as_deref().unwrap_or("broken")
             ),

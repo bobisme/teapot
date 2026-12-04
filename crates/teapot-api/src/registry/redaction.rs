@@ -14,7 +14,8 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
-use teapot_core::redact::Redactor;
+use teapot_core::redact::scan::{self, End};
+use teapot_core::redact::{HeaderKind, Redactor, ascii_projection, mask_field};
 
 use super::command::Redaction;
 
@@ -141,6 +142,297 @@ pub fn filter_for_record(filter: &str) -> String {
     Redactor::standard().text(&out)
 }
 
+/// The recorded form of free text that may quote a typed value: an error
+/// message, the advice an error carries, a job's end message (bn-13yf).
+///
+/// The text has no class of its own, so every rule that can apply does:
+/// every URL in it loses its user information and the values of its
+/// sensitive parameters ([`url_for_record`]); a `name=value` word under a
+/// sensitive name loses its value (`token=`, `query:session_id=`); the
+/// value after a credential header's name (`X-Api-Key: v`, `Authorization:
+/// Basic v`) is withheld; and secret formats (an AWS key, a JWT, `Bearer`
+/// credentials) are masked wherever they stand. The rest is kept, so the
+/// message still reads. Idempotent.
+///
+/// A value of a class this text cannot recognise (a header value under a
+/// neutral name, a body) must not reach it: the error that names such an
+/// argument says its name and withholds its value, as a printed command
+/// line does.
+#[must_use]
+pub fn message_for_record(text: &str) -> String {
+    // A macro's reference to a session secret (`{{secret:alice.password}}`)
+    // names the secret, it holds no value: no rule (the `secret: value`
+    // secret format, a `secret:` parameter) may take the name for one.
+    let cleaned = shield_secret_refs(&without_userinfo(text));
+    let redactor = Redactor::standard();
+    let mut out = String::with_capacity(cleaned.len());
+    // bn-13yf: credential header values are found in the whole text first,
+    // as field and value pairs (`Name: v`, `"Name" : "v"`, `'Name'='v'`),
+    // before the text is split into words: a pair may span white space.
+    let auth = auth_context(&cleaned);
+    let mut at = 0;
+    for pair in header_pairs(&redactor, &cleaned) {
+        // bn-13yf round 16: the name and separator are kept as written (a
+        // `Authorization=` word read as a query would withhold the scheme).
+        let key = pair.key.max(at).min(pair.value.start);
+        record_free(&redactor, &cleaned[at..key], auth, &mut out);
+        out.push_str(&cleaned[key..pair.value.start]);
+        write_header_value(pair.kind, &cleaned[pair.value.clone()], &mut out);
+        at = pair.value.end;
+    }
+    record_free(&redactor, &cleaned[at..], auth, &mut out);
+    redactor.text(&out).replace(SHIELDED_REF, "{{secret:")
+}
+
+/// `text` (no credential header value in it) written to `out`: every value
+/// under a secret name withheld ([`secret_params`]), the words around them
+/// recorded ([`record_words`]).
+fn record_free(redactor: &Redactor, text: &str, auth: bool, out: &mut String) {
+    let mut held = String::with_capacity(text.len());
+    let mut at = 0;
+    for value in secret_params(redactor, text, auth) {
+        held.push_str(&text[at..value.start]);
+        held.push_str(WITHHELD);
+        at = value.end;
+    }
+    held.push_str(&text[at..]);
+    record_words(redactor, &held, out);
+}
+
+/// The words of `text` (no credential header value in it) written to `out`
+/// as recorded: URLs and query-shaped words by their rules, the rest kept.
+fn record_words(redactor: &Redactor, text: &str, out: &mut String) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let gap = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        out.push_str(&rest[..gap]);
+        rest = &rest[gap..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        rest = &rest[end..];
+        if word.is_empty() {
+            continue;
+        }
+        let mut lead = word.len()
+            - word
+                .trim_start_matches(['`', '"', '\'', '(', '[', '{', '<'])
+                .len();
+        if lead > 0 && word[lead - 1..].starts_with(WITHHELD) {
+            lead -= 1;
+        }
+        let core_and_trail = &word[lead..];
+        let mut core =
+            core_and_trail.trim_end_matches(['`', '"', '\'', ')', ']', '}', '>', ',', ';', '.']);
+        // A mask already in place keeps its closing bracket (idempotent).
+        if core.ends_with(&WITHHELD[..WITHHELD.len() - 1])
+            && core_and_trail[core.len()..].starts_with(']')
+        {
+            core = &core_and_trail[..=core.len()];
+        }
+        let trail = &core_and_trail[core.len()..];
+        out.push_str(&word[..lead]);
+        // A network-path reference (`//user@host/`, bn-td0z) is a URL too,
+        // wherever the word stands (after a backtick, in a quote).
+        if core.contains("://") || core.starts_with("//") || core.contains('?') {
+            out.push_str(&url_for_record(core));
+        } else if core.contains('=') {
+            // `name=value&name2=value2` read as a query: each value under a
+            // sensitive name masked.
+            let as_query =
+                String::from_utf8_lossy(&redactor.url(format!("?{core}").as_bytes())).into_owned();
+            out.push_str(as_query.strip_prefix('?').unwrap_or(&as_query));
+        } else {
+            out.push_str(core);
+        }
+        out.push_str(trail);
+    }
+}
+
+/// One credential header field and value pair found in a text: the byte
+/// range of its value (inside its quotes when it has them).
+struct HeaderPair {
+    kind: HeaderKind,
+    /// Where its name starts: the name and separator are written as they
+    /// stand (`Authorization=` is no query word to mask).
+    key: usize,
+    value: std::ops::Range<usize>,
+}
+
+/// Every credential header field and value pair of `text`, in order (bn-13yf).
+///
+/// Policy only (bn-13yf round 14): the keys, separators and values are
+/// read by teapot-core's one tokenizer ([`scan`]); this keeps the keys
+/// that name a credential header (`Authorization`, `Cookie`, `X-Api-Key`,
+/// any case; a quoted key that hides its name is taken for one) and reads
+/// each value as a header field's ([`End::Field`]: to its closing quote, the
+/// quote the field stands in, or the end of the field's lines; a quote never
+/// closed runs to the end of the text, fail closed).
+fn header_pairs(redactor: &Redactor, text: &str) -> Vec<HeaderPair> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    for key in scan::keys(bytes) {
+        // bn-13yf round 14: a non-ASCII name is judged by the name it
+        // imitates (`ascii_projection`, the one rule of teapot-core).
+        let name = key.name.as_deref().map(|n| {
+            if n.is_ascii() {
+                n.to_owned()
+            } else {
+                ascii_projection(n)
+            }
+        });
+        // bn-13yf round 16: teapot-core's one header-kind decision. A field
+        // (`Authorization`, `Cookie`, `Set-Cookie`, their lookalikes and
+        // suffix forms), or another sensitive name written as a header line
+        // (`X-Api-Key: v`); a quoted key that hides its name is withheld
+        // whole (fail closed).
+        let kind = match name.as_deref() {
+            None => HeaderKind::Word,
+            Some(name) => match redactor.header_kind(name.as_bytes()) {
+                kind if kind.is_field() => kind,
+                HeaderKind::Word if reads_as_header_line(name) => HeaderKind::Word,
+                _ => continue,
+            },
+        };
+        if let Some(value) = scan::value(bytes, &key, End::Field) {
+            found.push(HeaderPair {
+                kind,
+                key: key.start,
+                value: value.range,
+            });
+        }
+    }
+    // In order, none inside another.
+    found.sort_by_key(|p| p.value.start);
+    let mut out: Vec<HeaderPair> = Vec::with_capacity(found.len());
+    for pair in found {
+        if out
+            .last()
+            .is_none_or(|last| pair.value.start >= last.value.end)
+        {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+/// The names whose value is a credential only where an authentication
+/// value is quoted (a Digest challenge or answer): `realm=`, `nonce=`.
+const AUTH_PARAMS: &[&str] = &["realm", "nonce", "cnonce", "response", "opaque", "username"];
+
+/// Whether `text` quotes an authentication value: a `Digest` scheme word,
+/// or a `nonce` parameter.
+fn auth_context(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .any(|w| w == "digest")
+        || lower.contains("nonce=")
+        || lower.contains("nonce\":")
+}
+
+/// The values of `text` under a secret name (bn-13yf, independent of any
+/// header): `name=value` or `name: value`, the name bare or quoted, the
+/// value bare (to white space, `,`, `;`, `&` or a bracket) or quoted (to its
+/// unescaped closing quote, or the end of the text). A secret name is one
+/// the redactor's sensitive-name rules match (`token`, `password`,
+/// `signature`, `credential`, `client_secret`, `api_key`, ...), or an
+/// [`AUTH_PARAMS`] name where `auth` (the text quotes an authentication
+/// value). Values already withheld are left.
+fn secret_params(redactor: &Redactor, text: &str, auth: bool) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let auth_param = |name: &str| auth && AUTH_PARAMS.iter().any(|p| name.eq_ignore_ascii_case(p));
+    let mut found = Vec::new();
+    for key in scan::keys(bytes) {
+        // A key that hides its name is secret (fail closed).
+        if !key.is_sensitive(|name| redactor.is_sensitive_name(name.as_bytes()) || auth_param(name))
+        {
+            continue;
+        }
+        // bn-13yf: one predicate for every form (`k=v`, `k: v`, `"k": v`):
+        // a bare `name: value` that reads as prose (`the session: alice`)
+        // is withheld too, fail closed. A value already withheld (a bare
+        // `[REDACTED]` is cut at its `]`) is left.
+        if let Some(value) = scan::value(bytes, &key, End::Word)
+            && !text[value.range.start..].starts_with(&WITHHELD[..WITHHELD.len() - 1])
+        {
+            found.push(value.range);
+        }
+    }
+    found.sort_by_key(|v| v.start);
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(found.len());
+    for value in found {
+        if out.last().is_none_or(|last| value.start >= last.end) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// The value of a credential header written to `out` by its kind.
+fn write_header_value(kind: HeaderKind, value: &str, out: &mut String) {
+    // bn-13yf round 16: teapot-core's one field masker.
+    out.push_str(&String::from_utf8_lossy(&mask_field(
+        kind,
+        value.as_bytes(),
+        WITHHELD.as_bytes(),
+    )));
+}
+
+/// What `{{secret:` becomes while the secret formats run: the rule reads
+/// `secret` followed by `:` or `=`, and a private-use character between
+/// them is neither.
+const SHIELDED_REF: &str = "{{secret\u{e000}:";
+
+/// `text` with each `{{secret:NAME}}` (a name of letters, digits, `_`, `.`
+/// and `-`) shielded from the secret formats.
+fn shield_secret_refs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("{{secret:") {
+        let after = &rest[at + "{{secret:".len()..];
+        let name_len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+            .unwrap_or(after.len());
+        out.push_str(&rest[..at]);
+        if name_len > 0 && after[name_len..].starts_with("}}") {
+            out.push_str(SHIELDED_REF);
+        } else {
+            out.push_str("{{secret:");
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether a sensitive name of [`HeaderKind::Word`] is written as a header
+/// line (`X-Api-Key: v`, `X-Session-Token: v`): dashed, letters, digits,
+/// `-` and `_` only. A bare word (`session:`) is prose, not a header: its
+/// value is one word ([`secret_params`]).
+fn reads_as_header_line(name: &str) -> bool {
+    !name.is_empty()
+        && name.contains('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `text` recorded for a message, then cut to `max` characters.
+///
+/// bn-13yf: recording ([`message_for_record`]) comes first, then the cut
+/// (with `...`). A cut can split a URL's user information from its `@` or
+/// an AWS key from its pattern, and the rules would no longer see them.
+#[must_use]
+pub fn clipped_for_record(text: &str, max: usize) -> String {
+    let recorded = message_for_record(text);
+    match recorded.char_indices().nth(max) {
+        Some((end, _)) => format!("{}...", &recorded[..end]),
+        None => recorded,
+    }
+}
+
 /// The recorded form of the words of one filter (a filter is one
 /// text however many command-line words carry it: `bearer TOKEN` is two).
 ///
@@ -159,6 +451,84 @@ pub fn filter_words_for_record(words: &[String]) -> (Vec<String>, bool) {
         (parts, true)
     } else {
         (vec![recorded], true)
+    }
+}
+
+/// The record of an argument that declares no class (a name, a mode).
+///
+/// bn-13yf: kept, except that text is recorded as free text
+/// ([`message_for_record`]), so a credential typed where a name goes (a
+/// session or macro name that is a URL with user information) is never
+/// recorded as typed. Objects, numbers and booleans as they are.
+///
+/// A list is one text (bn-13yf): a credential can span its elements
+/// (`Bearer` and the token, a Digest answer word by word), so its text
+/// elements joined with a space are recorded as one; when that changes
+/// anything, every text element is withheld (the count kept). Otherwise
+/// element by element.
+#[must_use]
+pub fn unclassed(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(message_for_record(text)),
+        Value::Array(items) => {
+            if let Some(joined) = joined_text(value)
+                && message_for_record(&joined) != joined
+            {
+                return withheld_text(value);
+            }
+            Value::Array(items.iter().map(unclassed).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// An argument value of no class as the record keeps it (bn-13yf round 10).
+///
+/// Each text is its size alone ([`withheld_size`]), each element of a list
+/// and each value of an object one by one; numbers, booleans and null are
+/// as they are.
+#[must_use]
+pub fn unclassed_size(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(withheld_size(text)),
+        Value::Array(items) => Value::Array(items.iter().map(unclassed_size).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), unclassed_size(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// A text the record keeps as its size alone: `[REDACTED N bytes]`.
+#[must_use]
+pub fn withheld_size(text: &str) -> String {
+    format!("[REDACTED {} bytes]", text.len())
+}
+
+/// The text of an argument value: a text, or the text elements of a list
+/// joined with a space; `None` when it holds no text.
+#[must_use]
+pub fn joined_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(items) => {
+            let texts: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            (!texts.is_empty()).then(|| texts.join(" "))
+        }
+        _ => None,
+    }
+}
+
+/// `value` with every text in it withheld ([`WITHHELD`]): a text, or each
+/// text element of a list (the count kept).
+#[must_use]
+pub fn withheld_text(value: &Value) -> Value {
+    match value {
+        Value::String(_) => Value::String(WITHHELD.to_owned()),
+        Value::Array(items) => Value::Array(items.iter().map(withheld_text).collect()),
+        other => other.clone(),
     }
 }
 
@@ -707,6 +1077,659 @@ mod tests {
         assert_eq!(got, "url:http://a.test/\u{2003}url:http://b.test/");
         // A value that does not lex is withheld, not recorded as it stands.
         assert_eq!(filter_for_record("url:\"http://a.test/?token=X"), WITHHELD);
+    }
+
+    /// bn-13yf: free text quoting a typed value keeps its words and loses
+    /// the credentials: user information (a username alone too), values
+    /// under sensitive names inside and outside a URL, a credential
+    /// header's value, and secret formats under any name.
+    #[test]
+    fn a_message_loses_every_credential_it_quotes_and_keeps_its_words() {
+        let akia = "AKIAM13YFMARKQ7Z3X9W";
+        for (text, gone) in [
+            (
+                "`http://bob:M1pw@h.test/a?token=M2tok&q=1` is not a URL teapot can send to: user information (user@host) is not sent".to_owned(),
+                vec!["M1pw", "bob", "M2tok"],
+            ),
+            ("no session named http://M3user@h.test/".to_owned(), vec!["M3user"]),
+            (format!("unexpected word `ref={akia}`"), vec![akia]),
+            ("--set query:session_id=M4sid: unknown".to_owned(), vec!["M4sid"]),
+            ("bad value token=M5tok, see help".to_owned(), vec!["M5tok"]),
+            ("--header 'X-Api-Key: M6key' is refused".to_owned(), vec!["M6key"]),
+            ("--header Authorization: Basic M7b".to_owned(), vec!["M7b"]),
+            ("see \"http://u:M8pw@h.test/x\"".to_owned(), vec!["M8pw"]),
+            ("path /a?api_key=M9k&x=1 is wrong".to_owned(), vec!["M9k"]),
+            ("{{secret:M10val with no end".to_owned(), vec!["M10val"]),
+            ("`//bob:M11pw@h.test/x?token=M12t` is bad".to_owned(), vec!["M11pw", "bob", "M12t"]),
+            ("redirected to //M13user@h.test/ now".to_owned(), vec!["M13user"]),
+            ("(see '//M14user@h.test/')".to_owned(), vec!["M14user"]),
+        ] {
+            let got = message_for_record(&text);
+            for marker in gone {
+                assert!(!got.contains(marker), "{text:?} -> {got:?}");
+            }
+            assert_eq!(message_for_record(&got), got, "idempotent: {got:?}");
+        }
+        // The words that carry no credential stay as they were.
+        for kept in [
+            "there is no session named alice; nothing was sent",
+            "macro `login` has steps 1 to 3",
+            "flow 412 is not a WebSocket flow",
+            "`http://h.test/a?q=1` is not in scope",
+            "step 2 uses {{secret:alice.password}}, and h is not an origin",
+            "--set json:items[0].qty=2: no such key",
+            "Usage: teapot flows list [OPTIONS] [FILTER]...\n\nFor more information, try '--help'.",
+        ] {
+            assert_eq!(message_for_record(kept), kept);
+        }
+        // bn-13yf round 8: one predicate for every form: `session` is a
+        // sensitive name, so prose that reads as `session: value` is
+        // withheld too (fail closed beats pretty).
+        assert_eq!(
+            message_for_record("the session: alice"),
+            "the session: [REDACTED]"
+        );
+        assert_eq!(
+            message_for_record("http://bob:pw@h.test/?token=T&q=1 failed"),
+            "http://h.test/?token=[REDACTED]&q=1 failed"
+        );
+    }
+
+    /// bn-13yf: a credential header is found at the first colon of a word,
+    /// with no white space after it, in any case, quoted as JSON or not;
+    /// a cookie keeps its name and a `Set-Cookie` its attributes
+    /// (TESTMARKER-13yf-header-no-space).
+    #[test]
+    fn a_credential_header_with_no_space_loses_its_value() {
+        for (text, gone) in [
+            ("flows show 1 Cookie:sid=N1ck", vec!["N1ck"]),
+            ("Set-Cookie:sid=N2sc;Path=/", vec!["N2sc"]),
+            ("Authorization:N3au is refused", vec!["N3au"]),
+            ("authorization:Basic N4b", vec!["N4b"]),
+            ("PROXY-AUTHORIZATION:Bearer N5p", vec!["N5p"]),
+            ("X-Api-Key:N6k", vec!["N6k"]),
+            ("x-session-token:N7t,", vec!["N7t"]),
+            ("COOKIE:a=N8a; b=N9b", vec!["N8a", "N9b"]),
+            ("cookie: a=N10a; b=N11b", vec!["N10a", "N11b"]),
+            (r#"{"Cookie":"sid=N12j"}"#, vec!["N12j"]),
+            (
+                r#"{"Cookie": "sid=N13j; other=N14o"}"#,
+                vec!["N13j", "N14o"],
+            ),
+            (r#"{"Authorization":"N15j"}"#, vec!["N15j"]),
+            ("`Cookie:N16bare`", vec!["N16bare"]),
+        ] {
+            let got = message_for_record(text);
+            for marker in gone {
+                assert!(!got.contains(marker), "{text:?} -> {got:?}");
+            }
+            assert_eq!(message_for_record(&got), got, "idempotent: {got:?}");
+        }
+        assert_eq!(
+            message_for_record("Set-Cookie:sid=N17;Path=/;HttpOnly; Max-Age=60"),
+            "Set-Cookie:sid=[REDACTED];Path=/;HttpOnly; Max-Age=60"
+        );
+        assert_eq!(
+            message_for_record("flows show 1 Cookie:sid=N18; lang=en then more"),
+            "flows show 1 Cookie:sid=[REDACTED]; lang=[REDACTED]"
+        );
+        assert_eq!(
+            message_for_record("Authorization:Basic N19 failed"),
+            "Authorization:Basic [REDACTED]"
+        );
+        // A word with a colon that names no credential header is kept.
+        for kept in [
+            "host:h.test is out of scope",
+            "step 3: no match",
+            "url:http://h.test/a",
+        ] {
+            assert_eq!(message_for_record(kept), kept);
+        }
+    }
+
+    /// bn-13yf: an `Authorization` value keeps its scheme and loses every
+    /// word and parameter after it, to the end of the line, of the quote it
+    /// stands in, or of the text (TESTMARKER-13yf-auth-params).
+    #[test]
+    fn an_authorization_value_loses_every_parameter_after_its_scheme() {
+        let digest = r#"Digest username="A1u", realm="A2r", nonce="A3n", uri="/a", response="A4p", qop=auth, nc=00000001, cnonce="A5c""#;
+        let markers = ["A1u", "A2r", "A3n", "A4p", "A5c", "00000001"];
+        let aws = "AWS4-HMAC-SHA256 Credential=A6k/20261203/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=A7s";
+        for (text, gone, rest) in [
+            (format!("Authorization: {digest}"), &markers[..], ""),
+            (format!("Authorization:{digest}"), &markers[..], ""),
+            // bn-13yf round 10: a line that is no new field continues the
+            // value (fail closed); a new field ends it.
+            (
+                format!("bad header Authorization: {digest}\nnext line"),
+                &["A1u", "A5c", "next line"][..],
+                "",
+            ),
+            (
+                format!("bad header Authorization: {digest}\nAccept: x"),
+                &markers[..],
+                "\nAccept: x",
+            ),
+            (
+                format!("--header 'Proxy-Authorization: {digest}' is refused"),
+                &markers[..],
+                "' is refused",
+            ),
+            (
+                format!(
+                    "{{\"Authorization\":\"{}\",\"x\":1}}",
+                    digest.replace('"', "\\\"")
+                ),
+                &markers[..],
+                "\",\"x\":1}",
+            ),
+            (
+                format!("Authorization: {aws}"),
+                &["A6k", "A7s", "x-amz-date"][..],
+                "",
+            ),
+            (
+                "authorization: Negotiate A8t A9t A10t".to_owned(),
+                &["A8t", "A9t", "A10t"][..],
+                "",
+            ),
+            (
+                "Authorization: A11t, A12t".to_owned(),
+                &["A11t", "A12t"][..],
+                "",
+            ),
+        ] {
+            let got = message_for_record(&text);
+            for marker in gone {
+                assert!(!got.contains(marker), "{text:?} -> {got:?}");
+            }
+            assert!(got.ends_with(rest), "{text:?} -> {got:?}");
+            assert_eq!(message_for_record(&got), got, "idempotent: {got:?}");
+        }
+        assert_eq!(
+            message_for_record(&format!("Authorization: {digest}")),
+            "Authorization: Digest [REDACTED]"
+        );
+        assert_eq!(
+            message_for_record(&format!("Authorization:{aws}")),
+            "Authorization:AWS4-HMAC-SHA256 [REDACTED]"
+        );
+        let got = unclassed(&serde_json::json!(format!("Authorization: {digest}")));
+        let text = got.to_string();
+        for marker in markers {
+            assert!(!text.contains(marker), "{text}");
+        }
+    }
+
+    /// bn-13yf: a credential header and its value are one field and value
+    /// pair however they are written: compact or pretty JSON, a space before
+    /// the colon, single quotes, `=` after a quoted name, an escaped quote in
+    /// the value; a quote that never closes withholds to the end of the text
+    /// (TESTMARKER-13yf-header-pair).
+    #[test]
+    fn a_credential_header_pair_is_found_in_any_shape() {
+        let digest = r#"Digest username=\"P1u\", realm=\"P2r\", nonce=\"P3n\", uri=\"/a\", response=\"P4p\""#;
+        let digest_plain = "Digest username=P1u, realm=P2r, nonce=P3n, response=P4p";
+        let sigv4 = "AWS4-HMAC-SHA256 Credential=P5k/20261203/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=P6s";
+        let markers = ["P1u", "P2r", "P3n", "P4p", "P5k", "P6s", "x-amz-date"];
+        let cases = [
+            format!(r#"{{"Authorization":"{digest}","x":1}}"#),
+            format!(r#"{{"Authorization" : "{digest_plain}"}}"#),
+            format!(r#"{{"Authorization": "{digest_plain}"}}"#),
+            format!("{{\n  \"Authorization\": \"{digest}\",\n  \"x\": 1\n}}"),
+            format!("{{\n  \"Proxy-Authorization\" :\t\"{sigv4}\"\n}}"),
+            format!("Authorization : {digest_plain}"),
+            format!("Authorization :{sigv4}"),
+            format!("'Authorization': '{digest_plain}' then"),
+            format!("'authorization'='{sigv4}'"),
+            format!("unexpected word `Authorization : {digest_plain}` here"),
+            r#"{"Authorization": "Digest realm=\"P2r\\\" nonce=P3n\", response=\"P4p\"", "y": "kept"}"#
+                .to_owned(),
+            format!(r#"{{"Authorization": "{digest_plain}"#),
+            format!("`Authorization: {sigv4}"),
+            r#""X-Api-Key" : "P1u P2r""#.to_owned(),
+            // JSON shown inside a quoted, escaped string (a Debug name), whole
+            // and cut inside its value.
+            format!(r#"session name "{{\"Authorization\" : \"{digest_plain}\"}}" is not valid"#),
+            format!(r#"session name "{{\"Authorization\":\"{digest_plain}" is not valid"#),
+            format!(r#"name "\"Proxy-Authorization: {sigv4}\" x" is bad"#),
+            // An escaped quote inside the value, shown inside a quoted string.
+            format!(
+                "{:?}",
+                r#"{"Authorization": "Digest realm=\"P2r\" nonce=P3n, response=\"P4p\"", "y": 1}"#
+            ),
+            r#"{"Cookie" : "a=P1u; b=P2r", "Set-Cookie": "s=P3n; Path=/"}"#.to_owned(),
+        ];
+        for text in &cases {
+            let got = message_for_record(text);
+            for marker in markers {
+                assert!(!got.contains(marker), "{text:?} -> {got:?}");
+            }
+            assert_eq!(message_for_record(&got), got, "idempotent: {got:?}");
+        }
+        assert_eq!(
+            message_for_record(&format!(
+                r#"{{"Authorization" : "{digest_plain}", "x": 1}}"#
+            )),
+            r#"{"Authorization" : "Digest [REDACTED]", "x": 1}"#
+        );
+        assert_eq!(
+            message_for_record(&format!(
+                "{{\n  \"Authorization\": \"{sigv4}\",\n  \"x\": 1\n}}"
+            )),
+            "{\n  \"Authorization\": \"AWS4-HMAC-SHA256 [REDACTED]\",\n  \"x\": 1\n}"
+        );
+        assert_eq!(
+            message_for_record(&format!(
+                r#"session name "{{\"Authorization\" : \"{digest_plain}\"}}" is not valid"#
+            )),
+            r#"session name "{\"Authorization\" : \"Digest [REDACTED]\"}" is not valid"#
+        );
+        // A quote that never closes: withheld to the end of the text.
+        assert_eq!(
+            message_for_record(&format!("{{\"Authorization\": \"{digest_plain}\nmore P1u")),
+            "{\"Authorization\": \"Digest [REDACTED]"
+        );
+    }
+
+    /// bn-13yf: every layer that compares a name with a list reads a quoted
+    /// key decoded, never as written, and takes a key that does not decode
+    /// cleanly for a secret one. A new layer goes in `layers` and meets the
+    /// same corpus (TESTMARKER-13yf-every-layer).
+    #[test]
+    fn every_layer_reads_a_quoted_key_decoded() {
+        type Layer<'a> = &'a dyn Fn(&str) -> Vec<std::ops::Range<usize>>;
+        let r = Redactor::standard();
+        let headers = |t: &str| -> Vec<std::ops::Range<usize>> {
+            header_pairs(&r, t).into_iter().map(|p| p.value).collect()
+        };
+        let params = |t: &str| secret_params(&r, t, false);
+        let layers: [(&str, Layer<'_>); 2] =
+            [("header_pairs", &headers), ("secret_params", &params)];
+        let caught = |layer: Layer<'_>, text: &str| {
+            layer(text).iter().any(|v| text[v.clone()].contains("V1"))
+        };
+        // Each key spelled with its escapes: a `\u` for its first letter
+        // (lower hex) and for a later one (upper hex), in double quotes,
+        // single quotes, and JSON shown inside a quoted string.
+        let spellings = |key: &str| -> Vec<String> {
+            let mut chars: Vec<char> = key.chars().collect();
+            let first = format!("\\u{:04x}{}", chars[0] as u32, &key[1..]);
+            let last = chars.pop().expect("a letter");
+            let later = format!("{}\\u{:04X}", chars.iter().collect::<String>(), last as u32);
+            let mut out = Vec::new();
+            for name in [key.to_owned(), first, later] {
+                out.push(format!(r#"{{"{name}": "V1", "x": 1}}"#));
+                out.push(format!(r#"{{"{name}" :"V1"}}"#));
+                out.push(format!("'{name}': 'V1'"));
+                out.push(format!("{:?}", format!(r#"{{"{name}": "V1"}}"#)));
+                // bn-13yf round 8: any JSON white space, across lines,
+                // between the key, the separator and the value.
+                out.push(format!("{{\"{name}\"\n:\n\"V1\"}}"));
+                out.push(format!("{{\"{name}\"\r\n:\r\n\"V1\"}}"));
+                out.push(format!("{{\"{name}\"\t:\t\"V1\"}}"));
+                out.push(format!("{{\n  \"{name}\":\n    \"V1\"\n}}"));
+                out.push(format!("'{name}'\n=\n'V1'"));
+                out.push(format!("{:?}", format!("{{\"{name}\"\n:\n\"V1\"}}")));
+            }
+            out
+        };
+        let corpus = [
+            "password",
+            "token",
+            "secret",
+            "api_key",
+            "Authorization",
+            "Cookie",
+        ];
+        let mut caught_keys = Vec::new();
+        for (layer_name, layer) in layers {
+            for key in corpus {
+                if !caught(layer, &format!(r#"{{"{key}": "V1"}}"#)) {
+                    continue;
+                }
+                caught_keys.push((layer_name, key));
+                for text in spellings(key) {
+                    assert!(caught(layer, &text), "{layer_name} misses {text}");
+                }
+            }
+            lookalikes_are_read_as_their_name(layer_name, &|t| caught(layer, t));
+            // A key that does not decode cleanly is secret in every layer.
+            for name in [
+                r"pass\qword",
+                r"to\ud800ken",
+                r"na\u200bme",
+                r"na\u00ADme",
+                r"na\u0001me",
+                r"x\u00",
+            ] {
+                let text = format!(r#"{{"{name}": "V1"}}"#);
+                assert!(caught(layer, &text), "{layer_name} misses {text}");
+            }
+            // A key over the cap is secret in every layer, sensitive word or
+            // none, across lines too: never skipped.
+            for name in [format!("password{}", "x".repeat(300)), "plain".repeat(60)] {
+                for text in [
+                    format!(r#"{{"{name}": "V1"}}"#),
+                    format!("{{\"{name}\"\n:\n\"V1\"}}"),
+                    format!("{:?}", format!(r#"{{"{name}": "V1"}}"#)),
+                ] {
+                    assert!(caught(layer, &text), "{layer_name} misses {text}");
+                }
+            }
+        }
+        // Each layer reads the keys it is for: the headers, and every name.
+        for key in ["Authorization", "Cookie"] {
+            assert!(
+                caught_keys.contains(&("header_pairs", key)),
+                "{caught_keys:?}"
+            );
+        }
+        for key in corpus {
+            assert!(
+                caught_keys.contains(&("secret_params", key)),
+                "{caught_keys:?}"
+            );
+        }
+        // And through the recorder: no spelling leaves its value.
+        for key in corpus {
+            for text in spellings(key) {
+                let got = message_for_record(&text.replace("V1", "OPAQUE-V1"));
+                assert!(!got.contains("OPAQUE-V1"), "{text} -> {got}");
+            }
+        }
+    }
+
+    /// bn-13yf round 14, for [`every_layer_reads_a_quoted_key_decoded`]:
+    /// a lookalike of a name the layer reads is read as that name; a
+    /// different non-ASCII name is not.
+    fn lookalikes_are_read_as_their_name(layer_name: &str, caught: &dyn Fn(&str) -> bool) {
+        // bn-13yf round 14: a key that decodes to a lookalike of a
+        // secret name (Cyrillic letters, an emoji inside) is judged by
+        // the name it imitates: secret in every layer.
+        for (plain, name) in [
+            ("password", r"pa\u0455sword"),
+            ("token", r"t\u043eken"),
+            ("token", r"tok\ud83d\ude00en"),
+            ("Authorization", r"Authorizati\u043en"),
+            ("Cookie", r"C\u043eokie"),
+        ] {
+            if !caught(&format!(r#"{{"{plain}": "V1"}}"#)) {
+                continue;
+            }
+            let text = format!(r#"{{"{name}": "V1"}}"#);
+            assert!(caught(&text), "{layer_name} misses {text}");
+        }
+        // A different non-ASCII name is another name: its value is
+        // kept (the lookalike rule widens no further).
+        for name in [r"\u0438\u043c\u044f", "na\u{e9}me", "caf\u{e9}"] {
+            let text = format!(r#"{{"{name}": "V1"}}"#);
+            assert!(!caught(&text), "{layer_name} widens to {text}");
+        }
+    }
+
+    /// bn-13yf: a quoted field name is read with its JSON escapes decoded
+    /// (`\u` at any position, either case of hex); a name whose escapes do
+    /// not decode cleanly, or decode to a control or non-ASCII character,
+    /// is taken for a credential header (TESTMARKER-13yf-escaped-name).
+    #[test]
+    fn an_escaped_header_name_is_decoded_or_fails_closed() {
+        let value = "Digest realm=E1r, nonce=E2n, response=E3p";
+        let markers = ["E1r", "E2n", "E3p"];
+        for name in [
+            r"Authorization",
+            r"authorization",
+            r"Authorization",
+            r"Authorization",
+            r"Authorization",
+            r"AUTHORIZATION",
+            r"Proxy-Authorization",
+            r"Cookie",
+            r"X-Api-Key",
+            // Lookalikes (bn-13yf round 14: judged by the name they
+            // imitate): a Cyrillic `o`, fullwidth letters, an emoji inside.
+            r"Authorizati\u043en",
+            r"\uFF21uthorization",
+            r"Auth\ud83d\ude00orization",
+            // An invisible character: a name that hides a character is not
+            // read.
+            r"Auth\u200borization",
+            r"Authorization\ufeff",
+            // An unpaired surrogate, an escape JSON has not got, a cut one.
+            r"Auth\ud83dorization",
+            r"Auth\x6frization",
+            r"Auth\u06",
+            // A control character.
+            r"Authoriz\u0000ation",
+        ] {
+            for text in [
+                format!(r#"{{"{name}" : "{value}", "x": 1}}"#),
+                format!(r#"{{"{name}":"{value}"}}"#),
+                format!("'{name}': '{value}'"),
+                format!("{:?}", format!(r#"{{"{name}": "{value}"}}"#)),
+            ] {
+                let got = message_for_record(&text);
+                for marker in markers {
+                    assert!(!got.contains(marker), "{text:?} -> {got:?}");
+                }
+                assert_eq!(message_for_record(&got), got, "idempotent: {got:?}");
+            }
+        }
+        // Decoded to Authorization: the scheme is kept.
+        assert_eq!(
+            message_for_record(&format!(r#"{{"Authorization" : "{value}"}}"#)),
+            r#"{"Authorization" : "Digest [REDACTED]"}"#
+        );
+        // bn-13yf round 14: a different non-ASCII name (its projection
+        // names no credential header) keeps its value.
+        for name in [r"\u0438\u043c\u044f", r"caf\u00e9", r"\u540d\u524d"] {
+            let text = format!(r#"{{"{name}": "keep-me"}}"#);
+            assert_eq!(message_for_record(&text), text);
+        }
+        // A quoted name with an escape that decodes to a neutral name is kept.
+        assert_eq!(
+            message_for_record(r#"{"name": "alice"}"#),
+            r#"{"name": "alice"}"#
+        );
+    }
+
+    /// bn-13yf: a value under a secret name is withheld wherever it stands,
+    /// with no header around it: Digest parameters where an authentication
+    /// value is quoted, `SigV4` `Credential` and `Signature`, `OAuth`
+    /// signatures and tokens, secrets and passwords, as `key=value` or
+    /// `key: value`, quoted or not (TESTMARKER-13yf-secret-params).
+    #[test]
+    fn a_secret_parameter_is_withheld_with_no_header_around_it() {
+        for (text, gone) in [
+            (
+                r#"bad value Digest username="S1u", realm="S2 r", nonce="S3n", uri="/a", response="S4p", opaque="S5o", qop=auth, nc=00000001, cnonce="S6c""#,
+                &["S1u", "S2 r", "S3n", "S4p", "S5o", "S6c"][..],
+            ),
+            (
+                "realm=S2r, nonce=S3n, response=S4p",
+                &["S2r", "S3n", "S4p"][..],
+            ),
+            (
+                "AWS4-HMAC-SHA256 Credential=S7k/20261203/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=S8s",
+                &["S7k", "S8s"][..],
+            ),
+            ("oauth_signature=S9s&oauth_token=S10t", &["S9s", "S10t"][..]),
+            (
+                r#"{"client_secret": "S11c", "refresh_token":"S12r"}"#,
+                &["S11c", "S12r"][..],
+            ),
+            ("password: S13p and id_token: S14i", &["S13p", "S14i"][..]),
+            (
+                "'access_token'='S15a' SIG=S16s apikey=S17k",
+                &["S15a", "S16s", "S17k"][..],
+            ),
+            // Shown inside a quoted string, and cut inside a value.
+            (
+                r#"name "Digest username=\"S18u\", realm=\"S19r\"" is bad"#,
+                &["S18u", "S19r"][..],
+            ),
+            (r#"name "Digest username=\"S20u..." is bad"#, &["S20u"][..]),
+        ] {
+            let got = message_for_record(text);
+            for marker in gone {
+                assert!(!got.contains(marker), "{text:?} -> {got:?}");
+            }
+            assert_eq!(message_for_record(&got), got, "idempotent: {got:?}");
+        }
+        assert_eq!(
+            message_for_record("Digest realm=\"S2r\", nonce=S3n, qop=auth"),
+            "Digest realm=\"[REDACTED]\", nonce=[REDACTED], qop=auth"
+        );
+        // Outside an authentication value, these names are prose.
+        for kept in [
+            "the response: 200",
+            "no realm named main",
+            "username alice is not known",
+        ] {
+            assert_eq!(message_for_record(kept), kept);
+        }
+    }
+
+    /// bn-13yf: an argument with no class is recorded as a message, so a
+    /// credential header typed with no space never reaches the audit log
+    /// (TESTMARKER-13yf-unclassed-header).
+    #[test]
+    fn an_unclassed_argument_loses_a_no_space_credential_header() {
+        let got = unclassed(&serde_json::json!([
+            "Cookie:sid=U1ck",
+            "Set-Cookie:sid=U2sc;Path=/",
+            "Authorization:U3au",
+            "X-Api-Key:U4k",
+        ]));
+        let text = got.to_string();
+        for marker in ["U1ck", "U2sc", "U3au", "U4k"] {
+            assert!(!text.contains(marker), "{text}");
+        }
+        // A list is one text: a change withholds every element, the count
+        // kept.
+        assert_eq!(
+            got,
+            json!([WITHHELD, WITHHELD, WITHHELD, WITHHELD]),
+            "{text}"
+        );
+        // A list with nothing to record is kept element by element.
+        let kept = json!(["alpha", "beta", 3]);
+        assert_eq!(unclassed(&kept), kept);
+    }
+
+    /// bn-13yf: a credential split across the elements of a list with no
+    /// class (`Bearer` and its token, a Digest answer word by word) is
+    /// withheld whole (TESTMARKER-13yf-unclassed-list).
+    /// TESTMARKER-13yf-one-predicate: every name of the Redactor's own
+    /// exact-name list, read from the list (so the sets cannot drift), is
+    /// withheld as `k=v`, `k: v` and `"k": "v"`, spelled with `_` or `-`.
+    #[test]
+    fn every_sensitive_name_is_withheld_in_every_form() {
+        for name in teapot_core::redact::sensitive_exact_names() {
+            for spelled in [name.to_string(), name.replace('_', "-")] {
+                for text in [
+                    format!("{spelled}=W13val"),
+                    format!("{spelled}: W13val"),
+                    format!("bad line {spelled}: W13val here"),
+                    format!("{{\"{spelled}\": \"W13val\"}}"),
+                ] {
+                    let got = message_for_record(&text);
+                    assert!(!got.contains("W13val"), "{text} -> {got}");
+                }
+            }
+        }
+    }
+
+    /// bn-13yf round 9: a quoted key with JSON white space across lines
+    /// around its separator, a value on the next line, and a key over the
+    /// cap (sensitive word or none): every value withheld by the recorder
+    /// (TESTMARKER-13yf-wide-key).
+    #[test]
+    fn a_quoted_key_across_lines_or_over_the_cap_loses_its_value() {
+        let long_secret = format!("password{}", "x".repeat(300));
+        let long_plain = "plain".repeat(60);
+        for text in [
+            "{\"password\"\n:\n\"W9a\"}".to_owned(),
+            "{\"token\"\r\n:\r\n\"W9a\"}".to_owned(),
+            "{\"password\"\t:\t\"W9a\"}".to_owned(),
+            "{\n  \"token\":\n    \"W9a\"\n}".to_owned(),
+            "{\"password\":\nW9a}".to_owned(),
+            format!("{{\"{long_secret}\": \"W9a\"}}"),
+            format!("{{\"{long_plain}\": \"W9a\"}}"),
+            format!("{{\"{long_plain}\"\n:\n\"W9a\"}}"),
+            format!("{:?}", "{\"password\"\n:\n\"W9a\"}"),
+            format!("{:?}", format!("{{\"{long_plain}\": \"W9a\"}}")),
+        ] {
+            let got = message_for_record(&text);
+            assert!(!got.contains("W9a"), "{text:?} -> {got}");
+        }
+    }
+
+    /// bn-13yf round 10: a credential header value continues across its
+    /// line break (LF, CRLF, indented or not) up to a line that starts a
+    /// new field or is blank (TESTMARKER-13yf-header-continued).
+    #[test]
+    fn a_credential_header_value_continues_on_the_next_line() {
+        for text in [
+            "Authorization: Bearer\nZ10tok",
+            "Authorization: Bearer\r\nZ10tok",
+            "Authorization: Bearer\n    Z10tok",
+            "Authorization: Basic\nZ10tok",
+            "Authorization: Basic\r\n\tZ10tok",
+            "Proxy-Authorization: Bearer\nZ10tok",
+            "Cookie:\nsid=Z10tok",
+            "Authorization: Digest username=\"u\",\n  response=\"Z10tok\"",
+        ] {
+            let got = message_for_record(text);
+            assert!(!got.contains("Z10tok"), "{text:?} -> {got}");
+        }
+        // The next field, and the text after a blank line, are kept.
+        let got = message_for_record("Authorization: Bearer\nZ10tok\nAccept: text/html");
+        assert!(
+            !got.contains("Z10tok") && got.contains("Accept: text/html"),
+            "{got}"
+        );
+        let got = message_for_record("Authorization: Bearer\nZ10tok\n\nsee the docs");
+        assert!(
+            !got.contains("Z10tok") && got.contains("see the docs"),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn an_unclassed_list_is_recorded_as_one_text() {
+        for list in [
+            json!(["Bearer", "OPAQUE-TOKEN-W1"]),
+            json!([
+                "Digest",
+                "username=W2u,",
+                "realm=W3r,",
+                "nonce=W4n,",
+                "response=W5p"
+            ]),
+            json!(["http://W6user:W7pass@h.test/", "x"]),
+            json!(["Authorization:", "Basic", "W8b"]),
+        ] {
+            let got = unclassed(&list);
+            let n = list.as_array().map_or(0, Vec::len);
+            assert_eq!(got, json!(vec![WITHHELD; n]), "{list}");
+        }
+    }
+
+    /// bn-13yf: a value cut for a message is recorded first, so a cut never
+    /// separates user information from its `@` nor an AWS key from its
+    /// pattern.
+    #[test]
+    fn a_clipped_value_is_recorded_before_it_is_cut() {
+        let long_user = format!("http://{}M1cut@h.test/", "u".repeat(60));
+        let got = clipped_for_record(&long_user, 40);
+        assert!(!got.contains('u'.to_string().repeat(10).as_str()), "{got}");
+        assert!(!got.contains("M1cut"), "{got}");
+        let key = "AKIAM13YFMARKQ7Z3X9W";
+        let got = clipped_for_record(&format!("ref={key}"), 12);
+        assert!(!got.contains("AKIAM13Y"), "{got}");
+        assert_eq!(clipped_for_record("short", 10), "short");
+        assert_eq!(clipped_for_record("abcdef", 3), "abc...");
     }
 
     #[test]

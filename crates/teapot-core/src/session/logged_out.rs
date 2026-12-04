@@ -410,7 +410,8 @@ struct Scope<'a> {
 
 fn check(expr: &Expr, source: &str, scope: &mut Scope<'_>) -> Result<(), RuleError> {
     let refuse = |why: &'static str| RuleError::NotAResponseTerm {
-        term: expr.span.slice(source).chars().take(64).collect(),
+        // bn-13yf: never cut before the record.
+        term: crate::redact::cut_for_message(expr.span.slice(source), 64),
         why,
     };
     match &expr.kind {

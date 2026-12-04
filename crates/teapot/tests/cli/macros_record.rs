@@ -475,7 +475,7 @@ fn without_the_page(world: &World, ids: &[u64]) {
     let order = advice_of(&v, "steps-in-flow-order")
         .and_then(|a| a["message"].as_str())
         .unwrap_or_else(|| panic!("no steps-in-flow-order: {v:#}"));
-    assert!(order.ends_with(&format!(": {basket},{confirm}")), "{order}");
+    assert!(order.ends_with(&format!("; {basket},{confirm}")), "{order}");
     // In flow order already: no such advice.
     let (same, _) = world.json(
         &[

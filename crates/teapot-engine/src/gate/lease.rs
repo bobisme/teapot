@@ -118,7 +118,7 @@ impl Revoked {
     #[must_use]
     pub fn message(&self) -> String {
         format!(
-            "closed by the pass gate ({}): {}",
+            "closed by the pass gate ({}); {}",
             self.reason.tag(),
             self.refusal.line()
         )

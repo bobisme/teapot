@@ -372,6 +372,7 @@ impl ScriptCommand {
                 also_flag: false,
                 short: None,
                 value_name: a.name.to_ascii_uppercase(),
+                words: &[],
                 hint: ValueHint::Unknown,
                 redaction,
             });
@@ -549,7 +550,7 @@ mod tests {
         c.args
             .extend([text("header"), text("url"), text("api_token"), text("note")]);
         let info = c.info().expect("valid");
-        let row = info.redact(&json!({
+        let row = info.for_record(&json!({
             "limit": 5,
             "header": "X-Api-Key: S1",
             "url": "http://u:S2@h/p?api_key=S3",
@@ -564,7 +565,8 @@ mod tests {
         assert_eq!(row["header"]["name"], "X-Api-Key");
         assert_eq!(row["url"], "http://h/p?api_key=[REDACTED]");
         assert_eq!(row["api_token"], json!({"secret": "api_token"}));
-        assert_eq!(row["note"], "plain");
+        // bn-13yf round 10: text of no class is recorded as its size.
+        assert_eq!(row["note"], "[REDACTED 5 bytes]");
     }
 
     /// bn-f11l: a script's own declaration decides how an argument is
@@ -601,7 +603,7 @@ mod tests {
             arg("plain", None, None),
         ];
         let info = c.info().expect("valid");
-        let row = info.redact(&json!({
+        let row = info.for_record(&json!({
             "key": "S1", "note": "S2", "auth": "X-Auth: S3", "url": "http://h/p?api_key=S4",
             "header": "X-A: S5", "token": "S6", "api_key": "S7", "password": "plain-pw",
             "secret_name": "kept-value", "origin": "http://u:S8@h/", "plain": "as given"
@@ -621,10 +623,15 @@ mod tests {
         );
         assert_eq!(row["token"], json!({"secret": "token"}));
         assert_eq!(row["api_key"], json!({"secret": "api_key"}));
-        assert_eq!(row["password"], "plain-pw", "an explicit `secret = false`");
+        // An explicit `secret = false` with no class: text of no class, its
+        // size (bn-13yf round 10).
+        assert_eq!(
+            row["password"], "[REDACTED 8 bytes]",
+            "an explicit `secret = false`"
+        );
         assert_eq!(row["secret_name"], "kept-value");
         assert_eq!(row["origin"], "http://h/");
-        assert_eq!(row["plain"], "as given");
+        assert_eq!(row["plain"], "[REDACTED 8 bytes]");
         // The schema marks a secret as a built-in's schema does; a class stays out.
         let props = &info.schema().arguments["properties"];
         assert_eq!(props["key"]["x-teapot-secret"], true, "{props}");
@@ -659,7 +666,7 @@ mod tests {
             arg("match", Some("kept")),
         ];
         let info = c.info().expect("valid");
-        let row = info.redact(&json!({
+        let row = info.for_record(&json!({
             "filter": "host:h.test url:http://bob:F1@h.test/?token=F2&ref=AKIAF3MARKQ7Z3X9W2V4",
             "query": "bearer F4token-123456",
             "scope_terms": "res.header:x=http://u:F5@h/",

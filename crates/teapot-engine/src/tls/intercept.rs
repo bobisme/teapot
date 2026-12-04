@@ -201,7 +201,7 @@ impl fmt::Display for HandshakeFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "client TLS handshake failed ({}): {}",
+            "client TLS handshake failed ({}); {}",
             self.kind,
             self.message()
         )

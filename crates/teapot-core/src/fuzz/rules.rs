@@ -416,7 +416,9 @@ pub enum ExtractError {
 }
 
 fn clip(text: &str, n: usize) -> String {
-    text.chars().take(n).collect()
+    // bn-13yf: never cut before the record: a long text that could hide a
+    // credential is withheld whole.
+    crate::redact::cut_for_message(text, n)
 }
 
 #[derive(Debug, Clone)]

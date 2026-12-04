@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::{
-    ArgHint, Command, CommandSpec, Destructive, Example, NoArgs, PathForm, ValueHint,
+    ArgHint, Command, CommandSpec, Destructive, Example, NoArgs, PathForm, Redaction, ValueHint,
 };
 
 /// Arguments of `teapot projects init`.
@@ -66,10 +66,13 @@ impl Command for ProjectsInit {
     )
     .mutating()
     .offline()
+    // The audit row names the directory: it is recorded in the project made
+    // there (bn-13yf round 10: a path is kept, as `Kept` says).
     .args(&[ArgHint::positional("dir")
         .value_name("DIR")
         .hint(ValueHint::DirPath)
-        .path(PathForm::File)])
+        .path(PathForm::File)
+        .redact(Redaction::Kept)])
     .examples(&[
         Example::new("A project in this directory", "teapot projects init"),
         Example::new(

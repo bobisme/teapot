@@ -515,7 +515,7 @@ fn finished(
             AdviceLevel::Warn,
             "job-ended",
             format!(
-                "job {} ended {} before every flow was compared ({}): the rest are `skipped` with `job-ended`",
+                "job {} ended {} before every flow was compared ({}); the rest are `skipped` with `job-ended`",
                 ended.id,
                 ended.state.as_str(),
                 ended.reason.as_deref().unwrap_or("a budget")

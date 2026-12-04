@@ -412,7 +412,7 @@ fn not_recorded(reference: &str, what: &str, error: &CommandError) -> Advice {
         AdviceLevel::Warn,
         "ref-unrecorded",
         format!(
-            "the {what} of reference `{reference}` was not recorded ({}): `requests lookup` will say uncertain and show what else is known",
+            "the {what} of reference `{reference}` was not recorded ({}); `requests lookup` will say uncertain and show what else is known",
             error.message()
         ),
     )
@@ -507,12 +507,12 @@ fn verdict(
     match row.state {
         RefState::Refused if row.dispatching_at.is_none() => (
             "refused",
-            format!("refused before it was admitted ({reason}): nothing was sent"),
+            format!("refused before it was admitted ({reason}); nothing was sent"),
         ),
         RefState::Refused => (
             "refused",
             format!(
-                "refused after it was admitted ({reason}): the connection failed or a stop came before the request was written; the connection may have reached the target, but no byte of the request was sent"
+                "refused after it was admitted ({reason}); the connection failed or a stop came before the request was written; the connection may have reached the target, but no byte of the request was sent"
             ),
         ),
         RefState::Failed => (

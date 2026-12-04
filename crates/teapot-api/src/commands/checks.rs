@@ -195,7 +195,8 @@ impl Command for ChecksList {
     .ascii_text()
     .args(&[
         ArgHint::flag("kind").value_name("passive|active"),
-        ArgHint::flag("profile").value_name("quick|standard|thorough"),
+        ArgHint::flag("profile").value_name("quick|standard|thorough")
+            .words(&["quick", "standard", "thorough"]),
     ])
     .examples(&[
         Example::new("Every check and where it comes from", "teapot checks list"),

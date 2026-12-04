@@ -55,7 +55,7 @@ pub(crate) enum Failure {
     Revoked(Box<Revoked>),
     #[error("the client disconnected during HTTP/2 stream open ({0:?})")]
     ClientGone(ClientGone),
-    #[error("HTTP/2 stream admission refused ({code}): {message}")]
+    #[error("HTTP/2 stream admission refused ({code}); {message}")]
     Refused { code: String, message: String },
     #[error(transparent)]
     Budget(#[from] AllocError),

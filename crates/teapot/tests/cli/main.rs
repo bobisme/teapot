@@ -23,6 +23,7 @@ mod doctor;
 mod enforce;
 mod enforce_spend;
 mod enforce_tests_guard;
+mod error_echo;
 mod exit_codes;
 mod findings;
 mod findings_export;

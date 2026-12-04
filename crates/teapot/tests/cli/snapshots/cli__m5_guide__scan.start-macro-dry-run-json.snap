@@ -150,6 +150,7 @@ expression: body
     "probe": {
       "blocked": 0,
       "command": "teapot scan start --macro checkout --macro-each request --methods all --profile thorough --session alice --step 4 --yes --project <root>/p",
+      "command_held": true,
       "incomplete": 0,
       "points": 0,
       "reacted": 0,

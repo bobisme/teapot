@@ -131,7 +131,7 @@ fn target(text: &str) -> Result<i64, CommandError> {
         "bad-lead",
         format!(
             "`{}` is not a lead id (a number from `leads list`)",
-            text.chars().take(48).collect::<String>().escape_debug()
+            teapot_api::registry::clipped_for_record(text, 48).escape_debug()
         ),
     )
     .with_fix("teapot leads list"))

@@ -831,7 +831,12 @@ fn mutating_command_writes_an_audit_entry_with_secret_as_reference() {
     assert_eq!(record.pass.as_ref().map(|p| p.id.as_str()), Some("pass-1"));
     assert_eq!(
         record.args,
-        json!({"name": "admin", "cookie": {"secret": "cookie"}, "header": ["X: 1"]})
+        // bn-13yf round 10: arguments of no class are recorded as their size.
+        json!({
+            "name": "[REDACTED 5 bytes]",
+            "cookie": {"secret": "cookie"},
+            "header": ["[REDACTED 4 bytes]"]
+        })
     );
     // The value appears nowhere in what the sink would store.
     let stored = serde_json::to_string(record).expect("serializes");
@@ -1139,14 +1144,17 @@ fn trailing_argument_and_repeated_secret() {
         (Some(0), true, ArgKind::Repeated, ValueHint::CommandName)
     );
     assert!(info.arg("env_secret").expect("env_secret").secret);
-    let redacted = info.redact(&json!({
+    let redacted = info.for_record(&json!({
         "env_secret": ["A=1", "B=2"],
         "command": ["curl", "-k"],
         "stray": "dropped"
     }));
     assert_eq!(
         redacted,
-        json!({"env_secret": {"secret": "env_secret"}, "command": ["curl", "-k"]})
+        json!({
+            "env_secret": {"secret": "env_secret"},
+            "command": ["[REDACTED 4 bytes]", "[REDACTED 2 bytes]"]
+        })
     );
 }
 
@@ -1299,11 +1307,11 @@ fn the_words_of_a_filter_are_one_text_to_the_record() {
     use crate::commands::flows::FlowsList;
     let info = CommandInfo::of::<FlowsList>().expect("flows list");
     // `bearer` and its token come as two words: neither alone is a credential.
-    let row = info.redact(&json!({ "filter": ["bearer", "opaque-token-123456"] }));
+    let row = info.for_record(&json!({ "filter": ["bearer", "opaque-token-123456"] }));
     let shown = row.to_string();
     assert!(!shown.contains("opaque-token-123456"), "{shown}");
     // Words that hold nothing stay words.
-    let row = info.redact(&json!({ "filter": ["host:h.test", "status:200"] }));
+    let row = info.for_record(&json!({ "filter": ["host:h.test", "status:200"] }));
     assert_eq!(row["filter"], json!(["host:h.test", "status:200"]));
     // A change in the word count is one record.
     let (words, changed) = redaction::filter_words_for_record(&[
@@ -1337,7 +1345,7 @@ fn every_registered_commands_printed_line_parses_back_to_its_arguments() {
             let Ok(first) = catalog.parse_line(text) else {
                 continue;
             };
-            let (line, redacted) = recorded_line(first.info, &first.args, false);
+            let (line, redacted, _) = recorded_line(first.info, &first.args, false);
             // A line recording changed is marked and never offered to run.
             if redacted {
                 continue;
@@ -1371,7 +1379,7 @@ fn every_registered_commands_printed_line_parses_back_to_its_arguments() {
                     example.command
                 );
             }
-            let (line2, _) = recorded_line(again.info, &again.args, false);
+            let (line2, _, _) = recorded_line(again.info, &again.args, false);
             assert_eq!(line, line2, "from `{}`", example.command);
             commands.insert(info.name());
             checked += 1;
@@ -1380,3 +1388,40 @@ fn every_registered_commands_printed_line_parses_back_to_its_arguments() {
     assert!(checked > 100, "only {checked} examples round-tripped");
     assert!(commands.len() > 80, "only {} commands", commands.len());
 }
+
+/// bn-13yf: on a printed line ([`CommandInfo::for_line`]) the elements of a
+/// repeated argument with no class are one text, and so are two adjacent
+/// positional ones: a credential split across them (`Bearer` and its token,
+/// a Digest answer word by word) withholds every element, the count kept
+/// (TESTMARKER-13yf-split-across-args). The record
+/// ([`CommandInfo::for_record`]) keeps each as its size.
+#[test]
+fn a_credential_split_across_unclassed_arguments_is_withheld() {
+    use crate::commands::flows_annotate::FlowsTag;
+    let info = CommandInfo::of::<FlowsTag>().expect("flows tag");
+    let args = json!({ "target": "999", "tags": ["Bearer", "OPAQUE-TOKEN-X1"] });
+    let row = info.for_line(&args);
+    assert_eq!(row["tags"], json!([WITHHELD_TEXT, WITHHELD_TEXT]), "{row}");
+    let row = info.for_record(&args);
+    assert_eq!(
+        row["tags"],
+        json!(["[REDACTED 6 bytes]", "[REDACTED 15 bytes]"]),
+        "{row}"
+    );
+    let row = info.for_line(&json!({
+        "target": "999",
+        "tags": ["Digest", "username=X2u,", "realm=X3r,", "nonce=X4n,", "response=X5p"],
+    }));
+    let shown = row.to_string();
+    for m in ["X2u", "X3r", "X4n", "X5p"] {
+        assert!(!shown.contains(m), "{shown}");
+    }
+    // Across the target and the first tag.
+    let row = info.for_line(&json!({ "target": "Bearer", "tags": ["OPAQUE-TOKEN-X6"] }));
+    assert!(!row.to_string().contains("OPAQUE-TOKEN-X6"), "{row}");
+    // Tags that hold nothing stay as they are on the line.
+    let row = info.for_line(&json!({ "target": "999", "tags": ["reviewed", "state:ok"] }));
+    assert_eq!(row["tags"], json!(["reviewed", "state:ok"]), "{row}");
+}
+
+const WITHHELD_TEXT: &str = "[REDACTED]";

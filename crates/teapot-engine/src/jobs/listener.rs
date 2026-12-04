@@ -326,7 +326,7 @@ impl JobRefusal {
                 BROWSER_OWN_TRAFFIC,
                 "the browser's own service call; a job's listener never sends it",
                 format!(
-                    "refused ({BROWSER_OWN_TRAFFIC}): {} is the browser's own service call ({}), not the job's work; nothing was sent",
+                    "refused ({BROWSER_OWN_TRAFFIC}); {} is the browser's own service call ({}), not the job's work; nothing was sent",
                     host.as_str(),
                     entry.feature
                 ),
@@ -352,7 +352,7 @@ impl JobRefusal {
             code,
             words,
             format!(
-                "refused ({code}): job {} has ended ({}, {})",
+                "refused ({code}); job {} has ended ({}, {})",
                 ended.id, ended.state, ended.reason
             ),
         )
@@ -366,7 +366,7 @@ impl JobRefusal {
             AdmitError::Skipped(skipped) => Self::new(
                 skipped.reason,
                 "this job stopped work on the request's host",
-                format!("refused ({}): {}", skipped.reason, skipped.message),
+                format!("refused ({}); {}", skipped.reason, skipped.message),
             ),
         }
     }
@@ -763,7 +763,7 @@ impl JobTraffic {
         let rule = boundary.judge(&url, &request)?;
         Some(self.refuse(
             STATE_CHANGE_AVOIDED,
-            format!("refused ({STATE_CHANGE_AVOIDED}): the request trips the avoid rule {rule}; nothing was sent"),
+            format!("refused ({STATE_CHANGE_AVOIDED}); the request trips the avoid rule {rule}; nothing was sent"),
             &what,
         ))
     }
@@ -862,7 +862,7 @@ impl JobTraffic {
         {
             return Err(self.refuse(
                 code,
-                format!("refused ({code}): the contained clearance solve exhausted its budget"),
+                format!("refused ({code}); the contained clearance solve exhausted its budget"),
                 &format!("clearance solve for {}", destination.host),
             ));
         }
@@ -914,7 +914,7 @@ impl JobTraffic {
                 return Err(JobRefusal::new(
                     e.reason(),
                     "the pass's request ceiling refused the request",
-                    format!("refused ({}): {e}", e.reason()),
+                    format!("refused ({}); {e}", e.reason()),
                 ));
             }
         };
@@ -926,7 +926,7 @@ impl JobTraffic {
                     return Err(JobRefusal::new(
                         refused.reason.as_str(),
                         "teapot is stopped; nothing is sent",
-                        format!("refused ({}): {refused}", refused.reason.as_str()),
+                        format!("refused ({}); {refused}", refused.reason.as_str()),
                     ));
                 }
             },
@@ -1017,7 +1017,7 @@ impl JobTraffic {
         {
             return Err(ConnectDenied::Refused(self.refuse(
                 code,
-                format!("refused ({code}): the contained clearance solve exhausted its budget"),
+                format!("refused ({code}); the contained clearance solve exhausted its budget"),
                 &format!("clearance solve for {}", https.host),
             )));
         }
@@ -1080,7 +1080,7 @@ impl JobTraffic {
     {
         let https = target.destination(Scheme::Https);
         let line = format!(
-            "refused ({JOB_RAW_TUNNEL}): the tunnel to {target} would not be intercepted, and a job's listener judges every request; closed"
+            "refused ({JOB_RAW_TUNNEL}); the tunnel to {target} would not be intercepted, and a job's listener judges every request; closed"
         );
         let refusal = self.refuse(JOB_RAW_TUNNEL, line, &format!("https://{target}"));
         self.record_connect(cx, ctx, req, Some(https), None, refusal.line())
@@ -1209,7 +1209,7 @@ where
     let addr = SocketAddr::new(ip, port);
     ctx.listeners.contains(addr).then(|| {
         format!(
-            "{addr} refused ({LOOP_DETECTED}): {addr} is teapot's own listener; a request to it would loop; fix: {}",
+            "{addr} refused ({LOOP_DETECTED}); {addr} is teapot's own listener; a request to it would loop; fix: {}",
             crate::relay::loop_guard::LOOP_FIX
         )
     })

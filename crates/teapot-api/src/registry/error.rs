@@ -23,6 +23,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::envelope::{Advice, CommandLine, Envelope, from_wire};
+use super::redaction::message_for_record;
 
 /// A teapot process exit code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -248,12 +249,18 @@ struct Extra {
 impl CommandError {
     /// An error of the given class. `reason` should be kebab-case; this is
     /// checked in debug builds.
+    ///
+    /// bn-13yf: the message is stored as the record keeps free text
+    /// ([`message_for_record`]): a URL's user information, a value under a
+    /// sensitive name and a secret-formatted value it quotes are masked here,
+    /// so no constructor (nor `?` on a [`Failure`]) holds them. Every other
+    /// way a message is made goes through this one.
     pub fn new(class: ErrorClass, reason: &'static str, message: impl Into<String>) -> Self {
         debug_assert!(is_kebab(reason), "reason {reason:?} is not kebab-case");
         Self {
             class,
             reason: Cow::Borrowed(reason),
-            message: message.into(),
+            message: message_for_record(&message.into()),
             fix: None,
             extra: None,
         }
@@ -352,7 +359,8 @@ impl CommandError {
 
     /// Adds an advice entry to the error envelope.
     #[must_use]
-    pub fn with_advice(mut self, advice: Advice) -> Self {
+    pub fn with_advice(mut self, mut advice: Advice) -> Self {
+        advice.message = message_for_record(&advice.message);
         self.extra.get_or_insert_default().advice.push(advice);
         self
     }
@@ -405,7 +413,9 @@ impl CommandError {
         };
         Envelope {
             key: Cow::Borrowed("error"),
-            value: serde_json::to_value(body).unwrap_or(Value::Null),
+            // The reply to the caller: its fix runs as printed.
+            value: super::envelope::for_person(|| serde_json::to_value(body))
+                .unwrap_or(Value::Null),
             advice: self.advice().to_vec(),
             exit: self.exit(),
         }
@@ -422,11 +432,19 @@ impl CommandError {
         Some(Self {
             class: ErrorClass::from_exit(body.code)?,
             reason: body.reason,
-            message: body.message,
+            message: message_for_record(&body.message),
             fix: body.fix,
             extra: (!envelope.advice.is_empty() || !body.missing.is_empty()).then(|| {
                 Box::new(Extra {
-                    advice: envelope.advice.clone(),
+                    advice: envelope
+                        .advice
+                        .iter()
+                        .cloned()
+                        .map(|mut a| {
+                            a.message = message_for_record(&a.message);
+                            a
+                        })
+                        .collect(),
                     missing: body.missing,
                 })
             }),

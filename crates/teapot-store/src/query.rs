@@ -260,7 +260,7 @@ impl FromStr for Cursor {
     type Err = QueryError;
 
     fn from_str(text: &str) -> Result<Self, QueryError> {
-        let fail = || QueryError::BadCursor(text.chars().take(64).collect());
+        let fail = || QueryError::BadCursor(teapot_core::redact::cut_for_message(text, 64));
         if text.len() > 48 {
             return Err(fail());
         }

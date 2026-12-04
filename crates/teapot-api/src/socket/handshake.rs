@@ -144,7 +144,7 @@ pub fn accept_hello(hello: &Hello, engine: &EngineIdentity) -> Result<(), Handsh
     if hello.protocol != PROTOCOL_VERSION {
         return Err(HandshakeError::ProtocolMismatch {
             client: hello.protocol,
-            client_build: hello.build.chars().take(64).collect(),
+            client_build: teapot_core::redact::cut_for_message(&hello.build, 64),
             engine: PROTOCOL_VERSION,
             engine_build: BUILD_VERSION.to_owned(),
         });
@@ -156,7 +156,7 @@ pub fn accept_hello(hello: &Hello, engine: &EngineIdentity) -> Result<(), Handsh
         && project != engine.project.as_str()
     {
         return Err(HandshakeError::WrongProject {
-            expected: project.chars().take(64).collect(),
+            expected: teapot_core::redact::cut_for_message(project, 64),
             got: engine.project.to_string(),
         });
     }
@@ -180,13 +180,13 @@ pub fn check_welcome(
             client: PROTOCOL_VERSION,
             client_build: BUILD_VERSION.to_owned(),
             engine: welcome.protocol,
-            engine_build: welcome.build.chars().take(64).collect(),
+            engine_build: teapot_core::redact::cut_for_message(&welcome.build, 64),
         });
     }
     if welcome.project != project.as_str() {
         return Err(HandshakeError::WrongProject {
             expected: project.to_string(),
-            got: welcome.project.chars().take(64).collect(),
+            got: teapot_core::redact::cut_for_message(&welcome.project, 64),
         });
     }
     if let Some(expected) = instance
@@ -194,7 +194,7 @@ pub fn check_welcome(
     {
         return Err(HandshakeError::WrongEngine {
             expected: expected.to_owned(),
-            got: welcome.instance.chars().take(64).collect(),
+            got: teapot_core::redact::cut_for_message(&welcome.instance, 64),
             pid: welcome.pid,
         });
     }

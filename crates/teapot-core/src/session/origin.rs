@@ -107,7 +107,7 @@ impl OriginPattern {
     /// [`OriginError`] as the module doc lists.
     pub fn parse(text: &str) -> Result<Self, OriginError> {
         let bad = |why| OriginError {
-            pattern: text.chars().take(64).collect(),
+            pattern: crate::redact::cut_for_message(text, 64),
             why,
         };
         if text.len() > MAX_ORIGIN_LEN {

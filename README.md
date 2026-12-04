@@ -111,7 +111,9 @@ clearance-bound flows are ineligible for exact stored replay.
   `sessions show --values --yes` prints cookie, header and secret values on
   purpose (sensitive output, audited). Captured flows are not covered either:
   `flows show` prints the headers a flow carried, including a `Cookie` header
-  a session injected, in full.
+  a session injected, in full. An error that quotes a typed argument
+  shows it without URL user information, values under sensitive names or
+  secret-formatted values, and never shows a typed header or `--set` value.
 - **Confirmation.** Commands that change state on a target or delete data ask
   first, or need `--yes`; `--dry-run` shows what would be sent.
 

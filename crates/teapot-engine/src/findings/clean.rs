@@ -246,6 +246,43 @@ mod tests {
         assert!(cut && t.len() <= 64 && !t.contains(AWS), "{t}");
     }
 
+    /// bn-13yf round 16 (th-1b61vc): a stored finding's text reads a field
+    /// by the one header-kind decision: every cookie of a `Cookie` field and
+    /// every parameter of a lookalike `Authorization` lose their values, in
+    /// the thread's cases and in the whole header-kind matrix, and a string
+    /// of a stored object is read the same way.
+    #[test]
+    fn a_stored_text_masks_every_field_by_its_kind() {
+        use teapot_core::redact::scan;
+        let c = Cleaner::standard();
+        let cases = scan::field_cases();
+        let mut leaked = Vec::new();
+        for case in &cases {
+            let (t, _) = c.text(&case.text, 4096);
+            let (o, _) = c.object(&json!({ "note": case.text }), 8192);
+            let o = o.to_string();
+            if case.secrets.iter().any(|s| t.contains(s) || o.contains(s)) {
+                leaked.push(format!("{} -> {t} / {o}", case.text));
+            }
+        }
+        assert!(
+            leaked.is_empty(),
+            "{} of {} leak:\n{}",
+            leaked.len(),
+            cases.len(),
+            leaked[..leaked.len().min(5)].join("\n")
+        );
+        let (t, _) = c.text("sent Cookie: first=C1X16; second=C2X16", 1000);
+        assert_eq!(t, "sent Cookie: first=[REDACTED]; second=[REDACTED]");
+        let (t, _) = c.text(
+            "sent Authorizati\u{43e}n: Digest realm=RLM16X, nonce=NNC16X",
+            1000,
+        );
+        assert_eq!(t, "sent Authorizati\u{43e}n: Digest [REDACTED]");
+        let (t, _) = c.text("got Set-Cookie: sid=SID16X; Path=/; HttpOnly", 1000);
+        assert_eq!(t, "got Set-Cookie: sid=[REDACTED]; Path=/; HttpOnly");
+    }
+
     #[test]
     fn a_secret_that_would_be_split_by_the_cut_is_masked_first() {
         let c = Cleaner::standard();

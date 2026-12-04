@@ -247,7 +247,9 @@ impl<'a, T: Serialize> Items<'a, T> {
     /// the item cannot be serialized (a bug; also reported as closed so the
     /// handler stops).
     pub fn send(&mut self, item: &T) -> Result<(), StreamClosed> {
-        let value = serde_json::to_value(item).map_err(|_| StreamClosed)?;
+        // A streamed item is the reply to the caller.
+        let value =
+            super::envelope::for_person(|| serde_json::to_value(item)).map_err(|_| StreamClosed)?;
         self.sink.send(value)
     }
 }
@@ -449,7 +451,7 @@ pub enum PathForm {
 ///
 /// The audit log (and every other record of the arguments) says what was
 /// sent where (method, host, path, names), never a value a person typed.
-/// Applied by [`CommandInfo::redact`](super::CommandInfo::redact); an
+/// Applied by [`CommandInfo::for_record`](super::CommandInfo::for_record); an
 /// argument declared [`Secret`] stays a secret whatever its class.
 ///
 /// A *reference* is `{"sha256": "<hex>", "length": <bytes>}` (the form of
@@ -545,6 +547,12 @@ pub struct ArgHint {
     /// `teapot schema`.
     #[serde(skip)]
     pub selector: Option<SelectorKind>,
+    /// bn-13yf round 10: the words of teapot's own vocabulary the argument
+    /// takes (a scan profile): the record keeps a value that is one of them,
+    /// any other text of an argument of no class is recorded as its size.
+    /// Not part of `teapot schema`.
+    #[serde(skip)]
+    pub words: Option<&'static [&'static str]>,
 }
 
 /// What kind of flow selector an argument takes ([`ArgHint::selector`]).
@@ -571,6 +579,7 @@ impl ArgHint {
             redact: None,
             path: None,
             selector: None,
+            words: None,
         }
     }
 
@@ -649,6 +658,14 @@ impl ArgHint {
     #[must_use]
     pub const fn redact(mut self, redact: Redaction) -> Self {
         self.redact = Some(redact);
+        self
+    }
+
+    /// bn-13yf round 10: the words of teapot's own vocabulary this argument
+    /// takes, which the record keeps ([`ArgHint::words`]).
+    #[must_use]
+    pub const fn words(mut self, words: &'static [&'static str]) -> Self {
+        self.words = Some(words);
         self
     }
 }

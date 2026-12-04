@@ -404,7 +404,7 @@ fn look(trust: &ScriptTrust, store: &Texts, file: &ScriptFile) -> Look {
                 out.level = 2;
             } else {
                 out.level_note = Some(format!(
-                    "the diff is not shown in full (more than {} changed lines, a line longer than {} characters, or characters other than printable ASCII): a person reads the file and trusts it at a terminal",
+                    "the diff is not shown in full (more than {} changed lines, a line longer than {} characters, or characters other than printable ASCII); a person reads the file and trusts it at a terminal",
                     diff::SHOWN_MAX,
                     diff::LINE_MAX
                 ));
@@ -453,7 +453,7 @@ fn preview(row: &TrustRow, follow: bool) -> Vec<String> {
     match (&row.diff, row.state.as_str()) {
         (Some(diff), _) => {
             out.push(format!(
-                "  changed since trusted ({}): {} added, {} removed, in {} files{}",
+                "  changed since trusted ({}); {} added, {} removed, in {} files{}",
                 diff.against,
                 diff.added,
                 diff.removed,
@@ -507,7 +507,7 @@ fn keep_text(trust: &ScriptTrust, store: &Texts, file: &ScriptFile) -> Option<Ad
             AdviceLevel::Warn,
             "text-not-kept",
             format!(
-                "{} is trusted, but its text could not be kept for the next diff ({e}): when it changes, a person trusts it again at a terminal",
+                "{} is trusted, but its text could not be kept for the next diff ({e}); when it changes, a person trusts it again at a terminal",
                 display_safe(&file.id.name)
             ),
         )),
@@ -574,7 +574,7 @@ async fn trust<C: TrustCtx>(
         return Err(CommandError::usage(
             "digest-per-name",
             format!(
-                "give one --digest per script name, in the order of the names ({} names, {} digests): `teapot scripts trust {}{form}`; nothing was trusted",
+                "give one --digest per script name, in the order of the names ({} names, {} digests); `teapot scripts trust {}{form}`; nothing was trusted",
                 wanted.len(),
                 pinned.len(),
                 wanted.join(" "),

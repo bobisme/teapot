@@ -939,11 +939,11 @@ fn warning(info: &BodyInfo) -> Option<String> {
     let decode = info
         .decoding
         .strip_prefix("decode-stopped:")
-        .map(|why| format!("decoding stopped ({why}): shown as far as it decoded"))
+        .map(|why| format!("decoding stopped ({why}); shown as far as it decoded"))
         .or_else(|| {
             info.decoding
                 .strip_prefix("unsupported:")
-                .map(|why| format!("not decoded ({why}): shown as stored"))
+                .map(|why| format!("not decoded ({why}); shown as stored"))
         });
     let text = match (capture, decode) {
         (Some(a), Some(b)) => format!("{a}; {b}"),

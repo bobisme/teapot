@@ -723,26 +723,39 @@ fn the_crawl_guide_walks_from_the_scope_to_the_map_and_the_jobs() {
 }
 
 /// The guess's override commands (bn-2u5h): the call's own words and
-/// arguments with --mode set, so the session and the budgets stay; the
-/// http one, run as printed, is the same crawl as alice. Run after the
-/// crawl examples, whose `crawl stop 7` wants no job 7.
+/// arguments with --mode set, so the budgets stay; the http one, run as
+/// printed, is the same crawl in 40. Run after the crawl examples, whose
+/// `crawl stop 7` wants no job 7.
+///
+/// bn-13yf round 10: a stored line never holds text of no class. A call
+/// that names a session (`--session alice`, text of no class) stores its
+/// overrides as null, and the reply, read from the job row, names none.
 fn overrides_keep_the_call(w: &World) {
-    let mut words = args_of(
-        w,
+    let guessed = |line: &str| -> Value {
+        let mut words = args_of(w, line, &[]);
+        words.push("--json".to_owned());
+        let out = run_args(w, &words);
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        serde_json::from_str(
+            stdout(&out)
+                .lines()
+                .rev()
+                .find(|l| l.starts_with('{'))
+                .unwrap_or("null"),
+        )
+        .unwrap_or(Value::Null)
+    };
+    let value = guessed(
         "teapot crawl start https://app.example.test/ --session alice --max-requests 40 --wait",
-        &[],
     );
-    words.push("--json".to_owned());
-    let out = run_args(w, &words);
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-    let value: Value = serde_json::from_str(
-        stdout(&out)
-            .lines()
-            .rev()
-            .find(|l| l.starts_with('{'))
-            .unwrap_or("null"),
-    )
-    .unwrap_or(Value::Null);
+    assert_eq!(
+        value["crawl"]["mode_guess"]["overrides"],
+        serde_json::json!([null, null]),
+        "{value:#}"
+    );
+    assert!(!value.to_string().contains("--session alice"), "{value:#}");
+
+    let value = guessed("teapot crawl start https://app.example.test/ --max-requests 40 --wait");
     let overrides: Vec<String> = value["crawl"]["mode_guess"]["overrides"]
         .as_array()
         .unwrap_or_else(|| panic!("no overrides: {value:#}"))
@@ -751,9 +764,9 @@ fn overrides_keep_the_call(w: &World) {
         .map(str::to_owned)
         .collect();
     // The line is the call itself with --mode set, in the registry's word
-    // order (`--max-requests 40 --mode M --session alice --wait`).
+    // order (`--max-requests 40 --mode M --wait`).
     for mode in ["http", "browser"] {
-        let want = format!("/ --max-requests 40 --mode {mode} --session alice --wait");
+        let want = format!("/ --max-requests 40 --mode {mode} --wait");
         assert!(
             // bn-2u26: then the project the call named.
             overrides
@@ -778,7 +791,7 @@ fn overrides_keep_the_call(w: &World) {
         .expect("the http override");
     let out = run_printed(w, http);
     assert_eq!(code(&out), 0, "{http}: {}{}", stdout(&out), stderr(&out));
-    // The same line with --json: the crawl it made is alice's, in 40.
+    // The same line with --json: the crawl it made is in 40.
     // (`run_args` adds the project itself: take the printed one off.)
     let mut words = split_command_line(http);
     if let Some(at) = words.iter().position(|x| x == "--project") {
@@ -795,7 +808,6 @@ fn overrides_keep_the_call(w: &World) {
             .unwrap_or("null"),
     )
     .unwrap_or(Value::Null);
-    assert_eq!(ran["crawl"]["session"]["name"], "alice", "{ran:#}");
     assert_eq!(ran["crawl"]["settings"]["max_requests"], 40, "{ran:#}");
     assert_eq!(ran["crawl"]["settings"]["mode"], "http", "{ran:#}");
 }

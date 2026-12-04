@@ -280,7 +280,7 @@ fn raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<Raw> {
 impl Raw {
     fn corrupt(&self, column: &'static str, why: impl Into<String>) -> SessionStoreError {
         SessionStoreError::Corrupt {
-            session: self.name.chars().take(64).collect(),
+            session: teapot_core::redact::cut_for_message(&self.name, 64),
             column,
             why: why.into(),
         }

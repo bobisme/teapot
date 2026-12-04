@@ -396,7 +396,7 @@ impl FromStr for PointClass {
                 let nearest =
                     crate::filter::error::nearest(text, Self::ALL.iter().map(|c| c.as_str()));
                 ClassError::Unknown {
-                    given: text.chars().take(64).collect(),
+                    given: crate::redact::cut_for_message(text, 64),
                     nearest,
                 }
             })

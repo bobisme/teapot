@@ -95,7 +95,8 @@ fn typed_credentials_never_reach_the_audit_log_and_the_row_still_says_where() {
         holds_marker(&text)
     );
     // What was sent where: method, host, path, header and parameter names.
-    assert_eq!(row["method"], "POST", "{row:#}");
+    // bn-13yf round 10: the method has no class: its size.
+    assert_eq!(row["method"], "[REDACTED 4 bytes]", "{row:#}");
     let recorded = row["url"].as_str().expect("the URL");
     assert!(
         recorded.contains(&host) && recorded.contains("/app/p"),
@@ -302,7 +303,8 @@ fn rule_arguments_and_run_words_never_reach_the_audit_log() {
     // block: kind, filter and name kept; it takes no arguments.
     assert_eq!(rules[0]["kind"], "block", "{text}");
     assert_eq!(rules[0]["filter"], "path:/blocked", "{text}");
-    assert_eq!(rules[0]["name"], "no-ads", "{text}");
+    // bn-13yf round 10: a rule's name has no class: its size.
+    assert_eq!(rules[0]["name"], "[REDACTED 6 bytes]", "{text}");
     assert!(rules[0].get("args").is_none(), "{text}");
     // map-remote: the destination is recorded as a URL (host and path
     // kept, user information gone, a sensitive parameter value masked).
@@ -324,7 +326,7 @@ fn rule_arguments_and_run_words_never_reach_the_audit_log() {
         serde_json::json!([{"name": "Authorization", "value": reference(&format!("Bearer {R1}"))}]),
         "{text}"
     );
-    assert_eq!(rules[4]["name"], "auth", "{text}");
+    assert_eq!(rules[4]["name"], "[REDACTED 4 bytes]", "{text}");
     // set-header --remove: only a name, kept.
     assert_eq!(
         rules[5]["args"],
@@ -441,13 +443,16 @@ fn a_script_commands_declared_secret_and_class_keep_typed_values_out_of_the_log(
     assert_eq!(row["label"], "primary", "kept: recorded as given: {row:#}");
     println!("redacted audit row: {row}");
 
-    // Control: the same values under a command that declares nothing.
+    // Control: the same values under a command that declares nothing. Since
+    // bn-13yf round 10 text of no class is recorded as its size, so the
+    // undeclared command's row holds the sizes, not the values.
     let (exit, answer) = world.json(&["acme", "plain", "--key", D3, "--note", D4]);
     assert_eq!(exit, 0, "{answer:#}");
     let plain = rows(&world, "acme.plain");
     assert_eq!(
-        plain[0]["key"], D3,
-        "undeclared: stored as typed: {plain:#?}"
+        plain[0]["key"],
+        format!("[REDACTED {} bytes]", D3.len()),
+        "undeclared: its size: {plain:#?}"
     );
 
     // Nothing the declared command was given is anywhere in the log or jobs.
@@ -456,7 +461,7 @@ fn a_script_commands_declared_secret_and_class_keep_typed_values_out_of_the_log(
         teapot_store::audit::recent(&world.store(), 1000).expect("rows")
     );
     let jobs = job_table(&world);
-    for marker in [D1, D2] {
+    for marker in [D1, D2, D3, D4] {
         assert!(!all.contains(marker), "{marker} in the audit log: {all}");
         assert!(!jobs.contains(marker), "{marker} in the jobs table: {jobs}");
     }

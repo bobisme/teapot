@@ -133,7 +133,7 @@ pub fn read_file(
 /// [`ImportError::BadTag`].
 pub fn check_tag(tag: &str) -> Result<(), ImportError> {
     crate::annotate::validate_tag(tag)
-        .map_err(|_| ImportError::BadTag(tag.chars().take(TAG_MAX).collect()))
+        .map_err(|_| ImportError::BadTag(teapot_core::redact::cut_for_message(tag, TAG_MAX)))
 }
 
 /// What a write stored.

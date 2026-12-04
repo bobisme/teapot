@@ -82,6 +82,10 @@ const REASON_SHOWN: usize = 200;
 const EVIDENCE: usize = 20;
 
 fn shown(text: &str, max: usize) -> String {
+    // bn-13yf: recorded before it is cut, so a cut never hides a credential
+    // from the rules (user information past the cut, half an AWS key).
+    let recorded = teapot_api::registry::message_for_record(text);
+    let text = recorded.as_str();
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.to_owned(),
@@ -734,7 +738,7 @@ async fn record_finding(
         CommandError::system(
             reason::INTERNAL,
             format!(
-                "the race ran but its finding could not be recorded ({}): job {} holds the flows",
+                "the race ran but its finding could not be recorded ({}); job {} holds the flows",
                 e.reason(),
                 result.job
             ),
@@ -1079,7 +1083,7 @@ async fn race_flows(
                 reasons::RACE_ABORTED
             },
             format!(
-                "the race ended before the release ({}): no last byte was written, so the server did nothing; {held} of {} requests were held and closed",
+                "the race ended before the release ({}); no last byte was written, so the server did nothing; {held} of {} requests were held and closed",
                 shown(reason, REASON_SHOWN),
                 out.requested
             ),
@@ -1090,7 +1094,7 @@ async fn race_flows(
         let error = CommandError::system(
             reasons::RACE_ABORTED,
             format!(
-                "the HTTP/2 release outcome is uncertain ({}): {} terminal frames were definitely accepted, {} requests are ambiguous, and {}/{} release bytes were confirmed; no request is retried",
+                "the HTTP/2 release outcome is uncertain ({}); {} terminal frames were definitely accepted, {} requests are ambiguous, and {}/{} release bytes were confirmed; no request is retried",
                 shown(reason, REASON_SHOWN),
                 out.final_frames_in_one_write,
                 out.release_ambiguous,

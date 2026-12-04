@@ -1335,7 +1335,7 @@ where
                 Some(error) => Err(job.refuse_unsendable(
                     &query,
                     error.code(),
-                    format!("refused ({}): {error}", error.code()),
+                    format!("refused ({}); {error}", error.code()),
                 )),
                 None => {
                     job.decide_request_for_wire(

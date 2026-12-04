@@ -589,7 +589,7 @@ fn target_error(part: &'static str, target: &[u8]) -> ApplyErrorKind {
 fn clip_lossy(bytes: &[u8], max: usize) -> String {
     let text = String::from_utf8_lossy(bytes);
     match text.char_indices().nth(max) {
-        Some((end, _)) => format!("{}...", &text[..end]),
+        Some((end, _)) => super::cut_or_withheld(&text, end),
         None => text.into_owned(),
     }
 }

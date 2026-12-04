@@ -747,7 +747,7 @@ async fn capture_header(
         AdviceLevel::Info,
         "header-session",
         format!(
-            "flow {flow} is no login but sends a bearer token (fingerprint {print}): session {name} {} it as its Authorization header to {origin}; there is no login macro, so when the token stops working capture a fresh one",
+            "flow {flow} is no login but sends a bearer token (fingerprint {print}); session {name} {} it as its Authorization header to {origin}; there is no login macro, so when the token stops working capture a fresh one",
             if args.dry_run { "would send" } else { "sends" }
         ),
     ));

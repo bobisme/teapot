@@ -513,7 +513,7 @@ pub struct Skipped {
 /// `admit()` refused: the job is over. Stop sending and call
 /// [`JobHandle::finish`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("job {id} has ended ({state}, {reason}): {message}")]
+#[error("job {id} has ended ({state}, {reason}); {message}")]
 pub struct JobEnded {
     /// The job.
     pub id: u64,
@@ -570,7 +570,7 @@ impl EndRow {
             Self::Unwritten(why) => (
                 JOB_ROW_UNWRITTEN,
                 format!(
-                    "job {id}'s end row could not be written ({why}): `teapot jobs list` will not show how it ended"
+                    "job {id}'s end row could not be written ({why}); `teapot jobs list` will not show how it ended"
                 ),
             ),
         };
@@ -765,7 +765,9 @@ impl Shared {
         *end = Some(End {
             state,
             reason: reason.to_owned(),
-            message: message.to_owned(),
+            // bn-13yf: the end message is stored in the job row and shown by
+            // `jobs show`; it is recorded like an error message.
+            message: teapot_api::registry::message_for_record(message),
         });
         drop(end);
         self.end_notify.notify_waiters();

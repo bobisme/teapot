@@ -313,7 +313,7 @@ async fn check(engine: &EngineCtx, name: &str, job: JobId, script: &str) -> OpRe
         .filter(|n| engine.sessions.sessions().with(n, |_| ()).is_some());
     let Some(session) = known else {
         return Err(op_error(&CommandError::from(&SessionSendError::Unknown(
-            name.chars().take(64).collect(),
+            teapot_core::redact::cut_for_message(name, 64),
         ))));
     };
     probe(engine, &session, job, script)

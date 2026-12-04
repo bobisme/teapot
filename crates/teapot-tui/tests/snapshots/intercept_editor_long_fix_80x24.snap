@@ -12,7 +12,7 @@
  │                                                                            │
  │ ── destination: use absolute URL ───────────────────────────────────────── │
  │ Becomes originated: the scope and the pass check it.                       │
- │ Not forwarded (out-of-scope, exit 4):                                      │
+ │ Not forwarded (out-of-scope, exit 4);                                      │
  │ customer-onboarding-and-configuration-uploader.us-west-2.enterprise-region │
  │ al-staging.example.test is in scope only for another scheme, port or path  │
  │ Fix: teapot scope add                                                      │

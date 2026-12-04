@@ -311,7 +311,7 @@ pub(super) fn target(text: &str) -> Result<Target, CommandError> {
             "bad-finding",
             format!(
                 "`{}` is neither a finding id (a number from `findings list`) nor a fingerprint (f1- and 32 hex digits)",
-                text.chars().take(48).collect::<String>().escape_debug()
+                teapot_api::registry::clipped_for_record(text, 48).escape_debug()
             ),
         )
         .with_fix("teapot findings list")
@@ -1278,13 +1278,11 @@ fn move_in_store(
     let mut line = format!("{}: {reason}", step.label());
     if before == FindingState::Dismissed {
         // `reopen` clears the dismissal; its reason stays in the note.
-        let old: String = row
-            .dismissed_reason
-            .as_deref()
-            .unwrap_or_default()
-            .chars()
-            .take(200)
-            .collect();
+        // bn-13yf round 11: whole, or withheld when a cut could hide a value.
+        let old = teapot_core::redact::cut_for_message(
+            row.dismissed_reason.as_deref().unwrap_or_default(),
+            200,
+        );
         let _ = write!(line, " (was dismissed: {old})");
     }
     let note = with_line(row.note.as_deref(), &line);

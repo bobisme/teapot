@@ -62,7 +62,8 @@ pub use error::{CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryErro
 pub use middleware::{Invocation, Middleware, Outcome, Prepare, Prepared, Replacement};
 pub use paths::resolve_paths;
 pub use redaction::{
-    Recorded, class_by_name, filter_for_record, reference, text_for_record, url_for_record,
+    Recorded, class_by_name, clipped_for_record, filter_for_record, message_for_record, reference,
+    text_for_record, url_for_record,
 };
 pub use schema::{ArgKind, ArgSpec, CommandInfo, CommandSchema, ValueType, error_schema};
 
@@ -629,7 +630,7 @@ fn check_args(info: &CommandInfo, args: &Value) -> Result<Value, CommandError> {
 /// command has a look (`Preview`, as `scripts trust` has), the look first:
 /// the same line with `--dry-run`, which an agent may run and show a person
 /// before the person confirms.
-fn person_command(info: &CommandInfo, args: &Value) -> (String, bool) {
+fn person_command(info: &CommandInfo, args: &Value) -> (String, bool, bool) {
     recorded_line(info, args, true)
 }
 
@@ -648,13 +649,32 @@ pub const fn redacted_note(redacted: bool) -> &'static str {
     if redacted { REDACTED_COMMAND_NOTE } else { "" }
 }
 
-/// The line for `args` in the form the audit log records them, and
-/// whether recording changed it ([`call_command`] for a value).
-pub(crate) fn recorded_line(info: &CommandInfo, args: &Value, preview: bool) -> (String, bool) {
-    let recorded = info.redact(args);
-    let line = command_line(info, &recorded, preview);
+/// The line for `args` as it is printed back to its caller
+/// ([`CommandInfo::for_line`]), whether that changed it, and whether it
+/// holds text the record keeps as a size alone
+/// ([`CommandInfo::for_record`]; such a line is never stored).
+pub(crate) fn recorded_line(
+    info: &CommandInfo,
+    args: &Value,
+    preview: bool,
+) -> (String, bool, bool) {
+    let printed = info.for_line(args);
+    let line = command_line(info, &printed, preview);
     let redacted = line != command_line(info, args, preview);
-    (line, redacted)
+    // Held when the line shows text the record keeps as a size. A value equal
+    // to its declared default is not on the line, so it is compared as it is.
+    let mut record = info.for_record(args);
+    if let (Value::Object(record), Value::Object(printed)) = (&mut record, &printed) {
+        for arg in info.args() {
+            if let Some(value) = printed.get(&arg.name)
+                && arg.default.as_ref() == Some(value)
+            {
+                record.insert(arg.name.clone(), value.clone());
+            }
+        }
+    }
+    let held = line != command_line(info, &record, preview);
+    (line, redacted, held)
 }
 
 /// The line of a call of `K` with `args`, as the CLI takes it, in its
@@ -662,7 +682,7 @@ pub(crate) fn recorded_line(info: &CommandInfo, args: &Value, preview: bool) -> 
 ///
 /// bn-36jp: a derived command is printed, stored in job rows and results
 /// and repeated in advice, so it is built from the arguments as the audit
-/// log records them ([`CommandInfo::redact`]): a URL argument (`target`,
+/// log records them ([`CommandInfo::for_line`]): a URL argument (`target`,
 /// `url`, ...) without user information and with sensitive or
 /// secret-formatted parameter values masked (`[REDACTED]`); an argument
 /// whose recorded form is a reference (a header, a cookie, a body) is left
@@ -672,8 +692,8 @@ pub(crate) fn recorded_line(info: &CommandInfo, args: &Value, preview: bool) -> 
 pub fn call_command<K: Command>(args: &K::Args) -> Option<CommandLine> {
     let info = CommandInfo::of::<K>().ok()?;
     let value = serde_json::to_value(args).ok()?;
-    let (line, redacted) = recorded_line(&info, &value, false);
-    Some(CommandLine::from_call(line, redacted))
+    let (line, redacted, held) = recorded_line(&info, &value, false);
+    Some(CommandLine::from_call_held(line, redacted, held))
 }
 
 /// The call's own words and arguments as the CLI takes them (secret
@@ -775,8 +795,8 @@ fn confirm(info: &CommandInfo, level: Destructive, request: &Request) -> Result<
     // message with the note, and no fix is given.
     Err(match level {
         Destructive::HumanOnly => {
-            let (line, redacted) = person_command(info, &request.args);
-            let line = CommandLine::from_call(line, redacted);
+            let (line, redacted, held) = person_command(info, &request.args);
+            let line = CommandLine::from_call_held(line, redacted, held);
             CommandError::refused(
                 reason::HUMAN_CONFIRMATION_REQUIRED,
                 format!("teapot {words} needs a person to confirm it at a terminal"),
@@ -786,8 +806,8 @@ fn confirm(info: &CommandInfo, level: Destructive, request: &Request) -> Result<
         Destructive::Confirm | Destructive::Reversible => {
             // bn-slr6 (bn-7121): the whole call with --yes, so the fix runs as
             // printed (it was the command's words alone).
-            let (line, redacted) = recorded_line(info, &request.args, false);
-            let line = CommandLine::from_call(format!("{line} --yes"), redacted);
+            let (line, redacted, held) = recorded_line(info, &request.args, false);
+            let line = CommandLine::from_call_held(format!("{line} --yes"), redacted, held);
             CommandError::usage(
                 reason::CONFIRMATION_REQUIRED,
                 format!("teapot {words} is destructive; confirm it with --yes"),
@@ -906,7 +926,8 @@ fn downcast<K: Command>(parsed: Parsed) -> Result<K::Args, CommandError> {
 }
 
 fn finish<K: Command>(reply: Reply<K::Output>) -> Result<Envelope, CommandError> {
-    let value = serde_json::to_value(&reply.value).map_err(|e| {
+    // The reply to the caller: its lines run as printed.
+    let value = envelope::for_person(|| serde_json::to_value(&reply.value)).map_err(|e| {
         CommandError::system(reason::INTERNAL, format!("result did not serialize: {e}"))
     })?;
     Ok(Envelope {

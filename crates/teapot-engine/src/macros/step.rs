@@ -56,9 +56,8 @@ impl MacroEach {
                 reasons::BAD_STEP,
                 format!(
                     "--macro-each takes `once` or `request`, not `{}`",
-                    other
+                    teapot_api::registry::clipped_for_record(other, 64)
                         .chars()
-                        .take(64)
                         .map(|c| if c.is_control() { '?' } else { c })
                         .collect::<String>()
                 ),

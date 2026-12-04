@@ -406,6 +406,10 @@ expression: pretty(schema)
             ],
             "description": "The same scan with `--methods all --yes`; null when none were\nskipped. Built from the arguments as they are recorded (a\nURL target without user information, secret values masked)."
           },
+          "command_held": {
+            "description": "`command` holds text of no class the caller typed (bn-13yf),\nso it is printed to the caller and stored as null.",
+            "type": "boolean"
+          },
           "command_redacted": {
             "description": "The recorded form of the arguments changed `command` (user\ninformation removed or a value masked): it is not the call as typed.",
             "type": "boolean"
@@ -845,6 +849,10 @@ expression: pretty(schema)
               }
             ],
             "description": "The same scan in the thorough profile, which sends the\nchecks that need a reaction to silent points too; absent when no\nplanned check waits for one. Built from the arguments as they are\nrecorded (a URL target without user information, secret values\nmasked)."
+          },
+          "command_held": {
+            "description": "`command` holds text of no class the caller typed (bn-13yf),\nso it is printed to the caller and stored as null.",
+            "type": "boolean"
           },
           "command_redacted": {
             "description": "The recorded form of the arguments changed `command`: it is\nnot the call as typed.",

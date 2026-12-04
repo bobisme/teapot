@@ -247,7 +247,7 @@ fn unknown(id: &str) -> CommandError {
         CLIENT_UNKNOWN,
         format!(
             "no client {:?} is attached to this engine",
-            id.chars().take(64).collect::<String>()
+            teapot_api::registry::clipped_for_record(id, 64)
         ),
     )
     .with_fix("teapot clients list")

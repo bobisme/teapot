@@ -336,7 +336,7 @@ pub enum Cause {
     },
     /// The step budget ran out before the run finished.
     #[error(
-        "did not finish within max_steps {max_steps} (steps {steps}, virtual time {now_nanos} ns): \
+        "did not finish within max_steps {max_steps} (steps {steps}, virtual time {now_nanos} ns); \
          a livelock, or a scenario that needs a bigger Lab::max_steps"
     )]
     StepLimit {

@@ -488,8 +488,9 @@ url = "http://{APP}/app/profile"
 }
 
 /// alice's other login macro: the app's login form, then its POST. The POST
-/// also carries an `X-CSRF` header the recorded macro had, a literal (not a
-/// macro variable, and a name the redaction rules do not mask), so CSRF
+/// also carries an `X-CSRF-Guard` header the recorded macro had, a literal
+/// (not a macro variable, and a name the redaction rules do not mask: bn-13yf
+/// round 12 masks `X-CSRF` itself, an `X-` form of `csrf`), so CSRF
 /// tracking takes it for a token of the session's: the step takes the
 /// session's CSRF turn.
 const CSRF_LOGIN: &str = "login-csrf";
@@ -518,7 +519,7 @@ method = "POST"
 url = "http://{APP}/app/login"
 headers = [
     ["Content-Type", "application/x-www-form-urlencoded"],
-    ["X-CSRF", "stale"],
+    ["X-CSRF-Guard", "stale"],
 ]
 body = {{ text = "username=alice&password={{{{secret:alice.password}}}}&csrf_token={{{{login_csrf}}}}&next=/app/account" }}
 
@@ -1859,7 +1860,7 @@ fn a_login_step_that_carries_a_csrf_token_takes_the_turn_the_source_fetch_let_go
         })
         .expect("the login's POST");
     assert!(
-        step.request.headers.get(b"x-csrf").is_some(),
+        step.request.headers.get(b"x-csrf-guard").is_some(),
         "the login step carried its token"
     );
 }

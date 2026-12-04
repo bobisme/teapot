@@ -123,6 +123,10 @@ struct Stored {
 }
 
 fn clip(text: &str) -> String {
+    // bn-13yf: recorded before it is cut, so a cut never hides a credential
+    // from the rules (user information past the cut, half an AWS key).
+    let recorded = teapot_api::registry::message_for_record(text);
+    let text = recorded.as_str();
     text.chars()
         .take(CLIP)
         .map(|c| if c.is_control() { '?' } else { c })
@@ -602,7 +606,7 @@ fn session_auth(
             AdviceLevel::Warn,
             "seeds-outside-origins",
             format!(
-                "{} of {seeds_n} seed(s) are not at session {name}'s origins ({}): a browser \
+                "{} of {seeds_n} seed(s) are not at session {name}'s origins ({}); a browser \
                  crawl sends {} to none of their requests",
                 seeds_n - auth.header_seeds,
                 auth.origins.join(", "),

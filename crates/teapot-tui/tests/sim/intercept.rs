@@ -996,7 +996,7 @@ fn a_types_a_rule_in_the_overlay_and_enter_adds_exactly_one() {
     assert_eq!(top(&sim), Some("intercept"), "no result popup");
     let text = sim.screen(LARGE.0, LARGE.1).text();
     assert!(
-        text.contains("Added rule 2 (intercept-2): flows that match status:5xx pause"),
+        text.contains("Added rule 2 (intercept-2); flows that match status:5xx pause"),
         "{text}"
     );
     assert!(
@@ -1030,7 +1030,7 @@ fn the_rule_field_offers_the_selection_and_keeps_a_refusal_in_place() {
     let text = sim.screen(LARGE.0, LARGE.1).text();
     assert!(text.contains("New rule: host:shop.example.test"), "{text}");
     assert!(
-        text.contains("Not added (config-locked): the config is locked by another writer"),
+        text.contains("Not added (config-locked); the config is locked by another writer"),
         "{text}"
     );
     // Enter again sends it again, once; now it is added.

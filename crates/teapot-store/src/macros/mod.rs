@@ -330,7 +330,9 @@ fn line_column(text: &str, offset: usize) -> (usize, usize) {
 fn clean_message(message: &str, rules: &Redactor) -> String {
     let masked = rules.text(message);
     let mut out = String::new();
-    for c in masked.chars().take(300) {
+    // bn-13yf: never cut before the record: a long text that could hide a
+    // credential is withheld whole.
+    for c in teapot_core::redact::cut_for_message(&masked, 300).chars() {
         if c.is_control() {
             out.extend(c.escape_debug());
         } else {

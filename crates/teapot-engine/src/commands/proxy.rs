@@ -1205,7 +1205,7 @@ pub fn audit_start(started: &Started, args: &ProxyStartArgs, client: ClientKind)
         // bn-37b2: through the registry's redaction like every other row
         // (`--mode upstream:<url>` is recorded as a URL).
         args: CommandInfo::of_streaming::<ProxyStart>().map_or(Value::Null, |info| {
-            info.redact(&serde_json::to_value(args).unwrap_or(Value::Null))
+            info.for_record(&serde_json::to_value(args).unwrap_or(Value::Null))
         }),
         destructive: Destructive::Reversible,
         confirmation: Confirmation::None,

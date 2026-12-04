@@ -206,7 +206,10 @@ pub struct WholeRequest {
 ///
 /// JSON form: an object with an `op` name and its fields. Applying checks
 /// every field again, so a list read from JSON is as safe as a parsed one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+///
+/// `Debug` shows what `Display` shows (bn-13yf): a value is withheld in a
+/// debug line too, since a log or a panic message is a message.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Edit {
     /// `--set json:<path>=<value>`: replace the value at an existing path.
@@ -298,52 +301,66 @@ pub enum Edit {
     },
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
-        Some((end, _)) => format!("{}...", &text[..end]),
+        Some((end, _)) => cut_or_withheld(text, end),
         None => text.to_owned(),
     }
 }
 
+/// `text` cut at byte `end` with `...`, for a message (bn-13yf). A cut can
+/// split a URL's user information from its `@`, or an AWS key from its
+/// pattern, and the rules that record the message would no longer see
+/// them: text that holds a URL or a secret format is withheld whole
+/// ([`VALUE_WITHHELD`]) instead of cut.
+pub(crate) fn cut_or_withheld(text: &str, end: usize) -> String {
+    if text.contains("://") || crate::redact::Redactor::standard().text(text) != text {
+        return VALUE_WITHHELD.to_owned();
+    }
+    format!("{}...", &text[..end])
+}
+
+/// What an edit's message shows in place of a value (bn-13yf): a value
+/// typed on a command line may be a credential under any name, so a message
+/// names where the edit goes and never what it writes.
+pub const VALUE_WITHHELD: &str = "[REDACTED]";
+
 impl fmt::Display for Edit {
-    /// The edit as a command-line flag, clipped for messages.
+    /// The edit as a command-line flag, for messages: the location, the
+    /// path and the name kept, the value withheld ([`VALUE_WITHHELD`]).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const V: &str = VALUE_WITHHELD;
         match self {
-            Self::Json { path, value } => {
-                let value = serde_json::to_string(value).unwrap_or_default();
-                write!(f, "--set json:{path}={}", clip(&value, 60))
-            }
-            Self::JsonAdd { path, value } => {
-                let value = serde_json::to_string(value).unwrap_or_default();
-                write!(f, "--set json+:{path}={}", clip(&value, 60))
-            }
+            Self::Json { path, .. } => write!(f, "--set json:{path}={V}"),
+            Self::JsonAdd { path, .. } => write!(f, "--set json+:{path}={V}"),
             Self::JsonRemove { path } => write!(f, "--set json-:{path}"),
             Self::FormRemove { name } => write!(f, "--set form-:{}", clip(name, 40)),
             Self::QueryRemove { name } => write!(f, "--set query-:{}", clip(name, 40)),
             Self::CookieRemove { name } => write!(f, "--set cookie-:{}", clip(name, 40)),
-            Self::Form { name, value } => {
-                write!(f, "--set form:{}={}", clip(name, 40), clip(value, 60))
-            }
-            Self::Query { name, value } => {
-                write!(f, "--set query:{}={}", clip(name, 40), clip(value, 60))
-            }
-            Self::Cookie { name, value } => {
-                write!(f, "--set cookie:{}={}", clip(name, 40), clip(value, 60))
-            }
-            Self::Path { value } => write!(f, "--set path:={}", clip(value, 80)),
-            Self::Method { value } => write!(f, "--set method:={}", clip(value, 40)),
+            Self::Form { name, .. } => write!(f, "--set form:{}={V}", clip(name, 40)),
+            Self::Query { name, .. } => write!(f, "--set query:{}={V}", clip(name, 40)),
+            Self::Cookie { name, .. } => write!(f, "--set cookie:{}={V}", clip(name, 40)),
+            Self::Path { .. } => write!(f, "--set path:={V}"),
+            // bn-13yf: a method is a typed value like any other: an opaque
+            // token typed as a method must not come back in a message.
+            Self::Method { .. } => write!(f, "--set method:={V}"),
             Self::Header { name, value } => {
                 write!(
                     f,
-                    "--header '{}:{}{}'",
+                    "--header '{}:{}'",
                     clip(name, 40),
-                    if value.is_some() { " " } else { "" },
-                    clip(value.as_deref().unwrap_or_default(), 60)
+                    if value.is_some() { " [REDACTED]" } else { "" },
                 )
             }
             Self::Body { content } => write!(f, "--body ({} bytes)", content.as_bytes().len()),
             Self::Request { .. } => f.write_str("the whole-request edit"),
         }
+    }
+}
+
+impl fmt::Debug for Edit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Edit({self})")
     }
 }
 
@@ -641,7 +658,7 @@ impl From<LocateError> for ApplyErrorKind {
 
 /// An edit that could not be applied.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("edit {index} ({edit}): {kind}")]
+#[error("edit {index} ({edit}); {kind}")]
 pub struct ApplyError {
     /// Index of the edit in the list.
     pub index: usize,

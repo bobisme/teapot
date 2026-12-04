@@ -401,7 +401,7 @@ impl Interruption {
 
 /// Admission refused: a pass stop is latched.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("originated traffic is stopped ({reason}): {}", refusal.line_without_fix())]
+#[error("originated traffic is stopped ({reason}); {}", refusal.line_without_fix())]
 pub struct StopRefused {
     /// The stop reason.
     pub reason: StopReason,

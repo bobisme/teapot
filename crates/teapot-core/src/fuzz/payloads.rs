@@ -148,7 +148,7 @@ impl RangeSpec {
 
     fn parse(spec: &str) -> Result<Self, PayloadError> {
         let bad = |why| PayloadError::BadRange {
-            spec: spec.chars().take(64).collect(),
+            spec: crate::redact::cut_for_message(spec, 64),
             why,
         };
         let (bounds, step) = match spec.split_once(':') {
@@ -218,7 +218,7 @@ impl PayloadSpec {
                 if !valid_name(name) {
                     return Err(PayloadError::BadName {
                         kind,
-                        name: name.chars().take(64).collect(),
+                        name: crate::redact::cut_for_message(name, 64),
                     });
                 }
                 return Ok(if kind == "list" {

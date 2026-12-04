@@ -535,6 +535,7 @@ fn scan_report(job: u64) -> ScanReport {
             requests: 30,
             command: None,
             command_redacted: false,
+            command_held: false,
         },
         sent: 143,
         errors: 0,

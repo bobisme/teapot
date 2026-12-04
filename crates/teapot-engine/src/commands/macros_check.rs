@@ -447,7 +447,7 @@ pub(crate) fn unexplained_advice(
         .then_some(word)
     });
     let cause = format!(
-        "{} unexplained ({}): usually the response that issued the value is not one of the \
+        "{} unexplained ({}); usually the response that issued the value is not one of the \
          steps (a rotating token comes in the page before the form), and a cookie comes from \
          the session",
         if names.len() == 1 {
@@ -1074,7 +1074,7 @@ fn stale_finding(e: &Explained, compared: bool, fix: &CommandLine) -> CheckFindi
         rule_kind: Some(kind.to_owned()),
         rule_step: Some(count(source)),
         detail: format!(
-            "step {} sends {} `{name}` ({size}) written literally, but the response of step {source} issued it (a `{kind}` rule would read it): the replay sends the old value",
+            "step {} sends {} `{name}` ({size}) written literally, but the response of step {source} issued it (a `{kind}` rule would read it); the replay sends the old value",
             e.step + 1,
             e.location.as_str(),
         ),

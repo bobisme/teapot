@@ -720,8 +720,10 @@ fn header_name(name: &str) -> Result<(), String> {
 
 /// Text safe to quote in a message: control characters escaped, cut short.
 fn printable(text: &str) -> String {
-    text.chars()
-        .take(64)
+    // bn-13yf: never cut before the record: a long text that could hide a
+    // credential is withheld whole.
+    teapot_core::redact::cut_for_message(text, 64)
+        .chars()
         .flat_map(char::escape_default)
         .collect()
 }

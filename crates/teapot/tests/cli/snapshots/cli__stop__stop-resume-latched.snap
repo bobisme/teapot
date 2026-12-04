@@ -7,27 +7,27 @@ exit 0
 --- stdout
 cancelled   -
 generation  <n>
-latched     at=<time>, fix=once the owner restores approval, run `teapot resume --project <root>/p`, message=refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it, reason=pass-revoked, resumable=true
+latched     at=<time>, fix=once the owner restores approval, run `teapot resume --project <root>/p`, message=refused (revoked); the owner revoked this pass; stop. Nothing more is permitted under it, reason=pass-revoked, resumable=true
 reason      operator
 running     true
-Warn: a pass stop is latched (pass-revoked): refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it
+Warn: a pass stop is latched (pass-revoked); refused (revoked); the owner revoked this pass; stop. Nothing more is permitted under it
 --- stderr
 
 $ teapot stop --json
 exit 0
 --- stdout
-{"stop":{"cancelled":[],"generation":<n>,"latched":{"at":"<time>","fix":"once the owner restores approval, run `teapot resume --project <root>/p`","message":"refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it","reason":"pass-revoked","resumable":true},"reason":"operator","running":true},"advice":[{"level":"warn","type":"pass-stop-latched","message":"a pass stop is latched (pass-revoked): refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it"}]}
+{"stop":{"cancelled":[],"generation":<n>,"latched":{"at":"<time>","fix":"once the owner restores approval, run `teapot resume --project <root>/p`","message":"refused (revoked); the owner revoked this pass; stop. Nothing more is permitted under it","reason":"pass-revoked","resumable":true},"reason":"operator","running":true},"advice":[{"level":"warn","type":"pass-stop-latched","message":"a pass stop is latched (pass-revoked); refused (revoked); the owner revoked this pass; stop. Nothing more is permitted under it"}]}
 --- stderr
 
 $ teapot resume
 exit 4
 --- stdout
 --- stderr
-Error: originated traffic is stopped (pass-revoked): refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it (pass-revoked)
+Error: originated traffic is stopped (pass-revoked); refused (revoked); the owner revoked this pass; stop. Nothing more is permitted under it (pass-revoked)
 Fix: once the owner restores approval, run `teapot resume --project <root>/p`
 
 $ teapot resume --json
 exit 4
 --- stdout
 --- stderr
-{"error":{"code":4,"fix":"once the owner restores approval, run `teapot resume --project <root>/p`","message":"originated traffic is stopped (pass-revoked): refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it","reason":"pass-revoked"},"advice":[]}
+{"error":{"code":4,"fix":"once the owner restores approval, run `teapot resume --project <root>/p`","message":"originated traffic is stopped (pass-revoked); refused (revoked); the owner revoked this pass; stop. Nothing more is permitted under it","reason":"pass-revoked"},"advice":[]}

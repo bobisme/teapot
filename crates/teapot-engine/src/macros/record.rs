@@ -655,7 +655,7 @@ pub enum BuildError {
     },
     /// A request body that was not captured whole.
     #[error(
-        "step {step} (flow {flow}): the request body was not captured whole, so it cannot be sent again"
+        "step {step} (flow {flow}); the request body was not captured whole, so it cannot be sent again"
     )]
     BodyCut {
         /// The step, from 1.
@@ -664,7 +664,7 @@ pub enum BuildError {
         flow: u64,
     },
     /// A part of the request that is not text where the file needs text.
-    #[error("step {step} (flow {flow}): the {part} is not UTF-8 text, which a macro file needs")]
+    #[error("step {step} (flow {flow}); the {part} is not UTF-8 text, which a macro file needs")]
     NotText {
         /// The step, from 1.
         step: usize,
@@ -675,7 +675,7 @@ pub enum BuildError {
     },
     /// A binary body that holds a value that must be a reference.
     #[error(
-        "step {step} (flow {flow}): the request body is binary and holds a value that must be a reference; a binary body cannot hold one"
+        "step {step} (flow {flow}); the request body is binary and holds a value that must be a reference; a binary body cannot hold one"
     )]
     BinaryWithReference {
         /// The step, from 1.
@@ -739,6 +739,10 @@ const NOT_COPIED: &[&str] = &[
 const NAME_CLIP: usize = 128;
 
 fn clip(text: &str) -> String {
+    // bn-13yf: recorded before it is cut, so a cut never hides a credential
+    // from the rules (user information past the cut, half an AWS key).
+    let recorded = teapot_api::registry::message_for_record(text);
+    let text = recorded.as_str();
     let mut out: String = text.chars().take(NAME_CLIP).collect();
     if text.chars().count() > NAME_CLIP {
         out.push_str("...");

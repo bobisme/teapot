@@ -117,14 +117,45 @@ pub fn parse_edits(
 /// A [`ParseError`] naming the argument; for an unknown location it names the
 /// nearest one.
 pub fn parse_set(arg: &str, reader: &mut dyn SourceReader) -> Result<Edit, ParseError> {
-    parse_set_inner(arg, reader).map_err(|kind| ParseError::new(&format!("--set {arg}"), kind))
+    parse_set_inner(arg, reader).map_err(|kind| ParseError::new(&shown_set(arg), kind))
+}
+
+/// `--set ARG` as an error names it (bn-13yf): the location, path and name
+/// kept, the value withheld; a value `@FILE` is a file name and kept. A
+/// value typed on a command line may be a credential under any name.
+fn shown_set(arg: &str) -> String {
+    const V: &str = super::VALUE_WITHHELD;
+    match arg.split_once('=') {
+        Some((point, value)) if value.starts_with('@') && !value.starts_with("@@") => {
+            format!("--set {point}={value}")
+        }
+        Some((point, _)) => format!("--set {point}={V}"),
+        // A removal (`query-:name`) names a field and writes nothing.
+        None => match arg.split_once(':') {
+            Some((location, _)) if location.trim_end().ends_with('-') => format!("--set {arg}"),
+            Some((location, _)) => format!("--set {location}:{V}"),
+            None => format!("--set {V}"),
+        },
+    }
+}
+
+/// `--header ARG` as an error names it (bn-13yf): the name kept, the value
+/// withheld whatever the name. Text with no colon may be the value alone.
+fn shown_header(arg: &str) -> String {
+    const V: &str = super::VALUE_WITHHELD;
+    match arg.split_once(':') {
+        Some((name, value)) if value.trim().is_empty() => format!("--header {name}:"),
+        Some((name, _)) => format!("--header {name}: {V}"),
+        None => format!("--header {V}"),
+    }
 }
 
 fn parse_set_inner(arg: &str, reader: &mut dyn SourceReader) -> Result<Edit, ParseErrorKind> {
     let (location_text, rest) = arg.split_once(':').ok_or(ParseErrorKind::NoLocation)?;
     let location = Location::from_name(location_text.trim()).ok_or_else(|| {
         ParseErrorKind::UnknownLocation {
-            given: location_text.chars().take(40).collect(),
+            // bn-13yf: never cut before the record.
+            given: crate::redact::cut_for_message(location_text, 40),
             nearest: json_path::nearest(location_text, Location::ALL.iter().map(|l| l.name())),
         }
     })?;
@@ -202,7 +233,7 @@ fn parse_set_inner(arg: &str, reader: &mut dyn SourceReader) -> Result<Edit, Par
 /// A [`ParseError`] when there is no colon or the name or value cannot be
 /// written.
 pub fn parse_header(arg: &str) -> Result<Edit, ParseError> {
-    let wrap = |kind| ParseError::new(&format!("--header {arg}"), kind);
+    let wrap = |kind| ParseError::new(&shown_header(arg), kind);
     let (name, value) = arg
         .split_once(':')
         .ok_or_else(|| wrap(ParseErrorKind::HeaderNoColon))?;
@@ -520,6 +551,85 @@ mod tests {
         parse_set(arg, &mut NoSources)
     }
 
+    /// TESTMARKER-13yf-edit-display: one edit of every kind, each value a
+    /// marker; neither `Display` nor `Debug` shows a value. The match has no
+    /// wildcard: a new kind of edit does not compile until it is here.
+    #[test]
+    fn no_edit_shows_its_value() {
+        const M: &str = "OPAQUE-M13";
+        let path = JsonPath::parse_prefix("a").expect("path").0;
+        let every = vec![
+            Edit::Json {
+                path: path.clone(),
+                value: json!(M),
+            },
+            Edit::JsonAdd {
+                path: path.clone(),
+                value: json!({ "k": M }),
+            },
+            Edit::JsonRemove { path },
+            Edit::FormRemove { name: "f".into() },
+            Edit::QueryRemove { name: "q".into() },
+            Edit::CookieRemove { name: "c".into() },
+            Edit::Form {
+                name: "f".into(),
+                value: M.into(),
+            },
+            Edit::Query {
+                name: "q".into(),
+                value: M.into(),
+            },
+            Edit::Cookie {
+                name: "c".into(),
+                value: M.into(),
+            },
+            Edit::Path {
+                value: format!("/{M}"),
+            },
+            Edit::Method { value: M.into() },
+            Edit::Header {
+                name: "X-A".into(),
+                value: Some(M.into()),
+            },
+            Edit::Body {
+                content: WireBytes::new(M.as_bytes().to_vec()),
+            },
+            parse_request_text(format!("{M} /{M} HTTP/1.1\r\nX-A: {M}\r\n\r\n{M}").as_bytes())
+                .expect("a request"),
+        ];
+        let mut seen = [false; 14];
+        for edit in &every {
+            let at = match edit {
+                Edit::Json { .. } => 0,
+                Edit::JsonAdd { .. } => 1,
+                Edit::JsonRemove { .. } => 2,
+                Edit::FormRemove { .. } => 3,
+                Edit::QueryRemove { .. } => 4,
+                Edit::CookieRemove { .. } => 5,
+                Edit::Form { .. } => 6,
+                Edit::Query { .. } => 7,
+                Edit::Cookie { .. } => 8,
+                Edit::Path { .. } => 9,
+                Edit::Method { .. } => 10,
+                Edit::Header { .. } => 11,
+                Edit::Body { .. } => 12,
+                Edit::Request { .. } => 13,
+            };
+            seen[at] = true;
+            let shown = edit.to_string();
+            assert!(!shown.contains("OPAQUE"), "{shown}");
+            let debug = format!("{edit:?} {every:?}");
+            assert!(!debug.contains("OPAQUE"), "{debug}");
+            let failed = crate::edit::ApplyError {
+                index: 0,
+                edit: edit.to_string(),
+                kind: crate::edit::ApplyErrorKind::EmptyBody,
+            };
+            assert!(!format!("{failed} {failed:?}").contains("OPAQUE"));
+        }
+        assert!(seen.iter().all(|s| *s), "one edit of every kind");
+    }
+
     #[test]
     fn a_whole_response_text_is_status_headers_and_body() {
         let text = parse_response_text(b"HTTP/1.1 418 Teapot\nX-A: 1\n\nbody").expect("parses");
@@ -570,7 +680,7 @@ mod tests {
         assert_eq!(
             set("path:/v2/x?"),
             Err(ParseError::new(
-                "--set path:/v2/x?",
+                "--set path:[REDACTED]",
                 ParseErrorKind::Invalid(FieldProblem::PathForm)
             ))
         );
@@ -638,10 +748,73 @@ mod tests {
         assert!(err.to_string().contains("did you mean `json-`?"), "{err}");
     }
 
+    /// bn-13yf: an edit that does not parse or apply is named by where it
+    /// goes; the value typed is withheld whatever its name, because a value
+    /// under a neutral name may be a credential all the same.
+    #[test]
+    fn errors_never_show_the_value_typed() {
+        const V: &str = "N13yfValue-6b2d";
+        let mut shown = Vec::new();
+        for arg in [
+            format!("jsn:ref={V}"),
+            format!("query:ref={V}"),
+            format!("path:/a?{V}"),
+            format!("method:{V}\u{7f}"),
+            V.to_owned(),
+        ] {
+            if let Err(e) = set(&arg) {
+                shown.push((arg, e.to_string()));
+            }
+        }
+        for arg in [
+            format!("X-Thing {V}"),
+            format!("X Thing: {V}"),
+            format!("X-A: {V}\u{1}"),
+        ] {
+            let e = parse_header(&arg).expect_err("does not parse");
+            shown.push((arg, e.to_string()));
+        }
+        assert!(shown.len() >= 7, "{shown:?}");
+        for (arg, text) in &shown {
+            assert!(!text.contains(V), "{arg:?}: {text}");
+        }
+        // The point, the header name and a file stay.
+        assert_eq!(
+            shown_set("query:ref=@vals.txt"),
+            "--set query:ref=@vals.txt"
+        );
+        assert_eq!(shown_set("query-:ref"), "--set query-:ref");
+        assert_eq!(shown_header("X-Debug:"), "--header X-Debug:");
+        assert_eq!(
+            shown_header("X-Api-Key: v"),
+            "--header X-Api-Key: [REDACTED]"
+        );
+        // An applied edit as a message: no value either.
+        for edit in [
+            Edit::Query {
+                name: "ref".into(),
+                value: V.into(),
+            },
+            Edit::Header {
+                name: "X-Thing".into(),
+                value: Some(V.into()),
+            },
+            Edit::Path {
+                value: format!("/{V}"),
+            },
+            Edit::Json {
+                path: JsonPath::parse("a").expect("path"),
+                value: serde_json::json!(V),
+            },
+        ] {
+            assert!(!edit.to_string().contains(V), "{edit}");
+        }
+    }
+
     #[test]
     fn errors_name_the_edit_and_the_nearest_location() {
         let err = set("jsn:a=1").expect_err("should fail");
-        assert_eq!(err.arg, "--set jsn:a=1");
+        assert_eq!(err.arg, "--set jsn:a=[REDACTED]");
         assert!(matches!(
             err.kind,
             ParseErrorKind::UnknownLocation {

@@ -135,14 +135,12 @@ fn describe(tok: Option<&Token>, source_len: usize) -> (String, Span) {
 }
 
 /// Keep error messages short when the offending word is long.
+///
+/// bn-13yf: a long word that could hide a credential is withheld whole,
+/// never cut ([`crate::redact::cut_for_message`]): the cut would split it
+/// from what marks it for the record (user information from its `@`).
 fn clip(s: &str) -> String {
-    const MAX: usize = 40;
-    if s.chars().count() <= MAX {
-        s.to_owned()
-    } else {
-        let head: String = s.chars().take(MAX).collect();
-        format!("{head}...")
-    }
+    crate::redact::cut_for_message(s, 40)
 }
 
 impl Parser {

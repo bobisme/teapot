@@ -671,7 +671,7 @@ impl FromStr for ShapeKey {
         if ok {
             Ok(Self(text.to_owned()))
         } else {
-            Err(BadShapeKey(text.chars().take(80).collect()))
+            Err(BadShapeKey(crate::redact::cut_for_message(text, 80)))
         }
     }
 }

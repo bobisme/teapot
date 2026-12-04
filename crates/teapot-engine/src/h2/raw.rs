@@ -168,7 +168,7 @@ impl fmt::Display for FrameReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "HTTP/2 frame read failed after {} captured bytes ({}): {}",
+            "HTTP/2 frame read failed after {} captured bytes ({}); {}",
             self.bytes.len(),
             self.code,
             self.reason

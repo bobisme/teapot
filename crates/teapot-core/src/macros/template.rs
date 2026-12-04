@@ -578,12 +578,11 @@ fn bad(what: &'static str, name: &str, rule: &'static str) -> TemplateErrorKind 
 
 /// At most 64 characters, escaped for one line.
 pub(crate) fn clip(text: &str) -> String {
-    let clipped: String = text.chars().take(64).collect();
-    let mut out = clipped.escape_debug().to_string();
-    if clipped.len() < text.len() {
-        out.push('…');
-    }
-    out
+    // bn-13yf: never cut before the record: a long text that could hide a
+    // credential is withheld whole.
+    crate::redact::cut_for_message(text, 64)
+        .escape_debug()
+        .to_string()
 }
 
 #[cfg(test)]

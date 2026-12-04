@@ -296,6 +296,95 @@ fn the_marker_is_in_every_unredacted_output_and_in_none_of_the_redacted_ones() {
     }
 }
 
+/// bn-13yf round 13: a `token="..."` whose value holds an escaped quote, and
+/// a plain `password=`, and a JSON key spelled with an escape
+/// (`{"pass\u0077ord": ..}`, bn-13yf round 14), in a flow's error (its one free text besides the
+/// messages, which `planted` fills): every redacted export, in every format,
+/// view and part, holds neither (TESTMARKER-13yf-har-escaped-quote).
+#[test]
+fn a_flow_error_with_an_escaped_quote_in_a_token_is_withheld() {
+    const SECRET: &str = "SECRET13yf";
+    const PLAIN: &str = "PLAINPW13yf";
+    // bn-13yf round 14: a JSON key spelled with an escape (`\u0077` for
+    // `w`, built here so no tool decodes it first), and plain.
+    const OPAQUE: &str = "OPAQUE13YF";
+    let key = format!("pass{}u0077ord", '\\');
+    let mut flow = planted();
+    flow.error = Some(format!(
+        r#"upstream said token="pre\"{SECRET}" and more, password={PLAIN}, {{"{key}":"{OPAQUE}"}} {{"password":"{OPAQUE}"}}"#
+    ));
+    let unredacted = outputs(&flow, false);
+    assert!(
+        unredacted
+            .iter()
+            .any(|(name, bytes)| name.starts_with("har")
+                && contains(bytes, SECRET)
+                && contains(bytes, PLAIN)
+                && contains(bytes, OPAQUE)),
+        "the plant must be in the HAR to prove anything"
+    );
+    for (name, bytes) in outputs(&flow, true) {
+        for marker in [SECRET, PLAIN, OPAQUE] {
+            assert!(
+                !contains(&bytes, marker),
+                "{name} leaks {marker}:\n{}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+    }
+}
+
+/// bn-13yf round 16 (th-1b61vc): every redacted export format reads a
+/// field by the one header-kind decision, in a flow's error text and in a
+/// header under a lookalike name: every cookie of a `Cookie` field, every
+/// parameter of a (lookalike) `Authorization` field, a `Set-Cookie` value.
+#[test]
+fn every_export_masks_every_field_by_its_kind() {
+    const MARKERS: [&str; 9] = [
+        "FLDC1X", "FLDC2X", "FLDRX", "FLDNX", "FLDPX", "FLDSX", "HDRRX", "HDRNX", "HDRCX",
+    ];
+    let mut flow = planted();
+    flow.error = Some(
+        "upstream sent Cookie: first=FLDC1X; second=FLDC2X\n\
+         then Authorizati\u{43e}n: Digest realm=FLDRX, nonce=FLDNX, response=FLDPX\n\
+         and Set-Cookie: sid=FLDSX; Path=/; HttpOnly"
+            .to_owned(),
+    );
+    flow.request.headers.push(
+        "Authorizati\u{43e}n",
+        b"Digest realm=HDRRX, nonce=HDRNX".as_slice(),
+    );
+    flow.request
+        .headers
+        .push("\u{421}ookie", b"a=HDRCX; b=HDRCX".as_slice());
+    // Each marker reaches some format unredacted.
+    let unredacted = outputs(&flow, false);
+    for marker in MARKERS {
+        assert!(
+            unredacted.iter().any(|(_, bytes)| contains(bytes, marker)),
+            "the plant {marker} must be in an export to prove anything"
+        );
+    }
+    // Every format and marker is counted before the test fails.
+    let mut held = Vec::new();
+    for (name, bytes) in outputs(&flow, true) {
+        for marker in MARKERS {
+            let n = bytes
+                .windows(marker.len())
+                .filter(|w| *w == marker.as_bytes())
+                .count();
+            if n > 0 {
+                held.push(format!("{name}: {n} x {marker}"));
+            }
+        }
+    }
+    assert!(
+        held.is_empty(),
+        "the redacted exports hold:\n{}",
+        held.join("\n")
+    );
+}
+
 #[test]
 fn the_default_har_has_no_marker_in_header_cookie_url_or_body() {
     let flow = planted();

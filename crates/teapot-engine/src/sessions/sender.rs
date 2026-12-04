@@ -904,7 +904,7 @@ pub fn advice(used: &ReloginUsed, session: &str) -> Vec<teapot_api::registry::Ad
                 AdviceLevel::Warn,
                 "session-paused",
                 format!(
-                    "session {session} is paused ({}): its sends are refused until it is resumed (once the reason is dealt with) or a new login is captured",
+                    "session {session} is paused ({}); its sends are refused until it is resumed (once the reason is dealt with) or a new login is captured",
                     used.reason.as_deref().unwrap_or(PAUSED_ACTION)
                 ),
             )
@@ -929,7 +929,7 @@ pub fn advice(used: &ReloginUsed, session: &str) -> Vec<teapot_api::registry::Ad
                 AdviceLevel::Warn,
                 "not-retried",
                 format!(
-                    "the answer was logged-out and session {session} is logged in again; the request was not sent again ({}): it may have acted, so sending it again is your decision",
+                    "the answer was logged-out and session {session} is logged in again; the request was not sent again ({}); it may have acted, so sending it again is your decision",
                     used.not_retried.as_deref().unwrap_or_default()
                 ),
             );

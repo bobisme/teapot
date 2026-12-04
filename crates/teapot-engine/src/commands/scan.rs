@@ -116,7 +116,9 @@ const CLIP: usize = 200;
 const LOAD_ROUNDS: usize = 8;
 
 fn clip(text: &str) -> String {
-    text.chars()
+    // bn-13yf: recorded before it is cut (a name or a word may be typed).
+    teapot_api::registry::message_for_record(text)
+        .chars()
         .take(CLIP)
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
@@ -1093,18 +1095,20 @@ fn finish(
     );
     let skipped_method = plan.skipped_for_method();
     let method_endpoints = plan.skipped_method_endpoints;
-    let (method_command, method_redacted) = (skipped_method > 0 || method_endpoints > 0)
+    let (method_command, method_redacted, method_held) = (skipped_method > 0
+        || method_endpoints > 0)
         .then(|| methods_command(args))
         .flatten()
-        .map_or((None, false), |c| {
-            let redacted = c.is_redacted();
-            (Some(c), redacted)
+        .map_or((None, false, false), |c| {
+            let (redacted, held) = (c.is_redacted(), c.is_unstored() && !c.is_redacted());
+            (Some(c), redacted, held)
         });
     let methods = MethodSkips {
         points: skipped_method,
         endpoints: method_endpoints,
         command: method_command,
         command_redacted: method_redacted,
+        command_held: method_held,
     };
     let passive_filter = if flags.passive {
         Some(
@@ -1180,13 +1184,14 @@ fn finish(
         check_error_details: Vec::new(),
         check_errors_omitted: 0,
         probe: {
-            let (command, command_redacted) =
-                thorough_command(args, &plan).map_or((None, false), |c| {
-                    let redacted = c.is_redacted();
-                    (Some(c), redacted)
+            let (command, command_redacted, command_held) =
+                thorough_command(args, &plan).map_or((None, false, false), |c| {
+                    let (redacted, held) = (c.is_redacted(), c.is_unstored() && !c.is_redacted());
+                    (Some(c), redacted, held)
                 });
             ScanProbe {
                 command_redacted,
+                command_held,
                 command,
                 ..ScanProbe::default()
             }
@@ -1289,10 +1294,29 @@ fn over_pass_advice(plan: &ScanPlan, max_requests: u64, left: Option<u64>) -> Op
 
 /// How a message names a derived rerun command (bn-3o32): the line in
 /// backticks when the report holds it (a redacted one is only text there),
-/// and, when a stored report holds none because it was redacted, a phrase.
-fn rerun_words(command: Option<&CommandLine>, redacted: bool) -> Option<String> {
+/// and, when a stored report holds none because it was redacted or held what
+/// was typed (bn-13yf round 10), a phrase; `flags` are what the rerun adds.
+fn rerun_words(
+    command: Option<&CommandLine>,
+    redacted: bool,
+    held: bool,
+    flags: &str,
+) -> Option<String> {
     command.map_or_else(
-        || redacted.then(|| "the command that does it (its line holds a credential)".to_owned()),
+        || {
+            if redacted {
+                Some("the command that does it (its line holds a credential)".to_owned())
+            } else {
+                // bn-13yf round 10: stored as null because it repeats what
+                // the caller typed.
+                held.then(|| {
+                    format!(
+                        "the same call with `{flags}` (its line repeats what you typed, which \
+                         is not stored)"
+                    )
+                })
+            }
+        },
         |command| Some(format!("`{command}`")),
     )
 }
@@ -1301,6 +1325,8 @@ fn method_advice(report: &ScanReport) -> Option<Advice> {
     rerun_words(
         report.methods.command.as_ref(),
         report.methods.command_redacted,
+        report.methods.command_held,
+        "--methods all --yes",
     )
     .map(|command| {
         Advice::new(
@@ -1354,7 +1380,12 @@ fn wall_advice(report: &ScanReport) -> Option<Advice> {
 
 /// bn-36jp: the dry run's word on the work that waits for a reaction.
 fn gated_advice(report: &ScanReport, plan: &ScanPlan) -> Option<Advice> {
-    let command = rerun_words(report.probe.command.as_ref(), report.probe.command_redacted)?;
+    let command = rerun_words(
+        report.probe.command.as_ref(),
+        report.probe.command_redacted,
+        report.probe.command_held,
+        "--profile thorough --yes",
+    )?;
     let gated = plan.work().filter(|w| w.gated).count();
     Some(Advice::new(
         AdviceLevel::Info,
@@ -1371,7 +1402,12 @@ fn gated_advice(report: &ScanReport, plan: &ScanPlan) -> Option<Advice> {
 /// bn-36jp: the silent points a check that waits for a reaction skipped,
 /// and the command that sends to them.
 fn silent_advice(report: &ScanReport) -> Option<Advice> {
-    let command = rerun_words(report.probe.command.as_ref(), report.probe.command_redacted)?;
+    let command = rerun_words(
+        report.probe.command.as_ref(),
+        report.probe.command_redacted,
+        report.probe.command_held,
+        "--profile thorough --yes",
+    )?;
     (report.probe.skipped_silent > 0).then(|| {
         Advice::new(
             AdviceLevel::Info,
@@ -1705,7 +1741,7 @@ fn gated(
         reply = reply.fail_gate(
             reasons::INCOMPLETE,
             format!(
-                "scan {id} is incomplete ({}): {} of {} endpoint(s) done, {} request(s) sent{lost}; its \
+                "scan {id} is incomplete ({}); {} of {} endpoint(s) done, {} request(s) sent{lost}; its \
                  findings so far are kept",
                 report.incomplete.as_deref().unwrap_or("unknown"),
                 report.progress.endpoints_done,

@@ -1623,7 +1623,7 @@ fn rule_added_line(filter: &str, value: &Value) -> String {
     let name = field("name").and_then(Value::as_str).unwrap_or("");
     match (field("change").and_then(Value::as_str), n) {
         (Some("added"), Some(n)) => {
-            format!("Added rule {n} ({name}): flows that match {filter} pause")
+            format!("Added rule {n} ({name}); flows that match {filter} pause")
         }
         (Some(change), Some(n)) if change != "added" => {
             format!("Rule {n} ({name}) already pauses {filter}: nothing changed")
@@ -1864,7 +1864,7 @@ fn refusal(e: &CommandError, what: &str) -> Vec<(Role, String)> {
     let mut out = vec![(
         Role::Error,
         format!(
-            "Not {what} ({}, exit {}): {}",
+            "Not {what} ({}, exit {}); {}",
             e.reason(),
             e.exit().code(),
             e.message()
@@ -1997,7 +1997,7 @@ fn rule_added(
             follow.toasts.push((Level::Success, line));
         }
         Err(e) => {
-            let mut text = format!("Not added ({}): {}", e.reason(), e.message());
+            let mut text = format!("Not added ({}); {}", e.reason(), e.message());
             if let Some(fix) = e.fix() {
                 let _ = write!(text, " - run: {fix}");
             }

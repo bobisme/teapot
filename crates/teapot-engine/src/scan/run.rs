@@ -283,6 +283,7 @@ pub const fn probe_of(counts: &StageCounts) -> ScanProbe {
         requests: counts.requests,
         command: None,
         command_redacted: false,
+        command_held: false,
     }
 }
 
@@ -372,9 +373,11 @@ impl Progress {
         // bn-36jp: the thorough command was set when the scan was planned.
         let command = self.report.probe.command.take();
         let command_redacted = self.report.probe.command_redacted;
+        let command_held = self.report.probe.command_held;
         self.report.probe = ScanProbe {
             command,
             command_redacted,
+            command_held,
             ..probe_of(&self.counts)
         };
         self.report.blocked_hosts = self.blocked_hosts.iter().take(LISTED).cloned().collect();

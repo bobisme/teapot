@@ -82,7 +82,7 @@ impl FromStr for Selector {
     type Err = SelectorError;
 
     fn from_str(text: &str) -> Result<Self, SelectorError> {
-        let invalid = || SelectorError::Invalid(text.chars().take(64).collect());
+        let invalid = || SelectorError::Invalid(teapot_core::redact::cut_for_message(text, 64));
         let digits =
             |s: &str| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit());
         match text {

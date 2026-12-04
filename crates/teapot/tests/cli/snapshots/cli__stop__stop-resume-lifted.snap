@@ -5,14 +5,14 @@ expression: "steady(w.root(), &lifted)"
 $ teapot resume
 exit 0
 --- stdout
-lifted   at=<time>, fix=once the owner restores approval, run `teapot resume --project <root>/p`, message=refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it, reason=pass-revoked, resumable=true
+lifted   at=<time>, fix=once the owner restores approval, run `teapot resume --project <root>/p`, message=refused (revoked); the owner revoked this pass; stop. Nothing more is permitted under it, reason=pass-revoked, resumable=true
 running  true
 --- stderr
 
 $ teapot resume --json
 exit 0
 --- stdout
-{"resume":{"lifted":{"at":"<time>","fix":"once the owner restores approval, run `teapot resume --project <root>/p`","message":"refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it","reason":"pass-revoked","resumable":true},"running":true},"advice":[]}
+{"resume":{"lifted":{"at":"<time>","fix":"once the owner restores approval, run `teapot resume --project <root>/p`","message":"refused (revoked); the owner revoked this pass; stop. Nothing more is permitted under it","reason":"pass-revoked","resumable":true},"running":true},"advice":[]}
 --- stderr
 
 $ teapot resume --json

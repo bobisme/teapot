@@ -608,7 +608,7 @@ impl Command for FuzzStart {
         ArgHint::flag("match").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::flag("extract").value_name("NAME=regex:PATTERN|NAME=json:PATH"),
         ArgHint::flag("baseline").value_name("N"),
-        ArgHint::flag("session").value_name("NAME|anon|none"),
+        ArgHint::flag("session").value_name("NAME|anon|none").words(&["anon", "none"]),
         ArgHint::flag("macro").value_name("NAME"),
         ArgHint::flag("step").value_name("N"),
         ArgHint::flag("macro_each").value_name("once|request"),

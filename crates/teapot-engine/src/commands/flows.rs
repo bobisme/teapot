@@ -286,7 +286,7 @@ fn check_fields(fields: &[String], verb: &str) -> Result<(), CommandError> {
             "unknown-field",
             format!(
                 "flows {verb} has no field `{}`; it has: {}",
-                bad.chars().take(64).collect::<String>(),
+                teapot_api::registry::clipped_for_record(bad, 64),
                 ROW_FIELDS.join(", ")
             ),
         )
@@ -1226,7 +1226,7 @@ fn absent_body(flow: &Flow, id: FlowId, kind: MessageKind) -> BodyView {
     } else if response && flow.response.is_none() {
         let cause = flow.error.as_deref().map_or_else(
             || "it had not finished or got no reply".to_owned(),
-            |e| format!("error: {}", e.chars().take(120).collect::<String>()),
+            |e| format!("error: {}", teapot_core::redact::cut_for_message(e, 120)),
         );
         format!("state {state}: no response was received ({cause})")
     } else if response
@@ -1823,7 +1823,7 @@ fn output_path(ctx: &impl ProjectCtx, arg: &str) -> Result<PathBuf, CommandError
             "absolute-path-needed",
             format!(
                 "`{}` is relative, and the engine runs in another directory",
-                arg.chars().take(256).collect::<String>()
+                teapot_api::registry::clipped_for_record(arg, 256)
             ),
         )
         .with_fix("teapot flows export <flow> --output /absolute/path"));
@@ -2668,7 +2668,7 @@ fn tail_args(args: &FlowsTailArgs) -> Result<(Filter, Option<u64>), CommandError
                     "invalid-since",
                     format!(
                         "--since takes a flow ID (or 0), not `{}`",
-                        text.chars().take(64).collect::<String>()
+                        teapot_api::registry::clipped_for_record(text, 64)
                     ),
                 )
                 .with_fix("teapot flows tail --since 412"));

@@ -387,7 +387,7 @@ pub fn rewrite<'a>(
         let encoding =
             Encoding::from_name(encoding).ok_or_else(|| WriteError::UnknownEncoding {
                 id: point.id.clone(),
-                encoding: encoding.chars().take(32).collect(),
+                encoding: crate::redact::cut_for_message(encoding, 32),
             })?;
         let holder_id = PointId::of(outer.location, &outer.address);
         let holder =

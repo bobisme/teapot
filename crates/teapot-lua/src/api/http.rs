@@ -350,7 +350,8 @@ fn unknown(what: &str, key: &Value, fields: &[&str]) -> mlua::Error {
     };
     mlua::Error::runtime(format!(
         "{what}: unknown field `{}` (fields: {})",
-        name.chars().take(64).collect::<String>(),
+        // bn-13yf: never cut before the record.
+        teapot_core::redact::cut_for_message(&name, 64),
         fields.join(", ")
     ))
 }

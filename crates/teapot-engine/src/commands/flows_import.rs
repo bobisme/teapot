@@ -94,7 +94,7 @@ fn file_path(ctx: &impl ProjectCtx, arg: &str) -> Result<PathBuf, CommandError> 
             "absolute-path-needed",
             format!(
                 "`{}` is relative, and the engine runs in another directory",
-                arg.chars().take(256).collect::<String>()
+                teapot_api::registry::clipped_for_record(arg, 256)
             ),
         )
         .with_fix("teapot flows import /absolute/path/to/file.har"));

@@ -390,7 +390,7 @@ pub(crate) fn submit_with_start(
 pub fn stopped_error(script: &str, interruption: &Interruption) -> JobError {
     let reason = interruption.reason;
     let message = format!(
-        "the job was stopped ({reason}): {}; not retried",
+        "the job was stopped ({reason}); {}; not retried",
         interruption.message
     );
     let fix = match reason {

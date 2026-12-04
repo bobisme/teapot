@@ -242,7 +242,7 @@ fn refusal_text(refusal: &Refusal) -> String {
         }
         out.push_str(" refused (");
         out.push_str(refusal.code());
-        out.push_str("): ");
+        out.push_str("); ");
     }
     out.push_str(&refusal.message);
     out

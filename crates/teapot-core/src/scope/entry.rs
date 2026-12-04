@@ -252,7 +252,7 @@ impl PathPattern {
     /// match).
     pub fn new(text: &str) -> Result<Self, EntryError> {
         let bad = |why| EntryError::BadPath {
-            path: text.chars().take(MAX_PATH_LEN).collect(),
+            path: crate::redact::cut_for_message(text, MAX_PATH_LEN),
             why,
         };
         if text.len() > MAX_PATH_LEN {

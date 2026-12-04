@@ -85,7 +85,9 @@ pub struct NoteReport {
 /// [`AnnotateError::BadTag`].
 pub fn validate_tag(tag: &str) -> Result<(), AnnotateError> {
     let bad = |why| AnnotateError::BadTag {
-        tag: tag.chars().take(64).collect(),
+        // bn-13yf: never cut before the record: a long tag that could hide
+        // a credential is withheld whole.
+        tag: teapot_core::redact::cut_for_message(tag, 64),
         why,
     };
     if tag.is_empty() {

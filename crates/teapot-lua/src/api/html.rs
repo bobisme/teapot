@@ -324,11 +324,8 @@ fn select(
 
 /// A selector for a message: the first 80 characters.
 fn shown(css: &str) -> String {
-    let mut out: String = css.chars().take(80).collect();
-    if out.len() < css.len() {
-        out.push_str("...");
-    }
-    out
+    // bn-13yf: never cut before the record.
+    teapot_core::redact::cut_for_message(css, 80)
 }
 
 fn links(lua: &Lua, shared: &Shared) -> mlua::Result<Table> {

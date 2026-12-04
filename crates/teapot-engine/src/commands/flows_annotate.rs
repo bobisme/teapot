@@ -325,8 +325,22 @@ async fn tag(
         return Err(CommandError::usage("no-tags", "give at least one tag")
             .with_fix("teapot flows tag @last todo"));
     }
-    for t in &args.tags {
-        annotate::validate_tag(t).map_err(|e| annotate_error(&e))?;
+    // bn-13yf: the tags are one text to the record. When together they hold
+    // a credential (`Bearer` and its token, a Digest answer word by word),
+    // no message quotes a tag: a refusal names the tag by its place.
+    let joined = args.tags.join(" ");
+    let held = teapot_api::registry::message_for_record(&joined) != joined;
+    for (n, t) in args.tags.iter().enumerate() {
+        annotate::validate_tag(t).map_err(|e| match e {
+            AnnotateError::BadTag { why, .. } if held => CommandError::usage(
+                "invalid-tag",
+                format!(
+                    "tag {} is not valid: {why} (the tags are not shown: together they hold a credential)",
+                    n + 1
+                ),
+            ),
+            e => annotate_error(&e),
+        })?;
     }
     let mut advice = Vec::new();
     let ids = {
@@ -371,7 +385,11 @@ async fn tag(
     // add, the flows with the tag; after a remove, the tag is gone from them,
     // so not a list by it: the one flow, or the listing. A change that
     // changed nothing says so.
-    let tags = args.tags.join(", ");
+    let tags = if held {
+        "the tags".to_owned()
+    } else {
+        args.tags.join(", ")
+    };
     let (unchanged, what) = if args.remove {
         (
             report.removed == 0,

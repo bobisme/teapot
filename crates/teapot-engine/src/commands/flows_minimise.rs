@@ -55,6 +55,10 @@ const PATH_SHOWN: usize = 200;
 const SUMMARY_NAMES: usize = 8;
 
 fn shown(text: &str, max: usize) -> String {
+    // bn-13yf: recorded before it is cut, so a cut never hides a credential
+    // from the rules (user information past the cut, half an AWS key).
+    let recorded = teapot_api::registry::message_for_record(text);
+    let text = recorded.as_str();
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.to_owned(),
@@ -437,7 +441,7 @@ fn run_error(id: FlowId, done: &RunOutcome) -> Option<CommandError> {
                 ended.reason.clone(),
                 SEND_REFUSED,
                 format!(
-                    "job {} ended ({}): {}",
+                    "job {} ended ({}); {}",
                     ended.id, ended.reason, ended.message
                 ),
             ),

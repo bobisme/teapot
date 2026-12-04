@@ -106,6 +106,10 @@ const fn results_max_page() -> u64 {
 }
 
 fn clip(text: &str) -> String {
+    // bn-13yf: recorded before it is cut, so a cut never hides a credential
+    // from the rules (user information past the cut, half an AWS key).
+    let recorded = teapot_api::registry::message_for_record(text);
+    let text = recorded.as_str();
     let mut out: String = text
         .chars()
         .take(CLIP)
@@ -377,7 +381,7 @@ async fn collect_lists(
                 return Err(usage(
                     reasons::PAYLOADS_TOO_LARGE,
                     format!(
-                        "the payload lists hold more than {MAX_LIST_BYTES} bytes in all (at {}): use shorter lists",
+                        "the payload lists hold more than {MAX_LIST_BYTES} bytes in all (at {}); use shorter lists",
                         clip(source)
                     ),
                 ));
@@ -448,12 +452,13 @@ fn url_destination(text: &str) -> Result<Destination, CommandError> {
 
 /// The method word of a raw request text.
 fn method_of(bytes: &[u8]) -> String {
-    let end = bytes
-        .iter()
-        .position(u8::is_ascii_whitespace)
-        .unwrap_or(bytes.len())
-        .min(16);
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
+    let word = bytes
+        .split(u8::is_ascii_whitespace)
+        .next()
+        .unwrap_or_default();
+    // bn-13yf: never cut before the record: a long first word that could
+    // hide a credential is withheld whole.
+    teapot_core::redact::cut_for_message(&String::from_utf8_lossy(word), 16)
 }
 
 /// The options of `--preset content` that make no run (bn-2b2e).
@@ -1464,7 +1469,7 @@ fn failure(report: &FuzzReport) -> Option<CommandError> {
             class,
             name,
             format!(
-                "fuzz run {id} ended {} ({}): {} request(s) sent, {} row(s) stored",
+                "fuzz run {id} ended {} ({}); {} request(s) sent, {} row(s) stored",
                 report.state,
                 clip(if why.is_empty() { "no reason" } else { &why }),
                 report.sent,

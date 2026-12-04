@@ -89,6 +89,10 @@ struct Source {
 }
 
 fn shown(text: &str) -> String {
+    // bn-13yf: recorded before it is cut, so a cut never hides a credential
+    // from the rules (user information past the cut, half an AWS key).
+    let recorded = teapot_api::registry::message_for_record(text);
+    let text = recorded.as_str();
     match text.char_indices().nth(SHOWN) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.to_owned(),
@@ -403,7 +407,7 @@ fn output_path(ctx: &impl ProjectCtx, arg: &str) -> Result<std::path::PathBuf, C
             "absolute-path-needed",
             format!(
                 "`{}` is relative, and the engine runs in another directory",
-                arg.chars().take(256).collect::<String>().escape_debug()
+                teapot_api::registry::clipped_for_record(arg, 256).escape_debug()
             ),
         )
         .with_fix("teapot findings repro --help"));
@@ -512,7 +516,7 @@ fn printed(
             AdviceLevel::Info,
             "not-minimised",
             format!(
-                "not minimised ({}): this is the evidence request, whole; `teapot flows minimise {}` finds the smallest one",
+                "not minimised ({}); this is the evidence request, whole; `teapot flows minimise {}` finds the smallest one",
                 l.row.repro_state, l.source.flow
             ),
         ));

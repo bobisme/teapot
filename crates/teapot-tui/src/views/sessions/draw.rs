@@ -159,7 +159,7 @@ pub(super) fn no_diff(row: &MatrixRow, cell: &MatrixCell) -> String {
              stores no candidate, so there is nothing to diff"
         ),
         "skipped" => format!(
-            "{who} on {what} was skipped ({}): nothing was sent, so there is nothing to diff",
+            "{who} on {what} was skipped ({}); nothing was sent, so there is nothing to diff",
             cell.reason.as_deref().map_or_default(reason_words)
         ),
         _ => format!(

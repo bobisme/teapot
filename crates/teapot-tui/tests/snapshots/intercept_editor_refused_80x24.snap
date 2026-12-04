@@ -14,7 +14,7 @@
  │                                                                            │
  │ ── destination: use absolute URL ───────────────────────────────────────── │
  │ Becomes originated, to a new destination: the scope and the pass check it, │
- │ Not forwarded (out-of-scope, exit 4): teapot sends its own requests, and   │
+ │ Not forwarded (out-of-scope, exit 4); teapot sends its own requests, and   │
  │ requests it changed, only to hosts in scope; evil.test (the Host header)   │
  │ is out of scope, so the request was not forwarded.                         │
  │ Fix: teapot scope add evil.test                                            │

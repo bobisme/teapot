@@ -419,7 +419,7 @@ pub enum DriverError {
     #[error("HTTP/2 readiness challenge generation failed: {0}")]
     ReadinessRandom(String),
     /// A locally produced frame or stream transition was invalid.
-    #[error("HTTP/2 local operation ({code}): {reason}")]
+    #[error("HTTP/2 local operation ({code}); {reason}")]
     LocalProtocol {
         /// Protocol error code.
         code: ErrorCode,

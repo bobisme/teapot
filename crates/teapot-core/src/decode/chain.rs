@@ -50,7 +50,9 @@ pub fn parse_codings(header: &str, max_depth: usize) -> Result<Vec<Coding>, Chai
             continue;
         }
         let Some(coding) = Coding::from_token(token) else {
-            return Err(ChainError::UnknownCoding(token.chars().take(32).collect()));
+            return Err(ChainError::UnknownCoding(crate::redact::cut_for_message(
+                token, 32,
+            )));
         };
         found += 1;
         // Keep at most the limit, so a hostile header costs no memory.
@@ -80,7 +82,7 @@ pub fn parse_header_values<'a>(
     let mut joined = String::new();
     for value in values {
         let Ok(text) = std::str::from_utf8(value) else {
-            let shown = String::from_utf8_lossy(value.get(..32).unwrap_or(value)).into_owned();
+            let shown = crate::redact::cut_for_message(&String::from_utf8_lossy(value), 32);
             return Err(ChainError::UnknownCoding(shown));
         };
         // Headers are capped at 64 KB by the codec, so this is bounded.

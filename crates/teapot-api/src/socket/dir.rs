@@ -73,7 +73,9 @@ impl ProjectKey {
         {
             Ok(Self(text.to_owned()))
         } else {
-            Err(BadProjectKey(text.chars().take(64).collect()))
+            Err(BadProjectKey(teapot_core::redact::cut_for_message(
+                text, 64,
+            )))
         }
     }
 

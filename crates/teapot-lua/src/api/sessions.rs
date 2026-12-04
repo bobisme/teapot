@@ -288,7 +288,8 @@ fn unknown_option(key: &Value) -> mlua::Error {
         Value::String(s) => s.to_string_lossy(),
         other => other.type_name().to_owned(),
     };
-    let shown: String = name.chars().take(64).collect();
+    // bn-13yf: never cut before the record.
+    let shown = teapot_core::redact::cut_for_message(&name, 64);
     let hint = GET_OPTIONS
         .iter()
         .map(|known| (distance(&shown, known), *known))

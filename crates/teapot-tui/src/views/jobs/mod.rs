@@ -1485,7 +1485,7 @@ pub fn stop(app: &mut App) -> Cmd<Msg> {
         app.show_result(
             Role::Muted,
             &format!(
-                "job #{} has ended ({}): there is nothing to stop",
+                "job #{} has ended ({}); there is nothing to stop",
                 row.id,
                 dialog::word(&row.state)
             ),

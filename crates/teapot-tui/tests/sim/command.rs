@@ -257,6 +257,132 @@ fn an_unknown_command_suggests_the_nearest_and_the_line_stays() {
     assert_snapshot("command_line_unknown_80x24", &screen);
 }
 
+/// bn-13yf: the command line's own error repeats a typed value as an error
+/// message records it: no URL user information, no secret-formatted value.
+/// (The line typed stays in the input, where the person typed it.)
+#[test]
+fn a_bad_value_error_never_repeats_a_typed_credential() {
+    let client = FakeClient::new();
+    let mut sim = app_with(&client);
+    run_line(
+        &mut sim,
+        "flows list --limit http://T13u:T13p@h/?r=AKIA13YFTUIXQ7Z3X9W2",
+    );
+    assert_eq!(client.calls(), Vec::<Call>::new());
+    // Wide enough for the error beside the marked word.
+    let screen = sim.screen(200, 24);
+    let text = screen.text();
+    let error: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("whole number"))
+        .collect();
+    assert!(!error.is_empty(), "the error is shown: {text}");
+    for line in error {
+        assert!(line.contains("--limit:"), "the flag is named: {line}");
+        // The error is the text after the marked word; the typed line is
+        // above it, where the person typed it.
+        let shown = line.rsplit_once("--limit:").map_or(line, |(_, e)| e);
+        for marker in ["T13u", "T13p", "AKIA13YFTUIXQ7Z3X9W2"] {
+            assert!(!shown.contains(marker), "{marker} in {line}");
+        }
+    }
+}
+
+/// bn-13yf: an extra word that is a credential header pair written as
+/// JSON with a space before the colon, a Digest or `SigV4` value in it: the
+/// status line's error keeps the scheme and withholds every parameter
+/// (TESTMARKER-13yf-tui-header-pair).
+#[test]
+fn an_extra_word_error_withholds_a_credential_header_pair() {
+    for (word, markers) in [
+        (
+            r#"'{"Authorization" : "Digest username=T1u, realm=T2r, nonce=T3n, response=T4p"}'"#,
+            ["T1u", "T2r", "T3n", "T4p"],
+        ),
+        (
+            r#"'{"Proxy-Authorization": "AWS4-HMAC-SHA256 Credential=T5k/x, SignedHeaders=host, Signature=T6s", "a": "T7a T8b"}'"#,
+            ["T5k", "T6s", "host,", "Signature"],
+        ),
+    ] {
+        let client = FakeClient::new();
+        let mut sim = app_with(&client);
+        run_line(&mut sim, &format!("flows show 1 {word}"));
+        assert_eq!(client.calls(), Vec::<Call>::new());
+        let screen = sim.screen(200, 24);
+        let text = screen.text();
+        let error: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("unexpected word"))
+            .collect();
+        assert!(!error.is_empty(), "the error is shown: {text}");
+        for line in error {
+            let shown = line.rsplit_once("unexpected word").map_or(line, |(_, e)| e);
+            assert!(
+                shown.contains("Authorization"),
+                "the header is named: {line}"
+            );
+            for marker in markers {
+                assert!(!shown.contains(marker), "{marker} in {line}");
+            }
+        }
+    }
+}
+
+/// bn-13yf: an extra word whose header name is written with a JSON escape,
+/// and a Digest answer with no header name: the status line's error
+/// withholds every parameter (TESTMARKER-13yf-tui-escaped-name).
+#[test]
+fn an_extra_word_error_withholds_an_escaped_name_and_bare_digest_parameters() {
+    for word in [
+        r#"'{"Authorization" : "Digest username=U1u, realm=U2r, nonce=U3n, response=U4p"}'"#,
+        r#"'Digest username="U1u", realm="U2r", nonce="U3n", response="U4p"'"#,
+    ] {
+        let client = FakeClient::new();
+        let mut sim = app_with(&client);
+        run_line(&mut sim, &format!("flows show 1 {word}"));
+        assert_eq!(client.calls(), Vec::<Call>::new());
+        let screen = sim.screen(200, 24);
+        let text = screen.text();
+        let error: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("unexpected word"))
+            .collect();
+        assert!(!error.is_empty(), "the error is shown: {text}");
+        for line in error {
+            let shown = line.rsplit_once("unexpected word").map_or(line, |(_, e)| e);
+            for marker in ["U1u", "U2r", "U3n", "U4p"] {
+                assert!(!shown.contains(marker), "{marker} in {line}");
+            }
+        }
+    }
+}
+
+/// bn-13yf: a filter value the parser refuses, with the `@` of its user
+/// information past the parser's cut: the status line's error shows no
+/// prefix of the user information (TESTMARKER-13yf-tui-filter-cut).
+#[test]
+fn a_filter_error_never_shows_a_cut_user_information() {
+    let client = FakeClient::new();
+    let mut sim = app_with(&client);
+    let user = format!("F13user{}", "x".repeat(60));
+    run_line(
+        &mut sim,
+        &format!("flows list status:http://{user}:F13pass@h/"),
+    );
+    let screen = sim.screen(200, 24);
+    let text = screen.text();
+    let error: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("status") && !l.contains("flows list status:"))
+        .collect();
+    assert!(!error.is_empty(), "the error is shown: {text}");
+    for line in error {
+        for marker in ["F13user", "F13pass", "xxxxxxxxxx"] {
+            assert!(!line.contains(marker), "{marker} in {line}");
+        }
+    }
+}
+
 #[test]
 fn tab_completes_command_words_and_flags() {
     let mut sim = Simulator::new(App::new(LogBuffer::default()));
@@ -556,4 +682,55 @@ fn a_line_writes_the_audit_entry_and_gets_the_result_the_cli_gets() {
         cli,
         "everything but who asked is the same"
     );
+}
+
+/// bn-13yf round 8: an extra word that is a bare `name: value` of a name only
+/// the Redactor's full list calls sensitive: the status line withholds the
+/// value (TESTMARKER-13yf-tui-colon-name).
+#[test]
+fn an_extra_word_error_withholds_a_bare_colon_pair() {
+    for word in ["'access_key: T9ak'", "'sid: T9ak'", "'session: T9ak'"] {
+        let client = FakeClient::new();
+        let mut sim = app_with(&client);
+        run_line(&mut sim, &format!("flows show 1 {word}"));
+        assert_eq!(client.calls(), Vec::<Call>::new());
+        let text = sim.screen(200, 24).text();
+        // The command line holds what was typed; the error never does.
+        let error: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("unexpected word"))
+            .collect();
+        assert!(!error.is_empty(), "the error is shown: {text}");
+        for line in error {
+            assert!(!line.contains("T9ak"), "{word}: {line}");
+        }
+    }
+}
+
+/// bn-13yf round 9: an extra word holding a quoted key with white space
+/// around its separator, or a key over the cap: the status line withholds the
+/// value (TESTMARKER-13yf-tui-wide-key).
+#[test]
+fn an_extra_word_error_withholds_a_key_across_white_space_or_over_the_cap() {
+    let long_plain = "plain".repeat(60);
+    for word in [
+        "'{\"password\"\t:\t\"T8val\"}'".to_owned(),
+        "'{\"token\" :  \"T8val\"}'".to_owned(),
+        format!("'{{\"password{}\": \"T8val\"}}'", "x".repeat(300)),
+        format!("'{{\"{long_plain}\": \"T8val\"}}'"),
+    ] {
+        let client = FakeClient::new();
+        let mut sim = app_with(&client);
+        run_line(&mut sim, &format!("flows show 1 {word}"));
+        assert_eq!(client.calls(), Vec::<Call>::new());
+        let text = sim.screen(400, 24).text();
+        let error: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("unexpected word"))
+            .collect();
+        assert!(!error.is_empty(), "the error is shown: {text}");
+        for line in error {
+            assert!(!line.contains("T8val"), "{word}: {line}");
+        }
+    }
 }

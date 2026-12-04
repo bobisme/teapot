@@ -250,7 +250,7 @@ fn walk<R: Read>(
         return Err(if e.is_io() {
             HarError::Read(e.into())
         } else {
-            HarError::Json(e.to_string().chars().take(200).collect())
+            HarError::Json(teapot_core::redact::cut_for_message(&e.to_string(), 200))
         });
     }
     if collector.found {

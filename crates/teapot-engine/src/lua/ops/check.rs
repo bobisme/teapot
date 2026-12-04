@@ -650,7 +650,7 @@ fn ended_error(ended: &JobEnded) -> OpError {
         code: 4,
         reason: ended.state.as_str().to_owned(),
         message: format!(
-            "the scan job {} has ended ({}): {}",
+            "the scan job {} has ended ({}); {}",
             ended.id, ended.reason, ended.message
         ),
         fix: None,

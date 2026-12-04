@@ -288,9 +288,13 @@ impl Account {
         let count = self.refused_by_reason.entry(key.to_owned()).or_insert(0);
         *count = count.saturating_add(1);
         if self.refused_listed.len() < REFUSED_LISTED {
+            // bn-13yf round 11: the request's URL as the record keeps it,
+            // then cut to its bytes: a cut never hides user information.
+            let recorded = teapot_api::registry::message_for_record(what);
+            let end = recorded.floor_char_boundary(REFUSED_WHAT_MAX);
             self.refused_listed.push(RefusedRequest {
                 reason: reason.to_owned(),
-                what: cut(what, REFUSED_WHAT_MAX).to_owned(),
+                what: recorded[..end].to_owned(),
             });
         }
         self.counters.refused >= self.budget.max_refused
@@ -311,18 +315,6 @@ impl Account {
     pub const fn own_traffic_refused(&mut self) {
         self.counters.own_traffic_refused = self.counters.own_traffic_refused.saturating_add(1);
     }
-}
-
-/// `s` cut to at most `max` bytes on a character boundary.
-fn cut(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 #[cfg(test)]

@@ -317,7 +317,7 @@ impl Command for FlowsRace {
         ArgHint::flag("step").value_name("N"),
         ArgHint::flag("success").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::flag("http2"),
-        ArgHint::flag("session").value_name("NAME|anon|none"),
+        ArgHint::flag("session").value_name("NAME|anon|none").words(&["anon", "none"]),
     ])
     .examples(&[
         Example::new(

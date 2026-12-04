@@ -47,7 +47,7 @@ impl Charset {
             "windows-1252" | "cp1252" | "x-cp1252" | "iso-8859-1" | "iso8859-1" | "iso88591"
             | "iso_8859-1" | "iso_8859-1:1987" | "iso-ir-100" | "latin1" | "l1" | "us-ascii"
             | "ascii" | "ansi_x3.4-1968" | "cp819" | "ibm819" | "csisolatin1" => Self::Windows1252,
-            _ => Self::Unsupported(lower.chars().take(MAX_LABEL).collect()),
+            _ => Self::Unsupported(crate::redact::cut_for_message(&lower, MAX_LABEL)),
         }
     }
 

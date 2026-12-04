@@ -362,12 +362,10 @@ fn register(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
 }
 
 /// The first 80 bytes of `text` (on a character boundary), for a message.
-fn bounded(text: &str) -> &str {
-    let mut end = text.len().min(80);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+/// `text` for a message: whole, cut, or withheld when it is long and could
+/// hide a credential (bn-13yf: never cut before the record).
+fn bounded(text: &str) -> String {
+    teapot_core::redact::cut_for_message(text, 80)
 }
 
 fn text(what: &str, key: &str, value: &Value, max: usize) -> Result<String, String> {

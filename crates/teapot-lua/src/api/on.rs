@@ -212,7 +212,7 @@ fn on(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
         Some(Value::String(s)) => s.to_string_lossy(),
         _ => {
             return Err(refuse(format!(
-                "t.on needs an event name first (one of {}): t.on(event, [{{filter = \"...\"}},] function)",
+                "t.on needs an event name first (one of {}); t.on(event, [{{filter = \"...\"}},] function)",
                 event_names()
             )));
         }

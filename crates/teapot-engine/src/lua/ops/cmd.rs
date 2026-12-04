@@ -218,7 +218,7 @@ pub fn refusal(name: &str) -> Option<CommandError> {
 /// the command name, exit 4, `not-from-script`, the pass in force.
 ///
 /// The arguments are recorded as the registry would record them
-/// (`CommandInfo::redact`: secrets as references, undeclared keys dropped);
+/// (`CommandInfo::for_record`: secrets as references, undeclared keys dropped);
 /// for a name this build has not registered, as `{}`, since nothing says
 /// which of them are secret.
 ///
@@ -240,7 +240,7 @@ fn audit_refusal(
     let args = Value::Object(args.clone());
     let (args, destructive) = registry.get(name).map_or_else(
         || (Value::Object(Map::new()), Destructive::Reversible),
-        |info| (info.redact(&args), info.spec().destructive),
+        |info| (info.for_record(&args), info.spec().destructive),
     );
     let record = AuditRecord {
         at: engine.clock.now_utc(),

@@ -256,6 +256,10 @@ fn challenge_overflow_advice(dropped: u64, dropped_switched: bool) -> Option<Adv
 
 /// `text` fit for a message: control characters escaped, clipped.
 fn esc(text: &str) -> String {
+    // bn-13yf: recorded before it is cut, so a cut never hides a credential
+    // from the rules (user information past the cut, half an AWS key).
+    let recorded = teapot_api::registry::message_for_record(text);
+    let text = recorded.as_str();
     let mut out = String::new();
     for c in text.chars().take(CLIP) {
         if c.is_control() {

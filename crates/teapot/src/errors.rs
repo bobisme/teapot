@@ -87,8 +87,10 @@ pub fn clap_failure(
         return report(stderr, &usage, style);
     }
     // clap repeats words of the command line, which may carry captured data:
-    // escaped like any other data, so without clap's colours.
-    let rendered = err.render().to_string();
+    // escaped like any other data, so without clap's colours. bn-13yf: and a
+    // word it repeats may be a credential (a URL's user information, a
+    // `token=` value, a secret-formatted value): recorded like any message.
+    let rendered = teapot_api::registry::message_for_record(&err.render().to_string());
     let _ = write!(stderr, "{}", escape_str(&rendered, Mode::Block));
     if let Some(fix) = usage.fix() {
         let _ = writeln!(stderr, "Fix: {fix}");

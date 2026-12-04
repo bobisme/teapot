@@ -901,7 +901,7 @@ where
     // request to it (`relay::loop_guard`), before anything is answered. A
     // name that resolves to it is caught by the connector when dialled.
     if let Some((code, message)) = own_listener_refusal(ctx, &target) {
-        let line = format!("refused ({code}): {message}");
+        let line = format!("refused ({code}); {message}");
         let reply = relay_reply::to_bytes(&relay_reply::refused(code, &message));
         let ended = reply_and_end(stream, &reply, Ended::Clean).await;
         record_once(
@@ -1003,7 +1003,7 @@ where
         tag: Some(own_traffic::BROWSER_OWN_TAG),
         notice: None,
         state: FlowState::Error,
-        error: format!("refused ({code}): {message}"),
+        error: format!("refused ({code}); {message}"),
     };
     record_once(cx, &ctx.clock, env.capture, req, ending).await;
     let ended = reply_and_end(stream, &reply, Ended::Clean).await;
@@ -1047,7 +1047,7 @@ where
         tag: Some(own_traffic::BROWSER_OWN_TAG),
         notice: Some(own_traffic::BROWSER_OWN_UNKNOWN_TAG),
         state: FlowState::Error,
-        error: format!("refused ({code}): {message}"),
+        error: format!("refused ({code}); {message}"),
     };
     record_once(cx, &ctx.clock, env.capture, req, ending).await;
     let _ = poll_fn(|task| std::pin::Pin::new(&mut *client).poll_shutdown(task)).await;
@@ -1764,7 +1764,7 @@ where
             tag: Some(crate::passthrough::PASSTHROUGH_REFUSED_TAG),
             notice: None,
             state: FlowState::Error,
-            error: format!("refused ({CAPTURE_TUNNEL_REFUSED}): {message}"),
+            error: format!("refused ({CAPTURE_TUNNEL_REFUSED}); {message}"),
         };
         record_once(cx, &ctx.clock, env.capture, req, ending).await;
         let _ = poll_fn(|task| std::pin::Pin::new(&mut client).poll_shutdown(task)).await;

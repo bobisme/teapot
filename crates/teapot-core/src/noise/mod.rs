@@ -116,7 +116,7 @@ impl FromStr for NoiseClass {
             .iter()
             .copied()
             .find(|c| c.as_str() == text)
-            .ok_or_else(|| UnknownClass(text.chars().take(32).collect()))
+            .ok_or_else(|| UnknownClass(crate::redact::cut_for_message(text, 32)))
     }
 }
 
@@ -234,7 +234,7 @@ struct HostMatch {
 impl HostMatch {
     fn parse(text: &str) -> Result<Self, NoiseError> {
         let bad = |why: &'static str| NoiseError::BadHost {
-            host: text.chars().take(64).collect(),
+            host: crate::redact::cut_for_message(text, 64),
             why,
         };
         let lower = text.trim().to_ascii_lowercase();
@@ -366,7 +366,7 @@ impl NoiseRules {
             }
             let path = match &spec.path {
                 Some(p) if p.starts_with('/') || p.starts_with('*') => Some(Glob::new(p, false)),
-                Some(p) => return Err(NoiseError::BadPath(p.chars().take(64).collect())),
+                Some(p) => return Err(NoiseError::BadPath(crate::redact::cut_for_message(p, 64))),
                 None => None,
             };
             rules.push(ExtraRule {

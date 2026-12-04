@@ -43,7 +43,7 @@
 //! survives. `BodyPolicy::Omit` (HAR) drops bodies altogether.
 //!
 //! Owner: bn-148; moved here from `teapot-store` by bn-37b2, so the export
-//! formats and the audit log (`teapot-api`'s `CommandInfo::redact`) share one
+//! formats and the audit log (`teapot-api`'s `CommandInfo::for_record`) share one
 //! list of sensitive names. What needs an export message (`Msg`: the whole
 //! message, its body and raw head) stays in `teapot_store::export::redact`.
 //! The log mask in the engine (`obs/mask.rs`) is separate: a log
@@ -57,6 +57,11 @@ use regex::bytes::{Captures, Regex};
 
 use crate::flow::Headers;
 
+pub mod scan;
+
+use scan::End;
+pub use scan::{closing_quote, escaped_closing_quote};
+
 /// What replaces a secret.
 pub const MASK: &[u8] = b"[REDACTED]";
 
@@ -65,6 +70,37 @@ pub const MASK: &[u8] = b"[REDACTED]";
 pub const MAX_NESTING: u8 = 3;
 /// Most bytes of a decoded nested value it reads; a longer one is masked.
 const MAX_NESTED: usize = 16 * 1024;
+
+/// `text` for an error message, at most `max` characters (bn-13yf).
+///
+/// An error type stores what it quotes; the layer that shows the message
+/// records it before anything is cut. Where a type must cut, a cut text
+/// cannot be recorded (the cut can split user information from its `@`, a
+/// key from its pattern, a value from its name), so a text longer than
+/// `max` that holds anything a credential could hide in (`://`, `@`, `:`,
+/// `=`, a quote, a backslash, a secret format) is withheld whole
+/// ([`MASK`]); a plain one is cut with `...`. A text of `max` characters or
+/// fewer is kept whole.
+#[must_use]
+pub fn cut_for_message(text: &str, max: usize) -> String {
+    if text.char_indices().nth(max).is_none() {
+        return text.to_owned();
+    }
+    // The cut text and its `...` stay within `max` characters.
+    let keep = max.saturating_sub(3);
+    let end = text
+        .char_indices()
+        .nth(keep)
+        .map_or(text.len(), |(at, _)| at);
+    let marks = text.contains("://")
+        || text.contains(['@', ':', '=', '"', '\'', '`', '\\'])
+        || Redactor::standard().text(text) != text;
+    if marks {
+        String::from_utf8_lossy(MASK).into_owned()
+    } else {
+        format!("{}...", &text[..end])
+    }
+}
 
 /// `text` with the user information (everything up to the last `@` of the
 /// authority, a name alone included) removed from every `scheme://`.
@@ -148,6 +184,22 @@ const EXACT: &[&str] = &[
     "private_key",
 ];
 
+/// The names [`Redactor::is_sensitive_name`] treats as sensitive by
+/// themselves (lower case, `_` for `-`), for tests that check every layer
+/// that reads a name against the same list.
+#[must_use]
+pub const fn sensitive_exact_names() -> &'static [&'static str] {
+    EXACT
+}
+
+/// The parts that make any name holding them sensitive
+/// ([`Redactor::is_sensitive_name`]), for tests that generate names from
+/// the one list.
+#[must_use]
+pub const fn sensitive_name_parts() -> &'static [&'static str] {
+    SUBSTRINGS
+}
+
 const SUBSTRINGS: &[&str] = &[
     "token",
     "secret",
@@ -160,6 +212,223 @@ const SUBSTRINGS: &[&str] = &[
     "session",
     "sessid",
 ];
+
+/// Non-ASCII letters that look like an ASCII one, read as that letter
+/// when a name is judged ([`ascii_projection`], bn-13yf round 14): Cyrillic
+/// and Greek lookalikes of Latin letters. Fullwidth ASCII is mapped by its
+/// offset. A fixed list, not a confusables table: any other non-ASCII
+/// character is dropped from the projection.
+const CONFUSABLES: &[(char, char)] = &[
+    ('\u{0430}', 'a'),
+    ('\u{0435}', 'e'),
+    ('\u{043e}', 'o'),
+    ('\u{0440}', 'p'),
+    ('\u{0441}', 'c'),
+    ('\u{0443}', 'y'),
+    ('\u{0445}', 'x'),
+    ('\u{0456}', 'i'),
+    ('\u{0458}', 'j'),
+    ('\u{0501}', 'd'),
+    ('\u{0455}', 's'),
+    ('\u{0410}', 'A'),
+    ('\u{0415}', 'E'),
+    ('\u{041e}', 'O'),
+    ('\u{0420}', 'P'),
+    ('\u{0421}', 'C'),
+    ('\u{0425}', 'X'),
+    ('\u{0406}', 'I'),
+    ('\u{0408}', 'J'),
+    ('\u{0405}', 'S'),
+    ('\u{03bf}', 'o'),
+    ('\u{03bd}', 'v'),
+    ('\u{039f}', 'O'),
+];
+
+/// How a sensitive name's value is read and masked ([`Redactor::header_kind`],
+/// bn-13yf round 16): the one header-kind decision of every layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderKind {
+    /// An authorization field (`Authorization`, `Proxy-Authorization`, any
+    /// name ending in `authorization`): the value is the whole field (over
+    /// continued lines), its scheme word kept ([`mask_field`]).
+    Field,
+    /// A cookie field (`Cookie`, `Set-Cookie`, any name ending in
+    /// `cookie`): every `name=value` of the field loses its value; with
+    /// `attributes` (`Set-Cookie`), the attributes after the cookie
+    /// (`Path=/`, `HttpOnly`) are kept.
+    CookieList {
+        /// The attributes after the first pair are kept.
+        attributes: bool,
+    },
+    /// Any other sensitive name: one value.
+    Word,
+    /// Not a sensitive name.
+    NotSensitive,
+}
+
+impl HeaderKind {
+    const fn rank(self) -> u8 {
+        match self {
+            Self::NotSensitive => 0,
+            Self::Word => 1,
+            Self::Field | Self::CookieList { .. } => 2,
+        }
+    }
+
+    /// The value is a whole header field ([`HeaderKind::Field`],
+    /// [`HeaderKind::CookieList`]), not one word.
+    #[must_use]
+    pub const fn is_field(self) -> bool {
+        matches!(self, Self::Field | Self::CookieList { .. })
+    }
+}
+
+/// The words an authorization value starts with that name its scheme, kept
+/// before the withheld credentials ([`mask_field`]).
+const AUTH_SCHEMES: &[&str] = &[
+    "basic",
+    "bearer",
+    "digest",
+    "token",
+    "negotiate",
+    "ntlm",
+    "aws4-hmac-sha256",
+];
+
+/// `Set-Cookie` attribute names, which hold no credential ([`mask_field`]).
+const COOKIE_ATTRIBUTES: &[&str] = &[
+    "path",
+    "domain",
+    "expires",
+    "max-age",
+    "samesite",
+    "secure",
+    "httponly",
+    "partitioned",
+    "priority",
+];
+
+/// `value` (a field's value) with its secrets replaced by `mask`, as `kind`
+/// says (bn-13yf round 16, the one field masker of every layer):
+/// - [`HeaderKind::Field`]: a known scheme word (`Digest`, `Bearer`) kept,
+///   everything after it withheld as one; a value with no known scheme is
+///   withheld whole;
+/// - [`HeaderKind::CookieList`]: every `name=value` keeps its name and
+///   loses its value, a piece with no `=` is withheld, and with
+///   `attributes` the attributes after the first pair are kept;
+/// - [`HeaderKind::Word`]: withheld whole; [`HeaderKind::NotSensitive`]:
+///   unchanged.
+///
+/// White space around the value and between pieces is kept.
+#[must_use]
+pub fn mask_field(kind: HeaderKind, value: &[u8], mask: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len() + mask.len());
+    match kind {
+        HeaderKind::NotSensitive => out.extend_from_slice(value),
+        HeaderKind::Field => {
+            let body = value.trim_ascii_start();
+            out.extend_from_slice(&value[..value.len() - body.len()]);
+            let end = body
+                .iter()
+                .position(u8::is_ascii_whitespace)
+                .unwrap_or(body.len());
+            let (first, after) = body.split_at(end);
+            let first_text = String::from_utf8_lossy(first);
+            let held = if AUTH_SCHEMES
+                .iter()
+                .any(|s| first_text.eq_ignore_ascii_case(s))
+            {
+                out.extend_from_slice(first);
+                let words = after.trim_ascii_start();
+                out.extend_from_slice(&after[..after.len() - words.len()]);
+                words
+            } else {
+                body
+            };
+            let held_text = held.trim_ascii_end();
+            if !held_text.is_empty() {
+                out.extend_from_slice(mask);
+            }
+            out.extend_from_slice(&held[held_text.len()..]);
+        }
+        HeaderKind::CookieList { attributes } => {
+            for (n, part) in value.split(|&b| b == b';').enumerate() {
+                if n > 0 {
+                    out.push(b';');
+                }
+                let body = part.trim_ascii_start();
+                out.extend_from_slice(&part[..part.len() - body.len()]);
+                let text = body.trim_ascii_end();
+                if text.is_empty() {
+                    out.extend_from_slice(body);
+                    continue;
+                }
+                let eq = text.iter().position(|&b| b == b'=');
+                let name = String::from_utf8_lossy(eq.map_or(text, |e| &text[..e]));
+                if attributes
+                    && n > 0
+                    && COOKIE_ATTRIBUTES
+                        .iter()
+                        .any(|a| name.trim().eq_ignore_ascii_case(a))
+                {
+                    out.extend_from_slice(text);
+                } else if let Some(e) = eq {
+                    out.extend_from_slice(&text[..=e]);
+                    out.extend_from_slice(mask);
+                } else {
+                    out.extend_from_slice(mask);
+                }
+                out.extend_from_slice(&body[text.len()..]);
+            }
+        }
+        HeaderKind::Word => {
+            let body = value.trim_ascii();
+            if body.is_empty() {
+                out.extend_from_slice(value);
+            } else {
+                let lead = value.len() - value.trim_ascii_start().len();
+                out.extend_from_slice(&value[..lead]);
+                out.extend_from_slice(mask);
+                out.extend_from_slice(&value[lead + body.len()..]);
+            }
+        }
+    }
+    out
+}
+
+/// Punctuation that may wrap a bare key or value in text (bn-13yf round 15):
+/// Markdown code, emphasis and strike (`` ` `` `*` `_` `~`), brackets, guillemets
+/// and corner brackets. Quotes are not wrappers: a quoted key keeps its
+/// escape-aware reading ([`scan::keys`]). [`scan::keys`] reads a bare name
+/// through a run of at most [`scan::WRAP_MOST`] of them after it before the
+/// separator (`` `password`=v ``, `**Authorization**: v`, `[token]=v`); any
+/// other character ends the key as before.
+const WRAPPERS: &[char] = &[
+    '`', '*', '_', '~', '[', ']', '(', ')', '<', '>', '{', '}', '\u{ab}', '\u{bb}', '\u{2039}',
+    '\u{203a}', '\u{300c}', '\u{300d}', '\u{300e}', '\u{300f}',
+];
+
+/// `name` as the ASCII name it imitates: each [`CONFUSABLES`] letter and
+/// each fullwidth ASCII character (`U+FF01`..`U+FF5E`) as its ASCII letter,
+/// every other non-ASCII character dropped.
+#[must_use]
+pub fn ascii_projection(name: &str) -> String {
+    name.chars()
+        .filter_map(|c| {
+            if c.is_ascii() {
+                return Some(c);
+            }
+            if let Some(&(_, ascii)) = CONFUSABLES.iter().find(|(from, _)| *from == c) {
+                return Some(ascii);
+            }
+            let code = u32::from(c);
+            (0xFF01..=0xFF5E)
+                .contains(&code)
+                .then(|| char::from_u32(code - 0xFEE0))
+                .flatten()
+        })
+        .collect()
+}
 
 /// Names that look sensitive by the substring rule and are not (a challenge
 /// from the server, not a credential).
@@ -178,7 +447,6 @@ struct Patterns {
     pem: Regex,
     scheme_credential: Regex,
     userinfo: Regex,
-    pair: Regex,
     path_param: Regex,
     xml: Regex,
     disposition_name: Regex,
@@ -200,10 +468,9 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
         ),
         scheme_credential: re(r"(?i)\b(bearer|basic)([ \t]+)[A-Za-z0-9._~+/=-]{8,}"),
         userinfo: re(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@?#]*):([^/\s@?#]+)@"),
-        pair: re(
-            r#"(?i)\b(password|passwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret)([ \t]*[=:][ \t]*)([^\s&"',;\\]+)"#,
-        ),
-        path_param: re(r"(?i);(jsessionid|sessionid|phpsessid|sid)=[^;/?#\s]*"),
+        // bn-13yf round 12: any `;name=value` path parameter; the name is
+        // judged by `is_sensitive_name`, the one list.
+        path_param: re(r";([A-Za-z0-9_.-]+)=([^;/?#\s]*)"),
         xml: re(r"(?s)(<([A-Za-z_][A-Za-z0-9_.:-]*)(?:\s[^>]*)?>)([^<]*)(</)"),
         disposition_name: re(r#"(?i)content-disposition:[^\r\n]*?[; ]name="([^"]*)""#),
     }
@@ -231,7 +498,24 @@ fn normalise(name: &[u8]) -> String {
 }
 
 fn mask_if_new(value: &[u8], f: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
-    if value == MASK { value.to_vec() } else { f() }
+    if withheld(value) { value.to_vec() } else { f() }
+}
+
+/// Whether `value` is withheld already: masks only (`[REDACTED]`, two
+/// references masked side by side, with white space between), or a run of
+/// `*` (another masker's).
+fn withheld(value: &[u8]) -> bool {
+    if !value.is_empty() && value.iter().all(|&b| b == b'*') {
+        return true;
+    }
+    let mut rest = value.trim_ascii();
+    if rest.is_empty() {
+        return false;
+    }
+    while let Some(after) = rest.strip_prefix(MASK) {
+        rest = after.trim_ascii_start();
+    }
+    rest.is_empty()
 }
 
 impl Redactor {
@@ -275,14 +559,63 @@ impl Redactor {
     }
 
     /// True when a field with this name holds a secret.
+    ///
+    /// bn-13yf round 14: a name with non-ASCII characters is also judged by
+    /// its ASCII projection ([`ascii_projection`]: the [`CONFUSABLES`] mapped
+    /// to their letters, every other non-ASCII character dropped), so a
+    /// lookalike (`Authorizati` + Cyrillic `о` + `n`, an emoji inside
+    /// `Authorization`) is as sensitive as the name it imitates, and a
+    /// different name (`café`, `имя`) is not.
     #[must_use]
     pub fn is_sensitive_name(&self, name: &[u8]) -> bool {
+        self.header_kind(name) != HeaderKind::NotSensitive
+    }
+
+    /// How the value under `name` is read and masked (bn-13yf round 16):
+    /// the one header-kind decision every layer asks. Judged on the same
+    /// names as [`Redactor::is_sensitive_name`]: the name normalised, and
+    /// for a name with non-ASCII characters its [`ascii_projection`] too
+    /// (the stronger kind wins), so a lookalike `Authorization` is a
+    /// [`HeaderKind::Field`] like the name it imitates.
+    #[must_use]
+    pub fn header_kind(&self, name: &[u8]) -> HeaderKind {
         let n = normalise(name);
-        if n.is_empty() || NOT_SENSITIVE.contains(&n.as_str()) {
+        let mut kind = self.kind_normalised(&n);
+        let text = String::from_utf8_lossy(name);
+        if !text.is_ascii() {
+            let projected = self.kind_normalised(&normalise(ascii_projection(&text).as_bytes()));
+            if projected.rank() > kind.rank() {
+                kind = projected;
+            }
+        }
+        kind
+    }
+
+    fn kind_normalised(&self, n: &str) -> HeaderKind {
+        if !self.is_sensitive_normalised(n) {
+            HeaderKind::NotSensitive
+        } else if n.ends_with("authorization") {
+            HeaderKind::Field
+        } else if n.ends_with("set_cookie") {
+            HeaderKind::CookieList { attributes: true }
+        } else if n.ends_with("cookie") {
+            HeaderKind::CookieList { attributes: false }
+        } else {
+            HeaderKind::Word
+        }
+    }
+
+    fn is_sensitive_normalised(&self, n: &str) -> bool {
+        if n.is_empty() || NOT_SENSITIVE.contains(&n) {
             return false;
         }
-        self.names.contains(&n)
-            || EXACT.contains(&n.as_str())
+        // bn-13yf round 12: an `X-` header form of an exact name (`X-CSRF`,
+        // `X-Session`, `X-OTP`) is as sensitive as the name.
+        let bare = n.strip_prefix("x_").unwrap_or(n);
+        self.names.contains(n)
+            || self.names.contains(bare)
+            || EXACT.contains(&n)
+            || EXACT.contains(&bare)
             || SUBSTRINGS.iter().any(|s| n.contains(s))
     }
 
@@ -319,14 +652,77 @@ impl Redactor {
                 out
             })
             .into_owned();
-        p.pair
-            .replace_all(&next, |c: &Captures<'_>| {
-                let mut out = c[1].to_vec();
-                out.extend_from_slice(&c[2]);
-                out.extend_from_slice(&mask_if_new(&c[3], || MASK.to_vec()));
-                out
-            })
-            .into_owned()
+        self.named_values(&next)
+    }
+
+    /// `text` with the value after every sensitive name masked: the one
+    /// name rule ([`Redactor::is_sensitive_name`]) over the one tokenizer
+    /// ([`scan`], bn-13yf round 14): a key bare or quoted (decoded; one that
+    /// hides its name is sensitive), the one separator rule, a value quoted
+    /// to its closing quote ([`closing_quote`]) or the end, escaped-quoted,
+    /// or one bare word ([`End::Word`]).
+    fn named_values(&self, text: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(text.len());
+        let mut last = 0;
+        for key in scan::keys(text) {
+            if key.start < last || !key.is_sensitive(|n| self.is_sensitive_name(n.as_bytes())) {
+                continue;
+            }
+            // bn-13yf round 16: the one header-kind decision. A field
+            // (`Authorization: Digest a=1, b=2`, `Cookie: a=1; b=2`, over
+            // continued lines) is masked by the one field masker; a key that
+            // hides its name is one value (JSON stays JSON).
+            let kind = key
+                .name
+                .as_deref()
+                .map_or(HeaderKind::Word, |n| self.header_kind(n.as_bytes()));
+            if kind.is_field() {
+                let Some(found) = scan::value(text, &key, End::Field) else {
+                    continue;
+                };
+                let v = &text[found.range.clone()];
+                let masked = mask_field(kind, v, MASK);
+                if masked == v {
+                    continue;
+                }
+                out.extend_from_slice(&text[last..found.range.start]);
+                out.extend_from_slice(&masked);
+                last = found.range.end;
+                continue;
+            }
+            let Some(found) = scan::value(text, &key, End::Word) else {
+                continue;
+            };
+            let value = found.range;
+            let v = &text[value.clone()];
+            let quoted_key = key.quote.is_some();
+            let value_quoted = found.quote.is_some();
+            // A JSON literal under a quoted key holds no secret (the export
+            // keeps `null` and booleans).
+            let json_literal =
+                quoted_key && !value_quoted && matches!(v, b"null" | b"true" | b"false");
+            // A value a finer rule withheld in part (`sid=[REDACTED]` of a
+            // cookie, `Digest [REDACTED]`), or a credential header's scheme
+            // before a value withheld already (`Authorization: Digest
+            // [REDACTED]`): its shape is kept.
+            let scheme = v.windows(MASK.len()).any(|w| w == MASK);
+            if withheld(v) || text[value.start..].starts_with(MASK) || json_literal || scheme {
+                continue;
+            }
+            out.extend_from_slice(&text[last..value.start]);
+            // A bare value under a quoted key (JSON) is masked as a string,
+            // so JSON stays JSON.
+            if quoted_key && !value_quoted {
+                out.push(b'"');
+                out.extend_from_slice(MASK);
+                out.push(b'"');
+            } else {
+                out.extend_from_slice(MASK);
+            }
+            last = value.end;
+        }
+        out.extend_from_slice(&text[last..]);
+        out
     }
 
     /// Redacts a URL, an origin-form target or a bare query string.
@@ -393,6 +789,9 @@ impl Redactor {
         let out = PATTERNS
             .path_param
             .replace_all(&out, |c: &Captures<'_>| {
+                if !self.is_sensitive_name(&c[1]) {
+                    return c[0].to_vec();
+                }
                 let mut o = b";".to_vec();
                 o.extend_from_slice(&c[1]);
                 o.push(b'=');
@@ -496,12 +895,13 @@ impl Redactor {
             {
                 mask_if_new(value, || MASK.to_vec())
             }
-            "cookie" => cookie_header(value),
-            "set_cookie" => set_cookie_header(value),
-            "authorization" | "proxy_authorization" => authorization(value),
             other if URL_HEADERS.contains(&other) => self.url(value),
-            _ if self.is_sensitive_name(name) => mask_if_new(value, || MASK.to_vec()),
-            _ => self.scrub(value),
+            // bn-13yf round 16: the one header-kind decision and field masker.
+            _ => match self.header_kind(name) {
+                HeaderKind::NotSensitive => self.scrub(value),
+                HeaderKind::Word => mask_if_new(value, || MASK.to_vec()),
+                kind => mask_field(kind, value, MASK),
+            },
         };
         (new != value).then_some(new)
     }
@@ -579,7 +979,7 @@ impl Redactor {
             let end = json_string_end(input, i);
             let colon = skip_ws(input, end);
             let is_key = input.get(colon) == Some(&b':');
-            if is_key && self.is_sensitive_name(&json_key(&input[i..end])) {
+            if is_key && self.json_key_is_sensitive(&input[i..end]) {
                 out.extend_from_slice(&input[i..=colon]);
                 let start = skip_ws(input, colon + 1);
                 out.extend_from_slice(&input[colon + 1..start]);
@@ -597,6 +997,15 @@ impl Redactor {
             }
         }
         out
+    }
+
+    /// Whether a JSON key token (with its quotes) names a secret: decoded by
+    /// the one key reader ([`scan::decode_key`]); one that does not decode
+    /// cleanly is taken for a secret (bn-13yf round 14, fail closed).
+    fn json_key_is_sensitive(&self, token: &[u8]) -> bool {
+        let inner = token.strip_prefix(b"\"").unwrap_or(token);
+        let inner = inner.strip_suffix(b"\"").unwrap_or(inner);
+        scan::decode_key(inner, false).is_none_or(|n| self.is_sensitive_name(n.as_bytes()))
     }
 
     fn multipart(&self, body: &[u8], boundary: &[u8]) -> Vec<u8> {
@@ -664,58 +1073,6 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn cookie_header(value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(value.len());
-    for (i, piece) in value.split(|&b| b == b';').enumerate() {
-        if i > 0 {
-            out.push(b';');
-        }
-        let lead = piece.len() - piece.trim_ascii_start().len();
-        out.extend_from_slice(&piece[..lead]);
-        let rest = &piece[lead..];
-        match rest.iter().position(|&b| b == b'=') {
-            Some(eq) => {
-                out.extend_from_slice(&rest[..=eq]);
-                out.extend_from_slice(MASK);
-            }
-            None if rest.is_empty() => {}
-            None => out.extend_from_slice(MASK),
-        }
-        // Keep trailing space before the next separator.
-        let trail = piece.len() - piece.trim_ascii_end().len();
-        out.extend_from_slice(&piece[piece.len() - trail..]);
-    }
-    out
-}
-
-fn set_cookie_header(value: &[u8]) -> Vec<u8> {
-    let end = value.iter().position(|&b| b == b';').unwrap_or(value.len());
-    let (pair, attributes) = value.split_at(end);
-    let mut out = Vec::with_capacity(value.len());
-    match pair.iter().position(|&b| b == b'=') {
-        Some(eq) => {
-            out.extend_from_slice(&pair[..=eq]);
-            out.extend_from_slice(MASK);
-        }
-        None => out.extend_from_slice(MASK),
-    }
-    out.extend_from_slice(attributes);
-    out
-}
-
-fn authorization(value: &[u8]) -> Vec<u8> {
-    let value = value.trim_ascii();
-    match value.iter().position(u8::is_ascii_whitespace) {
-        Some(i) if !value[i..].trim_ascii().is_empty() => {
-            let mut out = value[..i].to_vec();
-            out.push(b' ');
-            out.extend_from_slice(MASK);
-            out
-        }
-        _ => MASK.to_vec(),
-    }
-}
-
 fn multipart_boundary(content_type: &str, headers: &Headers) -> Option<Vec<u8>> {
     // The boundary is case-sensitive: read it from the original value.
     let original = headers.get(b"content-type")?;
@@ -744,27 +1101,7 @@ fn skip_ws(input: &[u8], mut i: usize) -> usize {
 /// The index just past the string that starts at `start` (an unterminated one
 /// runs to the end).
 fn json_string_end(input: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
-    while let Some(&b) = input.get(i) {
-        match b {
-            b'\\' => i += 2,
-            b'"' => return i + 1,
-            _ => i += 1,
-        }
-    }
-    input.len()
-}
-
-/// The text of a key token (with quotes), unescaped; the raw text when it is
-/// not valid JSON.
-fn json_key(token: &[u8]) -> Vec<u8> {
-    serde_json::from_slice::<String>(token).map_or_else(
-        |_| {
-            let inner = token.strip_prefix(b"\"").unwrap_or(token);
-            inner.strip_suffix(b"\"").unwrap_or(inner).to_vec()
-        },
-        String::into_bytes,
-    )
+    closing_quote(input, start + 1, b'"').map_or(input.len(), |end| end + 1)
 }
 
 /// The end of the JSON value that starts at `start`.

@@ -259,7 +259,7 @@ impl Command for MacrosVerify {
     .ascii_text()
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
-        ArgHint::flag("session").value_name("NAME|anon|none"),
+        ArgHint::flag("session").value_name("NAME|anon|none").words(&["anon", "none"]),
     ])
     .examples(&[
         Example::new(

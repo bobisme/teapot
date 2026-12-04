@@ -96,7 +96,9 @@ impl Scan {
             return Err(ScanConfigError::TooManyHeaders(names.len()));
         }
         if let Some(bad) = names.iter().find(|n| !is_token(n)) {
-            return Err(ScanConfigError::BadHeader(bad.chars().take(64).collect()));
+            return Err(ScanConfigError::BadHeader(
+                teapot_core::redact::cut_for_message(bad, 64),
+            ));
         }
         Ok(names.clone())
     }

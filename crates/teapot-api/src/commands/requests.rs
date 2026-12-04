@@ -134,9 +134,8 @@ pub fn check_ref(reference: &str) -> Result<(), crate::registry::CommandError> {
         "invalid-ref",
         format!(
             "`{}` is not a send reference: {why}",
-            reference
+            crate::registry::clipped_for_record(reference, 40)
                 .chars()
-                .take(40)
                 .map(|c| if c.is_control() { '?' } else { c })
                 .collect::<String>()
         ),
@@ -391,7 +390,7 @@ impl Command for RequestsSend {
         .sends()
         .args(&[
             ArgHint::positional("method").value_name("METHOD"),
-            ArgHint::flag("session").value_name("NAME|anon|none"),
+            ArgHint::flag("session").value_name("NAME|anon|none").words(&["anon", "none"]),
             ArgHint::positional("url")
                 .redact(Redaction::Url)
                 .value_name("URL")
@@ -908,7 +907,7 @@ mod tests {
     #[test]
     fn the_audit_row_keeps_the_reference_as_typed() {
         let send = CommandInfo::of::<RequestsSend>().expect("send");
-        let row = send.redact(&json!({
+        let row = send.for_record(&json!({
             "method": "GET",
             "url": "http://127.0.0.1:1/x?token=T1",
             "ref": "order-7",
@@ -919,7 +918,7 @@ mod tests {
         assert_ne!(row["url"], "http://127.0.0.1:1/x?token=T1", "{row:#}");
         let lookup = CommandInfo::of::<RequestsLookup>().expect("lookup");
         assert_eq!(
-            lookup.redact(&json!({"ref": "order-7"})),
+            lookup.for_record(&json!({"ref": "order-7"})),
             json!({"ref": "order-7"})
         );
     }

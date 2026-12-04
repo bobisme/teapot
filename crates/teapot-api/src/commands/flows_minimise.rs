@@ -243,7 +243,7 @@ impl Command for FlowsMinimise {
         ArgHint::positional("flow").flow().value_name("FLOW"),
         ArgHint::flag("keep").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::flag("max_requests").value_name("N"),
-        ArgHint::flag("session").value_name("NAME|anon|none"),
+        ArgHint::flag("session").value_name("NAME|anon|none").words(&["anon", "none"]),
     ])
     .examples(&[
         Example::new(

@@ -65,7 +65,7 @@ impl Handler<EngineCtx> for StopCommand {
             reply = reply.advise(Advice::new(
                 AdviceLevel::Warn,
                 "pass-stop-latched",
-                format!("a pass stop is latched ({}): {}", l.reason, l.message),
+                format!("a pass stop is latched ({}); {}", l.reason, l.message),
             ));
         }
         ready(Ok(reply))

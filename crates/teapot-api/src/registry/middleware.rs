@@ -144,7 +144,7 @@ impl Invocation<'_> {
     /// may be stored or logged.
     #[must_use]
     pub fn redacted_args(&self) -> Value {
-        self.command.redact(&self.request.args)
+        self.command.for_record(&self.request.args)
     }
 
     /// Whether this invocation is audited: the command is mutating, or these

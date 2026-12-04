@@ -621,7 +621,7 @@ fn bad_redact(here: &str, name: &str, word: &str) -> String {
     let hint = nearest(word, all.iter().copied())
         .map_or_else(String::new, |n| format!(" Did you mean `{n}`?"));
     format!(
-        "{here} (`{name}`): unknown redact `{}`.{hint} Fix: write redact = one of {}",
+        "{here} (`{name}`); unknown redact `{}`.{hint} Fix: write redact = one of {}",
         word.escape_default(),
         all.map(|w| format!("\"{w}\"")).join(", ")
     )

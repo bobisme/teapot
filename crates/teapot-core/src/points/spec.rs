@@ -302,7 +302,9 @@ impl Spec {
 }
 
 fn clip(text: &str, max: usize) -> String {
-    text.chars().take(max).collect()
+    // bn-13yf: never cut before the record: a long text that could hide a
+    // credential is withheld whole.
+    crate::redact::cut_for_message(text, max)
 }
 
 fn location_named(name: &str, spec: &str) -> Result<Location, SpecError> {

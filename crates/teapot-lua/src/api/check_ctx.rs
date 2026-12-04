@@ -1085,7 +1085,7 @@ fn report_request(lua: &Lua, args: MultiValue) -> mlua::Result<OpRequest> {
                     API,
                     format!(
                         "unknown key `{}`.{hint} Keys are: {}",
-                        other.chars().take(32).collect::<String>().escape_default(),
+                        teapot_core::redact::cut_for_message(other, 32).escape_default(),
                         REPORT_KEYS.join(", ")
                     ),
                 ));

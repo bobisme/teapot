@@ -623,11 +623,13 @@ fn the_planted_idor_is_same_the_controls_denied_and_no_value_is_shown() {
 fn the_audit_check_catches_a_marker_queued_by_the_last_command() {
     let w = World::with_config(&[("writer.batch-ms", "60000")]);
     let flow = w.record("anon", "/app/api/catalog");
-    // The note is ordinary text in the audit arguments. Its audit row is
-    // queued after the note was written, so the writer's batch can still
-    // hold the row when the command answers.
-    let out = w.run(&["flows", "note", &flow.to_string(), HEADER_MARK]);
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    // A finding target is recorded as typed (`Kept`; bn-13yf round 10: a
+    // note has no class and is recorded as its size). Its audit row is
+    // queued by the engine, so the writer's batch can still hold the row
+    // when the command answers.
+    let _ = flow;
+    let out = w.run(&["findings", "show", HEADER_MARK]);
+    assert_ne!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
     w.assert_audit_no_value();
 }
 

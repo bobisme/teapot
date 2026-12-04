@@ -160,7 +160,9 @@ fn clean(dir: &str) -> Result<String, BuildError> {
         && dir.len() <= MAX_DIR_BYTES
         && dir.bytes().all(|b| b.is_ascii_graphic());
     if !ok {
-        return Err(BuildError::Directory(dir.chars().take(80).collect()));
+        return Err(BuildError::Directory(teapot_core::redact::cut_for_message(
+            dir, 80,
+        )));
     }
     let mut out = dir.to_owned();
     if !out.ends_with('/') {
@@ -193,7 +195,7 @@ pub fn directory_of_target(target: &str) -> Result<String, BuildError> {
     let path = rest.split(['?', '#']).next().unwrap_or("");
     let end = path
         .rfind('/')
-        .ok_or_else(|| BuildError::Directory(target.chars().take(80).collect()))?;
+        .ok_or_else(|| BuildError::Directory(teapot_core::redact::cut_for_message(target, 80)))?;
     clean(&path[..=end])
 }
 

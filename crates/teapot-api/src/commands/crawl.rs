@@ -470,6 +470,10 @@ pub struct CrawlReport {
 /// docs, "The mode guess"). Counts and selectors of a fixed table only:
 /// never page text.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of the guess, each a field of the stored result"
+)]
 pub struct ModeGuess {
     /// False until the seed's answer was read (`--dry-run`, and a crawl
     /// that has not fetched it yet): the other fields are then empty.
@@ -499,6 +503,10 @@ pub struct ModeGuess {
     /// An override was left out because it holds a credential.
     #[serde(default)]
     pub overrides_redacted: bool,
+    /// An override holds text of no class the caller typed (bn-13yf),
+    /// so it is printed to the caller and stored as null.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overrides_held: bool,
 }
 
 impl CrawlReport {
@@ -849,7 +857,7 @@ impl Command for CrawlStart {
                 .redact(Redaction::Url).value_name("URL"),
         ArgHint::flag("from").value_name("FILTER").redact(Redaction::Filter),
         ArgHint::flag("mode").value_name("http|browser"),
-        ArgHint::flag("session").value_name("NAME|anon|none"),
+        ArgHint::flag("session").value_name("NAME|anon|none").words(&["anon", "none"]),
         ArgHint::flag("max_requests").value_name("N"),
         ArgHint::flag("max_time").value_name("SECS"),
         ArgHint::flag("max_actions").value_name("N"),

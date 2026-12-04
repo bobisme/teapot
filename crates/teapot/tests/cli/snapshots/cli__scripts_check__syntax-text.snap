@@ -9,5 +9,5 @@ file                                  line
   severity  error
   code      syntax-error
   message   unexpected symbol near '='
-Note: checked 1 script (0 hooks, 0 commands written out in the source): 1 error, 0 warnings. Nothing was run: names built at run time, helper functions and required modules are not seen, and the shared-state warning is a heuristic
+Note: checked 1 script (0 hooks, 0 commands written out in the source); 1 error, 0 warnings. Nothing was run: names built at run time, helper functions and required modules are not seen, and the shared-state warning is a heuristic
 Error: script-errors: 1 error in 1 script

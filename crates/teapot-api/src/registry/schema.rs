@@ -110,6 +110,11 @@ pub struct ArgSpec {
     /// as given. Not part of `teapot schema`.
     #[serde(skip)]
     pub redaction: Option<Redaction>,
+    /// bn-13yf round 10: words of teapot's own vocabulary the record keeps
+    /// for an argument of no class ([`ArgHint::words`]). Not part of
+    /// `teapot schema`.
+    #[serde(skip)]
+    pub words: &'static [&'static str],
 }
 
 /// What `teapot schema <command>` prints for one command.
@@ -389,14 +394,38 @@ impl CommandInfo {
         self.streaming
     }
 
-    /// `arguments` with every secret argument replaced by a reference,
-    /// `{"secret": "<name>"}`, every argument with a [`Redaction`] class in
-    /// its recorded form (bn-37b2: header and cookie names, URL hosts, paths
-    /// and parameter names kept, values references), and every key the
-    /// command does not declare dropped. This is the only form of arguments
-    /// that may be logged or stored.
+    /// `arguments` as they are stored or sent off the box: the audit row,
+    /// a job row, a log line, an event. Every secret argument is a
+    /// reference, `{"secret": "<name>"}`; every argument with a [`Redaction`]
+    /// class is in its recorded form (bn-37b2: header and cookie names, URL
+    /// hosts, paths and parameter names kept, values references); every
+    /// key the command does not declare is dropped.
+    ///
+    /// bn-13yf round 10: an argument of no class is recorded as its size
+    /// alone (`[REDACTED N bytes]`), each element of a list and each value
+    /// of an object one by one; a word of its fixed choice set is kept. No
+    /// rule has to see a credential in text nobody classed.
     #[must_use]
-    pub fn redact(&self, arguments: &Value) -> Value {
+    pub fn for_record(&self, arguments: &Value) -> Value {
+        self.recorded(arguments, true)
+    }
+
+    /// `arguments` for the command line printed back to the person or agent
+    /// who made the call (a `Next:` line, a `--yes` fix), so the line runs
+    /// as printed: [`for_record`](Self::for_record), except that an argument
+    /// of no class goes through the message rule (with the adjacent pair
+    /// and list checks) instead of being cut to its size.
+    ///
+    /// Hard rule: this form is never stored, logged or sent anywhere but to
+    /// that caller. A [`CommandLine`](super::CommandLine) built from it is
+    /// marked held and serializes as null outside
+    /// [`for_person`](super::envelope::for_person).
+    #[must_use]
+    pub fn for_line(&self, arguments: &Value) -> Value {
+        self.recorded(arguments, false)
+    }
+
+    fn recorded(&self, arguments: &Value, record: bool) -> Value {
         let mut out = Map::new();
         if let Value::Object(map) = arguments {
             for (key, value) in map {
@@ -419,7 +448,13 @@ impl CommandInfo {
                     }
                     Some(arg) => {
                         let recorded = arg.redaction.map_or_else(
-                            || value.clone(),
+                            || {
+                                if record {
+                                    unclassed_for_record(arg, value)
+                                } else {
+                                    redaction::unclassed(value)
+                                }
+                            },
                             |class| redaction::apply_in(class, value, map),
                         );
                         out.insert(key.clone(), recorded);
@@ -427,8 +462,70 @@ impl CommandInfo {
                     None => {}
                 }
             }
+            if record {
+                return Value::Object(out);
+            }
+            // bn-13yf: a credential can span two adjacent positional
+            // arguments (`Bearer` in one, the token in the next): each pair
+            // with at least one argument of no class is recorded as one text
+            // too, and when that changes anything, the ones of no class are
+            // withheld (a classed one keeps its class's record).
+            let mut positional: Vec<&ArgSpec> = self
+                .args
+                .iter()
+                .filter(|a| a.position.is_some() && !a.secret)
+                .collect();
+            positional.sort_by_key(|a| a.position);
+            for pair in positional.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if b.position != a.position.map(|p| p + 1)
+                    || (a.redaction.is_some() && b.redaction.is_some())
+                {
+                    continue;
+                }
+                let (Some(left), Some(right)) = (
+                    map.get(&a.name).and_then(redaction::joined_text),
+                    map.get(&b.name).and_then(redaction::joined_text),
+                ) else {
+                    continue;
+                };
+                // Held when the two record differently together than one by
+                // one: a scheme and its token, a name and its value.
+                let joined = format!("{left} {right}");
+                let apart = format!(
+                    "{} {}",
+                    super::message_for_record(&left),
+                    super::message_for_record(&right)
+                );
+                if super::message_for_record(&joined) != apart {
+                    for arg in [a, b].into_iter().filter(|arg| arg.redaction.is_none()) {
+                        if let Some(value) = map.get(&arg.name) {
+                            out.insert(arg.name.clone(), redaction::withheld_text(value));
+                        }
+                    }
+                }
+            }
         }
         Value::Object(out)
+    }
+}
+
+/// An argument of no class as it is recorded: a word of its fixed choice set
+/// or of the vocabulary it declares ([`ArgHint::words`]) as it is, any other
+/// text as its size alone.
+fn unclassed_for_record(arg: &ArgSpec, value: &Value) -> Value {
+    let choices: &[String] = match &arg.value {
+        ValueType::Choice(set) => set,
+        _ => &[],
+    };
+    let chosen = |word: &Value| {
+        word.as_str()
+            .is_some_and(|w| choices.iter().any(|s| s == w) || arg.words.contains(&w))
+    };
+    match value {
+        Value::String(_) if chosen(value) => value.clone(),
+        Value::Array(words) if !words.is_empty() && words.iter().all(chosen) => value.clone(),
+        _ => redaction::unclassed_size(value),
     }
 }
 
@@ -591,6 +688,7 @@ fn apply_hint(arg: &mut ArgSpec, hint: &ArgHint) {
     arg.short = hint.short;
     arg.hint = hint.hint;
     arg.redaction = hint.redact;
+    arg.words = hint.words.unwrap_or(&[]);
     if let Some(v) = hint.value_name {
         v.clone_into(&mut arg.value_name);
     }
@@ -706,6 +804,7 @@ fn derive_one(
         short: None,
         hint: ValueHint::Unknown,
         redaction: None,
+        words: &[],
     })
 }
 

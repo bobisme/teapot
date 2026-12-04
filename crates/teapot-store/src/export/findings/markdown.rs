@@ -299,7 +299,7 @@ fn finding_section(out: &mut dyn Write, f: &Exported) -> Result<(), ExportError>
     if !f.evidence.is_empty() {
         writeln!(
             out,
-            "\nEvidence ({} of {} shown):\n",
+            "\nEvidence, {} of {} shown:\n",
             f.evidence.len(),
             f.evidence_total
         )?;

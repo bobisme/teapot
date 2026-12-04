@@ -81,7 +81,7 @@ impl GateVerdict {
 
 /// Why a request was refused: a stable code and a message for people.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("refused ({code}): {message}")]
+#[error("refused ({code}); {message}")]
 pub struct Refusal {
     /// Stable code (hallpass's refusal codes, `out-of-scope`, ...).
     pub code: String,

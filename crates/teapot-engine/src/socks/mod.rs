@@ -211,7 +211,7 @@ async fn record_refusal<C: CaptureSource>(
         clock,
         capture,
         req,
-        format!("refused ({code}): {message}"),
+        format!("refused ({code}); {message}"),
     )
     .await;
 }

@@ -111,10 +111,10 @@ fn header_edit_replaces_all_of_a_name_and_removes_with_empty_value() {
 fn a_missing_json_path_fails_with_the_path_and_the_nearest_key() {
     let err = run(ORDER, &edits(&["json:items[0].qyt=1"], &[], None)).expect_err("should fail");
     assert_eq!(err.index, 0);
-    assert_eq!(err.edit, "--set json:items[0].qyt=1");
+    assert_eq!(err.edit, "--set json:items[0].qyt=[REDACTED]");
     assert_eq!(
         err.to_string(),
-        "edit 0 (--set json:items[0].qyt=1): no key `qyt` at items[0]; nearest key is `qty` (keys: sku, qty)"
+        "edit 0 (--set json:items[0].qyt=[REDACTED]); no key `qyt` at items[0]; nearest key is `qty` (keys: sku, qty)"
     );
     let err =
         run(ORDER, &edits(&["method:=PUT", "json:itemz=1"], &[], None)).expect_err("should fail");
@@ -369,7 +369,7 @@ fn form_query_and_cookie_removal() {
     let err = run(raw, &edits(&["query-:y"], &[], None)).expect_err("absent");
     assert_eq!(
         err.to_string(),
-        "edit 0 (--set query-:y): no query parameter `y` to remove; nearest is `x` (there: x)"
+        "edit 0 (--set query-:y); no query parameter `y` to remove; nearest is `x` (there: x)"
     );
     let err = run(raw, &edits(&["cookie-:z"], &[], None)).expect_err("absent");
     assert!(
@@ -673,4 +673,22 @@ proptest! {
             }
         }
     }
+}
+
+/// TESTMARKER-13yf-edit-method: a valid opaque token typed as the method,
+/// on a request with no parsed request line, fails to apply; the error names
+/// the edit and never shows the token (bn-13yf).
+#[test]
+fn a_method_edit_that_fails_never_shows_the_method() {
+    let token = "OPAQUE-M13-METHOD-token.v1";
+    let (mut request, body) = captured(b"GET /a HTTP/1.1\r\nHost: h\r\n\r\n");
+    request.line = None;
+    let list = edits(&[&format!("method:={token}")], &[], None);
+    let Err(e) = list.apply(&request, Some(&body), &ApplyOptions::default()) else {
+        panic!("a request with no request line takes no method edit");
+    };
+    assert_eq!(e.kind, ApplyErrorKind::NoRequestLine);
+    let shown = format!("{e} {e:?}");
+    assert!(!shown.contains("OPAQUE"), "{shown}");
+    assert!(shown.contains("--set method:="), "{shown}");
 }

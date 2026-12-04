@@ -294,7 +294,7 @@ fn script_commands(
                 format!(
                     "teapot {} is not a built-in command, and the engine could not be asked whether a script defines it: {} ({})",
                     words.escape_default(),
-                    e.message().chars().take(200).collect::<String>().escape_default(),
+                    teapot_api::registry::clipped_for_record(e.message(), 200).escape_default(),
                     e.reason()
                 ),
             )
@@ -561,6 +561,304 @@ mod tests {
             String::from_utf8(out).expect("utf-8"),
             String::from_utf8(err).expect("utf-8"),
         )
+    }
+
+    /// bn-13yf round 12: the clap error path (a word `flows show 1` does not
+    /// take, repeated by clap's text and the JSON message) withholds the
+    /// value of every sensitive name, in every separator and spacing and
+    /// both key quotings, generated from the one list
+    /// (TESTMARKER-13yf-clap-name-matrix). The catalog is built once.
+    #[test]
+    fn a_clap_error_withholds_every_sensitive_value_in_every_form() {
+        use teapot_core::redact::{sensitive_exact_names, sensitive_name_parts};
+        const OPAQUE: &str = "OPAQUE13YF";
+        let catalog = catalog().expect("builds");
+        // bn-13yf round 13: bare, quoted, and quoted values whose end a
+        // scanner can get wrong (the secret where a wrong end leaks it).
+        let value_forms = |v: &str| -> Vec<String> {
+            let mut out = vec![v.to_owned(), format!("\"{v}\"")];
+            for n in 1..=6 {
+                let run = "\\".repeat(n);
+                out.push(if n % 2 == 1 {
+                    format!("\"pre{run}\"{v}\"")
+                } else {
+                    format!("\"{v}{run}\"")
+                });
+            }
+            out.push(format!("'pre\\'{v}'"));
+            out.push(format!("\"pre\\\"{v}"));
+            out.push(format!("\"{v}"));
+            out
+        };
+
+        // Every listed name; its `x-` and `_token` forms reach the same
+        // recorder and are in teapot-api's `name_matrix`.
+        let names = sensitive_exact_names().iter().chain(sensitive_name_parts());
+        let spacings = [("", ""), ("", " "), ("", "\t"), (" ", ""), (" ", " ")];
+        let (mut cases, mut leaked) = (0, Vec::new());
+        for (i, name) in names.enumerate() {
+            for sep in ['=', ':'] {
+                // A representative slice per name: every spacing, the key
+                // quoting turning with the spacing and the name (so every
+                // pair of them is met across the names), a quoted value now
+                // and then; and always the bare `name = value`.
+                // The value forms past the first two turn with the name and
+                // the separator, each with its own spacing and key quoting.
+                let forms = value_forms(OPAQUE);
+                let slice = spacings
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, (before, after))| {
+                        (
+                            ["", "\"", "'"][(n + i) % 3],
+                            before,
+                            after,
+                            forms[usize::from((n + i) % 4 == 0)].clone(),
+                        )
+                    })
+                    .chain(
+                        (2..forms.len())
+                            .filter(|f| (f + i + usize::from(sep == ':')) % 2 == 0)
+                            .map(|f| {
+                                let (before, after) = spacings[(f + i) % spacings.len()];
+                                (
+                                    ["", "\"", "'"][(f + i) % 3],
+                                    before,
+                                    after,
+                                    forms[f].clone(),
+                                )
+                            }),
+                    );
+                for (key_quote, before, after, value) in
+                    slice.chain([("", " ", " ", OPAQUE.to_owned())])
+                {
+                    let n = before.len() + after.len();
+                    let word = format!("{key_quote}{name}{key_quote}{before}{sep}{after}{value}");
+                    // Text and JSON in turn.
+                    let json = (n + usize::from(sep == ':')) % 2 == 1;
+                    let mut args: Vec<OsString> = ["teapot", "flows", "show", "1", word.as_str()]
+                        .iter()
+                        .map(OsString::from)
+                        .collect();
+                    if json {
+                        args.push("--json".into());
+                    }
+                    let early = globals::prescan(&args, &Env::default());
+                    let Err(e) = catalog.parse(&args) else {
+                        panic!("{word:?} parses");
+                    };
+                    let (mut out, mut err) = (Vec::new(), Vec::new());
+                    let _ = errors::clap_failure(
+                        &e,
+                        &catalog,
+                        &cli::words(&args),
+                        &early,
+                        &mut out,
+                        &mut err,
+                    );
+                    cases += 1;
+                    let shown = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out),
+                        String::from_utf8_lossy(&err)
+                    );
+                    if shown.contains(OPAQUE) {
+                        leaked.push(format!("{word:?} json={json}: {shown}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            leaked.is_empty(),
+            "{} of {cases} clap errors leave the value:\n{}",
+            leaked.len(),
+            leaked.join("\n")
+        );
+    }
+
+    /// bn-13yf round 14: a clap error quoting a JSON key in any spelling
+    /// (`\uXXXX` anywhere, all escaped, `\/`, a surrogate pair, a key that
+    /// hides its name; plain and shown inside a string) withholds the value
+    /// of a sensitive one and of a lookalike of one, and keeps a different
+    /// non-ASCII name's
+    /// (TESTMARKER-13yf-clap-key-encodings). A slice: every spelling of
+    /// every name, the form and separator turning with them.
+    #[test]
+    fn a_clap_error_reads_every_key_spelling_decoded() {
+        use teapot_core::redact::{Redactor, scan, sensitive_exact_names, sensitive_name_parts};
+        const OPAQUE: &str = "OPAQUE13YF";
+        let catalog = catalog().expect("builds");
+        let redactor = Redactor::standard();
+        let (mut cases, mut leaked, mut widened) = (0, Vec::new(), Vec::new());
+        let names = sensitive_exact_names().iter().chain(sensitive_name_parts());
+        let groups = names
+            .map(|name| scan::spellings(name))
+            .chain([scan::kept_spellings()]);
+        for (i, spellings) in groups.enumerate() {
+            for (j, spelling) in spellings.into_iter().enumerate() {
+                let withheld = spelling.imitates
+                    || spelling
+                        .decoded
+                        .as_deref()
+                        .is_none_or(|n| redactor.is_sensitive_name(n.as_bytes()));
+                let sep = [':', '='][(i + j) % 2];
+                let (written, escaped) = (&spelling.written, spelling.escaped());
+                let word = match (i + j) % 3 {
+                    0 => format!("{{\"{written}\"{sep}\"{OPAQUE}\"}}"),
+                    1 => format!("{{\"{written}\"{sep} {OPAQUE}}}"),
+                    _ => format!("\"{{\\\"{escaped}\\\"{sep}\\\"{OPAQUE}\\\"}}\""),
+                };
+                let args: Vec<OsString> = ["teapot", "flows", "show", "1", word.as_str()]
+                    .iter()
+                    .map(OsString::from)
+                    .collect();
+                let early = globals::prescan(&args, &Env::default());
+                let Err(e) = catalog.parse(&args) else {
+                    panic!("{word:?} parses");
+                };
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let _ = errors::clap_failure(
+                    &e,
+                    &catalog,
+                    &cli::words(&args),
+                    &early,
+                    &mut out,
+                    &mut err,
+                );
+                cases += 1;
+                let shown = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(&err)
+                );
+                match (withheld, shown.contains(OPAQUE)) {
+                    (true, true) => leaked.push(format!("{word:?}: {shown}")),
+                    (false, false) => widened.push(format!("{word:?}: {shown}")),
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            leaked.is_empty() && widened.is_empty(),
+            "{} of {cases} clap errors leave the value, {} withhold a kept one:\n{}\n--\n{}",
+            leaked.len(),
+            widened.len(),
+            leaked.join("\n"),
+            widened.join("\n")
+        );
+    }
+
+    /// bn-13yf round 15: a clap error quoting a wrapped key (`` `n` ``,
+    /// `**n**`, `[n]`, `«n»`, mixed: `scan::wrapped`) withholds the value of a
+    /// sensitive name and keeps a wrapped word of `scan::KEPT_WORDS`'s
+    /// (TESTMARKER-13yf-clap-wrapped-keys). A slice: every wrapper of every
+    /// name, the separator and value form turning with them.
+    /// bn-13yf round 16: a clap error reads a field by the one header-kind
+    /// decision: no token of a multi-word or multi-cookie value under any
+    /// field name, in any spelling, survives
+    /// (TESTMARKER-13yf-clap-header-kinds).
+    #[test]
+    fn a_clap_error_masks_every_field_by_its_kind() {
+        use teapot_core::redact::scan;
+        let catalog = catalog().expect("builds");
+        let cases = scan::field_cases();
+        assert!(cases.len() > 5_000, "{}", cases.len());
+        let mut leaked = Vec::new();
+        for case in &cases {
+            let args: Vec<OsString> = ["teapot", "flows", "show", "1", case.text.as_str()]
+                .iter()
+                .map(OsString::from)
+                .collect();
+            let early = globals::prescan(&args, &Env::default());
+            let Err(e) = catalog.parse(&args) else {
+                panic!("{:?} parses", case.text);
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let _ =
+                errors::clap_failure(&e, &catalog, &cli::words(&args), &early, &mut out, &mut err);
+            let shown = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+            if case.secrets.iter().any(|s| shown.contains(s)) {
+                leaked.push(format!("{:?}: {shown}", case.text));
+            }
+        }
+        assert!(
+            leaked.is_empty(),
+            "{} of {} clap errors leave a value token:\n{}",
+            leaked.len(),
+            cases.len(),
+            leaked[..leaked.len().min(5)].join("\n")
+        );
+    }
+
+    #[test]
+    fn a_clap_error_reads_every_wrapped_key() {
+        use teapot_core::redact::{scan, sensitive_exact_names, sensitive_name_parts};
+        const OPAQUE: &str = "OPAQUE13YF";
+        let catalog = catalog().expect("builds");
+        let values = [
+            OPAQUE.to_owned(),
+            format!("\"{OPAQUE}\""),
+            format!("`{OPAQUE}`"),
+            format!("Digest {OPAQUE}"),
+        ];
+        let mut words = Vec::new();
+        let names = sensitive_exact_names()
+            .iter()
+            .chain(sensitive_name_parts())
+            .chain(&["Authorization"]);
+        for (i, name) in names.enumerate() {
+            for (j, key) in scan::wrapped(name).into_iter().enumerate() {
+                let sep = [':', '='][(i + j) % 2];
+                let value = if name.to_ascii_lowercase().ends_with("authorization") {
+                    &values[3]
+                } else {
+                    &values[(i + j) % 3]
+                };
+                words.push((format!("{key}{sep} {value}"), true));
+            }
+        }
+        for word in scan::KEPT_WORDS {
+            for key in scan::wrapped(word) {
+                words.push((format!("{key}: {OPAQUE}"), false));
+            }
+        }
+        let (mut leaked, mut widened) = (Vec::new(), Vec::new());
+        for (word, withheld) in &words {
+            let args: Vec<OsString> = ["teapot", "flows", "show", "1", word.as_str()]
+                .iter()
+                .map(OsString::from)
+                .collect();
+            let early = globals::prescan(&args, &Env::default());
+            let Err(e) = catalog.parse(&args) else {
+                panic!("{word:?} parses");
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let _ =
+                errors::clap_failure(&e, &catalog, &cli::words(&args), &early, &mut out, &mut err);
+            let shown = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+            match (withheld, shown.contains(OPAQUE)) {
+                (true, true) => leaked.push(format!("{word:?}: {shown}")),
+                (false, false) => widened.push(format!("{word:?}: {shown}")),
+                _ => {}
+            }
+        }
+        assert!(
+            leaked.is_empty() && widened.is_empty(),
+            "{} of {} clap errors leave the value, {} withhold a kept one:\n{}\n--\n{}",
+            leaked.len(),
+            words.len(),
+            widened.len(),
+            leaked.join("\n"),
+            widened.join("\n")
+        );
     }
 
     #[test]

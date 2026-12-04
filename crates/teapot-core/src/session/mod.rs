@@ -919,8 +919,12 @@ pub fn check_probe(url: &str) -> Result<(), SessionError> {
     Ok(())
 }
 
+/// `name` for a message: whole when it is 64 characters or fewer, so the
+/// message's recorder sees all of it; longer, cut, or withheld whole when it
+/// holds a URL or a secret format (bn-13yf: a cut must never split a
+/// credential from what marks it).
 fn cut(name: &str) -> String {
-    name.chars().take(64).collect()
+    crate::redact::cut_for_message(name, 64)
 }
 
 /// Checks a session, secret or macro name: 1 to [`MAX_NAME_LEN`] bytes of

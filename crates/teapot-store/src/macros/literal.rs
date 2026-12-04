@@ -83,8 +83,10 @@ const fn site(step: usize, field: String) -> Site {
 }
 
 fn clip(s: &str) -> String {
-    let c: String = s.chars().take(64).collect();
-    c.escape_debug().to_string()
+    // bn-13yf round 11: whole, or withheld when a cut could hide a value.
+    teapot_core::redact::cut_for_message(s, 64)
+        .escape_debug()
+        .to_string()
 }
 
 const fn is(name: &str, wanted: &str) -> bool {

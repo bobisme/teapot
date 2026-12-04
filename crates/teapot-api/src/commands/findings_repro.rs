@@ -256,7 +256,7 @@ impl Command for FindingsRepro {
             .value_name("FILE")
             .hint(ValueHint::FilePath)
             .path(PathForm::File),
-        ArgHint::flag("session").value_name("NAME|anon|none"),
+        ArgHint::flag("session").value_name("NAME|anon|none").words(&["anon", "none"]),
     ])
     .examples(&[
         Example::new("The reproduction of finding 4", "teapot findings repro 4"),

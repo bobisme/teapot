@@ -344,8 +344,12 @@ pub(crate) fn line_of_words(
     let parsed = catalog()?.parse(&crate::registry::argv::Word::from_args(words), len);
     let (line, mut flags) = match parsed {
         Ok(parsed) => {
-            let (line, redacted) = crate::registry::recorded_line(parsed.info, &parsed.args, false);
-            (CommandLine::from_call(line, redacted), parsed.globals)
+            let (line, redacted, held) =
+                crate::registry::recorded_line(parsed.info, &parsed.args, false);
+            (
+                CommandLine::from_call_held(line, redacted, held),
+                parsed.globals,
+            )
         }
         // Words that are all global flags are the TUI's own line (`teapot
         // --project DIR`): no command, no argument.
@@ -447,6 +451,49 @@ pub(crate) fn line_of_text(text: &str) -> Option<crate::registry::CommandLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bn-13yf round 10: the record of every registered command keeps no
+    /// text of an argument of no class. Each such argument gets a marker
+    /// (alone, in a list, as an object value); its record holds no marker
+    /// byte and says the size. A word of the argument's fixed choice set is
+    /// the one text kept.
+    #[test]
+    fn no_unclassed_string_argument_of_any_command_is_recorded_as_text() {
+        use crate::registry::ValueType;
+        use serde_json::json;
+        const MARK: &str = "OPAQUE13YFGUARD";
+        let mut infos = all().expect("declarations are valid");
+        infos.extend(debug::all().expect("debug declarations are valid"));
+        let mut checked = 0;
+        for info in &infos {
+            for arg in info.args() {
+                if arg.secret || arg.redaction.is_some() {
+                    continue;
+                }
+                if let ValueType::Choice(set) = &arg.value {
+                    assert!(!set.iter().any(|w| w == MARK));
+                }
+                for given in [json!(MARK), json!([MARK, "x"]), json!({ "k": MARK })] {
+                    let row = info.for_record(&json!({ arg.name.clone(): given }));
+                    let text = row.to_string();
+                    assert!(
+                        !text.contains(MARK) && !text.contains("OPAQUE"),
+                        "{} {}: {text}",
+                        info.name(),
+                        arg.name
+                    );
+                    assert!(
+                        text.contains("[REDACTED 15 bytes]"),
+                        "{} {}: {text}",
+                        info.name(),
+                        arg.name
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 50, "{checked}");
+    }
 
     #[test]
     fn every_declaration_is_valid_and_names_are_unique() {
@@ -664,7 +711,7 @@ mod tests {
         use crate::registry::reference;
         use serde_json::json;
         let add = CommandInfo::of::<rules::RulesAdd>().expect("rules add");
-        let row = add.redact(&json!({
+        let row = add.for_record(&json!({
             "kind": "set-header",
             "filter": "host:app.example.test",
             "args": ["Authorization: Bearer T1"],
@@ -676,10 +723,11 @@ mod tests {
                 "kind": "set-header",
                 "filter": "host:app.example.test",
                 "args": [{"name": "Authorization", "value": reference("Bearer T1")}],
-                "name": "auth",
+                // bn-13yf round 10: the rule's name has no class: its size.
+                "name": "[REDACTED 4 bytes]",
             })
         );
-        let row = add.redact(&json!({
+        let row = add.for_record(&json!({
             "kind": "replace", "filter": "-", "args": ["T2", "T3"], "target": "headers"
         }));
         assert_eq!(
@@ -690,16 +738,17 @@ mod tests {
             })
         );
         let run = CommandInfo::of::<run::Run>().expect("run");
-        let row = run.redact(&json!({"command": ["curl", "-u", "bob:T4"]}));
+        let row = run.for_record(&json!({"command": ["curl", "-u", "bob:T4"]}));
         assert_eq!(
             row,
             json!({"command": ["curl", reference("-u"), reference("bob:T4")]})
         );
         let scripts = CommandInfo::of::<scripts::ScriptsRun>().expect("scripts run");
-        let row = scripts.redact(&json!({"file": "/w/probe.lua", "args": ["T5"]}));
+        let row = scripts.for_record(&json!({"file": "/w/probe.lua", "args": ["T5"]}));
+        // bn-13yf round 10: the file has no class: its size.
         assert_eq!(
             row,
-            json!({"file": "/w/probe.lua", "args": [reference("T5")]})
+            json!({"file": "[REDACTED 12 bytes]", "args": [reference("T5")]})
         );
     }
 
@@ -709,7 +758,7 @@ mod tests {
     fn fuzz_and_race_rows_keep_sources_and_ids_and_lose_url_credentials() {
         use serde_json::json;
         let fuzz = CommandInfo::of::<fuzz::FuzzStart>().expect("fuzz start");
-        let row = fuzz.redact(&json!({
+        let row = fuzz.for_record(&json!({
             "target": "https://u:pw9@app.example.test/a?token=T9&q=1",
             "payloads": ["list:common-paths", "range:1-9", "./words.txt"],
             "at": ["query:q"]
@@ -719,12 +768,17 @@ mod tests {
             json!({
                 "target": "https://app.example.test/a?token=[REDACTED]&q=1",
                 "payloads": ["list:common-paths", "range:1-9", "./words.txt"],
-                "at": ["query:q"]
+                // bn-13yf round 10: an injection point has no class: its size.
+                "at": ["[REDACTED 7 bytes]"]
             })
         );
         let race = CommandInfo::of::<flows_race::FlowsRace>().expect("flows race");
-        let row = race.redact(&json!({"flow": "412", "with": ["413", "414"]}));
-        assert_eq!(row, json!({"flow": "412", "with": ["413", "414"]}));
+        let row = race.for_record(&json!({"flow": "412", "with": ["413", "414"]}));
+        // bn-13yf round 10: the flow has no class: its size; `with` is kept.
+        assert_eq!(
+            row,
+            json!({"flow": "[REDACTED 3 bytes]", "with": ["413", "414"]})
+        );
     }
 }
 

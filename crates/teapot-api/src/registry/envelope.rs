@@ -86,6 +86,12 @@ pub struct CommandLine {
     line: Box<str>,
     #[serde(skip)]
     redacted: bool,
+    /// bn-13yf round 10: the line holds the text of an argument of no class,
+    /// which the record keeps as its size alone. It is printed to the person
+    /// who typed it ([`for_person`]); stored, logged or sent anywhere else it
+    /// is null, like a redacted line.
+    #[serde(skip)]
+    held: bool,
 }
 
 // bn-3o32: a redacted line is never a command field. Every result, job row,
@@ -93,7 +99,7 @@ pub struct CommandLine {
 // text of a message, with the note.
 impl Serialize for CommandLine {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.redacted {
+        if self.redacted || (self.held && !FOR_PERSON.with(std::cell::Cell::get)) {
             serializer.serialize_none()
         } else {
             serializer.serialize_str(&self.line)
@@ -189,6 +195,7 @@ impl CommandLine {
         Self {
             line: line.into(),
             redacted: false,
+            held: false,
         }
     }
 
@@ -221,6 +228,7 @@ impl CommandLine {
         Some(Self {
             redacted: recorded != line,
             line: recorded.into_boxed_str(),
+            held: false,
         })
     }
 
@@ -252,6 +260,7 @@ impl CommandLine {
         Self {
             line: line.into(),
             redacted: true,
+            held: false,
         }
     }
 
@@ -274,6 +283,7 @@ impl CommandLine {
         Self {
             line: fill(template, &values).into_boxed_str(),
             redacted: false,
+            held: false,
         }
     }
 
@@ -301,15 +311,24 @@ impl CommandLine {
         Self {
             line: fill(template, &values).into_boxed_str(),
             redacted,
+            held: false,
         }
     }
 
     /// The line from a registered command's recorded call (the registry's
     /// [`call_command`](super::call_command)).
     pub(crate) fn from_call(line: String, redacted: bool) -> Self {
+        Self::from_call_held(line, redacted, false)
+    }
+
+    /// [`from_call`](Self::from_call) for a line that holds the text of an
+    /// argument of no class (`held`): printed to its person, null anywhere
+    /// else.
+    pub(crate) fn from_call_held(line: String, redacted: bool, held: bool) -> Self {
         Self {
             line: line.into_boxed_str(),
             redacted,
+            held,
         }
     }
 
@@ -320,6 +339,7 @@ impl CommandLine {
         Self {
             line: line.into().into_boxed_str(),
             redacted: false,
+            held: false,
         }
     }
 
@@ -350,6 +370,7 @@ impl CommandLine {
     ) -> Self {
         let tail = Self::with_classed(template, values);
         self.redacted |= tail.redacted;
+        self.held |= tail.held;
         self.push(&tail.line);
         self
     }
@@ -359,6 +380,7 @@ impl CommandLine {
     #[must_use]
     pub fn then(mut self, tail: &Self) -> Self {
         self.redacted |= tail.redacted;
+        self.held |= tail.held;
         self.push(&tail.line);
         self
     }
@@ -400,6 +422,14 @@ impl CommandLine {
         ((!redacted).then_some(self), redacted)
     }
 
+    /// Whether the line is null where it is stored: recording changed it, or
+    /// it holds text of no class (bn-13yf round 10). A stored result that
+    /// keeps this flag can still say a command exists.
+    #[must_use]
+    pub const fn is_unstored(&self) -> bool {
+        self.redacted || self.held
+    }
+
     /// Whether recording changed the line.
     #[must_use]
     pub const fn is_redacted(&self) -> bool {
@@ -425,6 +455,7 @@ impl<'de> Deserialize<'de> for CommandLine {
             return Ok(Self {
                 line: text.into_boxed_str(),
                 redacted: false,
+                held: false,
             });
         }
         Ok(Self::untrusted(&text))
@@ -433,6 +464,24 @@ impl<'de> Deserialize<'de> for CommandLine {
 
 thread_local! {
     static FROM_WIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FOR_PERSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `serialize` for the reply to the caller (bn-13yf round 10).
+///
+/// A command line that holds the text of an argument of no class is written
+/// as the line, so it runs as printed. Everywhere else (a job row, a stored
+/// result, a log line, an event) that line is null: what is stored carries
+/// names and sizes, never values.
+pub fn for_person<R>(serialize: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FOR_PERSON.with(|w| w.set(self.0));
+        }
+    }
+    let _reset = Reset(FOR_PERSON.with(|w| w.replace(true)));
+    serialize()
 }
 
 /// `value` read as `T` from a reply of the engine (bn-3o32).
@@ -476,6 +525,7 @@ impl CommandLine {
         recorded.unwrap_or_else(|| Self {
             line: super::redaction::WITHHELD.into(),
             redacted: true,
+            held: false,
         })
     }
 }
@@ -745,15 +795,16 @@ impl Envelope {
 }
 
 fn advice_value(advice: &Advice) -> Value {
-    // Serializing a struct of strings cannot fail.
-    serde_json::to_value(advice).unwrap_or(Value::Null)
+    // Serializing a struct of strings cannot fail. The envelope is the reply
+    // to the caller.
+    for_person(|| serde_json::to_value(advice).unwrap_or(Value::Null))
 }
 
 impl Serialize for Envelope {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(2))?;
         map.serialize_entry(self.key.as_ref(), &self.value)?;
-        map.serialize_entry("advice", &self.advice)?;
+        for_person(|| map.serialize_entry("advice", &self.advice))?;
         map.end()
     }
 }

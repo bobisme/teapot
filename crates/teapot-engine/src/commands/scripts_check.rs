@@ -181,7 +181,7 @@ fn check(
         rows.extend(report.findings.iter().map(|f| finding(script, f)));
     }
     let summary = format!(
-        "checked {} script{} ({hooks} hook{}, {commands} command{} written out in the source): {errors} error{}, {warnings} warning{}. \
+        "checked {} script{} ({hooks} hook{}, {commands} command{} written out in the source); {errors} error{}, {warnings} warning{}. \
          Nothing was run: names built at run time, helper functions and required modules are not seen, and the shared-state warning is a heuristic",
         list.len(),
         plural(list.len()),

@@ -20,6 +20,9 @@
 
 use std::borrow::Cow;
 
+use teapot_core::redact::scan::{self, End};
+use teapot_core::redact::{HeaderKind, Redactor};
+
 use crate::app::{App, Msg, actions};
 use crate::render_backend::modal::fill_overlay;
 use crate::render_backend::{
@@ -30,130 +33,75 @@ use crate::render_backend::{
 /// What replaces a masked value.
 pub const REDACTED: &str = "[redacted]";
 
-/// Names whose value is hidden to the end of the line (the value may hold
-/// spaces: `Bearer x`, `a=1; b=2`).
-const LINE_KEYS: &[&str] = &[
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-];
-
-/// Names whose value (one word, or one quoted string) is hidden.
-const WORD_KEYS: &[&str] = &[
-    "token",
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "password",
-    "passwd",
-    "secret",
-    "api_key",
-    "apikey",
-    "api-key",
-    "x-api-key",
-    "x-auth-token",
-    "session",
-    "sessionid",
-    "credential",
-    "credentials",
-];
-
-const fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
-}
-
-/// The end of a one-word value that starts at `start` in `text`: the next
-/// whitespace, or the closing quote of a quoted value.
-fn word_end(text: &str, start: usize) -> usize {
-    let rest = &text[start..];
-    if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-        let mut escaped = false;
-        for (i, c) in rest.char_indices().skip(1) {
-            match c {
-                '\\' if !escaped => {
-                    escaped = true;
-                    continue;
-                }
-                c if c == quote && !escaped => return start + i + c.len_utf8(),
-                _ => {}
-            }
-            escaped = false;
-        }
-        return text.len();
-    }
-    rest.find(char::is_whitespace)
-        .map_or(text.len(), |i| start + i)
-}
-
 /// `text` with credential values replaced by [`REDACTED`].
 ///
-/// Recognizes `name: value` and `name=value` (any case, names in
-/// [`LINE_KEYS`] and [`WORD_KEYS`], also as the end of a longer name such as
-/// `x-session-token` or `access_token`), and a `Bearer`/`Basic` word followed
-/// by a token anywhere.
+/// Policy only (bn-13yf round 14): keys and values are read by teapot-core's
+/// one tokenizer ([`scan`]: a name bare or quoted, decoded; a quoted key
+/// that hides its name is sensitive), and how a value is read by its one
+/// header-kind decision ([`Redactor::header_kind`], bn-13yf round 16). A
+/// field name (`Authorization`, `Cookie`, `Set-Cookie`, their lookalikes and
+/// suffix forms) hides the rest of the line (the value may hold spaces:
+/// `Digest a=1, b=2`, `a=1; b=2`); any other sensitive name hides its
+/// value. A `Bearer`/`Basic` word followed by a
+/// token hides the token anywhere.
 #[must_use]
 pub fn mask(text: &str) -> Cow<'_, str> {
-    let lower = text.to_ascii_lowercase();
-    // (start, end) byte ranges to replace; found left to right.
+    let bytes = text.as_bytes();
+    let redactor = Redactor::standard();
+    // (start, end) byte ranges to replace.
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut at = 0;
-    while at < text.len() {
-        let Some(c) = text[at..].chars().next() else {
-            break;
-        };
-        let width = c.len_utf8();
-        let boundary = at == 0 || !text[..at].chars().next_back().is_some_and(is_word_char);
-        if !is_word_char(c) || !boundary {
-            at += width;
-            continue;
-        }
-        // A whole name: letters, digits, `_` and `-`.
-        let name_end = text[at..]
-            .find(|ch: char| !is_word_char(ch))
-            .map_or(text.len(), |i| at + i);
-        let name = &lower[at..name_end];
-        let after = &text[name_end..];
-        let sep = after.trim_start_matches(' ');
-        let value_start = name_end + (after.len() - sep.len());
-        let masked_end = if sep.starts_with(':') || sep.starts_with('=') {
-            let value_start = value_start + 1;
-            let value_start = value_start
-                + (text[value_start..].len() - text[value_start..].trim_start_matches(' ').len());
-            if LINE_KEYS.iter().any(|k| name.ends_with(k)) {
-                Some((value_start, text.len()))
-            } else if WORD_KEYS.iter().any(|k| name.ends_with(k)) {
-                Some((value_start, word_end(text, value_start)))
-            } else {
-                None
+    for key in scan::keys(bytes) {
+        let kind = key
+            .name
+            .as_deref()
+            .map_or(HeaderKind::Word, |n| redactor.header_kind(n.as_bytes()));
+        if kind.is_field() {
+            // Policy: a field is hidden to the end of the line.
+            let start = scan::value_start(bytes, &key);
+            if start < text.len() {
+                spans.push((start, text.len()));
             }
-        } else if (name == "bearer" || name == "basic") && !sep.is_empty() && name_end < text.len()
+        } else if kind != HeaderKind::NotSensitive
+            && let Some(value) = scan::value(bytes, &key, End::Word)
         {
-            let start = value_start;
-            Some((start, word_end(text, start)))
-        } else {
-            None
-        };
-        match masked_end {
-            Some((start, end)) if end > start => {
-                spans.push((start, end));
-                at = end;
-            }
-            _ => at = name_end.max(at + width),
+            spans.push((value.range.start, value.range.end));
         }
     }
+    spans.extend(scheme_tokens(text));
     if spans.is_empty() {
         return Cow::Borrowed(text);
     }
+    spans.sort_unstable();
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
     for (start, end) in spans {
+        if start < from {
+            continue;
+        }
         out.push_str(&text[from..start]);
         out.push_str(REDACTED);
         from = end;
     }
     out.push_str(&text[from..]);
     Cow::Owned(out)
+}
+
+/// The token after each `Bearer` or `Basic` word (any case): the next word,
+/// up to white space.
+fn scheme_tokens(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut words = text
+        .split_whitespace()
+        .map(|w| (w.as_ptr() as usize - text.as_ptr() as usize, w));
+    while let Some((_, word)) = words.next() {
+        let scheme = word.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        if (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+            && let Some((at, token)) = words.next()
+        {
+            out.push((at, at + token.len()));
+        }
+    }
+    out
 }
 
 /// The log view overlay.
@@ -350,6 +298,199 @@ mod tests {
         }
         assert_eq!(mask("connection=7 closed"), "connection=7 closed");
         assert_eq!(mask("token=a done"), "token=[redacted] done");
+    }
+
+    /// bn-13yf round 12: every name of the one list, bare and in quotes,
+    /// with `=` and `:` and any spacing, has its value hidden
+    /// (TESTMARKER-13yf-log-view-matrix).
+    #[test]
+    fn every_sensitive_name_in_every_form_is_masked() {
+        use teapot_core::redact::{sensitive_exact_names, sensitive_name_parts};
+        // bn-13yf round 13: bare, quoted, and quoted values whose end a
+        // scanner can get wrong (the secret where a wrong end leaks it).
+        let value_forms = |v: &str| -> Vec<String> {
+            let mut out = vec![v.to_owned(), format!("\"{v}\"")];
+            for n in 1..=6 {
+                let run = "\\".repeat(n);
+                out.push(if n % 2 == 1 {
+                    format!("\"pre{run}\"{v}\"")
+                } else {
+                    format!("\"{v}{run}\"")
+                });
+            }
+            out.push(format!("'pre\\'{v}'"));
+            out.push(format!("\"pre\\\"{v}"));
+            out.push(format!("\"{v}"));
+            out
+        };
+        let mut leaked = Vec::new();
+        for name in sensitive_exact_names().iter().chain(sensitive_name_parts()) {
+            for sep in ['=', ':'] {
+                for (before, after) in [("", ""), ("", " "), ("", "\t"), (" ", ""), (" ", " ")] {
+                    for key_quote in ["", "\"", "'"] {
+                        for value in value_forms("OPAQUE13YF") {
+                            let line = format!(
+                                "got {key_quote}{name}{key_quote}{before}{sep}{after}{value} ok"
+                            );
+                            if mask(&line).contains("OPAQUE13YF") {
+                                leaked.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(leaked.is_empty(), "{} leak: {leaked:#?}", leaked.len());
+    }
+
+    /// bn-13yf round 14: every spelling of every sensitive name as a JSON
+    /// key (`\uXXXX` anywhere, all escaped, `\/`, surrogate pairs, keys that
+    /// hide their name; plain and shown inside a string) hides its value, a
+    /// lookalike too; a different non-ASCII name keeps it
+    /// (TESTMARKER-13yf-log-view-key-encodings).
+    #[test]
+    fn every_key_spelling_is_read_decoded() {
+        use teapot_core::redact::{scan, sensitive_exact_names, sensitive_name_parts};
+        const OPAQUE: &str = "OPAQUE13YF";
+        let redactor = Redactor::standard();
+        let (mut leaked, mut widened, mut cases) = (Vec::new(), Vec::new(), 0);
+        let spellings = sensitive_exact_names()
+            .iter()
+            .chain(sensitive_name_parts())
+            .flat_map(|name| scan::spellings(name))
+            .chain(scan::kept_spellings());
+        {
+            for spelling in spellings {
+                // Hidden: a sensitive name, a lookalike of one, one that
+                // hides itself, or a line key (the rest of the line).
+                let hidden = spelling.imitates
+                    || spelling
+                        .decoded
+                        .as_deref()
+                        .is_none_or(|n| redactor.is_sensitive_name(n.as_bytes()));
+                for sep in [':', '='] {
+                    let written = &spelling.written;
+                    let escaped = spelling.escaped();
+                    for line in [
+                        format!("got {{\"{written}\"{sep} \"{OPAQUE}\"}} ok"),
+                        format!("got {{\"{written}\"{sep}{OPAQUE}}} ok"),
+                        format!("got \"{{\\\"{escaped}\\\"{sep}\\\"{OPAQUE}\\\"}}\" ok"),
+                    ] {
+                        cases += 1;
+                        match (hidden, mask(&line).contains(OPAQUE)) {
+                            (true, true) => leaked.push(line),
+                            (false, false) => widened.push(line),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            leaked.is_empty() && widened.is_empty(),
+            "{} of {cases} leak, {} widen:\n{leaked:#?}\n{widened:#?}",
+            leaked.len(),
+            widened.len()
+        );
+    }
+
+    /// bn-13yf round 15: every sensitive name wrapped as bare text wraps a
+    /// key (`` `n` ``, `**n**`, `[n]`, `«n»`, mixed: [`scan::wrapped`]), with
+    /// `=` and `:`, spacing and value forms, hides its value; a wrapped word
+    /// of [`scan::KEPT_WORDS`] keeps its value
+    /// (TESTMARKER-13yf-log-view-wrapped-keys).
+    /// bn-13yf round 16: the log view reads a field by the one header-kind
+    /// decision: every field name (`Authorization`, `Proxy-Authorization`,
+    /// `Cookie`, `Set-Cookie`, a suffix form) in every spelling, lookalikes
+    /// and wrappers too, hides every token of a multi-word or multi-cookie
+    /// value (TESTMARKER-13yf-log-view-header-kinds).
+    #[test]
+    fn every_field_is_masked_by_its_kind() {
+        use teapot_core::redact::scan;
+        let cases = scan::field_cases();
+        assert!(cases.len() > 5_000, "{}", cases.len());
+        let leaked: Vec<String> = cases
+            .iter()
+            .filter_map(|case| {
+                let shown = mask(&case.text);
+                case.secrets
+                    .iter()
+                    .any(|s| shown.contains(s))
+                    .then(|| format!("{} -> {shown}", case.text))
+            })
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "{} of {} leak:\n{}",
+            leaked.len(),
+            cases.len(),
+            leaked[..leaked.len().min(10)].join("\n")
+        );
+    }
+
+    /// The thread's case (th-361w2g): a lookalike `Authorization` (a
+    /// Cyrillic `о`) with a multi-word Digest value hides the whole value.
+    #[test]
+    fn a_lookalike_authorization_hides_its_whole_value() {
+        let line = "auth Authorizati\u{43e}n: Digest realm=R16R, nonce=R16N, response=R16X";
+        let shown = mask(line);
+        for token in ["R16R", "R16N", "R16X"] {
+            assert!(!shown.contains(token), "{shown}");
+        }
+        assert!(shown.starts_with("auth Authorizati\u{43e}n: "), "{shown}");
+    }
+
+    #[test]
+    fn every_wrapped_key_is_masked() {
+        use teapot_core::redact::{scan, sensitive_exact_names, sensitive_name_parts};
+        const OPAQUE: &str = "OPAQUE13YF";
+        let values = [
+            OPAQUE.to_owned(),
+            format!("\"{OPAQUE}\""),
+            format!("\"pre\\\"{OPAQUE}\""),
+            format!("`{OPAQUE}`"),
+            format!("**{OPAQUE}**"),
+            format!("Digest {OPAQUE}"),
+        ];
+        let (mut leaked, mut widened, mut cases) = (Vec::new(), Vec::new(), 0);
+        let names = sensitive_exact_names()
+            .iter()
+            .chain(sensitive_name_parts())
+            .chain(&["Authorization"]);
+        for name in names {
+            let digest_too = name.to_ascii_lowercase().ends_with("authorization");
+            for key in scan::wrapped(name) {
+                for sep in ['=', ':'] {
+                    for (before, after) in [("", ""), ("", " "), (" ", " ")] {
+                        for value in values
+                            .iter()
+                            .filter(|v| digest_too || !v.starts_with("Digest"))
+                        {
+                            let line = format!("got {key}{before}{sep}{after}{value} ok");
+                            cases += 1;
+                            if mask(&line).contains(OPAQUE) {
+                                leaked.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for word in scan::KEPT_WORDS {
+            for key in scan::wrapped(word) {
+                let line = format!("got {key}: {OPAQUE} ok");
+                cases += 1;
+                if !mask(&line).contains(OPAQUE) {
+                    widened.push(line);
+                }
+            }
+        }
+        assert!(
+            leaked.is_empty() && widened.is_empty(),
+            "{} of {cases} leak, {} widen:\n{leaked:#?}\n{widened:#?}",
+            leaked.len(),
+            widened.len()
+        );
     }
 
     #[test]

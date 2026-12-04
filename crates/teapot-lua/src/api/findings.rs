@@ -170,9 +170,7 @@ impl FindingsFilter {
                 return Err(format!("the filter has more than {MAX_TERMS} terms"));
             }
             let shown = || {
-                term.chars()
-                    .take(64)
-                    .collect::<String>()
+                teapot_core::redact::cut_for_message(term, 64)
                     .escape_default()
                     .to_string()
             };
@@ -188,7 +186,7 @@ impl FindingsFilter {
                     .map_or_else(String::new, |k| format!(" Did you mean `{k}`?"));
                 return Err(format!(
                     "unknown filter key `{}`.{hint} Keys are: {}",
-                    key.chars().take(32).collect::<String>().escape_default(),
+                    teapot_core::redact::cut_for_message(key, 32).escape_default(),
                     FILTER_KEYS.join(", ")
                 ));
             }
@@ -381,7 +379,7 @@ fn options(api: &str, value: Option<Value>, list: bool) -> mlua::Result<Options>
                     .map_or_else(String::new, |k| format!(" Did you mean `{k}`?"));
                 return Err(mlua::Error::runtime(format!(
                     "{api}: unknown option `{}`.{hint} Options are: {}",
-                    key.chars().take(32).collect::<String>().escape_default(),
+                    teapot_core::redact::cut_for_message(&key, 32).escape_default(),
                     allowed.join(", ")
                 )));
             }

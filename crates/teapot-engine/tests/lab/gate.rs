@@ -527,7 +527,7 @@ fn a_refusal_names_address_rule_and_fix() {
     assert_eq!(out.len(), 1);
     let line = &out[0];
     assert!(
-        line.starts_with("192.0.2.10:80 for other.example.test refused (name-not-listed): "),
+        line.starts_with("192.0.2.10:80 for other.example.test refused (name-not-listed); "),
         "{line}"
     );
     assert!(

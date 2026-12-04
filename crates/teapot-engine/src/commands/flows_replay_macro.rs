@@ -251,7 +251,7 @@ fn apply_edits(
         return Err(CommandError::refused(
             "edit-moves-destination",
             format!(
-                "an edit changes where the step goes ({}): a macro step keeps its scheme, host and port{}: replay the step without that edit; nothing was sent",
+                "an edit changes where the step goes ({}); a macro step keeps its scheme, host and port{}: replay the step without that edit; nothing was sent",
                 if destination == built.url.destination {
                     "the Host header"
                 } else {

@@ -1045,7 +1045,7 @@ impl Session {
                     self.banner.push((
                         Role::Warning,
                         format!(
-                            "kept off ({}): {}",
+                            "kept off ({}); {}",
                             withheld.reason,
                             withheld.names.join(", ")
                         ),
@@ -1083,7 +1083,7 @@ impl Session {
                 self.banner = vec![(
                     Role::Error,
                     format!(
-                        "Not sent ({}, exit {}): {}",
+                        "Not sent ({}, exit {}); {}",
                         e.reason(),
                         e.exit().code(),
                         e.message()

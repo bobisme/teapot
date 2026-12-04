@@ -1226,7 +1226,10 @@ headers = [["X-Sig", "{{sig}}"], ["X-Count", "{{count}}"]]
 [[steps.extract]]
 name = "echoed"
 from = "regex"
-expr = "(?i)x-sig: (sig-csrf-[0-9]+)"
+# bn-13yf round 12: not `x-sig: (...)`: `X-Sig` is a sensitive name now, and
+# a sensitive name with a separator in an extract expression reads as a
+# pasted value.
+expr = "(sig-csrf-[0-9]+)"
 "#,
     );
     let (exit, value) = world.run_macro("signed", "alice", &[]);

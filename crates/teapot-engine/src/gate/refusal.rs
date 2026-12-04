@@ -207,7 +207,7 @@ impl Refusal {
         }
         out.push_str("refused (");
         out.push_str(self.code.as_str());
-        out.push_str("): ");
+        out.push_str("); ");
         out.push_str(&self.message);
         out
     }
@@ -361,7 +361,7 @@ mod tests {
                 "{line}"
             );
             assert!(
-                line.contains(&format!("({spelling}): hallpass says {spelling}")),
+                line.contains(&format!("({spelling}); hallpass says {spelling}")),
                 "{line}"
             );
             assert!(line.contains("; fix: "), "{line}");

@@ -449,15 +449,9 @@ pub fn decode<'a, T: Deserialize<'a>>(frame: &'a [u8], max: usize) -> Result<T, 
 
 /// A parse error message cut to a sensible length (it may quote input).
 fn short(message: &str) -> String {
-    const MAX: usize = 200;
-    if message.len() <= MAX {
-        return message.to_owned();
-    }
-    let mut end = MAX;
-    while !message.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &message[..end])
+    // bn-13yf: never cut before the record: a long text that could hide a
+    // credential is withheld whole.
+    teapot_core::redact::cut_for_message(message, 200)
 }
 
 /// Advice added to a streamed result when items were dropped.

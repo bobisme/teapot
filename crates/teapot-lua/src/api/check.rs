@@ -415,12 +415,10 @@ pub fn bad_id(api: &str, id: &str) -> Option<String> {
 }
 
 /// The first 80 bytes of `text` (on a character boundary), for a message.
-fn bounded(text: &str) -> &str {
-    let mut end = text.len().min(80);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+/// `text` for a message: whole, cut, or withheld when it is long and could
+/// hide a credential (bn-13yf: never cut before the record).
+fn bounded(text: &str) -> String {
+    teapot_core::redact::cut_for_message(text, 80)
 }
 
 // ---- Install and collect ----------------------------------------------------------

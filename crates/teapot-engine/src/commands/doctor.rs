@@ -769,7 +769,7 @@ fn reactor_outcome(report: Result<ReactorReport, RuntimeError>) -> Outcome {
         }
         Err(RuntimeError::FallbackReactor { selection_fallback }) => Outcome::fail(
             format!(
-                "the I/O reactor is the timer fallback (backend unavailable, selection fallback {selection_fallback}): everything would run, slower, and teapot refuses to start"
+                "the I/O reactor is the timer fallback (backend unavailable, selection fallback {selection_fallback}); everything would run, slower, and teapot refuses to start"
             ),
             "check that the system allows epoll (a seccomp filter or container policy may block it)",
         ),

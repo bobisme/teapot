@@ -180,7 +180,9 @@ impl HostDowns {
             self.overflow = true;
             return DownVerdict::Failing { consecutive: 1 };
         }
-        let last_error: String = error.chars().take(200).collect();
+        // bn-13yf round 11: an error may quote a URL; whole, or withheld
+        // when a cut could hide a value.
+        let last_error = teapot_core::redact::cut_for_message(error, 200);
         let run = self.runs.entry(key.clone()).or_insert((0, String::new()));
         run.0 = run.0.saturating_add(1);
         run.1.clone_from(&last_error);

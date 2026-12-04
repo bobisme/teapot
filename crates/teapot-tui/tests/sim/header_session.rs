@@ -523,7 +523,7 @@ fn the_result_names_the_session_its_source_and_what_was_withheld() {
     let text = screen.text();
     assert!(text.contains("session: alice (project default)"), "{text}");
     assert!(
-        text.contains("kept off (session-origin): Authorization, X-Api-Key"),
+        text.contains("kept off (session-origin); Authorization, X-Api-Key"),
         "{text}"
     );
     assert_eq!(

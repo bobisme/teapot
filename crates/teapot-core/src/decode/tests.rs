@@ -287,7 +287,11 @@ fn unknown_codings_are_refused_not_guessed() {
     }
     let long = "z".repeat(10_000);
     let err = decode_content_encoding(&long, b"", &limits).err();
-    assert_eq!(err, Some(ChainError::UnknownCoding("z".repeat(32))));
+    // bn-13yf: cut to 32 characters with its `...`.
+    assert_eq!(
+        err,
+        Some(ChainError::UnknownCoding(format!("{}...", "z".repeat(29))))
+    );
 
     let mut headers = Headers::default();
     headers.push(&b"content-encoding"[..], &b"gz\xffip"[..]);

@@ -469,7 +469,7 @@ impl Command for FlowsReplay {
         .destructive(Destructive::Confirm)
         .args(&[
             ArgHint::positional("flow").flow().value_name("FLOW"),
-            ArgHint::flag("session").value_name("NAME|anon|none"),
+            ArgHint::flag("session").value_name("NAME|anon|none").words(&["anon", "none"]),
             ArgHint::flag("macro").value_name("NAME"),
             ArgHint::flag("step").value_name("N"),
             ArgHint::flag("set")

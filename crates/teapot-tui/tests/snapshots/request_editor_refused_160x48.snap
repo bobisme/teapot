@@ -40,7 +40,7 @@
  │                                                                                                                                                            │
  │                                                                                                                                                            │
  │ ── session: default (no session) · destination: use absolute URL ───────────────────────────────────────────────────────────────────────────────────────── │
- │ Not sent (out-of-scope, exit 4): teapot sends its own requests, and requests it changed, only to hosts in scope; evil.test (the Host header) is out of     │
+ │ Not sent (out-of-scope, exit 4); teapot sends its own requests, and requests it changed, only to hosts in scope; evil.test (the Host header) is out of     │
  │ scope, so the request to http://shop.example.test:80 was not sent.                                                                                         │
  │ Fix: teapot scope add evil.test                                                                                                                            │
  │ Ctrl+s send (1 unit)  Ctrl+d diff  Ctrl+p older  Ctrl+n newer  Ctrl+r original  Ctrl+o focus  F1 help  Ctrl+t session  Esc close                           │

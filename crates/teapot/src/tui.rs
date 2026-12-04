@@ -148,7 +148,9 @@ pub fn bind_client(
             "invalid-client",
             format!(
                 "--client {:?} is not a client ID such as tui-1",
-                client.chars().take(64).collect::<String>()
+                // bn-13yf: recorded before it is cut, so user information
+                // longer than the cut never shows a prefix.
+                teapot_api::registry::clipped_for_record(client, 64)
             ),
         )
         .with_fix("teapot clients list"));

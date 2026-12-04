@@ -406,7 +406,7 @@ impl Shell {
         if let Some(latched) = stopped.latched {
             self.toasts.push(
                 Level::Error,
-                &format!("pass stop holds ({}): {}", latched.reason, latched.fix),
+                &format!("pass stop holds ({}); {}", latched.reason, latched.fix),
             );
         }
     }

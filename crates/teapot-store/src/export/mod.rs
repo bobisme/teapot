@@ -120,7 +120,7 @@ impl std::str::FromStr for Format {
         Self::ALL
             .into_iter()
             .find(|f| f.as_str() == text)
-            .ok_or_else(|| UnknownFormat(text.chars().take(32).collect()))
+            .ok_or_else(|| UnknownFormat(teapot_core::redact::cut_for_message(text, 32)))
     }
 }
 

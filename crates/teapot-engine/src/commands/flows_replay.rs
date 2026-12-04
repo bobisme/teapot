@@ -777,7 +777,7 @@ fn plan_text(destination: &str, plan: &ReplayPlan) -> String {
         Some(r) => {
             let _ = writeln!(
                 out,
-                "scope        would refuse ({}): {}",
+                "scope        would refuse ({}); {}",
                 r.reason, r.message
             );
         }

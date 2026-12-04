@@ -22,5 +22,5 @@ file                                  line
             1 | hots:api.example.com
               | ^^^^
               = help: did you mean `host`? To search for the text itself, put it in quotes
-Note: checked 1 script (2 hooks, 0 commands written out in the source): 2 errors, 0 warnings. Nothing was run: names built at run time, helper functions and required modules are not seen, and the shared-state warning is a heuristic
+Note: checked 1 script (2 hooks, 0 commands written out in the source); 2 errors, 0 warnings. Nothing was run: names built at run time, helper functions and required modules are not seen, and the shared-state warning is a heuristic
 Error: script-errors: 2 errors in 1 script

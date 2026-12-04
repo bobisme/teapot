@@ -31,7 +31,7 @@ expression: steady
     "units_used": null
   },
   "flows": [],
-  "message": "refused before it was admitted (out-of-scope): nothing was sent",
+  "message": "refused before it was admitted (out-of-scope); nothing was sent",
   "reason": "out-of-scope",
   "ref": "nope",
   "state": "refused"

@@ -455,3 +455,30 @@ fn teapot_stop_ends_an_eval_that_loops_over_a_waiting_api() {
     let (exit, v) = eval_json(&w, &["return 'still here'"]);
     assert_eq!(exit, 0, "{v:#}");
 }
+
+/// bn-13yf round 10: a script error that names a table key, the key a URL
+/// whose user information runs past the old 64-character cut: neither the
+/// JSON nor the text error, nor the audit log, shows any of it
+/// (TESTMARKER-13yf-lua-key-cut).
+#[test]
+fn a_script_errors_table_key_never_shows_a_cut_user_information() {
+    let w = World::new();
+    w.start(&[]);
+    let user = format!("U10user{}", "x".repeat(60));
+    let code = format!(
+        "return t.http.send({{ url = 'http://h.test/', ['http://{user}:P10pass@h.test/'] = 1 }})"
+    );
+    let (exit, v) = eval_json(&w, &[&code]);
+    assert_ne!(exit, 0, "{v:#}");
+    let message = v["error"]["message"].as_str().expect("message");
+    assert!(message.contains("unknown field"), "{v:#}");
+    let out = w.run(&["lua", "eval", &code, "--yes"]);
+    let text = format!(
+        "{v}\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for marker in ["U10user", "xxxxxxxxxx", "P10pass"] {
+        assert!(!text.contains(marker), "{marker}: {text}");
+    }
+}

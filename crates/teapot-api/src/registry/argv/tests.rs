@@ -336,3 +336,167 @@ proptest::proptest! {
         let _ = c.cursor(&line, line.len(), true);
     }
 }
+
+/// bn-13yf: a line error repeats a typed value as an error message records
+/// it (no URL user information, no secret-formatted value) in its fields and
+/// in its text; the argument's name is kept.
+#[test]
+fn a_line_error_never_repeats_a_typed_credential() {
+    let c = catalog();
+    let url = "http://A13user:A13pass@h.test/?token=A13tok&ref=AKIA13YFARGVQ7Z3X9W2";
+    let markers = ["A13user", "A13pass", "A13tok", "AKIA13YFARGVQ7Z3X9W2"];
+    for line in [
+        format!("flows list --limit {url}"),
+        format!("flows list --format {url}"),
+        format!("flows show 1 {url}"),
+        format!("flows list --{url}"),
+    ] {
+        let e = c.parse_line(&line).expect_err("refused");
+        let shown = format!("{e} {:?}", e.kind);
+        for m in markers {
+            assert!(!shown.contains(m), "{line}: {shown}");
+        }
+    }
+    let e = c
+        .parse_line(&format!("flows list --limit {url}"))
+        .expect_err("refused");
+    assert!(
+        matches!(&e.kind, LineErrorKind::BadValue { name, .. } if name == "--limit"),
+        "{e:?}"
+    );
+    assert!(e.to_string().contains("is not a whole number"), "{e}");
+    // A struct literal made elsewhere (the TUI's own refusals) is recorded
+    // when it is shown.
+    let made = LineError {
+        kind: LineErrorKind::NotHere(format!("cannot use {url}")),
+        span: 0..1,
+        help: None,
+    };
+    for m in markers {
+        assert!(!made.to_string().contains(m), "{made}");
+    }
+}
+
+/// bn-13yf: an extra word that is a credential header pair in any shape
+/// (compact or pretty JSON, a space before the colon, single quotes, an
+/// escaped quote, a quote never closed) with a Digest or `SigV4` value: the
+/// line error keeps the scheme and withholds every parameter
+/// (TESTMARKER-13yf-argv-header-pair).
+#[test]
+fn a_line_error_withholds_a_credential_header_pair_in_any_shape() {
+    let c = catalog();
+    let markers = ["L1u", "L2r", "L3n", "L4p", "L5k", "L6s"];
+    for word in [
+        r#"{"Authorization":"Digest username=\"L1u\", realm=\"L2r\", nonce=\"L3n\", response=\"L4p\""}"#,
+        r#"{"Authorization" : "Digest username=L1u, realm=L2r, nonce=L3n, response=L4p"}"#,
+        "{\n  \"Authorization\": \"AWS4-HMAC-SHA256 Credential=L5k/20261203/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=L6s\"\n}",
+        "Authorization : Digest username=L1u, realm=L2r, nonce=L3n, response=L4p",
+        "'Proxy-Authorization': 'AWS4-HMAC-SHA256 Credential=L5k/x, SignedHeaders=host, Signature=L6s'",
+        r#"{"Authorization": "Digest realm=\"L2r\\\" nonce=L3n\", response=\"L4p\""}"#,
+        r#"{"Authorization": "Digest username=L1u, realm=L2r, nonce=L3n, response=L4p"#,
+    ] {
+        let line = format!("flows show 1 {}", super::shell_quote(word));
+        let e = c.parse_line(&line).expect_err("refused");
+        assert!(matches!(e.kind, LineErrorKind::Extra(_)), "{line}: {e:?}");
+        let shown = format!("{e} {:?}", e.kind);
+        for m in markers {
+            assert!(!shown.contains(m), "{line}: {shown}");
+        }
+        assert!(
+            shown.contains("Authorization"),
+            "the header is named: {shown}"
+        );
+    }
+}
+
+/// bn-13yf: an extra word whose header name is written with JSON escapes
+/// (decoded, or failing closed), or a Digest answer with no header name at
+/// all: the line error withholds every parameter
+/// (TESTMARKER-13yf-argv-escaped-name).
+#[test]
+fn a_line_error_withholds_an_escaped_header_name_and_bare_digest_parameters() {
+    let c = catalog();
+    let markers = ["L1u", "L2r", "L3n", "L4p"];
+    for word in [
+        r#"{"Authorization" : "Digest username=L1u, realm=L2r, nonce=L3n, response=L4p"}"#,
+        r#"{"AUTHORIZATION":"Digest username=L1u, realm=L2r, nonce=L3n, response=L4p"}"#,
+        r#"{"Auth😀rization": "Digest username=L1u, realm=L2r, nonce=L3n, response=L4p"}"#,
+        r#"{"Auth\qrization": "Digest username=L1u, realm=L2r, nonce=L3n, response=L4p"}"#,
+        r#"Digest username="L1u", realm="L2r", nonce="L3n", response="L4p""#,
+    ] {
+        let line = format!("flows show 1 {}", super::shell_quote(word));
+        let e = c.parse_line(&line).expect_err("refused");
+        assert!(matches!(e.kind, LineErrorKind::Extra(_)), "{line}: {e:?}");
+        let shown = format!("{e} {:?}", e.kind);
+        for m in markers {
+            assert!(!shown.contains(m), "{line}: {shown}");
+        }
+    }
+}
+
+/// bn-13yf round 8: a bare `name: value` of any sensitive name (one
+/// predicate with `name=value` and quoted keys): the line error withholds the
+/// value (TESTMARKER-13yf-argv-colon-name).
+#[test]
+fn a_line_error_withholds_a_bare_colon_pair_of_any_sensitive_name() {
+    let c = catalog();
+    for name in teapot_core::redact::sensitive_exact_names() {
+        for word in [
+            format!("{name}: L9val"),
+            format!("{name}:L9val"),
+            // `_csrf` with a dash would be a flag.
+            format!("{}: L9val", name.trim_start_matches('_').replace('_', "-")),
+        ] {
+            let line = format!("flows show 1 {}", super::shell_quote(&word));
+            let e = c.parse_line(&line).expect_err("refused");
+            assert!(matches!(e.kind, LineErrorKind::Extra(_)), "{line}: {e:?}");
+            let shown = format!("{e} {:?}", e.kind);
+            assert!(!shown.contains("L9val"), "{line}: {shown}");
+        }
+    }
+}
+
+/// bn-13yf round 9: an extra word holding a quoted key with white space
+/// across lines around its separator, or a key over the cap: the line error
+/// withholds the value (TESTMARKER-13yf-argv-wide-key).
+#[test]
+fn a_line_error_withholds_a_key_across_lines_or_over_the_cap() {
+    let c = catalog();
+    let long_plain = "plain".repeat(60);
+    for word in [
+        "{\"password\"\n:\n\"L8val\"}".to_owned(),
+        "{\"token\"\r\n:\r\n\"L8val\"}".to_owned(),
+        "{\"password\"\t:\t\"L8val\"}".to_owned(),
+        format!("{{\"password{}\": \"L8val\"}}", "x".repeat(300)),
+        format!("{{\"{long_plain}\": \"L8val\"}}"),
+    ] {
+        let line = format!("flows show 1 {}", super::shell_quote(&word));
+        let e = c.parse_line(&line).expect_err("refused");
+        assert!(matches!(e.kind, LineErrorKind::Extra(_)), "{line}: {e:?}");
+        let shown = format!("{e} {:?}", e.kind);
+        assert!(!shown.contains("L8val"), "{line}: {shown}");
+    }
+}
+
+/// bn-13yf round 10: an extra word holding a credential header whose value
+/// goes on past a line break: the line error withholds it
+/// (TESTMARKER-13yf-argv-header-continued).
+#[test]
+fn a_line_error_withholds_a_header_value_on_the_next_line() {
+    let c = catalog();
+    for word in [
+        "Authorization: Bearer\nZ10tok",
+        "Authorization: Bearer\r\nZ10tok",
+        "Authorization: Bearer\n    Z10tok",
+        "Authorization: Basic\nZ10tok",
+        "Authorization: Basic\r\n\tZ10tok",
+        "Proxy-Authorization: Bearer\nZ10tok",
+        "Cookie:\nsid=Z10tok",
+        "Authorization: Digest username=\"u\",\n  response=\"Z10tok\"",
+    ] {
+        let line = format!("flows show 1 {}", super::shell_quote(word));
+        let e = c.parse_line(&line).expect_err("refused");
+        let shown = format!("{e} {:?}", e.kind);
+        assert!(!shown.contains("Z10tok"), "{line}: {shown}");
+    }
+}

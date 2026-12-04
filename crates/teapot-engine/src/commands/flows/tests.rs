@@ -1340,7 +1340,10 @@ struct Collect(Vec<Value>);
 
 impl TailOut for &mut Collect {
     fn put(&mut self, item: &TailItem) -> bool {
-        self.0.push(serde_json::to_value(item).expect("item"));
+        self.0.push(
+            teapot_api::registry::envelope::for_person(|| serde_json::to_value(item))
+                .expect("item"),
+        );
         true
     }
 }
@@ -1886,7 +1889,10 @@ struct CloseAtNotice {
 
 impl TailOut for &mut CloseAtNotice {
     fn put(&mut self, item: &TailItem) -> bool {
-        self.items.push(serde_json::to_value(item).expect("item"));
+        self.items.push(
+            teapot_api::registry::envelope::for_person(|| serde_json::to_value(item))
+                .expect("item"),
+        );
         if matches!(item, TailItem::Intercept(_)) {
             self.bus.close();
         }

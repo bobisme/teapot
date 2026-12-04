@@ -118,9 +118,16 @@ pub const WORLD: &str = "teapot-crawl";
 /// in flight, or a page with a live stream would never be quiet.
 const LONG_LIVED: &[&str] = &["EventSource", "WebSocket"];
 
-/// The first `max` characters of `s`.
-fn clip(s: &str, max: usize) -> String {
+/// The first `max` characters of `s`: a field of a crawled page (an
+/// element, a link, a route), kept as captured data, not a message.
+fn cap(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+/// A text for an error: whole, cut, or withheld when it is long and could
+/// hide a credential (bn-13yf: never cut before the record).
+fn clip(s: &str, max: usize) -> String {
+    teapot_core::redact::cut_for_message(s, max)
 }
 
 /// How the driver waits for the browser.
@@ -871,7 +878,7 @@ fn bound_elements(raw: RawElements) -> Elements {
                 ok
             })
             .map(|mut c| {
-                c.r#type = clip(&c.r#type, 32);
+                c.r#type = cap(&c.r#type, 32);
                 c
             })
             .collect();
@@ -887,7 +894,7 @@ fn bound_elements(raw: RawElements) -> Elements {
         elements.push(Element {
             selector: e.selector,
             kind,
-            tag: clip(&e.tag, 32),
+            tag: cap(&e.tag, 32),
             label,
             label_full,
             label_cut,
@@ -896,14 +903,14 @@ fn bound_elements(raw: RawElements) -> Elements {
             action_cut,
             visible: e.visible,
             disabled: e.disabled,
-            href: e.href.map(|h| clip(&h, MAX_HREF)),
-            input_type: e.input_type.map(|t| clip(&t, 32)),
+            href: e.href.map(|h| cap(&h, MAX_HREF)),
+            input_type: e.input_type.map(|t| cap(&t, 32)),
             form,
             form_unresolved: e.form_unresolved,
-            form_action: e.form_action.map(|a| clip(&a, MAX_HREF)),
-            form_method: e.form_method.map(|m| clip(&m, 16)),
-            action: e.action.map(|a| clip(&a, MAX_HREF)),
-            method: e.method.map(|m| clip(&m, 16)),
+            form_action: e.form_action.map(|a| cap(&a, MAX_HREF)),
+            form_method: e.form_method.map(|m| cap(&m, 16)),
+            action: e.action.map(|a| cap(&a, MAX_HREF)),
+            method: e.method.map(|m| cap(&m, 16)),
             controls,
             controls_truncated,
         });
@@ -920,10 +927,10 @@ fn bound_elements(raw: RawElements) -> Elements {
 /// send in full. A cut is never silent.
 fn bound_label(label: &str, full: Option<String>, cut: bool) -> (String, Option<String>, bool) {
     let mut cut = cut;
-    let shown = clip(label, MAX_LABEL);
+    let shown = cap(label, MAX_LABEL);
     let full = if let Some(full) = full {
         cut |= full.chars().count() > MAX_MATCH;
-        Some(clip(&full, MAX_MATCH))
+        Some(cap(&full, MAX_MATCH))
     } else {
         // A label past its cap with no full text behind it.
         cut |= label.chars().count() > MAX_LABEL;
@@ -936,7 +943,7 @@ fn bound_routes(raw: RawRoutes) -> Routes {
     let truncated = raw.truncated || raw.links.len() > MAX_LINKS;
     Routes {
         next: raw.next,
-        location: clip(&raw.location, MAX_HREF),
+        location: cap(&raw.location, MAX_HREF),
         links: raw
             .links
             .into_iter()
@@ -946,7 +953,7 @@ fn bound_routes(raw: RawRoutes) -> Routes {
                 let (label, label_full, label_cut) =
                     bound_label(&l.label, l.label_full, l.label_cut);
                 RouteLink {
-                    href: clip(&l.href, MAX_HREF),
+                    href: cap(&l.href, MAX_HREF),
                     label,
                     label_full,
                     label_cut,
@@ -1298,9 +1305,9 @@ impl Driver {
                 let mut url = frame
                     .get("url")
                     .and_then(Value::as_str)
-                    .map_or_default(|u| clip(u, MAX_URL));
+                    .map_or_default(|u| cap(u, MAX_URL));
                 if let Some(fragment) = frame.get("urlFragment").and_then(Value::as_str) {
-                    url.push_str(&clip(fragment, MAX_URL.saturating_sub(url.chars().count())));
+                    url.push_str(&cap(fragment, MAX_URL.saturating_sub(url.chars().count())));
                 }
                 self.note_route(url, RouteChangeKind::Document);
             }
@@ -1310,7 +1317,7 @@ impl Driver {
                     let url = params
                         .get("url")
                         .and_then(Value::as_str)
-                        .map_or_default(|u| clip(u, MAX_URL));
+                        .map_or_default(|u| cap(u, MAX_URL));
                     self.note_route(url, RouteChangeKind::WithinDocument);
                 }
             }

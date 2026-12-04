@@ -63,7 +63,7 @@ fn bad_url(url: &str, why: &str) -> CommandError {
         "invalid-url",
         format!(
             "`{}` is not a URL teapot can send to: {why}",
-            url.chars().take(200).collect::<String>()
+            teapot_api::registry::clipped_for_record(url, 200)
         ),
     )
     .with_fix("teapot requests send GET https://app.example.test/path")
@@ -131,7 +131,7 @@ fn show(destination: &Destination) -> String {
 fn read_error(path: &str, e: &std::io::Error) -> String {
     format!(
         "reading `{}`: {e}",
-        path.chars().take(200).collect::<String>()
+        teapot_api::registry::clipped_for_record(path, 200)
     )
 }
 
@@ -140,7 +140,7 @@ fn read_file(path: &str, limit: usize) -> Result<Vec<u8>, String> {
     if !Path::new(path).is_absolute() {
         return Err(format!(
             "`{}` is relative; the engine runs in another directory, so give an absolute path",
-            path.chars().take(200).collect::<String>()
+            teapot_api::registry::clipped_for_record(path, 200)
         ));
     }
     let file = std::fs::File::open(path).map_err(|e| read_error(path, &e))?;
@@ -151,7 +151,7 @@ fn read_file(path: &str, limit: usize) -> Result<Vec<u8>, String> {
     if bytes.len() > limit {
         return Err(format!(
             "`{}` is over {limit} bytes",
-            path.chars().take(200).collect::<String>()
+            teapot_api::registry::clipped_for_record(path, 200)
         ));
     }
     Ok(bytes)

@@ -602,6 +602,10 @@ pub(crate) fn literal_destination(step: &Step) -> Option<Url> {
 /// Text from a macro file fit for a message: at most 200 characters,
 /// escaped for one line.
 fn clip(text: &str) -> String {
+    // bn-13yf: recorded before it is cut, so a cut never hides a credential
+    // from the rules (user information past the cut, half an AWS key).
+    let recorded = teapot_api::registry::message_for_record(text);
+    let text = recorded.as_str();
     let clipped: String = text.chars().take(200).collect();
     let mut out = clipped.escape_debug().to_string();
     if clipped.len() < text.len() {
@@ -1390,7 +1394,7 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
             let e = CommandError::system(
                 "outcome-unknown",
                 format!(
-                    "{} and no complete answer came ({flow_words}): the server may have acted, so it is not sent again; the run stopped",
+                    "{} and no complete answer came ({flow_words}); the server may have acted, so it is not sent again; the run stopped",
                     crate::replay::physical_emission_description(
                         &step_words(index, step),
                         hop.sent_bytes,
@@ -1618,7 +1622,7 @@ async fn compute(
     let bad = |what: String| {
         CommandError::usage(
             "compute-bad-result",
-            format!("{} (compute {name}): {what}", words()),
+            format!("{} (compute {name}); {what}", words()),
         )
     };
     let Value::Object(map) = value else {

@@ -141,10 +141,10 @@ fn completeness(info: &BodyInfo) -> Vec<Pieces> {
     }
     if let Some(why) = info.decoding.strip_prefix("decode-stopped:") {
         out.push(warning(format!(
-            "decoding stopped ({why}): shown as far as it decoded"
+            "decoding stopped ({why}); shown as far as it decoded"
         )));
     } else if let Some(why) = info.decoding.strip_prefix("unsupported:") {
-        out.push(warning(format!("not decoded ({why}): shown as stored")));
+        out.push(warning(format!("not decoded ({why}); shown as stored")));
     }
     if let Some(omitted) = &info.omitted {
         out.push(muted(omitted.chars().take(200).collect::<String>()));

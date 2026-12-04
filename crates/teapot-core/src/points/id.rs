@@ -172,7 +172,7 @@ impl FromStr for PointId {
         if valid(text) {
             Ok(Self(text.to_owned()))
         } else {
-            Err(BadPointId(text.chars().take(80).collect()))
+            Err(BadPointId(crate::redact::cut_for_message(text, 80)))
         }
     }
 }

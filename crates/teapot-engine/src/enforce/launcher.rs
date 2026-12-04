@@ -499,7 +499,7 @@ pub enum EnforceError {
         source: hallpass::Error,
     },
     /// playpen could not be started.
-    #[error("cannot start playpen ({}): {source}", program.display())]
+    #[error("cannot start playpen ({}); {source}", program.display())]
     Spawn {
         /// The program.
         program: PathBuf,

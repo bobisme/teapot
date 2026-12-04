@@ -73,8 +73,14 @@ impl Word {
 }
 
 /// Why a line does not parse, and where.
+///
+/// bn-13yf: the kind's text is recorded ([`super::message_for_record`]) when
+/// the error is made with [`LineError::new`], and again when it is shown, so
+/// a typed value it repeats (a URL with user information, a secret-formatted
+/// value) reaches no surface as typed: the CLI, the TUI's command line, a
+/// script.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{kind}")]
+#[error("{}", super::message_for_record(&kind.to_string()))]
 pub struct LineError {
     /// What is wrong.
     pub kind: LineErrorKind,
@@ -87,9 +93,9 @@ pub struct LineError {
 impl LineError {
     /// An error of `kind` about the bytes `span`, with no help.
     #[must_use]
-    pub const fn new(kind: LineErrorKind, span: Range<usize>) -> Self {
+    pub fn new(kind: LineErrorKind, span: Range<usize>) -> Self {
         Self {
-            kind,
+            kind: kind.recorded(),
             span,
             help: None,
         }
@@ -167,6 +173,37 @@ pub enum LineErrorKind {
     /// Something a front end does not do (the TUI's own refusals).
     #[error("{0}")]
     NotHere(String),
+}
+
+impl LineErrorKind {
+    /// The kind with every text it repeats recorded as an error message
+    /// records it (bn-13yf): a word, a flag or a value as typed may carry a
+    /// credential. Names the grammar owns pass through unchanged.
+    #[must_use]
+    pub fn recorded(self) -> Self {
+        let r = |text: String| super::message_for_record(&text);
+        match self {
+            Self::UnknownCommand(text) => Self::UnknownCommand(r(text)),
+            Self::MissingVerb { noun, verbs } => Self::MissingVerb {
+                noun: r(noun),
+                verbs,
+            },
+            Self::UnknownFlag { command, flag } => Self::UnknownFlag {
+                command,
+                flag: r(flag),
+            },
+            Self::MissingValue(name) => Self::MissingValue(r(name)),
+            Self::BadValue { name, why } => Self::BadValue { name, why: r(why) },
+            Self::Repeated(name) => Self::Repeated(r(name)),
+            Self::Missing(names) => Self::Missing(r(names)),
+            Self::Extra(word) => Self::Extra(r(word)),
+            Self::NotHere(text) => Self::NotHere(r(text)),
+            other @ (Self::Empty
+            | Self::Unclosed(_)
+            | Self::NoDryRun(_)
+            | Self::EngineFlag { .. }) => other,
+        }
+    }
 }
 
 /// One global flag of plan 7.1, as the grammar sees it. Help text and

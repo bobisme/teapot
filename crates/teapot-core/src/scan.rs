@@ -238,7 +238,7 @@ impl FromStr for Profile {
             .iter()
             .copied()
             .find(|p| p.as_str().eq_ignore_ascii_case(text.trim()))
-            .ok_or_else(|| UnknownProfile(text.chars().take(64).collect()))
+            .ok_or_else(|| UnknownProfile(crate::redact::cut_for_message(text, 64)))
     }
 }
 
