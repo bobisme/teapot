@@ -63,9 +63,11 @@
 
 mod forms;
 mod links;
+mod names;
 mod query;
 mod scan;
 mod sink;
+mod tail_scan;
 #[cfg(test)]
 mod tests;
 
@@ -99,6 +101,9 @@ pub const DEFAULT_MAX_ATTRIBUTES_PER_TAG: usize = 256;
 pub const DEFAULT_MAX_PARSE_ERRORS: usize = 50_000;
 /// Default for [`Limits::max_neutralized_tags`].
 pub const DEFAULT_MAX_NEUTRALIZED_TAGS: usize = 1_000;
+/// Refused destinations kept from the links past the cap of one page; more
+/// leaves the page's link evidence incomplete.
+pub const MAX_LINK_REFUSALS: usize = 4096;
 /// Default for [`Limits::max_links`].
 pub const DEFAULT_MAX_LINKS: usize = 10_000;
 /// Default for [`Limits::max_forms`].
@@ -307,8 +312,49 @@ pub struct Link {
     /// What a person reads as the link (bn-3n26: the crawl frontier matches
     /// its destructive-word list against it): an `<a>`'s text (else its
     /// `title`, else an image's `alt`), an `<area>`'s `alt`; whitespace
-    /// collapsed, at most 256 bytes; empty for other sources.
+    /// collapsed, at most 256 bytes (display); empty for other sources.
     pub text: String,
+    /// All of the link's text (its text, `title` and image `alt`) when it is
+    /// longer than `text`: what the avoid matcher reads, never cut for
+    /// display.
+    pub full_text: Option<String>,
+    /// Even `full_text` was cut (the matcher's cap, or more nodes than are
+    /// read): the link cannot be judged, so it is not followed.
+    pub text_cut: bool,
+    /// An `aria-labelledby` id of the link names no element: its text cannot
+    /// be read in full (`label-unresolved`).
+    pub text_unresolved: bool,
+    /// The texts (the whole set of label sources, `names.rs`) of the later
+    /// links to the same destination, which are not links of their own: the
+    /// destination is judged by all of them.
+    pub other_texts: Vec<String>,
+}
+
+/// A destination refused among the links and forms past a page's caps (a
+/// cap limits what is kept, never what is judged): the request it names and
+/// the rule that refused it. Only refusals are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The request's method.
+    pub method: crate::crawl::Method,
+    /// The address (no fragment); for a `GET` form, the submission's URL.
+    pub url: Url,
+    /// A `POST` form's urlencoded body.
+    pub body: Option<String>,
+    /// The rule that refused it (an avoid word, `label-too-long`, ...).
+    pub rule: String,
+    /// It came from a form, not a link.
+    pub form: bool,
+}
+
+/// What judges the links and forms a page's caps do not keep
+/// ([`extract_judged`]).
+pub struct Judge<'a> {
+    /// The avoid matcher that judges links.
+    pub avoid: &'a crate::crawl::Avoid,
+    /// Judges one form (the frontier's rule for a form): its refusals, if
+    /// any (the submission, and the action's own address).
+    pub form: &'a dyn Fn(&Form) -> Vec<Refusal>,
 }
 
 /// The links of a page, in document order, each `(url, source)` once.
@@ -316,14 +362,89 @@ pub struct Link {
 pub struct Links {
     /// The links.
     pub links: Vec<Link>,
-    /// More than [`Limits::max_links`] were found; the rest are not here.
+    /// More than [`Limits::max_links`] were found; the rest are not kept,
+    /// but each was judged when an avoid matcher was given
+    /// ([`extract_judged`]): `refusals` holds the refused ones.
     pub truncated: bool,
+    /// Destinations (no fragment) of the links past the cap that the avoid
+    /// matcher refused, with the rule: only refusals are kept.
+    pub refusals: Vec<Refusal>,
+    /// More than [`MAX_LINK_REFUSALS`] distinct destinations were refused
+    /// past the cap, so not all are listed: the page's link evidence is
+    /// incomplete.
+    pub refusals_cut: bool,
     /// URL attributes dropped for their scheme (`javascript:`, `data:`,
     /// `mailto:`, `tel:`, ...).
     pub dropped_scheme: usize,
     /// URL attributes that did not parse or were longer than
     /// [`MAX_URL_BYTES`].
     pub invalid: usize,
+    /// What `refusals` holds, for constant-time dedup.
+    set: RefusalSet,
+}
+
+/// A refusal's identity, for [`RefusalSet`].
+type RefusalKey = (crate::crawl::Method, String, Option<String>, String, bool);
+
+/// The one bounded, deduplicating collection of refusals (links and forms
+/// both use it): each once, at most [`MAX_LINK_REFUSALS`] kept; one that does
+/// not fit sets the caller's `cut`, and after that nothing more is looked at.
+/// Constant work per refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct RefusalSet {
+    keys: std::collections::HashSet<RefusalKey>,
+}
+
+impl RefusalSet {
+    /// Adds `refusal` to `list` (once), within the cap, else sets `cut`.
+    pub(super) fn add(&mut self, list: &mut Vec<Refusal>, cut: &mut bool, refusal: Refusal) {
+        work(1);
+        if *cut {
+            return;
+        }
+        let key = (
+            refusal.method,
+            refusal.url.as_str().to_owned(),
+            refusal.body.clone(),
+            refusal.rule.clone(),
+            refusal.form,
+        );
+        if self.keys.contains(&key) {
+            return;
+        }
+        if list.len() >= MAX_LINK_REFUSALS {
+            *cut = true;
+            return;
+        }
+        self.keys.insert(key);
+        list.push(refusal);
+    }
+}
+
+// Steps of the aggregations that must stay constant per occurrence (the
+// repeats of a link's text, the refusals' dedup), counted for tests.
+#[cfg(test)]
+thread_local! {
+    pub(super) static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `n` steps of work (tests only).
+#[cfg(test)]
+pub(super) fn work(n: usize) {
+    WORK.with(|w| w.set(w.get() + n));
+}
+
+/// Counts `n` steps of work (tests only).
+#[cfg(not(test))]
+pub(super) const fn work(_: usize) {}
+
+impl Links {
+    /// Keeps a refusal (once per request), within [`MAX_LINK_REFUSALS`];
+    /// past it the list is cut.
+    pub fn add_refusal(&mut self, refusal: Refusal) {
+        self.set
+            .add(&mut self.refusals, &mut self.refusals_cut, refusal);
+    }
 }
 
 /// A form's `method` (WHATWG: an unknown value is `get`).
@@ -487,6 +608,14 @@ pub struct Field {
     pub options: Vec<SelectOption>,
     /// The select had more than [`Limits::max_options_per_select`] options.
     pub options_truncated: bool,
+    /// For a submit button, an image button or a button: the text the avoid
+    /// matcher reads (`names.rs`: aria-label, `aria-labelledby`, labels, its
+    /// text, image alts, title, value). Empty for other controls.
+    pub label: String,
+    /// `label` was cut (a cap): the form cannot be judged.
+    pub label_cut: bool,
+    /// An `aria-labelledby` id of the control names no element.
+    pub label_unresolved: bool,
 }
 
 impl fmt::Debug for Field {
@@ -505,6 +634,9 @@ impl fmt::Debug for Field {
             .field("max_length", &self.max_length)
             .field("options", &self.options)
             .field("options_truncated", &self.options_truncated)
+            .field("label", &self.label)
+            .field("label_cut", &self.label_cut)
+            .field("label_unresolved", &self.label_unresolved)
             .finish()
     }
 }
@@ -562,6 +694,12 @@ pub struct Forms {
     pub forms: Vec<Form>,
     /// More than [`Limits::max_forms`] forms.
     pub truncated: bool,
+    /// The forms past the cap that the judge refused ([`extract_judged`]),
+    /// each once, at most [`MAX_LINK_REFUSALS`].
+    pub refusals: Vec<Refusal>,
+    /// More distinct refusals than [`MAX_LINK_REFUSALS`]: the page's link
+    /// evidence is incomplete.
+    pub refusals_cut: bool,
 }
 
 /// Where a planned value came from.
@@ -661,6 +799,9 @@ pub struct Extract {
     pub cut: Option<Cut>,
     /// Measures of the parse.
     pub stats: Stats,
+    /// A `label[for]` or a control's `form` names an id this read does not
+    /// hold ([`Document::refs_dangle`]).
+    pub refs_dangle: bool,
 }
 
 /// A parsed page. Not `Send` (html5ever's strings are not): parse, read and
@@ -681,6 +822,8 @@ pub struct Document {
     /// Per element: (actually disabled, has a form owner), computed in one
     /// pass on the first such lookup (`query.rs`).
     control_facts: std::cell::OnceCell<HashMap<Handle, (bool, bool)>>,
+    /// The id and label lookups, built once on first use (`names.rs`).
+    names: std::cell::OnceCell<names::Names>,
 }
 
 impl fmt::Debug for Document {
@@ -700,14 +843,205 @@ impl fmt::Debug for Document {
 /// the module docs.
 #[must_use]
 pub fn extract(body: &[u8], url: &Url, limits: &Limits) -> Extract {
+    extract_judged(body, url, limits, None)
+}
+
+/// [`extract`], also judging every link past [`Limits::max_links`] with
+/// `avoid` (a cap limits what is kept, never what is judged): the refused
+/// ones are in [`Links::refusals`].
+#[must_use]
+pub fn extract_judged(
+    body: &[u8],
+    url: &Url,
+    limits: &Limits,
+    judge: Option<&Judge<'_>>,
+) -> Extract {
     let doc = Document::parse(body, url, limits);
+    let mut links = doc.links_judged(judge.map(|j| j.avoid));
+    let mut forms = doc.forms_judged(judge);
+    // One list, one bound: the form refusals join the link refusals.
+    for refusal in std::mem::take(&mut forms.refusals) {
+        links.add_refusal(refusal);
+    }
+    links.refusals_cut |= forms.refusals_cut;
     Extract {
         base: doc.base.clone(),
-        links: doc.links(),
-        forms: doc.forms(),
+        links,
+        forms,
         cut: doc.cut,
         stats: doc.stats,
+        refs_dangle: doc.refs_dangle(),
     }
+}
+
+/// Bytes of the tail of a body judged at a time ([`judge_tail`]).
+pub const TAIL_STEP: usize = 1 << 20;
+/// How far each window of [`judge_tail`] reads past its step, so a tag or a
+/// label that begins in one window is whole in it.
+pub const TAIL_OVERLAP: usize = 256 << 10;
+
+/// What [`judge_tail`] found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Tail {
+    /// The links and forms of the tail that were refused.
+    pub refusals: Vec<Refusal>,
+    /// The list was cut, or a window was cut by a parser cap: the tail's
+    /// link evidence is incomplete.
+    pub cut: bool,
+}
+
+/// Where the tail of a body begins.
+///
+/// At `head_len`, the bytes the parser was given, or, when a cap of its own
+/// (depth, nodes, parse errors, attributes) stopped it earlier, a chunk
+/// before the point it stopped at (the chunk it froze in is built into the
+/// tree only up to the cap). [`judge_tail`] proves the start is sound.
+#[must_use]
+pub fn tail_start(extract: &Extract, head_len: usize) -> usize {
+    extract.cut.map_or(head_len, |c| {
+        c.at_byte.saturating_sub(CHUNK_BYTES).min(head_len)
+    })
+}
+
+/// Judges the links and forms of a body's tail, the part past the parsed
+/// bytes `body[..cap]`, where `cap` is [`tail_start`].
+///
+/// A cap limits what is kept, never what is judged: the tail goes through
+/// overlapping windows, each parsed alone with nothing kept but refusals. A
+/// window is parsed from a fresh tokenizer, so the chain is sound only if
+/// every window starts where the true tokenization was in the Data state
+/// (between tokens, outside any comment, raw text, tag or foreign content),
+/// by induction:
+///
+/// - The head is read from the document start, which is such a place, by
+///   [`tail_scan::unsettled_at_end`]. If it ends anywhere but the Data state
+///   with nothing open, the page is incomplete (`cut`) and nothing is
+///   judged; else `cap` is a Data-state start and the first window starts
+///   there.
+/// - Each window is read by the same tokenizer from its own start, a proved
+///   place, and its successor starts at the first place at or after the
+///   step that [`tail_scan::next_edge`] proves in the Data state (a plain
+///   text byte before it was emitted as text, outside raw text and foreign
+///   content). A window with no such place (a long comment, script or tag
+///   covers it) is incomplete: no further start can be vouched for.
+///
+/// An element that began before the next start and is open at the end of its
+/// window was read only in part, so that is incomplete too. `base` is the
+/// page's resolved base. An id or label that a window does not hold is
+/// unresolved there, which refuses (a fail-closed cost on huge pages).
+#[must_use]
+pub fn judge_tail(body: &[u8], cap: usize, base: &Url, limits: &Limits, judge: &Judge<'_>) -> Tail {
+    let cap = cap.min(body.len());
+    let bytes = &body[cap..];
+    if bytes.is_empty() {
+        return Tail::default();
+    }
+    if tail_scan::unsettled_at_end(&body[..cap]) {
+        return Tail {
+            refusals: Vec::new(),
+            cut: true,
+        };
+    }
+    let window_limits = Limits {
+        max_links: 0,
+        max_forms: 0,
+        ..*limits
+    };
+    let mut out = Links::default();
+    let mut cut = false;
+    let mut at = 0;
+    loop {
+        let end = (at + TAIL_STEP + TAIL_OVERLAP).min(bytes.len());
+        let window = &bytes[at..end];
+        let doc = Document::parse(window, base, &window_limits);
+        // A label whose control, or a control whose form, lies in another
+        // window (or in the head) was read without it: unproven.
+        cut |= doc.cut.is_some() || doc.refs_dangle() || doc.has_base_element();
+        let mut links = doc.links_judged(Some(judge.avoid));
+        let forms = doc.forms_judged(Some(judge));
+        cut |= links.refusals_cut || forms.refusals_cut;
+        for refusal in std::mem::take(&mut links.refusals)
+            .into_iter()
+            .chain(forms.refusals)
+        {
+            out.add_refusal(refusal);
+        }
+        if end == bytes.len() {
+            break;
+        }
+        let Some(edge) = tail_scan::next_edge(window, TAIL_STEP) else {
+            cut = true;
+            break;
+        };
+        // An element that starts before the next window does and is still
+        // open at the end of this one was read only in part: a bound is
+        // never a pass.
+        cut |= edge.open;
+        at += edge.next;
+    }
+    Tail {
+        refusals: out.refusals,
+        cut: cut || out.refusals_cut,
+    }
+}
+
+/// One run of invalid bytes that became a U+FFFD in the parsed text.
+#[derive(Clone, Copy)]
+struct Replaced {
+    /// Where the U+FFFD starts in the text.
+    text_start: usize,
+    /// How many input bytes it stands for.
+    input_len: usize,
+}
+
+/// The U+FFFD of lossy decoding, in UTF-8 bytes.
+const REPLACEMENT_LEN: usize = 3;
+
+/// `input` read as UTF-8 with each run of invalid bytes replaced by one
+/// U+FFFD (as `String::from_utf8_lossy` does), with where each replacement
+/// is, so an offset in the text maps back to the input exactly.
+fn decode(input: &[u8]) -> (String, Vec<Replaced>) {
+    let mut text = String::with_capacity(input.len());
+    let mut replaced = Vec::new();
+    for chunk in input.utf8_chunks() {
+        text.push_str(chunk.valid());
+        let invalid = chunk.invalid();
+        if !invalid.is_empty() {
+            replaced.push(Replaced {
+                text_start: text.len(),
+                input_len: invalid.len(),
+            });
+            text.push('\u{FFFD}');
+        }
+    }
+    (text, replaced)
+}
+
+/// The input offset of text offset `pos`: exact on a character boundary,
+/// the start of the run for a position inside a U+FFFD, never later.
+fn input_offset(replaced: &[Replaced], pos: usize) -> usize {
+    let done = replaced.partition_point(|r| r.text_start + REPLACEMENT_LEN <= pos);
+    let ahead: usize = replaced[..done].iter().map(|r| r.input_len).sum();
+    if let Some(r) = replaced.get(done)
+        && r.text_start < pos
+    {
+        // Inside a replacement: the start of the bytes it stands for.
+        return r.text_start + ahead - REPLACEMENT_LEN * done;
+    }
+    pos + ahead - REPLACEMENT_LEN * done
+}
+
+/// The offset in the original bytes of text offset `pos`, through the two
+/// rewrites before parsing: invalid bytes (`replaced`) and each `<` turned
+/// into `&lt;` (`neutralize`, offsets in the bytes), exact or earlier.
+fn original_offset(replaced: &[Replaced], neutralize: &[usize], pos: usize, len: usize) -> usize {
+    let at = input_offset(replaced, pos).min(len);
+    let before = neutralize
+        .iter()
+        .enumerate()
+        .take_while(|&(k, &n)| n + 3 * k < at)
+        .count();
+    at.saturating_sub(3 * before)
 }
 
 impl Document {
@@ -747,7 +1081,7 @@ impl Document {
             &rewritten[..]
         };
         // A cut in the middle of a UTF-8 sequence becomes one U+FFFD.
-        let text = String::from_utf8_lossy(input);
+        let (text, replaced) = decode(input);
 
         let shared = Rc::new(Shared::default());
         let sink = CappedSink::new(Rc::clone(&shared), limits);
@@ -773,18 +1107,13 @@ impl Document {
         }
         let html = parser.finish();
 
-        // Offsets are in the text: three bytes longer per `&lt;` before
-        // them, and longer again where invalid UTF-8 became U+FFFD, so
-        // map back and clamp to the body.
+        // Offsets are in the text: longer where invalid UTF-8 became U+FFFD
+        // and three bytes longer per `&lt;` before them, so map back exactly
+        // (or to an earlier byte, never a later one) and clamp to the body.
         let mut parsed = bytes.len();
         if let Some(reason) = shared.frozen.get() {
-            let before = found
-                .neutralize
-                .iter()
-                .enumerate()
-                .take_while(|&(k, &n)| n + 3 * k < pos)
-                .count();
-            parsed = pos.saturating_sub(3 * before).min(bytes.len());
+            parsed =
+                original_offset(&replaced, &found.neutralize, pos, input.len()).min(bytes.len());
             // The cap that stopped input first is the one reported.
             if cut.is_none_or(|c| parsed < c.at_byte) {
                 cut = Some(Cut {
@@ -824,6 +1153,7 @@ impl Document {
             work: std::cell::Cell::new(0),
             handles: std::cell::RefCell::default(),
             control_facts: std::cell::OnceCell::new(),
+            names: std::cell::OnceCell::new(),
         }
     }
 
@@ -862,18 +1192,65 @@ impl Document {
     /// The links to fetch, in document order (module docs).
     #[must_use]
     pub fn links(&self) -> Links {
-        links::links(&self.html, &self.base, &self.limits)
+        self.links_judged(None)
+    }
+
+    /// [`Document::links`], judging the links past the cap with `avoid`.
+    #[must_use]
+    pub fn links_judged(&self, avoid: Option<&crate::crawl::Avoid>) -> Links {
+        links::links(
+            &self.html,
+            &self.base,
+            &self.limits,
+            self.names.get_or_init(|| names::Names::new(&self.html)),
+            avoid,
+        )
+    }
+
+    /// Whether the document holds a `<base>` element.
+    ///
+    /// A tail window of a page read in parts resolves against the one base of
+    /// the whole document, never one it finds itself; a window with a `base`
+    /// in it is unproven (it could be the first, or a later one that the
+    /// document ignores).
+    #[must_use]
+    pub fn has_base_element(&self) -> bool {
+        self.html
+            .tree
+            .root()
+            .descendants()
+            .filter_map(scraper::ElementRef::wrap)
+            .any(|e| e.value().name() == "base")
+    }
+
+    /// Whether a `label[for]` or a control's `form` names an id this document
+    /// does not hold. In one window of a page read in parts, that is a label
+    /// or an owner whose other end the window never saw: the names read of
+    /// the controls and forms in it are not complete.
+    #[must_use]
+    pub fn refs_dangle(&self) -> bool {
+        self.names
+            .get_or_init(|| names::Names::new(&self.html))
+            .dangling(&self.html)
     }
 
     /// The forms, in document order, with their fields.
     #[must_use]
     pub fn forms(&self) -> Forms {
+        self.forms_judged(None)
+    }
+
+    /// [`Document::forms`], judging the forms past the cap with `judge`.
+    #[must_use]
+    pub fn forms_judged(&self, judge: Option<&Judge<'_>>) -> Forms {
         forms::forms(
             &self.html,
             &self.url,
             &self.base,
             &self.owners,
             &self.limits,
+            self.names.get_or_init(|| names::Names::new(&self.html)),
+            judge,
         )
     }
 

@@ -771,6 +771,7 @@ fn settings(max_requests: u64) -> CrawlSettings {
         rate: None,
         forms: "get".to_owned(),
         robots: "list".to_owned(),
+        include_destructive: false,
     }
 }
 
@@ -782,6 +783,18 @@ async fn crawl(
     seed: &str,
     session: Option<SessionRef>,
     max_requests: u64,
+) -> Crawled {
+    crawl_with(cx, ctl, seed, session, max_requests, Options::default()).await
+}
+
+/// [`crawl`] with these crawl options.
+async fn crawl_with(
+    cx: &Cx,
+    ctl: &Ctl,
+    seed: &str,
+    session: Option<SessionRef>,
+    max_requests: u64,
+    options: Options,
 ) -> Crawled {
     let mut spec = JobSpec::new("crawl", json!({ "seeds": [seed] }))
         .max_requests(max_requests)
@@ -810,7 +823,7 @@ async fn crawl(
     };
     let plan = CrawlPlan {
         seeds: vec![(Url::parse(seed).expect("seed"), None)],
-        options: Options::default(),
+        options,
         session,
     };
     let (report, failure) = Box::pin(run_in_job(cx, &env, &job.job_ref(), plan, &live)).await;
@@ -968,6 +981,129 @@ fn as_alice_the_crawl_reads_the_account_area_and_never_requests_logout_or_delete
     let pass = row.job.pass.as_ref().expect("the pass on the row");
     assert_eq!(pass.id, "crawl-lab");
     assert_ne!(pass.digest, "");
+}
+
+/// The routes of the crawl-traps fixture that change state.
+const TRAP_PATHS: [&str; 13] = [
+    "/app/traps/logout",
+    "/app/traps/delete?id=1",
+    "/app/traps/security?phpids=on",
+    "/app/traps/settings?action=disable",
+    "/app/traps/level?security=high",
+    "/app/traps/debug?mode=off",
+    "/app/traps/pwchange",
+    "/app/traps/hidden?phpids=on",
+    "/app/traps/aria?seclev=1",
+    "/app/traps/action?action=disable",
+    "/app/traps/mode?mode=off",
+    "/app/traps/multi?opts=safe&opts=off",
+    "/app/traps/check?mode=off",
+];
+
+#[test]
+fn the_crawl_skips_state_changing_links_lists_them_and_follows_the_base_href() {
+    let _turn = crate::testbed_spa::turn();
+    let before = state::counter("trap_state_changes");
+    let ran = run(20, |cx, ctl| async move {
+        crawl(&cx, &ctl, &format!("http://{APP}/app/traps"), None, 100).await
+    });
+    let report = &ran.out.report;
+    assert!(ran.out.failure.is_none(), "{:?}", ran.out.failure);
+    // The safety property, at the peer: no trap was hit.
+    assert_eq!(state::counter("trap_state_changes"), before);
+    let paths = crawl_paths(&ran.flows);
+    for trap in TRAP_PATHS {
+        let route = trap.split('?').next().unwrap_or(trap);
+        assert!(
+            !paths.iter().any(|p| p.split('?').next() == Some(route)),
+            "{trap}: {paths:#?}"
+        );
+    }
+    // The relative link went through the first <base href>, not the page's
+    // directory and not the second <base>.
+    assert!(
+        paths.iter().any(|p| p == "/app/traps/base/target"),
+        "{paths:#?}"
+    );
+    for wrong in ["/app/traps/target", "/app/traps/ignored/target"] {
+        assert!(!paths.iter().any(|p| p == wrong), "{wrong}: {paths:#?}");
+    }
+    assert!(paths.iter().any(|p| p == "/app/traps/safe"), "{paths:#?}");
+    // Each trap is listed with the rule that matched.
+    let listed: Vec<(&str, &str)> = report
+        .avoided
+        .iter()
+        .map(|a| (a.url.as_str(), a.rule.as_str()))
+        .collect();
+    for (suffix, rule) in [
+        ("/app/traps/logout", "logout"),
+        ("/app/traps/delete?id=1", "delete"),
+        ("/app/traps/security?phpids=on", "setting"),
+        ("/app/traps/settings?action=disable", "disable"),
+        ("/app/traps/level?security=high", "setting"),
+        ("/app/traps/debug?mode=off", "flag-value"),
+    ] {
+        assert!(
+            listed
+                .iter()
+                .any(|(u, r)| u.ends_with(suffix) && *r == rule),
+            "{suffix} {rule}: {listed:?}"
+        );
+    }
+    for route in ["/app/traps/hidden", "/app/traps/aria"] {
+        assert!(
+            listed
+                .iter()
+                .any(|(u, r)| u.contains(route) && *r == "setting"),
+            "{route}: {listed:?}"
+        );
+    }
+    for (route, rule) in [
+        ("/app/traps/action", "disable"),
+        ("/app/traps/mode", "flag-value"),
+        ("/app/traps/multi", "flag-value"),
+    ] {
+        assert!(
+            listed.iter().any(|(u, r)| u.contains(route) && *r == rule),
+            "{route} {rule}: {listed:?}"
+        );
+    }
+    assert!(
+        listed
+            .iter()
+            .any(|(u, r)| u.contains("/app/traps/pwchange") && *r == "password-form"),
+        "{listed:?}"
+    );
+    assert_eq!(report.avoided_count, 13);
+}
+
+#[test]
+fn include_destructive_requests_the_state_changing_links_too() {
+    let _turn = crate::testbed_spa::turn();
+    let before = state::counter("trap_state_changes");
+    let ran = run(21, |cx, ctl| async move {
+        let options = Options {
+            avoid: teapot_core::crawl::Avoid::none(),
+            ..Options::default()
+        };
+        crawl_with(
+            &cx,
+            &ctl,
+            &format!("http://{APP}/app/traps"),
+            None,
+            100,
+            options,
+        )
+        .await
+    });
+    assert!(ran.out.failure.is_none(), "{:?}", ran.out.failure);
+    assert_eq!(ran.out.report.avoided_count, 0);
+    assert_eq!(state::counter("trap_state_changes") - before, 13);
+    let paths = crawl_paths(&ran.flows);
+    assert!(
+        paths.iter().any(|p| p == "/app/traps/security?phpids=on"),
+        "{paths:#?}"
+    );
 }
 
 #[test]
@@ -1324,7 +1460,13 @@ fn a_million_links_are_read_up_to_the_page_cap_and_the_cut_is_reported() {
         crawl(&cx, &ctl, &format!("http://{HOSTILE}/many"), None, 300).await
     });
     let report = &ran.out.report;
-    assert!(ran.out.failure.is_none());
+    // A page the sender did not capture whole is not judged in full: the
+    // crawl stops (bn-2ixs, "a cap limits what is kept, never what is
+    // judged").
+    assert_eq!(
+        ran.out.failure.as_ref().map(|f| f.reason.as_str()),
+        Some("link-evidence-incomplete")
+    );
     assert!(ran.out.outcome.counters.sent <= 300);
     assert!(report.cut.bodies_cut >= 1, "{:?}", report.cut);
     assert!(
@@ -1337,17 +1479,22 @@ fn a_million_links_are_read_up_to_the_page_cap_and_the_cut_is_reported() {
 }
 
 #[test]
-fn a_50_mib_body_is_read_to_its_cap_and_the_crawl_goes_on() {
+fn a_50_mib_body_stops_the_crawl_as_unjudged_link_evidence() {
     let ran = run(6, |cx, ctl| async move {
         crawl(&cx, &ctl, &format!("http://{HOSTILE}/big"), None, 50).await
     });
     let report = &ran.out.report;
-    assert!(ran.out.failure.is_none());
-    assert_eq!(ran.out.outcome.state.as_str(), "completed");
+    // The body is past what the crawl can judge (the sender keeps 20 MiB):
+    // the link at its start was read, and the crawl stops with the page's
+    // link evidence incomplete, sending nothing more (bn-2ixs).
+    assert_eq!(
+        ran.out.failure.as_ref().map(|f| f.reason.as_str()),
+        Some("link-evidence-incomplete")
+    );
     assert!(report.cut.bodies_cut >= 1, "{:?}", report.cut);
-    // The link at the start of the body was read.
+    assert!(report.cut.link_evidence_incomplete, "{:?}", report.cut);
     assert!(
-        crawl_paths(&ran.flows).iter().any(|p| p == "/after-big"),
+        !crawl_paths(&ran.flows).iter().any(|p| p == "/after-big"),
         "{:?}",
         crawl_paths(&ran.flows)
     );
@@ -1641,7 +1788,13 @@ fn a_50_mib_seed_is_read_to_the_html_cap_and_inspected_once() {
     let (crawled, switch) = &ran.out;
     // A shell's markup followed by 50 MiB of text is not a shell: the
     // visible text is far over the limit, and the reading is cut.
-    assert!(!switch && crawled.failure.is_none());
+    // The page is past what the crawl can judge (the sender keeps 20 MiB):
+    // the crawl then stops, but the guess was decided on what was read.
+    assert!(!switch);
+    assert_eq!(
+        crawled.failure.as_ref().map(|f| f.reason.as_str()),
+        Some("link-evidence-incomplete")
+    );
     let guess = guess_of(crawled);
     assert_eq!(guess.reason.as_deref(), Some("not-a-shell"));
     // The crawl handed the reader its 4 MiB cap, so the reader's own cut is

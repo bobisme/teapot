@@ -78,6 +78,9 @@ pub const MAX_LINKS: usize = 500;
 
 /// Characters kept of a label.
 pub const MAX_LABEL: usize = 200;
+/// Characters of the text the avoid matcher reads for one element or link
+/// (`label_full`); more is `label_cut`, which the crawl refuses.
+pub const MAX_MATCH: usize = 16 * 1024;
 
 /// Bytes of a selector; a longer one is not used.
 pub const MAX_SELECTOR: usize = 512;
@@ -338,6 +341,10 @@ impl ElementKind {
 
 /// One interactive element, in document order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the flags mirror the script's element: state and each cut"
+)]
 pub struct Element {
     /// A CSS selector that matched exactly this element when listed: an id,
     /// a test id, a name, or the tag path.
@@ -349,6 +356,26 @@ pub struct Element {
     /// Its label text (aria label, `<label>`, text, value, placeholder,
     /// title), whitespace collapsed, clipped.
     pub label: String,
+    /// What the avoid matcher reads when it is more than the label: every
+    /// text the element carries (aria label, `<label>`, text, value,
+    /// placeholder, title, alt), at most [`MAX_MATCH`] characters. `None`
+    /// when the label is all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_full: Option<String>,
+    /// Even `label_full` was cut: the element is not judged, so it is not
+    /// tried (`label-too-long`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub label_cut: bool,
+    /// An `aria-labelledby` id names no element: the label cannot be read in
+    /// full, so the element is not tried (`label-unresolved`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub label_unresolved: bool,
+    /// The address was longer than [`MAX_HREF`] and is cut here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub href_cut: bool,
+    /// A form's action was longer than [`MAX_HREF`] and is cut here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub action_cut: bool,
     /// It has a box and is not hidden by CSS.
     pub visible: bool,
     /// It is disabled.
@@ -359,11 +386,79 @@ pub struct Element {
     pub input_type: Option<String>,
     /// The selector of the form it belongs to.
     pub form: Option<String>,
+    /// It can submit a form whose selector could not be given (none, or over
+    /// the cap), or names a `formaction` that cannot be read: it cannot be
+    /// vetted, so it is never clicked.
+    #[serde(default)]
+    pub form_unresolved: bool,
+    /// A submit control's own `formaction`, resolved (it replaces the
+    /// form's action).
+    pub form_action: Option<String>,
+    /// A submit control's own `formmethod`.
+    pub form_method: Option<String>,
     /// A form's resolved action.
     pub action: Option<String>,
     /// A form's method.
     pub method: Option<String>,
+    /// A form's named controls, hidden ones too (at most
+    /// [`MAX_CONTROLS`]); what a submit would send.
+    #[serde(default)]
+    pub controls: Vec<Control>,
+    /// Controls were left out or cut (a cap): the form is not judged.
+    #[serde(default)]
+    pub controls_truncated: bool,
 }
+
+/// One named control of a form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Control {
+    /// Its `name`.
+    pub name: String,
+    /// Its current value.
+    pub value: String,
+    /// An input's type, lower case; empty for a select or text area.
+    #[serde(default)]
+    pub r#type: String,
+    /// A submit would send this pair: a disabled control, an unchecked box
+    /// or radio, and a select with nothing chosen send nothing (the name
+    /// still counts for the setting rule).
+    #[serde(default = "sent")]
+    pub sent: bool,
+}
+
+const fn sent() -> bool {
+    true
+}
+
+/// What a form submit would send right now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormRequest {
+    /// The live action, resolved.
+    pub action: String,
+    /// The live method (empty: `get`).
+    pub method: String,
+    /// The live encoding: `application/x-www-form-urlencoded`,
+    /// `multipart/form-data` or `text/plain` (empty: urlencoded).
+    #[serde(default)]
+    pub enctype: String,
+    /// The successful controls, in order (a multiple select repeats its
+    /// name).
+    pub pairs: Vec<(String, String)>,
+    /// A cap was hit (a long action, too many or too long pairs): the
+    /// request cannot be judged.
+    pub too_large: bool,
+    /// Some control is `type=password` now, whatever its name.
+    #[serde(default)]
+    pub has_password: bool,
+    /// Some entry is a file.
+    #[serde(default)]
+    pub has_file: bool,
+}
+
+/// Most controls of one form kept.
+pub const MAX_CONTROLS: usize = 64;
+/// Bytes of a control's name or value kept (longer: the form counts as cut).
+pub const MAX_CONTROL_TEXT: usize = 256;
 
 /// The interactive elements of the page.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,11 +471,27 @@ pub struct Elements {
 
 /// A same-origin link.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the flags mirror the script's link: each cut and the route kind"
+)]
 pub struct RouteLink {
     /// The resolved address.
     pub href: String,
     /// Its label text.
     pub label: String,
+    /// More text than the label ([`Element::label_full`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_full: Option<String>,
+    /// The text was cut ([`Element::label_cut`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub label_cut: bool,
+    /// A label reference names nothing ([`Element::label_unresolved`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub label_unresolved: bool,
+    /// The address was longer than [`MAX_HREF`] and is cut here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub href_cut: bool,
     /// Its `href` is a client-side hash route (`#/...` or `#!...`).
     pub hash_route: bool,
 }
@@ -394,6 +505,10 @@ pub struct Routes {
     pub links: Vec<RouteLink>,
     /// Some were left out.
     pub truncated: bool,
+    /// The batch ended at a cap with more links after it: ask again from
+    /// this index ([`PageDriver::routes_from`]).
+    #[serde(default)]
+    pub next: Option<usize>,
 }
 
 /// How the main frame's address changed.
@@ -522,6 +637,31 @@ pub trait PageDriver {
     ///
     /// [`DriverError`] when the session or the script fails.
     fn routes(&mut self) -> Result<Routes, DriverError>;
+
+    /// The forms of the page as destinations to judge, from index `start`
+    /// (the batch before ended at `next`): each one's address and all the
+    /// text it and its controls carry. A driver that does not read forms
+    /// answers nothing.
+    ///
+    /// # Errors
+    /// As [`PageDriver::routes`].
+    fn forms_from(&mut self, _start: usize) -> Result<Routes, DriverError> {
+        Ok(Routes::default())
+    }
+
+    /// The batch of links from index `start` of the page's links (the
+    /// batch before ended at `next`). A driver without batches answers its
+    /// one batch for `0` and nothing after.
+    ///
+    /// # Errors
+    /// As [`PageDriver::routes`].
+    fn routes_from(&mut self, start: usize) -> Result<Routes, DriverError> {
+        if start == 0 {
+            self.routes()
+        } else {
+            Ok(Routes::default())
+        }
+    }
     /// Clicks the element.
     ///
     /// # Errors
@@ -544,6 +684,14 @@ pub trait PageDriver {
     /// [`DriverError::Element`] when there is no form; others when the
     /// session fails.
     fn submit(&mut self, selector: &str) -> Result<(), DriverError>;
+    /// What submitting the form that is or contains the element would send
+    /// now, after every fill and its handlers ran.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::Element`] when there is no form; others when the
+    /// session fails.
+    fn form_request(&mut self, selector: &str) -> Result<FormRequest, DriverError>;
     /// Goes back one history entry; false when there is none.
     ///
     /// # Errors
@@ -625,6 +773,10 @@ struct RawElements {
 }
 
 #[derive(Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the flags mirror the script's element"
+)]
 struct RawElement {
     selector: String,
     kind: String,
@@ -632,6 +784,15 @@ struct RawElement {
     tag: String,
     #[serde(default)]
     label: String,
+    label_full: Option<String>,
+    #[serde(default)]
+    label_cut: bool,
+    #[serde(default)]
+    label_unresolved: bool,
+    #[serde(default)]
+    href_cut: bool,
+    #[serde(default)]
+    action_cut: bool,
     #[serde(default)]
     visible: bool,
     #[serde(default)]
@@ -639,8 +800,16 @@ struct RawElement {
     href: Option<String>,
     input_type: Option<String>,
     form: Option<String>,
+    #[serde(default)]
+    form_unresolved: bool,
+    form_action: Option<String>,
+    form_method: Option<String>,
     action: Option<String>,
     method: Option<String>,
+    #[serde(default)]
+    controls: Vec<Control>,
+    #[serde(default)]
+    controls_truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -651,13 +820,26 @@ struct RawRoutes {
     links: Vec<RawLink>,
     #[serde(default)]
     truncated: bool,
+    #[serde(default)]
+    next: Option<usize>,
 }
 
 #[derive(Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the flags mirror the script's link: each cut and the route kind"
+)]
 struct RawLink {
     href: String,
     #[serde(default)]
     label: String,
+    label_full: Option<String>,
+    #[serde(default)]
+    label_cut: bool,
+    #[serde(default)]
+    label_unresolved: bool,
+    #[serde(default)]
+    href_cut: bool,
     #[serde(default)]
     hash_route: bool,
 }
@@ -678,18 +860,52 @@ fn bound_elements(raw: RawElements) -> Elements {
             continue;
         }
         let form = e.form.filter(|f| !f.is_empty() && f.len() <= MAX_SELECTOR);
+        let mut controls_truncated = e.controls_truncated || e.controls.len() > MAX_CONTROLS;
+        let controls: Vec<Control> = e
+            .controls
+            .into_iter()
+            .take(MAX_CONTROLS)
+            .filter(|c| {
+                let ok = c.name.len() <= MAX_CONTROL_TEXT && c.value.len() <= MAX_CONTROL_TEXT;
+                controls_truncated |= !ok;
+                ok
+            })
+            .map(|mut c| {
+                c.r#type = clip(&c.r#type, 32);
+                c
+            })
+            .collect();
+        let (label, label_full, label_cut) = bound_label(&e.label, e.label_full, e.label_cut);
+        let href_cut = e.href_cut
+            || e.href
+                .as_ref()
+                .is_some_and(|h| h.chars().count() > MAX_HREF);
+        let action_cut = e.action_cut
+            || e.action
+                .as_ref()
+                .is_some_and(|a| a.chars().count() > MAX_HREF);
         elements.push(Element {
             selector: e.selector,
             kind,
             tag: clip(&e.tag, 32),
-            label: clip(&e.label, MAX_LABEL),
+            label,
+            label_full,
+            label_cut,
+            label_unresolved: e.label_unresolved,
+            href_cut,
+            action_cut,
             visible: e.visible,
             disabled: e.disabled,
             href: e.href.map(|h| clip(&h, MAX_HREF)),
             input_type: e.input_type.map(|t| clip(&t, 32)),
             form,
+            form_unresolved: e.form_unresolved,
+            form_action: e.form_action.map(|a| clip(&a, MAX_HREF)),
+            form_method: e.form_method.map(|m| clip(&m, 16)),
             action: e.action.map(|a| clip(&a, MAX_HREF)),
             method: e.method.map(|m| clip(&m, 16)),
+            controls,
+            controls_truncated,
         });
     }
     Elements {
@@ -698,18 +914,46 @@ fn bound_elements(raw: RawElements) -> Elements {
     }
 }
 
+/// The display label (at most [`MAX_LABEL`] characters), the text the avoid
+/// matcher reads (at most [`MAX_MATCH`]) and whether text was cut on the way:
+/// the script's own flag, or a text longer than the caps that it did not
+/// send in full. A cut is never silent.
+fn bound_label(label: &str, full: Option<String>, cut: bool) -> (String, Option<String>, bool) {
+    let mut cut = cut;
+    let shown = clip(label, MAX_LABEL);
+    let full = if let Some(full) = full {
+        cut |= full.chars().count() > MAX_MATCH;
+        Some(clip(&full, MAX_MATCH))
+    } else {
+        // A label past its cap with no full text behind it.
+        cut |= label.chars().count() > MAX_LABEL;
+        None
+    };
+    (shown, full, cut)
+}
+
 fn bound_routes(raw: RawRoutes) -> Routes {
     let truncated = raw.truncated || raw.links.len() > MAX_LINKS;
     Routes {
+        next: raw.next,
         location: clip(&raw.location, MAX_HREF),
         links: raw
             .links
             .into_iter()
             .take(MAX_LINKS)
-            .map(|l| RouteLink {
-                href: clip(&l.href, MAX_HREF),
-                label: clip(&l.label, MAX_LABEL),
-                hash_route: l.hash_route,
+            .map(|l| {
+                let href_cut = l.href_cut || l.href.chars().count() > MAX_HREF;
+                let (label, label_full, label_cut) =
+                    bound_label(&l.label, l.label_full, l.label_cut);
+                RouteLink {
+                    href: clip(&l.href, MAX_HREF),
+                    label,
+                    label_full,
+                    label_cut,
+                    label_unresolved: l.label_unresolved,
+                    href_cut,
+                    hash_route: l.hash_route,
+                }
             })
             .collect(),
         truncated,
@@ -1320,7 +1564,20 @@ impl PageDriver for Driver {
     }
 
     fn routes(&mut self) -> Result<Routes, DriverError> {
-        let value = self.run("routes", &[])?;
+        self.routes_from(0)
+    }
+
+    fn forms_from(&mut self, start: usize) -> Result<Routes, DriverError> {
+        let value = self.run("forms", &[&start.to_string()])?;
+        let raw: RawRoutes = serde_json::from_value(value).map_err(|e| DriverError::BadReply {
+            method: "Runtime.callFunctionOn".to_owned(),
+            why: clip(&format!("the forms result: {e}"), MAX_ERROR_TEXT),
+        })?;
+        Ok(bound_routes(raw))
+    }
+
+    fn routes_from(&mut self, start: usize) -> Result<Routes, DriverError> {
+        let value = self.run("routes", &[&start.to_string()])?;
         let raw: RawRoutes = serde_json::from_value(value).map_err(|e| DriverError::BadReply {
             method: "Runtime.callFunctionOn".to_owned(),
             why: clip(&format!("the routes result: {e}"), MAX_ERROR_TEXT),
@@ -1370,6 +1627,20 @@ impl PageDriver for Driver {
                 why: "the fill result has no mode".to_owned(),
             }),
         }
+    }
+
+    fn form_request(&mut self, selector: &str) -> Result<FormRequest, DriverError> {
+        let raw = self.run_on("form-request", selector, None)?;
+        let mut request: FormRequest =
+            serde_json::from_value(raw).map_err(|e| DriverError::BadReply {
+                method: "Runtime.callFunctionOn".to_owned(),
+                why: clip(&e.to_string(), MAX_ERROR_TEXT),
+            })?;
+        if request.pairs.len() > MAX_CONTROLS {
+            request.pairs.truncate(MAX_CONTROLS);
+            request.too_large = true;
+        }
+        Ok(request)
     }
 
     /// `form.requestSubmit()` on the form that is or holds the element.

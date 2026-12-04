@@ -264,6 +264,18 @@ impl Stages {
         }
     }
 
+    /// These stages with one more, in `slot`.
+    #[must_use]
+    pub fn with(&self, slot: StageSlot, stage: Arc<dyn Stage>) -> Self {
+        let mut all: Vec<(StageSlot, Arc<dyn Stage>)> = self
+            .request
+            .iter()
+            .map(|r| (r.slot, Arc::clone(&r.stage)))
+            .collect();
+        all.push((slot, stage));
+        Self::new(all)
+    }
+
     /// True when no stage is registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {

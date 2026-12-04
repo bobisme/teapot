@@ -15,8 +15,8 @@ use std::time::Duration;
 use teapot_core::discover::Url;
 use teapot_engine::clock::Clock as _;
 use teapot_engine::crawl::browser::driver::{
-    Activity, DriverError, Element, ElementKind, ElementProblem, Elements, Navigation, PageDriver,
-    Quiet, RouteChange, RouteChangeKind, RouteLink, Routes,
+    Activity, Control, DriverError, Element, ElementKind, ElementProblem, Elements, FormRequest,
+    Navigation, PageDriver, Quiet, RouteChange, RouteChangeKind, RouteLink, Routes,
 };
 use teapot_engine::crawl::browser::explore::{
     ActionKind, AvoidList, Budget, Cap, DEFAULT_MAX_ACTIONS_PER_STATE, ExploreConfig, Explorer,
@@ -47,13 +47,23 @@ fn el(kind: ElementKind, selector: &str, label: &str) -> Element {
         kind,
         tag: tag.to_owned(),
         label: label.to_owned(),
+        label_full: None,
+        label_cut: false,
+        label_unresolved: false,
+        href_cut: false,
+        action_cut: false,
         visible: true,
         disabled: false,
         href: None,
         input_type: None,
         form: None,
+        form_unresolved: false,
+        form_action: None,
+        form_method: None,
         action: None,
         method: None,
+        controls: Vec::new(),
+        controls_truncated: false,
     }
 }
 
@@ -84,6 +94,21 @@ fn form(selector: &str, method: &str, action: &str) -> Element {
     e
 }
 
+/// A GET form with these `(name, value, type)` controls (hidden ones too).
+fn form_of(selector: &str, action: &str, controls: &[(&str, &str, &str)]) -> Element {
+    let mut e = form(selector, "get", action);
+    e.controls = controls
+        .iter()
+        .map(|(n, v, t)| Control {
+            name: (*n).to_owned(),
+            value: (*v).to_owned(),
+            r#type: (*t).to_owned(),
+            sent: true,
+        })
+        .collect();
+    e
+}
+
 trait Tweak {
     fn hidden(self) -> Self;
     fn disabled(self) -> Self;
@@ -109,6 +134,10 @@ fn route_link(href: &str, hash_route: bool) -> RouteLink {
     RouteLink {
         href: href.to_owned(),
         label: String::new(),
+        label_full: None,
+        label_cut: false,
+        label_unresolved: false,
+        href_cut: false,
         hash_route,
     }
 }
@@ -297,6 +326,7 @@ impl PageDriver for App {
             location: self.location.clone(),
             links: self.view.links.clone(),
             truncated: false,
+            next: None,
         })
     }
 
@@ -310,6 +340,34 @@ impl PageDriver for App {
 
     fn submit(&mut self, selector: &str) -> Result<(), DriverError> {
         self.act(selector, &Op::Submit)
+    }
+
+    /// The form of the current view: its live controls, as a submit would
+    /// send them.
+    fn form_request(&mut self, selector: &str) -> Result<FormRequest, DriverError> {
+        let form = self
+            .view
+            .elements
+            .iter()
+            .find(|e| e.kind == ElementKind::Form && e.selector == selector)
+            .ok_or_else(|| DriverError::Element {
+                selector: selector.to_owned(),
+                problem: ElementProblem::NotFound,
+            })?;
+        Ok(FormRequest {
+            action: form.action.clone().unwrap_or_default(),
+            method: form.method.clone().unwrap_or_default(),
+            pairs: form
+                .controls
+                .iter()
+                .filter(|c| c.sent)
+                .map(|c| (c.name.clone(), c.value.clone()))
+                .collect(),
+            too_large: form.controls_truncated,
+            enctype: String::new(),
+            has_password: form.controls.iter().any(|c| c.r#type == "password"),
+            has_file: form.controls.iter().any(|c| c.r#type == "file"),
+        })
     }
 
     fn back(&mut self) -> Result<bool, DriverError> {
@@ -543,9 +601,16 @@ fn forms_are_filled_with_typed_dummy_values_and_submitted() {
             "fill #when=2024-01-01",
             "fill #exact=on",
             "fill #notes=teapot",
-            "submit #search",
         ]
     );
+    // A GET form is not submitted by the page: the crawler goes to the
+    // address it built from the live form.
+    let went = app
+        .log
+        .iter()
+        .filter(|l| l.starts_with(&format!("navigate {}?", at("/app/search"))))
+        .count();
+    assert_eq!(went, 1, "{:?}", app.log);
     let submit = report
         .actions
         .iter()
@@ -658,6 +723,254 @@ fn avoid_list_elements_are_never_tried_and_each_skip_is_listed() {
     );
 }
 
+/// bn-2ixs: a form is judged by what a submit would send (raw control
+/// names, hidden ones too), not by its visible labels.
+#[test]
+fn a_get_form_whose_controls_change_state_is_never_submitted_and_says_why() {
+    let mut elements = vec![
+        // A hidden setting and a benign button.
+        form_of(
+            "#hid",
+            &at("/app/traps/hidden"),
+            &[("phpids", "on", "hidden")],
+        ),
+        button("#hid-go", "Go").in_form("#hid"),
+        // A setting field behind an innocent aria label.
+        form_of("#aria", &at("/app/traps/aria"), &[("seclev", "1", "text")]),
+        input("#aria-in", "Name", "text").in_form("#aria"),
+        button("#aria-go", "Go").in_form("#aria"),
+        // A flag value, a password and a form too big to judge.
+        form_of(
+            "#flag",
+            &at("/app/traps/debug"),
+            &[("mode", "off", "hidden")],
+        ),
+        button("#flag-go", "Go").in_form("#flag"),
+        form_of("#pw", &at("/app/traps/pwchange"), &[("pw", "", "password")]),
+        button("#pw-go", "Change").in_form("#pw"),
+        form_of("#big", &at("/app/search"), &[("q", "x", "text")]),
+        button("#big-go", "Go").in_form("#big"),
+        // A multiple select: safe, then off; both are sent.
+        {
+            let mut f = form_of("#multi", &at("/app/traps/multi"), &[]);
+            for v in ["safe", "off"] {
+                f.controls.push(Control {
+                    name: "opts".to_owned(),
+                    value: v.to_owned(),
+                    r#type: "select".to_owned(),
+                    sent: true,
+                });
+            }
+            f
+        },
+        button("#multi-go", "Go").in_form("#multi"),
+        form_of(
+            "#act",
+            &at("/app/traps/action"),
+            &[("action", "disable", "hidden")],
+        ),
+        button("#act-go", "Go").in_form("#act"),
+        // Harmless.
+        form_of("#ok", &at("/app/search"), &[("q", "x", "text")]),
+        input("#ok-in", "Search", "text").in_form("#ok"),
+        button("#ok-go", "Search").in_form("#ok"),
+    ];
+    elements[9].controls_truncated = true;
+    let mut app = App::still(View::of(elements));
+    let mut explorer = app.explorer(ExploreConfig::default());
+    let report = explore(&mut explorer, &mut app, &at("/app/"));
+    // Only the plain form is gone to (the crawler builds the address); no
+    // `submit` is ever sent for a GET form.
+    assert!(
+        !app.acts().iter().any(|a| a.starts_with("submit")),
+        "{:?}",
+        app.acts()
+    );
+    let went = app
+        .log
+        .iter()
+        .filter(|l| l.starts_with(&format!("navigate {}?", at("/app/search"))))
+        .count();
+    assert_eq!(went, 1, "{:?}", app.log);
+    let rules: BTreeMap<&str, Option<&str>> = report
+        .skipped
+        .iter()
+        .filter(|s| s.reason == SkipReason::DestructiveLabel)
+        .map(|s| (s.selector.as_str(), s.rule.as_deref()))
+        .collect();
+    assert_eq!(
+        rules,
+        BTreeMap::from([
+            ("#hid", Some("setting")),
+            ("#aria", Some("setting")),
+            ("#flag", Some("flag-value")),
+            ("#pw", Some("password-form")),
+            ("#big", Some("form-too-large")),
+            ("#multi", Some("flag-value")),
+            ("#act", Some("disable")),
+        ])
+    );
+}
+
+fn control(name: &str, value: &str, ty: &str, sent: bool) -> Control {
+    Control {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        r#type: ty.to_owned(),
+        sent,
+    }
+}
+
+/// bn-2ixs: the request is judged again just before the submit: a box the
+/// crawler ticks and a field a handler rewrites while it is filled.
+#[test]
+fn a_form_whose_live_request_turns_destructive_while_it_is_filled_is_not_submitted() {
+    fn view(ticked: bool, rewritten: bool) -> View {
+        let mut chk = form_of("#chk", &at("/app/traps/check"), &[]);
+        chk.controls = vec![control("mode", "off", "checkbox", ticked)];
+        let mut mu = form_of("#mu", &at("/app/traps/mutate"), &[]);
+        mu.controls = if rewritten {
+            vec![
+                control("q", "teapot", "text", true),
+                control("action", "disable", "hidden", true),
+            ]
+        } else {
+            vec![
+                control("q", "", "text", true),
+                control("safe", "1", "hidden", true),
+            ]
+        };
+        View::of(vec![
+            chk,
+            input("#chk-in", "Enable", "checkbox").in_form("#chk"),
+            button("#chk-go", "Go").in_form("#chk"),
+            mu,
+            input("#mu-q", "Search", "text").in_form("#mu"),
+            button("#mu-go", "Go").in_form("#mu"),
+        ])
+    }
+    let state = std::rc::Rc::new(std::cell::Cell::new((false, false)));
+    let seen = std::rc::Rc::clone(&state);
+    let mut app = App::new(
+        {
+            let state = std::rc::Rc::clone(&state);
+            move |_, _| view(state.get().0, state.get().1)
+        },
+        move |_, selector, op| {
+            let mut now = seen.get();
+            match (selector, op) {
+                ("#chk-in", Op::Click | Op::Fill(_)) => now.0 = true,
+                ("#mu-q", Op::Fill(_)) => now.1 = true,
+                _ => return Effect::default(),
+            }
+            seen.set(now);
+            Effect {
+                dom_mutations: 1,
+                view: Some(view(now.0, now.1)),
+                ..Effect::default()
+            }
+        },
+    );
+    let mut explorer = app.explorer(ExploreConfig::default());
+    let report = explore(&mut explorer, &mut app, &at("/app/"));
+    assert!(
+        !app.acts().iter().any(|a| a.starts_with("submit")),
+        "{:?}",
+        app.acts()
+    );
+    let rules: BTreeMap<&str, Option<&str>> = report
+        .skipped
+        .iter()
+        .filter(|s| s.reason == SkipReason::DestructiveLabel)
+        .map(|s| (s.selector.as_str(), s.rule.as_deref()))
+        .collect();
+    assert_eq!(
+        rules,
+        BTreeMap::from([("#chk", Some("flag-value")), ("#mu", Some("disable"))]),
+        "{:?}",
+        app.acts()
+    );
+}
+
+/// bn-2ixs: under `--forms all` a `POST` form the explorer submits is
+/// recorded as an approval for the wire (the exact action and entries); a
+/// form with a live password control or a file is not submitted.
+#[test]
+fn a_post_form_is_recorded_as_an_approval_and_a_live_password_or_file_form_is_not_submitted() {
+    use teapot_engine::jobs::StateBoundary;
+    fn post_form(selector: &str, action: &str, controls: Vec<Control>) -> Vec<Element> {
+        let mut f = form(selector, "post", action);
+        f.controls = controls;
+        vec![
+            f,
+            input(&format!("{selector}-q"), "Search", "text").in_form(selector),
+            button(&format!("{selector}-go"), "Go").in_form(selector),
+        ]
+    }
+    let mut elements = post_form(
+        "#ok",
+        &at("/app/traps/ok"),
+        vec![
+            control("q", "", "text", true),
+            control("b", "2", "hidden", true),
+        ],
+    );
+    elements.extend(post_form(
+        "#pw",
+        &at("/app/traps/pw"),
+        vec![control("token", "x", "password", true)],
+    ));
+    elements.extend(post_form(
+        "#file",
+        &at("/app/traps/file"),
+        vec![control("up", "", "file", true)],
+    ));
+    let mut app = App::still(View::of(elements));
+    let boundary = std::sync::Arc::new(StateBoundary::new(
+        teapot_core::crawl::Avoid::default(),
+        vec![],
+        true,
+    ));
+    let mut explorer = app
+        .explorer(ExploreConfig {
+            forms: Forms::All,
+            ..ExploreConfig::default()
+        })
+        .with_boundary(std::sync::Arc::clone(&boundary));
+    let report = explore(&mut explorer, &mut app, &at("/app/"));
+    let acts = app.acts();
+    assert!(acts.contains(&"submit #ok".to_owned()), "{acts:?}");
+    assert!(!acts.contains(&"submit #pw".to_owned()), "{acts:?}");
+    assert!(!acts.contains(&"submit #file".to_owned()), "{acts:?}");
+    let approvals = boundary.approvals();
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!(approvals[0].url, at("/app/traps/ok"));
+    assert_eq!(
+        approvals[0]
+            .pairs
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>(),
+        ["q", "b"]
+    );
+    let rules: BTreeMap<&str, Option<&str>> = report
+        .skipped
+        .iter()
+        .filter(|s| s.reason == SkipReason::DestructiveLabel)
+        .map(|s| (s.selector.as_str(), s.rule.as_deref()))
+        .collect();
+    assert_eq!(
+        rules.get("#pw").copied().flatten(),
+        Some("password-form"),
+        "{rules:?}"
+    );
+    assert_eq!(
+        rules.get("#file").copied().flatten(),
+        Some("form-file"),
+        "{rules:?}"
+    );
+}
+
 #[test]
 fn forms_all_submits_post_forms_but_never_destructive_ones() {
     let mut app = App::still(dangerous_view());
@@ -697,6 +1010,44 @@ fn an_element_that_turns_destructive_before_its_turn_is_skipped() {
     assert_eq!(
         skips(&report).get("#b"),
         Some(&SkipReason::DestructiveLabel)
+    );
+}
+
+#[test]
+fn a_label_the_driver_cut_is_read_in_full_or_refused() {
+    // The driver sends the display label and all the text behind it: a
+    // destructive word past the display cut is found; a text it could not
+    // send in full is refused, not judged on a prefix.
+    let pad = "home ".repeat(60);
+    let mut deep = button("#deep", &pad);
+    deep.label_full = Some(format!("{pad}delete"));
+    let mut cut = button("#cut", &pad);
+    cut.label_full = Some(pad);
+    cut.label_cut = true;
+    let mut far = link("#far", "Home", &at("/app/neutral"));
+    far.href_cut = true;
+    let mut ok = button("#ok", "Expand");
+    ok.label_full = Some("Expand | tooltip".to_owned());
+    let mut app = App::new(
+        move |_, _| View::of(vec![deep.clone(), cut.clone(), far.clone(), ok.clone()]),
+        |_, _, _| Effect::default(),
+    );
+    let mut explorer = app.explorer(ExploreConfig::default());
+    let report = explore(&mut explorer, &mut app, &at("/app/"));
+    assert_eq!(app.acts(), vec!["click #ok"]);
+    let skipped = skips(&report);
+    for id in ["#deep", "#cut", "#far"] {
+        assert_eq!(skipped.get(id), Some(&SkipReason::DestructiveLabel), "{id}");
+    }
+    let rules: Vec<_> = report
+        .skipped
+        .iter()
+        .filter_map(|k| k.rule.clone())
+        .collect();
+    assert_eq!(
+        rules,
+        ["delete", "label-too-long", "url-too-long"],
+        "{rules:?}"
     );
 }
 

@@ -22,6 +22,11 @@ Options:
       --headed
           Show browser windows, including a contained challenge solve during an
           HTTP crawl.
+      --include-destructive
+          Follow the links and forms the avoid rule skips (logout, delete,
+          a setting's `?phpids=on`, a `GET` form with a password field, ...).
+          They change state on the target and can end the session; needs
+          `--yes` off a terminal.
       --max-actions <N>
           Browser mode: most actions (clicks, fills, submits) across all pages
           (default 1000).
@@ -133,9 +138,16 @@ session, `--session anon` with no credentials, `--session none` with no session;
 without it the project default (`teapot sessions use`) applies.
 
 Each request is judged by the scope and the pass when it is sent, and spends a
-unit; a refused one costs nothing and is listed by reason. Links and forms whose
-URL, text or name says logout, delete and the like ([crawl] avoid adds words)
-are never requested: they are listed as avoided with the word that matched.
+unit; a refused one costs nothing and is listed by reason.
+
+Links and forms whose URL, text or name says logout, delete and the like
+([crawl] avoid adds words), links whose query sets a flag or a setting
+(?action=disable, ?phpids=on, ?security=high, ?debug=off) and GET forms with a
+password field are never requested: they are listed as avoided with the rule
+that matched; --include-destructive requests them anyway (it changes state on
+the target and so needs --yes off a terminal).
+
+Relative links follow the page's first <base href> (http or https only).
 
 GET forms are submitted with typed dummy values; POST forms only with --forms
 all, which changes state on the target and so needs --yes off a terminal.

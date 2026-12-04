@@ -8,6 +8,7 @@
 )]
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use proptest::prelude::*;
 use url::Url;
@@ -149,6 +150,192 @@ fn a_destructive_text_on_an_innocent_url_is_skipped() {
         .map(|e| e.word.unwrap())
         .collect();
     assert_eq!(words, ["signout", "logout", "unsubscribe"]);
+}
+
+#[test]
+fn state_rules_skip_settings_flags_action_verbs_and_password_get_forms() {
+    let mut f = frontier(Options::default());
+    let parent = root(&mut f, "http://in.test/app/");
+    let body = r#"<a href="/security.php?phpids=on">ids</a>
+        <a href="/level?security=high">level</a>
+        <a href="/admin?action=disable&id=3">off</a>
+        <a href="/x?debug=off">dbg</a>
+        <a href="/list?action=view">view</a><a href="/list?sort=asc">sort</a>
+        <form action="/csrf" method="get"><input type="password" name="password_new">
+        <input type="password" name="password_conf"><input type="submit" value="Change"></form>
+        <form action="/s" method="get"><input name="q"><input type="submit" value="Go"></form>
+        <form action="/mode" method="get"><input type="hidden" name="phpids" value="on">
+        <input type="submit" value="Go"></form>"#;
+    assert_eq!(page(&mut f, &parent, body), 3);
+    assert_eq!(f.skipped(Reason::Destructive), 6);
+    let words: Vec<_> = examples(&f, Reason::Destructive)
+        .into_iter()
+        .map(|e| e.word.unwrap())
+        .collect();
+    assert_eq!(
+        words,
+        [
+            "setting",
+            "setting",
+            "disable",
+            "flag-value",
+            "password-form",
+            "setting"
+        ]
+    );
+    // One switch turns every rule off.
+    let mut f = frontier(Options {
+        avoid: Avoid::none(),
+        ..Options::default()
+    });
+    let parent = root(&mut f, "http://in.test/app/");
+    assert_eq!(page(&mut f, &parent, body), 9);
+}
+
+/// bn-2ixs: a destructive word past the display cut of a link's text (256
+/// bytes), in its text, `title` or an image's `alt`, is still read; a text
+/// past what the matcher reads is refused, not judged on a prefix.
+#[test]
+fn a_destructive_word_past_the_display_cut_of_a_link_text_is_read() {
+    let pad = "home ".repeat(60);
+    let long = "x ".repeat(MAX_TEXT_BYTES);
+    let body = format!(
+        r#"<a href="/one">{pad}delete</a>
+<a href="/two" title="{pad}delete"><img alt="x"></a>
+<a href="/three">Home <img alt="{pad}delete"></a>
+<a href="/four">{long}</a>
+<a href="/five">{pad}welcome</a>"#
+    );
+    let mut f = frontier(Options::default());
+    let parent = root(&mut f, "http://in.test/app/");
+    assert_eq!(page(&mut f, &parent, &body), 1);
+    assert_eq!(f.skipped(Reason::Destructive), 4);
+    let words: Vec<_> = examples(&f, Reason::Destructive)
+        .into_iter()
+        .filter_map(|e| e.word)
+        .collect();
+    assert_eq!(
+        words,
+        ["delete", "delete", "delete", "label-too-long"],
+        "{words:?}"
+    );
+    // With avoidance off every link is queued.
+    let mut f = frontier(Options {
+        avoid: Avoid::none(),
+        ..Options::default()
+    });
+    let parent = root(&mut f, "http://in.test/app/");
+    assert_eq!(page(&mut f, &parent, &body), 5);
+}
+
+/// bn-2ixs: the one set of label sources (`aria-label`, every
+/// `aria-labelledby` id, every associated label, every image alt) is read,
+/// and an id that names nothing is refused.
+#[test]
+fn every_accessible_name_source_is_read_and_an_unresolved_id_is_refused() {
+    let body = r#"<p id="a">Home</p><p id="b">Help</p><p id="c">Delete account</p>
+<a href="/one" aria-labelledby="c"></a>
+<a href="/two" aria-labelledby="a b c"></a>
+<a href="/three" aria-labelledby="nosuch"></a>
+<a href="/four"><img alt="Home"><img alt="Logo"><img alt="Delete account"></a>
+<a href="/five" aria-label="Delete account"></a>
+<a href="/six" aria-label="Home">Home</a>
+<form action="/seven" method="get"><input type="hidden" name="n" value="7">
+<label for="s">Save</label><label for="s">Delete account</label>
+<button id="s" type="submit"></button></form>
+<form action="/eight" method="get"><input type="hidden" name="n" value="8">
+<button type="submit" aria-labelledby="c"></button></form>
+<form action="/nine" method="get"><input type="hidden" name="n" value="9">
+<button type="submit">Search</button></form>
+<a href="/ten" id="delete-link"></a>
+<a href="/eleven" id="nav" name="q">Home</a>
+<form action="/twelve" method="get"><input type="hidden" name="n" value="12">
+<button type="submit" name="delete_account"></button></form>"#;
+    let mut f = frontier(Options::default());
+    let parent = root(&mut f, "http://in.test/app/");
+    // `/six`, the plain form and the neutral `id` and `name` go through.
+    assert_eq!(page(&mut f, &parent, body), 3);
+    let words: Vec<_> = examples(&f, Reason::Destructive)
+        .into_iter()
+        .filter_map(|e| e.word)
+        .collect();
+    assert_eq!(
+        words,
+        [
+            "delete",
+            "delete",
+            "label-unresolved",
+            "delete",
+            "delete",
+            "delete",
+            "delete",
+            "delete",
+            "delete"
+        ],
+        "{words:?}"
+    );
+}
+
+/// bn-2ixs: a destination is refused if ANY occurrence of it is refused,
+/// whichever comes first, on the same page or on another, and a destination
+/// queued before it was refused is taken back if it is not yet handed out.
+#[test]
+fn a_destination_is_refused_if_any_occurrence_of_it_is_refused() {
+    // The same page: neutral first, refused second, and the other way round.
+    let mut f = frontier(Options::default());
+    let parent = root(&mut f, "http://in.test/app/");
+    let body = r#"<a href="/x">Home</a><a href="/x">Delete account</a>
+<a href="/y">Delete account</a><a href="/y">Home</a>
+<a href="/z">Home</a><map name="m"><area href="/z" alt="Delete account"></map>
+<a href="/w">Home</a><a href="/w#frag">Delete account</a>"#;
+    // (`/z` is queued by its anchor and taken back by its area.)
+    page(&mut f, &parent, body);
+    assert_eq!(f.pending(), 0);
+    assert_eq!(f.skipped(Reason::Destructive), 4);
+    // A configured word, the same way.
+    let mut f = frontier(Options {
+        avoid: Avoid::new(&["frobnicate"]).unwrap(),
+        ..Options::default()
+    });
+    let parent = root(&mut f, "http://in.test/app/");
+    let body = r#"<a href="/x">Home</a><a href="/x">Frobnicate all</a>"#;
+    assert_eq!(page(&mut f, &parent, body), 0);
+    // Across pages: queued from one, refused on the next, then not queued
+    // from a third where the label is neutral.
+    let mut f = frontier(Options::default());
+    let parent = root(&mut f, "http://in.test/app/");
+    assert_eq!(page(&mut f, &parent, r#"<a href="/x">Home</a>"#), 1);
+    assert_eq!(f.pending(), 1);
+    assert_eq!(
+        page(&mut f, &parent, r#"<a href="/x">Delete account</a>"#),
+        0
+    );
+    assert_eq!(f.pending(), 0, "the queued destination was not taken back");
+    assert_eq!(page(&mut f, &parent, r#"<a href="/x">Home</a>"#), 0);
+    assert_eq!(f.skipped(Reason::Destructive), 2);
+    // A destination already handed out stays sent.
+    let mut f = frontier(Options::default());
+    let parent = root(&mut f, "http://in.test/app/");
+    assert_eq!(page(&mut f, &parent, r#"<a href="/x">Home</a>"#), 1);
+    assert!(f.next().is_some());
+    assert_eq!(
+        page(&mut f, &parent, r#"<a href="/x">Delete account</a>"#),
+        0
+    );
+    // With avoidance off nothing is refused.
+    let mut f = frontier(Options {
+        avoid: Avoid::none(),
+        ..Options::default()
+    });
+    let parent = root(&mut f, "http://in.test/app/");
+    assert_eq!(
+        page(
+            &mut f,
+            &parent,
+            r#"<a href="/x">Home</a><a href="/x">Delete</a>"#
+        ),
+        1
+    );
 }
 
 #[test]
@@ -477,11 +664,14 @@ fn a_destructive_form_is_skipped_by_its_action_or_button() {
         <form action="/app/y" name=unsubscribeForm><input name=q></form>
         <form action="/app/z"><input name=q><input type=hidden name=op value=delete></form>
     "#;
-    assert_eq!(page(&mut f, &parent, body), 1);
-    assert_eq!(f.skipped(Reason::Destructive), 3);
-    // A hidden value is not read (it is a token, and not shown); only names,
-    // labels and the action are.
-    assert_eq!(f.next().unwrap().url.path(), "/app/z");
+    // A GET form's whole query is read, hidden values too: `op=delete` is
+    // as destructive in a form as in a link.
+    assert_eq!(page(&mut f, &parent, body), 0);
+    assert_eq!(f.skipped(Reason::Destructive), 4);
+    // A hidden token is still fine.
+    let ok =
+        r#"<form action="/app/w"><input name=q><input type=hidden name=csrf value=a1b2></form>"#;
+    assert_eq!(page(&mut f, &parent, ok), 1);
 }
 
 #[test]
@@ -614,6 +804,454 @@ fn depth_pages_queue_and_length_are_bounded() {
     let long = format!("http://in.test/{}", "a".repeat(300));
     assert_eq!(f.seed(&url(&long)), Verdict::Skipped(Reason::TooLong));
     assert!(examples(&f, Reason::TooLong)[0].url.len() <= 256);
+}
+
+/// A refusal the frontier cannot remember stops it admitting new
+/// destinations (`memory-full`): a forgotten refusal cannot let its
+/// destination through. The refused map is bounded by `max_seen`, the limit
+/// at which the frontier stops admitting anyway.
+#[test]
+fn a_full_refused_set_stops_the_frontier_admitting() {
+    let mut f = frontier(Options {
+        max_seen: 3,
+        ..Options::default()
+    });
+    let parent = root(&mut f, "http://in.test/app/");
+    // Three refused destinations fit, and stay refused from other pages.
+    page(
+        &mut f,
+        &parent,
+        r#"<a href="/a">Delete</a><a href="/b">Delete</a><a href="/c">Delete</a>"#,
+    );
+    assert_eq!(f.skipped(Reason::Destructive), 3);
+    assert_eq!(page(&mut f, &parent, r#"<a href="/c">Home</a>"#), 0);
+    assert_eq!(f.skipped(Reason::Destructive), 4);
+    assert_eq!(f.skipped(Reason::MemoryFull), 0);
+    // A fourth does not fit: it is refused here, and from then on nothing
+    // new is admitted, whatever its label.
+    page(&mut f, &parent, r#"<a href="/d">Delete</a>"#);
+    assert_eq!(f.skipped(Reason::Destructive), 5);
+    assert_eq!(
+        page(
+            &mut f,
+            &parent,
+            r#"<a href="/d">Home</a><a href="/e">Home</a>"#
+        ),
+        0
+    );
+    assert_eq!(f.skipped(Reason::MemoryFull), 2);
+}
+
+/// bn-2ixs: a cap limits what is kept, never what is judged. The links past
+/// the reader's cap are judged: a refusal takes back a destination queued
+/// earlier, and a refusal list that is itself cut stops the crawl.
+#[test]
+fn the_links_past_the_cap_are_judged_and_a_cut_judging_stops_the_crawl() {
+    let limits = Limits {
+        max_links: 3,
+        ..Limits::DEFAULT
+    };
+    let judged = |f: &Frontier<_>, parent: &Item, body: &str| {
+        let judge = html::Judge {
+            avoid: &f.options().avoid,
+            form: &|form| f.form_refusal(form),
+        };
+        html::extract_judged(body.as_bytes(), &parent.url, &limits, Some(&judge))
+    };
+    let options = || Options {
+        avoid: Avoid::with_defaults(&["frobnicate"]).unwrap(),
+        ..Options::default()
+    };
+    let mut f = frontier(options());
+    let parent = root(&mut f, "http://in.test/app/");
+    assert_eq!(page(&mut f, &parent, r#"<a href="/safe">Home</a>"#), 1);
+    let body = r#"<a href="/1">a</a><a href="/2">b</a><a href="/3">c</a>
+<a href="/4">d</a><a href="/safe">Delete account</a><a href="/6">Frobnicate</a>
+<map name="m"><area href="/7" alt="Delete account"></map><a href="/8">ok</a>"#;
+    let extract = judged(&f, &parent, body);
+    assert!(extract.links.truncated);
+    assert_eq!(
+        extract.links.refusals.len(),
+        3,
+        "{:?}",
+        extract.links.refusals
+    );
+    f.push_extract(&parent, &extract);
+    assert_eq!(f.summary().link_refusals, 3);
+    // /safe was queued first and is taken back; nothing refused is queued.
+    let urls: Vec<String> = drain(&mut f).iter().map(|i| i.url.to_string()).collect();
+    assert!(
+        !urls
+            .iter()
+            .any(|u| u.ends_with("/safe") || u.ends_with("/6") || u.ends_with("/7")),
+        "{urls:?}"
+    );
+    // A refusal list that does not fit: the page's evidence is incomplete.
+    let mut many = String::from(r#"<a href="/1">a</a><a href="/2">b</a><a href="/3">c</a>"#);
+    for i in 0..4200 {
+        let _ = write!(many, r#"<a href="/d{i}">Delete</a>"#);
+    }
+    let mut f = frontier(options());
+    let parent = root(&mut f, "http://in.test/app/");
+    assert_eq!(page(&mut f, &parent, r#"<a href="/safe">Home</a>"#), 1);
+    let extract = judged(&f, &parent, &many);
+    assert!(extract.links.refusals_cut);
+    f.push_extract(&parent, &extract);
+    assert!(f.link_evidence_incomplete());
+    assert_eq!(f.pending(), 0, "the queue was not withdrawn");
+    assert!(f.next().is_none());
+    assert!(f.summary().link_evidence_incomplete);
+}
+
+/// bn-2ixs: a destination refused is refused by its URL, for every method and
+/// body: a benign `POST` form sharing the action of a destructive one is not
+/// queued, before or after it, with other fields.
+#[test]
+fn a_refused_destination_is_refused_for_every_body_of_it() {
+    let mut f = frontier(Options {
+        forms: FormsMode::All,
+        ..Options::default()
+    });
+    let parent = root(&mut f, "http://in.test/app/");
+    // A benign form first: queued, then withdrawn when the second page's
+    // destructive one refuses the action.
+    let benign = |k: u8| {
+        format!(
+            r#"<form method="post" action="/sink"><input type="hidden" name="k" value="{k}"><button>Go</button></form>"#
+        )
+    };
+    assert_eq!(page(&mut f, &parent, &benign(1)), 1);
+    let both = format!(
+        r#"<form method="post" action="/sink"><input type="hidden" name="k" value="2"><button>Delete account</button></form>{}"#,
+        benign(3)
+    );
+    assert_eq!(page(&mut f, &parent, &both), 0);
+    // And a later one, with yet other fields (and a GET link to it).
+    assert_eq!(page(&mut f, &parent, &benign(4)), 0);
+    assert_eq!(page(&mut f, &parent, r#"<a href="/sink">Home</a>"#), 0);
+    let urls: Vec<String> = drain(&mut f).iter().map(|i| i.url.to_string()).collect();
+    assert!(!urls.iter().any(|u| u.ends_with("/sink")), "{urls:?}");
+}
+
+/// bn-2ixs: the forms past the cap are judged too: a `GET` form whose
+/// action is a neutral link's destination, with a `Delete` submit, takes
+/// the destination back.
+#[test]
+fn the_forms_past_the_cap_are_judged() {
+    let limits = Limits {
+        max_forms: 2,
+        ..Limits::DEFAULT
+    };
+    let mut f = frontier(Options::default());
+    let parent = root(&mut f, "http://in.test/app/");
+    assert_eq!(page(&mut f, &parent, r#"<a href="/safe">Home</a>"#), 1);
+    let body = r#"<form action="/a"><input type="submit" value="Go"></form>
+<form action="/b"><input type="submit" value="Go"></form>
+<form action="/c"><input type="submit" value="Go"></form>
+<form action="/safe"><button>Delete account</button></form>"#;
+    let judge = html::Judge {
+        avoid: &f.options().avoid,
+        form: &|form| f.form_refusal(form),
+    };
+    let extract = html::extract_judged(body.as_bytes(), &parent.url, &limits, Some(&judge));
+    assert!(extract.forms.truncated);
+    assert_eq!(extract.forms.forms.len(), 2);
+    assert_eq!(
+        extract.links.refusals.len(),
+        2,
+        "{:?}",
+        extract.links.refusals
+    );
+    f.push_extract(&parent, &extract);
+    let urls: Vec<String> = drain(&mut f).iter().map(|i| i.url.to_string()).collect();
+    assert!(!urls.iter().any(|u| u.ends_with("/safe")), "{urls:?}");
+}
+
+/// bn-2ixs: the tail of a body is judged in overlapping windows; an element
+/// that starts before the next window and is still open at the end of its
+/// own was read only in part, so the link evidence is incomplete (a bound is
+/// never a pass), while an ordinary form near the edge is judged normally.
+#[test]
+fn a_form_spanning_a_window_edge_makes_the_tail_incomplete() {
+    let f = frontier(Options::default());
+    let base = Url::parse("http://in.test/app/").unwrap();
+    let judge = html::Judge {
+        avoid: &f.options().avoid,
+        form: &|form| f.form_refusal(form),
+    };
+    let limits = Limits::DEFAULT;
+    // Comments up to `at` bytes, then `form`, then comments past the
+    // windows.
+    let tail = |at: usize, form: &str| {
+        let mut out = String::new();
+        while out.len() < at {
+            let _ = writeln!(out, "<!--{}-->", "x".repeat(4000.min(at - out.len())));
+        }
+        out.push_str(form);
+        out.push_str(&"<p>after</p>".repeat(8));
+        out.into_bytes()
+    };
+    let edge = html::TAIL_STEP - 100;
+    // An ordinary form (far shorter than the overlap) across the edge is
+    // judged: its `Delete` button refuses its action.
+    let small = r#"<form action="/safe"><button>Delete account</button></form>"#;
+    let mut bytes = tail(edge, small);
+    bytes.extend(vec![b' '; 2 * html::TAIL_STEP]);
+    let out = html::judge_tail(&bytes, 0, &base, &limits, &judge);
+    assert!(!out.cut, "an ordinary form is not incomplete");
+    assert!(
+        out.refusals.iter().any(|r| r.url.path() == "/safe"),
+        "{:?}",
+        out.refusals
+    );
+    // One form longer than the overlap, across the edge, is not judged in
+    // full: incomplete.
+    let long = format!(
+        r#"<form action="/safe"><button>Delete account</button>{}</form>"#,
+        "<input type=\"hidden\" name=\"k\" value=\"v\">".repeat(8000)
+    );
+    assert!(long.len() > html::TAIL_OVERLAP);
+    let mut bytes = tail(edge, &long);
+    bytes.extend(vec![b' '; 2 * html::TAIL_STEP]);
+    let out = html::judge_tail(&bytes, 0, &base, &limits, &judge);
+    assert!(out.cut, "a form longer than the overlap must be incomplete");
+    // An anchor open at a step edge with a comment longer than the overlap
+    // crossing it, its refusing text after the terminator: incomplete.
+    let mut bytes = tail(edge, "<a href=\"/safe\">Home<!--");
+    bytes.extend(vec![b'x'; 2 * html::TAIL_STEP]);
+    bytes.extend(b"-->Delete account</a>");
+    let out = html::judge_tail(&bytes, 0, &base, &limits, &judge);
+    assert!(out.cut, "an unterminated comment inside an anchor");
+    // The same comment with nothing open is no control: the edge is inside
+    // it, so the next window's start cannot be vouched for.
+    let mut bytes = tail(edge, "<p>x</p><!--");
+    bytes.extend(vec![b'x'; 2 * html::TAIL_STEP]);
+    bytes.extend(b"-->");
+    let out = html::judge_tail(&bytes, 0, &base, &limits, &judge);
+    assert!(out.cut, "an edge inside an unterminated comment");
+}
+
+/// bn-2ixs: every window starts where the previous read was in the Data
+/// state, so a `<plaintext>` (or `<xmp>`, or a quote) inside a long comment
+/// or script cannot hide a later link from a window that starts after it.
+#[test]
+fn the_windows_start_only_where_the_data_state_is_proved() {
+    let f = frontier(Options::default());
+    let base = Url::parse("http://in.test/app/").unwrap();
+    let judge = html::Judge {
+        avoid: &f.options().avoid,
+        form: &|form| f.form_refusal(form),
+    };
+    let limits = Limits::DEFAULT;
+    let link = "<a href=\"/safe\">Delete account</a>";
+    for (open, close) in [("<!--", "-->"), ("<script>", "</script>")] {
+        // A context with a `<plaintext>` in it that crosses the step edge
+        // and the end of the window: no start inside it is proved.
+        let mut bytes = format!("<p>x</p>\n{open}<plaintext>").into_bytes();
+        bytes.extend(vec![b'x'; 2 * html::TAIL_STEP]);
+        bytes.extend(format!("{close}\n{link}").as_bytes());
+        let out = html::judge_tail(&bytes, 0, &base, &limits, &judge);
+        assert!(out.cut, "{open}: no proved start inside the context");
+        // A context that ends before the step edge: the window after it
+        // starts in the Data state, and the link past it is judged.
+        let mut bytes = format!("<p>x</p>\n{open}<plaintext>").into_bytes();
+        bytes.extend(vec![b'x'; html::TAIL_STEP - 100]);
+        bytes.extend(format!("{close}\ntext\n").as_bytes());
+        bytes.extend(vec![b' '; html::TAIL_STEP]);
+        bytes.extend(format!("<p>y</p>\n{link}").as_bytes());
+        let out = html::judge_tail(&bytes, 0, &base, &limits, &judge);
+        assert!(!out.cut, "{open}: a start after the terminator is proved");
+        assert!(
+            out.refusals.iter().any(|r| r.url.path() == "/safe"),
+            "{open}: {:?}",
+            out.refusals
+        );
+    }
+}
+
+/// bn-2ixs: the control: a page over the parse cut with no context open at
+/// the cut or at any window's edge is judged in full.
+#[test]
+fn a_page_with_no_edge_inside_a_context_is_judged_in_full() {
+    let f = frontier(Options::default());
+    let base = Url::parse("http://in.test/app/").unwrap();
+    let judge = html::Judge {
+        avoid: &f.options().avoid,
+        form: &|form| f.form_refusal(form),
+    };
+    let limits = Limits::DEFAULT;
+    let comment = format!("<!--{}-->\n", "x".repeat(60_000));
+    let mut body = String::from("<!doctype html>\n<html><head><title>t</title></head>\n<body>\n");
+    while body.len() + comment.len() < (4 << 20) - 20_000 {
+        body.push_str(&comment);
+    }
+    body.push_str(&" ".repeat((4 << 20) + 10_000 - body.len()));
+    while body.len() + comment.len() < (6 << 20) {
+        body.push_str(&comment);
+    }
+    body.push_str("<a href=\"/safe\">Delete account</a>");
+    let out = html::judge_tail(body.as_bytes(), 4 << 20, &base, &limits, &judge);
+    assert!(!out.cut);
+    assert!(
+        out.refusals.iter().any(|r| r.url.path() == "/safe"),
+        "{:?}",
+        out.refusals
+    );
+}
+
+/// bn-2ixs: the tail starts where the parser stopped, not at the kind's cap:
+/// a cap of the parser's own (here nodes) leaves bytes unread long before it.
+#[test]
+fn the_tail_starts_where_the_parser_stopped() {
+    let f = frontier(Options::default());
+    let base = Url::parse("http://in.test/app/").unwrap();
+    let judge = html::Judge {
+        avoid: &f.options().avoid,
+        form: &|form| f.form_refusal(form),
+    };
+    let limits = Limits {
+        max_nodes: 2_000,
+        ..Limits::DEFAULT
+    };
+    // Plain text, then the nodes that stop the parser, a long stretch of
+    // text and the refusing link: nothing but the tail reads it.
+    let mut body = "<p>x</p>".repeat(10_000);
+    body.push_str(&"<p>y</p>\n".repeat(10_000));
+    let link_at = body.len();
+    body.push_str("<a href=\"/safe\">Delete account</a>");
+    let extract = html::extract_judged(body.as_bytes(), &base, &limits, Some(&judge));
+    let cut = extract.cut.expect("the node cap stopped the parser");
+    assert!(cut.at_byte < link_at / 2, "{}", cut.at_byte);
+    assert_eq!(extract.links.refusals.len(), 0);
+    let start = html::tail_start(&extract, 4 << 20);
+    assert!(
+        start <= cut.at_byte && start + 2048 > cut.at_byte,
+        "{start}"
+    );
+    // Judged from the stopping point, with the default caps for the windows.
+    let out = html::judge_tail(body.as_bytes(), start, &base, &Limits::DEFAULT, &judge);
+    assert!(!out.cut);
+    assert!(
+        out.refusals.iter().any(|r| r.url.path() == "/safe"),
+        "{:?}",
+        out.refusals
+    );
+    // Without a cut it starts where the head ended.
+    let whole = html::extract_judged(b"<p>x</p>", &base, &limits, Some(&judge));
+    assert_eq!(html::tail_start(&whole, 8), 8);
+}
+
+/// bn-2ixs: a label longer than the windows' overlap that spans a window
+/// edge, with its control (and the control's form) after it, is never read
+/// whole: incomplete, whatever the next window starts in. A label or form
+/// owner whose other end is in another read is incomplete too.
+#[test]
+fn a_label_spanning_a_window_edge_or_missing_its_control_is_incomplete() {
+    let f = frontier(Options::default());
+    let base = Url::parse("http://in.test/app/").unwrap();
+    let judge = html::Judge {
+        avoid: &f.options().avoid,
+        form: &|form| f.form_refusal(form),
+    };
+    let limits = Limits::DEFAULT;
+    let control = "<input id=\"x\" form=\"f\"><form id=\"f\" action=\"/safe\"></form>";
+    let mut body = b"<p>x</p>\n".to_vec();
+    body.extend(vec![b' '; html::TAIL_STEP - 1000]);
+    body.extend(b"<label for=\"x\">Delete account ");
+    body.extend(vec![b'y'; html::TAIL_OVERLAP + 100_000]);
+    body.extend(format!("</label>\n{control}<p>z</p>").as_bytes());
+    body.extend(vec![b' '; html::TAIL_STEP]);
+    let out = html::judge_tail(&body, 0, &base, &limits, &judge);
+    assert!(out.cut, "the label crosses the edge");
+    // A short label with its control in the same read is judged normally.
+    let short = format!("<p>a</p>\n<label for=\"x\">Delete account</label>\n{control}");
+    let doc = html::Document::parse(short.as_bytes(), &base, &limits);
+    assert!(!doc.refs_dangle());
+    // The other ends missing: a label with no control, a control whose form
+    // is elsewhere.
+    for part in [
+        "<label for=\"x\">Delete account</label>",
+        "<input id=\"x\" form=\"f\">",
+        "<button form=\"f\">Delete</button>",
+    ] {
+        let doc = html::Document::parse(part.as_bytes(), &base, &limits);
+        assert!(doc.refs_dangle(), "{part}");
+    }
+}
+
+/// bn-2ixs: a tail window never finds a base of its own: one with a `<base>`
+/// in it is incomplete, one without resolves against the frozen base given.
+#[test]
+fn a_base_in_a_tail_window_is_incomplete() {
+    let f = frontier(Options::default());
+    let base = Url::parse("http://in.test/live/").unwrap();
+    let judge = html::Judge {
+        avoid: &f.options().avoid,
+        form: &|form| f.form_refusal(form),
+    };
+    let limits = Limits::DEFAULT;
+    let with = html::judge_tail(
+        b"<p>x</p>\n<base href=\"/decoy/\">\n<a href=\"sink\">Delete account</a>",
+        0,
+        &base,
+        &limits,
+        &judge,
+    );
+    assert!(with.cut);
+    let without = html::judge_tail(
+        b"<p>x</p>\n<a href=\"sink\">Delete account</a>",
+        0,
+        &base,
+        &limits,
+        &judge,
+    );
+    assert!(!without.cut);
+    assert!(
+        without
+            .refusals
+            .iter()
+            .any(|r| r.url.path() == "/live/sink"),
+        "{:?}",
+        without.refusals
+    );
+}
+
+/// bn-2ixs: the parse cut inside any unterminated context, or with an
+/// element open, makes the page incomplete; at a clean cut the tail is
+/// judged from there.
+#[test]
+fn an_element_straddling_the_parse_cut_is_incomplete() {
+    let f = frontier(Options::default());
+    let base = Url::parse("http://in.test/app/").unwrap();
+    let judge = html::Judge {
+        avoid: &f.options().avoid,
+        form: &|form| f.form_refusal(form),
+    };
+    let limits = Limits::DEFAULT;
+    let cut_at = |head: &str| {
+        let mut body = head.as_bytes().to_vec();
+        body.extend(b"<p>tail</p><a href=\"/safe\">Delete account</a>");
+        html::judge_tail(&body, head.len(), &base, &limits, &judge)
+    };
+    for head in [
+        "<p>x</p><form action=\"/safe\"><input name=k>",
+        "<a href=\"/safe\">Del",
+        "<p>x</p><!-- padding",
+        "<p>x</p><script>var x = 1;",
+        "<p>x</p><plaintext>padding",
+        "<p>x</p><div title=\"padding",
+        "<p>x</p><a hr",
+        "<p>x</p><",
+    ] {
+        assert!(cut_at(head).cut, "{head}");
+    }
+    let clean = cut_at("<form action=\"/a\"><button>Go</button></form><p>x");
+    assert!(!clean.cut);
+    assert!(
+        clean.refusals.iter().any(|r| r.url.path() == "/safe"),
+        "{:?}",
+        clean.refusals
+    );
 }
 
 #[test]
@@ -778,10 +1416,90 @@ fn the_avoid_matcher_reads_words_not_substrings() {
 fn the_avoid_matcher_is_bounded_on_huge_text() {
     let a = Avoid::default();
     let text = "a ".repeat(1_000_000) + "logout";
-    // Past the text cap: not read.
-    assert_eq!(a.match_text(&text), None);
+    // Past the text cap: not read, and not called clean.
+    assert_eq!(a.match_text(&text), Some("url-too-long"));
     let long_word = "z".repeat(1_000_000);
-    assert_eq!(a.match_text(&long_word), None);
+    assert_eq!(a.match_text(&long_word), Some("url-too-long"));
+}
+
+/// bn-2ixs: a URL or text the matchers would read only part of is not clean:
+/// the word split stops at 2,048 words and the texts at 16 KiB, and the
+/// answer says so (`url-too-complex`, `url-too-long`) for every caller.
+#[test]
+fn a_url_the_matchers_would_cut_is_not_clean() {
+    let a = Avoid::default();
+    let u = |s: &str| Url::parse(s).expect("url");
+    // `delete` after word 2,048 and before byte 16,384: the matcher cannot
+    // read it, and says so.
+    let many = "a-".repeat(2048) + "delete";
+    assert!(many.len() < MAX_TEXT_BYTES);
+    assert_eq!(
+        a.match_url(&u(&format!("http://a.test/safe?q={many}"))),
+        Some("url-too-complex")
+    );
+    assert_eq!(a.match_text(&many), Some("url-too-complex"));
+    // The same in a path segment and in a query name.
+    assert_eq!(
+        a.match_url(&u(&format!("http://a.test/{many}"))),
+        Some("url-too-complex")
+    );
+    assert_eq!(
+        a.match_url(&u(&format!("http://a.test/p?{many}=1"))),
+        Some("url-too-complex")
+    );
+    // The state-only matcher (a request that is not a navigation) too.
+    assert_eq!(
+        a.match_state_url(&u(&format!("http://a.test/p?q={many}"))),
+        Some("url-too-complex")
+    );
+    // Exactly 2,048 words are read in full; so is a clean short URL.
+    let exact = vec!["a"; 2048].join("-");
+    assert_eq!(a.match_url(&u(&format!("http://a.test/p?q={exact}"))), None);
+    assert_eq!(
+        a.match_url(&u("http://a.test/p?q=1&r=delete")),
+        Some("delete")
+    );
+    // The reviewer's case: `a1` 1,024 times is 2,048 words, `delete` the next.
+    let a1 = "a1".repeat(1024) + "delete";
+    assert_eq!(
+        a.match_url(&u(&format!("http://a.test/p?q={a1}"))),
+        Some("url-too-complex")
+    );
+    // Bytes past the text cap.
+    let long = "b".repeat(MAX_TEXT_BYTES + 1);
+    assert_eq!(
+        a.match_url(&u(&format!("http://a.test/p?q={long}"))),
+        Some("url-too-long")
+    );
+    // With avoidance off nothing is cut or checked.
+    assert_eq!(
+        Avoid::none().match_url(&u(&format!("http://a.test/p?q={many}"))),
+        None
+    );
+}
+
+/// bn-2ixs: one function judges a form's pairs, for a `GET` and a `POST`.
+#[test]
+fn form_pairs_are_judged_by_the_url_matcher() {
+    let a = Avoid::default();
+    for pairs in [
+        vec![("action", "disable")],
+        vec![("mode", "off")],
+        vec![("q", "delete")],
+        vec![("note", "x"), ("go", "Delete account")],
+    ] {
+        assert!(
+            a.form_pairs_hit(pairs.iter().copied()).is_some(),
+            "{pairs:?}"
+        );
+    }
+    assert_eq!(a.form_pairs_hit([("q", "teapot"), ("b", "2")]), None);
+    let many = "a-".repeat(2048) + "delete";
+    assert_eq!(
+        a.form_pairs_hit([("q", many.as_str())]),
+        Some("url-too-complex")
+    );
+    assert_eq!(Avoid::none().form_pairs_hit([("q", "delete")]), None);
 }
 
 #[test]
@@ -1104,4 +1822,220 @@ proptest! {
         f.push_discovery(&parent, &d);
         while f.next().is_some() {}
     }
+}
+
+/// Steps counted by the frontier since the last reset.
+fn steps() -> usize {
+    frontier::WORK.with(std::cell::Cell::get)
+}
+
+fn reset_steps() {
+    frontier::WORK.with(|w| w.set(0));
+}
+
+/// A letters-only name for `i` (a numbered path is cut as a template).
+fn word(mut i: usize) -> String {
+    let mut out = String::new();
+    loop {
+        out.push(char::from(b'a' + u8::try_from(i % 26).unwrap_or(0)));
+        i /= 26;
+        if i == 0 {
+            return out;
+        }
+    }
+}
+
+/// bn-2ixs: refusals past the refused map's cap are constant work each: the
+/// queue is withdrawn once, then nothing is admitted and nothing scanned.
+#[test]
+fn refusals_past_the_refused_maps_cap_do_constant_work_and_end_the_queue() {
+    let mut f = frontier(Options {
+        max_seen: 2000,
+        max_queue: 2000,
+        siblings: 5000,
+        root_siblings: 5000,
+        ..Options::default()
+    });
+    let parent = root(&mut f, "http://in.test/app/");
+    // 1,500 queued destinations, 150 to a page (the reader keeps 200).
+    let mut queued = 0;
+    for chunk in 0..10 {
+        let mut links = String::new();
+        for i in 0..150 {
+            let _ = write!(links, r#"<a href="/n{}">ok</a>"#, word(chunk * 150 + i));
+        }
+        queued += page(&mut f, &parent, &links);
+    }
+    assert_eq!(queued, 1500);
+    reset_steps();
+    for i in 0..5000 {
+        f.refuse(&url(&format!("http://in.test/r{}", word(i))), "delete");
+    }
+    let work = steps();
+    // The map holds 2,000: a constant per refusal, and the queue goes once.
+    assert!(work <= 6 * 5000 + 2 * 1500, "{work} steps");
+    assert!(f.link_evidence_incomplete());
+    assert_eq!(f.pending(), 0);
+    assert!(f.next().is_none(), "a request was left to send");
+    assert_eq!(page(&mut f, &parent, r#"<a href="/z">ok</a>"#), 0);
+    assert!(f.next().is_none());
+}
+
+/// bn-2ixs: the refusals of the past-cap links never scan the queue.
+#[test]
+fn a_pages_past_cap_refusals_never_scan_the_queue() {
+    let limits = Limits {
+        max_links: 3,
+        ..Limits::DEFAULT
+    };
+    let mut f = frontier(Options {
+        max_seen: 2000,
+        max_queue: 2000,
+        siblings: 5000,
+        root_siblings: 5000,
+        ..Options::default()
+    });
+    let parent = root(&mut f, "http://in.test/app/");
+    // 1,500 queued destinations, 150 to a page (the reader keeps 200).
+    let mut queued = 0;
+    for chunk in 0..10 {
+        let mut links = String::new();
+        for i in 0..150 {
+            let _ = write!(links, r#"<a href="/n{}">ok</a>"#, word(chunk * 150 + i));
+        }
+        queued += page(&mut f, &parent, &links);
+    }
+    assert_eq!(queued, 1500);
+    let mut refused = String::from(r#"<a href="/1">a</a><a href="/2">b</a><a href="/3">c</a>"#);
+    for i in 0..500 {
+        let _ = write!(refused, r#"<a href="/d{}">Delete</a>"#, word(i));
+    }
+    let judge = html::Judge {
+        avoid: &f.options().avoid,
+        form: &|form| f.form_refusal(form),
+    };
+    let extract = html::extract_judged(refused.as_bytes(), &parent.url, &limits, Some(&judge));
+    assert_eq!(extract.links.refusals.len(), 500);
+    reset_steps();
+    f.push_extract(&parent, &extract);
+    let work = steps();
+    assert!(work <= 8 * 500 + 100, "{work} steps");
+    assert_eq!(f.summary().link_refusals, 500);
+}
+
+/// bn-2ixs: destructive links below `max_links` (retained, not past the cap)
+/// never scan the queue either: steps are O(queue + links).
+#[test]
+fn retained_destructive_links_never_scan_the_queue() {
+    let limits = Limits {
+        max_links: 10_000,
+        ..Limits::DEFAULT
+    };
+    let mut f = frontier(Options {
+        max_seen: 20_000,
+        max_queue: 20_000,
+        siblings: 50_000,
+        root_siblings: 50_000,
+        max_pages: 50_000,
+        ..Options::default()
+    });
+    let parent = root(&mut f, "http://in.test/app/");
+    let mut queued = 0;
+    for chunk in 0..34 {
+        let mut links = String::new();
+        for i in 0..150 {
+            let _ = write!(links, r#"<a href="/n{}">ok</a>"#, word(chunk * 150 + i));
+        }
+        queued += page(&mut f, &parent, &links);
+    }
+    assert!(queued >= 5000, "{queued} queued");
+    let mut refused = String::new();
+    for i in 0..5000 {
+        let _ = write!(refused, r#"<a href="/d{}">Delete</a>"#, word(i));
+    }
+    let judge = html::Judge {
+        avoid: &f.options().avoid,
+        form: &|form| f.form_refusal(form),
+    };
+    let extract = html::extract_judged(refused.as_bytes(), &parent.url, &limits, Some(&judge));
+    assert_eq!(extract.links.links.len(), 5000, "the links are retained");
+    reset_steps();
+    assert_eq!(f.push_extract(&parent, &extract), 0);
+    let work = steps();
+    assert!(work <= 8 * (queued + 5000), "{work} steps");
+    assert_eq!(f.pending(), queued);
+}
+
+/// bn-2ixs: the browser's refusals come one at a time and never scan the
+/// queue; the queued items of a refused destination are not handed out.
+#[test]
+fn single_refusals_never_scan_the_queue() {
+    let mut f = frontier(Options {
+        max_seen: 20_000,
+        max_queue: 20_000,
+        siblings: 50_000,
+        root_siblings: 50_000,
+        max_pages: 50_000,
+        ..Options::default()
+    });
+    let parent = root(&mut f, "http://in.test/app/");
+    let mut queued = 0;
+    for chunk in 0..34 {
+        let mut links = String::new();
+        for i in 0..150 {
+            let _ = write!(links, r#"<a href="/n{}">ok</a>"#, word(chunk * 150 + i));
+        }
+        queued += page(&mut f, &parent, &links);
+    }
+    reset_steps();
+    for i in 0..5000 {
+        f.refuse(&url(&format!("http://in.test/d{}", word(i))), "delete");
+    }
+    assert!(steps() <= 8 * 5000, "{} steps", steps());
+    assert_eq!(f.pending(), queued);
+    // A queued destination refused later is counted out and never sent.
+    f.refuse(&url("http://in.test/na"), "delete");
+    assert_eq!(f.pending(), queued - 1);
+    let mut sent = 0;
+    while let Some(item) = f.next() {
+        assert_ne!(item.url.path(), "/na");
+        sent += 1;
+    }
+    assert_eq!(sent, queued - 1);
+    assert!(f.is_empty());
+}
+
+/// bn-2ixs: the caps bound what is stored, not what is visible: queued
+/// long URLs alternating with their refusals never grow the stored items
+/// past `max_queue` or the retained strings past `max_kept_bytes`.
+#[test]
+fn refusals_never_let_the_stored_queue_outgrow_the_caps() {
+    let options = Options {
+        max_queue: 400,
+        max_kept_bytes: 6 << 20,
+        max_seen: 20_000,
+        siblings: 50_000,
+        root_siblings: 50_000,
+        max_pages: 50_000,
+        ..Options::default()
+    };
+    let max_bytes = usize::try_from(options.max_kept_bytes).unwrap_or(usize::MAX);
+    let max_queue = usize::try_from(options.max_queue).unwrap_or(usize::MAX);
+    let mut f = frontier(options);
+    let parent = root(&mut f, "http://in.test/app/");
+    reset_steps();
+    for i in 0..3000 {
+        let path = format!("/{}{}", word(i), "x".repeat(8000));
+        let u = url(&format!("http://in.test{path}"));
+        let _ = f.push(&u, 1, Why::new(Source::Seed));
+        f.refuse(&u, "delete");
+        assert!(f.stored_items() <= max_queue, "{} items", f.stored_items());
+        let (sum, kept) = f.stored_bytes();
+        assert!(sum <= kept, "{sum} bytes stored, {kept} counted");
+        assert!(sum <= max_bytes, "{sum} bytes stored");
+    }
+    assert!(steps() <= 16 * 3000, "{} steps", steps());
+    assert_eq!(f.pending(), 0);
+    assert!(f.next().is_none());
+    let _ = parent;
 }

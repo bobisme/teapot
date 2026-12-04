@@ -36,7 +36,7 @@
 //! | `robots-disallowed` | a `Disallow:` candidate while [`RobotsMode::List`] (the default; `--robots follow` fetches them) |
 //! | `sitemap-depth` | a sitemap index nested deeper than [`crate::discover::MAX_SITEMAP_INDEX_DEPTH`] |
 //! | `asset` | a stylesheet, icon, image, font or media file: nothing to crawl |
-//! | `destructive` | the avoid list ([`Avoid`]) matches the URL's path or query, the link text or label, or the form's action, name or submit value |
+//! | `destructive` | the avoid list ([`Avoid`]) matches the URL's path or query, the link text or label, or the form's action, name or submit value; or a state rule does (`?action=disable`, `?phpids=on`, `?debug=on`, a `GET` form with a password field: rule `password-form`) |
 //! | `post-form` | a `POST` form while [`FormsMode::Get`] (the default; `--forms all` queues it, marked state-changing) |
 //! | `depth` | deeper than [`Options::max_depth`] |
 //! | `duplicate` | this exact request was queued before |
@@ -85,7 +85,7 @@ use url::Url;
 
 pub use avoid::{
     Avoid, AvoidError, DEFAULT_AVOID, MAX_AVOID_WORD_BYTES, MAX_AVOID_WORDS, MAX_TEXT_BYTES,
-    MAX_WORDS,
+    MAX_WORDS, SETTING_NAMES, STATE_VERBS,
 };
 pub use frontier::{Frontier, InScope};
 
@@ -785,6 +785,12 @@ pub struct Summary {
     pub neutralized_tags: u64,
     /// Pages with more links than the HTML reader returns.
     pub links_truncated: u64,
+    /// Destinations refused among the links past a page's retention cap
+    /// (judged, not kept).
+    pub link_refusals: u64,
+    /// A page's links were not all judged: the crawl stopped
+    /// (`link-evidence-incomplete`).
+    pub link_evidence_incomplete: bool,
     /// Pages with more forms than the HTML reader returns.
     pub forms_truncated: u64,
     /// Discovery results cut at a cap ([`crate::discover::Discovery::truncated`]).

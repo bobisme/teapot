@@ -294,6 +294,9 @@ pub fn deferring_gate(gate: &Arc<Gate>) -> Arc<dyn RequestGate> {
 
 // ---- refusals -------------------------------------------------------------------
 
+/// The code of a request the crawl's state boundary refused (bn-2ixs).
+pub const STATE_CHANGE_AVOIDED: &str = "state-change-avoided";
+
 /// A request (or `CONNECT`) a job's listener refused (module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRefusal {
@@ -728,6 +731,42 @@ impl JobTraffic {
         Some(JobRefusal::own(&name, entry))
     }
 
+    /// The crawl's wire boundary (bn-2ixs, `jobs::boundary`): a request that
+    /// trips the avoid rules, or a non-safe one the crawler did not
+    /// approve, is refused here, whoever made it and after every DOM event.
+    /// `body` is the request body as the dial decision sees it: `None` when
+    /// it was streamed on and cannot be read.
+    fn state_change(&self, query: &GateQuery<'_>, body: Option<&[u8]>) -> Option<JobRefusal> {
+        let boundary = self.job.state_boundary()?;
+        let line = query.request.line.as_ref()?;
+        let what = what_of(query);
+        let url = teapot_core::discover::Url::parse(&what).ok()?;
+        let headers = &query.request.headers;
+        let declared = headers.get(b"transfer-encoding").is_some()
+            || headers
+                .get(b"content-length")
+                .is_some_and(|v| v.trim_ascii() != b"0");
+        let body = match body {
+            Some(bytes) if bytes.is_empty() && !declared => super::boundary::WireBody::Absent,
+            Some(bytes) => super::boundary::WireBody::Held(bytes),
+            None if !declared => super::boundary::WireBody::Absent,
+            None => super::boundary::WireBody::Streamed,
+        };
+        let request = super::boundary::WireRequest {
+            method: line.method.0.as_slice(),
+            dest: headers.get(b"sec-fetch-dest"),
+            mode: headers.get(b"sec-fetch-mode"),
+            content_type: headers.get(b"content-type"),
+            body,
+        };
+        let rule = boundary.judge(&url, &request)?;
+        Some(self.refuse(
+            STATE_CHANGE_AVOIDED,
+            format!("refused ({STATE_CHANGE_AVOIDED}): the request trips the avoid rule {rule}; nothing was sent"),
+            &what,
+        ))
+    }
+
     /// Step 2: the job's end, if it ended.
     fn ended(&self) -> Option<JobRefusal> {
         self.job
@@ -791,7 +830,8 @@ impl JobTraffic {
         R: Resolve + 'static,
         D: Dial,
     {
-        self.decide_request_for_wire(cx, ctx, query, None).await
+        self.decide_request_for_wire(cx, ctx, query, None, None)
+            .await
     }
 
     pub(crate) async fn decide_request_for_wire<R, D>(
@@ -800,6 +840,7 @@ impl JobTraffic {
         ctx: &ConnContext<R, D>,
         query: &GateQuery<'_>,
         h2_authority: Option<&[u8]>,
+        body: Option<&[u8]>,
     ) -> Result<JobGo, JobRefusal>
     where
         R: Resolve + 'static,
@@ -810,6 +851,9 @@ impl JobTraffic {
             return Err(refusal);
         }
         if let Some(refusal) = self.ended() {
+            return Err(refusal);
+        }
+        if let Some(refusal) = self.state_change(query, body) {
             return Err(refusal);
         }
         if let Some(solve) = &self.solve
@@ -1322,6 +1366,31 @@ impl Drop for Listed {
     }
 }
 
+/// Asks for the request body of a non-safe request, so the wire boundary can
+/// read the form it judges (`jobs::boundary`); it edits nothing.
+struct BoundaryBody {
+    job: JobRef,
+}
+
+impl crate::pipeline::stage::Stage for BoundaryBody {
+    fn name(&self) -> &'static str {
+        "state-boundary"
+    }
+
+    fn wants_request_body_for(
+        &self,
+        request: &teapot_core::flow::Request,
+        _destination: &teapot_core::flow::Destination,
+    ) -> bool {
+        self.job.state_boundary().is_some_and(|boundary| {
+            request
+                .line
+                .as_ref()
+                .is_some_and(|line| boundary.wants_body(line.method.0.as_slice()))
+        })
+    }
+}
+
 /// A job's listener (module docs). Dropping it changes nothing: the
 /// listener lives as long as the job's region.
 #[derive(Debug)]
@@ -1451,8 +1520,14 @@ impl JobListener {
             },
             |capture| JobTraffic::clearance_solve(job, capture),
         ));
+        let mut streaming = main.streaming.clone();
+        streaming.stages = streaming.stages.with(
+            crate::pipeline::stage::StageSlot::Rules,
+            Arc::new(BoundaryBody { job: job.clone() }),
+        );
         let ctx = Arc::new(ConnContext {
             job: Some(Arc::clone(&traffic)),
+            streaming,
             ..main.sibling(None)
         });
         let config = ServeConfig {

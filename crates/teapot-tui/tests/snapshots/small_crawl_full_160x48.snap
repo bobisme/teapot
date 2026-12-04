@@ -14,6 +14,8 @@
                               │     "bodies_cut": 0,                                                                             │
                               │     "discovery_truncated": 0,                                                                    │
                               │     "forms_truncated": 0,                                                                        │
+                              │     "link_evidence_incomplete": false,                                                           │
+                              │     "link_refusals": 0,                                                                          │
                               │     "links_truncated": 0,                                                                        │
                               │     "pages_cut": 0,                                                                              │
                               │     "routes_dropped": 0,                                                                         │
@@ -40,8 +42,6 @@
                               │   },                                                                                             │
                               │   "settings": {                                                                                  │
                               │     "depth": 5,                                                                                  │
-                              │     "forms": "get",                                                                              │
-                              │     "max_pages": 500,                                                                            │
                               │ Enter :crawl status  Esc close  Up/Down scroll                                                   │
                               └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 

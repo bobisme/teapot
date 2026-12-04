@@ -592,6 +592,7 @@ fn crawl_report(job: u64) -> CrawlReport {
             rate: None,
             forms: "get".to_owned(),
             robots: "list".to_owned(),
+            include_destructive: false,
         },
         pages: 87,
         failed: 2,

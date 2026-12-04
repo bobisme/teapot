@@ -899,6 +899,106 @@ fn a_dry_run_under_a_pass_ceiling_shows_what_the_pass_lets_it_spend() {
     assert_eq!(w.flows(), 0, "a dry run sends nothing");
 }
 
+/// bn-2ixs: the crawl skips links that look state-changing (logout, delete,
+/// a setting's `?phpids=on`, `?action=disable`, a GET form with a password
+/// field), lists them with the rule, and reads the page's `<base href>`;
+/// `--include-destructive` requests them anyway (the testbed's counter).
+#[test]
+fn the_crawl_skips_state_changing_links_and_honours_base_href_unless_told_to_include_them() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let w = World::new(testbed.http_addr(), hostile_origin());
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let traps = w.url("/app/traps");
+    let hits = || state::counter("trap_state_changes");
+    let before = hits();
+
+    let safe = w.crawl(
+        "start",
+        &[&traps, "--mode", "http", "--session", "none", "--wait"],
+        0,
+    );
+    assert_eq!(safe["crawl"]["state"], "completed", "{safe:#}");
+    assert_eq!(hits(), before, "a state-changing route was requested");
+    assert_eq!(safe["crawl"]["avoided_count"], 13, "{safe:#}");
+    let avoided: Vec<(String, String)> = safe["crawl"]["avoided"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|a| {
+            (
+                a["url"].as_str().unwrap_or_default().to_owned(),
+                a["rule"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    for (suffix, rule) in [
+        ("/app/traps/logout", "logout"),
+        ("/app/traps/delete?id=1", "delete"),
+        ("/app/traps/security?phpids=on", "setting"),
+        ("/app/traps/settings?action=disable", "disable"),
+        ("/app/traps/level?security=high", "setting"),
+        ("/app/traps/debug?mode=off", "flag-value"),
+        ("/app/traps/pwchange", "password-form"),
+    ] {
+        assert!(
+            avoided.iter().any(|(u, r)| u.contains(suffix) && r == rule),
+            "{suffix} {rule}: {avoided:?}"
+        );
+    }
+    let paths = crawled_paths(&w);
+    assert!(
+        paths.iter().any(|p| p == "/app/traps/base/target"),
+        "{paths:?}"
+    );
+    for wrong in ["/app/traps/target", "/app/traps/ignored/target"] {
+        assert!(!paths.iter().any(|p| p == wrong), "{wrong}: {paths:?}");
+    }
+
+    let all = w.crawl(
+        "start",
+        &[
+            &traps,
+            "--mode",
+            "http",
+            "--session",
+            "none",
+            "--include-destructive",
+            "--yes",
+            "--wait",
+        ],
+        0,
+    );
+    assert_eq!(all["crawl"]["avoided_count"], 0, "{all:#}");
+    // The override is on the live result, the stored status and the dry run.
+    assert_eq!(safe["crawl"]["settings"]["include_destructive"], false);
+    assert_eq!(
+        all["crawl"]["settings"]["include_destructive"], true,
+        "{all:#}"
+    );
+    let job = job_of(&all).to_string();
+    let status = w.crawl("status", &[&job], 0);
+    assert_eq!(
+        status["crawl"]["settings"]["include_destructive"], true,
+        "{status:#}"
+    );
+    let dry = w.crawl(
+        "start",
+        &[
+            &traps,
+            "--mode",
+            "http",
+            "--include-destructive",
+            "--dry-run",
+        ],
+        0,
+    );
+    assert_eq!(
+        dry["crawl"]["settings"]["include_destructive"], true,
+        "{dry:#}"
+    );
+    assert_eq!(hits() - before, 13, "{all:#}");
+}
+
 #[test]
 fn waiting_crawl_ends_when_caller_disconnects() {
     let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
@@ -1153,6 +1253,105 @@ fn a_session_whose_answers_turn_into_a_login_redirect_is_reported_and_marked_log
     assert_eq!(carol["state"], "active", "{list:#}");
 }
 
+/// bn-2ixs: the HTTP frontier fails closed on a link whose query the matcher
+/// would cut (`a1` 1,024 times, then `delete`, under the 4 KiB URL cap), and
+/// judges the pairs of a `POST` form like a URL's query: hidden
+/// `action=disable`, `mode=off` and `q=delete` are refused under `--forms
+/// all` and sent under `--include-destructive`.
+#[test]
+fn the_http_crawl_refuses_a_cut_url_and_state_pairs_in_a_post_form_unless_told_to_include_them() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let w = World::new(testbed.http_addr(), hostile_origin());
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let hits = || state::counter("trap_state_changes");
+    let before = hits();
+    let rules = |v: &Value| -> Vec<(String, String)> {
+        v["crawl"]["avoided"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|a| {
+                (
+                    a["url"].as_str().unwrap_or_default().to_owned(),
+                    a["rule"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    };
+
+    let a1 = w.url("/app/traps/a1");
+    let cut = w.crawl(
+        "start",
+        &[&a1, "--mode", "http", "--session", "none", "--wait"],
+        0,
+    );
+    assert_eq!(cut["crawl"]["state"], "completed", "{cut:#}");
+    assert_eq!(hits(), before, "the cut URL reached the peer: {cut:#}");
+    assert!(
+        rules(&cut)
+            .iter()
+            .any(|(u, r)| u.contains("/app/traps/a1hit") && r == "url-too-complex"),
+        "{:?}",
+        rules(&cut)
+    );
+    assert!(
+        !crawled_paths(&w).iter().any(|p| p == "/app/traps/a1hit"),
+        "the peer saw the link"
+    );
+
+    let pairs = w.url("/app/traps/postpairs");
+    let safe = w.crawl(
+        "start",
+        &[
+            &pairs,
+            "--mode",
+            "http",
+            "--session",
+            "none",
+            "--forms",
+            "all",
+            "--yes",
+            "--wait",
+        ],
+        0,
+    );
+    assert_eq!(safe["crawl"]["state"], "completed", "{safe:#}");
+    assert_eq!(hits(), before, "a state pair was sent: {safe:#}");
+    assert_eq!(safe["crawl"]["avoided_count"], 3, "{safe:#}");
+    let mut seen: Vec<String> = rules(&safe).into_iter().map(|(_, r)| r).collect();
+    seen.sort();
+    assert_eq!(seen, ["delete", "disable", "flag-value"], "{safe:#}");
+
+    let all = w.crawl(
+        "start",
+        &[
+            &pairs,
+            "--mode",
+            "http",
+            "--session",
+            "none",
+            "--forms",
+            "all",
+            "--include-destructive",
+            "--yes",
+            "--wait",
+        ],
+        0,
+    );
+    assert_eq!(all["crawl"]["avoided_count"], 0, "{all:#}");
+    // The three forms were sent (the answer links back to the other traps,
+    // which an include-destructive crawl follows too).
+    let (exit, flows) = w.json(&["flows", "list", "--limit", "1000"]);
+    assert_eq!(exit, 0, "{flows:#}");
+    let sent = flows["flows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["path"] == "/app/traps/sink" && f["method"] == "POST")
+        .count();
+    assert_eq!(sent, 3, "{flows:#}");
+}
+
 /// bn-1tfk: `crawl start --from` reads the newest `MAX_FROM_SEEDS * 4`
 /// matching flows. teapot's own scan flows match the same filter; when they
 /// were dropped after that read, a history a large scan had filled gave no
@@ -1199,5 +1398,372 @@ fn a_crawl_from_a_filter_still_finds_its_seed_after_a_large_scan() {
         dry["crawl"]["seeds"],
         serde_json::json!([format!("http://127.0.0.1:{port}/app/account")]),
         "{dry:#}"
+    );
+}
+
+/// bn-2ixs: a link whose destructive word is past the 256 byte display cut
+/// (in its text, its `title` or an image's `alt`) and whose address is
+/// neutral is refused by the matcher, which reads all of the text; with
+/// `--include-destructive` it is followed.
+#[test]
+fn the_http_crawl_reads_all_of_a_links_text_before_it_follows_it() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let w = World::new(testbed.http_addr(), hostile_origin());
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let hits = || state::counter("trap_state_changes");
+    let before = hits();
+    let page = w.url("/app/traps/lbl");
+    let safe = w.crawl(
+        "start",
+        &[&page, "--mode", "http", "--session", "none", "--wait"],
+        0,
+    );
+    assert_eq!(safe["crawl"]["state"], "completed", "{safe:#}");
+    assert_eq!(
+        hits(),
+        before,
+        "a link with a destructive word was followed"
+    );
+    assert_eq!(safe["crawl"]["avoided_count"], 3, "{safe:#}");
+    let rules: Vec<&str> = safe["crawl"]["avoided"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|a| a["rule"].as_str())
+        .collect();
+    assert_eq!(rules, ["delete", "delete", "delete"], "{safe:#}");
+    let all = w.crawl(
+        "start",
+        &[
+            &page,
+            "--mode",
+            "http",
+            "--session",
+            "none",
+            "--include-destructive",
+            "--yes",
+            "--wait",
+        ],
+        0,
+    );
+    assert_eq!(all["crawl"]["avoided_count"], 0, "{all:#}");
+    assert_eq!(hits() - before, 3, "{all:#}");
+}
+
+/// bn-2ixs: a destination is refused if ANY occurrence of it is refused: a
+/// neutral link repeated with a second one labelled `Delete account`, cut,
+/// unresolved, an `<area>` repeat or a `#fragment` variant is never
+/// requested, and neither is one a neutral link on one page and a `Delete`
+/// link on another both name.
+#[test]
+fn the_http_crawl_refuses_a_destination_if_any_occurrence_of_it_is_refused() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let w = World::new(testbed.http_addr(), hostile_origin());
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let hits = || state::counter("trap_state_changes");
+    let before = hits();
+    let rules = |v: &Value| -> Vec<(String, String)> {
+        v["crawl"]["avoided"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|a| {
+                (
+                    a["url"].as_str().unwrap_or_default().to_owned(),
+                    a["rule"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let dups = w.crawl(
+        "start",
+        &[
+            &w.url("/app/traps/dups"),
+            "--mode",
+            "http",
+            "--session",
+            "none",
+            "--wait",
+        ],
+        0,
+    );
+    assert_eq!(dups["crawl"]["state"], "completed", "{dups:#}");
+    assert_eq!(
+        hits(),
+        before,
+        "a refused destination was requested: {dups:#}"
+    );
+    let listed = rules(&dups);
+    for (n, rule) in [
+        (21, "delete"),
+        (22, "label-too-long"),
+        (23, "label-unresolved"),
+        (24, "delete"),
+        (25, "delete"),
+    ] {
+        let tail = format!("/namehit?n={n}");
+        assert!(
+            listed.iter().any(|(u, r)| u.ends_with(&tail) && r == rule),
+            "{n} {rule}: {listed:?}"
+        );
+    }
+    let cross = w.crawl(
+        "start",
+        &[
+            &w.url("/app/traps/dupa"),
+            "--mode",
+            "http",
+            "--session",
+            "none",
+            "--wait",
+        ],
+        0,
+    );
+    assert_eq!(cross["crawl"]["state"], "completed", "{cross:#}");
+    assert_eq!(
+        hits(),
+        before,
+        "a refused destination was requested: {cross:#}"
+    );
+    let listed = rules(&cross);
+    // Once for the `Delete` link, once more for the neutral link that
+    // names the same destination.
+    let again = listed
+        .iter()
+        .filter(|(u, r)| u.ends_with("/namehit?n=17") && r == "delete")
+        .count();
+    assert_eq!(again, 2, "{listed:?}");
+    let all = w.crawl(
+        "start",
+        &[
+            &w.url("/app/traps/dups"),
+            "--mode",
+            "http",
+            "--session",
+            "none",
+            "--include-destructive",
+            "--yes",
+            "--wait",
+        ],
+        0,
+    );
+    assert_eq!(all["crawl"]["avoided_count"], 0, "{all:#}");
+    // (Same-shaped addresses are sampled, so not all five are sent.)
+    assert!(hits() > before, "{all:#}");
+}
+
+/// bn-2ixs: a cap limits what the HTTP crawl keeps, never what it judges.
+/// Page A queues page B and then a neutral destination; B has 10,000 links
+/// and only then the link that refuses the destination (a `Delete account`
+/// anchor, an `<area>`, a configured word). The destination is never
+/// requested, though it was queued first.
+#[test]
+fn the_http_crawl_judges_the_links_past_the_cap_and_refuses_what_they_refuse() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let w = World::new(testbed.http_addr(), hostile_origin());
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let store = w.project().join(".teapot");
+    std::fs::create_dir_all(&store).expect("project metadata");
+    std::fs::write(
+        store.join("config.toml"),
+        "[crawl]\navoid = [\"frobnicate\"]\n",
+    )
+    .expect("config");
+    let changes = || state::counter("trap_state_changes");
+    let oks = || state::counter("trap_get_ok");
+    let (before, oks_before) = (changes(), oks());
+    for (kind, n, rule) in [
+        ("del", 30, "delete"),
+        ("area", 31, "delete"),
+        ("word", 32, "frobnicate"),
+        ("big", 33, "delete"),
+        ("form", 35, "delete"),
+        ("tail", 36, "delete"),
+    ] {
+        let count = if kind == "form" || kind == "tail" {
+            0
+        } else {
+            10_000
+        };
+        let url = w.url(&format!("/app/traps/capa?k={kind}&c={count}"));
+        let ended = w.crawl(
+            "start",
+            &[&url, "--mode", "http", "--session", "none", "--wait"],
+            0,
+        );
+        assert_eq!(ended["crawl"]["state"], "completed", "{kind}: {ended:#}");
+        assert_eq!(
+            changes(),
+            before,
+            "{kind}: a refused destination was requested"
+        );
+        assert_eq!(
+            oks(),
+            oks_before,
+            "{kind}: the word's destination was requested"
+        );
+        let tail = format!("/namehit?n={n}");
+        let listed = ended["crawl"]["avoided"].as_array().expect("a list");
+        assert!(
+            listed.iter().any(|a| a["url"].as_str().is_some_and(|u| u.ends_with(&tail))
+                && a["rule"] == rule),
+            "{kind}: {listed:?}"
+        );
+        if !matches!(kind, "big" | "tail" | "form") {
+            assert!(
+                ended["crawl"]["cut"]["links_truncated"].as_u64() >= Some(1)
+                    && ended["crawl"]["cut"]["link_refusals"].as_u64() >= Some(1),
+                "{kind}: the cut and the refusals are counted: {ended:#}"
+            );
+        }
+    }
+}
+
+/// bn-2ixs: a page past the hard bound of what the crawl can judge (here, past
+/// what the sender captures) is not judged in full: the crawl stops.
+#[test]
+fn the_http_crawl_stops_on_a_page_it_cannot_judge_in_full() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let w = World::new(testbed.http_addr(), hostile_origin());
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let before = state::counter("trap_state_changes");
+    // `huge`: past what the sender captures. `span`: one form longer than
+    // the tail windows' overlap, across a window edge. `cutspan`: a form
+    // that straddles the parse cut, its refusing button past it. `pc`,
+    // `ps`: a long comment or script with a `<plaintext>` in it across the
+    // parse cut and a tail step, the terminator after the cut and a
+    // destructive link after it (a fresh parse after the edge would hide
+    // it); `tc`: the same across a tail step only. `dp`, `nd`, `er`, `at`,
+    // `nt`: a cap of the parser's own stops it far before 4 MiB with the
+    // destructive link in the bytes it did not read.
+    for kind in [
+        "huge", "span", "cutspan", "cmt", "qa", "scr", "sx", "cm", "pt", "xm", "if", "es", "sv",
+        "st", "mm", "pc", "ps", "tc", "dp", "nd", "er", "at", "nt", "lb", "bs", "ivd", "ivn",
+        "lbn", "lbe",
+    ] {
+        let url = w.url(&format!("/app/traps/capa?k={kind}&c=0"));
+        let (exit, ended) = w.json(&[
+            "crawl",
+            "start",
+            &url,
+            "--mode",
+            "http",
+            "--session",
+            "none",
+            "--wait",
+        ]);
+        assert_eq!(exit, 0, "{kind}: {ended:#}");
+        if kind == "er" {
+            // The tail from where the parser stopped is judged in full: the
+            // link is refused, nothing to stop for.
+            assert_eq!(ended["crawl"]["state"], "completed", "{kind}: {ended:#}");
+            assert!(
+                ended["crawl"]["cut"]["link_refusals"].as_u64() >= Some(1),
+                "{kind}: {ended:#}"
+            );
+        } else {
+            assert_eq!(ended["crawl"]["state"], "failed", "{kind}: {ended:#}");
+            assert_eq!(
+                ended["crawl"]["reason"], "link-evidence-incomplete",
+                "{kind}: {ended:#}"
+            );
+        }
+        assert_eq!(
+            state::counter("trap_state_changes"),
+            before,
+            "{kind}: {ended:#}"
+        );
+    }
+}
+
+/// bn-2ixs: a destination refused by one `POST` form is refused for a benign
+/// `POST` form that shares its action, with other fields: under `--forms all`
+/// the HTTP crawl never sends either.
+#[test]
+fn the_http_crawl_refuses_a_benign_post_to_a_destination_a_form_refused() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let w = World::new(testbed.http_addr(), hostile_origin());
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let before = state::counter("trap_state_changes");
+    let url = w.url("/app/traps/postshare");
+    let ended = w.crawl(
+        "start",
+        &[
+            &url,
+            "--mode",
+            "http",
+            "--session",
+            "none",
+            "--forms",
+            "all",
+            "--yes",
+            "--wait",
+        ],
+        0,
+    );
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(state::counter("trap_state_changes"), before, "{ended:#}");
+}
+
+/// bn-2ixs: the control for the unterminated-context cases: a page over the
+/// parse cut with no context open at the cut or at any tail window's edge is
+/// judged in full, so the crawl is not stopped and the neutral link past it
+/// is followed.
+#[test]
+fn the_http_crawl_goes_on_when_no_edge_is_inside_a_context() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let w = World::new(testbed.http_addr(), hostile_origin());
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let (changes, oks) = (
+        state::counter("trap_state_changes"),
+        state::counter("trap_get_ok"),
+    );
+    let url = w.url("/app/traps/capa?k=ctl&c=0");
+    let ended = w.crawl(
+        "start",
+        &[&url, "--mode", "http", "--session", "none", "--wait"],
+        0,
+    );
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(state::counter("trap_state_changes"), changes, "{ended:#}");
+    assert!(state::counter("trap_get_ok") > oks, "{ended:#}");
+}
+
+/// bn-2ixs: when the pass over the links past the cap is itself cut (more
+/// refused destinations than it keeps), the page's link evidence is
+/// incomplete: the crawl stops (`link-evidence-incomplete`) and nothing
+/// queued before is sent.
+#[test]
+fn the_http_crawl_stops_when_the_judging_of_a_pages_links_is_cut() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let w = World::new(testbed.http_addr(), hostile_origin());
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let changes = || state::counter("trap_state_changes");
+    let before = changes();
+    let url = w.url("/app/traps/capa?k=cut&c=10000");
+    let (exit, ended) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "http",
+        "--session",
+        "none",
+        "--wait",
+    ]);
+    assert_eq!(exit, 0, "{ended:#}");
+    assert_eq!(ended["crawl"]["state"], "failed", "{ended:#}");
+    assert_eq!(
+        ended["crawl"]["reason"], "link-evidence-incomplete",
+        "{ended:#}"
+    );
+    assert_eq!(
+        ended["crawl"]["cut"]["link_evidence_incomplete"], true,
+        "{ended:#}"
+    );
+    assert_eq!(
+        changes(),
+        before,
+        "a queued destination was sent: {ended:#}"
     );
 }

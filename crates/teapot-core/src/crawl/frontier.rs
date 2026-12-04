@@ -10,8 +10,24 @@ use super::{
     shown_url,
 };
 use crate::discover::{At, Discovery, Found, MAX_SITEMAP_INDEX_DEPTH, Via, join_http_raw};
-use crate::html::{Extract, FieldKind, Form, FormMethod, Link, LinkSource, urlencode};
+use crate::html::{Extract, FieldKind, Form, FormMethod, Link, LinkSource, Refusal, urlencode};
 use crate::shape::{Input, Shape};
+
+// Steps of the queue passes and refusal bookkeeping, counted for tests.
+#[cfg(test)]
+thread_local! {
+    pub(super) static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `n` steps of work (tests only).
+#[cfg(test)]
+fn work(n: usize) {
+    WORK.with(|w| w.set(w.get() + n));
+}
+
+/// Counts `n` steps of work (tests only).
+#[cfg(not(test))]
+const fn work(_: usize) {}
 
 /// The caller's scope: is this URL one the crawl may request? The engine's
 /// real scope and pass check is bn-32p3's wiring; a closure
@@ -55,8 +71,16 @@ struct Candidate<'a> {
     why: Why,
     expect: Expect,
     form: Option<FormSubmission>,
-    /// Extra texts the avoid list reads (form name, id, submit values).
+    /// Extra texts the avoid list reads, whole (a link's text, a form's
+    /// name, id and submit values): never the cut display label.
     texts: Vec<&'a str>,
+    /// A text the avoid list should read was cut before it got here (a
+    /// cap): the candidate is refused, not judged on what is left.
+    text_cut: bool,
+    /// A label reference (`aria-labelledby`) names no element: the text
+    /// cannot be read in full, so the candidate is refused
+    /// (`label-unresolved`).
+    text_unresolved: bool,
     /// What its source already says about it.
     mark: Mark,
 }
@@ -86,6 +110,8 @@ impl Candidate<'_> {
             expect,
             form: None,
             texts: Vec::new(),
+            text_cut: false,
+            text_unresolved: false,
             mark: Mark::Plain,
         }
     }
@@ -110,8 +136,26 @@ pub struct Frontier<S> {
     options: Options,
     scope: S,
     queue: VecDeque<Item>,
+    /// Live queued items by destination (`refusal_key`). A refusal takes its
+    /// entry out in O(1) and counts the items as `withdrawn`. The key is
+    /// charged to `kept_bytes` while the entry exists.
+    waiting: HashMap<String, usize>,
+    /// Items still in `queue` whose destination was refused: not pending,
+    /// never handed out, but still stored, so still charged to `kept_bytes`
+    /// and `max_queue` until they are skipped at the front or the queue is
+    /// compacted (when they are over half of it).
+    withdrawn: usize,
     /// Request keys queued so far (`METHOD url` plus a `POST` body).
     seen: HashSet<String>,
+    /// Destinations refused anywhere in the crawl (normalized URL, no method
+    /// and no body, to the avoid rule): a destination refused on one page is not queued from another
+    /// page where its label is neutral, and one queued before it was refused
+    /// is dropped if it is not yet handed out. Bounded by `max_seen`.
+    refused: HashMap<String, String>,
+    /// A refusal could not be remembered (`refused` was full): from then on
+    /// no new destination is admitted (`memory-full`), so a forgotten
+    /// refusal can never let its destination through.
+    refused_full: bool,
     /// Samples queued per shape key.
     shapes: HashMap<String, u64>,
     /// `parent\nchild` pairs queued, and children per parent.
@@ -127,6 +171,11 @@ pub struct Frontier<S> {
     pages_cut: u64,
     neutralized_tags: u64,
     links_truncated: u64,
+    /// Destinations refused among links past a page's retention cap.
+    link_refusals: u64,
+    /// A page's links were not all judged: nothing more is queued or handed
+    /// out (`link-evidence-incomplete`).
+    link_evidence_incomplete: bool,
     forms_truncated: u64,
     discovery_truncated: u64,
 }
@@ -135,11 +184,28 @@ impl<S> std::fmt::Debug for Frontier<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Frontier")
             .field("options", &self.options)
-            .field("pending", &self.queue.len())
+            .field("pending", &(self.queue.len() - self.withdrawn))
             .field("queued", &self.queued)
             .field("handed_out", &self.handed_out)
             .finish_non_exhaustive()
     }
+}
+
+/// The key a request is deduplicated by: `METHOD url`, and for a `POST` form
+/// the body.
+fn request_key(method: Method, url: &Url, body: Option<&str>) -> String {
+    body.map_or_else(
+        || format!("{} {url}", method.as_str()),
+        |body| format!("{} {url}\n{body}", method.as_str()),
+    )
+}
+
+/// The key a refusal is kept by: the URL without its fragment, whatever the
+/// method or the body (a destination refused is refused for all of them).
+fn refusal_key(url: &Url) -> String {
+    let mut url = url.clone();
+    url.set_fragment(None);
+    url.to_string()
 }
 
 fn as_usize(n: u64) -> usize {
@@ -162,7 +228,11 @@ impl<S: InScope> Frontier<S> {
             options,
             scope,
             queue: VecDeque::new(),
+            waiting: HashMap::new(),
+            withdrawn: 0,
             seen: HashSet::new(),
+            refused: HashMap::new(),
+            refused_full: false,
             shapes: HashMap::new(),
             children: HashSet::new(),
             child_counts: HashMap::new(),
@@ -176,6 +246,8 @@ impl<S: InScope> Frontier<S> {
             pages_cut: 0,
             neutralized_tags: 0,
             links_truncated: 0,
+            link_refusals: 0,
+            link_evidence_incomplete: false,
             forms_truncated: 0,
             discovery_truncated: 0,
         })
@@ -194,10 +266,23 @@ impl<S: InScope> Frontier<S> {
         reason = "not an Iterator: it yields again after a push that follows a None"
     )]
     pub fn next(&mut self) -> Option<Item> {
-        let mut item = self.queue.pop_front()?;
-        self.kept_bytes = self
-            .kept_bytes
-            .saturating_sub(item.bytes() + ENTRY_OVERHEAD);
+        if self.link_evidence_incomplete {
+            return None;
+        }
+        let mut item = loop {
+            let item = self.queue.pop_front()?;
+            work(1);
+            self.kept_bytes = self
+                .kept_bytes
+                .saturating_sub(item.bytes() + ENTRY_OVERHEAD);
+            if self.refused.contains_key(&refusal_key(&item.url)) {
+                // Refused after it was queued: already out of the counts.
+                self.withdrawn = self.withdrawn.saturating_sub(1);
+                continue;
+            }
+            break item;
+        };
+        self.unwait(&refusal_key(&item.url));
         item.seq = self.handed_out;
         self.handed_out += 1;
         Some(item)
@@ -205,12 +290,12 @@ impl<S: InScope> Frontier<S> {
 
     /// Items waiting.
     pub fn pending(&self) -> usize {
-        self.queue.len()
+        self.queue.len() - self.withdrawn
     }
 
     /// No item waits.
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.pending() == 0
     }
 
     /// A URL the operator gave (depth 0).
@@ -285,6 +370,36 @@ impl<S: InScope> Frontier<S> {
         }
         self.neutralized_tags += as_u64(extract.stats.neutralized_tags);
         self.links_truncated += u64::from(extract.links.truncated);
+        // A cap limits what is kept, never what is judged: the links past
+        // it were judged by the reader, and only the refused are here.
+        for refusal in &extract.links.refusals {
+            self.link_refusals += 1;
+            let why = if refusal.form {
+                Why::new(Source::Form {
+                    method: refusal.method,
+                })
+            } else {
+                Why::new(Source::Link {
+                    element: LinkSource::Anchor,
+                })
+            }
+            .on(parent);
+            let max = as_usize(self.options.max_url_bytes);
+            let mut shown = refusal.url.to_string();
+            shown.truncate(shown.floor_char_boundary(max));
+            self.count(
+                Reason::Destructive,
+                refusal.method,
+                shown,
+                parent.depth + 1,
+                why,
+                Some(refusal.rule.clone()),
+            );
+            self.refuse_url(&refusal.url, &refusal.rule);
+        }
+        if extract.links.refusals_cut {
+            self.set_link_evidence_incomplete();
+        }
         self.forms_truncated += u64::from(extract.forms.truncated);
         let mut queued = 0;
         for link in &extract.links.links {
@@ -313,6 +428,14 @@ impl<S: InScope> Frontier<S> {
             _ => expect_for(&url),
         };
         let mut candidate = Candidate::get(url, parent.depth + 1, why, expect);
+        candidate
+            .texts
+            .push(link.full_text.as_deref().unwrap_or(&link.text));
+        candidate.text_cut = link.text_cut;
+        candidate
+            .texts
+            .extend(link.other_texts.iter().map(String::as_str));
+        candidate.text_unresolved = link.text_unresolved;
         if link.source == LinkSource::LinkTag
             && link.rel.iter().any(|r| ASSET_RELS.contains(&r.as_str()))
         {
@@ -340,6 +463,19 @@ impl<S: InScope> Frontier<S> {
         let Some(action) = form.action.clone() else {
             return Some(self.skip_raw("", why));
         };
+        let candidate = Self::form_candidate(form, method, action, why, parent.depth + 1);
+        Some(self.admit(candidate))
+    }
+
+    /// The candidate a form's submission is, for [`Frontier::push_form`] and
+    /// [`Frontier::form_refusal`].
+    fn form_candidate(
+        form: &Form,
+        method: Method,
+        action: Url,
+        why: Why,
+        depth: u64,
+    ) -> Candidate<'_> {
         let plan = form.dummy_plan();
         let url = match method {
             Method::Get => form.get_url(&plan).unwrap_or_else(|| action.clone()),
@@ -354,10 +490,22 @@ impl<S: InScope> Frontier<S> {
                 .filter(|f| matches!(f.kind, FieldKind::Submit | FieldKind::Image))
                 .map(|f| f.value.as_str()),
         );
-        let candidate = Candidate {
+        // What a person or a screen reader reads on each button of the form.
+        let buttons = || {
+            form.fields.iter().filter(|f| {
+                matches!(
+                    f.kind,
+                    FieldKind::Submit | FieldKind::Image | FieldKind::Button
+                )
+            })
+        };
+        texts.extend(buttons().map(|f| f.label.as_str()));
+        let text_cut = buttons().any(|f| f.label_cut);
+        let text_unresolved = buttons().any(|f| f.label_unresolved);
+        Candidate {
             method,
             url,
-            depth: parent.depth + 1,
+            depth,
             why,
             expect: Expect::Page,
             form: Some(FormSubmission {
@@ -366,9 +514,53 @@ impl<S: InScope> Frontier<S> {
                 fields: plan,
             }),
             texts,
+            text_cut,
+            text_unresolved,
             mark: Mark::Plain,
+        }
+    }
+
+    /// The refusals a form past a page's cap earns, judged as
+    /// [`Frontier::push_form`] would judge it: its submission and the
+    /// action's own address (a link to the action is the same destination).
+    /// None for a form that is fine (or sends nothing).
+    #[must_use]
+    pub fn form_refusal(&self, form: &Form) -> Vec<Refusal> {
+        let method = match form.method {
+            FormMethod::Get => Method::Get,
+            FormMethod::Post => Method::Post,
+            FormMethod::Dialog => return Vec::new(),
         };
-        Some(self.admit(candidate))
+        let Some(action) = form.action.clone() else {
+            return Vec::new();
+        };
+        let why = Why::new(Source::Form { method });
+        let c = Self::form_candidate(form, method, action, why, 1);
+        let Some(rule) = self.destructive(&c) else {
+            return Vec::new();
+        };
+        let body = (method == Method::Post)
+            .then(|| c.form.as_ref().map(|f| urlencode(&f.fields)))
+            .flatten();
+        let mut out = vec![Refusal {
+            method,
+            url: c.url.clone(),
+            body,
+            rule: rule.clone(),
+            form: true,
+        }];
+        if let Some(f) = &c.form {
+            let mut address = f.action.clone();
+            address.set_fragment(None);
+            out.push(Refusal {
+                method: Method::Get,
+                url: address,
+                body: None,
+                rule,
+                form: true,
+            });
+        }
+        out
     }
 
     /// Every candidate of one discovery result (a script, JSON, source map,
@@ -441,7 +633,9 @@ impl<S: InScope> Frontier<S> {
         match join_http_raw(&parent.url, reference, max) {
             Ok(url) => {
                 let expect = expect_for(&url);
-                self.admit(Candidate::get(url, parent.depth + 1, why, expect))
+                let mut candidate = Candidate::get(url, parent.depth + 1, why, expect);
+                candidate.texts.push(label);
+                self.admit(candidate)
             }
             Err(_) => self.skip_raw(reference, why),
         }
@@ -475,7 +669,7 @@ impl<S: InScope> Frontier<S> {
         Summary {
             queued: self.queued,
             handed_out: self.handed_out,
-            pending: as_u64(self.queue.len()),
+            pending: as_u64(self.pending()),
             skipped: self.buckets.iter().map(|b| b.count).sum(),
             skips,
             routes: self.routes.clone(),
@@ -483,6 +677,8 @@ impl<S: InScope> Frontier<S> {
             pages_cut: self.pages_cut,
             neutralized_tags: self.neutralized_tags,
             links_truncated: self.links_truncated,
+            link_refusals: self.link_refusals,
+            link_evidence_incomplete: self.link_evidence_incomplete,
             forms_truncated: self.forms_truncated,
             discovery_truncated: self.discovery_truncated,
             kept_bytes: as_u64(self.kept_bytes),
@@ -566,24 +762,39 @@ impl<S: InScope> Frontier<S> {
     }
 
     fn admit(&mut self, c: Candidate<'_>) -> Verdict {
-        if let Some((reason, word)) = self.rule(&c) {
-            if reason == Reason::Templated {
-                self.route(&c);
-            }
-            return self.skip(c, reason, word);
-        }
-        let o = &self.options;
         let body = c
             .form
             .as_ref()
             .filter(|_| c.method == Method::Post)
             .map(|f| urlencode(&f.fields));
-        let key = match &body {
-            Some(body) => format!("{} {}\n{body}", c.method.as_str(), c.url),
-            None => format!("{} {}", c.method.as_str(), c.url),
-        };
+        let key = request_key(c.method, &c.url, body.as_deref());
+        if let Some((reason, word)) = self.rule(&c) {
+            if reason == Reason::Templated {
+                self.route(&c);
+            }
+            // A destination is refused if ANY occurrence of it is refused:
+            // remember it for every other page and queue entry.
+            if reason == Reason::Destructive
+                && let Some(word) = &word
+            {
+                self.refuse_url(&c.url, word);
+                // A form's own address is refused as well: a link to it is
+                // the same destination.
+                if let Some(form) = &c.form {
+                    self.refuse_url(&form.action, word);
+                }
+            }
+            return self.skip(c, reason, word);
+        }
+        if let Some(word) = self.refused.get(&refusal_key(&c.url)).cloned() {
+            return self.skip(c, Reason::Destructive, Some(word));
+        }
+        let o = &self.options;
         if self.seen.contains(&key) {
             return self.skip(c, Reason::Duplicate, None);
+        }
+        if self.refused_full || self.link_evidence_incomplete {
+            return self.skip(c, Reason::MemoryFull, None);
         }
         if self.queued >= o.max_pages {
             return self.skip(c, Reason::PageLimit, None);
@@ -616,7 +827,8 @@ impl<S: InScope> Frontier<S> {
             + c.why.bytes()
             + c.form.as_ref().map_or(0, FormSubmission::bytes)
             + ENTRY_OVERHEAD;
-        let mut remembered = key.len() + ENTRY_OVERHEAD;
+        let rkey = refusal_key(&c.url);
+        let mut remembered = key.len() + ENTRY_OVERHEAD + self.waiting_charge(&rkey);
         if samples == 0 {
             remembered += shape_key.as_str().len() + ENTRY_OVERHEAD;
         }
@@ -643,6 +855,7 @@ impl<S: InScope> Frontier<S> {
             *self.child_counts.entry(parent).or_insert(0) += 1;
         }
         self.queued += 1;
+        *self.waiting.entry(rkey).or_insert(0) += 1;
         self.queue.push_back(Item {
             seq: 0,
             method: c.method,
@@ -656,26 +869,150 @@ impl<S: InScope> Frontier<S> {
         Verdict::Queued
     }
 
+    /// What a first item for the destination `key` adds to the memory kept.
+    fn waiting_charge(&self, key: &str) -> usize {
+        if self.waiting.contains_key(key) {
+            0
+        } else {
+            key.len() + ENTRY_OVERHEAD
+        }
+    }
+
+    /// An item for the destination `key` left the queue live.
+    fn unwait(&mut self, key: &str) {
+        if let Some(count) = self.waiting.get_mut(key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.waiting.remove(key);
+                self.kept_bytes = self.kept_bytes.saturating_sub(key.len() + ENTRY_OVERHEAD);
+            }
+        }
+    }
+
+    /// Drops the withdrawn items from the queue in one pass once they are
+    /// over half of it: O(1) amortised per refusal, and the stored items
+    /// stay within twice the visible ones.
+    fn compact(&mut self) {
+        if self.withdrawn * 2 <= self.queue.len() {
+            return;
+        }
+        let mut freed = 0_usize;
+        let refused = &self.refused;
+        self.queue.retain(|i| {
+            work(1);
+            let dead = refused.contains_key(&refusal_key(&i.url));
+            if dead {
+                freed += i.bytes() + ENTRY_OVERHEAD;
+            }
+            !dead
+        });
+        self.kept_bytes = self.kept_bytes.saturating_sub(freed);
+        self.withdrawn = 0;
+    }
+
+    /// A destination refused: remembered by its URL, for every method and
+    /// body, and taken out of the queue if it is waiting there in any variant
+    /// (one already handed out cannot be taken back). O(1): the queue is
+    /// never scanned, its items for the destination are counted out now and
+    /// skipped when they come to the front ([`Frontier::next`]).
+    fn refuse_url(&mut self, url: &Url, word: &str) {
+        work(1);
+        // Refusal capacity exhausted: terminal, nothing more to do.
+        if self.refused_full {
+            return;
+        }
+        let key = refusal_key(url);
+        if self.refused.contains_key(&key) {
+            return;
+        }
+        let charge = key.len() + word.len() + ENTRY_OVERHEAD;
+        if as_u64(self.refused.len()) < self.options.max_seen
+            && as_u64(self.kept_bytes + charge) <= self.options.max_kept_bytes
+        {
+            if let Some(count) = self.waiting.remove(&key) {
+                self.withdrawn += count;
+                self.queued = self.queued.saturating_sub(as_u64(count));
+                self.kept_bytes = self.kept_bytes.saturating_sub(key.len() + ENTRY_OVERHEAD);
+            }
+            self.kept_bytes += charge;
+            self.refused.insert(key, word.to_owned());
+            self.compact();
+            return;
+        }
+        // The refusal does not fit: nothing left to send can be vetted
+        // against it. The whole queue goes at once, nothing is admitted
+        // from here on (`link-evidence-incomplete`, `memory-full`), and no
+        // later refusal scans anything.
+        self.refused_full = true;
+        self.set_link_evidence_incomplete();
+    }
+
+    /// A page's links were not all judged (a cap cut the reading): the
+    /// crawl stops, what is queued and not sent is withdrawn, and nothing
+    /// more is admitted (`link-evidence-incomplete`).
+    pub fn set_link_evidence_incomplete(&mut self) {
+        self.link_evidence_incomplete = true;
+        let live: usize = self.waiting.values().sum();
+        self.queued = self.queued.saturating_sub(as_u64(live));
+        let mut freed: usize = self.waiting.keys().map(|k| k.len() + ENTRY_OVERHEAD).sum();
+        freed += self
+            .queue
+            .iter()
+            .map(|i| i.bytes() + ENTRY_OVERHEAD)
+            .sum::<usize>();
+        self.kept_bytes = self.kept_bytes.saturating_sub(freed);
+        self.waiting.clear();
+        self.queue.clear();
+        self.withdrawn = 0;
+    }
+
+    /// Whether a page's links were not all judged
+    /// ([`Frontier::set_link_evidence_incomplete`]).
+    #[must_use]
+    pub const fn link_evidence_incomplete(&self) -> bool {
+        self.link_evidence_incomplete
+    }
+
+    /// A destination the browser crawl refused on a page (`url` as the page
+    /// links to it): refused for the whole crawl, as in `admit`.
+    pub fn refuse(&mut self, url: &Url, word: &str) {
+        self.refuse_url(url, word);
+    }
+
     /// The avoid word a candidate holds, if any.
     fn destructive(&self, c: &Candidate<'_>) -> Option<String> {
         let avoid = &self.options.avoid;
         if avoid.is_empty() {
             return None;
         }
+        // A form's action, and for a GET form the exact URL a submit loads
+        // (its query is the page's fields and the dummy plan): a state change
+        // in a hidden field is as risky as one in a link. A POST form's
+        // body is read as pairs below.
         let by_url = c
             .form
             .as_ref()
             .and_then(|f| avoid.match_url(&f.action))
             .or_else(|| {
-                // A form's own query values come from the page and the dummy
-                // plan; only its action and names are read.
-                if c.form.is_some() {
-                    None
-                } else {
+                if c.form.is_none() || c.method == Method::Get {
                     avoid.match_url(&c.url)
+                } else {
+                    None
                 }
             });
-        by_url
+        // Every form submission, GET and POST: its names and values (hidden
+        // ones too) are read as a URL's query is.
+        let by_pairs = c.form.as_ref().and_then(|f| {
+            avoid.form_pairs_hit(
+                f.fields
+                    .iter()
+                    .filter(|p| p.kind != FieldKind::Password)
+                    .map(|p| (p.name.as_str(), p.value.as_str())),
+            )
+        });
+        let hit = by_url
+            .or(by_pairs)
+            .or_else(|| self.state_form(c))
             .or_else(|| c.why.label.as_deref().and_then(|l| avoid.match_text(l)))
             .or_else(|| c.texts.iter().find_map(|t| avoid.match_text(t)))
             .or_else(|| {
@@ -686,7 +1023,32 @@ impl<S: InScope> Frontier<S> {
                         .find_map(|p| avoid.match_text(&p.name))
                 })
             })
-            .map(str::to_owned)
+            .map(str::to_owned);
+        // A word found stands; a text cut before the matcher got it (also
+        // when the matcher itself could not read all that was left), or a
+        // label reference that names nothing, is not judged clean.
+        match hit.as_deref() {
+            Some("url-too-long" | "url-too-complex") | None if c.text_cut => {
+                Some("label-too-long".to_owned())
+            }
+            None if c.text_unresolved => Some("label-unresolved".to_owned()),
+            _ => hit,
+        }
+    }
+
+    /// The state rule a form trips (`avoid.rs`, "State rules"): a `GET` form
+    /// with a password field (`password-form`; a password change or a login
+    /// sent in the URL), or a field named like a setting (`setting`).
+    fn state_form(&self, c: &Candidate<'_>) -> Option<&'static str> {
+        let avoid = &self.options.avoid;
+        let form = c.form.as_ref()?;
+        if !avoid.state_rules() {
+            return None;
+        }
+        if c.method == Method::Get && form.fields.iter().any(|p| p.kind == FieldKind::Password) {
+            return Some("password-form");
+        }
+        form.fields.iter().find_map(|p| avoid.match_field(&p.name))
     }
 
     /// Keep a templated discovery as a known route.
@@ -766,4 +1128,30 @@ fn extension(url: &Url) -> Option<String> {
         .contains(&ext.len())
         .then(|| ext.to_ascii_lowercase())
         .filter(|e| e.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+#[cfg(test)]
+impl<S> Frontier<S> {
+    /// Items stored, withdrawn ones included.
+    pub(super) fn stored_items(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Every string the frontier retains, summed as the accounting charges
+    /// it, and what `kept_bytes` says.
+    pub(super) fn stored_bytes(&self) -> (usize, usize) {
+        let o = ENTRY_OVERHEAD;
+        let mut sum: usize = self.queue.iter().map(|i| i.bytes() + o).sum();
+        sum += self.seen.iter().map(|k| k.len() + o).sum::<usize>();
+        sum += self.waiting.keys().map(|k| k.len() + o).sum::<usize>();
+        sum += self
+            .refused
+            .iter()
+            .map(|(k, w)| k.len() + w.len() + o)
+            .sum::<usize>();
+        sum += self.shapes.keys().map(|k| k.len() + o).sum::<usize>();
+        sum += self.children.iter().map(|k| k.len() + o).sum::<usize>();
+        sum += self.child_counts.keys().map(|k| k.len() + o).sum::<usize>();
+        (sum, self.kept_bytes)
+    }
 }

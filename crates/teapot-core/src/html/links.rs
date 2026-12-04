@@ -1,13 +1,15 @@
 //! Links: which elements, how a URL attribute is resolved, and what is
 //! dropped.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use scraper::node::Element;
-use scraper::{Html, Node};
+use scraper::{ElementRef, Html, Node};
 use url::Url;
 
-use super::{Limits, Link, LinkSource, Links, MAX_URL_BYTES};
+use super::names::Names;
+use super::{Limits, Link, LinkSource, Links, MAX_URL_BYTES, Refusal};
+use crate::crawl::Avoid;
 
 /// `rel` tokens kept per link, and bytes per token.
 const MAX_REL_TOKENS: usize = 16;
@@ -15,7 +17,8 @@ const MAX_REL_TOKEN_BYTES: usize = 64;
 
 /// The first `<base href>` in tree order, resolved against the document URL
 /// (WHATWG "frozen base URL"); the document URL when there is none, or it
-/// does not parse, or it is `data:` or `javascript:`.
+/// does not parse, or it is not `http` or `https` (a crawler only follows
+/// those, so a `data:`, `javascript:` or `ftp:` base would drop every link).
 pub(super) fn base_url(html: &Html, url: &Url) -> Url {
     let href = html
         .tree
@@ -26,7 +29,7 @@ pub(super) fn base_url(html: &Html, url: &Url) -> Url {
             _ => None,
         });
     match href.map(|h| url.join(h)) {
-        Some(Ok(base)) if !matches!(base.scheme(), "data" | "javascript") => base,
+        Some(Ok(base)) if matches!(base.scheme(), "http" | "https") => base,
         _ => url.clone(),
     }
 }
@@ -44,16 +47,20 @@ pub(super) fn resolve(base: &Url, raw: &str) -> Result<Url, Skip> {
     crate::discover::join_http_raw(base, raw, MAX_URL_BYTES)
 }
 
-/// Bytes of link text kept ([`Link::text`]).
+/// Bytes of link text kept for display ([`Link::text`]).
 const MAX_LINK_TEXT_BYTES: usize = 256;
-/// Nodes under one `<a>` looked at for its text, so a link wrapping a whole
-/// page costs a constant.
+/// Bytes of the texts of the repeats of one link's destination kept
+/// ([`Link::other_texts`]); more makes the link `text_cut`.
+const MAX_OTHER_TEXT_BYTES: usize = 64 * 1024;
+/// Nodes under one `<a>` looked at for its display text.
 const MAX_LINK_TEXT_NODES: usize = 256;
 
-/// The text of a link for [`Link::text`]: an `<a>`'s descendant text (or
-/// its `title`, or an image's `alt`, when it has none), an `<area>`'s
-/// `alt`; whitespace collapsed, at most [`MAX_LINK_TEXT_BYTES`].
-fn link_text<'a>(
+/// The display text of a link for [`Link::text`]: an `<a>`'s descendant
+/// text (else its `title`, else an image's `alt`), an `<area>`'s `alt`;
+/// whitespace collapsed, at most [`MAX_LINK_TEXT_BYTES`]. What the avoid
+/// matcher reads is not this: it is [`super::names::Names::of`], the whole
+/// set of label sources.
+fn display_text<'a>(
     element: &'a Element,
     descendants: impl Iterator<Item = &'a Node>,
     name: &str,
@@ -84,9 +91,7 @@ fn link_text<'a>(
             .unwrap_or_default();
         collapse_into(&mut out, fallback);
     }
-    if out.len() > MAX_LINK_TEXT_BYTES {
-        out.truncate(out.floor_char_boundary(MAX_LINK_TEXT_BYTES));
-    }
+    out.truncate(out.floor_char_boundary(MAX_LINK_TEXT_BYTES));
     out
 }
 
@@ -155,10 +160,69 @@ fn rel_tokens(rel: Option<&str>) -> Vec<String> {
     })
 }
 
+/// Judges a link past the retention cap (module doc): a refusal is kept.
+fn judge_past_cap(
+    out: &mut Links,
+    listed: &mut HashSet<Url>,
+    (html, names, avoid): (&Html, &Names, Option<&Avoid>),
+    element: Option<ElementRef<'_>>,
+    url: Url,
+    source: LinkSource,
+) {
+    let Some(avoid) = avoid else { return };
+    // Past the bound the page is incomplete whatever follows: no more
+    // naming and matching.
+    if out.refusals_cut {
+        return;
+    }
+    let rule = if matches!(source, LinkSource::Anchor | LinkSource::Area)
+        && let Some(er) = element
+    {
+        let name = names.of(html, er);
+        avoid.link_hit(&url, &name.text, name.cut, name.unresolved)
+    } else {
+        avoid.link_hit(&url, "", false, false)
+    };
+    if let Some(rule) = rule
+        && listed.insert(url.clone())
+    {
+        out.add_refusal(Refusal {
+            method: crate::crawl::Method::Get,
+            url,
+            body: None,
+            rule,
+            form: false,
+        });
+    }
+}
+
+/// The text of a repeat of `first`'s destination, held with the first's up
+/// to a cap (`held` is the running byte count): constant work.
+fn repeat_text(first: &mut Link, held: &mut usize, name: super::names::Name) {
+    first.text_cut |= name.cut;
+    first.text_unresolved |= name.unresolved;
+    super::work(1);
+    if *held + name.text.len() > MAX_OTHER_TEXT_BYTES {
+        first.text_cut = true;
+    } else if !name.text.is_empty() {
+        *held += name.text.len();
+        first.other_texts.push(name.text);
+    }
+}
+
 /// Every link of the tree, in document order.
-pub(super) fn links(html: &Html, base: &Url, limits: &Limits) -> Links {
+pub(super) fn links(
+    html: &Html,
+    base: &Url,
+    limits: &Limits,
+    names: &Names,
+    avoid: Option<&Avoid>,
+) -> Links {
     let mut out = Links::default();
-    let mut seen: HashSet<(Url, LinkSource)> = HashSet::new();
+    let mut listed: HashSet<Url> = HashSet::new();
+    let mut seen: HashMap<(Url, LinkSource), usize> = HashMap::new();
+    // Bytes held in each link's `other_texts`, kept as a running count.
+    let mut held_bytes: Vec<usize> = Vec::new();
     for node in html.tree.root().descendants() {
         let Node::Element(e) = node.value() else {
             continue;
@@ -193,24 +257,63 @@ pub(super) fn links(html: &Html, base: &Url, limits: &Limits) -> Links {
             Err(Skip::Scheme) => out.dropped_scheme += 1,
             Err(Skip::Invalid) => out.invalid += 1,
             Ok(url) => {
-                if seen.contains(&(url.clone(), source)) {
+                // A repeat of a destination is not dropped unread: its text
+                // is judged with the first one's (`other_texts`), and the
+                // destination is refused if any occurrence is refused.
+                if let Some(&at) = seen.get(&(url.clone(), source)) {
+                    // Once its text is cut the destination is refused whatever
+                    // follows: no more work for its repeats.
+                    if matches!(source, LinkSource::Anchor | LinkSource::Area)
+                        && out.links.get(at).is_some_and(|l| !l.text_cut)
+                        && let Some(er) = ElementRef::wrap(node)
+                        && let Some(first) = out.links.get_mut(at)
+                        && let Some(held) = held_bytes.get_mut(at)
+                    {
+                        repeat_text(first, held, names.of(html, er));
+                    }
                     continue;
                 }
                 if out.links.len() == limits.max_links {
+                    // New destinations are not kept past here, but each is
+                    // still judged: only a refusal is kept.
                     out.truncated = true;
-                    break;
+                    let judged = (html, names, avoid);
+                    judge_past_cap(
+                        &mut out,
+                        &mut listed,
+                        judged,
+                        ElementRef::wrap(node),
+                        url,
+                        source,
+                    );
+                    continue;
                 }
-                seen.insert((url.clone(), source));
-                let text = if matches!(source, LinkSource::Anchor | LinkSource::Area) {
-                    link_text(e, node.descendants().skip(1).map(|n| n.value()), e.name())
-                } else {
-                    String::new()
-                };
+                seen.insert((url.clone(), source), out.links.len());
+                let (text, full_text, text_cut, text_unresolved) =
+                    if matches!(source, LinkSource::Anchor | LinkSource::Area)
+                        && let Some(er) = ElementRef::wrap(node)
+                    {
+                        let text = display_text(
+                            e,
+                            node.descendants().skip(1).map(|n| n.value()),
+                            e.name(),
+                        );
+                        let name = names.of(html, er);
+                        let full = (name.text != text).then_some(name.text);
+                        (text, full, name.cut, name.unresolved)
+                    } else {
+                        (String::new(), None, false, false)
+                    };
+                held_bytes.push(0);
                 out.links.push(Link {
                     url,
                     source,
                     rel: rel_tokens(rel),
                     text,
+                    full_text,
+                    text_cut,
+                    text_unresolved,
+                    other_texts: Vec::new(),
                 });
             }
         }

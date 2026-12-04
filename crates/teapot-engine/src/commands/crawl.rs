@@ -277,6 +277,9 @@ fn options(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Options, CommandErr
         Some(RobotsChoice::Follow) => options.robots = RobotsMode::Follow,
         None => {}
     }
+    if args.include_destructive {
+        options.avoid = teapot_core::crawl::Avoid::none();
+    }
     options.check().map_err(|e| {
         let flag = match e.key {
             "max-depth" => "--depth",
@@ -501,6 +504,7 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
             RobotsMode::List => "list",
         }
         .to_owned(),
+        include_destructive: args.include_destructive,
     };
     // bn-3pp4: how the session authenticates in this mode.
     let authenticates = session_auth(ctx.sessions.sessions(), &chosen, &inside, args, &mut advice)?;
@@ -1200,6 +1204,7 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> CrawlReport {
                 rate: None,
                 forms: "get".to_owned(),
                 robots: "list".to_owned(),
+                include_destructive: false,
             },
             mode_guess: None,
             auth: None,
@@ -1370,16 +1375,28 @@ impl Handler<EngineCtx> for CrawlStart {
     /// bn-slr6 (lead items 6, 7): `--forms all` is level 2; its
     /// confirmation says what it will do and how much of it.
     fn confirm_detail(ctx: &EngineCtx, args: &CrawlStartArgs) -> Option<String> {
-        (args.forms == Some(FormsChoice::All)).then(|| {
-            let budget = ctx
-                .jobs
-                .budget(args.max_requests, args.max_time.map(Duration::from_secs));
-            format!(
+        let budget = || {
+            ctx.jobs
+                .budget(args.max_requests, args.max_time.map(Duration::from_secs))
+                .max_requests
+        };
+        let mut parts = Vec::new();
+        if args.forms == Some(FormsChoice::All) {
+            parts.push(format!(
                 "POST forms found on crawled pages are submitted with dummy values, up to the \
                  request budget of {}",
-                budget.max_requests
-            )
-        })
+                budget()
+            ));
+        }
+        if args.include_destructive {
+            parts.push(format!(
+                "links and forms that look state-changing (logout, delete, settings, password \
+                 forms) are requested too, up to the request budget of {}; a logout link can end \
+                 the session",
+                budget()
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 }
 

@@ -6,10 +6,11 @@ use scraper::{ElementRef, Html, Node};
 use url::Url;
 
 use super::links::resolve;
+use super::names::Names;
 use super::sink::Handle;
 use super::{
-    Enctype, Field, FieldKind, Form, FormMethod, Forms, Limits, MAX_TEXT_BYTES, PlannedField,
-    SelectOption, ValueOrigin,
+    Enctype, Field, FieldKind, Form, FormMethod, Forms, Judge, Limits, MAX_TEXT_BYTES,
+    PlannedField, RefusalSet, SelectOption, ValueOrigin,
 };
 
 /// The descendant text of an element, at most `cap` bytes (cut on a
@@ -123,7 +124,7 @@ fn options(select: ElementRef<'_>, limits: &Limits) -> (Vec<SelectOption>, bool)
     (out, false)
 }
 
-fn field(element: ElementRef<'_>, limits: &Limits) -> Field {
+fn field(html: &Html, names: &Names, element: ElementRef<'_>, limits: &Limits) -> Field {
     let e = element.value();
     let ty = e.attr("type").map(|t| t.trim().to_ascii_lowercase());
     let kind = match e.name() {
@@ -147,8 +148,19 @@ fn field(element: ElementRef<'_>, limits: &Limits) -> Field {
     } else {
         (Vec::new(), false)
     };
+    let name = if matches!(
+        kind,
+        FieldKind::Submit | FieldKind::Image | FieldKind::Button
+    ) {
+        names.of(html, element)
+    } else {
+        super::names::Name::default()
+    };
     Field {
         kind,
+        label: name.text,
+        label_cut: name.cut,
+        label_unresolved: name.unresolved,
         name: e.attr("name").unwrap_or_default().to_owned(),
         value,
         hidden: kind == FieldKind::Hidden,
@@ -174,55 +186,73 @@ fn action(raw: Option<&str>, url: &Url, base: &Url) -> Option<Url> {
     .ok()
 }
 
-/// Every form and its controls.
+/// Forms past the cap built and judged at a time.
+const PAST_CHUNK: usize = 512;
+
+/// A form of the page.
+fn build_form(e: &scraper::node::Element, url: &Url, base: &Url) -> Form {
+    let method = match e.attr("method").map(|m| m.trim().to_ascii_lowercase()) {
+        Some(m) if m == "post" => FormMethod::Post,
+        Some(m) if m == "dialog" => FormMethod::Dialog,
+        _ => FormMethod::Get,
+    };
+    let enctype = match e.attr("enctype").map(|m| m.trim().to_ascii_lowercase()) {
+        Some(m) if m == "multipart/form-data" => Enctype::Multipart,
+        Some(m) if m == "text/plain" => Enctype::TextPlain,
+        _ => Enctype::UrlEncoded,
+    };
+    Form {
+        action: action(e.attr("action"), url, base),
+        method,
+        enctype,
+        id: e.attr("id").map(str::to_owned),
+        name: e.attr("name").map(str::to_owned),
+        fields: Vec::new(),
+        fields_truncated: false,
+    }
+}
+
+/// Every form and its controls: the first [`Limits::max_forms`] are kept;
+/// the rest are built and judged [`PAST_CHUNK`] at a time and dropped (a cap
+/// limits what is kept, never what is judged, and never what is held), their
+/// refusals going straight into a bounded list.
 pub(super) fn forms(
     html: &Html,
     url: &Url,
     base: &Url,
     owners: &HashMap<Handle, Handle>,
     limits: &Limits,
+    names: &Names,
+    judge: Option<&Judge<'_>>,
 ) -> Forms {
     let mut out = Forms::default();
     let mut index: HashMap<Handle, usize> = HashMap::new();
     let mut by_id: HashMap<&str, usize> = HashMap::new();
+    // The forms past the cap: only where they are, built later.
+    let mut past: Vec<Handle> = Vec::new();
     let root = html.tree.root();
+    let mut count = 0_usize;
     for element in root.descendants().filter_map(ElementRef::wrap) {
         let e = element.value();
         if e.name() != "form" {
             continue;
         }
-        if out.forms.len() == limits.max_forms {
-            out.truncated = true;
-            break;
-        }
-        let at = out.forms.len();
-        index.insert(element.id(), at);
+        index.insert(element.id(), count);
         if let Some(id) = e.attr("id") {
-            by_id.entry(id).or_insert(at);
+            by_id.entry(id).or_insert(count);
         }
-        let method = match e.attr("method").map(|m| m.trim().to_ascii_lowercase()) {
-            Some(m) if m == "post" => FormMethod::Post,
-            Some(m) if m == "dialog" => FormMethod::Dialog,
-            _ => FormMethod::Get,
-        };
-        let enctype = match e.attr("enctype").map(|m| m.trim().to_ascii_lowercase()) {
-            Some(m) if m == "multipart/form-data" => Enctype::Multipart,
-            Some(m) if m == "text/plain" => Enctype::TextPlain,
-            _ => Enctype::UrlEncoded,
-        };
-        out.forms.push(Form {
-            action: action(e.attr("action"), url, base),
-            method,
-            enctype,
-            id: e.attr("id").map(str::to_owned),
-            name: e.attr("name").map(str::to_owned),
-            fields: Vec::new(),
-            fields_truncated: false,
-        });
+        if count < limits.max_forms {
+            out.forms.push(build_form(e, url, base));
+        } else {
+            past.push(element.id());
+        }
+        count += 1;
     }
-    if out.forms.is_empty() {
+    if count == 0 {
         return out;
     }
+    // Each control's owner, once: (owner, control) in document order.
+    let mut owned: Vec<(usize, Handle)> = Vec::new();
     for element in root.descendants().filter_map(ElementRef::wrap) {
         if !matches!(
             element.value().name(),
@@ -230,7 +260,7 @@ pub(super) fn forms(
         ) {
             continue;
         }
-        let owner = match (element.value().attr("form"), owners.get(&element.id())) {
+        let parent = match (element.value().attr("form"), owners.get(&element.id())) {
             // An explicit owner wins, and names no form when the id is not
             // a form's.
             (Some(id), _) => by_id.get(id).copied(),
@@ -239,14 +269,55 @@ pub(super) fn forms(
                 .ancestors()
                 .find_map(|a| index.get(&a.id()).copied()),
         };
-        let Some(form) = owner.and_then(|at| out.forms.get_mut(at)) else {
-            continue;
-        };
-        if form.fields.len() == limits.max_fields_per_form {
-            form.fields_truncated = true;
-            continue;
+        if let Some(parent) = parent {
+            owned.push((parent, element.id()));
         }
-        form.fields.push(field(element, limits));
+    }
+    // Stable: the controls of one form stay in document order.
+    owned.sort_by_key(|&(owner, _)| owner);
+    let controls_of = |lo: usize, hi: usize| {
+        let from = owned.partition_point(|&(owner, _)| owner < lo);
+        let to = owned.partition_point(|&(owner, _)| owner < hi);
+        &owned[from..to]
+    };
+    let attach = |form: &mut Form, controls: &[(usize, Handle)], owner: usize| {
+        for &(_, id) in controls.iter().filter(|&&(o, _)| o == owner) {
+            if form.fields.len() == limits.max_fields_per_form {
+                form.fields_truncated = true;
+                continue;
+            }
+            if let Some(element) = html.tree.get(id).and_then(ElementRef::wrap) {
+                form.fields.push(field(html, names, element, limits));
+            }
+        }
+    };
+    let kept = out.forms.len();
+    for at in 0..kept {
+        let controls = controls_of(at, at + 1);
+        if let Some(form) = out.forms.get_mut(at) {
+            attach(form, controls, at);
+        }
+    }
+    if past.is_empty() {
+        return out;
+    }
+    out.truncated = true;
+    let mut refused = RefusalSet::default();
+    for (n, chunk) in past.chunks(PAST_CHUNK).enumerate() {
+        let lo = kept + n * PAST_CHUNK;
+        let controls = controls_of(lo, lo + chunk.len());
+        for (k, id) in chunk.iter().enumerate() {
+            let Some(element) = html.tree.get(*id).and_then(ElementRef::wrap) else {
+                continue;
+            };
+            let mut form = build_form(element.value(), url, base);
+            attach(&mut form, controls, lo + k);
+            if let Some(judge) = judge {
+                for refusal in (judge.form)(&form) {
+                    refused.add(&mut out.refusals, &mut out.refusals_cut, refusal);
+                }
+            }
+        }
     }
     out
 }

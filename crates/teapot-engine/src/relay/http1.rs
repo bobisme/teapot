@@ -1343,6 +1343,7 @@ where
                         ctx,
                         &query,
                         fl.h2_plan.as_ref().map(|plan| plan.authority().as_bytes()),
+                        fl.ex.dial_request_body(),
                     )
                     .await
                 }

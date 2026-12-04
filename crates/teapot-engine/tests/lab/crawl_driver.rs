@@ -18,8 +18,8 @@ use teapot_engine::browser::cdp::{self, Cdp, Pipes};
 use teapot_engine::clock::Clock as _;
 use teapot_engine::crawl::browser::driver::{
     CookieParam, Driver, DriverConfig, DriverError, ElementKind, ElementProblem, MAX_ELEMENTS,
-    MAX_FILL, MAX_HREF, MAX_LABEL, MAX_LINKS, MAX_RESULT_BYTES, MAX_ROUTE_CHANGES, MAX_SELECTOR,
-    MAX_URL, Pace, PageDriver as _, RouteChangeKind, SCRIPT, SCRIPT_BUDGET, SameSite,
+    MAX_FILL, MAX_HREF, MAX_LABEL, MAX_LINKS, MAX_MATCH, MAX_RESULT_BYTES, MAX_ROUTE_CHANGES,
+    MAX_SELECTOR, MAX_URL, Pace, PageDriver as _, RouteChangeKind, SCRIPT, SCRIPT_BUDGET, SameSite,
 };
 use teapot_lab::clock::{DEFAULT_BASE, ManualClock};
 
@@ -999,6 +999,7 @@ fn the_script_file_and_the_rust_limits_agree() {
         ("MAX_ELEMENTS", MAX_ELEMENTS),
         ("MAX_LINKS", MAX_LINKS),
         ("MAX_LABEL", MAX_LABEL),
+        ("MAX_MATCH", MAX_MATCH),
         ("MAX_SELECTOR", MAX_SELECTOR),
         ("MAX_HREF", MAX_HREF),
         ("MAX_FILL", MAX_FILL),

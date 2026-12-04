@@ -222,6 +222,12 @@ pub struct CrawlStartArgs {
     /// listed, not fetched; `follow`: fetched. Never obeyed as a rule.
     #[serde(default)]
     pub robots: Option<RobotsChoice>,
+    /// Follow the links and forms the avoid rule skips (logout, delete,
+    /// a setting's `?phpids=on`, a `GET` form with a password field, ...).
+    /// They change state on the target and can end the session; needs
+    /// `--yes` off a terminal.
+    #[serde(default)]
+    pub include_destructive: bool,
     /// Wait for the crawl to end and print its result (Ctrl-C stops the
     /// crawl).
     #[serde(default)]
@@ -295,6 +301,15 @@ pub struct CrawlCut {
     pub pages_cut: u64,
     /// Pages with more links than are read (10,000 a page).
     pub links_truncated: u64,
+    /// Destinations refused among the links past a page's cap: every link
+    /// is judged, only the refused ones are kept.
+    #[serde(default)]
+    pub link_refusals: u64,
+    /// A page's links were not all judged: the crawl stopped with reason
+    /// `link-evidence-incomplete`, the queue was withdrawn and a browser
+    /// crawl's boundary refuses every later safe request.
+    #[serde(default)]
+    pub link_evidence_incomplete: bool,
     /// Pages with more forms than are read.
     pub forms_truncated: u64,
     /// Scripts, JSON, source maps, `robots.txt` or sitemaps with more URLs
@@ -339,6 +354,10 @@ pub struct CrawlSettings {
     pub forms: String,
     /// `list` or `follow`.
     pub robots: String,
+    /// `--include-destructive`: the avoid rules are off, so logout, delete,
+    /// setting and password-form links and forms are requested.
+    #[serde(default)]
+    pub include_destructive: bool,
 }
 
 /// A crawl: what `crawl start`, `crawl status` and `crawl stop` answer, and
@@ -566,6 +585,11 @@ pub struct AvoidedAction {
     pub label: String,
     /// The avoid word that matched.
     pub rule: String,
+    /// `boundary` when the job's listener refused the request (a script's
+    /// own `fetch`, a submit the page made); absent for an action the
+    /// explorer did not try.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// A request the job refused, as listed.
@@ -756,8 +780,12 @@ impl Command for CrawlStart {
          default (`teapot sessions use`) applies. Each request is judged by the scope and the \
          pass when it is sent, and spends a unit; a refused one costs nothing and is listed \
          by reason. Links and forms whose URL, text or name says logout, delete and the like \
-         ([crawl] avoid adds words) are never requested: they are listed as avoided with the \
-         word that matched. GET forms are submitted with typed dummy values; POST forms only \
+         ([crawl] avoid adds words), links whose query sets a flag or a setting \
+         (?action=disable, ?phpids=on, ?security=high, ?debug=off) and GET forms with a \
+         password field are never requested: they are listed as avoided with the \
+         rule that matched; --include-destructive requests them anyway (it changes state on \
+         the target and so needs --yes off a terminal). Relative links follow the page's \
+         first <base href> (http or https only). GET forms are submitted with typed dummy values; POST forms only \
          with --forms all, which changes state on the target and so needs --yes off a \
          terminal. robots.txt is read for discovery and never obeyed as a rule: its Disallow \
          paths are listed, not fetched, unless --robots follow. A host that answers with \
@@ -863,7 +891,7 @@ impl Command for CrawlStart {
     ]);
 
     fn destructive(args: &CrawlStartArgs) -> Destructive {
-        if !args.dry_run && args.forms == Some(FormsChoice::All) {
+        if !args.dry_run && (args.forms == Some(FormsChoice::All) || args.include_destructive) {
             Destructive::Confirm
         } else {
             Destructive::Reversible
@@ -1094,6 +1122,7 @@ mod record_tests {
         ("browser.avoided_actions[].label", "a button label"),
         ("browser.avoided_actions[].rule", "the avoid word"),
         ("browser.avoided_actions[].selector", "a CSS selector"),
+        ("browser.avoided_actions[].source", "a word (`boundary`)"),
         ("browser.caps[].reason", "a reason word"),
         ("browser.executable", "a file path"),
         ("browser.found_by", "a word"),

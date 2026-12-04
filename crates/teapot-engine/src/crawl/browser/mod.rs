@@ -105,13 +105,13 @@ use teapot_api::commands::crawl::{
     AvoidedAction, BrowserCrawl, CrawlReport, LISTED, LoggedOutSeen, ReasonCount, RefusedSeen,
 };
 use teapot_core::cookie::CookieRequest;
-use teapot_core::crawl::{Expect, Frontier, Method, Options, Summary};
+use teapot_core::crawl::{Expect, Frontier, Item, Method, Options, Summary};
 use teapot_core::discover::Url;
 use teapot_core::session::{SessionName, SessionRef};
 
 use self::driver::{
-    Activity, CookieParam, Driver, DriverConfig, DriverError, Elements, Navigation, Pace,
-    PageDriver, Quiet, Routes,
+    Activity, CookieParam, Driver, DriverConfig, DriverError, Elements, FormRequest, Navigation,
+    Pace, PageDriver, Quiet, Routes,
 };
 use self::explore::{AvoidList, Budget, ExploreConfig, Explorer, PageReport, SkipReason};
 use crate::browser::cdp::{self, Cdp, CdpError};
@@ -450,6 +450,16 @@ impl PageDriver for Watched<'_> {
         let r = self.driver.routes();
         self.done(r)
     }
+    fn forms_from(&mut self, start: usize) -> Result<Routes, DriverError> {
+        self.guard()?;
+        let r = self.driver.forms_from(start);
+        self.done(r)
+    }
+    fn routes_from(&mut self, start: usize) -> Result<Routes, DriverError> {
+        self.guard()?;
+        let r = self.driver.routes_from(start);
+        self.done(r)
+    }
     fn click(&mut self, selector: &str) -> Result<(), DriverError> {
         self.guard()?;
         let r = self.driver.click(selector);
@@ -463,6 +473,11 @@ impl PageDriver for Watched<'_> {
     fn submit(&mut self, selector: &str) -> Result<(), DriverError> {
         self.guard()?;
         let r = self.driver.submit(selector);
+        self.done(r)
+    }
+    fn form_request(&mut self, selector: &str) -> Result<FormRequest, DriverError> {
+        self.guard()?;
+        let r = self.driver.form_request(selector);
         self.done(r)
     }
     fn back(&mut self) -> Result<bool, DriverError> {
@@ -707,6 +722,7 @@ fn record(progress: &mut Progress, page: &PageReport) {
             selector: skip.selector.clone(),
             label: skip.label.clone(),
             rule: skip.rule.clone().unwrap_or_default(),
+            source: None,
         });
     }
     for cap in &page.caps {
@@ -726,6 +742,22 @@ fn record(progress: &mut Progress, page: &PageReport) {
 }
 
 /// The crawl thread's body (module docs). Its failure goes to `shared`.
+/// A page's routes into the frontier, after the destinations it refused: a
+/// refusal holds for the whole crawl.
+fn queue_routes<S: Fn(&Url) -> bool>(frontier: &mut Frontier<S>, item: &Item, page: &PageReport) {
+    for (url, rule) in &page.refused_routes {
+        if let Ok(url) = Url::parse(url) {
+            frontier.refuse(&url, rule);
+        }
+    }
+    for route in &page.routes {
+        frontier.push_rendered(item, route, "route");
+    }
+    if page.link_evidence_incomplete {
+        frontier.set_link_evidence_incomplete();
+    }
+}
+
 fn crawl(
     plan: &BrowserPlan,
     launcher: &mut dyn Launcher,
@@ -747,7 +779,8 @@ fn crawl(
         frontier.seed(seed);
     }
     let avoid = AvoidList::from_avoid(plan.options.avoid.clone());
-    let mut explorer = Explorer::new(plan.explore, avoid, env.clock.clone());
+    let mut explorer = Explorer::new(plan.explore, avoid, env.clock.clone())
+        .with_boundary(Arc::clone(&env.boundary));
     let mut budget = Budget {
         actions: plan.max_actions,
         deadline: Some(env.clock.monotonic().saturating_add(plan.max_time)),
@@ -780,13 +813,14 @@ fn crawl(
             };
             explorer.explore(&mut watched, item.url.as_str(), &explore_scope, &mut budget)
         };
-        for route in &page.routes {
-            frontier.push_rendered(&item, route, "route");
-        }
+        queue_routes(&mut frontier, &item, &page);
         {
             let mut progress = locked(&shared.progress);
             record(&mut progress, &page);
             progress.summary = Some(frontier.summary());
+        }
+        if page.link_evidence_incomplete {
+            break Some(crate::crawl::http::link_evidence_failure(&item));
         }
         if shared.cancelled() {
             break None;
@@ -836,6 +870,7 @@ struct ThreadEnv {
     proxy: SocketAddr,
     scope: ScopeFn,
     clock: SharedClock,
+    boundary: Arc<crate::jobs::StateBoundary>,
 }
 
 // ---- the task -------------------------------------------------------------------------
@@ -910,6 +945,22 @@ fn fill(report: &mut CrawlReport, shared: &Shared, job: &JobRef, env: &BrowserEn
         })
         .collect();
     browser.avoided_actions.clone_from(&progress.avoided);
+    // What the listener refused on its own: a script's fetch, a submit the
+    // page made (bn-2ixs).
+    if let Some(boundary) = job.state_boundary() {
+        for (url, rule) in boundary.hits() {
+            browser.avoided_actions_count = browser.avoided_actions_count.saturating_add(1);
+            if browser.avoided_actions.len() < LISTED {
+                browser.avoided_actions.push(AvoidedAction {
+                    page: String::new(),
+                    selector: String::new(),
+                    label: clip(&url),
+                    rule,
+                    source: Some("boundary".to_owned()),
+                });
+            }
+        }
+    }
     browser.skipped_actions = progress
         .skipped
         .iter()
@@ -1028,6 +1079,12 @@ pub async fn run_in_job(
     live: &Live,
 ) -> (CrawlReport, Option<CrawlFailure>) {
     let mut report = live.snapshot();
+    let boundary = Arc::new(crate::jobs::StateBoundary::new(
+        plan.options.avoid.clone(),
+        plan.seeds.iter().map(|u| u.as_str().to_owned()).collect(),
+        plan.options.forms == teapot_core::crawl::FormsMode::All,
+    ));
+    job.set_state_boundary(Arc::clone(&boundary));
     let watchdog = polls(plan.watchdog);
     let shared = Arc::new(Shared {
         cancel: AtomicBool::new(false),
@@ -1045,6 +1102,7 @@ pub async fn run_in_job(
         proxy: env.proxy,
         scope: Arc::clone(&env.scope),
         clock: env.clock.clone(),
+        boundary,
     };
     let thread = {
         let shared = Arc::clone(&shared);

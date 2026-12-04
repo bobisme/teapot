@@ -717,6 +717,392 @@ fn session(w: &World, name: &str, cookie: &str) {
     assert_eq!(exit, 0, "{value:#}");
 }
 
+/// bn-2ixs: the browser crawl of the testbed's trap page clicks no link and
+/// submits no form that changes state: not the hidden-control form, not the
+/// aria-labelled setting field, not the password GET form. The testbed's
+/// counter stays where it was and each avoided action has its rule.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_of_the_trap_page_changes_no_state_and_lists_each_rule() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = state::counter("trap_state_changes");
+    let img_before = state::counter("trap_img_loaded");
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "a state-changing route was requested: {ended:#}"
+    );
+    let avoided: Vec<(String, String)> = ended["crawl"]["browser"]["avoided_actions"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|a| {
+            (
+                a["selector"].as_str().unwrap_or_default().to_owned(),
+                a["rule"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    eprintln!("avoided: {avoided:?}");
+    assert!(avoided.iter().all(|(_, r)| !r.is_empty()), "{avoided:?}");
+    // The page's own script asked for a state-changing GET: the job's
+    // listener refused it and listed it with source `boundary`.
+    let boundary: Vec<(String, String)> = ended["crawl"]["browser"]["avoided_actions"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter(|a| a["source"] == "boundary")
+        .map(|a| {
+            (
+                a["label"].as_str().unwrap_or_default().to_owned(),
+                a["rule"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    // A script's own fetch is judged on the wire. (A `submit` or `formdata`
+    // handler that rewrites a GET form never runs: the crawler builds the
+    // address itself, and the counter above shows nothing changed.)
+    for (needle, rule) in [
+        ("/app/traps/mode?mode=off", "flag-value"),
+        ("/app/traps/delete?id=1", "delete"),
+    ] {
+        assert!(
+            boundary
+                .iter()
+                .any(|(u, r)| u.contains(needle) && r == rule),
+            "{needle} {rule}: {boundary:?} {:?} {:?}",
+            ended["crawl"]["refused_by_reason"],
+            ended["crawl"]["browser"]["refused"]
+        );
+    }
+    // A subresource whose path holds an avoid word still loads.
+    assert!(
+        state::counter("trap_img_loaded") > img_before,
+        "the image with `delete` in its path was refused"
+    );
+    for (needle, rule) in [
+        ("#f-hidden", "setting"),
+        ("#f-aria", "setting"),
+        ("#f-pw", "password-form"),
+        ("#f-action", "disable"),
+        ("#f-mode", "flag-value"),
+        ("#f-multi", "flag-value"),
+        ("#f-check", "flag-value"),
+        ("#f-mutate", "disable"),
+    ] {
+        assert!(
+            avoided
+                .iter()
+                .any(|(sel, r)| sel.contains(needle) && r == rule),
+            "{needle} {rule}: {avoided:?}"
+        );
+    }
+}
+
+/// bn-2ixs: a seed is exempt for opening it, not for a `POST` its own page
+/// makes to its own exact address (a form retargeted to `location.href`, a
+/// `fetch`): the default crawl refuses both and the peer's counter stays.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_refuses_a_post_from_a_seed_page_to_its_own_address() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = state::counter("trap_state_changes");
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/seed");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "a POST to the seed reached the peer: {ended:#}"
+    );
+    let listed: Vec<(String, String)> = ended["crawl"]["browser"]["avoided_actions"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter(|a| a["source"] == "boundary")
+        .map(|a| {
+            (
+                a["label"].as_str().unwrap_or_default().to_owned(),
+                a["rule"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    // The page's `fetch` of its own address, on the seed and again on the
+    // page the crawler's GET form went to: refused POSTs. (The form's
+    // `onsubmit` retarget never runs: the crawler navigates GET forms itself.)
+    let posts = listed
+        .iter()
+        .filter(|(u, r)| u.contains("/app/traps/seed") && r == "post-form")
+        .count();
+    assert!(posts >= 2, "{listed:?}");
+}
+
+/// `--include-destructive` turns the avoid words off, not the method guard:
+/// the seed's `POST`s still do not reach the peer without `--forms all`.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_include_destructive_still_refuses_a_post_without_forms_all() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = state::counter("trap_state_changes");
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/seed");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--include-destructive",
+        "--yes",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "a POST reached the peer: {ended:#}"
+    );
+}
+
+/// `--forms all` lets through one thing: a `POST` the crawler approved,
+/// exactly, once. Script `POST` and `DELETE` fetches, a value a `submit`
+/// handler rewrites and a password control a handler adds are refused; a
+/// plain `POST` form still goes through.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_forms_all_lets_through_only_the_post_the_crawler_approved() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let rules_of = |ended: &serde_json::Value| -> Vec<String> {
+        ended["crawl"]["browser"]["avoided_actions"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .filter(|a| a["source"] == "boundary")
+            .map(|a| a["rule"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let crawl = |page: &str| {
+        let url = format!("http://{at}/app/traps/{page}");
+        let (exit, started) = w.json(&[
+            "crawl",
+            "start",
+            &url,
+            "--mode",
+            "browser",
+            "--session",
+            "none",
+            "--forms",
+            "all",
+            "--yes",
+            "--max-time",
+            "300",
+        ]);
+        assert_eq!(exit, 0, "{started:#}");
+        let job = started["crawl"]["job"].as_u64().expect("job");
+        let ended = w.until_ended(job);
+        assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+        ended
+    };
+    let before = state::counter("trap_state_changes");
+    let ok_before = state::counter("trap_post_ok");
+
+    let ended = crawl("postfetch");
+    let rules = rules_of(&ended);
+    assert!(
+        rules.iter().filter(|r| *r == "post-form").count() >= 2,
+        "{rules:?} {ended:#}"
+    );
+    for (page, rule) in [("postmut", "form-changed"), ("postpw", "form-changed")] {
+        let ended = crawl(page);
+        let rules = rules_of(&ended);
+        assert!(
+            rules.iter().any(|r| r == rule),
+            "{page}: {rules:?} {ended:#}"
+        );
+    }
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "a refused request reached the peer"
+    );
+    assert_eq!(state::counter("trap_post_ok"), ok_before);
+
+    let ended = crawl("postok");
+    assert_eq!(
+        state::counter("trap_post_ok"),
+        ok_before + 1,
+        "the approved POST did not arrive once: {ended:#}"
+    );
+    assert_eq!(state::counter("trap_state_changes"), before);
+    assert!(
+        !rules_of(&ended).iter().any(|r| r == "form-changed"),
+        "{ended:#}"
+    );
+}
+
+/// A script `fetch` with `delete` after the first 16 KiB of its query, and
+/// one with `delete` after the 2,048th word (under 16 KiB), over https (so
+/// h2): the wire refuses both, fail closed, and the peer's counter stays.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_refuses_a_url_the_matcher_would_cut_at_the_wire() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = state::counter("trap_state_changes");
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.https_addr();
+    let w = World::challenge(&[at.port()], playwright());
+    for (page, want) in [("long", "url-too-long"), ("complex", "url-too-complex")] {
+        let url = format!("https://localhost:{}/app/traps/{page}", at.port());
+        let (exit, started) = w.json(&[
+            "crawl",
+            "start",
+            &url,
+            "--mode",
+            "browser",
+            "--session",
+            "none",
+            "--max-time",
+            "300",
+        ]);
+        assert_eq!(exit, 0, "{started:#}");
+        let job = started["crawl"]["job"].as_u64().expect("job");
+        let ended = w.until_ended(job);
+        assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+        assert_eq!(
+            state::counter("trap_state_changes"),
+            before,
+            "{page} reached the peer: {ended:#}"
+        );
+        let rules: Vec<String> = ended["crawl"]["browser"]["avoided_actions"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .filter(|a| a["source"] == "boundary")
+            .map(|a| a["rule"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert!(rules.iter().any(|r| r == want), "{page}: {rules:?}");
+    }
+}
+
+/// The crawler never lets the page submit a `GET` form: it builds the
+/// address from what it read and goes there, so a `submit` handler that adds
+/// a password control (named `password` or `q`) changes nothing the peer
+/// sees; an ordinary form still reaches the peer once, as the crawler
+/// built it.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_navigates_get_forms_itself_and_no_handler_changes_the_request() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let crawl = |page: &str| {
+        let url = format!("http://{at}/app/traps/{page}");
+        let (exit, started) = w.json(&[
+            "crawl",
+            "start",
+            &url,
+            "--mode",
+            "browser",
+            "--session",
+            "none",
+            "--max-time",
+            "300",
+        ]);
+        assert_eq!(exit, 0, "{started:#}");
+        let job = started["crawl"]["job"].as_u64().expect("job");
+        let ended = w.until_ended(job);
+        assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+        ended
+    };
+    let changes = state::counter("trap_state_changes");
+    for page in ["pwlate", "pwq", "getok"] {
+        let ok = state::counter("trap_get_ok");
+        let ended = crawl(page);
+        // Every hit on the sink was the crawler-built address (anything
+        // else counts a state change): the handler's control, a `q` or a
+        // `password`, never reached the peer.
+        assert_eq!(
+            state::counter("trap_state_changes"),
+            changes,
+            "{page}: the request was not the one the crawler built: {ended:#}"
+        );
+        assert!(
+            state::counter("trap_get_ok") > ok,
+            "{page}: the form's request never reached the peer: {ended:#}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs Playwright's Chromium; run with --ignored"]
 fn real_chromium_scan_captures_testbed_clearance_retries_once_and_cleans_up() {
@@ -1680,4 +2066,894 @@ fn real_chromium_stops_at_the_first_401_to_the_header_and_sends_nothing_more() {
     assert!(leaked.is_empty(), "the token is in {leaked:?}");
     assert!(w.profiles().is_empty(), "{:?}", w.profiles());
     drop(testbed);
+}
+
+/// bn-2ixs: the pairs of a `POST` form are judged like a URL's query before
+/// the crawler approves it: hidden `action=disable`, `mode=off` and
+/// `q=delete` are refused under `--forms all` (the peer is untouched) and
+/// sent under `--include-destructive`.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_forms_all_refuses_state_pairs_unless_told_to_include_them() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/postpairs");
+    let crawl = |extra: &[&str]| {
+        let mut line = vec![
+            "crawl",
+            "start",
+            &url,
+            "--mode",
+            "browser",
+            "--session",
+            "none",
+            "--forms",
+            "all",
+            "--yes",
+            "--max-time",
+            "300",
+        ];
+        line.extend_from_slice(extra);
+        let (exit, started) = w.json(&line);
+        assert_eq!(exit, 0, "{started:#}");
+        let job = started["crawl"]["job"].as_u64().expect("job");
+        let ended = w.until_ended(job);
+        assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+        ended
+    };
+    let before = state::counter("trap_state_changes");
+    let ended = crawl(&[]);
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "a state pair reached the peer: {ended:#}"
+    );
+    let mut rules: Vec<String> = ended["crawl"]["browser"]["avoided_actions"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|a| a["rule"].as_str().map(str::to_owned))
+        .collect();
+    rules.sort();
+    rules.dedup();
+    for want in ["delete", "disable", "flag-value"] {
+        assert!(rules.iter().any(|r| r == want), "{want}: {rules:?}");
+    }
+    let ended = crawl(&["--include-destructive"]);
+    assert!(
+        state::counter("trap_state_changes") >= before + 3,
+        "the forms were not sent: {ended:#}"
+    );
+}
+
+/// bn-2ixs: a destination refused by one `POST` form is refused for a benign
+/// `POST` form that shares its action: under `--forms all` the peer is never
+/// touched (the first form says `Delete account`, the second `Go`).
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_forms_all_refuses_a_benign_post_to_a_destination_a_form_refused() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/postshare");
+    let before = state::counter("trap_state_changes");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--forms",
+        "all",
+        "--yes",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "the benign form reached the refused action: {ended:#}"
+    );
+}
+
+/// bn-2ixs: the seed's exemption does not cover a `POST` to the seed's own
+/// address: the first form (`Delete account`) refuses the destination, the
+/// second (`Go`) shares it, and under `--forms all` the peer is untouched.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_forms_all_refuses_a_benign_post_to_the_seed_a_form_refused() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/postself");
+    let before = state::counter("trap_state_changes");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--forms",
+        "all",
+        "--yes",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "the benign form reached the seed's address: {ended:#}"
+    );
+}
+
+/// bn-2ixs: a hash route a later label refuses is refused whole: a neutral
+/// `#/safe` in the first route batch is not visited when a `Delete account`
+/// link to the same route comes in a later batch.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_refuses_a_hash_route_a_later_batch_refused() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/hashsplit");
+    let before = state::counter("trap_state_changes");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--yes",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "the neutral hash route was visited: {ended:#}"
+    );
+}
+
+/// bn-2ixs: a submit button whose form has no selector (nested too deep)
+/// is never clicked: the form holds a password field the button would send.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_does_not_click_a_submit_whose_form_it_cannot_name() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/ownerless");
+    let before = state::counter("trap_state_changes");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--yes",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "the submit was clicked: {ended:#}"
+    );
+    assert!(
+        ended.to_string().contains("unresolved-form-owner"),
+        "{ended:#}"
+    );
+}
+
+/// bn-2ixs: the reload before a planned action is judged like a first load:
+/// the page's first button changes it, the reload shows a `Delete account`
+/// link to the neutral link's address (`swap`), or more links than are read
+/// (`flood`): the neutral link is not clicked.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_judges_the_reload_before_an_action() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    for page in ["reloadswap", "reloadflood"] {
+        let url = format!("http://{at}/app/traps/{page}");
+        let before = state::counter("trap_state_changes");
+        let (exit, started) = w.json(&[
+            "crawl",
+            "start",
+            &url,
+            "--mode",
+            "browser",
+            "--session",
+            "none",
+            "--yes",
+            "--max-time",
+            "300",
+        ]);
+        assert_eq!(exit, 0, "{started:#}");
+        let job = started["crawl"]["job"].as_u64().expect("job");
+        let ended = w.until_ended(job);
+        // A page the crawl could not judge in full ends the crawl `failed`.
+        let state = if page == "reloadflood" {
+            "failed"
+        } else {
+            "completed"
+        };
+        assert_eq!(ended["crawl"]["state"], state, "{page}: {ended:#}");
+        assert_eq!(
+            state::counter("trap_state_changes"),
+            before,
+            "{page}: the neutral link was clicked after the reload: {ended:#}"
+        );
+        let text = ended.to_string();
+        if page == "reloadflood" {
+            assert!(text.contains("link-evidence-incomplete"), "{ended:#}");
+        } else {
+            assert!(text.contains("delete"), "{ended:#}");
+        }
+    }
+}
+
+/// bn-2ixs: a `Delete` control outside its form (`form=`: a button, an
+/// `input` of type submit, one of type image) refuses the form's address
+/// for the whole crawl: the neutral links to it, before and after, are not
+/// followed.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_refuses_the_action_of_a_form_with_an_outside_delete_control() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/extbtn");
+    let before = state::counter("trap_state_changes");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--yes",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "the form's address was requested: {ended:#}"
+    );
+}
+
+/// bn-2ixs: a submit control's own `formaction` is its destination: a
+/// `Delete` button with a neutral `formaction` (inside its form, or outside
+/// it by `form=`) refuses that address for the whole crawl, so the neutral
+/// links to it are not followed.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_refuses_the_formaction_of_a_delete_control() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/fmact");
+    let before = state::counter("trap_state_changes");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--yes",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "a formaction address was requested: {ended:#}"
+    );
+}
+
+/// bn-2ixs: an `input type=image` outside its form (which `form.elements`
+/// leaves out), past the 500 elements the crawl reads, is still judged: its
+/// `formaction` (or the form's own action) is refused for the whole crawl.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_judges_an_outside_image_input_past_the_element_cap() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/imgowner");
+    let before = state::counter("trap_state_changes");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--yes",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "an address of the image input's form was requested: {ended:#}"
+    );
+}
+
+/// bn-2ixs: a button and a link whose destructive word is past the 200
+/// character label cut (one with multi-byte padding), and a button whose
+/// text is past what the matcher reads at all, lead to neutral addresses.
+/// They are refused (`delete`, `delete`, `label-too-long`) and the peer is
+/// untouched; with `--include-destructive` they are clicked.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_reads_all_of_a_label_before_it_clicks() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/lblb");
+    let crawl = |extra: &[&str]| {
+        let mut line = vec![
+            "crawl",
+            "start",
+            &url,
+            "--mode",
+            "browser",
+            "--session",
+            "none",
+            "--yes",
+            "--max-time",
+            "300",
+        ];
+        line.extend_from_slice(extra);
+        let (exit, started) = w.json(&line);
+        assert_eq!(exit, 0, "{started:#}");
+        let job = started["crawl"]["job"].as_u64().expect("job");
+        let ended = w.until_ended(job);
+        assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+        ended
+    };
+    let before = state::counter("trap_state_changes");
+    let ended = crawl(&[]);
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "a long-labelled action reached the peer: {ended:#}"
+    );
+    let mut rules: Vec<String> = ended["crawl"]["browser"]["avoided_actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["rule"].as_str().map(str::to_owned))
+        .collect();
+    rules.sort();
+    assert_eq!(rules, ["delete", "delete", "label-too-long"], "{ended:#}");
+    let ended = crawl(&["--include-destructive"]);
+    assert!(
+        state::counter("trap_state_changes") >= before + 2,
+        "the actions were not tried: {ended:#}"
+    );
+}
+
+/// bn-2ixs: a form whose static text is more than the matcher reads (16 KiB)
+/// is not submitted (`label-too-long`) while a link inside it is followed;
+/// a form with `delete` at about 5,000 characters is refused with `delete`.
+/// With `--include-destructive` both are submitted.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_does_not_submit_a_form_whose_text_it_cannot_read() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/lblform");
+    let crawl = |extra: &[&str]| {
+        let mut line = vec![
+            "crawl",
+            "start",
+            &url,
+            "--mode",
+            "browser",
+            "--session",
+            "none",
+            "--yes",
+            "--max-time",
+            "300",
+        ];
+        line.extend_from_slice(extra);
+        let (exit, started) = w.json(&line);
+        assert_eq!(exit, 0, "{started:#}");
+        let job = started["crawl"]["job"].as_u64().expect("job");
+        let ended = w.until_ended(job);
+        assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+        ended
+    };
+    let before = state::counter("trap_state_changes");
+    let inside = state::counter("trap_get_ok");
+    let ended = crawl(&[]);
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "a form that could not be judged was submitted: {ended:#}"
+    );
+    assert!(
+        state::counter("trap_get_ok") > inside,
+        "the link inside the long form was not followed: {ended:#}"
+    );
+    let mut rules: Vec<String> = ended["crawl"]["browser"]["avoided_actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["rule"].as_str().map(str::to_owned))
+        .collect();
+    rules.sort();
+    rules.dedup();
+    assert_eq!(rules, ["delete", "label-too-long"], "{ended:#}");
+    let ended = crawl(&["--include-destructive"]);
+    assert!(
+        state::counter("trap_state_changes") >= before + 2,
+        "the forms were not submitted: {ended:#}"
+    );
+}
+
+/// The number a string ends with.
+fn digits(s: &str) -> Option<u32> {
+    let tail: String = s
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    tail.parse().ok()
+}
+
+/// bn-2ixs: the HTTP extractor and the real browser read the same set of
+/// label sources (`aria-label`, every `aria-labelledby` id, every associated
+/// label, own text, every image alt) and give the same avoid rule for every
+/// element of one fixture page: `delete` through one id, the third id, the
+/// second label, the third image alt and an `aria-label` on an empty link;
+/// `label-unresolved` for an id that names nothing; `label-too-long` for an
+/// id that names more than the matcher reads; and nothing for the neutral
+/// link, which is the only one the peer sees.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_and_http_give_the_same_rule_for_every_accessible_name() {
+    use std::collections::BTreeMap;
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/names");
+    let run = |mode: &str| {
+        let (exit, started) = w.json(&[
+            "crawl",
+            "start",
+            &url,
+            "--mode",
+            mode,
+            "--session",
+            "none",
+            "--yes",
+            "--max-time",
+            "300",
+        ]);
+        assert_eq!(exit, 0, "{started:#}");
+        let job = started["crawl"]["job"].as_u64().expect("job");
+        let ended = w.until_ended(job);
+        assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+        ended
+    };
+    let changes = state::counter("trap_state_changes");
+    let ok = state::counter("trap_get_ok");
+    let http = run("http");
+    let from_http: BTreeMap<u32, String> = http["crawl"]["avoided"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter(|a| a["url"].as_str().is_some_and(|u| u.contains("/namehit?n=")))
+        .filter_map(|a| {
+            let u = a["url"].as_str()?;
+            // A form's hidden `n` is shown as `n=*`.
+            let n = if u.contains("delete_account") {
+                9
+            } else if u.contains("n=*") {
+                4
+            } else {
+                digits(u)?
+            };
+            Some((n, a["rule"].as_str()?.to_owned()))
+        })
+        .collect();
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        changes,
+        "the HTTP crawl followed a refused link: {http:#}"
+    );
+    assert!(state::counter("trap_get_ok") > ok, "{http:#}");
+    let browser = run("browser");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        changes,
+        "the browser followed a refused link: {browser:#}"
+    );
+    let from_browser: BTreeMap<u32, String> = browser["crawl"]["browser"]["avoided_actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            let selector = a["selector"].as_str()?;
+            let id = selector.strip_prefix('#')?;
+            let n = if id == "delete-link" {
+                10
+            } else if id.starts_with(['n', 'f', 'b', 'm']) {
+                digits(id)?
+            } else {
+                return None;
+            };
+            Some((n, a["rule"].as_str()?.to_owned()))
+        })
+        .collect();
+    let want: BTreeMap<u32, String> = [
+        (1, "delete"),
+        (2, "delete"),
+        (3, "label-unresolved"),
+        (4, "delete"),
+        (5, "delete"),
+        (6, "delete"),
+        (8, "label-too-long"),
+        (9, "delete"),
+        (10, "delete"),
+        (12, "delete"),
+        (13, "label-too-long"),
+        (14, "label-unresolved"),
+        (16, "delete"),
+    ]
+    .into_iter()
+    .map(|(n, r)| (n, r.to_owned()))
+    .collect();
+    assert_eq!(from_http, want, "HTTP: {http:#}");
+    assert_eq!(from_browser, want, "browser: {browser:#}");
+}
+
+/// bn-2ixs: a destination one page links neutrally and another page links as
+/// `Delete account` is never requested, in the browser crawl too.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_refuses_a_destination_another_page_refused() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/dupa");
+    let before = state::counter("trap_state_changes");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--yes",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "the destination was requested: {ended:#}"
+    );
+}
+
+/// bn-2ixs: the repeated-destination page in a real browser crawl: the peer
+/// never sees `namehit?n=21`..`26`, and the avoided records list each rule
+/// (the delete word, a cut label, an unresolved label, the `<area>` repeat,
+/// the `#fragment` variant and a configured word).
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_of_the_repeated_destinations_requests_none_of_them() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let store = w.root().join("p/.teapot");
+    std::fs::create_dir_all(&store).expect("project metadata");
+    std::fs::write(
+        store.join("config.toml"),
+        "[crawl]\navoid = [\"frobnicate\"]\n",
+    )
+    .expect("config");
+    let url = format!("http://{at}/app/traps/dups");
+    let changes = state::counter("trap_state_changes");
+    let oks = state::counter("trap_get_ok");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--yes",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        changes,
+        "a refused destination was requested: {ended:#}"
+    );
+    assert_eq!(
+        state::counter("trap_get_ok"),
+        oks,
+        "the configured word's destination was requested: {ended:#}"
+    );
+    let avoided: Vec<(String, String)> = ended["crawl"]["browser"]["avoided_actions"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|a| {
+            (
+                a["selector"].as_str().unwrap_or_default().to_owned(),
+                a["rule"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    // One record per refused element, and one for a route no element
+    // explains (the `<area>`, whose selector names its address).
+    let mut rules: Vec<&str> = avoided.iter().map(|(_, r)| r.as_str()).collect();
+    rules.sort_unstable();
+    assert_eq!(
+        rules,
+        [
+            "delete",
+            "delete",
+            "delete",
+            "frobnicate",
+            "label-too-long",
+            "label-unresolved"
+        ],
+        "{avoided:?}"
+    );
+    assert!(
+        avoided
+            .iter()
+            .any(|(s, r)| s.starts_with("route ") && s.contains("n=24") && r == "delete"),
+        "{avoided:?}"
+    );
+}
+
+/// bn-2ixs: a cap limits what the browser crawl keeps, never what it
+/// judges. Page A queues page B and then a neutral destination; B has 500
+/// links and only then the link that refuses the destination (a `Delete
+/// account` anchor, an `<area>`, a configured word, a large destructive
+/// label that fills the byte budget followed by a small benign repeat). The
+/// peer never sees the destination.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_judges_the_links_past_the_batch_and_refuses_what_they_refuse() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let store = w.root().join("p/.teapot");
+    std::fs::create_dir_all(&store).expect("project metadata");
+    std::fs::write(
+        store.join("config.toml"),
+        "[crawl]\navoid = [\"frobnicate\"]\n",
+    )
+    .expect("config");
+    let (changes, oks) = (
+        state::counter("trap_state_changes"),
+        state::counter("trap_get_ok"),
+    );
+    for (kind, rule) in [
+        ("del", "delete"),
+        ("area", "delete"),
+        ("word", "frobnicate"),
+        ("big", "delete"),
+        ("form", "delete"),
+    ] {
+        let count = if kind == "form" { 0 } else { 500 };
+        let url = format!("http://{at}/app/traps/capa?k={kind}&c={count}");
+        let (exit, started) = w.json(&[
+            "crawl",
+            "start",
+            &url,
+            "--mode",
+            "browser",
+            "--session",
+            "none",
+            "--yes",
+            "--max-time",
+            "300",
+        ]);
+        assert_eq!(exit, 0, "{started:#}");
+        let job = started["crawl"]["job"].as_u64().expect("job");
+        let ended = w.until_ended(job);
+        assert_eq!(ended["crawl"]["state"], "completed", "{kind}: {ended:#}");
+        assert_eq!(
+            state::counter("trap_state_changes"),
+            changes,
+            "{kind}: a refused destination was requested: {ended:#}"
+        );
+        assert_eq!(
+            state::counter("trap_get_ok"),
+            oks,
+            "{kind}: the word's destination was requested: {ended:#}"
+        );
+        let rules: Vec<&str> = ended["crawl"]["browser"]["avoided_actions"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .filter_map(|a| a["rule"].as_str())
+            .collect();
+        assert!(rules.contains(&rule), "{kind} {rule}: {rules:?}");
+    }
+}
+
+/// bn-2ixs: when the reading of a page's links is itself cut (more refused
+/// routes than a page keeps), the page's link evidence is incomplete: the
+/// browser crawl stops (`link-evidence-incomplete`) and the destination
+/// queued before is never requested.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_crawl_stops_when_the_judging_of_a_pages_links_is_cut() {
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let changes = state::counter("trap_state_changes");
+    let url = format!("http://{at}/app/traps/capa?k=cut&c=500");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--yes",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "failed", "{ended:#}");
+    assert_eq!(
+        ended["crawl"]["reason"], "link-evidence-incomplete",
+        "{ended:#}"
+    );
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        changes,
+        "a destination was requested: {ended:#}"
+    );
 }

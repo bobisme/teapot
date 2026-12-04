@@ -170,6 +170,11 @@ pub const KNOWN_COUNTERS: &[&str] = &[
     // bn-3pp4: the bearer area's accepted and refused requests.
     "bearer_ok",
     "bearer_refused",
+    // bn-2ixs: hits on the crawl traps (state-changing links and the form).
+    "trap_state_changes",
+    "trap_img_loaded",
+    "trap_post_ok",
+    "trap_get_ok",
 ];
 
 /// A live session: who it belongs to.

@@ -258,6 +258,13 @@ expression: pretty(schema)
           "selector": {
             "description": "The element's selector (target text).",
             "type": "string"
+          },
+          "source": {
+            "description": "`boundary` when the job's listener refused the request (a script's\nown `fetch`, a submit the page made); absent for an action the\nexplorer did not try.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -530,6 +537,18 @@ expression: pretty(schema)
           },
           "forms_truncated": {
             "description": "Pages with more forms than are read.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "link_evidence_incomplete": {
+            "default": false,
+            "description": "A page's links were not all judged: the crawl stopped with reason\n`link-evidence-incomplete`, the queue was withdrawn and a browser\ncrawl's boundary refuses every later safe request.",
+            "type": "boolean"
+          },
+          "link_refusals": {
+            "default": 0,
+            "description": "Destinations refused among the links past a page's cap: every link\nis judged, only the refused ones are kept.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -888,6 +907,11 @@ expression: pretty(schema)
           "forms": {
             "description": "`get` or `all`.",
             "type": "string"
+          },
+          "include_destructive": {
+            "default": false,
+            "description": "`--include-destructive`: the avoid rules are off, so logout, delete,\nsetting and password-form links and forms are requested.",
+            "type": "boolean"
           },
           "max_pages": {
             "description": "Requests queued in all.",

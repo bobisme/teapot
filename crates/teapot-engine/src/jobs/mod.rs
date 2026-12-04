@@ -145,6 +145,7 @@
 //! `listener.rs` (the per-job proxy listener) is bn-241n's. M4,
 //! notes/m4-layout.md.
 
+pub mod boundary;
 pub mod budget;
 pub mod lanes;
 pub mod listener;
@@ -156,7 +157,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use crate::text::stamp;
@@ -171,6 +172,7 @@ use teapot_store::jobs::{JobCharge, JobEnd, NewJob, PassRef};
 use teapot_store::send_refs::Accounting;
 use time::OffsetDateTime;
 
+pub use boundary::{FormApproval, StateBoundary, WireBody, WireRequest};
 pub use budget::{Account, Budget, Exhausted, JobPlan, RefusedRequest};
 pub use lanes::{
     Exclusive, GroupError, HostHold, HostKey, JobLane, JobWaiting, LaneError, LaneLapsed,
@@ -672,6 +674,8 @@ struct Shared {
     downs: Mutex<unreachable::HostDowns>,
     /// Requests skipped because their host was stopped.
     skipped: AtomicU64,
+    /// A crawl's state rules at the listener (`StateBoundary`).
+    boundary: OnceLock<Arc<StateBoundary>>,
     /// The session it sends as (`JobSpec::session`), for its listeners.
     session: Option<String>,
     /// The caller reference, when any.
@@ -1056,6 +1060,7 @@ impl Jobs {
                 u32::try_from(parts.limits.max_connect_failures).unwrap_or(u32::MAX),
             )),
             skipped: AtomicU64::new(0),
+            boundary: OnceLock::new(),
             session: spec.session.clone(),
             reference: spec.reference.as_ref().map(|r| r.reference.clone()),
             units: Mutex::new(UnitSource::Shared),
@@ -2412,6 +2417,19 @@ impl JobRef {
     pub fn own_traffic_refused(&self) {
         self.shared.account().own_traffic_refused();
         self.jobs.counted(&self.shared);
+    }
+}
+
+impl JobRef {
+    /// Turns the boundary on for this job's listeners (once).
+    pub fn set_state_boundary(&self, boundary: Arc<StateBoundary>) {
+        let _ = self.shared.boundary.set(boundary);
+    }
+
+    /// The boundary, when a crawl set one.
+    #[must_use]
+    pub fn state_boundary(&self) -> Option<&Arc<StateBoundary>> {
+        self.shared.boundary.get()
     }
 }
 

@@ -15,6 +15,7 @@
 //! | `active.rs` | planted active issues, their controls and fix switches (M5) | bn-1pp7 |
 //! | `race.rs` | the coupon race, the jittery and sleeping endpoints (M5) | bn-22hg |
 //! | `cookie_scope.rs` | cookie pages that let a lab test prove the CSRF check's `SameSite` memory (bn-g3fx) | bn-g3fx |
+//! | `crawl_traps.rs` | links a crawler must not follow, and a page with `<base href>` | bn-2ixs |
 //! | `bearer.rs` | the bearer area: pages and an API that accept only `Authorization: Bearer` (M5) | bn-3pp4 |
 //! | `identity.rs` | the caller's own profile and a leaky page showing any user's | bn-28z2 |
 //!
@@ -26,6 +27,7 @@ pub mod active;
 pub mod auth;
 pub mod bearer;
 pub mod cookie_scope;
+pub mod crawl_traps;
 pub mod passive;
 pub mod planted;
 pub mod race;

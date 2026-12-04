@@ -222,6 +222,7 @@ fn crawl_report() -> CrawlReport {
             rate: None,
             forms: "get".to_owned(),
             robots: "list".to_owned(),
+            include_destructive: false,
         },
         pages: 12,
         failed: 1,

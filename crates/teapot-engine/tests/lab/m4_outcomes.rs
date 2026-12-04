@@ -1295,6 +1295,7 @@ fn a_crawl_with_forms_all_submits_act_then_drop_once() {
                 rate: None,
                 forms: "all".to_owned(),
                 robots: "list".to_owned(),
+                include_destructive: false,
             };
             let used = SessionUsed {
                 name: None,

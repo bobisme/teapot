@@ -146,6 +146,28 @@ fn base_href_changes_resolution_but_not_an_empty_form_action() {
 }
 
 #[test]
+fn a_base_href_that_is_not_http_is_ignored() {
+    for base in [
+        "ftp://files.test/pub/",
+        "mailto:a@b.test",
+        "data:text/html,x",
+        "//cdn.test/",
+    ] {
+        let doc = page(&format!(r#"<base href="{base}"><a href="x">x</a>"#));
+        let want = if base.starts_with("//") {
+            "https://cdn.test/x"
+        } else {
+            "https://ex.test/dir/x"
+        };
+        assert_eq!(urls(&doc), [want], "{base}");
+    }
+    // The first <base> that has an href counts; a later one does not.
+    let doc =
+        page(r#"<base target="_top"><base href="/one/"><base href="/two/"><a href="x">x</a>"#);
+    assert_eq!(urls(&doc), ["https://ex.test/one/x"]);
+}
+
+#[test]
 fn a_relative_base_href_is_resolved_and_a_javascript_base_is_ignored() {
     let relative = page(r#"<base href="/other/"><a href="x">x</a>"#);
     assert_eq!(urls(&relative), ["https://ex.test/other/x"]);
@@ -1044,7 +1066,7 @@ proptest! {
         let effective = base
             .as_deref()
             .and_then(|b| page_url.join(b).ok())
-            .filter(|b| !matches!(b.scheme(), "data" | "javascript"))
+            .filter(|b| matches!(b.scheme(), "http" | "https"))
             .unwrap_or_else(|| page_url.clone());
         prop_assert_eq!(doc.base_url(), &effective);
         let expected = effective.join(&href).ok().filter(|u| matches!(u.scheme(), "http" | "https")).map(|mut u| {
@@ -1198,4 +1220,176 @@ fn bench_hostile_shapes() {
             forms.forms.len()
         );
     }
+}
+
+/// bn-2ixs: an offset in the decoded text maps back to the input exactly (or
+/// to the start of the invalid run it falls in), never later.
+#[test]
+fn offsets_map_back_through_invalid_bytes() {
+    // "ab", 0xFF, 0xFF, "cd", a cut three-byte sequence.
+    let input = b"ab\xFF\xFFcd\xE2\x82";
+    let (text, replaced) = super::decode(input);
+    assert_eq!(text, String::from_utf8_lossy(input));
+    assert_eq!(text.len(), 13);
+    let map = |p| super::input_offset(&replaced, p);
+    assert_eq!(map(0), 0);
+    assert_eq!(map(2), 2);
+    // Inside the first U+FFFD: the start of its bytes.
+    assert_eq!(map(3), 2);
+    assert_eq!(map(4), 2);
+    assert_eq!(map(5), 3);
+    assert_eq!(map(6), 3);
+    assert_eq!(map(8), 4);
+    assert_eq!(map(10), 6);
+    assert_eq!(map(13), 8);
+    // Never past the input, and never later than an exact count.
+    for pos in 0..=text.len() {
+        assert!(map(pos) <= pos.min(input.len()), "{pos}");
+    }
+}
+
+/// bn-2ixs: with many invalid bytes before it, a parser cap is reported at
+/// the original offset or before it, never after, so the tail starts early
+/// enough; `<` neutralising on top changes nothing.
+#[test]
+fn a_parser_cut_after_invalid_bytes_is_not_overstated() {
+    let url = Url::parse("http://in.test/").expect("a url");
+    let limits = Limits::DEFAULT;
+    for neutral in [false, true] {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0xFF; 1500]);
+        for _ in 0..1500 {
+            body.extend_from_slice(b"\xFFa");
+        }
+        let divs = 300;
+        if neutral {
+            // A tag with more attributes than allowed is turned into text.
+            body.extend_from_slice(b"<i");
+            for i in 0..300 {
+                body.extend_from_slice(format!(" a{i}").as_bytes());
+            }
+            body.extend_from_slice(b"></i>");
+        }
+        let divs_at = body.len();
+        for _ in 0..divs {
+            body.extend_from_slice(b"<div>");
+        }
+        body.extend_from_slice(&b" text".repeat(2000));
+        let doc = Document::parse(&body, &url, &limits);
+        let cut = doc.cut.expect("the nesting cap cuts the parse");
+        // 256 levels of 5 bytes, then at most a chunk of text.
+        assert!(
+            cut.at_byte <= divs_at + 256 * 5 + super::CHUNK_BYTES,
+            "{} {neutral}",
+            cut.at_byte
+        );
+        assert!(
+            cut.at_byte < body.len() - 100,
+            "overstated: {} of {} ({neutral})",
+            cut.at_byte,
+            body.len()
+        );
+    }
+}
+
+/// The process's peak resident memory in bytes, from `/proc` (Linux only;
+/// the workspace forbids `unsafe`, so no counting allocator).
+#[cfg(target_os = "linux")]
+fn peak_rss() -> usize {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<usize>().ok())
+        })
+        .map_or(0, |kib| kib * 1024)
+}
+
+/// bn-2ixs: forms past the cap are judged without being held: 100,000 forms
+/// with no action (each would hold a copy of a long document URL) and 50,000
+/// refused ones leave the kept forms and the refusals at their caps, and
+/// the process's peak memory does not grow by the gigabyte they would hold.
+#[cfg(target_os = "linux")]
+#[test]
+fn forms_past_the_cap_are_judged_without_being_held() {
+    let long = format!("http://in.test/{}", "p".repeat(8_000));
+    let url = Url::parse(&long).expect("a url");
+    let mut body = String::new();
+    for _ in 0..100_000 {
+        body.push_str("<form></form>");
+    }
+    for _ in 0..50_000 {
+        body.push_str("<form action=\"/delete\"></form>");
+    }
+    let limits = Limits::DEFAULT;
+    let doc = Document::parse(body.as_bytes(), &url, &limits);
+    assert!(doc.cut.is_none(), "{:?}", doc.cut);
+    let avoid = crate::crawl::Avoid::default();
+    // Every form is refused by its action's address.
+    let refuse = |form: &Form| {
+        form.action
+            .iter()
+            .map(|action| Refusal {
+                method: crate::crawl::Method::Get,
+                url: action.clone(),
+                body: None,
+                rule: "delete".to_owned(),
+                form: true,
+            })
+            .collect::<Vec<_>>()
+    };
+    let judge = Judge {
+        avoid: &avoid,
+        form: &refuse,
+    };
+    let before = peak_rss();
+    let forms = doc.forms_judged(Some(&judge));
+    let grew = peak_rss().saturating_sub(before);
+    assert_eq!(forms.forms.len(), limits.max_forms);
+    assert!(forms.truncated);
+    // Two destinations (the document's and `/delete`), each once.
+    assert_eq!(forms.refusals.len(), 2, "{}", forms.refusals.len());
+    assert!(!forms.refusals_cut);
+    assert!(grew < 128 << 20, "peak memory grew by {grew} bytes");
+}
+
+/// bn-2ixs: the work per occurrence is constant, however many repeat a
+/// destination (their text is held up to a cap) or are refused past the cap.
+#[test]
+fn aggregating_repeats_and_refusals_does_constant_work_per_occurrence() {
+    let url = Url::parse("http://in.test/").expect("a url");
+    // 110,000 one-byte labels to one destination.
+    let mut body = String::new();
+    for _ in 0..110_000 {
+        body.push_str("<a href=\"/x\">a</a>");
+    }
+    let doc = Document::parse(body.as_bytes(), &url, &Limits::DEFAULT);
+    assert!(doc.cut.is_none(), "{:?}", doc.cut);
+    super::WORK.with(|w| w.set(0));
+    let links = doc.links();
+    let repeats = super::WORK.with(std::cell::Cell::get);
+    assert_eq!(links.links.len(), 1);
+    assert!(links.links[0].text_cut, "the cap on held text was reached");
+    assert!(
+        repeats <= 4 * 110_000,
+        "{repeats} steps for 110,000 repeats"
+    );
+
+    // 100,000 distinct refused links, past the cap on kept links.
+    let mut body = String::new();
+    for i in 0..100_000 {
+        let _ = write!(body, "<a href=\"/d{i}\">Delete account</a>");
+    }
+    let doc = Document::parse(body.as_bytes(), &url, &Limits::DEFAULT);
+    assert!(doc.cut.is_none(), "{:?}", doc.cut);
+    let avoid = crate::crawl::Avoid::default();
+    super::WORK.with(|w| w.set(0));
+    let links = doc.links_judged(Some(&avoid));
+    let steps = super::WORK.with(std::cell::Cell::get);
+    assert!(links.truncated);
+    assert!(links.refusals_cut, "{} refusals", links.refusals.len());
+    assert_eq!(links.refusals.len(), MAX_LINK_REFUSALS);
+    assert!(steps <= 4 * 100_000, "{steps} steps for 100,000 refusals");
 }

@@ -142,7 +142,9 @@ use teapot_core::discover::Url;
 use teapot_core::html::{Enctype, Field, FieldKind, Form as HtmlForm, FormMethod};
 use teapot_core::shape::{Input, Shape};
 
-use super::driver::{DriverError, Element, ElementKind, PageDriver, RouteLink};
+use super::driver::{
+    DriverError, Element, ElementKind, FormRequest, PageDriver, RouteLink, Routes,
+};
 use crate::clock::SharedClock;
 
 /// Default [`ExploreConfig::quiet_idle`].
@@ -166,15 +168,17 @@ pub const MAX_SKIPPED: usize = 200;
 /// Routes listed per page; the rest are counted in
 /// [`PageReport::routes_dropped`].
 pub const MAX_ROUTES: usize = 500;
+/// Refused routes kept from one page; more cuts the link evidence.
+pub const MAX_PAGE_REFUSALS: usize = 4096;
+/// Batches of links read from one page (`MAX_LINKS` each); more cuts the
+/// link evidence.
+pub const MAX_ROUTE_BATCHES: usize = 64;
 /// Fields filled in one form.
 pub const MAX_FIELDS_PER_FORM: usize = 32;
 /// Characters of a label kept in the report.
 pub const MAX_REPORT_LABEL: usize = 80;
 /// Characters of a selector or URL kept in the report.
 pub const MAX_REPORT_TEXT: usize = 512;
-/// Bytes of one text read by the avoid check (cut on a character
-/// boundary).
-pub const MAX_AVOID_TEXT: usize = 4096;
 /// Words a caller may add to the avoid list.
 pub const MAX_EXTRA_AVOID: usize = 64;
 
@@ -298,7 +302,6 @@ impl AvoidList {
     /// The avoid word `text` holds (a label), if any.
     #[must_use]
     pub fn rule(&self, text: &str) -> Option<&str> {
-        let text = &text[..text.floor_char_boundary(MAX_AVOID_TEXT)];
         self.avoid.match_text(text)
     }
 
@@ -313,11 +316,31 @@ impl AvoidList {
     /// percent-decoded); an address that does not parse is read as text.
     #[must_use]
     pub fn rule_href(&self, href: &str) -> Option<&str> {
-        let href = &href[..href.floor_char_boundary(MAX_AVOID_TEXT)];
         Url::parse(href).map_or_else(
             |_| self.avoid.match_text(href),
             |url| self.avoid.match_url(&url),
         )
+    }
+
+    /// The rule a parsed address trips (words and state rules).
+    #[must_use]
+    pub fn rule_url(&self, url: &Url) -> Option<&str> {
+        self.avoid.match_url(url)
+    }
+
+    /// The rule a form's pairs trip ([`Avoid::form_pairs_hit`]).
+    #[must_use]
+    pub fn form_pairs_hit<'a, I>(&self, pairs: I) -> Option<&str>
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        self.avoid.form_pairs_hit(pairs)
+    }
+
+    /// The state rule a form field name trips (`setting`).
+    #[must_use]
+    pub fn match_field(&self, name: &str) -> Option<&'static str> {
+        self.avoid.match_field(name)
     }
 
     /// True when `href` holds an avoid word ([`AvoidList::rule_href`]).
@@ -326,13 +349,70 @@ impl AvoidList {
         self.rule_href(href).is_some()
     }
 
-    /// The avoid word that marks `element` as destructive: its label, its
+    /// True when the state rules are on (a `GET` form with a password field
+    /// is skipped like a destructive one; the report has no word for it).
+    #[must_use]
+    pub const fn state_rules(&self) -> bool {
+        self.avoid.state_rules()
+    }
+
+    /// The rule an element's own text trips: an avoid word in everything it
+    /// carries (`label_full`, else the label), or `label-too-long` when that
+    /// text was cut on the way (a cap), or `url-too-long` when its address
+    /// or form action was. A text that cannot be read in full is not clean.
+    #[must_use]
+    pub fn label_rule(&self, element: &Element) -> Option<&str> {
+        if self.avoid.is_empty() {
+            return None;
+        }
+        let text = element.label_full.as_deref().unwrap_or(&element.label);
+        Self::or_cut(
+            self.avoid.match_text(text),
+            element.label_cut,
+            element.label_unresolved,
+        )
+    }
+
+    /// A word the matcher found stands; otherwise a text the driver cut is
+    /// `label-too-long` (also when the matcher itself could not read it all)
+    /// and a label reference that names nothing is `label-unresolved`.
+    fn or_cut(hit: Option<&str>, cut: bool, unresolved: bool) -> Option<&str> {
+        match hit {
+            Some("url-too-long" | "url-too-complex") | None if cut => Some("label-too-long"),
+            None if unresolved => Some("label-unresolved"),
+            other => other,
+        }
+    }
+
+    /// [`AvoidList::label_rule`] for a route link.
+    #[must_use]
+    pub fn link_label_rule(&self, link: &RouteLink) -> Option<&str> {
+        if self.avoid.is_empty() {
+            return None;
+        }
+        let text = link.label_full.as_deref().unwrap_or(&link.label);
+        Self::or_cut(
+            self.avoid.match_text(text),
+            link.label_cut,
+            link.label_unresolved,
+        )
+        .or_else(|| link.href_cut.then_some("url-too-long"))
+    }
+
+    /// `url-too-long` for an element whose address or action was cut.
+    fn address_cut(&self, element: &Element) -> Option<&'static str> {
+        (!self.avoid.is_empty() && (element.href_cut || element.action_cut))
+            .then_some("url-too-long")
+    }
+
+    /// The avoid word that marks `element` as destructive: its text, its
     /// href, or (a form) its action.
     #[must_use]
     pub fn element_rule(&self, element: &Element) -> Option<String> {
-        self.rule(&element.label)
+        self.label_rule(element)
             .or_else(|| element.href.as_deref().and_then(|h| self.rule_href(h)))
             .or_else(|| element.action.as_deref().and_then(|a| self.rule_href(a)))
+            .or_else(|| self.address_cut(element))
             .map(str::to_owned)
     }
 }
@@ -424,6 +504,9 @@ fn route_key(location: &str) -> String {
     }
     clip(&route, MAX_REPORT_TEXT)
 }
+
+/// The rule recorded for a control whose form cannot be represented.
+const UNRESOLVED_OWNER: &str = "unresolved-form-owner";
 
 /// Why an element was not tried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -613,6 +696,22 @@ pub struct PageReport {
     /// In-scope, non-destructive routes seen (links and route changes),
     /// each once, for the frontier (the first [`MAX_ROUTES`]).
     pub routes: Vec<String>,
+    /// Destinations (without their fragment) and the rule that refused them
+    /// on this page, for the frontier's crawl-wide refused set: any
+    /// occurrence refused refuses the destination everywhere.
+    pub refused_routes: Vec<(String, String)>,
+    /// Addresses (without fragment) of the elements skipped for a
+    /// destructive label, so a refused route they already explain is not
+    /// listed twice.
+    #[serde(skip)]
+    skipped_hrefs: BTreeSet<String>,
+    /// Routes refused for their label, listed at the end of the page
+    /// (`state`, address, label, rule).
+    #[serde(skip)]
+    pending_routes: Vec<(usize, String, String, String)>,
+    /// A cap cut the reading of the page's links: not all were judged, so
+    /// the crawl must stop (`link-evidence-incomplete`).
+    pub link_evidence_incomplete: bool,
     /// Routes past [`MAX_ROUTES`].
     pub routes_dropped: u64,
     /// Route changes seen after actions.
@@ -640,6 +739,10 @@ impl PageReport {
             skipped: Vec::new(),
             skipped_counts: SkipCounts::default(),
             routes: Vec::new(),
+            refused_routes: Vec::new(),
+            link_evidence_incomplete: false,
+            skipped_hrefs: BTreeSet::new(),
+            pending_routes: Vec::new(),
             routes_dropped: 0,
             route_changes: 0,
             load_requests: 0,
@@ -651,11 +754,17 @@ impl PageReport {
         }
     }
 
-    fn skip(&mut self, state: usize, element: &Element, reason: SkipReason, avoid: &AvoidList) {
+    fn skip(&mut self, state: usize, element: &Element, reason: SkipReason, rule: Option<String>) {
         self.skipped_counts.add(reason);
+        if reason == SkipReason::DestructiveLabel
+            && let Some(href) = &element.href
+        {
+            self.skipped_hrefs
+                .insert(href.split('#').next().unwrap_or_default().to_owned());
+        }
         if self.skipped.len() < MAX_SKIPPED {
             let rule = (reason == SkipReason::DestructiveLabel)
-                .then(|| avoid.element_rule(element))
+                .then_some(rule)
                 .flatten();
             self.skipped.push(Skipped {
                 state,
@@ -665,6 +774,48 @@ impl PageReport {
                 reason,
                 rule,
             });
+        }
+    }
+
+    /// A route link refused for its label, listed with the avoided
+    /// elements (an `<area>` or a repeat is not an element of its own).
+    fn skip_route(&mut self, state: usize, link: &RouteLink, rule: &str) {
+        self.pending_routes.push((
+            state,
+            link.href.clone(),
+            link.label.clone(),
+            rule.to_owned(),
+        ));
+    }
+
+    /// Lists the refused routes no skipped element already explains, after
+    /// the page's elements were judged.
+    fn flush_routes(&mut self) {
+        for (state, href, label, rule) in std::mem::take(&mut self.pending_routes) {
+            if self
+                .skipped_hrefs
+                .contains(href.split('#').next().unwrap_or_default())
+            {
+                continue;
+            }
+            self.skipped_counts.add(SkipReason::DestructiveLabel);
+            if self.skipped.len() < MAX_SKIPPED {
+                self.skipped.push(Skipped {
+                    state,
+                    selector: clip(&format!("route {href}"), MAX_REPORT_TEXT),
+                    kind: ElementKind::Link,
+                    label: clip(&label, MAX_REPORT_LABEL),
+                    reason: SkipReason::DestructiveLabel,
+                    rule: Some(rule),
+                });
+            }
+        }
+    }
+
+    fn refuse_route(&mut self, url: &Url, rule: &str) {
+        if self.refused_routes.len() < MAX_ROUTES {
+            self.refused_routes
+                .push((url.as_str().to_owned(), rule.to_owned()));
         }
     }
 
@@ -780,6 +931,9 @@ fn dummy_values(elements: &[&Element]) -> Vec<(String, String)> {
                 max_length: None,
                 options: Vec::new(),
                 options_truncated: false,
+                label: String::new(),
+                label_cut: false,
+                label_unresolved: false,
             }
         })
         .collect();
@@ -840,7 +994,8 @@ enum LinkUse {
 /// One state's elements, decided.
 struct Plan {
     actions: Vec<Planned>,
-    skipped: Vec<(Element, SkipReason)>,
+    /// Each skipped element, why, and (destructive) the rule that matched.
+    skipped: Vec<(Element, SkipReason, Option<String>)>,
 }
 
 /// Decides what to do with each element (module doc, "What is never
@@ -872,7 +1027,7 @@ impl Planner<'_> {
     }
 
     fn link(&self, element: &Element) -> LinkUse {
-        if self.avoid.matches(&element.label) {
+        if self.avoid.label_rule(element).is_some() || self.avoid.address_cut(element).is_some() {
             return LinkUse::Skip(SkipReason::DestructiveLabel);
         }
         let Some(href) = element.href.as_deref() else {
@@ -906,14 +1061,103 @@ impl Planner<'_> {
         }
     }
 
+    /// The rule that makes `form` destructive, if any: the HTTP crawl's
+    /// rules on the request a submit would send (module doc, "What is
+    /// never tried"). Raw control names count, hidden ones too.
+    fn form_rule(&self, form: &Element, members: &[&Element]) -> Option<String> {
+        let get = form
+            .method
+            .as_deref()
+            .is_none_or(|m| m.trim().eq_ignore_ascii_case("get"));
+        let rule = self
+            .avoid
+            .label_rule(form)
+            .or_else(|| form.action.as_deref().and_then(|a| self.avoid.rule_href(a)))
+            .or_else(|| self.avoid.address_cut(form))
+            .or_else(|| members.iter().find_map(|m| self.avoid.label_rule(m)))
+            .or_else(|| {
+                members.iter().find_map(|m| {
+                    m.form_action
+                        .as_deref()
+                        .and_then(|a| self.avoid.rule_href(a))
+                })
+            })
+            .map(str::to_owned);
+        if rule.is_some() || !self.avoid.state_rules() {
+            return rule;
+        }
+        if form.controls_truncated {
+            return Some("form-too-large".to_owned());
+        }
+        if let Some(rule) = form
+            .controls
+            .iter()
+            .find_map(|c| self.avoid.match_field(&c.name))
+        {
+            return Some(rule.to_owned());
+        }
+        if get {
+            if form.controls.iter().any(|c| c.r#type == "password")
+                || members.iter().any(|m| input_type(m) == "password")
+            {
+                return Some("password-form".to_owned());
+            }
+            // The URL a submit would load: the action with the controls as
+            // its query.
+            let base = form.action.as_deref().and_then(|a| Url::parse(a).ok());
+            if let Some(mut url) = base {
+                url.query_pairs_mut().clear().extend_pairs(
+                    form.controls
+                        .iter()
+                        .filter(|c| c.sent)
+                        .map(|c| (&c.name, &c.value)),
+                );
+                return self.avoid.rule_url(&url).map(str::to_owned);
+            }
+        }
+        None
+    }
+
+    /// The avoid rule behind a skip of `element` (`all`: its page's
+    /// elements).
+    fn rule_of(&self, element: &Element, all: &[Element]) -> Option<String> {
+        if element.kind == ElementKind::Form {
+            let members: Vec<&Element> = all
+                .iter()
+                .filter(|m| m.form.as_deref() == Some(element.selector.as_str()))
+                .collect();
+            return self.form_rule(element, &members);
+        }
+        if Self::owner_lost(element, all) || element.form_unresolved {
+            return Some(UNRESOLVED_OWNER.to_owned());
+        }
+        if let Some(rule) = element
+            .form_action
+            .as_deref()
+            .and_then(|a| self.avoid.rule_href(a))
+        {
+            return Some(rule.to_owned());
+        }
+        self.avoid.element_rule(element)
+    }
+
+    /// A control that can submit a form this crawl cannot represent (its
+    /// selector was none, over the cap, or the form was dropped by a cap):
+    /// the live form cannot be vetted.
+    fn owner_lost(element: &Element, all: &[Element]) -> bool {
+        let submits = element.kind == ElementKind::Button
+            || (element.kind == ElementKind::Input
+                && matches!(element.input_type.as_deref(), Some("submit" | "image")));
+        submits
+            && (element.form_unresolved
+                || element.form.as_deref().is_some_and(|owner| {
+                    !all.iter()
+                        .any(|f| f.kind == ElementKind::Form && f.selector == owner)
+                }))
+    }
+
     fn form(&self, form: &Element, members: &[&Element]) -> Result<Planned, SkipReason> {
-        let destructive = self.avoid.matches(&form.label)
-            || form
-                .action
-                .as_deref()
-                .is_some_and(|a| self.avoid.matches_href(a))
-            || members.iter().any(|m| self.avoid.matches(&m.label));
-        if destructive {
+        if self.form_rule(form, members).is_some() {
             return Err(SkipReason::DestructiveLabel);
         }
         let get = form
@@ -959,8 +1203,23 @@ impl Planner<'_> {
             }
             _ => return Ok(None),
         };
-        if self.avoid.matches(&element.label) {
+        if self.avoid.label_rule(element).is_some() || self.avoid.address_cut(element).is_some() {
             return Err(SkipReason::DestructiveLabel);
+        }
+        if element.form_unresolved
+            || element
+                .form_action
+                .as_deref()
+                .is_some_and(|a| self.avoid.rule_href(a).is_some())
+        {
+            return Err(SkipReason::DestructiveLabel);
+        }
+        if element
+            .form_method
+            .as_deref()
+            .is_some_and(|m| !m.trim().eq_ignore_ascii_case("get"))
+        {
+            return Err(SkipReason::PostForm);
         }
         if let Some(reason) = Self::usable(element) {
             return Err(reason);
@@ -980,6 +1239,9 @@ impl Planner<'_> {
                 .filter(|m| m.form.as_deref() == Some(element.selector.as_str()))
                 .collect();
             return self.form(element, &members).map(Some);
+        }
+        if Self::owner_lost(element, all) {
+            return Err(SkipReason::DestructiveLabel);
         }
         if let Some(owner) = element.form.as_deref() {
             let known = all
@@ -1008,7 +1270,10 @@ impl Planner<'_> {
             match self.decide(element, elements) {
                 Ok(Some(planned)) => actions.push(planned),
                 Ok(None) => {}
-                Err(reason) => skipped.push((element.clone(), reason)),
+                Err(reason) => {
+                    let rule = self.rule_of(element, elements);
+                    skipped.push((element.clone(), reason, rule));
+                }
             }
         }
         actions.sort_by(|a, b| {
@@ -1022,9 +1287,24 @@ impl Planner<'_> {
 /// A loaded state.
 struct Loaded {
     location: String,
+    /// The neutral routes kept (the first [`MAX_ROUTES`]).
     links: Vec<RouteLink>,
+    /// Every route refused for its label or address, with the rule: all of
+    /// the page's links are judged, only the refusals are kept past
+    /// [`MAX_ROUTES`] (up to [`MAX_PAGE_REFUSALS`]).
+    refused: Vec<(RouteLink, String)>,
+    /// A cap cut the reading of the links: what the page links to is not
+    /// all judged (module doc, "Link evidence").
+    link_evidence_incomplete: bool,
     elements: Vec<Element>,
     truncated: bool,
+}
+
+/// The links of a page, judged ([`Explorer::read_routes`]).
+struct RouteRead {
+    routes: Routes,
+    refused: Vec<(RouteLink, String)>,
+    incomplete: bool,
 }
 
 /// What ended a loop early.
@@ -1042,6 +1322,8 @@ pub struct Explorer {
     avoid: AvoidList,
     clock: SharedClock,
     known: HashSet<StateKey>,
+    /// Where an approved `POST` is recorded for the wire (`--forms all`).
+    boundary: Option<std::sync::Arc<crate::jobs::StateBoundary>>,
 }
 
 /// One page's run.
@@ -1064,7 +1346,17 @@ impl Explorer {
             avoid,
             clock,
             known: HashSet::new(),
+            boundary: None,
         }
+    }
+
+    /// Records each `POST` form this explorer submits as an approval on
+    /// `boundary`: under `--forms all` the wire lets through only such a
+    /// request, once, exactly as approved (`jobs::boundary`).
+    #[must_use]
+    pub fn with_boundary(mut self, boundary: std::sync::Arc<crate::jobs::StateBoundary>) -> Self {
+        self.boundary = Some(boundary);
+        self
     }
 
     /// States explored so far (across pages).
@@ -1101,6 +1393,7 @@ impl Explorer {
         }
         let spent = self.clock.monotonic().saturating_sub(start);
         run.report.elapsed_ms = u64::try_from(spent.as_millis()).unwrap_or(u64::MAX);
+        run.report.flush_routes();
         run.report
     }
 
@@ -1140,6 +1433,89 @@ impl Explorer {
         Ok(quiet)
     }
 
+    /// Reads every link of the page in batches. Each is judged here; the
+    /// neutral ones are kept up to [`MAX_ROUTES`] and the refused ones up to
+    /// [`MAX_PAGE_REFUSALS`] (a cap limits what is kept, never what is
+    /// judged). `true`: a cap cut the reading itself, so the page's link
+    /// evidence is incomplete.
+    fn read_routes<D: PageDriver + ?Sized>(
+        &self,
+        driver: &mut D,
+    ) -> Result<RouteRead, DriverError> {
+        let mut read = self.read_batches(driver, false)?;
+        // The page's forms are destinations too: each is judged on its
+        // address and all that it and its controls say.
+        let forms = self.read_batches(driver, true)?;
+        read.incomplete |= forms.incomplete;
+        for pair in forms.refused {
+            if read.refused.len() < MAX_PAGE_REFUSALS {
+                read.refused.push(pair);
+            } else {
+                read.incomplete = true;
+            }
+        }
+        // A destination refused in any batch is refused whole: a neutral
+        // occurrence of it in an earlier batch is dropped too.
+        let refused: HashSet<String> = read
+            .refused
+            .iter()
+            .map(|(link, _)| route_key(&link.href))
+            .collect();
+        read.routes
+            .links
+            .retain(|link| !refused.contains(&route_key(&link.href)));
+        Ok(read)
+    }
+
+    fn read_batches<D: PageDriver + ?Sized>(
+        &self,
+        driver: &mut D,
+        forms: bool,
+    ) -> Result<RouteRead, DriverError> {
+        let mut first = Routes::default();
+        let mut refused: Vec<(RouteLink, String)> = Vec::new();
+        let mut incomplete = false;
+        let mut start = Some(0_usize);
+        let mut batches = 0_usize;
+        while let Some(at) = start {
+            let fetched = if forms {
+                driver.forms_from(at)
+            } else {
+                driver.routes_from(at)
+            };
+            let batch = soft(fetched)?.unwrap_or_else(|_| {
+                incomplete = true;
+                Routes::default()
+            });
+            incomplete |= batch.truncated;
+            if batches == 0 {
+                first.location = batch.location;
+            }
+            for link in batch.links {
+                if let Some(rule) = self.avoid.link_label_rule(&link) {
+                    if refused.len() < MAX_PAGE_REFUSALS {
+                        refused.push((link, rule.to_owned()));
+                    } else {
+                        incomplete = true;
+                    }
+                } else if !forms && first.links.len() < MAX_ROUTES {
+                    first.links.push(link);
+                }
+            }
+            batches += 1;
+            start = batch.next;
+            if start.is_some() && (batches >= MAX_ROUTE_BATCHES || incomplete) {
+                incomplete = true;
+                break;
+            }
+        }
+        Ok(RouteRead {
+            routes: first,
+            refused,
+            incomplete,
+        })
+    }
+
     /// Loads `url` and reads the state. `Ok(Err(text))`: it did not load.
     fn load<D: PageDriver + ?Sized>(
         &self,
@@ -1171,7 +1547,11 @@ impl Explorer {
         if let Ok(activity) = soft(driver.take_activity())? {
             run.report.load_requests = run.report.load_requests.saturating_add(activity.requests);
         }
-        let routes = soft(driver.routes())?.unwrap_or_default();
+        let RouteRead {
+            routes,
+            refused,
+            incomplete: link_evidence_incomplete,
+        } = self.read_routes(driver)?;
         let (elements, truncated) = match soft(driver.interactive_elements())? {
             Ok(e) => (e.elements, e.truncated),
             Err(_) => (Vec::new(), true),
@@ -1184,6 +1564,8 @@ impl Explorer {
         Ok(Ok(Loaded {
             location,
             links: routes.links,
+            refused,
+            link_evidence_incomplete,
             elements,
             truncated,
         }))
@@ -1197,14 +1579,53 @@ impl Explorer {
         }
     }
 
+    /// The page's links were not all judged: the crawl stops
+    /// (`link-evidence-incomplete`) and the boundary refuses every later
+    /// safe request.
+    fn link_evidence_incomplete(&self, run: &mut Run<'_>) {
+        run.report.link_evidence_incomplete = true;
+        if let Some(boundary) = &self.boundary {
+            boundary.set_evidence_incomplete();
+        }
+    }
+
+    /// A destination refused on this page is refused for the whole crawl:
+    /// remembered in the report (for the frontier) and at the boundary. A
+    /// hash route is a client-side destination of its own and is not (the
+    /// frontier would key it as the page it lives on); the rule is read on
+    /// the address without its fragment.
+    fn refuse_destination(&self, run: &mut Run<'_>, href: &str, rule: Option<&str>) {
+        let Ok(mut url) = Url::parse(href) else {
+            return;
+        };
+        if url.fragment().and_then(hash_route).is_some() || !run.scope.allows(&url) {
+            return;
+        }
+        url.set_fragment(None);
+        let Some(rule) = rule
+            .map(str::to_owned)
+            .or_else(|| self.avoid.rule_url(&url).map(str::to_owned))
+        else {
+            return;
+        };
+        run.report.refuse_route(&url, &rule);
+        if let Some(boundary) = &self.boundary {
+            boundary.refuse(&url, &rule);
+        }
+    }
+
     /// A route seen (a link or a route change): reported and, for a hash
     /// route or a route change, queued.
     fn saw_route(&self, run: &mut Run<'_>, href: &str, queue: Queue) {
         let Ok(url) = Url::parse(href) else { return };
-        if !matches!(url.scheme(), "http" | "https")
-            || self.avoid.matches_href(href)
-            || !run.scope.allows(&url)
-        {
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        if self.avoid.matches_href(href) {
+            self.refuse_destination(run, href, None);
+            return;
+        }
+        if !run.scope.allows(&url) {
             return;
         }
         run.report.route(&url);
@@ -1220,6 +1641,12 @@ impl Explorer {
     ) -> Result<(), DriverError> {
         let mut loaded_states = 0_usize;
         while let Some((url, from_action)) = run.queue.pop_front() {
+            // Link evidence incomplete: no more pages are loaded.
+            if run.report.link_evidence_incomplete {
+                run.report
+                    .new_state(&url, from_action, StateStatus::OverCap);
+                continue;
+            }
             if loaded_states >= self.config.max_states {
                 run.report.caps.insert(Cap::States);
                 run.report
@@ -1276,7 +1703,48 @@ impl Explorer {
             state.elements = loaded.elements.len();
             state.elements_truncated = loaded.truncated;
         }
-        for link in &loaded.links {
+        self.absorb(run, index, &loaded);
+        // The links of this page were not all judged: nothing is planned or
+        // run from it (the boundary refuses what it would send anyway).
+        if run.report.link_evidence_incomplete {
+            return Ok(None);
+        }
+        let planner = Planner {
+            avoid: &self.avoid,
+            forms: self.config.forms,
+            scope: run.scope,
+            location: Url::parse(&loaded.location).ok(),
+        };
+        let plan = planner.plan(&loaded.elements);
+        // An element skipped as avoided refuses what it leads to, before
+        // any route is queued: a neutral link to the same address goes too.
+        let mut refused_here = HashSet::new();
+        for (element, reason, rule) in &plan.skipped {
+            if let (SkipReason::DestructiveLabel, Some(rule)) = (reason, rule) {
+                self.refuse_skipped(run, element, &loaded.elements, rule);
+                refused_here.extend(
+                    [&element.href, &element.action, &element.form_action]
+                        .into_iter()
+                        .flatten()
+                        .map(|a| route_key(a))
+                        .chain(
+                            loaded
+                                .elements
+                                .iter()
+                                .filter(|m| {
+                                    element.kind == ElementKind::Form
+                                        && m.form.as_deref() == Some(element.selector.as_str())
+                                })
+                                .filter_map(|m| m.form_action.as_deref().map(route_key)),
+                        ),
+                );
+            }
+        }
+        for link in loaded
+            .links
+            .iter()
+            .filter(|l| !refused_here.contains(&route_key(&l.href)))
+        {
             let queue = if link.hash_route {
                 Queue::Yes(None)
             } else {
@@ -1293,17 +1761,70 @@ impl Explorer {
             return Ok(Some(Stop::Page(Cap::KnownStates)));
         }
         self.known.insert(key.clone());
-        let planner = Planner {
-            avoid: &self.avoid,
-            forms: self.config.forms,
-            scope: run.scope,
-            location: Url::parse(&loaded.location).ok(),
-        };
-        let plan = planner.plan(&loaded.elements);
-        for (element, reason) in &plan.skipped {
-            run.report.skip(index, element, *reason, &self.avoid);
+        for (element, reason, rule) in &plan.skipped {
+            run.report.skip(index, element, *reason, rule.clone());
         }
         self.actions(driver, run, index, url, &key, plan.actions)
+    }
+
+    /// What every load of a page (the first, a reload) tells the crawl: an
+    /// incomplete reading stops it, and each refused route is reported and
+    /// refused for the whole crawl. Done before anything is planned or run.
+    fn absorb(&self, run: &mut Run<'_>, index: usize, loaded: &Loaded) {
+        if loaded.link_evidence_incomplete {
+            self.link_evidence_incomplete(run);
+        }
+        for (link, rule) in &loaded.refused {
+            run.report.skip_route(index, link, rule);
+            self.refuse_destination(run, &link.href, Some(rule));
+        }
+    }
+
+    /// An element skipped as destructive or avoided refuses the destinations
+    /// it leads to (its link, its form's action, its owner form's action)
+    /// for the whole crawl, through the same path as a refused route.
+    fn refuse_skipped(&self, run: &mut Run<'_>, element: &Element, all: &[Element], rule: &str) {
+        let owner = element.form.as_deref().and_then(|selector| {
+            all.iter()
+                .find(|f| f.kind == ElementKind::Form && f.selector == selector)
+        });
+        let members = all
+            .iter()
+            .filter(|m| {
+                element.kind == ElementKind::Form
+                    && m.form.as_deref() == Some(element.selector.as_str())
+            })
+            .map(|m| &m.form_action);
+        for href in [&element.href, &element.action, &element.form_action]
+            .into_iter()
+            .chain(owner.map(|f| &f.action))
+            .chain(members)
+            .flatten()
+        {
+            self.refuse_destination(run, href, Some(rule));
+        }
+    }
+
+    /// The rule that refuses `element`'s destination on this load, if any
+    /// refused route of the page is the same destination.
+    fn refused_here(element: &Element, loaded: &Loaded) -> Option<String> {
+        let owner = element.form.as_deref().and_then(|selector| {
+            loaded
+                .elements
+                .iter()
+                .find(|f| f.kind == ElementKind::Form && f.selector == selector)
+        });
+        let keys: Vec<String> = [&element.href, &element.action, &element.form_action]
+            .into_iter()
+            .chain(owner.map(|f| &f.action))
+            .flatten()
+            .map(|a| route_key(a))
+            .collect();
+        loaded
+            .refused
+            .iter()
+            .find(|(link, _)| keys.contains(&route_key(&link.href)))
+            .map(|(_, rule)| rule.clone())
     }
 
     /// Which cap stops the next action, if any.
@@ -1336,14 +1857,17 @@ impl Explorer {
         let mut done_here = 0_usize;
         let mut fresh = true;
         for action in planned {
+            if run.report.link_evidence_incomplete {
+                return Ok(None);
+            }
             if let Some(stop) = self.action_cap(run, done_here) {
                 return Ok(Some(stop));
             }
             if !fresh {
-                match self.reload(driver, run, url, key, &action)? {
+                match self.reload(driver, run, index, url, key, &action)? {
                     Reload::Ready(None) => {}
-                    Reload::Ready(Some(reason)) => {
-                        run.report.skip(index, &action.element, reason, &self.avoid);
+                    Reload::Ready(Some((reason, rule))) => {
+                        run.report.skip(index, &action.element, reason, rule);
                         fresh = true;
                         continue;
                     }
@@ -1377,6 +1901,7 @@ impl Explorer {
         &self,
         driver: &mut D,
         run: &mut Run<'_>,
+        index: usize,
         url: &str,
         key: &StateKey,
         action: &Planned,
@@ -1385,6 +1910,12 @@ impl Explorer {
             Ok(loaded) => loaded,
             Err(error) => return Ok(Reload::Lost(format!("reload failed: {error}"))),
         };
+        self.absorb(run, index, &loaded);
+        if run.report.link_evidence_incomplete {
+            return Ok(Reload::Lost(
+                "link evidence incomplete on reload".to_owned(),
+            ));
+        }
         if route_key(&loaded.location) != key.route {
             return Ok(Reload::Lost(format!(
                 "reload landed on {}",
@@ -1398,6 +1929,12 @@ impl Explorer {
         else {
             return Ok(Reload::Gone);
         };
+        if let Some(rule) = Self::refused_here(now, &loaded) {
+            return Ok(Reload::Ready(Some((
+                SkipReason::DestructiveLabel,
+                Some(rule),
+            ))));
+        }
         let planner = Planner {
             avoid: &self.avoid,
             forms: self.config.forms,
@@ -1407,7 +1944,13 @@ impl Explorer {
         Ok(Reload::Ready(match planner.decide(now, &loaded.elements) {
             Ok(Some(_)) => None,
             Ok(None) => return Ok(Reload::Gone),
-            Err(reason) => Some(reason),
+            Err(reason) => {
+                let rule = planner.rule_of(now, &loaded.elements);
+                if let (SkipReason::DestructiveLabel, Some(rule)) = (reason, &rule) {
+                    self.refuse_skipped(run, now, &loaded.elements, rule);
+                }
+                Some((reason, rule))
+            }
         }))
     }
 
@@ -1425,6 +1968,7 @@ impl Explorer {
         }
         let selector = action.element.selector.as_str();
         let mut fields = 0_usize;
+        let mut blocked: Option<String> = None;
         let done = match action.kind {
             ActionKind::Click => soft(driver.click(selector))?,
             ActionKind::Fill => {
@@ -1437,9 +1981,49 @@ impl Explorer {
                         fields += 1;
                     }
                 }
-                soft(driver.submit(selector))?
+                // The request as it is now, after every fill (what the
+                // planner judged was a snapshot).
+                match soft(driver.form_request(selector))? {
+                    // A form that cannot be read is not submitted.
+                    Err(e) => Err(e),
+                    Ok(req) => match self.vet_request(&req) {
+                        Some(rule) => {
+                            blocked = Some(rule);
+                            Ok(())
+                        }
+                        // A GET form is never submitted by the page: its
+                        // submit handlers could change what is sent after
+                        // this look. The crawler builds the address from
+                        // what it vetted and goes there.
+                        None if !req.method.trim().eq_ignore_ascii_case("post") => {
+                            if let Some(address) = get_address(&req) {
+                                soft(driver.navigate(&address))?.and_then(|nav| {
+                                    nav.error.map_or(Ok(()), |message| {
+                                        Err(DriverError::Failed {
+                                            method: "Page.navigate".to_owned(),
+                                            message,
+                                        })
+                                    })
+                                })
+                            } else {
+                                blocked = Some("form-changed".to_owned());
+                                Ok(())
+                            }
+                        }
+                        None => soft(driver.submit(selector))?,
+                    },
+                }
             }
         };
+        if let Some(rule) = &blocked {
+            self.refuse_skipped(run, &action.element, &[], rule);
+            run.report.skip(
+                state,
+                &action.element,
+                SkipReason::DestructiveLabel,
+                Some(rule.clone()),
+            );
+        }
         let quiet = self.quiet(driver, run)?;
         let activity = soft(driver.take_activity())?.unwrap_or_default();
         let index = run.report.actions.len();
@@ -1468,8 +2052,90 @@ impl Explorer {
             dialogs: activity.dialogs,
             quiet,
             new_state,
-            error: done.err().map(|e| clip(&e.to_string(), MAX_REPORT_TEXT)),
+            error: blocked
+                .map(|rule| format!("not submitted: the live request trips the avoid rule {rule}"))
+                .or_else(|| done.err().map(|e| clip(&e.to_string(), MAX_REPORT_TEXT))),
         })
+    }
+
+    /// What stops a submit now, if anything: the avoid rules
+    /// ([`Self::judge_request`]); then, for a `POST` under `--forms all`,
+    /// what the wire could not compare (a file, an encoding other than
+    /// urlencoded or multipart, a form too large to read). A `POST` that
+    /// passes is recorded as an approval, which is all the wire lets
+    /// through, once.
+    fn vet_request(&self, request: &FormRequest) -> Option<String> {
+        if let Some(rule) = self.judge_request(request) {
+            return Some(rule);
+        }
+        if request.has_file && self.avoid.state_rules() {
+            return Some("form-file".to_owned());
+        }
+        let boundary = self.boundary.as_ref()?;
+        if !boundary.forms_all() || !request.method.trim().eq_ignore_ascii_case("post") {
+            return None;
+        }
+        if request.too_large {
+            return Some("form-too-large".to_owned());
+        }
+        if request.has_file {
+            return Some("form-file".to_owned());
+        }
+        let enctype = request.enctype.trim().to_ascii_lowercase();
+        let multipart = enctype == "multipart/form-data";
+        if !multipart && !enctype.is_empty() && enctype != "application/x-www-form-urlencoded" {
+            return Some("form-encoding".to_owned());
+        }
+        let Ok(url) = Url::parse(&request.action) else {
+            return Some("form-changed".to_owned());
+        };
+        boundary.approve(crate::jobs::FormApproval {
+            url: url.as_str().to_owned(),
+            pairs: request.pairs.clone(),
+            multipart,
+        });
+        None
+    }
+
+    /// The avoid rule the request a submit would send now trips, if any:
+    /// the planner's rules on the live form (module doc, "What is never
+    /// tried"). A request too large to read is refused.
+    fn judge_request(&self, request: &FormRequest) -> Option<String> {
+        if !self.avoid.state_rules() {
+            return None;
+        }
+        if request.too_large {
+            return Some("form-too-large".to_owned());
+        }
+        if request.has_password {
+            return Some("password-form".to_owned());
+        }
+        if let Some(rule) = request
+            .pairs
+            .iter()
+            .find_map(|(name, _)| self.avoid.match_field(name))
+        {
+            return Some(rule.to_owned());
+        }
+        // The same matcher over each name and value and the urlencoded view
+        // of all pairs, for a `GET` and a `POST` alike: a hidden
+        // `action=disable` is as risky in a body as in a query.
+        if let Some(rule) = self
+            .avoid
+            .form_pairs_hit(request.pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())))
+        {
+            return Some(rule.to_owned());
+        }
+        let post = request.method.trim().eq_ignore_ascii_case("post");
+        let Ok(mut url) = Url::parse(&request.action) else {
+            return self.avoid.rule_href(&request.action).map(str::to_owned);
+        };
+        if !post {
+            url.query_pairs_mut()
+                .clear()
+                .extend_pairs(request.pairs.iter().map(|(n, v)| (n, v)));
+        }
+        self.avoid.rule_url(&url).map(str::to_owned)
     }
 
     /// A DOM change without a route change: a new state one deep, recorded
@@ -1505,6 +2171,17 @@ impl Explorer {
     }
 }
 
+/// The address a `GET` form submits to: its action with its entries, in
+/// order, as the query (the browser's encoding); `None` when the action
+/// does not parse.
+fn get_address(request: &FormRequest) -> Option<String> {
+    let mut url = Url::parse(&request.action).ok()?;
+    url.query_pairs_mut()
+        .clear()
+        .extend_pairs(request.pairs.iter().map(|(n, v)| (n, v)));
+    Some(url.as_str().to_owned())
+}
+
 /// Whether a route seen is also queued as a state of this page.
 #[derive(Debug, Clone, Copy)]
 enum Queue {
@@ -1517,7 +2194,7 @@ enum Queue {
 /// The state after a reload.
 enum Reload {
     /// Ready; `Some` when the element must now be skipped.
-    Ready(Option<SkipReason>),
+    Ready(Option<(SkipReason, Option<String>)>),
     /// The element is not there any more (or needs no action now).
     Gone,
     /// The state could not be reached again.

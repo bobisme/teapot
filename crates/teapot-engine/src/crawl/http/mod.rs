@@ -448,6 +448,17 @@ fn form_body(item: &Item) -> Option<(Vec<u8>, String)> {
     })
 }
 
+/// The stop when a page's links were not all judged.
+pub(crate) fn link_evidence_failure(item: &Item) -> CrawlFailure {
+    CrawlFailure {
+        reason: "link-evidence-incomplete".to_owned(),
+        message: format!(
+            "the links of {} could not all be judged (a cap cut the reading); the crawl stopped, the queue was withdrawn and later requests are refused",
+            clip(&item.shown_url())
+        ),
+    }
+}
+
 /// The report's frontier fields from its summary.
 /// The frontier's numbers in the report (bn-11yf's browser crawl too).
 pub(crate) fn summary_fields(report: &mut CrawlReport, summary: &Summary) {
@@ -479,6 +490,8 @@ pub(crate) fn summary_fields(report: &mut CrawlReport, summary: &Summary) {
     }
     report.cut.pages_cut = summary.pages_cut;
     report.cut.links_truncated = summary.links_truncated;
+    report.cut.link_refusals = summary.link_refusals;
+    report.cut.link_evidence_incomplete = summary.link_evidence_incomplete;
     report.cut.forms_truncated = summary.forms_truncated;
     report.cut.discovery_truncated = summary.discovery_truncated;
     report.cut.routes_dropped = summary.routes_dropped;
@@ -711,6 +724,13 @@ async fn run_loop<R: Resolve + 'static, D: Dial>(
                 switch = true;
                 break;
             }
+        }
+        if frontier.link_evidence_incomplete() {
+            // A cap cut what was judged: the page's links are not all
+            // known, so nothing more is sent.
+            failure = Some(link_evidence_failure(&item));
+            live.set(&report);
+            break;
         }
         live.set(&report);
     }
@@ -1001,11 +1021,19 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
         return Step::Next;
     }
     let cap = kind.cap();
+    // An HTML body is decoded up to the parser's hard bound, not only the
+    // head the parser reads: the rest is judged for links and forms
+    // (`html::judge_tail`), a cap limits what is kept, never what is judged.
+    let reach = if kind == Kind::Html {
+        html::HARD_MAX_BYTES.max(cap)
+    } else {
+        cap
+    };
     let decoded = decode_body(
         &response.headers,
         wire,
         &DecodeLimits {
-            max_output: cap,
+            max_output: reach,
             ..DecodeLimits::default()
         },
     );
@@ -1013,8 +1041,8 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
         Ok(d) if !d.codings.is_empty() => (d.data.as_slice(), d.is_complete()),
         _ => (wire, true),
     };
-    let whole =
-        complete && answer.response_complete == Completeness::Complete && bytes.len() <= cap;
+    let stream_whole = complete && answer.response_complete == Completeness::Complete;
+    let whole = stream_whole && bytes.len() <= cap;
     if !whole {
         tally.bodies_cut += 1;
     }
@@ -1022,13 +1050,18 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
         tally.source_maps_skipped += 1;
         return Step::Next;
     }
+    // What lies past the cap (HTML only), and whether the stream ended there.
+    let rest = (kind == Kind::Html).then_some(Rest {
+        body: bytes,
+        whole: stream_whole,
+    });
     let bytes = &bytes[..bytes.len().min(cap)];
     if tally.watch && kind == Kind::Html {
         // The mode guess: this page, once (bn-2jcp). Bounded by the HTML
         // cap above and the reader's own caps.
         tally.seed_read = Some(SeedRead::Inspected(shell::inspect(bytes)));
     }
-    read_body(frontier, item, kind, bytes);
+    read_body(frontier, item, kind, bytes, rest.as_ref());
     Step::Next
 }
 
@@ -1084,13 +1117,24 @@ fn remember_stopped_host(tally: &mut Tally, stopped: Option<crate::challenge::Ho
     }
 }
 
+/// The part of an HTML body past the reader's cap.
+struct Rest<'a> {
+    /// The decoded bytes, whole: the head the parser reads and the tail.
+    body: &'a [u8],
+    /// The body ended here (not cut by the sender's capture or the decoder's
+    /// bound): otherwise the page's link evidence is incomplete.
+    whole: bool,
+}
+
 /// Parses a body of `kind` (already cut to its cap) and pushes what it
-/// names into the frontier.
+/// names into the frontier. `rest`: an HTML body's part past the cap, which
+/// is judged for refusals only.
 fn read_body<S: teapot_core::crawl::InScope>(
     frontier: &mut Frontier<S>,
     item: &Item,
     kind: Kind,
     bytes: &[u8],
+    rest: Option<&Rest<'_>>,
 ) {
     let text = || String::from_utf8_lossy(bytes);
     let found: Option<Discovery> = match kind {
@@ -1100,7 +1144,33 @@ fn read_body<S: teapot_core::crawl::InScope>(
                 max_links: MAX_LINKS_PER_PAGE,
                 ..HtmlLimits::DEFAULT
             };
-            let extract = html::extract(bytes, &item.url, &limits);
+            let extract = {
+                let judge = html::Judge {
+                    avoid: &frontier.options().avoid,
+                    form: &|form| frontier.form_refusal(form),
+                };
+                let mut extract = html::extract_judged(bytes, &item.url, &limits, Some(&judge));
+                if let Some(rest) = rest {
+                    // The tail starts where the parser stopped (a cap of its
+                    // own can stop it long before `cap`), and a tag it
+                    // turned into text hid its links and forms.
+                    let start = html::tail_start(&extract, bytes.len());
+                    let mut cut = !rest.whole || extract.stats.neutralized_tags > 0;
+                    if start < rest.body.len() {
+                        // A label or a form owner whose other end may lie in
+                        // the tail (or the head) is not proven complete.
+                        cut |= extract.refs_dangle;
+                        let tail =
+                            html::judge_tail(rest.body, start, &extract.base, &limits, &judge);
+                        for refusal in tail.refusals {
+                            extract.links.add_refusal(refusal);
+                        }
+                        cut |= tail.cut;
+                    }
+                    extract.links.refusals_cut |= cut;
+                }
+                extract
+            };
             frontier.push_extract(item, &extract);
             None
         }

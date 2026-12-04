@@ -621,6 +621,14 @@ impl Exchange {
         matches!(self.phase, Phase::AwaitConnect(OnConnect::SendBuffered))
     }
 
+    /// The request body the dial decision can read: `Some` when the body
+    /// was buffered whole (an empty slice for none), `None` when it is
+    /// streamed and not held (the job's wire boundary then fails closed).
+    pub(crate) fn dial_request_body(&self) -> Option<&[u8]> {
+        self.upstream_buffers_body()
+            .then(|| self.working_body.as_deref().unwrap_or_default())
+    }
+
     /// Records the upstream backend before the successful connection update.
     pub(crate) const fn set_upstream_backend(
         &mut self,
