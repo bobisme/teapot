@@ -7459,7 +7459,7 @@ Used by:
   parking 2.2.1 (https://github.com/smol-rs/parking)
   pastey 0.2.3 (https://github.com/as1100k/pastey)
   pin-project-internal 1.2.0 (https://github.com/taiki-e/pin-project)
-  pin-project-lite 0.2.18 (https://github.com/taiki-e/pin-project-lite)
+  pin-project-lite 0.2.19 (https://github.com/taiki-e/pin-project-lite)
   pin-project 1.2.0 (https://github.com/taiki-e/pin-project)
   polling 3.11.0 (https://github.com/smol-rs/polling)
   proc-macro2 1.0.107 (https://github.com/dtolnay/proc-macro2)
