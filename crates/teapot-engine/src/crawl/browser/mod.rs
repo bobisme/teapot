@@ -111,7 +111,7 @@ use teapot_api::commands::crawl::{
 use teapot_core::cookie::CookieRequest;
 use teapot_core::crawl::{Expect, Frontier, Item, Method, Options, Summary};
 use teapot_core::discover::Url;
-use teapot_core::redact::RecordedUrl;
+use teapot_core::redact::{RecordedText, RecordedUrl};
 use teapot_core::session::{SessionName, SessionRef};
 
 use self::driver::{
@@ -977,8 +977,8 @@ fn fill(report: &mut CrawlReport, shared: &Shared, job: &JobRef, env: &BrowserEn
                 // cut; it is cut again here, as recorded text.
                 browser.avoided_actions.push(AvoidedAction {
                     page: RecordedUrl::default(),
-                    selector: String::new(),
-                    label: url.cut(SHOWN).into_string(),
+                    selector: RecordedText::default(),
+                    label: RecordedText::from(url.cut(SHOWN)),
                     rule,
                     source: Some("boundary".to_owned()),
                 });

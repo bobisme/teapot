@@ -89,9 +89,9 @@ pub use avoid::{
 };
 pub use frontier::{Frontier, InScope};
 
-use crate::discover::{At, DocKind};
+use crate::discover::DocKind;
 use crate::html::{Enctype, FieldKind, LinkSource, PlannedField};
-use crate::redact::RecordedUrl;
+use crate::redact::{RecordedText, RecordedUrl};
 use crate::shape::ShapeKey;
 
 /// The numeric crawl options: default, least and largest value. The crawl
@@ -482,8 +482,9 @@ pub enum Source {
         doc: DocKind,
         /// How it looked.
         via: crate::discover::Via,
-        /// Where it was (a JSON key path is cut to [`MAX_AT_BYTES`]).
-        at: At,
+        /// Where it was (a JSON key path recorded, then cut to
+        /// [`MAX_AT_BYTES`]).
+        at: FoundAt,
     },
     /// A link or route found in the rendered page (browser mode).
     Rendered,
@@ -497,6 +498,29 @@ pub enum Source {
 )]
 fn link_source<S: Serializer>(source: &LinkSource, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(source.as_str())
+}
+
+/// Where in its document a discovered candidate was, as kept
+/// ([`crate::discover::At`] with its key path recorded: bn-2sga, a page
+/// writes the keys).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundAt {
+    /// A byte offset into the text.
+    Offset(usize),
+    /// A JSON key path, recorded whole, then cut to [`MAX_AT_BYTES`].
+    Key(RecordedText),
+}
+
+impl FoundAt {
+    /// The kept form of `at`.
+    #[must_use]
+    pub fn of(at: &crate::discover::At) -> Self {
+        match at {
+            crate::discover::At::Offset(o) => Self::Offset(*o),
+            crate::discover::At::Key(k) => Self::Key(RecordedText::record_cut(k, MAX_AT_BYTES)),
+        }
+    }
 }
 
 /// Why an entry is there: how it was found, on which page, under which
@@ -520,9 +544,12 @@ pub struct Why {
     /// rule reads it). Not shown.
     #[serde(skip)]
     pub parent_origin: Option<url::Origin>,
-    /// The link text, button label or element label, when there was one.
+    /// The link text, button label or element label, when there was one:
+    /// recorded whole, then cut to [`MAX_LABEL_BYTES`]; withheld when the
+    /// text was cut before it got here (bn-2sga). The avoid matcher never
+    /// reads it: it reads the raw text.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
+    pub label: Option<RecordedText>,
 }
 
 impl Why {
@@ -554,22 +581,27 @@ impl Why {
         self
     }
 
-    /// Under this text (cut to [`MAX_LABEL_BYTES`]; an empty text is none).
+    /// Under this text: recorded whole, then cut to [`MAX_LABEL_BYTES`]
+    /// (bn-2sga); withheld when `whole` is false (the text was cut before
+    /// it got here). An empty text is none.
     #[must_use]
-    pub fn label(mut self, text: &str) -> Self {
+    pub fn label(mut self, text: &str, whole: bool) -> Self {
         let text = text.trim();
-        self.label = (!text.is_empty())
-            .then(|| text[..text.floor_char_boundary(MAX_LABEL_BYTES)].to_owned());
+        self.label =
+            (!text.is_empty()).then(|| RecordedText::record_whole(text, whole, MAX_LABEL_BYTES));
         self
     }
 
     fn bytes(&self) -> usize {
         let at = match &self.source {
-            Source::Found { at: At::Key(k), .. } => k.len(),
+            Source::Found {
+                at: FoundAt::Key(k),
+                ..
+            } => k.len(),
             _ => 0,
         };
         self.parent.as_ref().map_or(0, RecordedUrl::len)
-            + self.label.as_ref().map_or(0, String::len)
+            + self.label.as_ref().map_or(0, RecordedText::len)
             + at
     }
 }

@@ -36,11 +36,22 @@ sensitive query, fragment and path parameters (`token=`, `#access_token=`,
 `;jsessionid=`) are masked. A cut never leaves part of a credential. A
 route's selector (`route <URL>`) holds its URL the same way.
 
-A result written this way carries `evidence_version: 2`. A result from an
-older teapot cut its URLs before it removed anything, so a cut can hold
-part of a credential that can no longer be found. Teapot does not show that
-text: each such URL, boundary label, route selector and refused request
-reads `[withheld: evidence from an older teapot]`, and
+Page text kept to show is treated the same way: a link's text, a button's
+or element's label, an element's selector, a JSON key path, a refused
+request and a browser error. The text goes through the message recorder
+whole (secret formats, `name=value` pairs under a sensitive name, credential
+header values and URLs in it), then it is cut. A selector is read with its
+CSS escapes decoded, and each quoted value in it is recorded on its own, so
+`a[href="http://bob:pw@h/?token=..."]` keeps no credential. A label that
+reached the crawl already cut (longer than the matcher reads) cannot be
+recorded, so it reads `[withheld: cut before it was recorded]`. The avoid
+rules still read the raw text.
+
+A result written this way carries `evidence_version: 3`. A result from an
+older teapot cut its URLs before it removed anything, or kept page text as
+it came, so a cut can hold part of a credential that can no longer be
+found. Teapot does not show that text: each such URL, label, selector and
+refused request reads `[withheld: evidence from an older teapot]`, and
 `legacy_evidence_withheld` gives the count. The counts and rules stay.
 
 ### The browser crawl's wire check

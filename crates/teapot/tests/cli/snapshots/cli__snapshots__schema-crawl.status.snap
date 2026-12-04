@@ -244,7 +244,7 @@ expression: pretty(schema)
         "description": "An action the explorer did not try because the avoid rule matched it.",
         "properties": {
           "label": {
-            "description": "Its label (target text). For a `boundary` record, the URL the\nlistener refused, recorded whole and then cut.",
+            "description": "Its label (target text), recorded whole, then cut (bn-2sga). For a\n`boundary` record, the URL the listener refused, recorded whole and\nthen cut.",
             "type": "string"
           },
           "page": {
@@ -256,7 +256,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "selector": {
-            "description": "The element's selector (target text; a `route <address>` selector's\naddress recorded).",
+            "description": "The element's selector (target text), recorded whole, then cut\n(bn-2sga; a `route <address>` selector's address recorded as a URL).",
             "type": "string"
           },
           "source": {
@@ -654,7 +654,7 @@ expression: pretty(schema)
           },
           "evidence_version": {
             "default": 0,
-            "description": "`2`: every URL this report keeps as evidence was recorded whole,\nthen cut. A report read back without it (an older teapot cut first)\nhas its evidence URLs, `boundary` labels, `route` selectors and\nrefusal subjects withheld ([`CrawlReport::read`]).",
+            "description": "`3`: every URL (bn-1nc4) and every page text (bn-2sga: labels,\nselectors, refusal subjects) this report keeps as evidence was\nrecorded whole, then cut. A report read back with an older version\n(an older teapot cut first, or kept page text unrecorded) has that\nevidence withheld ([`CrawlReport::read`]).",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -1154,7 +1154,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "what": {
-            "description": "What was refused (a URL or `host:port`; target text).",
+            "description": "What was refused (a URL or `host:port`; target text), recorded\nwhole, then cut (bn-2sga).",
             "type": "string"
           }
         },

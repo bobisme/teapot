@@ -5,11 +5,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use url::Url;
 
 use super::{
-    Expect, FormSubmission, FormsMode, Item, MAX_AT_BYTES, MAX_ROUTES, Method, Options,
+    Expect, FormSubmission, FormsMode, FoundAt, Item, MAX_LABEL_BYTES, MAX_ROUTES, Method, Options,
     OptionsError, Reason, RobotsMode, Route, SkipExample, Skips, Source, Summary, Verdict, Why,
     shown_url,
 };
-use crate::discover::{At, Discovery, Found, MAX_SITEMAP_INDEX_DEPTH, Via, join_http_raw};
+use crate::discover::{Discovery, Found, MAX_SITEMAP_INDEX_DEPTH, Via, join_http_raw};
 use crate::html::{Extract, FieldKind, Form, FormMethod, Link, LinkSource, Refusal, urlencode};
 use crate::redact::RecordedUrl;
 use crate::shape::{Input, Shape};
@@ -84,6 +84,17 @@ struct Candidate<'a> {
     text_unresolved: bool,
     /// What its source already says about it.
     mark: Mark,
+    /// The display label as the avoid matcher has always read it: the raw
+    /// text, trimmed and cut to [`MAX_LABEL_BYTES`] (bn-2sga: the kept
+    /// [`Why::label`] is recorded, and judgement never reads recorded
+    /// text).
+    label: Option<&'a str>,
+}
+
+/// The raw label the matcher reads ([`Candidate::label`]).
+fn judged_label(text: &str) -> Option<&str> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| &text[..text.floor_char_boundary(MAX_LABEL_BYTES)])
 }
 
 /// What a candidate's source says about it before any rule runs.
@@ -114,6 +125,7 @@ impl Candidate<'_> {
             text_cut: false,
             text_unresolved: false,
             mark: Mark::Plain,
+            label: None,
         }
     }
 
@@ -426,7 +438,11 @@ impl<S: InScope> Frontier<S> {
         let why = Why::new(Source::Link {
             element: link.source,
         });
-        let why = self.on(why, parent).label(&link.text);
+        // bn-2sga: the kept label is recorded from the whole text the
+        // matcher reads (`full_text`, else the display text it equals);
+        // when even that was cut, it is withheld.
+        let whole = link.full_text.as_deref().unwrap_or(&link.text);
+        let why = self.on(why, parent).label(whole, !link.text_cut);
         let mut url = link.url.clone();
         url.set_fragment(None);
         let expect = match link.source {
@@ -435,6 +451,7 @@ impl<S: InScope> Frontier<S> {
             _ => expect_for(&url),
         };
         let mut candidate = Candidate::get(url, parent.depth + 1, why, expect);
+        candidate.label = judged_label(&link.text);
         candidate
             .texts
             .push(link.full_text.as_deref().unwrap_or(&link.text));
@@ -466,13 +483,15 @@ impl<S: InScope> Frontier<S> {
             .iter()
             .find(|f| matches!(f.kind, FieldKind::Submit | FieldKind::Image))
             .map_or("", |f| f.value.as_str());
+        // A submit control's `value` is read whole.
         let why = self
             .on(Why::new(Source::Form { method }), parent)
-            .label(label);
+            .label(label, true);
         let Some(action) = form.action.clone() else {
             return Some(self.skip_raw("", why));
         };
-        let candidate = Self::form_candidate(form, method, action, why, parent.depth + 1);
+        let mut candidate = Self::form_candidate(form, method, action, why, parent.depth + 1);
+        candidate.label = judged_label(label);
         Some(self.admit(candidate))
     }
 
@@ -526,6 +545,7 @@ impl<S: InScope> Frontier<S> {
             text_cut,
             text_unresolved,
             mark: Mark::Plain,
+            label: None,
         }
     }
 
@@ -590,14 +610,10 @@ impl<S: InScope> Frontier<S> {
     /// is read as a sitemap one level deeper, at most
     /// [`MAX_SITEMAP_INDEX_DEPTH`].
     pub fn push_found(&mut self, parent: &Item, found: &Found) -> Verdict {
-        let at = match &found.at {
-            At::Key(k) => At::Key(k[..k.floor_char_boundary(MAX_AT_BYTES)].to_owned()),
-            At::Offset(o) => At::Offset(*o),
-        };
         let why = Why::new(Source::Found {
             doc: found.doc,
             via: found.via,
-            at,
+            at: FoundAt::of(&found.at),
         });
         let why = self.on(why, parent);
         let Ok(mut url) = Url::parse(&found.url) else {
@@ -635,14 +651,18 @@ impl<S: InScope> Frontier<S> {
 
     /// A link or route found in `parent`'s rendered page (browser mode),
     /// joined against the page's URL, with the element's label for the avoid
-    /// list.
+    /// list. `label` is a whole text (it is recorded for the kept
+    /// [`Why::label`]).
     pub fn push_rendered(&mut self, parent: &Item, reference: &str, label: &str) -> Verdict {
-        let why = self.on(Why::new(Source::Rendered), parent).label(label);
+        let why = self
+            .on(Why::new(Source::Rendered), parent)
+            .label(label, true);
         let max = as_usize(self.options.max_url_bytes);
         match join_http_raw(&parent.url, reference, max) {
             Ok(url) => {
                 let expect = expect_for(&url);
                 let mut candidate = Candidate::get(url, parent.depth + 1, why, expect);
+                candidate.label = judged_label(label);
                 candidate.texts.push(label);
                 self.admit(candidate)
             }
@@ -1038,7 +1058,7 @@ impl<S: InScope> Frontier<S> {
         let hit = by_url
             .or(by_pairs)
             .or_else(|| self.state_form(c))
-            .or_else(|| c.why.label.as_deref().and_then(|l| avoid.match_text(l)))
+            .or_else(|| c.label.and_then(|l| avoid.match_text(l)))
             .or_else(|| c.texts.iter().find_map(|t| avoid.match_text(t)))
             .or_else(|| {
                 c.form.as_ref().and_then(|f| {

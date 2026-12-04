@@ -2152,3 +2152,95 @@ fn evidence_urls_are_recorded_whole_before_they_are_cut() {
     let json = serde_json::to_string(&summary).expect("json");
     assert_no_credential(&json, "the summary");
 }
+
+/// bn-2sga: the text a skip keeps of a page (a link's text, a submit
+/// button's value, a JSON key path) is recorded whole, then cut: a
+/// credential (`token=SECRET2sga`, `user:pass@`) before the 256-byte cut or
+/// straddling it is in no kept example; a text the reader got cut is
+/// withheld. The matcher reads the raw text: each destructive link is
+/// still refused with its rule.
+#[test]
+fn page_text_a_skip_keeps_is_recorded_before_it_is_cut() {
+    const SECRET: &str = "SECRET2sga";
+    let mut f = frontier(Options::default());
+    let parent = root(&mut f, "http://in.test/app/");
+    let straddle_token = format!("Delete {}token={SECRET}", "x".repeat(256 - 7 - 10));
+    let straddle_user = format!(
+        "Delete {}http://user:pass@h.test/",
+        "y".repeat(256 - 7 - 14)
+    );
+    let long = format!(
+        "Delete {} http://user:pass@h.test/?token={SECRET}",
+        "w ".repeat(9000)
+    );
+    let body = format!(
+        r#"
+        <a href="/app/a1">Delete token={SECRET} now</a>
+        <a href="/app/a2">Delete http://user:pass@h.test/?token={SECRET}</a>
+        <a href="/app/a3">{straddle_token}</a>
+        <a href="/app/a4">{straddle_user}</a>
+        <a href="/app/a5">{long}</a>
+        <form action="/app/f1"><input type="submit" value="Delete token={SECRET}"></form>
+    "#
+    );
+    page(&mut f, &parent, &body);
+    let found = Discovery {
+        found: vec![Found {
+            url: "http://elsewhere.test/x".to_owned(),
+            doc: discover::DocKind::Json,
+            via: discover::Via::JsonLeaf,
+            at: discover::At::Key(format!("$.token={SECRET}.http://user:pass@h.test/")),
+            templated: false,
+        }],
+        truncated: false,
+    };
+    f.push_discovery(&parent, &found);
+    let summary = serde_json::to_string(&f.summary()).expect("json");
+    for leak in [SECRET, &SECRET[..6], "pass@", "user:pa"] {
+        assert!(
+            !summary.contains(leak),
+            "the summary holds {leak:?}: {summary}"
+        );
+    }
+    // Not vacuous: every link and the form were refused by the matcher,
+    // and the labels are kept, masked or withheld.
+    let listed = examples(&f, Reason::Destructive);
+    let rules: Vec<(&str, Option<&str>, Option<&str>)> = listed
+        .iter()
+        .map(|e| {
+            (
+                e.url.as_str(),
+                e.word.as_deref(),
+                e.why
+                    .label
+                    .as_ref()
+                    .map(crate::redact::RecordedText::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(rules.len(), 6, "{rules:#?}");
+    assert_eq!(
+        rules[0],
+        (
+            "http://in.test/app/a1",
+            Some("delete"),
+            Some("Delete token=[REDACTED] now")
+        )
+    );
+    assert!(
+        rules.iter().any(|(u, w, l)| u.ends_with("/a5")
+                // A word found wins over the cut (`label-too-long`).
+                && *w == Some("delete")
+                && *l == Some(crate::redact::WITHHELD_CUT)),
+        "{rules:#?}"
+    );
+    assert!(
+        listed.iter().all(|e| e
+            .why
+            .label
+            .as_ref()
+            .is_some_and(|l| l.len() <= MAX_LABEL_BYTES)),
+        "{rules:#?}"
+    );
+    assert!(summary.contains("$.token=[REDACTED]"), "{summary}");
+}

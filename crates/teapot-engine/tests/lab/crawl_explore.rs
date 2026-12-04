@@ -391,7 +391,7 @@ fn skips(report: &PageReport) -> BTreeMap<String, SkipReason> {
     report
         .skipped
         .iter()
-        .map(|s| (s.selector.clone(), s.reason))
+        .map(|s| (s.selector.as_str().to_owned(), s.reason))
         .collect()
 }
 
@@ -1519,4 +1519,103 @@ mod real {
             );
         }
     }
+}
+
+/// bn-2sga: what the explorer keeps of a page's text (a skipped or tried
+/// element's selector and label, a refused route's selector and label) is
+/// recorded whole before it is cut. A credential (`token=SECRET2sga`,
+/// `user:pass@`) in an `id`, a `name` or `aria-label` inside a selector
+/// (CSS-escaped or not), an `href` inside one, a link's text, a button's
+/// label before the 80-character cut and straddling it, and behind a
+/// display label the driver cut, is in no kept text. The matcher still
+/// reads the raw text: every destructive element is skipped with its rule,
+/// the neutral one is clicked by its raw selector.
+#[test]
+fn page_text_in_the_report_is_recorded_before_it_is_cut() {
+    const SECRET: &str = "SECRET2sga";
+    let straddle_token = format!("Delete {}token={SECRET}", "x".repeat(80 - 7 - 10));
+    let straddle_user = format!("Delete {}http://user:pass@h.test/", "y".repeat(80 - 7 - 14));
+    let shown_cut = format!("Delete {}http://user:pa", "z".repeat(170));
+    let mut behind = button("#behind", &shown_cut);
+    behind.label_full = Some(format!("{shown_cut}ss@h.test/?token={SECRET}"));
+    let mut cut = button("#cut", &format!("Delete http://user:pa{SECRET}"));
+    cut.label_cut = true;
+    let elements = vec![
+        button(&format!("#token\\={SECRET}"), "Delete"),
+        button(&format!("#token\\3d {SECRET}"), "Remove it"),
+        button(
+            &format!("button[aria-label=\"Delete token\\={SECRET}\"]"),
+            &format!("Delete token={SECRET}"),
+        ),
+        button(
+            &format!("button[name=\"http\\:\\/\\/user\\:pass\\@h.test\\/\\?token\\={SECRET}\"]"),
+            "Delete",
+        ),
+        link(
+            &format!("a[href=\"http://user:pass@app.test/x?token={SECRET}\"]"),
+            &format!("Delete http://user:pass@app.test/?token={SECRET}"),
+            &at(&format!("/app/remove?token={SECRET}")),
+        ),
+        button("#straddle-token", &straddle_token),
+        button("#straddle-user", &straddle_user),
+        behind,
+        cut,
+        tab(
+            &format!("#tab-token\\={SECRET}"),
+            &format!("Orders token={SECRET}"),
+        ),
+    ];
+    let mut view = View::of(elements);
+    let mut refused = route_link(&at(&format!("/app/delete?token={SECRET}")), false);
+    refused.label = format!("Delete http://user:pass@app.test/?token={SECRET}");
+    view.links = vec![refused];
+    let mut app = App::still(view);
+    let mut explorer = app.explorer(ExploreConfig::default());
+    let report = explore(&mut explorer, &mut app, &at("/app/"));
+    // The matcher read the raw text: the neutral tab was clicked by its
+    // raw selector, every other element and the route were skipped.
+    assert_eq!(app.acts(), vec![format!("click #tab-token\\={SECRET}")]);
+    assert_eq!(report.skipped_counts.destructive_label, 10, "{report:#?}");
+    assert_eq!(report.skipped.len(), 10, "{report:#?}");
+    assert_eq!(report.actions.len(), 1);
+    // Nothing kept holds the credential, whole or cut.
+    let kept = serde_json::to_string(&report).expect("json");
+    for leak in [SECRET, &SECRET[..6], "pass@", "user:pa"] {
+        assert!(!kept.contains(leak), "the report holds {leak:?}: {kept}");
+    }
+    // Not vacuous: what holds no credential reads as written; a value is
+    // masked, not dropped; a label the driver got cut is withheld.
+    let shown: Vec<(String, String)> = report
+        .skipped
+        .iter()
+        .map(|s| (s.selector.as_str().to_owned(), s.label.as_str().to_owned()))
+        .collect();
+    assert!(
+        shown.iter().any(|(s, _)| s == "#token=[REDACTED]"),
+        "{shown:#?}"
+    );
+    assert!(
+        shown
+            .iter()
+            .any(|(s, l)| s == "#behind" && l.starts_with("Delete zzz")),
+        "{shown:#?}"
+    );
+    assert!(
+        shown
+            .iter()
+            .any(|(s, l)| s == "#cut" && l == "[withheld: cut before it was recorded]"),
+        "{shown:#?}"
+    );
+    assert!(
+        shown
+            .iter()
+            .any(|(s, _)| s.starts_with("route http://app.test/app/delete?token=")),
+        "{shown:#?}"
+    );
+    assert_eq!(
+        report.actions[0].label.as_str(),
+        "Orders token=[REDACTED]",
+        "{:#?}",
+        report.actions
+    );
 }

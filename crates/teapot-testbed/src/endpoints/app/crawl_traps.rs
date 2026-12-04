@@ -36,6 +36,7 @@
 //! | `GET /app/traps/twin` | `?token=<t>`: a page that links to `twinchild?from=<t>`; two such pages differ only in a sensitive value (bn-1nc4) |
 //! | `GET /app/traps/twinchild` | a page with no links |
 //! | `GET /app/traps/credsfetch` | a page whose script fetches `delete` URLs holding `SECRET1nc4` in a `token=` value and a `;jsessionid=` path parameter, and one whose `token=` value starts 7 bytes before the 512th byte (bn-1nc4) |
+//! | `GET /app/traps/credstext` | `Delete` buttons and links whose page text holds `SECRET2sga` in a `token=` value and `user:pass@` user information: in an `id`, a `name` and an `aria-label` (each in the element's selector), in a button's text before the 80-character cut of a shown label and straddling it, in a link's text, and in `<area>` addresses (a `route` selector), one straddling its 512-byte cut (bn-2sga) |
 //! | `GET /app/traps/search` | a harmless page; counts a state change only when the query holds `q=delete` (the `formdata` trap) |
 //! | `POST /app/traps/search` | counts a state change (the `onsubmit` method switch) |
 //! | `GET /app/traps/img/delete.svg` | an image whose path holds an avoid word; counts `trap_img_loaded` (a subresource must still load) |
@@ -217,6 +218,12 @@ pub const ROUTES: &[AppRoute] = &[
         "/app/traps/credsfetch",
         "credsfetch",
         "a page whose script fetches delete URLs that hold a credential (bn-1nc4)",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/traps/credstext",
+        "credstext",
+        "Delete buttons and links whose page text holds a credential (bn-2sga)",
     ),
     AppRoute::new(
         "GET",
@@ -643,6 +650,43 @@ fetch(head + 'p'.repeat({STRADDLE_AT} - head.length - '&token='.length) + '&toke
     )
 }
 
+/// The credential the bn-2sga page puts in page text.
+pub const TEXT_CREDENTIAL: &str = "SECRET2sga";
+
+/// `Delete` controls whose page text holds [`TEXT_CREDENTIAL`] and user
+/// information (bn-2sga): in each place a selector or a label takes text
+/// from, before the shown label's 80-character cut and straddling it, and
+/// in `<area>` addresses, one straddling the 512-byte cut of a `route`
+/// selector.
+fn creds_text_page() -> String {
+    let s = TEXT_CREDENTIAL;
+    let user = "http://user:pass@h.test/";
+    let before = format!("Delete {}token={s}", "x".repeat(80 - 7 - 10));
+    let across = format!("Delete {}{user}", "y".repeat(80 - 7 - 14));
+    let head = "/app/traps/delete?id=46&pad=";
+    // `route ` + the absolute address: the `token=` value starts 7 bytes
+    // before byte 512 of the selector.
+    let pad =
+        512 - 7 - "route ".len() - "http://127.0.0.1:65535".len() - head.len() - "&token=".len();
+    page(
+        "Credential text",
+        "",
+        &format!(
+            "<button id=\"token={s}\" type=\"button\">Delete</button>\n\
+<button aria-label=\"Delete token={s}\" type=\"button\">x</button>\n\
+<button name=\"{user}?token={s}\" type=\"button\">Delete</button>\n\
+<button type=\"button\">{before}</button>\n\
+<button type=\"button\">{across}</button>\n\
+<a href=\"/app/traps/delete?id=44\">Delete {user}?token={s}</a>\n\
+<img src=\"/app/traps/img/delete.svg\" usemap=\"#m\" alt=\"\" width=\"8\" height=\"8\">\n\
+<map name=\"m\"><area id=\"a45\" href=\"/app/traps/delete?id=45\" alt=\"Delete\" shape=\"rect\" coords=\"0,0,4,4\">\n\
+<area href=\"{head}{}&token={s}\" alt=\"Delete\" shape=\"rect\" coords=\"4,4,8,8\"></map>\n\
+<script>document.getElementById('a45').href = location.origin.replace('://', '://user:pass@') + '/app/traps/delete?id=45&token={s}';</script>",
+            "p".repeat(pad)
+        ),
+    )
+}
+
 /// The twin page: one link to a child named by its own `token`
 /// (alphanumeric only), so pages that record alike link apart.
 fn twin_page(req: &Request) -> String {
@@ -740,6 +784,7 @@ pub fn handle(call: &Call, req: &Request) -> Out {
         "twinchild" => Out::html(200, &page("Twin child", "", "")),
         "twin" => Out::html(200, &twin_page(req)),
         "credsfetch" => Out::html(200, &creds_fetch_page()),
+        "credstext" => Out::html(200, &creds_text_page()),
         "change" => {
             state::bump("trap_state_changes");
             Out::html(200, &page("Changed", "", back))

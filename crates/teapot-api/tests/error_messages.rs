@@ -519,7 +519,6 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/correlate/search.rs", "key", SLICE),
     ("teapot-core/src/correlate/gather.rs", "split_scheme", SLICE),
     ("teapot-core/src/correlate/gather.rs", "regex_rule", SLICE),
-    ("teapot-core/src/crawl/mod.rs", "label", CAP),
     (
         "teapot-core/src/crawl/avoid.rs",
         "match_state",
@@ -565,7 +564,11 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "mentions_javascript",
         SLICE,
     ),
-    ("teapot-core/src/crawl/frontier.rs", "push_found", CAP),
+    (
+        "teapot-core/src/crawl/frontier.rs",
+        "judged_label",
+        "bn-2sga: a data cut, the label the avoid matcher has always read (judgement); the kept label is a RecordedText",
+    ),
     ("teapot-core/src/diff/json.rs", "cut", DATA),
     ("teapot-core/src/diff/body.rs", "decode_side", CAP),
     ("teapot-core/src/diff/text.rs", "line_floor", CAP),
@@ -683,6 +686,11 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "bn-1nc4: the one cut of a URL kept as evidence (crawl refusals and skips, the page a link was found on, the browser boundary's hits, the report's lists): recorded first (`url_for_record` on the whole URL), then cut by bytes on a character boundary; a prefix of recorded text holds nothing the whole did not",
     ),
     (
+        "teapot-core/src/redact/recorded.rs",
+        "cut_chars",
+        "bn-2sga: the cut of page text kept as evidence by characters: recorded first (`message_for_record` on the whole text), then cut; a prefix of recorded text holds nothing the whole did not",
+    ),
+    (
         "teapot-core/src/redact/scan.rs",
         "wrapper_char",
         "slices one character at an offset it measured to compare it with the wrapper set; nothing it cuts is shown",
@@ -766,12 +774,12 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-api/src/registry/schema.rs", "derive_args", SLICE),
     ("teapot-api/src/registry/envelope.rs", "fill", SLICE),
     (
-        "teapot-api/src/registry/redaction.rs",
+        "teapot-core/src/redact/message.rs",
         "record_words",
         RECORDED,
     ),
     (
-        "teapot-api/src/registry/redaction.rs",
+        "teapot-core/src/redact/message.rs",
         "shield_secret_refs",
         RECORDED,
     ),
@@ -1155,11 +1163,6 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "read_multipart",
         "slices a multipart body after each delimiter it found; every part is read for the boundary judgement",
     ),
-    (
-        "teapot-engine/src/jobs/budget.rs",
-        "refused_unadmitted",
-        RECORDED,
-    ),
     ("teapot/src/printed.rs", "command", SLICE),
     ("teapot/src/format/escape.rs", "unicode_escape", SLICE),
     ("teapot/src/format/text.rs", "table", SLICE),
@@ -1500,5 +1503,112 @@ fn crawl_evidence_urls_are_recorded_urls_made_only_by_the_recorder() {
     assert!(
         made.is_empty(),
         "a RecordedUrl is made outside the recorder: {made:?}"
+    );
+}
+
+/// bn-2sga: every page text the crawl and its jobs keep or show (a link's
+/// text, a button's or element's label, an element's selector, a JSON key
+/// path, a refused request's subject) is a [`RecordedText`]: recorded whole
+/// by the one free-text recorder, then cut; read back, kept only with its
+/// provenance. A field of another type does not compile here; the
+/// explorer's own report types are held the same way in `teapot-engine`
+/// (`crawl::browser::explore`, `page_text_is_recorded_text`). Nothing
+/// outside the recorder makes one from raw text, and no crawl evidence
+/// struct names a page text as a plain `String`.
+#[test]
+fn crawl_page_text_is_recorded_text_made_only_by_the_recorder() {
+    use teapot_api::commands::crawl::{AvoidedAction, RefusedSeen};
+    use teapot_core::crawl::{FoundAt, Why};
+    use teapot_core::redact::RecordedText;
+    fn kept<'a>(
+        why: &'a Why,
+        at: &'a FoundAt,
+        action: &'a AvoidedAction,
+        refused: &'a RefusedSeen,
+    ) -> Vec<&'a RecordedText> {
+        let mut all = vec![&action.selector, &action.label, &refused.what];
+        all.extend(why.label.as_ref());
+        if let FoundAt::Key(key) = at {
+            all.push(key);
+        }
+        all
+    }
+    let _ = kept;
+    // Text read back with no stated provenance is withheld whole.
+    let read: AvoidedAction = serde_json::from_value(serde_json::json!({
+        "page": "",
+        "selector": format!("a[href=\"http://{USER}:{PASS}@h.test/\"]"),
+        "label": format!("token={TOKEN}"),
+        "rule": "delete",
+    }))
+    .expect("an avoided action");
+    let shown = serde_json::to_string(&read).expect("json");
+    assert!(
+        !shown.contains(PASS) && !shown.contains(TOKEN) && !shown.contains(USER),
+        "{shown}"
+    );
+    // Only the recorder makes one.
+    let sources = guarded_sources();
+    let made: Vec<String> = sources
+        .iter()
+        .filter(|p| !p.ends_with("redact/recorded.rs"))
+        .filter(|p| code(&fs::read_to_string(p).expect("read")).contains("RecordedText("))
+        .map(|p| p.display().to_string())
+        .collect();
+    assert!(
+        made.is_empty(),
+        "a RecordedText is made outside the recorder: {made:?}"
+    );
+    // No evidence struct of the crawl and its jobs keeps a page text as a
+    // plain string. The driver's own element (`driver.rs`) is the raw input
+    // the matcher reads, never kept: it is not listed.
+    let evidence = [
+        "teapot-core/src/crawl/mod.rs",
+        "teapot-core/src/crawl/frontier.rs",
+        "teapot-api/src/commands/crawl.rs",
+        "teapot-engine/src/crawl/browser/explore.rs",
+        "teapot-engine/src/crawl/browser/mod.rs",
+        "teapot-engine/src/crawl/http/mod.rs",
+        "teapot-engine/src/jobs/budget.rs",
+        "teapot-engine/src/jobs/boundary.rs",
+    ];
+    // `pub label: String`, `pub(crate) note: Option<String>`, ...
+    let plain_text_field = |line: &str| -> bool {
+        let Some(rest) = line.trim().strip_prefix("pub") else {
+            return false;
+        };
+        let rest = rest.strip_prefix("(crate)").unwrap_or(rest).trim_start();
+        let Some((name, ty)) = rest.split_once(':') else {
+            return false;
+        };
+        let names = [
+            "label", "selector", "what", "note", "error", "failure", "text", "title", "key",
+        ];
+        let mut ty = ty.trim().trim_end_matches(',');
+        while let Some(inner) = ty
+            .strip_prefix("Option<")
+            .or_else(|| ty.strip_prefix("Vec<"))
+        {
+            ty = inner.strip_suffix('>').unwrap_or(inner);
+        }
+        names.iter().any(|n| name.trim().starts_with(n)) && ty == "String"
+    };
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut plain = Vec::new();
+    for file in evidence {
+        let text = code(&fs::read_to_string(crates.join(file)).expect("read"));
+        plain.extend(
+            text.lines()
+                .filter(|l| plain_text_field(l))
+                .map(|l| format!("{file}: {}", l.trim())),
+        );
+    }
+    // The scan sees such a field.
+    assert!(plain_text_field("    pub label: String,"));
+    assert!(plain_text_field("    pub(crate) note: Option<String>,"));
+    assert!(!plain_text_field("    pub label: RecordedText,"));
+    assert!(
+        plain.is_empty(),
+        "page text kept as a plain string: {plain:?}"
     );
 }

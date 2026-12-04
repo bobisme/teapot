@@ -2367,11 +2367,13 @@ fn a_crawls_refused_links_hold_no_credential_wherever_the_cut_falls() {
 /// information before its `@` (here, right before it, and after a
 /// multibyte character), where no rule can recognise the credential any
 /// more. Such evidence is never recorded again and shown: every value of a
-/// row without version 2 provenance (the avoided links and pages, the
-/// redirects, the logged-out answer, the browser's pages, `boundary`
-/// labels, `route` selectors and refusal subjects) is withheld whole, and
-/// the count is reported; online and offline, in JSON and in text. A row
-/// this teapot writes (`evidence_version: 2`) is shown as written.
+/// row without current provenance (the avoided links and pages, the
+/// redirects, the logged-out answer, the browser's pages, and, bn-2sga,
+/// every action's label and selector and every refusal subject: an older
+/// teapot kept page text unrecorded, `token=SECRET2sga` in a label or an
+/// escaped id) is withheld whole, and the count is reported; online and
+/// offline, in JSON and in text. A row this teapot writes
+/// (`evidence_version: 3`) is shown as written.
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -2379,9 +2381,10 @@ fn a_crawls_refused_links_hold_no_credential_wherever_the_cut_falls() {
 )]
 fn a_legacy_crawl_rows_cut_evidence_is_withheld_not_recorded_again() {
     use serde_json::json;
-    use teapot_core::redact::WITHHELD_EVIDENCE;
+    use teapot_core::redact::{EVIDENCE_VERSION, WITHHELD_EVIDENCE};
     const CAP: usize = 512;
     let secret = "SECRET1nc4legacy";
+    let text_secret = "SECRET2sga";
     let world = World::new(&[]);
     let seed = format!("{}/app/traps/creds", world.tb_origin());
     let (exit, done) = world.json(&[
@@ -2445,7 +2448,7 @@ fn a_legacy_crawl_rows_cut_evidence_is_withheld_not_recorded_again() {
         "executable": "/x", "found_by": "path", "headless": true, "args": [], "pid": null,
         "max_actions": 1, "pages_explored": 0, "states": 0, "actions": 0,
         "avoided_actions": [
-            {"page": before_at, "selector": "a", "label": "Delete", "rule": "delete"},
+            {"page": before_at, "selector": format!("#token\\={text_secret}"), "label": format!("Delete token={text_secret}"), "rule": "delete"},
             {"page": "", "selector": "", "label": multibyte, "rule": "delete", "source": "boundary"},
             {"page": full, "selector": format!("route {}", cut(&format!("{head}{secret}{}@h.test/x", "p".repeat(600)))), "label": "l", "rule": "delete"},
         ],
@@ -2457,7 +2460,7 @@ fn a_legacy_crawl_rows_cut_evidence_is_withheld_not_recorded_again() {
     }));
     // A row this teapot wrote: shown as written.
     let mut current = legacy.clone();
-    current["evidence_version"] = json!(2);
+    current["evidence_version"] = json!(EVIDENCE_VERSION);
     current["avoided"] = json!([{"method": "GET", "url": "http://h.test/delete?token=[REDACTED]",
         "rule": "delete", "found_on": "http://h.test/page"}]);
     current["browser"] = serde_json::Value::Null;
@@ -2529,7 +2532,7 @@ fn a_legacy_crawl_rows_cut_evidence_is_withheld_not_recorded_again() {
             vec!["jobs", "list"],
         ] {
             let text = looked(&args);
-            for leak in [secret, &secret[..7], "bob:"] {
+            for leak in [secret, &secret[..7], "bob:", text_secret] {
                 assert!(
                     !text.contains(leak),
                     "{when} {args:?} holds {leak:?}: {text}"
@@ -2540,7 +2543,8 @@ fn a_legacy_crawl_rows_cut_evidence_is_withheld_not_recorded_again() {
         let (exit, status) = world.json(&["crawl", "status", one.as_str()]);
         assert_eq!(exit, 0, "{status:#}");
         let crawl = &status["crawl"];
-        assert_eq!(crawl["legacy_evidence_withheld"], 14, "{when}: {crawl:#}");
+        // bn-2sga: the three labels and the selectors of the actions too.
+        assert_eq!(crawl["legacy_evidence_withheld"], 17, "{when}: {crawl:#}");
         assert_eq!(
             crawl["avoided"][0]["url"], WITHHELD_EVIDENCE,
             "{when}: {crawl:#}"
@@ -2550,10 +2554,11 @@ fn a_legacy_crawl_rows_cut_evidence_is_withheld_not_recorded_again() {
         let actions = &crawl["browser"]["avoided_actions"];
         assert_eq!(actions[1]["label"], WITHHELD_EVIDENCE, "{actions:#}");
         assert_eq!(actions[2]["selector"], WITHHELD_EVIDENCE, "{actions:#}");
-        // Not evidence: a button label stays.
-        assert_eq!(actions[0]["label"], "Delete");
+        // bn-2sga: page text an older teapot kept is withheld too.
+        assert_eq!(actions[0]["label"], WITHHELD_EVIDENCE, "{actions:#}");
+        assert_eq!(actions[0]["selector"], WITHHELD_EVIDENCE, "{actions:#}");
         assert_eq!(crawl["browser"]["refused"][0]["what"], WITHHELD_EVIDENCE);
-        // A version 2 row is shown as written, nothing withheld.
+        // A current row is shown as written, nothing withheld.
         let (exit, v2) = world.json(&["crawl", "status", "91"]);
         assert_eq!(exit, 0, "{v2:#}");
         assert_eq!(

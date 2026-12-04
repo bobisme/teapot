@@ -916,6 +916,115 @@ fn real_chromium_boundary_hits_hold_no_credential_wherever_the_cut_falls() {
     drop(testbed);
 }
 
+/// bn-2sga: the browser crawl keeps the page text of each control it did
+/// not try (its selector and label) and of each refused route. A page
+/// whose `Delete` controls hold `token=SECRET2sga` and `user:pass@` in an
+/// `id`, a `name` and an `aria-label` (all three in the selector), in a
+/// button's text before the label cut and straddling it, in a link's text,
+/// and in `<area>` addresses (one straddling the `route` selector's cut;
+/// the testbed's `/app/traps/credstext`): every control is listed with its
+/// rule, and the credential, whole or cut, is in no output (JSON and text),
+/// no job row, no audit row and no log.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_page_text_holds_no_credential_wherever_the_cut_falls() {
+    use teapot_testbed::endpoints::app::crawl_traps::TEXT_CREDENTIAL;
+    use teapot_testbed::endpoints::app::state;
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = state::counter("trap_state_changes");
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/credstext");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "a refused control or route reached the peer: {ended:#}"
+    );
+    // Not vacuous: each control and both areas are listed with the rule.
+    let actions = ended["crawl"]["browser"]["avoided_actions"]
+        .as_array()
+        .expect("a list");
+    eprintln!("avoided: {actions:#?}");
+    let listed = actions
+        .iter()
+        .filter(|a| a["rule"] == "delete" && a["source"].is_null())
+        .count();
+    assert!(listed >= 8, "{actions:#?}");
+    assert!(
+        actions
+            .iter()
+            .any(|a| a["selector"].as_str() == Some("#token=[REDACTED]")),
+        "{actions:#?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .filter(|a| a["selector"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("route ")))
+            .count()
+            >= 2,
+        "{actions:#?}"
+    );
+    let mut shown = ended.to_string();
+    let id = job.to_string();
+    for args in [
+        &["crawl", "status", id.as_str()][..],
+        &["crawl", "status", id.as_str(), "--json"],
+        &["jobs", "show", id.as_str()],
+        &["jobs", "show", id.as_str(), "--json"],
+        &["jobs", "list"],
+        &["jobs", "list", "--json"],
+    ] {
+        let out = w.run(args);
+        assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+        let _ = write!(shown, "{}{}", stdout(&out), stderr(&out));
+    }
+    let dir = teapot_store::project::ProjectDir::new(w.root().join("p"));
+    let conn = teapot_store::open::open_read(&dir).expect("read the store");
+    let row: String = conn
+        .query_row(
+            "SELECT settings || COALESCE(result, '') || COALESCE(end_reason, '') FROM jobs WHERE id = ?1",
+            [i64::try_from(job).expect("id")],
+            |r| r.get(0),
+        )
+        .expect("the job row");
+    let audit = format!(
+        "{:?}",
+        teapot_store::audit::recent(&conn, 1000).expect("audit rows")
+    );
+    for (what, text) in [
+        ("the output", shown.as_str()),
+        ("the job row", row.as_str()),
+        ("the audit log", audit.as_str()),
+        ("the engine log", w.engine_logs().as_str()),
+    ] {
+        for leak in [TEXT_CREDENTIAL, &TEXT_CREDENTIAL[..6], "pass@", "user:pa"] {
+            assert!(!text.contains(leak), "{what} holds {leak:?}: {text}");
+        }
+    }
+    drop(testbed);
+}
+
 /// bn-2ixs: a seed is exempt for opening it, not for a `POST` its own page
 /// makes to its own exact address (a form retargeted to `location.href`, a
 /// `fetch`): the default crawl refuses both and the peer's counter stays.

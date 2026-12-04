@@ -126,8 +126,9 @@ impl JobPlan {
 pub struct RefusedRequest {
     /// The refusal's reason (`out-of-scope`, `not-on-pass`, ...).
     pub reason: String,
-    /// What was refused (a URL), cut at [`REFUSED_WHAT_MAX`] bytes.
-    pub what: String,
+    /// What was refused (a URL), recorded whole, then cut at
+    /// [`REFUSED_WHAT_MAX`] bytes (bn-2sga: a `RecordedText`).
+    pub what: teapot_core::redact::RecordedText,
 }
 
 /// One job's live numbers (module docs).
@@ -290,11 +291,9 @@ impl Account {
         if self.refused_listed.len() < REFUSED_LISTED {
             // bn-13yf round 11: the request's URL as the record keeps it,
             // then cut to its bytes: a cut never hides user information.
-            let recorded = teapot_api::registry::message_for_record(what);
-            let end = recorded.floor_char_boundary(REFUSED_WHAT_MAX);
             self.refused_listed.push(RefusedRequest {
                 reason: reason.to_owned(),
-                what: recorded[..end].to_owned(),
+                what: teapot_core::redact::RecordedText::record_cut(what, REFUSED_WHAT_MAX),
             });
         }
         self.counters.refused >= self.budget.max_refused

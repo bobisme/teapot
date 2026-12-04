@@ -140,7 +140,7 @@ use sha2::{Digest as _, Sha256};
 use teapot_core::crawl::Avoid;
 use teapot_core::discover::Url;
 use teapot_core::html::{Enctype, Field, FieldKind, Form as HtmlForm, FormMethod};
-use teapot_core::redact::RecordedUrl;
+use teapot_core::redact::{RecordedText, RecordedUrl};
 use teapot_core::shape::{Input, Shape};
 
 use super::driver::{
@@ -423,8 +423,30 @@ fn clip(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// A label as the report keeps it (bn-2sga): recorded from the whole text
+/// the matcher reads (`label_full`, else the label it equals), then cut to
+/// [`MAX_REPORT_LABEL`] characters; withheld when even that was cut.
+fn shown_label(label: &str, full: Option<&str>, cut: bool) -> RecordedText {
+    RecordedText::record_whole(full.unwrap_or(label), !cut, usize::MAX).cut_chars(MAX_REPORT_LABEL)
+}
+
+/// A selector as the report keeps it: recorded whole, then cut.
+fn shown_selector(selector: &str) -> RecordedText {
+    RecordedText::record_selector(selector).cut_chars(MAX_REPORT_TEXT)
+}
+
+/// A driver's or the explorer's message as the report keeps it: recorded
+/// whole, then cut.
+fn shown_note(text: &str) -> RecordedText {
+    RecordedText::record(text).cut_chars(MAX_REPORT_TEXT)
+}
+
 /// A state: route plus element hash (module doc, "What a state is").
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+///
+/// Identity only, never shown or kept as evidence (bn-2sga): its route is
+/// raw (a location that does not parse is kept as it came, cut), so it is
+/// not serialised; a state's shown address is [`StateReport::url`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StateKey {
     /// `http://h:80/app/items/{id}#/orders/{id}`.
     pub route: String,
@@ -486,7 +508,7 @@ fn hash_route(fragment: &str) -> Option<&str> {
     path.starts_with('/').then_some(path)
 }
 
-/// The route part of a [`StateKey`].
+/// The route part of a [`StateKey`]: raw, for identity only (never shown).
 fn route_key(location: &str) -> String {
     let Ok(url) = Url::parse(location) else {
         return clip(location, MAX_REPORT_TEXT);
@@ -508,14 +530,19 @@ fn route_key(location: &str) -> String {
 
 /// The selector of a refused route (bn-1nc4): `route <address>`, the
 /// address recorded whole and then cut to fit [`MAX_REPORT_TEXT`] bytes.
-/// An address that is not a whole URL is withheld: it could be a cut one.
-fn route_selector(href: &str) -> String {
+/// An address that is not a whole URL, or that the driver cut
+/// (`href_cut`, bn-2sga), is withheld: what is left of a cut one cannot be
+/// recorded.
+fn route_selector(href: &str, href_cut: bool) -> RecordedText {
     let prefix = teapot_api::commands::crawl::ROUTE_SELECTOR;
-    if Url::parse(href).is_err() {
-        return format!("{prefix}{}", teapot_core::redact::WITHHELD_EVIDENCE);
-    }
-    let url = RecordedUrl::record_cut(href, MAX_REPORT_TEXT - prefix.len());
-    format!("{prefix}{url}")
+    let address = if href_cut || Url::parse(href).is_err() {
+        teapot_core::redact::WITHHELD_CUT.to_owned()
+    } else {
+        RecordedUrl::record_cut(href, MAX_REPORT_TEXT - prefix.len()).into_string()
+    };
+    // The prefix and a recorded address (or a placeholder) record to
+    // themselves.
+    RecordedText::record(&format!("{prefix}{address}"))
 }
 
 /// The rule recorded for a control whose form cannot be represented.
@@ -580,12 +607,13 @@ impl SkipCounts {
 pub struct Skipped {
     /// The state's index in [`PageReport::states`].
     pub state: usize,
-    /// The selector, clipped.
-    pub selector: String,
+    /// The selector, recorded whole, then cut (bn-2sga).
+    pub selector: RecordedText,
     /// What it is.
     pub kind: ElementKind,
-    /// Its label, clipped.
-    pub label: String,
+    /// Its label, recorded whole, then cut; withheld when the driver got
+    /// it cut (bn-2sga).
+    pub label: RecordedText,
     /// Why.
     pub reason: SkipReason,
     /// For `destructive-label`: the avoid word that matched (`logout`,
@@ -612,12 +640,12 @@ pub struct ActionReport {
     pub state: usize,
     /// What was done.
     pub kind: ActionKind,
-    /// The element's selector, clipped.
-    pub selector: String,
+    /// The element's selector, recorded whole, then cut (bn-2sga).
+    pub selector: RecordedText,
     /// What the element is.
     pub element: ElementKind,
-    /// Its label, clipped.
-    pub label: String,
+    /// Its label, recorded whole, then cut (bn-2sga).
+    pub label: RecordedText,
     /// Fields filled (a submit).
     pub fields: usize,
     /// Requests the page started after it.
@@ -634,8 +662,8 @@ pub struct ActionReport {
     /// reached by a route change names this action in its
     /// [`StateReport::from_action`] instead (it is queued, loaded later).
     pub new_state: Option<usize>,
-    /// The driver could not do it, clipped.
-    pub error: Option<String>,
+    /// The driver could not do it: recorded whole, then cut (bn-2sga).
+    pub error: Option<RecordedText>,
 }
 
 /// What became of a state.
@@ -657,7 +685,8 @@ pub enum StateStatus {
 /// One state of the page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateReport {
-    /// Its key (empty when not loaded).
+    /// Its key (empty when not loaded): identity, never shown (bn-2sga).
+    #[serde(skip)]
     pub key: Option<StateKey>,
     /// The address it was loaded from, recorded whole, then cut (bn-1nc4).
     pub url: RecordedUrl,
@@ -669,8 +698,9 @@ pub struct StateReport {
     pub from_action: Option<usize>,
     /// What became of it.
     pub status: StateStatus,
-    /// Why it stopped early (a reload failed or landed elsewhere), clipped.
-    pub note: Option<String>,
+    /// Why it stopped early (a reload failed or landed elsewhere):
+    /// recorded whole, then cut (bn-2sga).
+    pub note: Option<RecordedText>,
 }
 
 /// A cap that ended part of the exploration.
@@ -707,11 +737,15 @@ pub struct PageReport {
     /// Every skip, by reason.
     pub skipped_counts: SkipCounts,
     /// In-scope, non-destructive routes seen (links and route changes),
-    /// each once, for the frontier (the first [`MAX_ROUTES`]).
+    /// each once, for the frontier (the first [`MAX_ROUTES`]). Raw: what
+    /// the frontier is sent, never shown (bn-2sga).
+    #[serde(skip)]
     pub routes: Vec<String>,
     /// Destinations (without their fragment) and the rule that refused them
     /// on this page, for the frontier's crawl-wide refused set: any
-    /// occurrence refused refuses the destination everywhere.
+    /// occurrence refused refuses the destination everywhere. Raw, for the
+    /// frontier's judgement, never shown (bn-2sga).
+    #[serde(skip)]
     pub refused_routes: Vec<(String, String)>,
     /// Addresses (without fragment) of the elements skipped for a
     /// destructive label, so a refused route they already explain is not
@@ -719,9 +753,9 @@ pub struct PageReport {
     #[serde(skip)]
     skipped_hrefs: BTreeSet<String>,
     /// Routes refused for their label, listed at the end of the page
-    /// (`state`, address, label, rule).
+    /// (`state`, address, shown selector, shown label, rule).
     #[serde(skip)]
-    pending_routes: Vec<(usize, String, String, String)>,
+    pending_routes: Vec<(usize, String, RecordedText, RecordedText, String)>,
     /// A cap cut the reading of the page's links: not all were judged, so
     /// the crawl must stop (`link-evidence-incomplete`).
     pub link_evidence_incomplete: bool,
@@ -735,8 +769,9 @@ pub struct PageReport {
     pub caps: BTreeSet<Cap>,
     /// A wait ended at `quiet-max` with requests still in flight.
     pub never_quiet: bool,
-    /// The browser session failed and exploration stopped, clipped.
-    pub failure: Option<String>,
+    /// The browser session failed and exploration stopped: recorded whole,
+    /// then cut (bn-2sga).
+    pub failure: Option<RecordedText>,
     /// The failure means the browser is gone: the caller ends it.
     pub browser_lost: bool,
     /// Time spent, by the engine clock, in milliseconds.
@@ -781,9 +816,13 @@ impl PageReport {
                 .flatten();
             self.skipped.push(Skipped {
                 state,
-                selector: clip(&element.selector, MAX_REPORT_TEXT),
+                selector: shown_selector(&element.selector),
                 kind: element.kind,
-                label: clip(&element.label, MAX_REPORT_LABEL),
+                label: shown_label(
+                    &element.label,
+                    element.label_full.as_deref(),
+                    element.label_cut,
+                ),
                 reason,
                 rule,
             });
@@ -796,7 +835,8 @@ impl PageReport {
         self.pending_routes.push((
             state,
             link.href.clone(),
-            link.label.clone(),
+            route_selector(&link.href, link.href_cut),
+            shown_label(&link.label, link.label_full.as_deref(), link.label_cut),
             rule.to_owned(),
         ));
     }
@@ -804,7 +844,7 @@ impl PageReport {
     /// Lists the refused routes no skipped element already explains, after
     /// the page's elements were judged.
     fn flush_routes(&mut self) {
-        for (state, href, label, rule) in std::mem::take(&mut self.pending_routes) {
+        for (state, href, selector, label, rule) in std::mem::take(&mut self.pending_routes) {
             if self
                 .skipped_hrefs
                 .contains(href.split('#').next().unwrap_or_default())
@@ -815,9 +855,9 @@ impl PageReport {
             if self.skipped.len() < MAX_SKIPPED {
                 self.skipped.push(Skipped {
                     state,
-                    selector: route_selector(&href),
+                    selector,
                     kind: ElementKind::Link,
-                    label: clip(&label, MAX_REPORT_LABEL),
+                    label,
                     reason: SkipReason::DestructiveLabel,
                     rule: Some(rule),
                 });
@@ -1401,7 +1441,7 @@ impl Explorer {
         run.queued.insert(route_key(url));
         run.queue.push_back((url.to_owned(), None));
         if let Err(e) = self.states(driver, &mut run) {
-            run.report.failure = Some(clip(&e.to_string(), MAX_REPORT_TEXT));
+            run.report.failure = Some(shown_note(&e.to_string()));
             run.report.browser_lost = true;
         }
         let spent = self.clock.monotonic().saturating_sub(start);
@@ -1705,7 +1745,7 @@ impl Explorer {
             Err(error) => {
                 let state = &mut run.report.states[index];
                 state.status = StateStatus::NotLoaded;
-                state.note = Some(clip(&error, MAX_REPORT_TEXT));
+                state.note = Some(shown_note(&error));
                 return Ok(None);
             }
         };
@@ -1889,7 +1929,7 @@ impl Explorer {
                         continue;
                     }
                     Reload::Lost(note) => {
-                        run.report.states[index].note = Some(clip(&note, MAX_REPORT_TEXT));
+                        run.report.states[index].note = Some(shown_note(&note));
                         return Ok(None);
                     }
                 }
@@ -1930,10 +1970,14 @@ impl Explorer {
             ));
         }
         if route_key(&loaded.location) != key.route {
-            return Ok(Reload::Lost(format!(
-                "reload landed on {}",
-                clip(&loaded.location, MAX_REPORT_TEXT)
-            )));
+            // bn-2sga: the address recorded whole before it is cut; one
+            // the driver may have cut (at its cap) is withheld.
+            let landed = if loaded.location.chars().count() >= super::driver::MAX_HREF {
+                teapot_core::redact::WITHHELD_CUT.to_owned()
+            } else {
+                RecordedUrl::record_cut(&loaded.location, MAX_REPORT_TEXT).into_string()
+            };
+            return Ok(Reload::Lost(format!("reload landed on {landed}")));
         }
         let Some(now) = loaded
             .elements
@@ -2055,9 +2099,13 @@ impl Explorer {
         Ok(ActionReport {
             state,
             kind: action.kind,
-            selector: clip(selector, MAX_REPORT_TEXT),
+            selector: shown_selector(selector),
             element: action.element.kind,
-            label: clip(&action.element.label, MAX_REPORT_LABEL),
+            label: shown_label(
+                &action.element.label,
+                action.element.label_full.as_deref(),
+                action.element.label_cut,
+            ),
             fields,
             requests: activity.requests,
             route_changes,
@@ -2066,8 +2114,12 @@ impl Explorer {
             quiet,
             new_state,
             error: blocked
-                .map(|rule| format!("not submitted: the live request trips the avoid rule {rule}"))
-                .or_else(|| done.err().map(|e| clip(&e.to_string(), MAX_REPORT_TEXT))),
+                .map(|rule| {
+                    shown_note(&format!(
+                        "not submitted: the live request trips the avoid rule {rule}"
+                    ))
+                })
+                .or_else(|| done.err().map(|e| shown_note(&e.to_string()))),
         })
     }
 
@@ -2212,4 +2264,88 @@ enum Reload {
     Gone,
     /// The state could not be reached again.
     Lost(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// bn-2sga: every page text the explorer's report keeps is a
+    /// [`RecordedText`] (a field of another type does not compile here; the
+    /// API's `crawl_page_text_is_recorded_text_made_only_by_the_recorder`
+    /// holds the shown types). A state's key is identity, never shown.
+    #[test]
+    fn page_text_is_recorded_text() {
+        fn kept<'a>(
+            skipped: &'a Skipped,
+            action: &'a ActionReport,
+            state: &'a StateReport,
+            page: &'a PageReport,
+            refused: &'a crate::jobs::RefusedRequest,
+        ) -> Vec<&'a RecordedText> {
+            let mut all = vec![
+                &skipped.selector,
+                &skipped.label,
+                &action.selector,
+                &action.label,
+                &refused.what,
+            ];
+            all.extend(action.error.as_ref());
+            all.extend(state.note.as_ref());
+            all.extend(page.failure.as_ref());
+            all
+        }
+        let _ = kept;
+        let secret = "SECRET2sga";
+        let mut state = StateReport {
+            key: Some(StateKey::of(&format!("not a url token={secret}"), &[])),
+            url: RecordedUrl::default(),
+            elements: 0,
+            elements_truncated: false,
+            from_action: None,
+            status: StateStatus::Explored,
+            note: None,
+        };
+        let shown = serde_json::to_string(&state).expect("json");
+        assert!(!shown.contains(secret), "{shown}");
+        // The raw route stays for identity.
+        assert!(state.key.take().is_some_and(|k| k.route.contains(secret)));
+    }
+
+    /// A label is recorded from the whole text the matcher read, then cut:
+    /// a secret before the cut or across it does not survive; a label the
+    /// driver got cut is withheld; a selector's escaped and quoted values
+    /// are recorded; a cut route address is withheld.
+    #[test]
+    fn shown_labels_and_selectors_are_recorded_before_the_cut() {
+        let secret = "SECRET2sga";
+        for at in [0, MAX_REPORT_LABEL - 12, MAX_REPORT_LABEL - 3] {
+            let full = format!(
+                "{}http://user:pass@h.test/?token={secret} x",
+                "a".repeat(at)
+            );
+            let shown = shown_label(&full[..full.len().min(10)], Some(&full), false);
+            assert!(
+                !shown.contains(secret) && !shown.contains("pass@"),
+                "{shown}"
+            );
+            assert!(shown.chars().count() <= MAX_REPORT_LABEL);
+            let cut = shown_label(&full[..full.len().min(MAX_REPORT_LABEL)], None, true);
+            assert_eq!(cut.as_str(), teapot_core::redact::WITHHELD_CUT);
+        }
+        let selector = shown_selector(&format!(
+            "a[href=\"http\\:\\/\\/user\\:pass\\@h.test\\/\\?token\\={secret}\"]"
+        ));
+        assert!(
+            !selector.contains(secret) && !selector.contains("pass@"),
+            "{selector}"
+        );
+        let route = route_selector(&format!("http://user:pass@h.test/?token={secret}"), false);
+        assert!(
+            !route.contains(secret) && !route.contains("pass@"),
+            "{route}"
+        );
+        let cut = route_selector("http://user:pa", true);
+        assert!(cut.ends_with(teapot_core::redact::WITHHELD_CUT), "{cut}");
+    }
 }
