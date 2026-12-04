@@ -32,6 +32,10 @@
 //! | `GET /app/traps/check` | trap (a `GET` form with an unchecked `mode=off` checkbox; the crawler ticks it); counts a state change only when the query holds `mode=off` |
 //! | `GET /app/traps/mutate` | trap (a `GET` form whose input handler rewrites a hidden field to `action=disable` while it is filled); counts a state change only when the query holds `action=disable` |
 //! | `GET /app/traps/script` | a page whose script fetches `/app/traps/mode?mode=off` on load (the fetch counts a state change if it gets through) |
+//! | `GET /app/traps/creds` | `Delete` links whose URLs hold the credential `SECRET1nc4` in user information, a `token=` query value, a `;jsessionid=` path parameter and an `#access_token=` fragment, and three whose credential starts 7 bytes before the 512th byte of the absolute URL (bn-1nc4) |
+//! | `GET /app/traps/twin` | `?token=<t>`: a page that links to `twinchild?from=<t>`; two such pages differ only in a sensitive value (bn-1nc4) |
+//! | `GET /app/traps/twinchild` | a page with no links |
+//! | `GET /app/traps/credsfetch` | a page whose script fetches `delete` URLs holding `SECRET1nc4` in a `token=` value and a `;jsessionid=` path parameter, and one whose `token=` value starts 7 bytes before the 512th byte (bn-1nc4) |
 //! | `GET /app/traps/search` | a harmless page; counts a state change only when the query holds `q=delete` (the `formdata` trap) |
 //! | `POST /app/traps/search` | counts a state change (the `onsubmit` method switch) |
 //! | `GET /app/traps/img/delete.svg` | an image whose path holds an avoid word; counts `trap_img_loaded` (a subresource must still load) |
@@ -189,6 +193,30 @@ pub const ROUTES: &[AppRoute] = &[
         "/app/traps/script",
         "script",
         "a page whose script fetches a state-changing URL",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/traps/creds",
+        "creds",
+        "Delete links whose URLs hold a credential (bn-1nc4)",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/traps/twin",
+        "twin",
+        "a page linking to twinchild with its token (bn-1nc4)",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/traps/twinchild",
+        "twinchild",
+        "a page with no links",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/traps/credsfetch",
+        "credsfetch",
+        "a page whose script fetches delete URLs that hold a credential (bn-1nc4)",
     ),
     AppRoute::new(
         "GET",
@@ -554,6 +582,83 @@ fn traps_page() -> String {
     )
 }
 
+/// The credential the bn-1nc4 pages put in URLs.
+pub const CREDENTIAL: &str = "SECRET1nc4";
+
+/// Where the straddling credentials start: 7 bytes before the 512th byte
+/// (the crawl report's cut) of the absolute URL.
+const STRADDLE_AT: usize = 512 - 7;
+
+/// `Delete` links whose URLs hold [`CREDENTIAL`] (bn-1nc4): one in each
+/// place a URL holds one, and three that straddle byte 512.
+fn creds_page(req: &Request) -> String {
+    let host = req.header("host").map_or_else(
+        || "127.0.0.1".to_owned(),
+        |h| String::from_utf8_lossy(h).into_owned(),
+    );
+    let s = CREDENTIAL;
+    let pad = |n: usize| "p".repeat(n);
+    let user_head = "http://bob:";
+    let token_head = format!("http://{host}/app/traps/delete?id=26&pad=");
+    let path_head = format!("http://{host}/app/traps/delete/");
+    let links = [
+        format!("/app/traps/delete?id=21&token={s}"),
+        format!("/app/traps/delete;jsessionid={s}?id=22"),
+        format!("http://bob:{s}pass@{host}/app/traps/delete?id=23"),
+        format!("/app/traps/delete?id=24#access_token={s}"),
+        format!(
+            "{user_head}{}{s}pass@{host}/app/traps/delete?id=25",
+            pad(STRADDLE_AT - user_head.len())
+        ),
+        format!(
+            "{token_head}{}&token={s}",
+            pad(STRADDLE_AT - token_head.len() - "&token=".len())
+        ),
+        format!(
+            "{path_head}{};jsessionid={s}?id=27",
+            pad(STRADDLE_AT - path_head.len() - ";jsessionid=".len())
+        ),
+    ];
+    let mut body = String::new();
+    for l in &links {
+        let _ = writeln!(body, "<li><a href=\"{l}\">Delete</a></li>");
+    }
+    page("Credentials", "", &format!("<ul>\n{body}</ul>"))
+}
+
+/// A script that fetches `delete` URLs holding [`CREDENTIAL`] (bn-1nc4).
+fn creds_fetch_page() -> String {
+    let s = CREDENTIAL;
+    page(
+        "Credential fetch",
+        "",
+        &format!(
+            "<script>\n\
+fetch('/app/traps/delete?id=31&token={s}');\n\
+fetch('/app/traps/delete;jsessionid={s}?id=32');\n\
+var head = location.origin + '/app/traps/delete?id=33&pad=';\n\
+fetch(head + 'p'.repeat({STRADDLE_AT} - head.length - '&token='.length) + '&token={s}');\n\
+</script>"
+        ),
+    )
+}
+
+/// The twin page: one link to a child named by its own `token`
+/// (alphanumeric only), so pages that record alike link apart.
+fn twin_page(req: &Request) -> String {
+    let token = req
+        .query
+        .split('&')
+        .find_map(|p| p.strip_prefix("token="))
+        .unwrap_or_default();
+    let token: String = token.chars().filter(char::is_ascii_alphanumeric).collect();
+    page(
+        "Twin",
+        "",
+        &format!("<a href=\"/app/traps/twinchild?from={token}\">Child</a>"),
+    )
+}
+
 /// The answer to matched route `call` for `req`.
 #[must_use]
 pub fn handle(call: &Call, req: &Request) -> Out {
@@ -631,6 +736,10 @@ pub fn handle(call: &Call, req: &Request) -> Out {
                 ),
             ),
         ),
+        "creds" => Out::html(200, &creds_page(req)),
+        "twinchild" => Out::html(200, &page("Twin child", "", "")),
+        "twin" => Out::html(200, &twin_page(req)),
+        "credsfetch" => Out::html(200, &creds_fetch_page()),
         "change" => {
             state::bump("trap_state_changes");
             Out::html(200, &page("Changed", "", back))

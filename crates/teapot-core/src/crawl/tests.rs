@@ -2039,3 +2039,116 @@ fn refusals_never_let_the_stored_queue_outgrow_the_caps() {
     assert!(f.next().is_none());
     let _ = parent;
 }
+
+/// The secret of the bn-1nc4 regressions, and a part of it any cut leaves.
+const EVIDENCE_SECRET: &str = "SECRET1nc4";
+
+/// URLs with a credential in each place a URL holds one (user information,
+/// a query, a path and a fragment parameter), the credential well before
+/// `cut` or straddling it (it starts four bytes before).
+fn credential_urls(host: &str, cut: usize) -> Vec<String> {
+    let s = EVIDENCE_SECRET;
+    let shapes: [(&str, &str); 4] = [
+        ("http://user:", &format!("{s}pass@{host}/delete")),
+        ("http://", &format!("{host}/delete?token={s}&q=1")),
+        ("http://", &format!("{host}/delete;jsessionid={s}?q=1")),
+        ("http://", &format!("{host}/delete#access_token={s}&x=1")),
+    ];
+    let mut out = Vec::new();
+    for (head, tail) in shapes {
+        out.push(format!("{head}{tail}"));
+        // Straddling: padding before the secret puts it across `cut`.
+        let at = format!("{head}{tail}").find(s).expect("secret");
+        let pad = (cut - 4).saturating_sub(at);
+        let padded = if head.ends_with("user:") {
+            format!("{head}{}{tail}", "p".repeat(pad))
+        } else {
+            let (before, after) = tail.split_at(tail.find(s).expect("secret"));
+            let (name_at, _) = before.rsplit_once(['?', ';', '#']).expect("a parameter");
+            let mark = &before[name_at.len()..];
+            format!(
+                "{head}{name_at}/{}{mark}{after}",
+                "p".repeat(pad.saturating_sub(1))
+            )
+        };
+        assert!(padded.find(s).expect("secret") <= cut - 4, "{padded}");
+        assert!(padded.find(s).expect("secret") + s.len() > cut, "{padded}");
+        out.push(padded);
+    }
+    out
+}
+
+/// No credential, nor any part of one a cut could leave, in `text`.
+fn assert_no_credential(text: &str, what: &str) {
+    for leak in ["SEC", "pass@", "user:"] {
+        assert!(!text.contains(leak), "{what} keeps {leak:?}: {text}");
+    }
+}
+
+/// bn-1nc4: every URL the frontier keeps as evidence (a refused link of a
+/// page's refusal list, a skipped candidate, a reference that is not a URL,
+/// the page a link was found on) is recorded whole, then cut to
+/// `max_url_bytes`: no credential survives, before the cut or across it,
+/// and the refusal is still counted and listed. The judgement reads the
+/// whole URL as before.
+#[test]
+fn evidence_urls_are_recorded_whole_before_they_are_cut() {
+    let max = 256;
+    let options = || Options {
+        max_url_bytes: max as u64,
+        max_examples: 100,
+        ..Options::default()
+    };
+    let mut f = frontier(options());
+    let start = format!("http://in.test/app;jsessionid={EVIDENCE_SECRET}/?token={EVIDENCE_SECRET}");
+    let parent = root(&mut f, &start);
+    // 1. A page's refusal list (links past the cap, judged and refused).
+    let mut extract = html::extract(b"", &parent.url, &Limits::DEFAULT);
+    let urls = credential_urls("in.test", max);
+    for u in &urls {
+        extract.links.refusals.push(html::Refusal {
+            method: Method::Get,
+            url: url(u),
+            body: None,
+            rule: "delete".to_owned(),
+            form: false,
+        });
+    }
+    f.push_extract(&parent, &extract);
+    // 2. Links on the page: each skipped (too long, or destructive).
+    let body: String = urls
+        .iter()
+        .map(|u| format!(r#"<a href="{u}">Delete</a>"#))
+        .collect();
+    page(&mut f, &parent, &body);
+    // 3. A reference that is not a URL.
+    let raw = format!("http://user:{EVIDENCE_SECRET}pass@[bad/delete?token={EVIDENCE_SECRET}");
+    assert_eq!(
+        f.push_rendered(&parent, &raw, "x"),
+        Verdict::Skipped(Reason::NotHttp)
+    );
+    let summary = f.summary();
+    let destructive = examples(&f, Reason::Destructive);
+    assert!(
+        destructive.len() >= urls.len(),
+        "every refusal is listed: {destructive:?}"
+    );
+    let mut seen = 0;
+    for skips in &summary.skips {
+        for e in &skips.examples {
+            seen += 1;
+            assert!(e.url.as_str().len() <= max, "{e:?}");
+            assert!(
+                e.url.as_str().contains("in.test") || e.url.as_str().contains("[bad"),
+                "{e:?}"
+            );
+            assert_no_credential(e.url.as_str(), "a skip example");
+            let page = e.why.parent.as_deref().expect("found on a page");
+            assert!(page.starts_with("http://in.test/app;jsessionid="), "{page}");
+            assert_no_credential(page, "found on");
+        }
+    }
+    assert!(seen > urls.len(), "{summary:?}");
+    let json = serde_json::to_string(&summary).expect("json");
+    assert_no_credential(&json, "the summary");
+}

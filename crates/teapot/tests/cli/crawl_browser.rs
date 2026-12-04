@@ -822,6 +822,100 @@ fn real_chromium_crawl_of_the_trap_page_changes_no_state_and_lists_each_rule() {
     }
 }
 
+/// bn-1nc4: the browser crawl's wire boundary keeps each request it refused
+/// as evidence (`source: "boundary"`), the URL cut. A page's script fetches
+/// `delete` URLs with a credential in a `token=` value, a `;jsessionid=`
+/// path parameter, and one `token=` value that straddles the 512-byte cut
+/// (the testbed's `/app/traps/credsfetch`): every one is refused and listed
+/// with its rule, and the credential, whole or cut, is in no output, no job
+/// row, no audit row and no log.
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_boundary_hits_hold_no_credential_wherever_the_cut_falls() {
+    use teapot_testbed::endpoints::app::crawl_traps::CREDENTIAL;
+    use teapot_testbed::endpoints::app::state;
+    // What a cut of the credential could leave: none may be kept.
+    let leak = &CREDENTIAL[..7];
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = state::counter("trap_state_changes");
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let url = format!("http://{at}/app/traps/credsfetch");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "none",
+        "--max-time",
+        "300",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    let ended = w.until_ended(job);
+    assert_eq!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert_eq!(
+        state::counter("trap_state_changes"),
+        before,
+        "a refused request reached the peer: {ended:#}"
+    );
+    // Not vacuous: the three fetches were refused and listed with the rule.
+    let hits: Vec<&str> = ended["crawl"]["browser"]["avoided_actions"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter(|a| a["source"] == "boundary" && a["rule"] == "delete")
+        .filter_map(|a| a["label"].as_str())
+        .collect();
+    for id in ["id=31", "id=32", "id=33"] {
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("/app/traps/delete") && h.contains(id)),
+            "{id}: {hits:?}"
+        );
+    }
+    let mut shown = ended.to_string();
+    let id = job.to_string();
+    for args in [
+        &["crawl", "status", id.as_str()][..],
+        &["crawl", "status", id.as_str(), "--json"],
+        &["jobs", "show", id.as_str()],
+        &["jobs", "show", id.as_str(), "--json"],
+    ] {
+        let out = w.run(args);
+        assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+        let _ = write!(shown, "{}{}", stdout(&out), stderr(&out));
+    }
+    let dir = teapot_store::project::ProjectDir::new(w.root().join("p"));
+    let conn = teapot_store::open::open_read(&dir).expect("read the store");
+    let row: String = conn
+        .query_row(
+            "SELECT settings || COALESCE(result, '') || COALESCE(end_reason, '') FROM jobs WHERE id = ?1",
+            [i64::try_from(job).expect("id")],
+            |r| r.get(0),
+        )
+        .expect("the job row");
+    let audit = format!(
+        "{:?}",
+        teapot_store::audit::recent(&conn, 1000).expect("audit rows")
+    );
+    for (what, text) in [
+        ("the output", shown.as_str()),
+        ("the job row", row.as_str()),
+        ("the audit log", audit.as_str()),
+        ("the engine log", w.engine_logs().as_str()),
+    ] {
+        assert!(!text.contains(leak), "{what} holds {leak:?}: {text}");
+    }
+    drop(testbed);
+}
+
 /// bn-2ixs: a seed is exempt for opening it, not for a `POST` its own page
 /// makes to its own exact address (a form retargeted to `location.href`, a
 /// `fetch`): the default crawl refuses both and the peer's counter stays.

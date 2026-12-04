@@ -178,7 +178,8 @@ pub(super) fn read_detail(client: &SharedClient, id: u64, kind: &str) -> Result<
     let envelope = ask(client, command, args)?;
     let bad = |e: &serde_json::Error| odd(command, e);
     match kind {
-        "crawl" => teapot_api::registry::from_wire(envelope.value)
+        // bn-1nc4: a report's evidence is kept only with its provenance.
+        "crawl" => teapot_api::registry::reading_wire(|| CrawlReport::read(envelope.value))
             .map(|r| Detail::Crawl(Box::new(r)))
             .map_err(|e| bad(&e)),
         "scan" => teapot_api::registry::from_wire(envelope.value)

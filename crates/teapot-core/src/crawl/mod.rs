@@ -91,6 +91,7 @@ pub use frontier::{Frontier, InScope};
 
 use crate::discover::{At, DocKind};
 use crate::html::{Enctype, FieldKind, LinkSource, PlannedField};
+use crate::redact::RecordedUrl;
 use crate::shape::ShapeKey;
 
 /// The numeric crawl options: default, least and largest value. The crawl
@@ -500,14 +501,25 @@ fn link_source<S: Serializer>(source: &LinkSource, s: S) -> Result<S::Ok, S::Err
 
 /// Why an entry is there: how it was found, on which page, under which
 /// text. Bounded: the page is an item's URL (at most
-/// [`Options::max_url_bytes`]), the label at most [`MAX_LABEL_BYTES`].
+/// [`Options::max_url_bytes`] before it is recorded), the label at most
+/// [`MAX_LABEL_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Why {
     /// How.
     pub source: Source,
-    /// The page it was found on (its shown URL); `None` for a seed.
+    /// The page it was found on (its shown URL, recorded: bn-1nc4);
+    /// `None` for a seed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
+    pub parent: Option<RecordedUrl>,
+    /// The page's identity for correlation: its [`Item::seq`] (bn-1nc4: a
+    /// recorded URL is display only, two pages can record alike). `None`
+    /// for a seed. Not shown.
+    #[serde(skip)]
+    pub parent_seq: Option<u64>,
+    /// The page's origin, from its raw URL (a source map's same-origin
+    /// rule reads it). Not shown.
+    #[serde(skip)]
+    pub parent_origin: Option<url::Origin>,
     /// The link text, button label or element label, when there was one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -520,14 +532,25 @@ impl Why {
         Self {
             source,
             parent: None,
+            parent_seq: None,
+            parent_origin: None,
             label: None,
         }
     }
 
-    /// Found on `parent`.
+    /// Found on `parent` (its shown URL, recorded).
     #[must_use]
-    pub fn on(mut self, parent: &Item) -> Self {
-        self.parent = Some(parent.shown_url());
+    pub fn on(self, parent: &Item) -> Self {
+        self.on_recorded(parent, parent.recorded_url())
+    }
+
+    /// Found on `parent`, whose recorded URL is `recorded` (worked out
+    /// once for a page's many links).
+    #[must_use]
+    pub fn on_recorded(mut self, parent: &Item, recorded: RecordedUrl) -> Self {
+        self.parent = Some(recorded);
+        self.parent_seq = Some(parent.seq);
+        self.parent_origin = Some(parent.url.origin());
         self
     }
 
@@ -545,7 +568,7 @@ impl Why {
             Source::Found { at: At::Key(k), .. } => k.len(),
             _ => 0,
         };
-        self.parent.as_ref().map_or(0, String::len)
+        self.parent.as_ref().map_or(0, RecordedUrl::len)
             + self.label.as_ref().map_or(0, String::len)
             + at
     }
@@ -678,6 +701,12 @@ impl Item {
         shown_url(&self.url, self.form.as_ref())
     }
 
+    /// [`Item::shown_url`] as evidence keeps it (bn-1nc4): recorded whole.
+    #[must_use]
+    pub fn recorded_url(&self) -> RecordedUrl {
+        RecordedUrl::record(&self.shown_url())
+    }
+
     fn bytes(&self) -> usize {
         self.url.as_str().len()
             + self.why.bytes()
@@ -731,8 +760,10 @@ impl Verdict {
 pub struct SkipExample {
     /// `GET` or `POST`.
     pub method: Method,
-    /// The URL as shown (secrets masked; for a `POST` form, its action).
-    pub url: String,
+    /// The URL as shown (for a `POST` form, its action; hidden values
+    /// masked), recorded whole and then cut to [`Options::max_url_bytes`]
+    /// (bn-1nc4).
+    pub url: RecordedUrl,
     /// Its depth.
     pub depth: u64,
     /// Why it was a candidate.
@@ -756,8 +787,9 @@ pub struct Skips {
 /// A known route (a templated discovery) for the site map.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Route {
-    /// The URL as written, with its pattern (`https://h/users/:id`).
-    pub url: String,
+    /// The URL as written, with its pattern (`https://h/users/:id`),
+    /// recorded (bn-1nc4).
+    pub url: RecordedUrl,
     /// Where it was found.
     pub why: Why,
 }

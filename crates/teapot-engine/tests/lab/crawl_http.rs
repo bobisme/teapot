@@ -1807,3 +1807,69 @@ fn a_50_mib_seed_is_read_to_the_html_cap_and_inspected_once() {
     );
     assert_eq!(hits("/guess/huge-a"), 1);
 }
+
+/// bn-1nc4: a page is correlated with its children by identity, never by
+/// its recorded URL: two seeds that differ only in a sensitive value
+/// (`token=`) record alike (`token=[REDACTED]`), yet each child flow has its
+/// own page's flow as parent.
+#[test]
+fn pages_that_record_alike_keep_their_own_children() {
+    let _turn = crate::testbed_spa::turn();
+    let plan_seeds = ["tokAAA", "tokBBB"].map(|t| format!("http://{APP}/app/traps/twin?token={t}"));
+    let ran = run(41, |cx, ctl| async move {
+        let spec = JobSpec::new("crawl", json!({ "seeds": plan_seeds }))
+            .max_requests(20)
+            .max_time(MAX_TIME);
+        let job = ctl.jobs.start(&cx, spec).await.expect("job");
+        let id = job.id().0;
+        let live = Live::register(
+            id,
+            blank(
+                SessionUsed {
+                    name: None,
+                    source: SessionSource::Flag,
+                },
+                plan_seeds.to_vec(),
+                settings(20),
+                teapot_api::registry::CommandLine::fixed("teapot sitemap show"),
+            ),
+        );
+        let env = CrawlEnv {
+            sender: &ctl.sender,
+            scope: &ctl.scope,
+        };
+        let plan = CrawlPlan {
+            seeds: plan_seeds
+                .iter()
+                .map(|s| (Url::parse(s).expect("seed"), None))
+                .collect(),
+            options: Options::default(),
+            session: None,
+        };
+        let (report, failure) = Box::pin(run_in_job(&cx, &env, &job.job_ref(), plan, &live)).await;
+        let stored = serde_json::to_value(&report).expect("json");
+        let _ = job.finish(stored);
+        Live::unregister(id);
+        (report, failure)
+    });
+    assert!(ran.out.1.is_none(), "{:?}", ran.out.1);
+    let crawled: Vec<&Flow> = ran
+        .flows
+        .iter()
+        .filter(|f| f.origin == Origin::Crawl)
+        .collect();
+    let id_of = |path: &str| {
+        crawled
+            .iter()
+            .find(|f| path_of(f) == path)
+            .map_or_else(|| panic!("{path}: {:?}", crawl_paths(&ran.flows)), |f| f.id)
+    };
+    for t in ["tokAAA", "tokBBB"] {
+        let page = id_of(&format!("/app/traps/twin?token={t}"));
+        let child = crawled
+            .iter()
+            .find(|f| path_of(f) == format!("/app/traps/twinchild?from={t}"))
+            .unwrap_or_else(|| panic!("{t}: {:?}", crawl_paths(&ran.flows)));
+        assert_eq!(child.parent, Some(page), "the child of {t}");
+    }
+}

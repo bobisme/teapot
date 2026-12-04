@@ -111,6 +111,7 @@ use teapot_api::commands::crawl::{
 use teapot_core::cookie::CookieRequest;
 use teapot_core::crawl::{Expect, Frontier, Item, Method, Options, Summary};
 use teapot_core::discover::Url;
+use teapot_core::redact::RecordedUrl;
 use teapot_core::session::{SessionName, SessionRef};
 
 use self::driver::{
@@ -156,8 +157,10 @@ const SETTING_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bytes of a page URL kept in a list of the result.
 const SHOWN: usize = 512;
 
-fn clip(text: &str) -> String {
-    text[..text.floor_char_boundary(SHOWN)].to_owned()
+/// A URL as the result keeps it (bn-1nc4): recorded whole, then cut to
+/// [`SHOWN`] bytes.
+fn clip(url: &str) -> RecordedUrl {
+    RecordedUrl::record_cut(url, SHOWN)
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -371,7 +374,7 @@ struct Progress {
     avoided: Vec<AvoidedAction>,
     skipped: BTreeMap<&'static str, u64>,
     caps: BTreeMap<String, u64>,
-    never_quiet: Vec<String>,
+    never_quiet: Vec<RecordedUrl>,
 }
 
 struct Shared {
@@ -736,7 +739,7 @@ fn record(progress: &mut Progress, page: &PageReport) {
             break;
         }
         progress.avoided.push(AvoidedAction {
-            page: clip(&page.url),
+            page: page.url.clone().cut(SHOWN),
             selector: skip.selector.clone(),
             label: skip.label.clone(),
             rule: skip.rule.clone().unwrap_or_default(),
@@ -754,7 +757,7 @@ fn record(progress: &mut Progress, page: &PageReport) {
     if page.never_quiet {
         b.never_quiet_count = b.never_quiet_count.saturating_add(1);
         if progress.never_quiet.len() < LISTED {
-            progress.never_quiet.push(clip(&page.url));
+            progress.never_quiet.push(page.url.clone().cut(SHOWN));
         }
     }
 }
@@ -855,7 +858,7 @@ fn crawl(
                     message: format!(
                         "the browser was lost {relaunches} times (last at {}: {}); it is started \
                          again at most {MAX_RELAUNCHES} times",
-                        clip(item.url.as_str()),
+                        clip(&item.shown_url()),
                         page.failure.as_deref().unwrap_or("it stopped answering")
                     ),
                 });
@@ -970,10 +973,12 @@ fn fill(report: &mut CrawlReport, shared: &Shared, job: &JobRef, env: &BrowserEn
         for (url, rule) in boundary.hits() {
             browser.avoided_actions_count = browser.avoided_actions_count.saturating_add(1);
             if browser.avoided_actions.len() < LISTED {
+                // bn-1nc4: the boundary keeps the URL recorded whole, then
+                // cut; it is cut again here, as recorded text.
                 browser.avoided_actions.push(AvoidedAction {
-                    page: String::new(),
+                    page: RecordedUrl::default(),
                     selector: String::new(),
-                    label: clip(&url),
+                    label: url.cut(SHOWN).into_string(),
                     rule,
                     source: Some("boundary".to_owned()),
                 });
@@ -1029,10 +1034,10 @@ fn watch(
     }
     if let Some(seen) = (env.logged_out)() {
         let killed = shared.stop();
-        let url = teapot_api::registry::url_for_record(&seen.url);
+        let url = RecordedUrl::record(&seen.url);
         tracing::warn!(job = job.id().0, ?killed, url = %url, "the crawl's session answered logged out; the browser was ended");
         report.logged_out = Some(LoggedOutSeen {
-            url: seen.url.clone(),
+            url: url.clone(),
             flow: None,
             status: seen.status,
             rule: seen.rule.clone(),

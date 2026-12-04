@@ -214,7 +214,7 @@ expression: pretty(schema)
         "description": "A link or form the avoid rule matched: never requested.",
         "properties": {
           "found_on": {
-            "description": "The page it was found on, if any.",
+            "description": "The page it was found on, if any, recorded whole and then cut.",
             "type": [
               "string",
               "null"
@@ -229,7 +229,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "url": {
-            "description": "The URL as found (a form's action; hidden values masked). Text from\nthe target: escaped before it reaches a terminal.",
+            "description": "The URL as found (a form's action; hidden values masked), recorded\nwhole and then cut (bn-1nc4). Text from the target: escaped before\nit reaches a terminal.",
             "type": "string"
           }
         },
@@ -244,11 +244,11 @@ expression: pretty(schema)
         "description": "An action the explorer did not try because the avoid rule matched it.",
         "properties": {
           "label": {
-            "description": "Its label (target text).",
+            "description": "Its label (target text). For a `boundary` record, the URL the\nlistener refused, recorded whole and then cut.",
             "type": "string"
           },
           "page": {
-            "description": "The page (target text: escaped at a terminal).",
+            "description": "The page, recorded whole and then cut (bn-1nc4; target text:\nescaped at a terminal). Empty for a `boundary` record.",
             "type": "string"
           },
           "rule": {
@@ -256,7 +256,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "selector": {
-            "description": "The element's selector (target text).",
+            "description": "The element's selector (target text; a `route <address>` selector's\naddress recorded).",
             "type": "string"
           },
           "source": {
@@ -652,6 +652,13 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "evidence_version": {
+            "default": 0,
+            "description": "`2`: every URL this report keeps as evidence was recorded whole,\nthen cut. A report read back without it (an older teapot cut first)\nhas its evidence URLs, `boundary` labels, `route` selectors and\nrefusal subjects withheld ([`CrawlReport::read`]).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "failed": {
             "description": "Requests written with no complete answer (unknown outcome), or that\nfailed.",
             "format": "uint64",
@@ -672,6 +679,12 @@ expression: pretty(schema)
               "integer",
               "null"
             ]
+          },
+          "legacy_evidence_withheld": {
+            "description": "Evidence values withheld when the report was read back, because an\nolder teapot wrote them (they may have been cut before they were\nrecorded). Absent when none was.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "logged_out": {
             "anyOf": [
@@ -987,7 +1000,7 @@ expression: pretty(schema)
             ]
           },
           "url": {
-            "description": "The URL asked for.",
+            "description": "The URL asked for, recorded whole and then cut (bn-1nc4).",
             "type": "string"
           }
         },
@@ -1010,11 +1023,11 @@ expression: pretty(schema)
             ]
           },
           "from": {
-            "description": "The URL asked for.",
+            "description": "The URL asked for, recorded whole and then cut (bn-1nc4).",
             "type": "string"
           },
           "location": {
-            "description": "The `Location` as sent (target text: escaped at a terminal).",
+            "description": "The `Location` as sent, recorded whole and then cut (target text:\nescaped at a terminal).",
             "type": "string"
           },
           "status": {

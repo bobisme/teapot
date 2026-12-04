@@ -22,6 +22,7 @@
                               │     "source_maps_skipped": 0                                                                     │
                               │   },                                                                                             │
                               │   "ended": null,                                                                                 │
+                              │   "evidence_version": 2,                                                                         │
                               │   "failed": 1,                                                                                   │
                               │   "frontier": 3,                                                                                 │
                               │   "job": 7,                                                                                      │
@@ -41,7 +42,6 @@
                               │     "source": "flag"                                                                             │
                               │   },                                                                                             │
                               │   "settings": {                                                                                  │
-                              │     "depth": 5,                                                                                  │
                               │ Enter :crawl status  Esc close  Up/Down scroll                                                   │
                               └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 

@@ -105,6 +105,7 @@ use teapot_core::flow::{Completeness, FlowId, Origin};
 use teapot_core::html::Url;
 use teapot_core::html::{self, Enctype, Limits as HtmlLimits};
 use teapot_core::names::canonical::{WireHost, canonicalize_authority};
+use teapot_core::redact::RecordedUrl;
 use teapot_core::session::SessionRef;
 
 use crate::challenge::HostVerdict;
@@ -276,6 +277,8 @@ pub fn blank(
         retries: None,
         browser: None,
         mode_guess: None,
+        evidence_version: teapot_core::redact::EVIDENCE_VERSION,
+        legacy_evidence_withheld: 0,
     }
 }
 
@@ -307,8 +310,10 @@ struct Tally {
     source_maps_skipped: u64,
     withheld: Vec<String>,
     logged_out: Option<LoggedOutSeen>,
-    /// Shown URL of a fetched page to its flow, for the parent link.
-    parents: HashMap<String, FlowId>,
+    /// A fetched page's [`Item::seq`] to its flow, for the parent link
+    /// (bn-1nc4: by identity, never by its recorded URL, which two pages
+    /// can share).
+    parents: HashMap<u64, FlowId>,
     /// What the retry rules did (bn-1lsm).
     retries: CrawlRetries,
     /// The mode guess (bn-2jcp): this step is the seed's (or one hop of its
@@ -320,8 +325,10 @@ struct Tally {
     seed_redirect: bool,
 }
 
-fn clip(text: &str) -> String {
-    text[..text.floor_char_boundary(SHOWN_URL)].to_owned()
+/// A URL as the report keeps it (bn-1nc4): recorded whole, then cut to
+/// [`SHOWN_URL`] bytes.
+fn clip(url: &str) -> RecordedUrl {
+    RecordedUrl::record_cut(url, SHOWN_URL)
 }
 
 /// True when `location` (a `Location` value) names a sign-in page.
@@ -476,9 +483,9 @@ pub(crate) fn summary_fields(report: &mut CrawlReport, summary: &Summary) {
                 .take(LISTED)
                 .map(|e| Avoided {
                     method: e.method.as_str().to_owned(),
-                    url: clip(&e.url),
+                    url: e.url.clone().cut(SHOWN_URL),
                     rule: e.word.clone().unwrap_or_default(),
-                    found_on: e.why.parent.as_deref().map(clip),
+                    found_on: e.why.parent.clone().map(|p| p.cut(SHOWN_URL)),
                 })
                 .collect();
         } else {
@@ -603,9 +610,9 @@ pub async fn run_in_job_auto<R: Resolve + 'static, D: Dial>(
 /// The watch over the seed's page while the guess is open.
 struct Guessing<'a> {
     auto: &'a Auto,
-    /// The shown URL of the last item of the redirect chain, once there is
+    /// The last item of the redirect chain ([`Item::seq`]), once there is
     /// one.
-    chain: Option<String>,
+    chain: Option<u64>,
     hops: u32,
     first: bool,
 }
@@ -674,10 +681,10 @@ async fn run_loop<R: Resolve + 'static, D: Dial>(
             watched = g.first
                 || (item.why.source == Source::Redirect
                     && g.chain.is_some()
-                    && item.why.parent == g.chain);
+                    && item.why.parent_seq == g.chain);
             g.first = false;
             if watched {
-                g.chain = Some(item.shown_url());
+                g.chain = Some(item.seq);
             }
         }
         tally.watch = watched;
@@ -777,10 +784,7 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
     );
     // bn-37b2: the label can reach the audit row of a stop (the work it
     // cancelled): a URL as the audit log records one.
-    let label = format!(
-        "crawl {}",
-        clip(&teapot_api::registry::url_for_record(&shown))
-    );
+    let label = format!("crawl {}", clip(&shown));
     // 1. One admission.
     let admission = match job.admit(cx, label.clone(), &target).await {
         Ok(admission) => admission,
@@ -804,9 +808,8 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
     };
     let parent = item
         .why
-        .parent
-        .as_ref()
-        .and_then(|p| tally.parents.get(p))
+        .parent_seq
+        .and_then(|seq| tally.parents.get(&seq))
         .copied();
     let mut request = Send::replay(
         Message::Request {
@@ -838,7 +841,8 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
         Err(error) => {
             let e = CommandError::from(&error);
             if let Some(blocked) = error.blocked() {
-                admission.refused(e.reason(), &clip(&shown));
+                // The whole URL: the job records it, then cuts (bn-1nc4).
+                admission.refused(e.reason(), &shown);
                 *tally.refused.entry(e.reason().to_owned()).or_insert(0) += 1;
                 note_block(job, tally, &target.host, Some(&blocked), false);
                 return Step::Next;
@@ -847,7 +851,7 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
                 SessionSendError::Send(_)
                     if e.class() == teapot_api::registry::ErrorClass::Refused =>
                 {
-                    admission.refused(e.reason(), &clip(&shown));
+                    admission.refused(e.reason(), &shown);
                     *tally.refused.entry(e.reason().to_owned()).or_insert(0) += 1;
                     Step::Next
                 }
@@ -895,7 +899,7 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
     if let Some(flow) = hop.flow
         && tally.parents.len() < MAX_PARENTS
     {
-        tally.parents.insert(shown.clone(), flow);
+        tally.parents.insert(item.seq, flow);
     }
     // What the retry rules did; `hop` and `sent.logged_out` are the final
     // answer's (the retried send's, when there was one).
@@ -941,7 +945,7 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
             message: format!(
                 "session {} answered logged out at {} ({flow}, rule {}){relogin}; the crawl stopped",
                 sent.session.as_deref().unwrap_or("-"),
-                clip(&teapot_api::registry::url_for_record(&shown)),
+                clip(&shown),
                 out.rule
             ),
         });
@@ -989,13 +993,7 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
         tally.seed_redirect = tally.watch && verdict.queued();
         if verdict == Verdict::Skipped(Reason::OutOfScope) {
             // A redirect off the scope is a refusal: listed, nothing spent.
-            if job
-                .refuse(
-                    "out-of-scope",
-                    &clip(&teapot_api::registry::url_for_record(location)),
-                )
-                .is_err()
-            {
+            if job.refuse("out-of-scope", location).is_err() {
                 return Step::End;
             }
             *tally.refused.entry("out-of-scope".to_owned()).or_insert(0) += 1;
@@ -1067,13 +1065,9 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
 
 /// A source map is read only from its page's origin or a host in scope.
 fn same_origin_or_in_scope(scope: &ScopeSnapshot, item: &Item) -> bool {
-    let parent_origin = item
-        .why
-        .parent
-        .as_deref()
-        .and_then(|p| Url::parse(p).ok())
-        .map(|p| p.origin());
-    parent_origin.is_some_and(|o| o == item.url.origin()) || host_in_scope(scope, &item.url)
+    // bn-1nc4: the parent's raw origin, never its recorded URL.
+    let parent_origin = item.why.parent_origin.as_ref();
+    parent_origin.is_some_and(|o| *o == item.url.origin()) || host_in_scope(scope, &item.url)
 }
 
 /// Reports one answer's verdict to the job (which alone counts blocked
@@ -1240,10 +1234,14 @@ mod tests {
 
     #[test]
     fn a_clipped_url_stays_on_a_character_boundary() {
-        let long = "é".repeat(SHOWN_URL);
+        let long = format!("http://h.test/{}", "é".repeat(SHOWN_URL));
         let c = clip(&long);
         assert!(c.len() <= SHOWN_URL);
-        assert!(c.chars().all(|ch| ch == 'é'));
+        assert!(
+            c.trim_start_matches("http://h.test/")
+                .chars()
+                .all(|ch| ch == 'é')
+        );
     }
 
     #[test]

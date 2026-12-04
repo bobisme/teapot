@@ -29,9 +29,12 @@ use teapot_core::crawl::Avoid;
 #[cfg(test)]
 use teapot_core::crawl::{MAX_TEXT_BYTES, MAX_WORDS};
 use teapot_core::discover::Url;
+use teapot_core::redact::RecordedUrl;
 
 /// Most hits kept.
 const MAX_BOUNDARY_HITS: usize = 64;
+/// Bytes of a hit's recorded URL kept.
+const MAX_HIT_URL_BYTES: usize = 512;
 /// Most approvals waiting for their request.
 /// Destinations remembered as refused ([`StateBoundary::refuse`]).
 const MAX_REFUSED: usize = 4096;
@@ -86,7 +89,9 @@ pub struct StateBoundary {
     avoid: Avoid,
     exempt: Vec<String>,
     forms_all: bool,
-    hits: Mutex<Vec<(String, String)>>,
+    /// The requests refused, as evidence keeps them (bn-1nc4): each URL
+    /// recorded whole, then cut to [`MAX_HIT_URL_BYTES`]; and the rule.
+    hits: Mutex<Vec<(RecordedUrl, String)>>,
     approvals: Mutex<Vec<FormApproval>>,
     /// Destinations the crawl refused on a page (without fragment): a
     /// request for one is refused here whatever page asks for it.
@@ -202,7 +207,12 @@ impl StateBoundary {
         {
             let mut hits = self.hits.lock().unwrap_or_else(PoisonError::into_inner);
             if hits.len() < MAX_BOUNDARY_HITS {
-                hits.push((url.as_str().chars().take(512).collect(), rule.clone()));
+                // bn-1nc4: the rule was decided on the whole URL; the
+                // evidence is the whole URL recorded, then cut.
+                hits.push((
+                    RecordedUrl::record_cut(url.as_str(), MAX_HIT_URL_BYTES),
+                    rule.clone(),
+                ));
             }
         }
         Some(rule)
@@ -310,9 +320,9 @@ impl StateBoundary {
         None
     }
 
-    /// The hits so far: `(url, rule)`.
+    /// The hits so far: `(url, rule)`, the URL recorded.
     #[must_use]
-    pub fn hits(&self) -> Vec<(String, String)> {
+    pub fn hits(&self) -> Vec<(RecordedUrl, String)> {
         self.hits
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -835,5 +845,55 @@ mod tests {
         );
         assert!(read_form(Some(b"multipart/form-data"), b"x").is_none());
         assert!(read_form(Some(b"multipart/form-data; boundary=B"), b"--B\r\nbad").is_none());
+    }
+
+    /// bn-1nc4: a hit keeps its URL recorded whole, then cut: no
+    /// credential (user information, a query, path or fragment parameter)
+    /// survives, before the cut or across it, while the request is still
+    /// refused and the hit still listed with its rule.
+    #[test]
+    fn a_hit_keeps_its_url_recorded_whole_before_it_is_cut() {
+        const SECRET: &str = "SECRET1nc4";
+        let cut = 512;
+        let mut urls = Vec::new();
+        for (head, tail) in [
+            ("http://user:", format!("{SECRET}pass@a.test/f")),
+            ("http://", format!("a.test/f?token={SECRET}&q=1")),
+            ("http://", format!("a.test/f;jsessionid={SECRET}?q=1")),
+            ("http://", format!("a.test/f#access_token={SECRET}&x=1")),
+        ] {
+            urls.push(format!("{head}{tail}"));
+            // The secret across the cut: it starts four bytes before.
+            let at = format!("{head}{tail}").find(SECRET).expect("secret");
+            let pad = |n: usize| "p".repeat(n);
+            let padded = if head.ends_with("user:") {
+                format!("{head}{}{tail}", pad(cut - 4 - at))
+            } else {
+                // One more `/` before the padding.
+                let rest = &tail["a.test".len()..];
+                format!("{head}a.test/{}{rest}", pad(cut - 5 - at))
+            };
+            assert_eq!(padded.find(SECRET), Some(cut - 4), "{padded}");
+            urls.push(padded);
+        }
+        let b = boundary(false);
+        for u in &urls {
+            assert_eq!(
+                b.judge(&url(u), &post(b"q=x", FORM)).as_deref(),
+                Some("post-form"),
+                "{u}"
+            );
+        }
+        // The hit evidence is recorded text, by its type.
+        let hits: Vec<(RecordedUrl, String)> = b.hits();
+        assert_eq!(hits.len(), urls.len(), "{hits:?}");
+        for (kept, rule) in &hits {
+            assert_eq!(rule, "post-form");
+            assert!(kept.len() <= cut, "{kept}");
+            assert!(kept.contains("a.test"), "{kept}");
+            for leak in ["SEC", "pass@", "user:"] {
+                assert!(!kept.contains(leak), "a hit keeps {leak:?}: {kept}");
+            }
+        }
     }
 }

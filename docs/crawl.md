@@ -28,6 +28,21 @@ skipped link is never requested. The crawl result lists each one with the
 rule that matched and the page it was on (`avoided`, with the exact count in
 `avoided_count`; `crawl status` shows them).
 
+The rules read the whole URL. A URL kept to show (an avoided or skipped
+link, the page it was on, a route, a redirect, a request the wire check
+refused, a page of the browser crawl) is recorded first and cut after, to
+512 bytes in the result: user information is removed, and the values of
+sensitive query, fragment and path parameters (`token=`, `#access_token=`,
+`;jsessionid=`) are masked. A cut never leaves part of a credential. A
+route's selector (`route <URL>`) holds its URL the same way.
+
+A result written this way carries `evidence_version: 2`. A result from an
+older teapot cut its URLs before it removed anything, so a cut can hold
+part of a credential that can no longer be found. Teapot does not show that
+text: each such URL, boundary label, route selector and refused request
+reads `[withheld: evidence from an older teapot]`, and
+`legacy_evidence_withheld` gives the count. The counts and rules stay.
+
 ### The browser crawl's wire check
 
 The browser crawl also checks what is sent, on its own proxy, whoever asked

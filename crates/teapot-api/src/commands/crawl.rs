@@ -70,6 +70,13 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use teapot_core::redact::{
+    EVIDENCE_VERSION, RecordedUrl, WITHHELD_EVIDENCE, reading_evidence, trusted_version,
+};
+
+/// How a `route` selector starts: `route <address>`, the address recorded
+/// whole and then cut (bn-1nc4).
+pub const ROUTE_SELECTOR: &str = "route ";
 
 use crate::commands::sessions::{SessionUsed, WithheldHeaders};
 use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
@@ -268,24 +275,26 @@ pub struct ReasonCount {
 pub struct Avoided {
     /// `GET` or `POST`.
     pub method: String,
-    /// The URL as found (a form's action; hidden values masked). Text from
-    /// the target: escaped before it reaches a terminal.
-    pub url: String,
+    /// The URL as found (a form's action; hidden values masked), recorded
+    /// whole and then cut (bn-1nc4). Text from the target: escaped before
+    /// it reaches a terminal.
+    pub url: RecordedUrl,
     /// The avoid word that matched (`logout`, `delete`, ...).
     pub rule: String,
-    /// The page it was found on, if any.
-    pub found_on: Option<String>,
+    /// The page it was found on, if any, recorded whole and then cut.
+    pub found_on: Option<RecordedUrl>,
 }
 
 /// A redirect to a sign-in page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LoginRedirect {
-    /// The URL asked for.
-    pub from: String,
+    /// The URL asked for, recorded whole and then cut (bn-1nc4).
+    pub from: RecordedUrl,
     /// The status (`302`, ...).
     pub status: u16,
-    /// The `Location` as sent (target text: escaped at a terminal).
-    pub location: String,
+    /// The `Location` as sent, recorded whole and then cut (target text:
+    /// escaped at a terminal).
+    pub location: RecordedUrl,
     /// The flow of the redirect.
     pub flow: Option<u64>,
 }
@@ -325,8 +334,8 @@ pub struct CrawlCut {
 /// The first answer that said the session was logged out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LoggedOutSeen {
-    /// The URL asked for.
-    pub url: String,
+    /// The URL asked for, recorded whole and then cut (bn-1nc4).
+    pub url: RecordedUrl,
     /// The flow that showed it.
     pub flow: Option<u64>,
     /// Its status.
@@ -464,6 +473,26 @@ pub struct CrawlReport {
     /// What the mode guess decided and why; absent when `--mode` was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_guess: Option<ModeGuess>,
+    // bn-1nc4: the provenance of its evidence.
+    /// `2`: every URL this report keeps as evidence was recorded whole,
+    /// then cut. A report read back without it (an older teapot cut first)
+    /// has its evidence URLs, `boundary` labels, `route` selectors and
+    /// refusal subjects withheld ([`CrawlReport::read`]).
+    #[serde(default)]
+    pub evidence_version: u32,
+    /// Evidence values withheld when the report was read back, because an
+    /// older teapot wrote them (they may have been cut before they were
+    /// recorded). Absent when none was.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub legacy_evidence_withheld: u64,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// What `crawl start` with no `--mode` decided from the seed page (module
@@ -510,6 +539,65 @@ pub struct ModeGuess {
 }
 
 impl CrawlReport {
+    /// A report read back from a stored row or a reply (bn-1nc4): its
+    /// evidence is trusted only when the document says it was written as
+    /// version 2 evidence (`evidence_version`). Otherwise every evidence
+    /// URL, `boundary` label, `route` selector and refusal subject is
+    /// withheld whole (a placeholder) and counted in
+    /// `legacy_evidence_withheld`: text an older teapot cut before it
+    /// recorded it cannot be repaired by recording it now. Every reader
+    /// of a report uses this; a plain deserialisation withholds every
+    /// evidence URL (fail closed).
+    ///
+    /// # Errors
+    ///
+    /// The value is not a report.
+    pub fn read(value: serde_json::Value) -> Result<Self, serde_json::Error> {
+        let version = value
+            .get("evidence_version")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let trusted = trusted_version(version);
+        let (report, withheld) =
+            reading_evidence(trusted, || serde_json::from_value::<Self>(value));
+        let mut report = report?;
+        report.legacy_evidence_withheld = report.legacy_evidence_withheld.saturating_add(withheld);
+        if !trusted {
+            report.withhold_legacy_text();
+        }
+        report.evidence_version = EVIDENCE_VERSION;
+        Ok(report)
+    }
+
+    /// The text fields of an untrusted report that hold a URL an older
+    /// teapot may have cut first: a `boundary` record's label, a `route`
+    /// selector, a refusal's subject. Each is withheld and counted.
+    fn withhold_legacy_text(&mut self) {
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        let mut count = 0_u64;
+        let mut withhold = |text: &mut String| {
+            if !text.is_empty() && text != WITHHELD_EVIDENCE {
+                WITHHELD_EVIDENCE.clone_into(text);
+                count += 1;
+            }
+        };
+        for action in &mut browser.avoided_actions {
+            if action.source.as_deref() == Some("boundary") {
+                withhold(&mut action.label);
+            }
+            if action.selector.starts_with(ROUTE_SELECTOR) {
+                withhold(&mut action.selector);
+            }
+        }
+        for refused in &mut browser.refused {
+            withhold(&mut refused.what);
+        }
+        self.legacy_evidence_withheld = self.legacy_evidence_withheld.saturating_add(count);
+    }
+
     /// bn-td0z: the report as the audit log records a URL: every URL in it
     /// (the seeds, the links and actions the crawl avoided, the redirects to
     /// a sign-in page, the logged-out answer, the browser's pages and
@@ -518,28 +606,23 @@ impl CrawlReport {
     /// given; what it prints, lists and stores for display is this form.
     #[must_use]
     pub fn for_record(mut self) -> Self {
+        // bn-1nc4: the avoided links, the redirects, the logged-out answer,
+        // the browser's pages and never-quiet pages are [`RecordedUrl`]s:
+        // recorded whole where they were made, before any cut; read back,
+        // they are kept only with their provenance ([`CrawlReport::read`]).
+        // What this code writes is version 2 evidence.
+        self.evidence_version = EVIDENCE_VERSION;
         let record = |url: &mut String| *url = crate::registry::url_for_record(url);
         self.seeds.iter_mut().for_each(record);
-        for avoided in &mut self.avoided {
-            record(&mut avoided.url);
-            if let Some(page) = &mut avoided.found_on {
-                record(page);
-            }
-        }
-        for redirect in &mut self.login_redirects {
-            record(&mut redirect.from);
-            record(&mut redirect.location);
-        }
-        if let Some(seen) = &mut self.logged_out {
-            record(&mut seen.url);
-        }
         if let Some(browser) = &mut self.browser {
-            browser
-                .avoided_actions
-                .iter_mut()
-                .for_each(|a| record(&mut a.page));
+            for action in &mut browser.avoided_actions {
+                // A `boundary` record's label is the refused URL (a row an
+                // older teapot wrote kept it as it came).
+                if action.source.as_deref() == Some("boundary") {
+                    record(&mut action.label);
+                }
+            }
             browser.refused.iter_mut().for_each(|r| record(&mut r.what));
-            browser.never_quiet.iter_mut().for_each(record);
             if let Some(headers) = &mut browser.session_headers
                 && let Some(at) = &mut headers.rejected_at
             {
@@ -588,11 +671,14 @@ pub struct ShellFacts {
 /// An action the explorer did not try because the avoid rule matched it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AvoidedAction {
-    /// The page (target text: escaped at a terminal).
-    pub page: String,
-    /// The element's selector (target text).
+    /// The page, recorded whole and then cut (bn-1nc4; target text:
+    /// escaped at a terminal). Empty for a `boundary` record.
+    pub page: RecordedUrl,
+    /// The element's selector (target text; a `route <address>` selector's
+    /// address recorded).
     pub selector: String,
-    /// Its label (target text).
+    /// Its label (target text). For a `boundary` record, the URL the
+    /// listener refused, recorded whole and then cut.
     pub label: String,
     /// The avoid word that matched.
     pub rule: String,
@@ -651,7 +737,7 @@ pub struct BrowserCrawl {
     pub own_traffic: u64,
     /// Pages that never went quiet within `[crawl] quiet-max` (the first
     /// [`LISTED`]).
-    pub never_quiet: Vec<String>,
+    pub never_quiet: Vec<RecordedUrl>,
     /// Never-quiet pages in all.
     pub never_quiet_count: u64,
     /// Explorer caps hit, by cap (`states`, `actions`, `time`,
@@ -1099,8 +1185,9 @@ mod record_tests {
         out
     }
 
-    /// Strings of the report that hold a URL, and are recorded by
-    /// [`CrawlReport::for_record`].
+    /// Strings of the report that hold a URL, and are recorded: by
+    /// [`CrawlReport::for_record`], or (bn-1nc4) as a `RecordedUrl`,
+    /// recorded whole where it was made and again when it is read back.
     const RECORDED: &[&str] = &[
         "avoided[].found_on",
         "avoided[].url",
@@ -1130,7 +1217,10 @@ mod record_tests {
             "browser.args[]",
             "the browser flags from the operator's approved `browser.args`, shown by `config get`",
         ),
-        ("browser.avoided_actions[].label", "a button label"),
+        (
+            "browser.avoided_actions[].label",
+            "a button label; for a `boundary` record the refused URL, recorded whole before it is cut (bn-1nc4) and again by `for_record`",
+        ),
         ("browser.avoided_actions[].rule", "the avoid word"),
         ("browser.avoided_actions[].selector", "a CSS selector"),
         ("browser.avoided_actions[].source", "a word (`boundary`)"),
@@ -1197,5 +1287,126 @@ mod record_tests {
                 "{listed} is not a string of the report"
             );
         }
+    }
+
+    /// An empty browser crawl report.
+    fn browser_report() -> CrawlReport {
+        CrawlReport {
+            job: Some(1),
+            state: "completed".to_owned(),
+            reason: None,
+            session: SessionUsed {
+                name: None,
+                source: crate::commands::sessions::SessionSource::Flag,
+            },
+            seeds: vec![],
+            settings: CrawlSettings {
+                mode: "browser".to_owned(),
+                max_requests: 1,
+                max_time_secs: 1,
+                depth: 1,
+                max_pages: 1,
+                rate: None,
+                forms: "get".to_owned(),
+                robots: "list".to_owned(),
+                include_destructive: false,
+            },
+            pages: 0,
+            failed: 0,
+            blocked: 0,
+            frontier: 0,
+            queued: 0,
+            shapes: 0,
+            state_changing: 0,
+            avoided: vec![],
+            avoided_count: 0,
+            skipped: vec![],
+            redirects: 0,
+            login_redirects: vec![],
+            blocked_hosts: vec![],
+            cut: CrawlCut::default(),
+            refused_total: 0,
+            refused_by_reason: vec![],
+            units: 0,
+            units_left: None,
+            withheld: None,
+            auth: None,
+            started: None,
+            ended: None,
+            sitemap: None,
+            retries: None,
+            browser: Some(BrowserCrawl::default()),
+            mode_guess: None,
+            evidence_version: 0,
+            legacy_evidence_withheld: 0,
+            logged_out: None,
+            logged_out_detection: None,
+        }
+    }
+
+    /// bn-1nc4: `CrawlReport::read`, the one way every reader (the engine's
+    /// status, the TUI) reads a report back. A report without version 2
+    /// provenance has every evidence value withheld whole, counted, never
+    /// recorded again: a credential an older teapot's cut left without its
+    /// `@` survives any recording. A version 2 report is read as written,
+    /// and a report read with no provenance at all withholds (fail closed).
+    #[test]
+    fn a_report_read_back_keeps_evidence_only_with_its_provenance() {
+        let secret = "SECRET1nc4";
+        let head = "http://bob:";
+        let before_at = format!(
+            "{head}{secret}{}",
+            "p".repeat(512 - head.len() - secret.len())
+        );
+        let report = |version: Option<u32>| {
+            let mut v = serde_json::to_value(browser_report()).expect("json");
+            v["avoided"] = serde_json::json!([{"method": "GET", "url": before_at, "rule": "delete", "found_on": ""}]);
+            v["browser"]["avoided_actions"] = serde_json::json!([
+                {"page": "", "selector": "", "label": before_at, "rule": "delete", "source": "boundary"},
+                {"page": "", "selector": format!("route {before_at}"), "label": "Delete", "rule": "delete"},
+            ]);
+            v["browser"]["never_quiet"] = serde_json::json!([before_at]);
+            match version {
+                Some(n) => v["evidence_version"] = serde_json::json!(n),
+                None => {
+                    v.as_object_mut()
+                        .expect("object")
+                        .remove("evidence_version");
+                }
+            }
+            v
+        };
+        for version in [None, Some(0), Some(1)] {
+            let read = CrawlReport::read(report(version)).expect("a report");
+            let shown = serde_json::to_string(&read).expect("json");
+            assert!(
+                !shown.contains(secret) && !shown.contains("bob:"),
+                "{shown}"
+            );
+            assert_eq!(read.legacy_evidence_withheld, 4, "{shown}");
+            assert_eq!(read.avoided[0].url.as_str(), WITHHELD_EVIDENCE);
+            // An empty value is not evidence; a button label is kept.
+            assert!(
+                read.avoided[0]
+                    .found_on
+                    .as_ref()
+                    .is_some_and(RecordedUrl::is_empty)
+            );
+            let browser = read.browser.as_ref().expect("browser");
+            assert_eq!(browser.avoided_actions[0].label, WITHHELD_EVIDENCE);
+            assert_eq!(browser.avoided_actions[1].selector, WITHHELD_EVIDENCE);
+            assert_eq!(browser.avoided_actions[1].label, "Delete");
+            // Read back once more, it stays as it is, nothing more counted.
+            let again =
+                CrawlReport::read(serde_json::to_value(&read).expect("json")).expect("again");
+            assert_eq!(again.legacy_evidence_withheld, 4);
+        }
+        // Version 2: read as written (the TUI reads a reply this way).
+        let v2 = crate::registry::reading_wire(|| CrawlReport::read(report(Some(2)))).expect("v2");
+        assert_eq!(v2.legacy_evidence_withheld, 0);
+        assert_eq!(v2.avoided[0].url.as_str(), before_at);
+        // No provenance stated at all: withheld.
+        let plain: CrawlReport = serde_json::from_value(report(Some(2))).expect("plain");
+        assert_eq!(plain.avoided[0].url.as_str(), WITHHELD_EVIDENCE);
     }
 }

@@ -140,6 +140,7 @@ use sha2::{Digest as _, Sha256};
 use teapot_core::crawl::Avoid;
 use teapot_core::discover::Url;
 use teapot_core::html::{Enctype, Field, FieldKind, Form as HtmlForm, FormMethod};
+use teapot_core::redact::RecordedUrl;
 use teapot_core::shape::{Input, Shape};
 
 use super::driver::{
@@ -505,6 +506,18 @@ fn route_key(location: &str) -> String {
     clip(&route, MAX_REPORT_TEXT)
 }
 
+/// The selector of a refused route (bn-1nc4): `route <address>`, the
+/// address recorded whole and then cut to fit [`MAX_REPORT_TEXT`] bytes.
+/// An address that is not a whole URL is withheld: it could be a cut one.
+fn route_selector(href: &str) -> String {
+    let prefix = teapot_api::commands::crawl::ROUTE_SELECTOR;
+    if Url::parse(href).is_err() {
+        return format!("{prefix}{}", teapot_core::redact::WITHHELD_EVIDENCE);
+    }
+    let url = RecordedUrl::record_cut(href, MAX_REPORT_TEXT - prefix.len());
+    format!("{prefix}{url}")
+}
+
 /// The rule recorded for a control whose form cannot be represented.
 const UNRESOLVED_OWNER: &str = "unresolved-form-owner";
 
@@ -646,8 +659,8 @@ pub enum StateStatus {
 pub struct StateReport {
     /// Its key (empty when not loaded).
     pub key: Option<StateKey>,
-    /// The address it was loaded from, clipped.
-    pub url: String,
+    /// The address it was loaded from, recorded whole, then cut (bn-1nc4).
+    pub url: RecordedUrl,
     /// Its interactive elements.
     pub elements: usize,
     /// The driver left some elements out.
@@ -683,8 +696,8 @@ pub enum Cap {
 /// What exploring one page did; bounded, for `crawl status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageReport {
-    /// The page asked for, clipped.
-    pub url: String,
+    /// The page asked for, recorded whole, then cut (bn-1nc4).
+    pub url: RecordedUrl,
     /// The states loaded or found, in order found.
     pub states: Vec<StateReport>,
     /// The actions, in order.
@@ -733,7 +746,7 @@ pub struct PageReport {
 impl PageReport {
     fn new(url: &str) -> Self {
         Self {
-            url: clip(url, MAX_REPORT_TEXT),
+            url: RecordedUrl::record_cut(url, MAX_REPORT_TEXT),
             states: Vec::new(),
             actions: Vec::new(),
             skipped: Vec::new(),
@@ -802,7 +815,7 @@ impl PageReport {
             if self.skipped.len() < MAX_SKIPPED {
                 self.skipped.push(Skipped {
                     state,
-                    selector: clip(&format!("route {href}"), MAX_REPORT_TEXT),
+                    selector: route_selector(&href),
                     kind: ElementKind::Link,
                     label: clip(&label, MAX_REPORT_LABEL),
                     reason: SkipReason::DestructiveLabel,
@@ -834,7 +847,7 @@ impl PageReport {
     fn new_state(&mut self, url: &str, from_action: Option<usize>, status: StateStatus) -> usize {
         self.states.push(StateReport {
             key: None,
-            url: clip(url, MAX_REPORT_TEXT),
+            url: RecordedUrl::record_cut(url, MAX_REPORT_TEXT),
             elements: 0,
             elements_truncated: false,
             from_action,

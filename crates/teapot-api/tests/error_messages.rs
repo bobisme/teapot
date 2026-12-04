@@ -531,11 +531,6 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "bounds the path, query and fragment the avoid matcher reads; a longer one is refused by `incomplete`; withholding it would fail open",
     ),
     (
-        "teapot-core/src/crawl/frontier.rs",
-        "push_extract",
-        "a refused link's URL, bounded to `max_url_bytes` as the crawl's refusal evidence; the refusal is made on the whole URL before",
-    ),
-    (
         "teapot-core/src/html/mod.rs",
         "judge_tail",
         "splits a page body at the byte offset of the kept part to judge the rest; both parts are read",
@@ -571,8 +566,6 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         SLICE,
     ),
     ("teapot-core/src/crawl/frontier.rs", "push_found", CAP),
-    ("teapot-core/src/crawl/frontier.rs", "skip_raw", CAP),
-    ("teapot-core/src/crawl/frontier.rs", "skip", CAP),
     ("teapot-core/src/diff/json.rs", "cut", DATA),
     ("teapot-core/src/diff/body.rs", "decode_side", CAP),
     ("teapot-core/src/diff/text.rs", "line_floor", CAP),
@@ -684,6 +677,11 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/redact.rs", "multipart_part", RECORDED),
     ("teapot-core/src/redact.rs", "mask_field", RECORDED),
     ("teapot-core/src/redact.rs", "multipart_boundary", RECORDED),
+    (
+        "teapot-core/src/redact/recorded.rs",
+        "cut",
+        "bn-1nc4: the one cut of a URL kept as evidence (crawl refusals and skips, the page a link was found on, the browser boundary's hits, the report's lists): recorded first (`url_for_record` on the whole URL), then cut by bytes on a character boundary; a prefix of recorded text holds nothing the whole did not",
+    ),
     (
         "teapot-core/src/redact/scan.rs",
         "keys",
@@ -870,11 +868,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("teapot-engine/src/setup_page.rs", "split_absolute", SLICE),
     ("teapot-engine/src/setup_page.rs", "clean_path", SLICE),
-    ("teapot-engine/src/crawl/http/mod.rs", "clip", CAP),
     ("teapot-engine/src/crawl/http/mod.rs", "step", SLICE),
     ("teapot-engine/src/crawl/browser/explore.rs", "clip", DATA),
     ("teapot-engine/src/crawl/browser/explore.rs", "link", CAP),
-    ("teapot-engine/src/crawl/browser/mod.rs", "clip", CAP),
     (
         "teapot-engine/src/crawl/browser/driver.rs",
         "cap",
@@ -1166,11 +1162,6 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-engine/src/jobs/lanes.rs", "status", LIST),
     (
         "teapot-engine/src/jobs/boundary.rs",
-        "judge",
-        "a judged request's URL kept as hit evidence after the rule is decided on the whole URL",
-    ),
-    (
-        "teapot-engine/src/jobs/boundary.rs",
         "read_multipart",
         "slices a multipart body after each delimiter it found; every part is read for the boundary judgement",
     ),
@@ -1447,5 +1438,77 @@ fn the_recorder_is_the_one_the_audit_log_uses_for_urls() {
     assert_eq!(
         message_for_record(&url),
         teapot_api::registry::url_for_record(&url)
+    );
+}
+
+/// bn-1nc4: every URL the crawl and its jobs keep as evidence (a skipped or
+/// refused candidate, the page it was found on, a route, the report's
+/// avoided links, login redirects, logged-out answer, the browser's pages)
+/// is a [`RecordedUrl`]: recorded whole by the one URL recorder, then cut;
+/// read back, it is kept only with its provenance (else withheld).
+/// A field of another type does not compile here, and nothing outside the
+/// recorder can make one from raw text (its field is private; reading one
+/// back records it again). The browser boundary's hits and the explorer's
+/// page reports hold the same type (`teapot-engine`, `jobs::boundary` and
+/// `crawl::browser::explore`).
+#[test]
+fn crawl_evidence_urls_are_recorded_urls_made_only_by_the_recorder() {
+    use teapot_api::commands::crawl::{
+        Avoided, AvoidedAction, BrowserCrawl, LoggedOutSeen, LoginRedirect,
+    };
+    use teapot_core::crawl::{Route, SkipExample, Why};
+    use teapot_core::redact::RecordedUrl;
+    #[allow(clippy::too_many_arguments, reason = "one of each evidence type")]
+    fn kept<'a>(
+        skip: &'a SkipExample,
+        why: &'a Why,
+        route: &'a Route,
+        avoided: &'a Avoided,
+        redirect: &'a LoginRedirect,
+        out: &'a LoggedOutSeen,
+        action: &'a AvoidedAction,
+        browser: &'a BrowserCrawl,
+    ) -> Vec<&'a RecordedUrl> {
+        let mut all = vec![
+            &skip.url,
+            &route.url,
+            &avoided.url,
+            &redirect.from,
+            &redirect.location,
+            &out.url,
+            &action.page,
+        ];
+        all.extend(why.parent.as_ref());
+        all.extend(avoided.found_on.as_ref());
+        all.extend(&browser.never_quiet);
+        all
+    }
+    let _ = kept;
+    // Text read back with no stated provenance is withheld whole, never
+    // taken as is or recorded again (`CrawlReport::read` states it).
+    let read: Avoided = serde_json::from_value(serde_json::json!({
+        "method": "GET",
+        "url": format!("http://bob:{PASS}@h.test/a?token={TOKEN}"),
+        "rule": "delete",
+        "found_on": format!("http://h.test/p;jsessionid={TOKEN}"),
+    }))
+    .expect("an avoided link");
+    let shown = serde_json::to_string(&read).expect("json");
+    assert!(!shown.contains(PASS) && !shown.contains(TOKEN), "{shown}");
+    assert_eq!(
+        read.url.as_str(),
+        teapot_core::redact::WITHHELD_EVIDENCE,
+        "{shown}"
+    );
+    // Only the recorder makes one.
+    let made: Vec<String> = guarded_sources()
+        .into_iter()
+        .filter(|p| !p.ends_with("redact/recorded.rs"))
+        .filter(|p| code(&fs::read_to_string(p).expect("read")).contains("RecordedUrl("))
+        .map(|p| p.display().to_string())
+        .collect();
+    assert!(
+        made.is_empty(),
+        "a RecordedUrl is made outside the recorder: {made:?}"
     );
 }

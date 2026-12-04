@@ -81,8 +81,9 @@ pub fn reference(text: &str) -> Value {
 /// not a URL passes through the same redactor.
 #[must_use]
 pub fn url_for_record(url: &str) -> String {
-    let without = without_userinfo(url);
-    String::from_utf8_lossy(&Redactor::standard().url(without.as_bytes())).into_owned()
+    // bn-1nc4: the one URL recorder lives in the core, so the crawl's
+    // evidence (`teapot_core::redact::RecordedUrl`) is recorded by it too.
+    teapot_core::redact::url_for_record(url)
 }
 
 /// Free text that may hold URLs, as the record holds it (bn-td0z).

@@ -11,6 +11,7 @@ use super::{
 };
 use crate::discover::{At, Discovery, Found, MAX_SITEMAP_INDEX_DEPTH, Via, join_http_raw};
 use crate::html::{Extract, FieldKind, Form, FormMethod, Link, LinkSource, Refusal, urlencode};
+use crate::redact::RecordedUrl;
 use crate::shape::{Input, Shape};
 
 // Steps of the queue passes and refusal bookkeeping, counted for tests.
@@ -116,10 +117,12 @@ impl Candidate<'_> {
         }
     }
 
-    fn shown(&self) -> String {
+    /// The candidate as evidence keeps it (bn-1nc4): its shown URL (a
+    /// `POST` form's action), recorded whole, then cut to `max` bytes.
+    fn recorded(&self, max: usize) -> RecordedUrl {
         match (self.method, &self.form) {
-            (Method::Post, Some(form)) => form.action.as_str().to_owned(),
-            _ => shown_url(&self.url, self.form.as_ref()),
+            (Method::Post, Some(form)) => RecordedUrl::record_cut(form.action.as_str(), max),
+            _ => RecordedUrl::record_cut(&shown_url(&self.url, self.form.as_ref()), max),
         }
     }
 }
@@ -178,6 +181,9 @@ pub struct Frontier<S> {
     link_evidence_incomplete: bool,
     forms_truncated: u64,
     discovery_truncated: u64,
+    /// The last parent's recorded URL, by its sequence number and URL: a
+    /// page's links all name one parent, recorded once (bn-1nc4).
+    parent_recorded: Option<(u64, String, RecordedUrl)>,
 }
 
 impl<S> std::fmt::Debug for Frontier<S> {
@@ -250,6 +256,7 @@ impl<S: InScope> Frontier<S> {
             link_evidence_incomplete: false,
             forms_truncated: 0,
             discovery_truncated: 0,
+            parent_recorded: None,
         })
     }
 
@@ -382,11 +389,12 @@ impl<S: InScope> Frontier<S> {
                 Why::new(Source::Link {
                     element: LinkSource::Anchor,
                 })
-            }
-            .on(parent);
+            };
+            let why = self.on(why, parent);
+            // bn-1nc4: the refusal is decided on the whole URL; the evidence
+            // kept is the whole URL recorded, then cut.
             let max = as_usize(self.options.max_url_bytes);
-            let mut shown = refusal.url.to_string();
-            shown.truncate(shown.floor_char_boundary(max));
+            let shown = RecordedUrl::record_cut(refusal.url.as_str(), max);
             self.count(
                 Reason::Destructive,
                 refusal.method,
@@ -417,9 +425,8 @@ impl<S: InScope> Frontier<S> {
     pub fn push_link(&mut self, parent: &Item, link: &Link) -> Verdict {
         let why = Why::new(Source::Link {
             element: link.source,
-        })
-        .on(parent)
-        .label(&link.text);
+        });
+        let why = self.on(why, parent).label(&link.text);
         let mut url = link.url.clone();
         url.set_fragment(None);
         let expect = match link.source {
@@ -459,7 +466,9 @@ impl<S: InScope> Frontier<S> {
             .iter()
             .find(|f| matches!(f.kind, FieldKind::Submit | FieldKind::Image))
             .map_or("", |f| f.value.as_str());
-        let why = Why::new(Source::Form { method }).on(parent).label(label);
+        let why = self
+            .on(Why::new(Source::Form { method }), parent)
+            .label(label);
         let Some(action) = form.action.clone() else {
             return Some(self.skip_raw("", why));
         };
@@ -589,8 +598,8 @@ impl<S: InScope> Frontier<S> {
             doc: found.doc,
             via: found.via,
             at,
-        })
-        .on(parent);
+        });
+        let why = self.on(why, parent);
         let Ok(mut url) = Url::parse(&found.url) else {
             return self.skip_raw(&found.url, why);
         };
@@ -628,7 +637,7 @@ impl<S: InScope> Frontier<S> {
     /// joined against the page's URL, with the element's label for the avoid
     /// list.
     pub fn push_rendered(&mut self, parent: &Item, reference: &str, label: &str) -> Verdict {
-        let why = Why::new(Source::Rendered).on(parent).label(label);
+        let why = self.on(Why::new(Source::Rendered), parent).label(label);
         let max = as_usize(self.options.max_url_bytes);
         match join_http_raw(&parent.url, reference, max) {
             Ok(url) => {
@@ -646,7 +655,7 @@ impl<S: InScope> Frontier<S> {
     /// through every rule (scope first) and is queued at `from`'s depth with
     /// `from`'s reading hint; the caller does not follow redirects itself.
     pub fn redirected(&mut self, from: &Item, location: &str) -> Verdict {
-        let why = Why::new(Source::Redirect).on(from);
+        let why = self.on(Why::new(Source::Redirect), from);
         let max = as_usize(self.options.max_url_bytes);
         match join_http_raw(&from.url, location.trim(), max.saturating_mul(4)) {
             Ok(url) => self.admit(Candidate::get(url, from.depth, why, from.expect)),
@@ -690,10 +699,11 @@ impl<S: InScope> Frontier<S> {
         self.buckets[reason.index()].count
     }
 
-    /// A candidate that is not a URL at all.
+    /// A candidate that is not a URL at all: the text kept is recorded
+    /// whole, then cut (bn-1nc4).
     fn skip_raw(&mut self, raw: &str, why: Why) -> Verdict {
         let max = as_usize(self.options.max_url_bytes);
-        let shown = raw[..raw.floor_char_boundary(max)].to_owned();
+        let shown = RecordedUrl::record_cut(raw, max);
         self.count(Reason::NotHttp, Method::Get, shown, 0, why, None);
         Verdict::Skipped(Reason::NotHttp)
     }
@@ -702,7 +712,7 @@ impl<S: InScope> Frontier<S> {
         &mut self,
         reason: Reason,
         method: Method,
-        url: String,
+        url: RecordedUrl,
         depth: u64,
         why: Why,
         word: Option<String>,
@@ -722,13 +732,28 @@ impl<S: InScope> Frontier<S> {
     }
 
     fn skip(&mut self, c: Candidate<'_>, reason: Reason, word: Option<String>) -> Verdict {
-        let mut shown = c.shown();
-        let max = as_usize(self.options.max_url_bytes);
-        if shown.len() > max {
-            shown.truncate(shown.floor_char_boundary(max));
-        }
+        // bn-1nc4: recorded whole, then cut.
+        let shown = c.recorded(as_usize(self.options.max_url_bytes));
         self.count(reason, c.method, shown, c.depth, c.why, word);
         Verdict::Skipped(reason)
+    }
+
+    /// `why`, found on `parent`: its recorded URL, recorded once for all
+    /// the candidates of one page (bn-1nc4).
+    fn on(&mut self, why: Why, parent: &Item) -> Why {
+        let url = parent.url.as_str();
+        if let Some((seq, at, recorded)) = &self.parent_recorded
+            && *seq == parent.seq
+            && at == url
+            && parent.form.is_none()
+        {
+            return why.on_recorded(parent, recorded.clone());
+        }
+        let recorded = parent.recorded_url();
+        if parent.form.is_none() {
+            self.parent_recorded = Some((parent.seq, url.to_owned(), recorded.clone()));
+        }
+        why.on_recorded(parent, recorded)
     }
 
     /// The rules that look at the candidate alone, in the documented order
@@ -1067,7 +1092,7 @@ impl<S: InScope> Frontier<S> {
         self.kept_bytes += bytes;
         self.route_urls.insert(url.to_owned());
         self.routes.push(Route {
-            url: url.to_owned(),
+            url: RecordedUrl::record(url),
             why: c.why.clone(),
         });
     }

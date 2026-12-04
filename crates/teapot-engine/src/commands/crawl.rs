@@ -1206,7 +1206,8 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>, known: &Known) -> Crawl
     } else if let Some(result) = row
         .result
         .clone()
-        .and_then(|r| serde_json::from_value::<CrawlReport>(r).ok())
+        // bn-1nc4: evidence is kept only with its provenance.
+        .and_then(|r| CrawlReport::read(r).ok())
     {
         result
     } else {

@@ -57,8 +57,13 @@ use regex::bytes::{Captures, Regex};
 
 use crate::flow::Headers;
 
+pub mod recorded;
 pub mod scan;
 
+pub use recorded::{
+    EVIDENCE_VERSION, RecordedUrl, WITHHELD_EVIDENCE, reading_evidence, trusted_version,
+    url_for_record,
+};
 use scan::End;
 pub use scan::{closing_quote, escaped_closing_quote};
 

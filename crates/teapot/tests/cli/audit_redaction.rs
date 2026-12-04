@@ -2161,6 +2161,11 @@ fn a_legacy_crawl_row_is_recorded_when_it_is_read() {
         .result
         .clone()
         .expect("a stored result");
+    // An older teapot wrote no evidence version (bn-1nc4).
+    result
+        .as_object_mut()
+        .expect("an object")
+        .remove("evidence_version");
     result["seeds"] = json!([raw, alone]);
     result["avoided"] = json!([{"method": "GET", "url": raw, "rule": "logout", "found_on": alone}]);
     result["login_redirects"] = json!([{"from": raw, "status": 302, "location": format!("/login?next={alone}&u={raw}"), "flow": null}]);
@@ -2259,4 +2264,315 @@ fn a_legacy_crawl_row_is_recorded_when_it_is_read() {
         .contains(markers::TOKEN),
         "the row was rewritten"
     );
+}
+
+// ---- bn-1nc4: evidence URLs are recorded before they are cut -----------------
+
+/// What a cut of [`CREDENTIAL`] could leave and the user information
+/// shape: none may be kept anywhere.
+const CREDENTIAL_LEAKS: [&str; 2] = ["SECRET1", "pass@"];
+
+/// bn-1nc4: a crawl lists the links it refused as evidence (`avoided`), the
+/// URL cut to 512 bytes. Each is recorded whole first: no credential in user
+/// information, a `token=` value, a `;jsessionid=` path parameter or an
+/// `#access_token=` fragment, before the cut or across it (the testbed's
+/// `/app/traps/creds`), reaches the live result, `crawl status` (JSON and
+/// text), `jobs show`, the job rows, the audit log or the engine log, and
+/// every refusal is still listed with its rule.
+#[test]
+fn a_crawls_refused_links_hold_no_credential_wherever_the_cut_falls() {
+    use teapot_testbed::endpoints::app::crawl_traps::CREDENTIAL;
+    assert!(CREDENTIAL.starts_with(CREDENTIAL_LEAKS[0]));
+    let world = World::with_log(&[], Some("trace"));
+    let seed = format!("{}/app/traps/creds", world.tb_origin());
+    let (exit, done) = world.json(&[
+        "crawl",
+        "start",
+        &seed,
+        "--mode",
+        "http",
+        "--session",
+        "none",
+        "--max-requests",
+        "5",
+        "--wait",
+    ]);
+    assert_eq!(exit, 0, "{done:#}");
+    let id = done["crawl"]["job"].as_u64().expect("a job").to_string();
+    // Not vacuous: every link was refused and is listed, with its rule.
+    assert_eq!(done["crawl"]["avoided_count"], 7, "{done:#}");
+    let avoided = done["crawl"]["avoided"].as_array().expect("a list");
+    assert_eq!(avoided.len(), 7, "{done:#}");
+    for a in avoided {
+        let url = a["url"].as_str().expect("a URL");
+        assert!(url.contains("/app/traps/delete"), "{a:#}");
+        // Cut to 512 bytes; a row read back is recorded again, which can
+        // complete a mask the cut split (`[REDACT` to `[REDACTED]`).
+        assert!(url.len() <= 512 + "[REDACTED]".len(), "{a:#}");
+        assert_eq!(a["rule"], "delete", "{a:#}");
+        assert!(
+            a["found_on"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("/app/traps/creds")),
+            "{a:#}"
+        );
+    }
+    let clean = |what: &str, text: &str| {
+        for leak in CREDENTIAL_LEAKS {
+            assert!(!text.contains(leak), "{what} holds {leak:?}: {text}");
+        }
+    };
+    clean("the live result", &done.to_string());
+    for args in [
+        vec!["crawl", "status", id.as_str()],
+        vec!["jobs", "show", id.as_str()],
+        vec!["jobs", "list"],
+    ] {
+        for flag in [&["--json"][..], &[][..]] {
+            let mut argv = args.clone();
+            argv.extend_from_slice(flag);
+            let out = world.run(&argv);
+            assert_eq!(crate::exit_codes::code(&out), 0, "{argv:?}");
+            let text = format!(
+                "{}{}",
+                crate::exit_codes::stdout(&out),
+                crate::exit_codes::stderr(&out)
+            );
+            // Not vacuous: the JSON status lists the refusals (the text
+            // view counts them).
+            if args[0] == "crawl" && !flag.is_empty() {
+                assert!(text.contains("/app/traps/delete"), "{argv:?}: {text}");
+            }
+            clean(&format!("{argv:?}"), &text);
+        }
+    }
+    clean("the jobs table", &job_table(&world));
+    clean(
+        "the audit log",
+        &format!(
+            "{:?}",
+            teapot_store::audit::recent(&world.store(), 1000).expect("rows")
+        ),
+    );
+    let logs = files_under(&world.root().join("state/teapot/logs"));
+    assert!(!logs.is_empty(), "no engine log");
+    for path in logs {
+        let text = String::from_utf8_lossy(&std::fs::read(&path).expect("read")).into_owned();
+        clean(&path.display().to_string(), &text);
+    }
+}
+
+/// bn-1nc4: a crawl row an older teapot wrote holds evidence URLs it CUT
+/// before it recorded them: a 512-byte prefix can end inside user
+/// information before its `@` (here, right before it, and after a
+/// multibyte character), where no rule can recognise the credential any
+/// more. Such evidence is never recorded again and shown: every value of a
+/// row without version 2 provenance (the avoided links and pages, the
+/// redirects, the logged-out answer, the browser's pages, `boundary`
+/// labels, `route` selectors and refusal subjects) is withheld whole, and
+/// the count is reported; online and offline, in JSON and in text. A row
+/// this teapot writes (`evidence_version: 2`) is shown as written.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one legacy row, every field, every reader"
+)]
+fn a_legacy_crawl_rows_cut_evidence_is_withheld_not_recorded_again() {
+    use serde_json::json;
+    use teapot_core::redact::WITHHELD_EVIDENCE;
+    const CAP: usize = 512;
+    let secret = "SECRET1nc4legacy";
+    let world = World::new(&[]);
+    let seed = format!("{}/app/traps/creds", world.tb_origin());
+    let (exit, done) = world.json(&[
+        "crawl",
+        "start",
+        &seed,
+        "--mode",
+        "http",
+        "--session",
+        "none",
+        "--max-requests",
+        "2",
+        "--wait",
+    ]);
+    assert_eq!(exit, 0, "{done:#}");
+    let id = done["crawl"]["job"].as_u64().expect("a job");
+    // What the old code kept: the first CAP bytes of the raw URL.
+    let cut = |raw: &str| raw[..raw.floor_char_boundary(CAP)].to_owned();
+    let head = "http://bob:";
+    // (1) cut immediately before the `@`.
+    let before_at = cut(&format!(
+        "{head}{secret}{}@h.test/delete",
+        "p".repeat(CAP - head.len() - secret.len())
+    ));
+    assert!(
+        before_at.ends_with('p') && before_at.len() == CAP,
+        "{before_at}"
+    );
+    // (2) cut at a multibyte boundary, inside the password.
+    let multibyte = cut(&format!("{head}{secret}{}@h.test/delete", "é".repeat(400)));
+    assert!(!multibyte.contains('@') && multibyte.contains(secret));
+    // (3) exactly the cap and (4) a whole URL.
+    let exact = format!(
+        "{head}{secret}@h.test/{}",
+        "x".repeat(CAP - head.len() - secret.len() - 8)
+    );
+    assert_eq!(exact.len(), CAP);
+    let full = format!("http://h.test/delete?token={secret}");
+    let mut legacy = world.jobs_of("crawl", 1)[0]
+        .result
+        .clone()
+        .expect("a stored result");
+    let obj = legacy.as_object_mut().expect("an object");
+    obj.remove("evidence_version");
+    obj.insert(
+        "avoided".to_owned(),
+        json!([
+            {"method": "GET", "url": before_at, "rule": "delete", "found_on": multibyte},
+            {"method": "GET", "url": exact, "rule": "delete", "found_on": full},
+        ]),
+    );
+    obj.insert(
+        "login_redirects".to_owned(),
+        json!([{"from": before_at, "status": 302, "location": multibyte, "flow": null}]),
+    );
+    obj.insert(
+        "logged_out".to_owned(),
+        json!({"url": exact, "flow": null, "status": 401, "rule": "r"}),
+    );
+    obj.insert("browser".to_owned(), json!({
+        "executable": "/x", "found_by": "path", "headless": true, "args": [], "pid": null,
+        "max_actions": 1, "pages_explored": 0, "states": 0, "actions": 0,
+        "avoided_actions": [
+            {"page": before_at, "selector": "a", "label": "Delete", "rule": "delete"},
+            {"page": "", "selector": "", "label": multibyte, "rule": "delete", "source": "boundary"},
+            {"page": full, "selector": format!("route {}", cut(&format!("{head}{secret}{}@h.test/x", "p".repeat(600)))), "label": "l", "rule": "delete"},
+        ],
+        "avoided_actions_count": 3, "skipped_actions": [], "requests": 0,
+        "refused": [{"reason": "state-change-avoided", "what": before_at}],
+        "own_traffic": 0, "never_quiet": [multibyte, exact], "never_quiet_count": 2, "caps": [],
+        "routes_dropped": 0, "dialogs": 0, "windows_closed": 0, "relaunches": 0,
+        "sandbox": null, "cleaned_up": null, "session_headers": null,
+    }));
+    // A row this teapot wrote: shown as written.
+    let mut current = legacy.clone();
+    current["evidence_version"] = json!(2);
+    current["avoided"] = json!([{"method": "GET", "url": "http://h.test/delete?token=[REDACTED]",
+        "rule": "delete", "found_on": "http://h.test/page"}]);
+    current["browser"] = serde_json::Value::Null;
+    current["login_redirects"] = json!([]);
+    current["logged_out"] = serde_json::Value::Null;
+    let (exit, stopped) = world.json(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(exit, 0, "{stopped:#}");
+    {
+        let dir = teapot_store::project::ProjectDir::new(world.project());
+        let acquired = dir.acquire("test").expect("project");
+        let conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+        conn.execute(
+            "UPDATE jobs SET result = ?1 WHERE id = ?2",
+            (legacy.to_string(), i64::try_from(id).expect("id")),
+        )
+        .expect("update");
+        teapot_store::jobs::insert(
+            &conn,
+            &teapot_store::jobs::NewJob {
+                id: 91,
+                kind: "crawl".to_owned(),
+                instance: "engine-old".to_owned(),
+                started_at: time::macros::datetime!(2026-11-01 10:00:00 UTC),
+                session: None,
+                scope: json!([]),
+                settings: json!({}),
+                pass: None,
+                max_requests: None,
+                max_time: None,
+                reference: None,
+                run: None,
+                accounting: None,
+                pass_path: None,
+            },
+        )
+        .expect("job");
+        conn.execute(
+            "UPDATE jobs SET result = ?1 WHERE id = 91",
+            [current.to_string()],
+        )
+        .expect("update");
+    }
+    let looked = |args: &[&str]| {
+        let mut shown = String::new();
+        for flag in [&["--json"][..], &[][..]] {
+            let mut argv = args.to_vec();
+            argv.extend_from_slice(flag);
+            let out = world.run(&argv);
+            assert_eq!(
+                crate::exit_codes::code(&out),
+                0,
+                "{argv:?}: {}",
+                crate::exit_codes::stderr(&out)
+            );
+            let _ = write!(
+                shown,
+                "{}{}",
+                crate::exit_codes::stdout(&out),
+                crate::exit_codes::stderr(&out)
+            );
+        }
+        shown
+    };
+    let one = id.to_string();
+    let check = |when: &str| {
+        for args in [
+            vec!["crawl", "status", one.as_str()],
+            vec!["jobs", "show", one.as_str()],
+            vec!["jobs", "list"],
+        ] {
+            let text = looked(&args);
+            for leak in [secret, &secret[..7], "bob:"] {
+                assert!(
+                    !text.contains(leak),
+                    "{when} {args:?} holds {leak:?}: {text}"
+                );
+            }
+        }
+        // The placeholder and the count, in the status JSON.
+        let (exit, status) = world.json(&["crawl", "status", one.as_str()]);
+        assert_eq!(exit, 0, "{status:#}");
+        let crawl = &status["crawl"];
+        assert_eq!(crawl["legacy_evidence_withheld"], 14, "{when}: {crawl:#}");
+        assert_eq!(
+            crawl["avoided"][0]["url"], WITHHELD_EVIDENCE,
+            "{when}: {crawl:#}"
+        );
+        assert_eq!(crawl["avoided"][1]["found_on"], WITHHELD_EVIDENCE);
+        assert_eq!(crawl["logged_out"]["url"], WITHHELD_EVIDENCE);
+        let actions = &crawl["browser"]["avoided_actions"];
+        assert_eq!(actions[1]["label"], WITHHELD_EVIDENCE, "{actions:#}");
+        assert_eq!(actions[2]["selector"], WITHHELD_EVIDENCE, "{actions:#}");
+        // Not evidence: a button label stays.
+        assert_eq!(actions[0]["label"], "Delete");
+        assert_eq!(crawl["browser"]["refused"][0]["what"], WITHHELD_EVIDENCE);
+        // A version 2 row is shown as written, nothing withheld.
+        let (exit, v2) = world.json(&["crawl", "status", "91"]);
+        assert_eq!(exit, 0, "{v2:#}");
+        assert_eq!(
+            v2["crawl"]["avoided"][0]["url"], "http://h.test/delete?token=[REDACTED]",
+            "{v2:#}"
+        );
+        assert_eq!(v2["crawl"]["avoided"][0]["found_on"], "http://h.test/page");
+        assert!(v2["crawl"]["legacy_evidence_withheld"].is_null(), "{v2:#}");
+    };
+    check("offline");
+    let (exit, started) = world.json(&[
+        "proxy",
+        "start",
+        "--detach",
+        "--listen",
+        "127.0.0.1:0",
+        "--pass",
+        &world.pass_path().to_string_lossy(),
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    check("online");
 }
