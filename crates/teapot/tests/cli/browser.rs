@@ -38,9 +38,12 @@ const SANDBOX_OFF: &[&str] = &[
     "--single-process",
 ];
 
-/// The fake browser: records under `$FAKE_BROWSER_LOG/<pid>/`, then exits
-/// (headed) or answers `DevTools` on fds 3 and 4 (headless). With
-/// `FAKE_BROWSER_CDP=1`, a headed run serves one complete page load first.
+/// The fake browser: starts its fake renderer
+/// (`crate::fake_renderer::SPAWN`, bn-3a3c), records under
+/// `$FAKE_BROWSER_LOG/<pid>/`, and answers `DevTools` on fds 3 and 4.
+/// Headed, it is closed (exits) two seconds after its initial page is
+/// attached. With `FAKE_BROWSER_CDP=1`, a headed run serves one complete
+/// page load first.
 const FAKE_BROWSER: &str = r#"#!/bin/bash
 log=/dev/null
 if [ -n "$FAKE_BROWSER_LOG" ]; then
@@ -54,7 +57,9 @@ if [ -n "$FAKE_BROWSER_LOG" ]; then
   root="$(dirname "$udd")"
   stat -c '%a %n' "$root" "$root"/* > "$log/modes"
 fi
-if printf '%s\n' "$@" | grep -qx -- '--headless=new' || [ "$FAKE_BROWSER_CDP" = 1 ]; then
+closes=0
+if ! printf '%s\n' "$@" | grep -qx -- '--headless=new' && [ "$FAKE_BROWSER_CDP" != 1 ]; then closes=1; fi
+if true; then
   while IFS= read -r -d '' msg <&3; do
     id=$(printf '%s' "$msg" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
     method=$(printf '%s' "$msg" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
@@ -66,11 +71,18 @@ if printf '%s\n' "$@" | grep -qx -- '--headless=new' || [ "$FAKE_BROWSER_CDP" = 
       Runtime.evaluate) printf '{"id":%s,"result":{"result":{"type":"string","value":"{\\"href\\":\\"https://fake.test/\\",\\"title\\":\\"fake page\\"}"}}}\0' "$id" >&4; if [ "$FAKE_BROWSER_CDP" = 1 ]; then (trap '' HUP TERM; sleep 5 & wait) >&4 & exit 0; fi;;
       *) printf '{"id":%s,"result":{"targetId":"T1","sessionId":"S1"}}\0' "$id" >&4;;
     esac
+    if [ "$closes" = 1 ] && [ "$method" = Page.enable ]; then sleep 2; exit 0; fi
   done
   exit 0
 fi
 exit 0
 "#;
+
+/// `script` with its fake renderer started first (bn-3a3c).
+pub fn with_renderer(script: &str) -> String {
+    let (shebang, rest) = script.split_once('\n').expect("a shebang line");
+    format!("{shebang}\n{}\n{rest}", crate::fake_renderer::SPAWN)
+}
 
 struct World {
     tmp: tempfile::TempDir,
@@ -112,7 +124,7 @@ impl World {
 
     fn fake_browser(&self) -> PathBuf {
         let path = self.root().join("bin/chromium");
-        fs::write(&path, FAKE_BROWSER).expect("write");
+        fs::write(&path, with_renderer(FAKE_BROWSER)).expect("write");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
         path
     }
@@ -134,6 +146,7 @@ impl World {
             .env("XDG_DATA_HOME", self.root().join("data"))
             .env("XDG_STATE_HOME", self.root().join("state"))
             .env("FAKE_BROWSER_LOG", self.root().join("log"))
+            .env(crate::fake_renderer::ENV, crate::fake_renderer::exe())
             .env_remove("XDG_CACHE_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("PLAYWRIGHT_BROWSERS_PATH")
@@ -878,7 +891,7 @@ fn curl_missing() -> bool {
 impl World {
     fn fake_own_browser(&self) {
         let path = self.root().join("bin/chromium");
-        fs::write(&path, FAKE_OWN_BROWSER).expect("write");
+        fs::write(&path, with_renderer(FAKE_OWN_BROWSER)).expect("write");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
     }
 
@@ -1394,7 +1407,7 @@ fn an_unknown_own_call_is_refused_and_page_traffic_is_relayed() {
     }
     let world = World::new();
     let path = world.root().join("bin/chromium");
-    fs::write(&path, FAKE_PAGE_BROWSER).expect("write");
+    fs::write(&path, with_renderer(FAKE_PAGE_BROWSER)).expect("write");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
     let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
     // Every name is the testbed; cdn.test is in scope; vendor2.test is a

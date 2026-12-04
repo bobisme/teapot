@@ -87,6 +87,9 @@ pub struct PoolKey {
     /// the target it was opened for (`addr` above, the address named in
     /// `CONNECT`), so two targets through one proxy are two keys.
     pub proxy: Option<ProxyHop>,
+    /// bn-3a3c: the sandbox-gate lane the connection was opened in; only
+    /// callers in the same lane reuse it (`crate::browser::gate::Lane`).
+    pub lane: crate::browser::gate::Lane,
 }
 
 impl PoolKey {

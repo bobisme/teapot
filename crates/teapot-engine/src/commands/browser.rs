@@ -12,7 +12,9 @@
 //! The browser's sandbox is never turned off: when it cannot start, or a
 //! renderer runs without its seccomp filter, the command fails with the fix
 //! (`browser-sandbox-unavailable`, `browser-sandbox-off`). There is no
-//! `--unsafe-no-sandbox` in M1.
+//! `--unsafe-no-sandbox` in M1. The listener lets no connection through
+//! until the browser's renderers are verified (bn-3a3c, the sandbox gate in
+//! `browser::launch`).
 //!
 //! Owner: bn-1a5.
 
@@ -47,11 +49,11 @@ use super::projects::existing;
 use crate::browser::approval;
 use crate::browser::discover::{self, Found, NOT_FOUND_FIX};
 use crate::browser::launch::{
-    self, LaunchError, LaunchSpec, Purpose, Session, SessionEvent, SessionSpec,
+    self, LaunchError, LaunchSpec, Purpose, SandboxWatch, Session, SessionEvent, SessionSpec,
 };
 use crate::browser::listener::SessionListener;
 use crate::browser::profile::{self, Profile};
-use crate::browser::sandbox::{SANDBOX_FIX, sandbox_off_fix};
+use crate::browser::sandbox::{SANDBOX_FIX, SandboxGate, sandbox_off_fix};
 use crate::clock::{SharedClock, SystemClock};
 use crate::engine::EngineCtx;
 
@@ -457,9 +459,16 @@ fn prepare(
             .capture_capability()
             .map(|capability| Secret::new(capability.header_value())),
         keep_open: false,
+        // bn-3a3c: the listener lets nothing through until the session's
+        // browser passes this gate.
+        gate: listener.sandbox_gate(),
+        watch: SandboxWatch::default(),
     });
     Ok((session, listener, advice))
 }
+
+/// The fix when the sandbox watcher could not run (th-c9r3rj).
+pub const WATCHER_FIX: &str = "teapot needs a thread to watch the browser's renderers and does not run a browser without it: free memory, raise the process and thread limits (ulimit -u), and run the command again";
 
 /// A failed session as the command's error.
 fn launch_error(error: &LaunchError, removed: bool) -> CommandError {
@@ -473,6 +482,9 @@ fn launch_error(error: &LaunchError, removed: bool) -> CommandError {
         }
         LaunchError::SandboxOff { report, .. } => {
             system("browser-sandbox-off", message, sandbox_off_fix(report))
+        }
+        LaunchError::SandboxUnwatched { .. } => {
+            system("browser-watcher-failed", message, WATCHER_FIX)
         }
         LaunchError::Spawn { .. } => system("browser-start-failed", message, "teapot doctor"),
         LaunchError::Exited { .. } => system("browser-exited", message, "teapot doctor"),
@@ -1062,6 +1074,13 @@ fn probe_in(
         timeout: limits.timeout,
         capture_capability: None,
         keep_open: false,
+        // No listener: the gate is the session's alone. Its wait for a
+        // renderer stays inside the probe's own bound.
+        gate: SandboxGate::new(),
+        watch: SandboxWatch {
+            gate_wait: crate::browser::sandbox::GATE_WAIT.min(limits.timeout / 2),
+            ..SandboxWatch::default()
+        },
     });
     // The browser runs on its own thread; this one polls so the whole probe
     // has one bound (the session's timeout is per DevTools step) and a cancel

@@ -1096,6 +1096,7 @@ mod tests {
                 addr: addr.parse().expect("proxy addr"),
                 name: n.map(name),
             }),
+            lane: crate::browser::gate::Lane::Ungated,
         };
         let listed = gate_listing(tmp.path(), true);
         let unlisted = gate_listing(tmp.path(), false);

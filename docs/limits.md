@@ -160,6 +160,11 @@ first challenge prints the command that does. See
   traffic at the proxy (`bn-1hox`, `1361b668`). Teapot alone cannot police
   connections that bypass the proxy, including browser UDP. Use a compatible
   Playpen setup when the engagement requires independent egress controls.
+  Teapot watches the browser's renderers while it runs and closes the
+  listener as soon as one shows without its sandbox filter (`bn-3a3c`). Content
+  Chromium already holds (buffered or cached) can still reach a renderer
+  started after the last reading without crossing the proxy, within the
+  25 ms watch interval.
   Browser profiles and crash reports are redirected to a private temporary
   profile (`bn-1a5`), and stale profiles are swept on startup
   (`bn-19s7`, `f4bdffae`).

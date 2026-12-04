@@ -27,26 +27,45 @@
 //! the process group only while the child is not yet reaped, so the PID
 //! cannot belong to another program by then.
 //!
-//! # The sandbox
+//! # The sandbox gate (bn-3a3c)
 //!
-//! [`LiveBrowser::sandbox_must_hold`] reads the renderers' seccomp mode,
-//! again and again for up to [`sandbox::SETTLE`] while one has none. With
-//! `need_one` (the crawl: it loads hostile pages unattended) a reading with
-//! no renderer at all fails too, so the first navigation fails closed
-//! (bn-1nz3). A renderer still without its filter is
-//! [`LaunchError::SandboxOff`]; a browser that says its sandbox cannot start
-//! is [`LaunchError::SandboxUnavailable`]. Neither is retried any other way.
+//! Every browser starts on `about:blank` (no page is ever on its command
+//! line), and its proxy listener holds a closed [`SandboxGate`]: its port
+//! is bound but does not listen until the gate opens
+//! (`browser::gate_listener`), so no target request leaves; a close stops
+//! it listening again and drops every live connection and tunnel
+//! (`browser::gate`). [`LiveBrowser::pass_sandbox_gate`] is the
+//! one gate every launch path calls before it asks for a page: headed with
+//! a URL, headed with none (the person navigates), headless, the crawl and
+//! the clearance solve. It reads the renderers until at least one is seen
+//! and every one runs seccomp mode 2, for at most [`sandbox::GATE_WAIT`];
+//! then it logs the verified renderers and opens the gate. Otherwise the
+//! browser is ended with [`LaunchError::SandboxOff`] and the fix.
+//!
+//! From the open until the browser ends, its renderers are watched while
+//! the page operations run (`browser::census`, th-ipnd1r): a
+//! [`Sentinel`] thread reads every process under the browser every
+//! [`census::WATCH_POLL`], and the gate asks the census before every byte
+//! it lets through, either way. A reading with a renderer without its
+//! filter closes the gate at once; only then is it read again, with the
+//! gate closed, for up to [`sandbox::SETTLE`] (it may be just starting,
+//! bn-1nz3). When every renderer then has its filter the gate opens in a
+//! new generation; otherwise the browser is ended. After each crawl page,
+//! after a headless load, and every [`WATCH`] while a headed or kept-open
+//! browser runs, [`LiveBrowser::recheck_sandbox`] does the same as a
+//! second line. A browser that says its sandbox cannot start is
+//! [`LaunchError::SandboxUnavailable`]. Neither is retried any other way.
 //!
 //! # `teapot browser`
 //!
 //! One [`Session`] per browser, on its own plain thread (the CDP pipe and
-//! the child process block). The thread launches, reports it, then headless
-//! opens a blank tab over CDP, checks the sandbox, and only then navigates
-//! to the page, checks again, and closes the browser; headed, it waits for
-//! the browser to exit, reading the renderers' seccomp mode once one
-//! appears. Dropping the [`Session`] (the command was cancelled) actively
-//! kills the browser process group and joins the thread after it removes the
-//! profile.
+//! the child process block). The thread launches, reports it, then attaches
+//! to a blank tab over CDP (headless opens one; headed uses the initial
+//! `about:blank` window), passes the gate, and only then navigates to the
+//! page. Headless checks again and closes the browser; headed waits for the
+//! browser to exit, watching its renderers. Dropping the [`Session`] (the
+//! command was cancelled) actively kills the browser process group and
+//! joins the thread after it removes the profile.
 //!
 //! Owner: bn-1a5; the public launch path, [`Killer`] and `need_one`:
 //! bn-11yf.
@@ -65,10 +84,12 @@ use teapot_api::commands::browser::{BrowserClosed, BrowserLaunched, PageLoad, Sa
 use teapot_core::session::Secret;
 
 use super::cdp::{self, Cdp, CdpError};
+use super::census::{self, RendererCensus, Sentinel};
 use super::discover::FoundBy;
 use super::flags::{self, FlagError, FlagInput};
+use super::gate::Census;
 use super::profile::Profile;
-use super::sandbox;
+use super::sandbox::{self, RendererReader, SandboxGate};
 use crate::clock::SharedClock;
 
 /// Moves the pipe ends to fds 3 and 4 and execs the browser.
@@ -90,8 +111,12 @@ const POLL: Duration = Duration::from_millis(50);
 /// How long an exited browser's stderr is waited for.
 const STDERR_DRAIN: Duration = Duration::from_secs(2);
 
-/// How long a headed browser's renderers are looked for.
-const SANDBOX_LOOK: Duration = Duration::from_secs(30);
+/// How often a running browser's renderers are read again (module docs,
+/// "The sandbox gate").
+pub const WATCH: Duration = Duration::from_millis(250);
+
+/// The most `DevTools` events a watching loop drops in one turn.
+const DRAIN: usize = 256;
 
 /// How long `Browser.close` and SIGTERM each get before the next step.
 pub const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -190,14 +215,24 @@ pub enum LaunchError {
         stderr: String,
     },
     /// A renderer was still without the seccomp filter after being read
-    /// again for [`sandbox::SETTLE`] (or, when one is needed, no renderer
-    /// showed); the browser was ended.
-    #[error("a renderer still ran without the sandbox's seccomp filter after {:.1} s of re-reading; the browser was ended: {}", waited.as_secs_f64(), report.detail)]
+    /// again for [`sandbox::SETTLE`] (or, at the gate, no renderer showed
+    /// in [`sandbox::GATE_WAIT`]); the browser was ended.
+    #[error("the browser's sandbox was not verified after {:.1} s of re-reading, so the browser was ended before teapot let it reach a target: {}", waited.as_secs_f64(), report.detail)]
     SandboxOff {
         /// The last reading.
         report: SandboxReport,
         /// How long the renderer was re-read.
         waited: Duration,
+    },
+    /// The thread that watches the renderers could not start or its first
+    /// reading did not hold (`browser::census`): the gate never opened and
+    /// the browser was ended.
+    #[error(
+        "teapot could not watch the browser's sandbox ({why}), so the browser was ended before teapot let it reach a target"
+    )]
+    SandboxUnwatched {
+        /// Why the watcher is not running.
+        why: String,
     },
     /// The browser exited before the page loaded.
     #[error("the browser exited ({status}) before the page loaded: {stderr}")]
@@ -280,8 +315,16 @@ pub struct LiveBrowser {
     clock: SharedClock,
     status: Option<ExitStatus>,
     guard: Arc<ProcGuard>,
-    procfs: PathBuf,
+    renderers: RendererReader,
     sandbox_settle: Duration,
+    gate_wait: Duration,
+    /// How often its [`Sentinel`] reads every process under it.
+    watch_poll: Duration,
+    /// Tests: its [`Sentinel`]'s thread fails to start.
+    watcher_spawn_fails: bool,
+    /// Watches its renderers from the gate's first open until it ends
+    /// (`browser::census`).
+    sentinel: Mutex<Option<Sentinel>>,
     profile: Option<Profile>,
     args: Vec<String>,
     executable: PathBuf,
@@ -444,8 +487,12 @@ impl LiveBrowser {
             clock,
             status: None,
             guard,
-            procfs: PathBuf::from("/proc"),
+            renderers: RendererReader::proc(),
             sandbox_settle: sandbox::SETTLE,
+            gate_wait: sandbox::GATE_WAIT,
+            watch_poll: census::WATCH_POLL,
+            watcher_spawn_fails: false,
+            sentinel: Mutex::new(None),
             profile,
             args: Vec::new(),
             executable: PathBuf::new(),
@@ -460,15 +507,29 @@ impl LiveBrowser {
     /// fake procfs.
     #[must_use]
     pub fn with_procfs(mut self, procfs: PathBuf) -> Self {
-        self.procfs = procfs;
+        self.renderers = RendererReader::procfs(procfs);
         self
     }
 
-    /// Sets the settling window for a fake browser whose procfs is controlled
-    /// by a test. Production browsers retain [`sandbox::SETTLE`].
+    /// Sets the settling window, and the gate's wait, for a fake browser
+    /// whose procfs is controlled by a test. Production browsers retain
+    /// [`sandbox::SETTLE`] and [`sandbox::GATE_WAIT`].
     #[must_use]
     pub const fn with_sandbox_settle(mut self, settle: Duration) -> Self {
         self.sandbox_settle = settle;
+        self.gate_wait = settle;
+        self
+    }
+
+    /// Reads the renderers, and bounds the reading, as `watch` says (a
+    /// session's [`SandboxWatch`]).
+    #[must_use]
+    pub fn with_watch(mut self, watch: SandboxWatch) -> Self {
+        self.renderers = watch.reader;
+        self.sandbox_settle = watch.settle;
+        self.gate_wait = watch.gate_wait;
+        self.watch_poll = watch.poll;
+        self.watcher_spawn_fails = watch.watcher_spawn_fails;
         self
     }
 
@@ -572,11 +633,15 @@ impl LiveBrowser {
     ///
     /// [`LaunchError::SandboxOff`].
     pub fn sandbox_must_hold(&self, need_one: bool) -> Result<SandboxReport, LaunchError> {
+        self.settle(need_one, self.sandbox_settle)
+    }
+
+    fn settle(&self, need_one: bool, bound: Duration) -> Result<SandboxReport, LaunchError> {
         let settled = sandbox::settle(
-            &self.procfs,
+            &self.renderers,
             self.pid(),
             need_one,
-            self.sandbox_settle,
+            bound,
             &*self.clock,
             &mut std::thread::sleep,
         );
@@ -590,10 +655,141 @@ impl LiveBrowser {
         }
     }
 
-    /// The renderers now, from the procfs it reads.
+    /// The one sandbox gate (module docs, "The sandbox gate"): every launch
+    /// path calls it on the blank page, before it asks for any page. Closes
+    /// `gate`, then reads the renderers for up to [`sandbox::GATE_WAIT`]
+    /// until at least one shows and every one runs seccomp mode 2; then
+    /// logs them and opens `gate`. The caller ends the browser on an error.
+    ///
+    /// # Errors
+    ///
+    /// [`LaunchError::SandboxOff`]: no renderer showed, or one stayed
+    /// without its filter; `gate` stays closed.
+    pub fn pass_sandbox_gate(&self, gate: &SandboxGate) -> Result<SandboxReport, LaunchError> {
+        let old = self.lock_sentinel().take();
+        if let Some(mut old) = old {
+            old.stop();
+        }
+        gate.close();
+        let verified = self.settle(true, self.gate_wait).and_then(|report| {
+            // The census reads every process once before the gate opens;
+            // a renderer started since the reading above settles first.
+            let census = Arc::new(RendererCensus::new(self.renderers.clone(), self.pid()));
+            if Census::holds(&*census, true) {
+                return Ok((report, census));
+            }
+            let report = self.settle(false, self.sandbox_settle)?;
+            if Census::holds(&*census, true) {
+                Ok((report, census))
+            } else {
+                Err(LaunchError::SandboxOff {
+                    report: self.renderers(),
+                    waited: self.sandbox_settle,
+                })
+            }
+        });
+        // The watcher and the census are on the gate before it opens, and
+        // the watcher's first reading has held: no gated byte moves unasked
+        // or unwatched (th-c9r3rj).
+        let watched = verified.and_then(|(report, census)| {
+            Sentinel::start(
+                census,
+                gate.clone(),
+                self.sandbox_settle,
+                self.clock.clone(),
+                self.watch_poll,
+                self.watcher_spawn_fails,
+            )
+            .map(|sentinel| (report, sentinel))
+            .map_err(|why| LaunchError::SandboxUnwatched { why })
+        });
+        match watched {
+            Ok((report, sentinel)) => {
+                let pids: Vec<u32> = report.renderers.iter().map(|r| r.pid).collect();
+                tracing::info!(
+                    pid = self.pid(),
+                    renderers = ?pids,
+                    "browser sandbox verified (every renderer under seccomp mode 2); its listener now lets target traffic through"
+                );
+                gate.open();
+                *self.lock_sentinel() = Some(sentinel);
+                Ok(report)
+            }
+            Err(error) => {
+                tracing::warn!(pid = self.pid(), %error, "browser sandbox not verified; no page is loaded and the browser is ended");
+                Err(error)
+            }
+        }
+    }
+
+    fn lock_sentinel(&self) -> std::sync::MutexGuard<'_, Option<Sentinel>> {
+        self.sentinel.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads the renderers again once the gate is open (module docs, "The
+    /// sandbox gate"), the second line behind the browser's [`Sentinel`]:
+    /// a renderer without its filter (or, with `need_one`, no renderer at
+    /// all) closes `gate` first; then it is re-read, with the gate closed,
+    /// for up to [`sandbox::SETTLE`]. When every renderer is then verified
+    /// the gate opens in a new generation.
+    ///
+    /// # Errors
+    ///
+    /// [`LaunchError::SandboxOff`], with `gate` closed: the caller ends the
+    /// browser.
+    pub fn recheck_sandbox(
+        &self,
+        gate: &SandboxGate,
+        need_one: bool,
+    ) -> Result<SandboxReport, LaunchError> {
+        let sentinel = self.lock_sentinel();
+        let checked = sentinel.as_ref().map_or_else(
+            || {
+                // No gate passed yet: the same order, without a watcher.
+                let first = self.renderers();
+                if sandbox::any_unsandboxed(&first.renderers)
+                    || (need_one && first.renderers.is_empty())
+                {
+                    gate.close();
+                    self.sandbox_must_hold(need_one)
+                } else {
+                    Ok(first)
+                }
+            },
+            |sentinel| {
+                sentinel
+                    .recheck(need_one)
+                    .map_err(|failed| LaunchError::SandboxOff {
+                        report: failed.report,
+                        waited: failed.waited,
+                    })
+            },
+        );
+        drop(sentinel);
+        checked.inspect_err(|error| {
+            gate.close();
+            tracing::warn!(pid = self.pid(), %error, "a browser renderer runs without the sandbox; the gate is closed and the browser is ended");
+        })
+    }
+
+    /// The error when the browser's [`Sentinel`] found a renderer that
+    /// stayed without its filter: the gate is closed and the browser is to
+    /// be ended.
+    #[must_use]
+    pub fn sandbox_failure(&self) -> Option<LaunchError> {
+        self.lock_sentinel()
+            .as_ref()
+            .and_then(Sentinel::failed)
+            .map(|failed| LaunchError::SandboxOff {
+                report: failed.report,
+                waited: failed.waited,
+            })
+    }
+
+    /// The renderers now, from the reader it uses.
     #[must_use]
     pub fn renderers(&self) -> SandboxReport {
-        sandbox::report(sandbox::renderers_in(&self.procfs, self.pid()))
+        sandbox::report(self.renderers.read(self.pid()))
     }
 
     /// Ends the browser: `Browser.close` (when the pipe is still ours),
@@ -603,6 +799,11 @@ impl LiveBrowser {
     pub fn end(&mut self) -> ExitStatus {
         if let Some(ended) = self.ended {
             return ended.status;
+        }
+        // The watcher first: it closes the gate and stops reading.
+        let sentinel = self.lock_sentinel().take();
+        if let Some(mut sentinel) = sentinel {
+            sentinel.stop();
         }
         let status = self.exited().or_else(|| {
             if let Some(cdp) = self.cdp.as_mut() {
@@ -701,6 +902,42 @@ pub struct SessionSpec {
     /// clearance solves need the page's asynchronous challenge JavaScript;
     /// ordinary one-shot browser commands stop after the first load.
     pub keep_open: bool,
+    /// The gate the browser's proxy listener holds (module docs, "The
+    /// sandbox gate"): the session opens it only once the sandbox is
+    /// verified, and closes it when the browser ends.
+    pub gate: SandboxGate,
+    /// How the renderers are read: [`SandboxWatch::default`] in the product.
+    pub watch: SandboxWatch,
+}
+
+/// How a session reads its browser's renderers and how long it waits.
+/// `/proc`, [`sandbox::SETTLE`] and [`sandbox::GATE_WAIT`] in the product;
+/// a test gives a fake reader and short bounds.
+#[derive(Debug, Clone)]
+pub struct SandboxWatch {
+    /// Reads the renderers under the browser's PID.
+    pub reader: RendererReader,
+    /// How long a renderer without its filter is re-read.
+    pub settle: Duration,
+    /// How long the gate waits for the first renderer.
+    pub gate_wait: Duration,
+    /// How often the browser's [`Sentinel`] reads every process under it.
+    pub poll: Duration,
+    /// Tests only: the [`Sentinel`]'s thread fails to start.
+    #[doc(hidden)]
+    pub watcher_spawn_fails: bool,
+}
+
+impl Default for SandboxWatch {
+    fn default() -> Self {
+        Self {
+            reader: RendererReader::proc(),
+            settle: sandbox::SETTLE,
+            gate_wait: sandbox::GATE_WAIT,
+            poll: census::WATCH_POLL,
+            watcher_spawn_fails: false,
+        }
+    }
 }
 
 /// What the session thread reports.
@@ -831,6 +1068,7 @@ fn headless(
     timeout: Duration,
     capture_capability: Option<&Secret>,
     browser: &mut LiveBrowser,
+    gate: &SandboxGate,
 ) -> Result<Watched, LaunchError> {
     let url = url.unwrap_or("about:blank");
     let Some(cdp) = browser.cdp() else {
@@ -838,7 +1076,7 @@ fn headless(
     };
     // The blank tab first: its renderer is checked before the browser is
     // asked for the page, so a browser without its sandbox never gets a
-    // navigation from teapot (bn-1nz3).
+    // navigation from teapot (bn-1nz3, bn-3a3c).
     let session = match cdp::open_page(cdp, timeout) {
         Ok(session) => session,
         Err(e) => return Err(browser.failure(e)),
@@ -853,7 +1091,7 @@ fn headless(
     {
         return Err(browser.failure(e));
     }
-    browser.sandbox_must_hold(false)?;
+    browser.pass_sandbox_gate(gate)?;
     let Some(cdp) = browser.cdp() else {
         return Err(LaunchError::Cdp(CdpError::Closed));
     };
@@ -862,7 +1100,7 @@ fn headless(
         Err(e) => return Err(browser.failure(e)),
     };
     // Whatever the page started (more renderers) is read as well.
-    let report = browser.sandbox_must_hold(false)?;
+    let report = browser.recheck_sandbox(gate, false)?;
     Ok(Watched {
         page: Some(page),
         sandbox: report,
@@ -875,84 +1113,60 @@ fn headed(
     timeout: Duration,
     capture_capability: Option<&Secret>,
     browser: &mut LiveBrowser,
+    gate: &SandboxGate,
     cancel: &AtomicBool,
 ) -> Result<Watched, LaunchError> {
-    if url.is_some() || capture_capability.is_some() {
+    // The initial `about:blank` window, attached in every case: its
+    // renderer passes the gate before teapot navigates it, and before the
+    // listener lets anything the person asks for through (bn-3a3c).
+    let Some(cdp) = browser.cdp() else {
+        return Err(LaunchError::Cdp(CdpError::Closed));
+    };
+    let session = match cdp::attach_initial_page(cdp, timeout) {
+        Ok(session) => session,
+        Err(e) => return Err(browser.failure(e)),
+    };
+    if let Some(value) = capture_capability
+        && let Err(e) = cdp::set_capture_capability(cdp, &session, value.expose_secret(), timeout)
+    {
+        return Err(browser.failure(e));
+    }
+    if let Some(value) = capture_capability
+        && let Err(e) = cdp.enable_capture_for_new_targets(value.expose_secret(), timeout)
+    {
+        return Err(browser.failure(e));
+    }
+    let report = browser.pass_sandbox_gate(gate)?;
+    if let Some(url) = url {
         let Some(cdp) = browser.cdp() else {
             return Err(LaunchError::Cdp(CdpError::Closed));
         };
-        let session = match cdp::attach_initial_page(cdp, timeout) {
-            Ok(session) => session,
-            Err(e) => return Err(browser.failure(e)),
-        };
-        if let Some(value) = capture_capability
-            && let Err(e) =
-                cdp::set_capture_capability(cdp, &session, value.expose_secret(), timeout)
-        {
-            return Err(browser.failure(e));
-        }
-        if let Some(value) = capture_capability
-            && let Err(e) = cdp.enable_capture_for_new_targets(value.expose_secret(), timeout)
-        {
-            return Err(browser.failure(e));
-        }
-        if let Some(url) = url
-            && let Err(e) = cdp::navigate_page(cdp, &session, url, timeout)
-        {
+        if let Err(e) = cdp::navigate_page(cdp, &session, url, timeout) {
             return Err(browser.failure(e));
         }
     }
-    let began = browser.clock.monotonic();
-    let mut report = sandbox::report(Vec::new());
-    let mut looking = true;
-    loop {
-        if let Some(status) = browser.exited() {
-            let stderr = browser.stderr_text();
-            if !status.success() && sandbox::sandbox_refused(&stderr) {
-                return Err(LaunchError::SandboxUnavailable { stderr });
-            }
-            return Ok(Watched {
-                page: None,
-                sandbox: report,
-                ended_by: "browser",
-            });
-        }
-        if cancel.load(Ordering::SeqCst) {
-            return Ok(Watched {
-                page: None,
-                sandbox: report,
-                ended_by: "cancelled",
-            });
-        }
-        if capture_capability.is_some()
-            && let Some(cdp) = browser.cdp()
-            && let Err(error) = cdp.next_message(Duration::from_millis(1))
-        {
-            return Err(browser.failure(error));
-        }
-        if looking {
-            let seen = browser.renderers();
-            if !seen.renderers.is_empty() {
-                report = seen;
-                if sandbox::any_unsandboxed(&report.renderers) {
-                    report = browser.sandbox_must_hold(false)?;
-                }
-                looking = !report.verified;
-            }
-            if browser.clock.monotonic().saturating_sub(began) >= SANDBOX_LOOK {
-                looking = false;
-            }
-        }
-        std::thread::sleep(POLL);
-    }
+    watch_until_end(
+        Watched {
+            page: None,
+            sandbox: report,
+            ended_by: "browser",
+        },
+        browser,
+        gate,
+        cancel,
+    )
 }
 
-fn keep_headless_open(
+/// Waits for a gated browser to exit or the session to be cancelled,
+/// serving its `DevTools` events (a paused new target gets the capture
+/// capability) and reading its renderers every [`WATCH`].
+fn watch_until_end(
     mut watched: Watched,
     browser: &mut LiveBrowser,
+    gate: &SandboxGate,
     cancel: &AtomicBool,
-    capture_active: bool,
 ) -> Result<Watched, LaunchError> {
+    let mut last_read = browser.clock.monotonic();
     loop {
         if let Some(status) = browser.exited() {
             let stderr = browser.stderr_text();
@@ -966,14 +1180,43 @@ fn keep_headless_open(
             watched.ended_by = "cancelled";
             return Ok(watched);
         }
-        // Auto-attached pages start paused. Keep servicing DevTools after
-        // the initial load so each new target receives the private capture
-        // header before it is resumed.
-        if capture_active
-            && let Some(cdp) = browser.cdp()
-            && let Err(error) = cdp.next_message(Duration::from_millis(1))
-        {
+        if let Some(error) = browser.sandbox_failure() {
+            gate.close();
+            return Err(error);
+        }
+        // Auto-attached pages start paused: servicing `DevTools` gives each
+        // new target the private capture header before it is resumed. The
+        // other events are dropped, so none pile up.
+        let mut lost = None;
+        if let Some(cdp) = browser.cdp() {
+            for _ in 0..DRAIN {
+                match cdp.next_message(Duration::from_millis(1)) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(error) => {
+                        lost = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(error) = lost {
+            // The person closed the browser: its pipe closes as it exits,
+            // which the top of the loop reports.
+            if browser.wait_for(Duration::from_millis(500)).is_some() {
+                continue;
+            }
             return Err(browser.failure(error));
+        }
+        let now = browser.clock.monotonic();
+        if now.saturating_sub(last_read) >= WATCH {
+            last_read = now;
+            // The second line behind the watcher: a reading without the
+            // filter closes the gate before it is read again.
+            let seen = browser.recheck_sandbox(gate, false)?;
+            if !seen.renderers.is_empty() {
+                watched.sandbox = seen;
+            }
         }
         std::thread::sleep(POLL);
     }
@@ -992,13 +1235,17 @@ fn run(
         timeout,
         capture_capability,
         keep_open,
+        gate,
+        watch,
     } = spec;
+    // Closed until this session's browser passes it.
+    gate.close();
     let headless_run = launch.headless;
     let proxy = flags::proxy_url(launch.proxy);
     let spki_pin = launch.spki_pin.clone();
     let profile = launch.profile.root().display().to_string();
     let mut browser = match LiveBrowser::launch(launch) {
-        Ok(browser) => browser,
+        Ok(browser) => browser.with_watch(watch),
         Err(failed) => {
             let _ = tx.send(SessionEvent::Done(Box::new(Err(failed))));
             return;
@@ -1029,10 +1276,11 @@ fn run(
             timeout,
             capture_capability.as_ref(),
             &mut browser,
+            &gate,
         )
         .and_then(|watched| {
             if keep_open {
-                keep_headless_open(watched, &mut browser, cancel, capture_capability.is_some())
+                watch_until_end(watched, &mut browser, &gate, cancel)
             } else {
                 Ok(watched)
             }
@@ -1043,9 +1291,11 @@ fn run(
             timeout,
             capture_capability.as_ref(),
             &mut browser,
+            &gate,
             cancel,
         )
     };
+    gate.close();
     let ended = browser.finish();
     drop(browser);
     let removed = ended.profile_removed;

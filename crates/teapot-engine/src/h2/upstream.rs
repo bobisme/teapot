@@ -766,24 +766,30 @@ impl Connection {
         let (commands, receiver) = mpsc::channel(QUEUE_CAPACITY);
         let draining = Arc::new(AtomicBool::new(false));
         let owner_draining = draining.clone();
-        cx.spawn(move |cx| async move {
-            let mut driver = Driver::client(io, limits, clock, WireRecorder::default(), AllowAll);
-            driver.enable_bounded_streaming();
-            driver.preserve_field_bytes();
-            driver.set_bounded_write_timeout(WRITE_TIMEOUT);
-            Box::pin(
-                Owner {
-                    driver,
-                    receiver,
-                    waiting: VecDeque::new(),
-                    streams: BTreeMap::new(),
-                    uploads: VecDeque::new(),
-                    draining: owner_draining,
-                    idle,
-                }
-                .run(&cx),
-            )
-            .await;
+        // bn-3a3c: a connection started by a browser listener's gated task
+        // stops with that task's sandbox-gate ticket.
+        let ticket = crate::browser::gate::current_ticket();
+        cx.spawn(move |cx| {
+            crate::browser::gate::gated(ticket, async move {
+                let mut driver =
+                    Driver::client(io, limits, clock, WireRecorder::default(), AllowAll);
+                driver.enable_bounded_streaming();
+                driver.preserve_field_bytes();
+                driver.set_bounded_write_timeout(WRITE_TIMEOUT);
+                Box::pin(
+                    Owner {
+                        driver,
+                        receiver,
+                        waiting: VecDeque::new(),
+                        streams: BTreeMap::new(),
+                        uploads: VecDeque::new(),
+                        draining: owner_draining,
+                        idle,
+                    }
+                    .run(&cx),
+                )
+                .await;
+            })
         })?;
         Ok(Self { commands, draining })
     }

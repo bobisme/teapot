@@ -760,6 +760,7 @@ impl Ctl {
                 regions: RegionMode::Shared,
             },
             Some(&self.sessions),
+            None,
         )
         .expect("job listener");
         (job, listener)

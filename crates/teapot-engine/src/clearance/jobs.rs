@@ -740,14 +740,21 @@ impl EngineSolver {
             began,
             capability.clone(),
         ));
-        let listener = PrivateListener::new(
-            crate::jobs::listener::JobListener::open_clearance_solve(
-                &engine,
-                &request.job,
-                Arc::clone(&capture),
-            )
-            .map_err(|error| SolveError::Browser(error.to_string()))?,
-        );
+        let opened = crate::jobs::listener::JobListener::open_clearance_solve(
+            &engine,
+            &request.job,
+            Arc::clone(&capture),
+        )
+        .map_err(|error| SolveError::Browser(error.to_string()))?;
+        // bn-3a3c: the solve's listener lets nothing through until the
+        // browser's sandbox is verified.
+        let Some(gate) = opened.sandbox_gate().cloned() else {
+            opened.shutdown();
+            return Err(SolveError::Browser(
+                "the listener has no sandbox gate".to_owned(),
+            ));
+        };
+        let listener = PrivateListener::new(opened);
         let mut browser =
             crate::browser::launch::Session::start(crate::browser::launch::SessionSpec {
                 launch: crate::browser::launch::LaunchSpec {
@@ -767,6 +774,8 @@ impl EngineSolver {
                 timeout: MAX_TIME,
                 capture_capability: Some(Secret::new(capability.header_value())),
                 keep_open: true,
+                gate,
+                watch: crate::browser::launch::SandboxWatch::default(),
             });
         let result = loop {
             if let Some(solved) = capture.recorded() {

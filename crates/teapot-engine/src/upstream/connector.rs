@@ -817,6 +817,7 @@ impl<'a> CheckedRequest<'a> {
                 tls: self.tls,
                 h2_authority: None,
                 proxy: None,
+                lane: crate::browser::gate::current_lane(),
             },
         }
     }
@@ -1816,6 +1817,9 @@ impl<D: Dial> NativeBackend<D> {
         let allowed = std::iter::once(&first).chain(&remaining);
         let elapsed = || since(start, cx.now());
         let label = target.to_string();
+        // bn-3a3c: reuse only connections opened under this caller's own
+        // sandbox-gate ticket (`browser::gate::Lane`).
+        let lane = crate::browser::gate::current_lane();
         let key_for =
             |addr: SocketAddr, destination: &Option<String>, proxy: Option<ProxyHop>| PoolKey {
                 scheme: target.scheme,
@@ -1826,6 +1830,7 @@ impl<D: Dial> NativeBackend<D> {
                 tls: tls_params,
                 h2_authority: h2_authority.map(str::to_owned),
                 proxy,
+                lane,
             };
 
         // Serialize first connection creation for the same target. This

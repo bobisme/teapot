@@ -55,7 +55,8 @@ use serde::Serialize;
 use teapot_core::flow::{ConnectionFacts, ConnectionId};
 use teapot_store::config::proxy::{DEFAULT_PORT, DEFAULT_PORT_TRIES, PortChoice};
 
-use crate::dispatch::{ConnContext, Connection, Ended, Handler};
+use crate::browser::gate::{GateChecked, SANDBOX_UNVERIFIED, SandboxGate, Ticket, gated};
+use crate::dispatch::{ConnContext, Connection, Ended, Failure, Handler};
 use crate::stream::{ConnStream, write_all};
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
@@ -551,6 +552,19 @@ where
             }
         };
         stats.accepted.fetch_add(1, Ordering::Relaxed);
+        // bn-3a3c: a browser listener's connection takes its sandbox-gate
+        // ticket here, as it is accepted and before its task exists. One
+        // accepted while the gate is closed is closed now; a later open
+        // never revives it (`browser::gate`).
+        let ticket = match ctx.sandbox_gate.as_ref().map(SandboxGate::ticket) {
+            None => None,
+            Some(Some(ticket)) => Some(ticket),
+            Some(None) => {
+                tracing::info!(client = %peer, "browser sandbox not verified; connection closed unread");
+                drop(stream);
+                continue;
+            }
+        };
         // bn-191: a response goes out in more than one write (head, body);
         // with Nagle on, the later write waits for the client's delayed ACK
         // (40 ms on Linux) on every keep-alive request, which held the proxy
@@ -576,7 +590,7 @@ where
         let spawned = match config.regions {
             RegionMode::Shared => conns.cx().spawn(move |ccx| async move {
                 let _slot = slot;
-                let ended = handler.handle(&ccx, conn, &ctx).await;
+                let ended = handle_gated(&*handler, &ccx, conn, &ctx, ticket).await;
                 task_stats.record(id, &ended);
             }),
             RegionMode::PerConnection => {
@@ -595,7 +609,7 @@ where
                             return;
                         }
                     };
-                    let ended = handler.handle(region.cx(), conn, &ctx).await;
+                    let ended = handle_gated(&*handler, region.cx(), conn, &ctx, ticket).await;
                     task_stats.record(id, &ended);
                     // Dropping the region closes it: any task the connection
                     // started in it is cancelled with it.
@@ -631,6 +645,39 @@ where
         quiescent,
         stragglers,
     })
+}
+
+/// Runs `handler` on `conn`; with a sandbox-gate `ticket`, only while it is
+/// valid: a close drops the connection, both sides, at once, and every
+/// write back to the client asks the gate first (`browser::gate`).
+async fn handle_gated<H, S, R, D>(
+    handler: &H,
+    cx: &Cx,
+    conn: Connection<S>,
+    ctx: &ConnContext<R, D>,
+    ticket: Option<Ticket>,
+) -> Ended
+where
+    H: Handler,
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+{
+    match ticket {
+        None => handler.handle(cx, conn, ctx).await,
+        Some(ticket) => {
+            // Every byte back to the browser asks the gate first, as every
+            // upstream byte does (th-ipnd1r).
+            let Connection { stream, facts } = conn;
+            let conn = Connection {
+                stream: GateChecked(stream),
+                facts,
+            };
+            gated(Some(ticket), handler.handle(cx, conn, ctx))
+                .await
+                .unwrap_or(Ended::Failed(Failure::Unusable(SANDBOX_UNVERIFIED)))
+        }
+    }
 }
 
 /// Errors after which the listener will never accept again: the lab's

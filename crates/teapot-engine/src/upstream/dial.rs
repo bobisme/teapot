@@ -29,6 +29,8 @@ use std::time::Duration;
 use asupersync::Cx;
 use asupersync::net::{TcpSocket, TcpStream};
 
+use crate::browser::gate::{GateChecked, Permitted};
+
 use crate::stream::ConnStream;
 
 /// Opens outbound connections to checked addresses.
@@ -114,20 +116,24 @@ fn humantime(d: Duration) -> String {
     }
 }
 
-/// Real TCP. Sets `TCP_NODELAY` on every stream (the proxy writes whole
-/// heads and chunks, and Nagle only adds latency).
+/// Real TCP.
+///
+/// Sets `TCP_NODELAY` on every stream (the proxy writes whole heads and
+/// chunks, and Nagle only adds latency). Every stream is [`GateChecked`] (bn-3a3c): a write made for a browser listener's
+/// connection whose sandbox gate has closed fails before it reaches the
+/// socket (`browser::gate`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TcpDialer;
 
 impl Dial for TcpDialer {
-    type Stream = TcpStream;
+    type Stream = GateChecked<TcpStream>;
 
     async fn dial(
         &self,
         cx: &Cx,
         addr: SocketAddr,
         timeout: Duration,
-    ) -> Result<TcpStream, DialError> {
+    ) -> Result<Self::Stream, DialError> {
         let socket = if addr.is_ipv4() {
             TcpSocket::new_v4()
         } else {
@@ -138,8 +144,10 @@ impl Dial for TcpDialer {
             .set_nodelay(true)
             .map_err(|e| DialError::from_io(addr, e))?;
         // `TcpSocket::connect` takes a `SocketAddr`: no lookup can happen here.
-        match asupersync::time::timeout(cx.now(), timeout, socket.connect(addr)).await {
-            Ok(Ok(stream)) => Ok(stream),
+        // The connect (its SYN) is a gated effect too (th-2lzhfc).
+        let connect = Permitted(Box::pin(socket.connect(addr)));
+        match asupersync::time::timeout(cx.now(), timeout, connect).await {
+            Ok(Ok(stream)) => Ok(GateChecked(stream)),
             Ok(Err(e)) => Err(DialError::from_io(addr, e)),
             Err(_elapsed) if cx.is_cancel_requested() => Err(DialError::Cancelled { addr }),
             Err(_elapsed) => Err(DialError::TimedOut { addr, timeout }),

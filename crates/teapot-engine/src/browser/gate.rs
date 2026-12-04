@@ -1,0 +1,1095 @@
+//! The sandbox gate between a browser and its proxy listener (bn-3a3c).
+//!
+//! # Generations
+//!
+//! A [`SandboxGate`] is closed when made. [`SandboxGate::open`] starts a new
+//! generation; [`SandboxGate::close`] ends it. A connection takes a
+//! [`Ticket`] when the listener accepts it, in the accept loop, before its
+//! task is spawned ([`SandboxGate::ticket`]): a connection accepted while the
+//! gate is closed gets none and is closed at once, and a later open never
+//! revives it. A ticket is valid only while the gate is open in the
+//! generation it was taken in, so a connection from before a close stays
+//! dead after the gate opens again.
+//!
+//! # What a close stops
+//!
+//! - The connection's task ([`Gated`]): every poll checks the ticket first,
+//!   and a close wakes every gated task, so a live connection (a keep-alive
+//!   client, a `CONNECT` tunnel) is dropped, both sides, at its next poll.
+//! - Every upstream byte written while a gated task is polled
+//!   ([`GateChecked`], the engine's dialer's streams): while a task polls,
+//!   its ticket is the thread's current ticket ([`write_allowed`]), and a
+//!   write under a ticket that is no longer valid fails before it reaches
+//!   the socket. A task a gated task starts (an HTTP/2 connection's driver)
+//!   carries the same ticket ([`current_ticket`]).
+//! - Reuse of upstream connections: every pool key carries the [`Lane`] it
+//!   was opened in, so a pooled connection (an HTTP/1 idle connection, an
+//!   HTTP/2 owner) serves only callers holding a ticket of the same gate
+//!   and generation. An HTTP/2 owner therefore runs under the same ticket
+//!   as every stream it carries: the close wakes and ends it, and its
+//!   driver also checks the ticket before every frame it writes
+//!   (`h2::driver`).
+//! - Work on other threads ([`Ticket::on_close`]): an `impersonate`
+//!   transaction binds its cancellation to its ticket before its worker is
+//!   spawned, and the close cancels it before returning, under the lock
+//!   the worker's own start decision takes. One cancelled first stays
+//!   dormant; one that started first is in flight.
+//!
+//! - Bytes while a renderer is not verified ([`Census`], th-ipnd1r): a
+//!   gate whose browser passed its check holds that browser's census.
+//!   Every gated write, upstream (the request) and back to the browser (the
+//!   response: the listener wraps the client's stream in [`GateChecked`]
+//!   too), asks it first, and a census that sees a renderer it has not
+//!   verified closes the gate there, before the byte moves
+//!   (`browser::census`).
+//!
+//! # The permit (th-2lzhfc)
+//!
+//! Every gated side effect (a write or flush through [`GateChecked`], a
+//! connect through [`Permitted`]) runs as [`Ticket::permitted`]: the
+//! census first (it may close the gate, so never under a permit), then a
+//! permit (the gate's in-flight count goes up), then the exact ticket
+//! again under it, then the one nonblocking poll, then the permit is
+//! returned. [`SandboxGate::close`] flips the state and then waits until
+//! no permit is out (spinning, then yielding: each is one system call)
+//! before it switches listeners, runs cancellations and wakes tasks. Both
+//! sides use sequentially consistent operations, so either the close sees
+//! the permit and waits for its write, or the writer sees the flip and
+//! writes nothing. After the close returns, no gated byte moves under the
+//! revoked generation. Closing while holding a permit would wait for
+//! itself; a debug assertion catches it.
+//!
+//! Paths outside the chokepoint: the `impersonate` worker writes on its own
+//! thread through its own TLS stack; it is bound by [`Ticket::on_close`]
+//! (the close cancels it before returning; a write already in its system
+//! call there may complete). Name resolution for a target host is not
+//! gated. A busy listener's refusal (`503`) goes to the browser before the
+//! connection's task, and carries nothing from a target.
+//!
+//! Owner: bn-3a3c.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
+
+use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+/// Why a gated connection or write was stopped.
+pub const SANDBOX_UNVERIFIED: &str = "browser-sandbox-unverified";
+
+/// A cancellation a close runs ([`Ticket::on_close`]).
+#[derive(Clone)]
+struct Cancel(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cancel")
+    }
+}
+
+/// The next gate's identity ([`Lane`]).
+static NEXT_GATE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+struct Inner {
+    /// This gate's identity, unique in the process.
+    id: u64,
+    /// `generation << 1 | open`.
+    state: AtomicU64,
+    /// The gated tasks to wake on a close, by task id.
+    wakers: Mutex<BTreeMap<u64, Waker>>,
+    /// Work a close cancels before it returns ([`Ticket::on_close`]), by
+    /// registration id.
+    cancels: Mutex<BTreeMap<u64, Cancel>>,
+    /// The listeners the gate switches ([`Activation`]). Its lock also
+    /// serializes [`SandboxGate::open`] and [`SandboxGate::close`], so a
+    /// listener's state always follows the gate's last transition.
+    listeners: Mutex<Vec<Listener>>,
+    /// What every gated byte asks first ([`Census`]); none: the ticket
+    /// alone decides.
+    census: Mutex<CensusSlot>,
+    next_task: AtomicU64,
+    /// Gated side effects in progress, each under a permit
+    /// ([`Ticket::permitted`]); a close waits for none to be left.
+    in_flight: AtomicU64,
+    /// Tests: where the next permitted effect pauses.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pause: Mutex<Option<(WritePhase, WritePause)>>,
+}
+
+/// The gate's [`Census`], if one is set.
+#[derive(Default, Clone)]
+struct CensusSlot(Option<Arc<dyn Census>>);
+
+impl std::fmt::Debug for CensusSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Census"
+        } else {
+            "NoCensus"
+        })
+    }
+}
+
+/// The browser's renderers, asked before every gated byte moves.
+///
+/// bn-3a3c, th-ipnd1r: a gate with a census asks it before a gated task
+/// writes a byte upstream (the request) and before it writes one back to
+/// the browser (the response). A census that does not hold closes the gate
+/// there, synchronously ([`SandboxGate::renderers_hold`]).
+pub trait Census: Send + Sync {
+    /// Whether every renderer under the browser is verified now. `full`
+    /// reads every process again; otherwise the census may answer from what
+    /// it verified, as long as it sees every process started since.
+    fn holds(&self, full: bool) -> bool;
+}
+
+/// A listener the gate switches, held weakly (it lives with its serve loop).
+#[derive(Clone)]
+struct Listener(std::sync::Weak<dyn Activation>);
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Listener")
+    }
+}
+
+/// A listener whose kernel socket follows the gate.
+///
+/// bn-3a3c, th-1l6xsm: it listens only while the gate is open, so no handshake completes, and
+/// no connection waits in a backlog, while the gate is closed
+/// (`browser::gate_listener`).
+pub trait Activation: Send + Sync {
+    /// The gate opened in a new generation: start listening.
+    fn activate(&self);
+    /// The gate closed: stop listening (resetting every queued connection)
+    /// and keep the port reserved.
+    fn deactivate(&self);
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            id: NEXT_GATE.fetch_add(1, Ordering::Relaxed),
+            state: AtomicU64::new(0),
+            wakers: Mutex::default(),
+            cancels: Mutex::default(),
+            listeners: Mutex::default(),
+            census: Mutex::default(),
+            next_task: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            pause: Mutex::new(None),
+        }
+    }
+}
+
+/// Which upstream connections a caller may reuse.
+///
+/// bn-3a3c, review cr-11s8az: part of every pool key (`upstream::pool::PoolKey`). A
+/// connection opened for a gated connection is pooled under its gate and
+/// generation, and only connections holding that same ticket reuse it: an
+/// ungated caller never gets a gated connection or the other way round, two
+/// browser gates never share, and a reopen never reuses a connection of an
+/// earlier generation. So every stream on a pooled HTTP/2 connection holds
+/// the ticket its owner task runs under.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Lane {
+    /// Opened outside any gated task.
+    #[default]
+    Ungated,
+    /// Opened under a ticket: its gate and generation.
+    Gated {
+        /// The gate's identity.
+        gate: u64,
+        /// The gate's state (generation and open bit) the ticket holds.
+        state: u64,
+    },
+}
+
+/// The lane of the task this thread is polling.
+#[must_use]
+pub fn current_lane() -> Lane {
+    CURRENT.with(|c| {
+        c.borrow().as_ref().map_or(Lane::Ungated, |t| Lane::Gated {
+            gate: t.gate.0.id,
+            state: t.state,
+        })
+    })
+}
+
+/// The gate (module docs). Cheap to clone; every clone is the same gate.
+#[derive(Debug, Clone, Default)]
+pub struct SandboxGate(Arc<Inner>);
+
+impl SandboxGate {
+    /// A closed gate.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether target traffic may pass now.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.0.state.load(Ordering::SeqCst) & 1 == 1
+    }
+
+    /// Opens the gate in a new generation. The product opens it only in
+    /// `LiveBrowser::pass_sandbox_gate`, after the check passed.
+    /// Its listeners start listening only after the new generation is the
+    /// gate's: every connection they accept is of that generation.
+    pub fn open(&self) {
+        let listeners = self.lock_listeners();
+        let mut state = self.0.state.load(Ordering::SeqCst);
+        loop {
+            let next = (((state >> 1) + 1) << 1) | 1;
+            match self.0.state.compare_exchange_weak(
+                state,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(now) => state = now,
+            }
+        }
+        for listener in listeners.iter().filter_map(|l| l.0.upgrade()) {
+            listener.activate();
+        }
+    }
+
+    /// Lets the gate switch `listener`: it is activated now if the gate is
+    /// open, and on every later open; deactivated on every close.
+    pub fn attach(&self, listener: std::sync::Weak<dyn Activation>) {
+        let mut listeners = self.lock_listeners();
+        listeners.retain(|l| l.0.strong_count() > 0);
+        if self.is_open()
+            && let Some(live) = listener.upgrade()
+        {
+            live.activate();
+        }
+        listeners.push(Listener(listener));
+    }
+
+    /// Waits until no permitted effect is in progress: each is one
+    /// nonblocking poll, so this waits at most one system call.
+    fn wait_for_permits(&self) {
+        let mut spins = 0_u32;
+        while self.0.in_flight.load(Ordering::SeqCst) != 0 {
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Tests: the next permitted effect under this gate pauses at `phase`
+    /// until the returned pause is released.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn pause_next_write(&self, phase: WritePhase) -> WritePause {
+        let pause = WritePause::default();
+        *self.0.pause.lock().unwrap_or_else(PoisonError::into_inner) = Some((phase, pause.clone()));
+        pause
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn pause_at(&self, phase: WritePhase) {
+        let mut slot = self.0.pause.lock().unwrap_or_else(PoisonError::into_inner);
+        let pause = match slot.take() {
+            Some((at, pause)) if at == phase => pause,
+            other => {
+                *slot = other;
+                return;
+            }
+        };
+        drop(slot);
+        pause.reached.store(true, Ordering::SeqCst);
+        while !pause.released.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    #[allow(clippy::unused_self, reason = "the test seam's signature")]
+    const fn pause_at(&self, _phase: WritePhase) {}
+
+    fn lock_listeners(&self) -> std::sync::MutexGuard<'_, Vec<Listener>> {
+        self.0
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes the gate: every ticket of the generation is invalid from now
+    /// on, every cancellation registered under it ([`Ticket::on_close`]) has
+    /// run when this returns, its listeners have stopped listening (the
+    /// kernel resets every connection still in their backlogs), and every
+    /// gated task is woken to drop its connection.
+    pub fn close(&self) {
+        // A close under a permit would wait for itself (th-2lzhfc).
+        debug_assert_eq!(
+            PERMITS.with(Cell::get),
+            0,
+            "SandboxGate::close called while this thread holds a write permit"
+        );
+        let listeners = self.lock_listeners();
+        self.0.state.fetch_and(!1, Ordering::SeqCst);
+        // Every effect that took its permit before the flip has finished
+        // once this returns; one after it sees the flip and does nothing.
+        self.wait_for_permits();
+        for listener in listeners.iter().filter_map(|l| l.0.upgrade()) {
+            listener.deactivate();
+        }
+        drop(listeners);
+        // A registration checks its ticket under this lock: one made before
+        // the flip above is here; one after it was refused.
+        let cancels = std::mem::take(
+            &mut *self
+                .0
+                .cancels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for cancel in cancels.into_values() {
+            (cancel.0)();
+        }
+        let wakers =
+            std::mem::take(&mut *self.0.wakers.lock().unwrap_or_else(PoisonError::into_inner));
+        for waker in wakers.into_values() {
+            waker.wake();
+        }
+    }
+
+    /// Sets (or, with `None`, removes) the [`Census`] every gated byte
+    /// asks first. The product sets it before the gate first opens
+    /// (`LiveBrowser::pass_sandbox_gate`).
+    pub fn set_census(&self, census: Option<Arc<dyn Census>>) {
+        *self.0.census.lock().unwrap_or_else(PoisonError::into_inner) = CensusSlot(census);
+    }
+
+    /// Whether the gate's [`Census`] holds (true without one). One that
+    /// does not hold closes the gate before this returns: close first, the
+    /// settling comes later (`browser::census`).
+    #[must_use]
+    pub fn renderers_hold(&self, full: bool) -> bool {
+        let census = self
+            .0
+            .census
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(census) = census.0 else {
+            return true;
+        };
+        if census.holds(full) {
+            return true;
+        }
+        self.close();
+        false
+    }
+
+    /// A ticket for a connection accepted now; `None` while the gate is
+    /// closed.
+    #[must_use]
+    pub fn ticket(&self) -> Option<Ticket> {
+        let state = self.0.state.load(Ordering::SeqCst);
+        (state & 1 == 1).then(|| Ticket {
+            gate: self.clone(),
+            state,
+        })
+    }
+}
+
+/// A connection's right to reach a target: the gate's generation when the
+/// connection was accepted.
+#[derive(Debug, Clone)]
+pub struct Ticket {
+    gate: SandboxGate,
+    state: u64,
+}
+
+impl Ticket {
+    /// Whether the gate is still open in this ticket's generation.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.gate.0.state.load(Ordering::SeqCst) == self.state
+    }
+
+    /// Whether a gated byte may move now: the ticket is valid and the
+    /// gate's [`Census`] holds (which closes the gate when it does not).
+    #[must_use]
+    pub fn allowed(&self) -> bool {
+        self.valid() && self.gate.renderers_hold(false) && self.valid()
+    }
+
+    /// Runs `effect` (one nonblocking write, flush or connect step) only
+    /// under this ticket, synchronised with [`SandboxGate::close`]
+    /// (th-2lzhfc): the census first (it may close the gate, so never under
+    /// a permit), then a permit, then the ticket again under it. A close
+    /// that flips the gate waits for every permit taken before the flip,
+    /// and an effect whose permit comes after the flip sees it and does not
+    /// run. `None` when it did not run.
+    pub fn permitted<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
+        if !self.allowed() {
+            return None;
+        }
+        self.gate.pause_at(WritePhase::BeforePermit);
+        let permit = Permit::take(&self.gate.0);
+        if !self.valid() {
+            return None;
+        }
+        self.gate.pause_at(WritePhase::InPermit);
+        let out = effect();
+        drop(permit);
+        Some(out)
+    }
+
+    /// Registers `cancel` to run, synchronously, in the [`SandboxGate::close`]
+    /// that ends this ticket's generation; `None` (and `cancel` never runs)
+    /// when the ticket is no longer valid. The registration ends when the
+    /// returned guard drops. Work that starts on another thread (the
+    /// `impersonate` worker) binds its cancellation here, so the close takes
+    /// part in that work's own cancel-or-start decision.
+    #[must_use]
+    pub fn on_close(&self, cancel: Arc<dyn Fn() + Send + Sync>) -> Option<OnClose> {
+        let mut cancels = self
+            .gate
+            .0
+            .cancels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.valid() {
+            return None;
+        }
+        let id = self.gate.0.next_task.fetch_add(1, Ordering::Relaxed);
+        cancels.insert(id, Cancel(cancel));
+        drop(cancels);
+        Some(OnClose {
+            gate: self.gate.clone(),
+            id,
+        })
+    }
+
+    /// Ready once the ticket is no longer valid; else registers `cx`, as
+    /// gated task `id`, to be woken by the close.
+    fn poll_revoked(&self, id: u64, cx: &Context<'_>) -> Poll<()> {
+        if !self.valid() {
+            return Poll::Ready(());
+        }
+        self.gate
+            .0
+            .wakers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, cx.waker().clone());
+        // A close between the check and the registration took the waker
+        // list before this one was in it.
+        if self.valid() {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    }
+
+    fn forget(&self, id: u64) {
+        self.gate
+            .0
+            .wakers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+    }
+}
+
+/// A registration made by [`Ticket::on_close`]; dropping it ends it.
+#[derive(Debug)]
+pub struct OnClose {
+    gate: SandboxGate,
+    id: u64,
+}
+
+impl Drop for OnClose {
+    fn drop(&mut self) {
+        self.gate
+            .0
+            .cancels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+/// Where a test pauses a permitted effect ([`SandboxGate::pause_next_write`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WritePhase {
+    /// After the census check, before the permit is taken.
+    BeforePermit,
+    /// Under the permit, after the ticket was checked again, before the
+    /// effect.
+    InPermit,
+}
+
+/// A test's handle on a paused effect.
+#[derive(Debug, Clone, Default)]
+pub struct WritePause {
+    reached: Arc<std::sync::atomic::AtomicBool>,
+    released: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl WritePause {
+    /// Whether the effect has reached the pause.
+    #[must_use]
+    pub fn reached(&self) -> bool {
+        self.reached.load(Ordering::SeqCst)
+    }
+
+    /// Lets the effect go on.
+    pub fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+}
+
+/// One permitted effect in progress ([`Ticket::permitted`]).
+struct Permit<'a>(&'a Inner);
+
+impl<'a> Permit<'a> {
+    fn take(inner: &'a Inner) -> Self {
+        PERMITS.with(|p| p.set(p.get() + 1));
+        inner.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self(inner)
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        PERMITS.with(|p| p.set(p.get() - 1));
+    }
+}
+
+/// Runs `effect` under the polling task's ticket ([`Ticket::permitted`]);
+/// directly outside a gated task. Refused (`BrokenPipe`,
+/// [`SANDBOX_UNVERIFIED`]) when the ticket does not allow it.
+pub fn gated_effect<T>(effect: impl FnOnce() -> Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+    match current_ticket() {
+        None => effect(),
+        Some(ticket) => ticket
+            .permitted(effect)
+            .unwrap_or_else(|| Poll::Ready(Err(refused()))),
+    }
+}
+
+/// A future (a connect) whose every poll is a permitted effect
+/// ([`gated_effect`]).
+#[derive(Debug)]
+pub struct Permitted<F>(pub F);
+
+impl<T, F: Future<Output = io::Result<T>> + Unpin> Future for Permitted<F> {
+    type Output = io::Result<T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let inner = &mut self.get_mut().0;
+        gated_effect(|| Pin::new(inner).poll(cx))
+    }
+}
+
+thread_local! {
+    /// How many permits this thread holds ([`Ticket::permitted`]).
+    static PERMITS: Cell<u32> = const { Cell::new(0) };
+    /// The ticket of the gated task this thread is polling, if any.
+    static CURRENT: RefCell<Option<Ticket>> = const { RefCell::new(None) };
+}
+
+/// Whether a gated write (upstream, or back to the browser) may happen now:
+/// true outside a gated task, and inside one while its ticket is
+/// [`Ticket::allowed`].
+#[must_use]
+pub fn write_allowed() -> bool {
+    let ticket = CURRENT.with(|c| c.borrow().clone());
+    ticket.as_ref().is_none_or(Ticket::allowed)
+}
+
+/// The ticket of the gated task this thread is polling, if any: a task it
+/// starts (an HTTP/2 connection's driver) is gated by it too
+/// ([`gated`]).
+#[must_use]
+pub fn current_ticket() -> Option<Ticket> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
+/// Polls `f` with `ticket` as the thread's current ticket.
+fn with_current<T>(ticket: &Ticket, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Ticket>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            CURRENT.with(|c| *c.borrow_mut() = previous);
+        }
+    }
+    let previous = CURRENT.with(|c| c.replace(Some(ticket.clone())));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// A task that runs only while its ticket is valid (module docs).
+pub struct Gated<F> {
+    ticket: Option<Ticket>,
+    /// This task's own key in the gate's waker list (tasks may share a
+    /// ticket).
+    id: u64,
+    inner: Option<Pin<Box<F>>>,
+}
+
+impl<F> std::fmt::Debug for Gated<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gated")
+            .field("ticket", &self.ticket)
+            .field("id", &self.id)
+            .field("running", &self.inner.is_some())
+            .finish()
+    }
+}
+
+/// `inner` gated by `ticket`; with no ticket it runs ungated (a listener
+/// without a gate).
+pub fn gated<F: Future>(ticket: Option<Ticket>, inner: F) -> Gated<F> {
+    let id = ticket
+        .as_ref()
+        .map_or(0, |t| t.gate.0.next_task.fetch_add(1, Ordering::Relaxed));
+    Gated {
+        ticket,
+        id,
+        inner: Some(Box::pin(inner)),
+    }
+}
+
+impl<F: Future> Future for Gated<F> {
+    /// `None` when the ticket ended it.
+    type Output = Option<F::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let Some(ticket) = this.ticket.as_ref() else {
+            return inner.as_mut().poll(cx).map(Some);
+        };
+        if ticket.poll_revoked(this.id, cx).is_ready() {
+            // Drops the connection: its client and upstream streams.
+            this.inner = None;
+            ticket.forget(this.id);
+            return Poll::Ready(None);
+        }
+        let polled = with_current(ticket, || inner.as_mut().poll(cx));
+        if polled.is_ready() {
+            this.inner = None;
+            ticket.forget(this.id);
+        }
+        polled.map(Some)
+    }
+}
+
+impl<F> Drop for Gated<F> {
+    fn drop(&mut self) {
+        if let Some(ticket) = &self.ticket {
+            ticket.forget(self.id);
+        }
+    }
+}
+
+/// A stream whose writes fail while the polling task's ticket is not
+/// [`Ticket::allowed`] (module docs): the engine dialer's upstream streams
+/// and a gated connection's client stream.
+#[derive(Debug)]
+pub struct GateChecked<S>(pub S);
+
+fn refused() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, SANDBOX_UNVERIFIED)
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for GateChecked<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for GateChecked<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let inner = &mut self.get_mut().0;
+        gated_effect(|| Pin::new(inner).poll_write(cx, buf))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let inner = &mut self.get_mut().0;
+        gated_effect(|| Pin::new(inner).poll_write_vectored(cx, bufs))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let inner = &mut self.get_mut().0;
+        gated_effect(|| Pin::new(inner).poll_flush(cx))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Count(Arc<AtomicU64>);
+
+    impl std::task::Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn block<F: Future>(f: Pin<&mut F>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        f.poll(cx)
+    }
+
+    #[test]
+    fn a_ticket_lives_only_in_its_generation() {
+        let gate = SandboxGate::new();
+        assert!(gate.ticket().is_none(), "closed: no ticket");
+        gate.open();
+        let first = gate.ticket().expect("open");
+        assert!(first.valid());
+        gate.close();
+        assert!(!first.valid());
+        gate.open();
+        assert!(!first.valid(), "a reopen never revives an old ticket");
+        assert!(gate.ticket().expect("open again").valid());
+    }
+
+    #[test]
+    fn a_close_runs_its_generation_s_cancellations_before_it_returns() {
+        let gate = SandboxGate::new();
+        gate.open();
+        let ticket = gate.ticket().expect("open");
+        let ran = Arc::new(AtomicU64::new(0));
+        let counter = |ran: &Arc<AtomicU64>| -> Arc<dyn Fn() + Send + Sync> {
+            let ran = Arc::clone(ran);
+            Arc::new(move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let kept = ticket.on_close(counter(&ran)).expect("valid");
+        let ended = ticket.on_close(counter(&ran)).expect("valid");
+        drop(ended);
+        gate.close();
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "the live registration ran");
+        assert!(ticket.on_close(counter(&ran)).is_none(), "revoked: refused");
+        gate.open();
+        assert!(
+            ticket.on_close(counter(&ran)).is_none(),
+            "a reopen revives nothing"
+        );
+        gate.close();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        drop(kept);
+    }
+
+    #[test]
+    fn a_close_wakes_every_task_sharing_a_ticket() {
+        let gate = SandboxGate::new();
+        gate.open();
+        let ticket = gate.ticket();
+        let mut first = std::pin::pin!(gated(ticket.clone(), std::future::pending::<()>()));
+        let mut second = std::pin::pin!(gated(ticket, std::future::pending::<()>()));
+        let woken = Arc::new(AtomicU64::new(0));
+        let waker = Waker::from(Arc::new(Count(Arc::clone(&woken))));
+        let mut cx = Context::from_waker(&waker);
+        assert!(block(first.as_mut(), &mut cx).is_pending());
+        assert!(block(second.as_mut(), &mut cx).is_pending());
+        gate.close();
+        assert_eq!(woken.load(Ordering::SeqCst), 2);
+        assert_eq!(block(first.as_mut(), &mut cx), Poll::Ready(None));
+        assert_eq!(block(second.as_mut(), &mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn a_close_wakes_and_ends_a_gated_task_and_refuses_its_writes() {
+        let gate = SandboxGate::new();
+        gate.open();
+        let ticket = gate.ticket();
+        let polls = Arc::new(AtomicU64::new(0));
+        let allowed = Arc::new(Mutex::new(Vec::new()));
+        let (p, a) = (Arc::clone(&polls), Arc::clone(&allowed));
+        let mut task = std::pin::pin!(gated(
+            ticket,
+            std::future::poll_fn(move |_| {
+                p.fetch_add(1, Ordering::SeqCst);
+                a.lock().expect("lock").push(write_allowed());
+                Poll::<()>::Pending
+            })
+        ));
+        let woken = Arc::new(AtomicU64::new(0));
+        let waker = Waker::from(Arc::new(Count(Arc::clone(&woken))));
+        let mut cx = Context::from_waker(&waker);
+        assert!(block(task.as_mut(), &mut cx).is_pending());
+        assert_eq!(*allowed.lock().expect("lock"), [true]);
+        assert!(write_allowed(), "outside the task nothing is gated");
+        gate.close();
+        assert_eq!(woken.load(Ordering::SeqCst), 1, "the close woke it");
+        assert_eq!(block(task.as_mut(), &mut cx), Poll::Ready(None));
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "not polled after the close"
+        );
+        // A write under a revoked ticket never reaches the stream.
+        let revoked = {
+            gate.open();
+            let t = gate.ticket().expect("open");
+            gate.close();
+            t
+        };
+        let wrote = with_current(&revoked, write_allowed);
+        assert!(!wrote);
+    }
+
+    // ---- th-2lzhfc: the permit a gated write takes, against a close -------
+
+    /// What a gated stream's peer received.
+    #[derive(Clone, Default)]
+    struct Peer(Arc<Mutex<Vec<u8>>>);
+
+    impl Peer {
+        fn received(&self) -> Vec<u8> {
+            self.0.lock().expect("peer").clone()
+        }
+    }
+
+    impl AsyncWrite for Peer {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.lock().expect("peer").extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let mut n = 0;
+            for buf in bufs {
+                self.0.lock().expect("peer").extend_from_slice(buf);
+                n += buf.len();
+            }
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// One `poll_write` of `bytes` through a [`GateChecked`] stream, as a
+    /// gated task under `ticket` makes it.
+    fn gated_write(
+        ticket: &Ticket,
+        stream: &mut GateChecked<Peer>,
+        bytes: &[u8],
+    ) -> io::Result<usize> {
+        let mut cx = Context::from_waker(Waker::noop());
+        match with_current(ticket, || Pin::new(stream).poll_write(&mut cx, bytes)) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+
+    fn wait_reached(pause: &WritePause) {
+        for _ in 0..5000 {
+            if pause.reached() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the writer never reached its pause");
+    }
+
+    /// A writer started on its own thread under an open gate's ticket.
+    fn writer(
+        phase: WritePhase,
+        write: impl FnOnce(&Ticket, &mut GateChecked<Peer>) -> io::Result<usize> + Send + 'static,
+    ) -> (
+        SandboxGate,
+        Peer,
+        WritePause,
+        std::thread::JoinHandle<io::Result<usize>>,
+    ) {
+        let gate = SandboxGate::new();
+        gate.open();
+        let ticket = gate.ticket().expect("open");
+        let peer = Peer::default();
+        let mut stream = GateChecked(peer.clone());
+        let pause = gate.pause_next_write(phase);
+        let thread = std::thread::spawn(move || write(&ticket, &mut stream));
+        wait_reached(&pause);
+        (gate, peer, pause, thread)
+    }
+
+    fn assert_refused(result: &io::Result<usize>) {
+        assert!(
+            matches!(result, Err(e) if e.kind() == io::ErrorKind::BrokenPipe
+                && e.to_string() == SANDBOX_UNVERIFIED),
+            "{result:?}"
+        );
+    }
+
+    /// (a) A close while a writer holds its permit (paused between the
+    /// check and the write) does not return until that write is done; the
+    /// write already permitted is the only one.
+    #[test]
+    fn a_close_waits_for_a_write_already_inside_its_permit() {
+        let (gate, peer, pause, thread) = writer(WritePhase::InPermit, gate_write_twice);
+        let closer = {
+            let gate = gate.clone();
+            std::thread::spawn(move || gate.close())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!closer.is_finished(), "the close returned under a permit");
+        assert_eq!(gate.0.in_flight.load(Ordering::SeqCst), 1);
+        pause.release();
+        let first = thread.join().expect("writer");
+        closer.join().expect("closer");
+        assert_eq!(first.expect("the permitted write"), 3);
+        assert_eq!(peer.received(), b"one", "only the permitted write");
+    }
+
+    /// The permitted write, then (after the close) a second one, which is
+    /// refused.
+    fn gate_write_twice(ticket: &Ticket, stream: &mut GateChecked<Peer>) -> io::Result<usize> {
+        let first = gated_write(ticket, stream, b"one");
+        while ticket.valid() {
+            std::thread::yield_now();
+        }
+        assert_refused(&gated_write(ticket, stream, b"two"));
+        first
+    }
+
+    /// (b) A writer paused after the census check but before its permit:
+    /// the close returns, and the writer then fails the check under the
+    /// permit; not one byte reaches the peer.
+    #[test]
+    fn a_writer_past_the_census_check_fails_under_the_permit_after_a_close() {
+        let (gate, peer, pause, thread) = writer(WritePhase::BeforePermit, |ticket, stream| {
+            gated_write(ticket, stream, b"GET / HTTP/1.1\r\n\r\n")
+        });
+        gate.close();
+        pause.release();
+        assert_refused(&thread.join().expect("writer"));
+        assert_eq!(peer.received(), b"");
+    }
+
+    /// (c) The same for a vectored write carrying an HTTP/2 frame (header
+    /// and payload, as the driver writes them) ...
+    #[test]
+    fn a_vectored_h2_frame_past_the_census_check_fails_under_the_permit_after_a_close() {
+        use asupersync::http::h2::Frame;
+        use asupersync::http::h2::frame::SettingsFrame;
+        let frame = crate::h2::raw::encode(&Frame::Settings(SettingsFrame::new(Vec::new())))
+            .expect("SETTINGS");
+        let bytes = frame.bytes().to_vec();
+        let (gate, peer, pause, thread) =
+            writer(WritePhase::BeforePermit, move |ticket, stream| {
+                let (head, payload) = bytes.split_at(9);
+                let bufs = [io::IoSlice::new(head), io::IoSlice::new(payload)];
+                let mut cx = Context::from_waker(Waker::noop());
+                match with_current(ticket, || {
+                    Pin::new(stream).poll_write_vectored(&mut cx, &bufs)
+                }) {
+                    Poll::Ready(result) => result,
+                    Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+                }
+            });
+        gate.close();
+        pause.release();
+        assert_refused(&thread.join().expect("writer"));
+        assert_eq!(peer.received(), b"");
+    }
+
+    /// ... and for a TLS record (a client's first flight, through the
+    /// same stream below TLS).
+    #[test]
+    fn a_tls_record_past_the_census_check_fails_under_the_permit_after_a_close() {
+        struct Sync<'a>(&'a Ticket, &'a mut GateChecked<Peer>);
+        impl io::Write for Sync<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                gated_write(self.0, self.1, buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let mut tls = rustls::ClientConnection::new(
+            Arc::new(config),
+            "target.test".try_into().expect("name"),
+        )
+        .expect("client");
+        assert!(tls.wants_write(), "a client hello to send");
+        let (gate, peer, pause, thread) =
+            writer(WritePhase::BeforePermit, move |ticket, stream| {
+                tls.write_tls(&mut Sync(ticket, stream))
+            });
+        gate.close();
+        pause.release();
+        assert_refused(&thread.join().expect("writer"));
+        assert_eq!(peer.received(), b"");
+    }
+
+    /// (d) A close under a permit would wait for itself: the debug
+    /// assertion names it.
+    #[test]
+    #[should_panic(expected = "while this thread holds a write permit")]
+    fn a_close_under_a_permit_is_caught() {
+        let gate = SandboxGate::new();
+        gate.open();
+        let ticket = gate.ticket().expect("open");
+        let _ = ticket.permitted(|| gate.close());
+    }
+}

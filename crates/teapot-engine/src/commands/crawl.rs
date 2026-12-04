@@ -942,6 +942,17 @@ async fn run_browser(
         }
     };
     let proxy = listener.addr();
+    // bn-3a3c: the listener lets nothing through until the browser's
+    // sandbox is verified; a browser's job listener always has the gate.
+    let Some(gate) = listener.sandbox_gate().cloned() else {
+        return (
+            live.snapshot(),
+            Some(CrawlFailure {
+                reason: "browser-listener".to_owned(),
+                message: "the job's proxy listener has no sandbox gate".to_owned(),
+            }),
+        );
+    };
     let seeds: Vec<Url> = plan.seeds.iter().map(|(u, _)| u.clone()).collect();
     let shown = prep.shown();
     let budget = job.budget();
@@ -985,6 +996,7 @@ async fn run_browser(
         logged_out: Box::new(move || sessions.listener_logged_out(proxy)),
         // bn-3pp4: the listener's use of the session's headers.
         headers: Box::new(move || header_sessions.listener_headers(proxy)),
+        gate,
     };
     let ran = browser::run_in_job(cx, browser_env, job, browser_plan, launcher, live).await;
     // The listener lives as long as the job's region; it closes when the

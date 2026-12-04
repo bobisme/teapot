@@ -784,6 +784,73 @@ fn pool_reuses_only_for_the_same_admission_and_is_bounded() {
     assert_eq!(dials, 9);
 }
 
+/// bn-3a3c (review cr-11s8az): an idle HTTP/1 connection is reused only
+/// in the sandbox-gate lane it was opened in: never across gated and
+/// ungated callers, two gates, or a close and reopen.
+#[test]
+fn idle_connections_are_reused_only_within_their_sandbox_gate_lane() {
+    use teapot_engine::browser::gate::{SandboxGate, Ticket, gated};
+
+    let run = Lab::new("pool lanes").run(8, |cx| async move {
+        let resolver = ScriptedResolver::new().script("a.test", [Step::answer([ip("192.0.2.50")])]);
+        let dial = TestDial::with(&[("192.0.2.50:80", Peer::Accept)]);
+        let gate = Gate::allowing(&["192.0.2.50"]);
+        let connector = parts_connector(resolver, &dial, &gate);
+        // Connects as a connection holding `ticket` does, releases, and
+        // says whether the connection was reused.
+        let reused = async |ticket: Option<Ticket>| {
+            let c = gated(ticket, connector.connect(&cx, &http("a.test")))
+                .await
+                .expect("ticket valid")
+                .expect("connect");
+            let reused = c.record.reused;
+            connector.release(c);
+            reused
+        };
+        let browser = SandboxGate::new();
+        let other = SandboxGate::new();
+        let mut log = vec![
+            ("main", reused(None).await),
+            ("main again", reused(None).await),
+        ];
+        browser.open();
+        log.push(("browser", reused(browser.ticket()).await));
+        log.push(("browser again", reused(browser.ticket()).await));
+        other.open();
+        log.push(("other browser", reused(other.ticket()).await));
+        browser.close();
+        browser.open();
+        log.push(("browser reopened", reused(browser.ticket()).await));
+        log.push(("main last", reused(None).await));
+        let dials = dial.dialed().len();
+        drop(connector);
+        dial.finish(&cx).await;
+        (log, dials)
+    });
+    let (log, dials) = run.output;
+    assert_eq!(
+        log,
+        [
+            ("main", false),
+            ("main again", true),
+            ("browser", false),
+            ("browser again", true),
+            ("other browser", false),
+            ("browser reopened", false),
+            ("main last", true),
+        ]
+    );
+    assert_eq!(dials, 4);
+}
+
+fn parts_connector(
+    resolver: ScriptedResolver,
+    dial: &Arc<TestDial>,
+    gate: &Arc<Gate>,
+) -> LabConnector {
+    Parts::new(resolver, dial, gate).build(LabClock::default().shared())
+}
+
 #[test]
 fn idle_connections_expire_by_the_clock_and_closed_ones_are_not_reused() {
     let run = Lab::new("pool expiry").run(9, |cx| async move {

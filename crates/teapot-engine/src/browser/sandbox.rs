@@ -10,11 +10,25 @@
 //! When the sandbox cannot start, Chromium prints `No usable sandbox!` and
 //! exits: [`sandbox_refused`] recognises that.
 //!
+//! # The gate (bn-3a3c)
+//!
+//! A [`SandboxGate`] (`super::gate`) is shared by a browser's proxy
+//! listener and the code that drives the browser. It starts closed: the
+//! listener's port does not listen while it is closed
+//! (`super::gate_listener`), so no target request leaves. It opens only
+//! when
+//! `browser::launch::LiveBrowser::pass_sandbox_gate` has seen at least one
+//! renderer, and every renderer, under seccomp mode 2. A later renderer
+//! without its filter closes it again at once, which ends every live
+//! connection (`super::census`); when it does not show its filter within
+//! [`SETTLE`] the browser is ended.
+//!
 //! Owner: bn-1a5.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use teapot_api::commands::browser::{Renderer, SandboxReport};
@@ -34,6 +48,78 @@ pub const SETTLE: Duration = Duration::from_secs(3);
 /// How often `/proc` is re-read while settling.
 pub const RECHECK: Duration = Duration::from_millis(50);
 
+/// How long the gate waits for the first renderer and its filter.
+///
+/// The renderer is the blank page's. A renderer starts within a second or
+/// two even on a loaded machine; a browser that shows none in this time is
+/// not one teapot can verify, so it is ended.
+pub const GATE_WAIT: Duration = Duration::from_secs(10);
+
+pub use super::gate::SandboxGate;
+
+/// Reads the renderers under a browser's PID. `/proc` in the product
+/// ([`RendererReader::proc`]); a fake procfs or a closure in tests.
+#[derive(Clone)]
+pub struct RendererReader {
+    read: Arc<dyn Fn(u32) -> Vec<Renderer> + Send + Sync>,
+    /// The procfs it reads, when it reads one (`browser::census` then
+    /// reads it directly).
+    procfs: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for RendererReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RendererReader")
+            .field("procfs", &self.procfs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for RendererReader {
+    fn default() -> Self {
+        Self::proc()
+    }
+}
+
+impl RendererReader {
+    /// The renderers from `/proc`.
+    #[must_use]
+    pub fn proc() -> Self {
+        Self::procfs(PathBuf::from("/proc"))
+    }
+
+    /// The renderers from the procfs mounted (or faked) at `procfs`.
+    #[must_use]
+    pub fn procfs(procfs: PathBuf) -> Self {
+        let root = procfs.clone();
+        Self {
+            read: Arc::new(move |pid| renderers_in(&root, pid)),
+            procfs: Some(procfs),
+        }
+    }
+
+    /// The renderers `read` returns for the browser's PID (tests).
+    #[must_use]
+    pub fn new(read: impl Fn(u32) -> Vec<Renderer> + Send + Sync + 'static) -> Self {
+        Self {
+            read: Arc::new(read),
+            procfs: None,
+        }
+    }
+
+    /// The renderers under `root` now.
+    #[must_use]
+    pub fn read(&self, root: u32) -> Vec<Renderer> {
+        (self.read)(root)
+    }
+
+    /// The procfs it reads, if any.
+    #[must_use]
+    pub fn procfs_root(&self) -> Option<&Path> {
+        self.procfs.as_deref()
+    }
+}
+
 /// How a bounded check ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settled {
@@ -47,8 +133,8 @@ pub struct Settled {
     pub waited: Duration,
 }
 
-/// Reads the renderers under `root` until every one shows its filter, for at
-/// most `bound`.
+/// Reads the renderers under `root` (through `reader`) until every one
+/// shows its filter, for at most `bound`.
 ///
 /// A renderer at mode 0 is read again after `RECHECK`; one that has exited,
 /// or whose pid is now another program's, drops out of the next reading and
@@ -57,7 +143,7 @@ pub struct Settled {
 /// Time is the engine's `clock`; `sleep` pauses for the given time, so a test
 /// can run it in virtual time.
 pub fn settle(
-    procfs: &Path,
+    reader: &RendererReader,
     root: u32,
     need_one: bool,
     bound: Duration,
@@ -66,7 +152,7 @@ pub fn settle(
 ) -> Settled {
     let began = clock.monotonic();
     loop {
-        let report = report(renderers_in(procfs, root));
+        let report = report(reader.read(root));
         let waited = clock.monotonic().saturating_sub(began);
         let passed = if need_one {
             report.verified
@@ -173,6 +259,16 @@ pub fn seccomp_mode(status: &str) -> Option<u8> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+/// Whether a `/proc/<pid>/cmdline` is a renderer's.
+#[must_use]
+pub fn is_renderer(cmdline: &[u8]) -> bool {
+    // Zygote children rewrite their title: the arguments may be one
+    // string separated by spaces rather than NUL-separated.
+    cmdline
+        .split(|b| *b == 0 || *b == b' ')
+        .any(|arg| arg == b"--type=renderer")
+}
+
 /// The renderers under `root` and their seccomp modes.
 #[must_use]
 pub fn renderers(root: u32) -> Vec<Renderer> {
@@ -191,12 +287,7 @@ pub fn renderers_in(procfs: &Path, root: u32) -> Vec<Renderer> {
         .filter_map(|pid| {
             let dir = procfs.join(pid.to_string());
             let cmdline = fs::read(dir.join("cmdline")).ok()?;
-            // Zygote children rewrite their title: the arguments may be one
-            // string separated by spaces rather than NUL-separated.
-            let is_renderer = cmdline
-                .split(|b| *b == 0 || *b == b' ')
-                .any(|arg| arg == b"--type=renderer");
-            if !is_renderer {
+            if !is_renderer(&cmdline) {
                 return None;
             }
             let status = fs::read_to_string(dir.join("status")).ok()?;
@@ -337,7 +428,8 @@ mod tests {
     fn run(procfs: &Path, need_one: bool, mut on_sleep: impl FnMut(u32)) -> Settled {
         let clock = Virtual::default();
         let mut sleeps = 0;
-        settle(procfs, BROWSER, need_one, SETTLE, &clock, &mut |d| {
+        let reader = RendererReader::procfs(procfs.to_owned());
+        settle(&reader, BROWSER, need_one, SETTLE, &clock, &mut |d| {
             sleeps += 1;
             clock.advance(d);
             on_sleep(sleeps);
@@ -439,6 +531,28 @@ mod tests {
         // When none is needed (a headed browser still starting), nothing
         // seen passes at once.
         assert!(run(p, false, |_| {}).passed);
+    }
+
+    #[test]
+    fn a_gate_starts_closed_and_every_clone_is_the_same_gate() {
+        let gate = SandboxGate::new();
+        let listener = gate.clone();
+        assert!(!listener.is_open());
+        gate.open();
+        assert!(listener.is_open());
+        gate.close();
+        assert!(!listener.is_open());
+    }
+
+    #[test]
+    fn a_reader_closure_stands_in_for_proc() {
+        let reader = RendererReader::new(|root| {
+            vec![Renderer {
+                pid: root + 1,
+                seccomp: 2,
+            }]
+        });
+        assert_eq!(reader.read(7), vec![Renderer { pid: 8, seccomp: 2 }]);
     }
 
     #[test]

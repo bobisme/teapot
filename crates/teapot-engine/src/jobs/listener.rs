@@ -213,6 +213,7 @@ use teapot_store::record::{
 
 use super::{Admission, AdmitError, JobEnded, JobRef, JobState, RegionError, RequestTarget};
 use crate::browser::own_traffic::{self, BROWSER_OWN_TAG, BROWSER_OWN_TRAFFIC, Entry};
+use crate::browser::sandbox::SandboxGate;
 use crate::connect::{self, ConnectOutcome, ConnectRequest, ConnectTarget, Denied, Route};
 use crate::dispatch::{ConnContext, Dispatcher, Ended};
 use crate::gate::{Gate, Permit};
@@ -1400,6 +1401,15 @@ pub struct JobListener {
     traffic: Arc<JobTraffic>,
     task: TaskHandle<()>,
     stop: Arc<ShutdownController>,
+    gate: Option<SandboxGate>,
+}
+
+/// Who may open a job listener's connections besides the job: a browser's
+/// gate, and the solve's capture.
+struct Serve<'a> {
+    sessions: Option<&'a Sessions>,
+    solve: Option<Arc<crate::clearance::jobs::JobCapture>>,
+    gate: Option<SandboxGate>,
 }
 
 impl JobListener {
@@ -1438,7 +1448,8 @@ impl JobListener {
     /// [`JobListener::open`] binds a loopback socket and calls this; lab
     /// tests call it with a virtual listener. With `sessions`, a job that
     /// names a session has the listener bound to it while the loop runs
-    /// ([`SessionBound`]).
+    /// ([`SessionBound`]). With `gate` (a browser's listener, bn-3a3c),
+    /// every connection is closed unread while the gate is closed.
     ///
     /// # Errors
     ///
@@ -1451,6 +1462,7 @@ impl JobListener {
         listener: L,
         config: ServeConfig,
         sessions: Option<&Sessions>,
+        gate: Option<SandboxGate>,
     ) -> Result<Self, JobListenerError>
     where
         L: TcpListenerApi + Sync + 'static,
@@ -1458,7 +1470,12 @@ impl JobListener {
         R: Resolve + 'static,
         D: Dial,
     {
-        Self::serve_on_with(job, origin, main, listener, config, sessions, None)
+        let serve = Serve {
+            sessions,
+            solve: None,
+            gate,
+        };
+        Self::serve_on_with(job, origin, main, listener, config, serve)
     }
 
     /// [`Self::serve_on`] for a contained solve. Lab tests use this to keep
@@ -1474,6 +1491,7 @@ impl JobListener {
         listener: L,
         config: ServeConfig,
         capture: Arc<crate::clearance::jobs::JobCapture>,
+        gate: Option<SandboxGate>,
     ) -> Result<Self, JobListenerError>
     where
         L: TcpListenerApi + Sync + 'static,
@@ -1481,15 +1499,12 @@ impl JobListener {
         R: Resolve + 'static,
         D: Dial,
     {
-        Self::serve_on_with(
-            job,
-            Origin::ClearanceSolve,
-            main,
-            listener,
-            config,
-            None,
-            Some(capture),
-        )
+        let serve = Serve {
+            sessions: None,
+            solve: Some(capture),
+            gate,
+        };
+        Self::serve_on_with(job, Origin::ClearanceSolve, main, listener, config, serve)
     }
 
     fn serve_on_with<L, R, D>(
@@ -1498,8 +1513,7 @@ impl JobListener {
         main: &ConnContext<R, D>,
         listener: L,
         config: ServeConfig,
-        sessions: Option<&Sessions>,
-        solve: Option<Arc<crate::clearance::jobs::JobCapture>>,
+        serve: Serve<'_>,
     ) -> Result<Self, JobListenerError>
     where
         L: TcpListenerApi + Sync + 'static,
@@ -1507,6 +1521,11 @@ impl JobListener {
         R: Resolve + 'static,
         D: Dial,
     {
+        let Serve {
+            sessions,
+            solve,
+            gate,
+        } = serve;
         let addr = listener.local_addr().map_err(JobListenerError::Address)?;
         let bound = if solve.is_none() {
             sessions.and_then(|s| SessionBound::bind(s, addr, job.session()?))
@@ -1528,6 +1547,7 @@ impl JobListener {
         let ctx = Arc::new(ConnContext {
             job: Some(Arc::clone(&traffic)),
             streaming,
+            sandbox_gate: gate.clone(),
             ..main.sibling(None)
         });
         let config = ServeConfig {
@@ -1566,7 +1586,15 @@ impl JobListener {
             traffic,
             task,
             stop,
+            gate,
         })
+    }
+
+    /// Its sandbox gate (bn-3a3c), when it serves a browser: give it to the
+    /// browser's driver, which opens it once the sandbox is verified.
+    #[must_use]
+    pub const fn sandbox_gate(&self) -> Option<&SandboxGate> {
+        self.gate.as_ref()
     }
 
     /// Its address: the browser's `--proxy-server`.

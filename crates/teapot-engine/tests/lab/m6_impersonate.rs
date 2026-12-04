@@ -3361,3 +3361,196 @@ fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
     });
     peer.join().expect("held job peer");
 }
+
+// ---- bn-3a3c (review cr-11s8az, th-1daphz): the sandbox gate takes part in
+// the worker's cancel-or-start decision --------------------------------------
+
+/// Where a browser dispatch is held when its sandbox gate closes.
+#[derive(Clone, Copy, Debug)]
+enum GateCut {
+    /// After the gate was consulted, before the worker is spawned.
+    BeforeSpawn,
+    /// The worker is spawned but has not run.
+    BeforeWorker,
+    /// At the backend's own start-decision seam.
+    StartDecision,
+}
+
+/// One gated replay through the impersonate backend, cut by a sandbox-gate
+/// close at `cut`. Every cut holds the polling task inside its poll until
+/// the worker has decided, so only the gate's own cancellation can stop
+/// the start. `warm` first completes an ungated request (the worker's
+/// transport client is then cached); `reopen` reopens the gate before the
+/// worker may go on, and then a dispatch of the new generation must work.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the pass, paused backend, gated sender and peer witnesses are one fixture"
+)]
+fn check_gate_cut(cut: GateCut, warm: bool, reopen: bool) {
+    use teapot_engine::browser::gate::{SandboxGate, gated};
+    use teapot_engine::upstream::impersonate::{DispatchPause, StreamPauses};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let dir = tempfile::tempdir().expect("pass directory");
+    let pass_path = dir.path().join("engagement.pass.toml");
+    std::fs::write(&pass_path, pass_text(address, false)).expect("pass");
+    std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600))
+        .expect("pass permissions");
+    let clock = LabClock::default().shared();
+    let gate = Arc::new(load::open(
+        Some(&PassLocation {
+            path: pass_path,
+            source: PassSource::Flag,
+        }),
+        GateSettings {
+            required: true,
+            relay: RelayPolicy::Block,
+        },
+        clock.clone(),
+    ));
+    let (backend, start_pause) = if matches!(cut, GateCut::StartDecision) {
+        let (backend, pause) =
+            ImpersonateBackend::spawn_start_decision_paused_for_test("chrome-149")
+                .expect("start-decision-paused backend");
+        (backend, Some(pause))
+    } else {
+        (
+            ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"),
+            None,
+        )
+    };
+    let pauses = StreamPauses {
+        before_spawn: matches!(cut, GateCut::BeforeSpawn).then(DispatchPause::default),
+        after_spawn: Some(DispatchPause::default()),
+        worker: matches!(cut, GateCut::BeforeWorker).then(DispatchPause::default),
+        worker_done: Some(DispatchPause::default()),
+    };
+    let backend = backend.with_stream_pauses_for_test(pauses.clone());
+    let (replay, _stop) = replay_client_with_stop_and_time(
+        clock,
+        &gate,
+        backend_choice(),
+        backend,
+        address,
+        DORMANT_TIME,
+    );
+    let replay = Arc::new(replay);
+    let request = replay_request(address, Scheme::Http);
+
+    if warm {
+        let (requests, peer) = serve_peer(listener.try_clone().expect("peer handle"));
+        let (replay, request) = (Arc::clone(&replay), request.clone());
+        let warmed = on_runtime(async move |cx| replay.send(&cx, &request).await);
+        assert!(warmed.is_ok(), "{warmed:?}");
+        requests
+            .recv()
+            .expect("the ungated request reached the peer");
+        peer.join().expect("peer");
+    }
+
+    let browser = SandboxGate::new();
+    browser.open();
+    let ticket = browser.ticket();
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let sender = {
+        let (replay, request) = (Arc::clone(&replay), request.clone());
+        thread::spawn(move || {
+            let sent = on_runtime(async move |cx| {
+                gated(ticket, replay.send(&cx, &request))
+                    .await
+                    .map(|sent| sent.is_ok())
+            });
+            done_tx.send(sent).expect("report");
+        })
+    };
+    let arrived = |pause: &Option<DispatchPause>| {
+        if let Some(pause) = pause {
+            pause.wait_until_arrived();
+        }
+    };
+    // Hold the cut, close the gate there, then let the dispatch go on.
+    match cut {
+        GateCut::BeforeSpawn => arrived(&pauses.before_spawn),
+        GateCut::BeforeWorker => {
+            arrived(&pauses.after_spawn);
+            arrived(&pauses.worker);
+        }
+        GateCut::StartDecision => {
+            arrived(&pauses.after_spawn);
+            start_pause.as_ref().expect("seam").wait_until_arrived();
+        }
+    }
+    browser.close();
+    if reopen {
+        browser.open();
+    }
+    for pause in [&pauses.before_spawn, &pauses.worker].into_iter().flatten() {
+        pause.release();
+    }
+    if let Some(pause) = &start_pause {
+        pause.release();
+    }
+    // The worker has decided while the polling task is still held.
+    arrived(&pauses.after_spawn);
+    arrived(&pauses.worker_done);
+    assert_no_peer(&listener);
+    for pause in [&pauses.after_spawn, &pauses.worker_done]
+        .into_iter()
+        .flatten()
+    {
+        pause.release();
+    }
+    let sent = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the gated dispatch ends");
+    assert_ne!(
+        sent,
+        Some(true),
+        "the closed generation's dispatch succeeded"
+    );
+    sender.join().expect("sender");
+    assert_no_peer(&listener);
+
+    if reopen {
+        // The new generation dispatches normally.
+        listener.set_nonblocking(false).expect("blocking peer");
+        let (requests, peer) = serve_peer(listener);
+        let ticket = browser.ticket();
+        let sent = on_runtime(async move |cx| {
+            gated(ticket, replay.send(&cx, &request))
+                .await
+                .map(|sent| sent.is_ok())
+        });
+        assert_eq!(sent, Some(true));
+        requests
+            .recv()
+            .expect("the new generation reached the peer");
+        peer.join().expect("peer");
+    }
+}
+
+#[test]
+fn a_gate_close_before_the_impersonate_worker_is_spawned_leaves_it_dormant() {
+    check_gate_cut(GateCut::BeforeSpawn, false, false);
+}
+
+#[test]
+fn a_gate_close_before_the_impersonate_worker_runs_leaves_it_dormant() {
+    check_gate_cut(GateCut::BeforeWorker, false, false);
+}
+
+#[test]
+fn a_gate_close_at_the_impersonate_start_decision_leaves_it_dormant() {
+    check_gate_cut(GateCut::StartDecision, false, false);
+}
+
+#[test]
+fn a_gate_close_leaves_a_cached_transport_dispatch_dormant() {
+    check_gate_cut(GateCut::BeforeWorker, true, false);
+}
+
+#[test]
+fn a_reopen_never_starts_an_old_generation_dispatch_and_new_ones_work() {
+    check_gate_cut(GateCut::BeforeWorker, false, true);
+}

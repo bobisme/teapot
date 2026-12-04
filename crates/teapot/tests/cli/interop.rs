@@ -161,6 +161,7 @@ impl World {
             .env("XDG_DATA_HOME", self.root().join("data"))
             .env("XDG_STATE_HOME", self.root().join("state"))
             .env("FAKE_BROWSER_LOG", self.root().join("log"))
+            .env(crate::fake_renderer::ENV, crate::fake_renderer::exe())
             .env_remove("XDG_CACHE_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("PLAYWRIGHT_BROWSERS_PATH")
@@ -586,6 +587,12 @@ fn install(world: &World, name: &str, text: &str) -> PathBuf {
         .expect("fake broker");
     }
     let path = world.root().join("bin").join(name);
+    // bn-3a3c: a fake browser starts its fake renderer first.
+    let text = if name == "chromium" {
+        crate::browser::with_renderer(text)
+    } else {
+        text.to_owned()
+    };
     fs::write(&path, text).expect("write");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
     path

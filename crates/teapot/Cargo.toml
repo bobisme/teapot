@@ -43,6 +43,8 @@ time.workspace = true
 # bn-6vy: a stub engine on a control socket for the `proxy stop` timeout test.
 asupersync.workspace = true
 insta.workspace = true
+# bn-3a3c: the fake renderer's seccomp filter (tests/cli/fake_renderer.rs).
+seccompiler.workspace = true
 proptest.workspace = true
 schemars.workspace = true
 # bn-6vy: an origin to proxy a real request to in the CLI process tests.

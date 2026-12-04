@@ -701,7 +701,11 @@ where
         self.last_readiness_ping = Some(opaque);
         let raw = raw::encode(&Frame::Ping(PingFrame::new(opaque))).map_err(local_protocol)?;
         self.recorder.record(Evidence::FrameAttempt(&raw))?;
-        if let Err(source) = self.stream.write_all(raw.bytes()).await {
+        let wrote = match gate_refused() {
+            Some(refused) => Err(refused),
+            None => self.stream.write_all(raw.bytes()).await,
+        };
+        if let Err(source) = wrote {
             let outcome = write_failure_outcome(&source, 0, raw.bytes().len());
             let _ = self.terminate(&outcome);
             return Err(DriverError::Write {
@@ -1156,6 +1160,15 @@ where
         self.ensure_stream_io()
     }
 
+    /// bn-3a3c: one write, refused when the polling task's sandbox-gate
+    /// ticket was revoked.
+    async fn write_gated(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match gate_refused() {
+            Some(refused) => Err(refused),
+            None => self.stream.write(bytes).await,
+        }
+    }
+
     /// Write every retained terminal frame through the supplied stream in
     /// one `write` call. A short write is terminal: retrying the suffix would
     /// manufacture a second release boundary and weaken the protocol claim.
@@ -1175,7 +1188,7 @@ where
         }
         let bytes = held.bytes();
         let attempted = bytes.len();
-        let written = match self.stream.write(&bytes).await {
+        let written = match self.write_gated(&bytes).await {
             Ok(written) => written,
             Err(source) => {
                 let mut reason = source.to_string();
@@ -2196,6 +2209,11 @@ where
         let deadline = self.write_deadline(deadline);
         while let Some(frame) = self.next_outbound_frame() {
             let raw = raw::encode(&frame).map_err(local_protocol)?;
+            // bn-3a3c: no frame (HEADERS, CONTINUATION, DATA or any other)
+            // leaves a task whose sandbox-gate ticket was revoked.
+            if let Some(source) = gate_refused() {
+                return self.fail_frame_write(&raw, 0, source, failure_outcome.clone());
+            }
             if let Err(error) = self.recorder.record(Evidence::FrameAttempt(&raw)) {
                 let outcome =
                     failure_outcome
@@ -2453,6 +2471,18 @@ const fn connection_code(outcome: &ConnectionEnd) -> Option<ErrorCode> {
         | ConnectionEnd::Deadline(_)
         | ConnectionEnd::Interrupted { .. } => None,
     }
+}
+
+/// bn-3a3c: the error a frame write takes when the polling task's
+/// sandbox-gate ticket was revoked (`crate::browser::gate`); `None` when the
+/// write may go.
+fn gate_refused() -> Option<io::Error> {
+    (!crate::browser::gate::write_allowed()).then(|| {
+        io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            crate::browser::gate::SANDBOX_UNVERIFIED,
+        )
+    })
 }
 
 #[cfg(test)]

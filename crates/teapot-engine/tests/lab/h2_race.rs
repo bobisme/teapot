@@ -1373,7 +1373,7 @@ struct CountingTcpDialer {
 }
 
 impl Dial for CountingTcpDialer {
-    type Stream = asupersync::net::TcpStream;
+    type Stream = <teapot_engine::upstream::dial::TcpDialer as Dial>::Stream;
 
     async fn dial(
         &self,

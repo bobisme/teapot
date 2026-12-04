@@ -12,9 +12,11 @@
 //! # One browser, in this order
 //!
 //! 1. Launch ([`Launcher`]): a fresh 0700 profile under the cache directory.
-//! 2. A blank tab (`cdp::open_page`), then the sandbox check with
-//!    `need_one`: at least one renderer must show, and every renderer must
-//!    run seccomp mode 2, before teapot asks for any page (bn-1nz3).
+//! 2. A blank tab (`cdp::open_page`), then the one sandbox gate
+//!    (`LiveBrowser::pass_sandbox_gate`, bn-3a3c): at least one renderer
+//!    must show, and every renderer must run seccomp mode 2, before teapot
+//!    asks for any page (bn-1nz3). Until then the job listener's gate
+//!    ([`BrowserEnv::gate`]) is closed and it lets no connection through.
 //!    Otherwise the browser is ended and the crawl fails
 //!    `browser-sandbox-off` with the report. There is no other way to run.
 //! 3. Hostile-page settings: downloads denied
@@ -34,7 +36,9 @@
 //!    frontier (`Frontier::push_rendered`), which applies scope, depth, the
 //!    avoid list and `--max-pages`. After each page the sandbox is read
 //!    again (`need_one`): a renderer the page started without its filter
-//!    ends the crawl the same way.
+//!    closes the gate and ends the crawl the same way. The gate is also
+//!    closed whenever a browser ends, so a relaunched browser passes it
+//!    anew.
 //!
 //! A browser lost mid-page (crashed, closed its pipe, stopped answering
 //! the driver) is ended and a new one launched the same way for the next
@@ -118,7 +122,7 @@ use crate::browser::cdp::{self, Cdp, CdpError};
 use crate::browser::discover::FoundBy;
 use crate::browser::launch::{Killer, LaunchError, LaunchSpec, LiveBrowser, Purpose};
 use crate::browser::profile::Profile;
-use crate::browser::sandbox::{SANDBOX_FIX, sandbox_off_fix};
+use crate::browser::sandbox::{SANDBOX_FIX, SandboxGate, sandbox_off_fix};
 use crate::clock::SharedClock;
 use crate::crawl::http::{CrawlFailure, Live, summary_fields};
 use crate::jobs::JobRef;
@@ -278,6 +282,10 @@ pub struct BrowserEnv {
     /// (production: `Sessions::listener_headers(proxy)`; `None` for a
     /// session without headers).
     pub headers: Box<dyn Fn() -> Option<ListenerHeaders> + Send + Sync>,
+    /// bn-3a3c: the job listener's sandbox gate. Each browser passes it on
+    /// its blank tab before the first page; it is closed again while no
+    /// verified browser runs.
+    pub gate: SandboxGate,
 }
 
 /// The session's cookies a browser crawl from `seeds` starts with.
@@ -375,6 +383,8 @@ struct Shared {
     failure: Mutex<Option<CrawlFailure>>,
     /// Every browser was reaped and every profile removed (so far).
     clean: AtomicBool,
+    /// The job listener's sandbox gate ([`BrowserEnv::gate`]).
+    gate: SandboxGate,
 }
 
 impl Shared {
@@ -514,6 +524,11 @@ fn launch_failure(error: &LaunchError, removed: bool) -> CrawlFailure {
             message.push_str(sandbox_off_fix(report));
             "browser-sandbox-off"
         }
+        LaunchError::SandboxUnwatched { .. } => {
+            message.push_str("; ");
+            message.push_str(crate::commands::browser::WATCHER_FIX);
+            "browser-watcher-failed"
+        }
         LaunchError::Spawn { .. } => "browser-start-failed",
         LaunchError::Exited { .. } => "browser-exited",
         LaunchError::Cdp(_) => "browser-devtools",
@@ -526,6 +541,8 @@ fn launch_failure(error: &LaunchError, removed: bool) -> CrawlFailure {
 
 /// Ends `browser` and records whether it left nothing behind.
 fn end_browser(mut browser: LiveBrowser, shared: &Shared) {
+    // No verified browser runs from here until the next one passes.
+    shared.gate.close();
     let ended = browser.finish();
     let reaped = browser.killer().reaped();
     if !(ended.profile_removed && reaped) {
@@ -600,8 +617,9 @@ fn start(
         }
     };
     shared.beat();
-    // Fail closed before the first navigation (bn-1nz3).
-    match browser.sandbox_must_hold(true) {
+    // Fail closed before the first navigation (bn-1nz3): the one gate
+    // (bn-3a3c), which also lets the job listener pass target traffic.
+    match browser.pass_sandbox_gate(&shared.gate) {
         Ok(report) => locked(&shared.progress).browser.sandbox = Some(report),
         Err(error) => {
             if let LaunchError::SandboxOff { report, .. } = &error {
@@ -845,8 +863,9 @@ fn crawl(
             tracing::warn!(relaunches, "the crawl browser was lost; starting another");
             continue;
         }
-        // Whatever the page started is read too.
-        match run.browser.sandbox_must_hold(true) {
+        // Whatever the page started is read too; a renderer without its
+        // filter closes the gate.
+        match run.browser.recheck_sandbox(&shared.gate, true) {
             Ok(report) => locked(&shared.progress).browser.sandbox = Some(report),
             Err(error) => {
                 if let LaunchError::SandboxOff { report, .. } = &error {
@@ -1097,7 +1116,10 @@ pub async fn run_in_job(
         }),
         failure: Mutex::new(None),
         clean: AtomicBool::new(true),
+        gate: env.gate.clone(),
     });
+    // Closed until the first browser passes it.
+    env.gate.close();
     let thread_env = ThreadEnv {
         proxy: env.proxy,
         scope: Arc::clone(&env.scope),

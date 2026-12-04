@@ -426,21 +426,40 @@ fn attach_page(cdp: &mut Cdp, target_id: &str, timeout: Duration) -> Result<Stri
 ///
 /// [`CdpError`] when Chromium supplies no page target or attachment fails.
 pub fn attach_initial_page(cdp: &mut Cdp, timeout: Duration) -> Result<String, CdpError> {
-    let targets = cdp.call("Target.getTargets", &json!({}), None, timeout)?;
-    let target = targets
-        .get("targetInfos")
-        .and_then(Value::as_array)
-        .and_then(|targets| {
-            targets.iter().find(|target| {
-                target.get("type").and_then(Value::as_str) == Some("page")
-                    && target.get("url").and_then(Value::as_str) == Some("about:blank")
+    // A headed window's tab may not exist yet when the pipe first answers:
+    // ask again, briefly, until it does.
+    let mut tries = 0_u32;
+    loop {
+        let targets = cdp.call("Target.getTargets", &json!({}), None, timeout)?;
+        let target = targets
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .and_then(|targets| {
+                targets.iter().find(|target| {
+                    target.get("type").and_then(Value::as_str) == Some("page")
+                        && target.get("url").and_then(Value::as_str) == Some("about:blank")
+                })
             })
-        })
-        .and_then(|target| target.get("targetId"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| CdpError::BadMessage("Target.getTargets gave no blank page".to_owned()))?;
-    attach_page(cdp, target, timeout)
+            .and_then(|target| target.get("targetId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(target) = target {
+            return attach_page(cdp, &target, timeout);
+        }
+        tries += 1;
+        if tries >= INITIAL_PAGE_TRIES {
+            return Err(CdpError::BadMessage(format!(
+                "Target.getTargets gave no blank page: {targets}"
+            )));
+        }
+        std::thread::sleep(INITIAL_PAGE_RETRY);
+    }
 }
+
+/// How often, and how many times, [`attach_initial_page`] looks for the
+/// initial tab (10 s in all).
+const INITIAL_PAGE_RETRY: Duration = Duration::from_millis(100);
+const INITIAL_PAGE_TRIES: u32 = 100;
 
 /// Installs the private proxy capability on one page before it navigates.
 /// The relay consumes `X-Teapot-Capture` before constructing the flow or

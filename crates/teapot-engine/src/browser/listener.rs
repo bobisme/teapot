@@ -12,6 +12,11 @@
 //! there ([`super::own_traffic`], bn-1hox). The main listener never refuses
 //! them.
 //!
+//! Every browser listener (this one, and a crawl's or a clearance solve's
+//! job listener) holds a closed [`SandboxGate`] (bn-3a3c): it closes each
+//! connection unread until the browser's sandbox is verified
+//! (`super::launch`, "The sandbox gate").
+//!
 //! The listener joins the engine's `relay::loop_guard::OwnListeners` set while it runs, so a
 //! request on any listener to it (or from it to the main one) is refused as
 //! a loop. `proxy status` lists it ([`BrowserListeners::status`]) with its
@@ -40,12 +45,13 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use asupersync::Cx;
 use asupersync::signal::ShutdownController;
 use serde::Serialize;
-use teapot_store::config::proxy::PortChoice;
 
+use super::gate_listener::GatedListener;
 use super::own_traffic::OwnTraffic;
+use super::sandbox::SandboxGate;
 use crate::dispatch::{ConnContext, Dispatcher};
 use crate::jobs::listener::{JobListener, JobListenerError};
-use crate::listener::{self, ListenError, ListenSpec, ListenerStats, ServeConfig, StatsSnapshot};
+use crate::listener::{self, ListenError, ListenerStats, ServeConfig, StatsSnapshot};
 use crate::relay::loop_guard::Joined;
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
@@ -72,7 +78,7 @@ pub enum OpenError {
 /// Opens session listeners; the engine's one, generic over its resolver and
 /// dialer, behind a trait object so [`crate::engine::EngineCtx`] is not.
 trait Starter: Send + Sync {
-    fn open(&self, own: Option<Arc<OwnTraffic>>) -> Result<Opened, OpenError>;
+    fn open(&self, own: Option<Arc<OwnTraffic>>, gate: SandboxGate) -> Result<Opened, OpenError>;
 
     /// bn-241n: a job's listener, bound like a session's and served in the
     /// job's region (`crate::jobs::listener`).
@@ -106,14 +112,22 @@ struct Start<R, D: Dial> {
     config: ServeConfig,
 }
 
+impl<R, D: Dial> Start<R, D> {
+    /// bn-3a3c (th-1l6xsm): every browser listener (a session's, a browser
+    /// crawl's, a clearance solve's) reserves its port here and listens
+    /// only while `gate` is open (`browser::gate_listener`).
+    fn reserve(&self, gate: &SandboxGate) -> Result<GatedListener, ListenError> {
+        GatedListener::reserve(self.address, self.backlog, gate).map_err(|source| ListenError::Io {
+            addr: SocketAddr::new(self.address, 0),
+            source,
+        })
+    }
+}
+
 impl<R: Resolve + 'static, D: Dial> Starter for Start<R, D> {
-    fn open(&self, own: Option<Arc<OwnTraffic>>) -> Result<Opened, OpenError> {
-        let bound = listener::bind(ListenSpec {
-            address: self.address,
-            port: PortChoice::Exact(0),
-            backlog: self.backlog,
-        })?;
-        let addr = bound.addr;
+    fn open(&self, own: Option<Arc<OwnTraffic>>, gate: SandboxGate) -> Result<Opened, OpenError> {
+        let bound = self.reserve(&gate)?;
+        let addr = bound.addr();
         let (clearance_capture, capture_capability) = self
             .ctx
             .clearance_capture
@@ -125,6 +139,7 @@ impl<R: Resolve + 'static, D: Dial> Starter for Start<R, D> {
             });
         let mut ctx = self.ctx.sibling(own);
         ctx.clearance_capture = clearance_capture;
+        ctx.sandbox_gate = Some(gate);
         let ctx = Arc::new(ctx);
         let joined = ctx.listeners.join(addr);
         let stats = Arc::new(ListenerStats::default());
@@ -139,7 +154,7 @@ impl<R: Resolve + 'static, D: Dial> Starter for Start<R, D> {
             };
             let report = listener::serve(
                 &cx,
-                bound.listener,
+                bound,
                 Arc::new(Dispatcher),
                 ctx,
                 config,
@@ -165,18 +180,17 @@ impl<R: Resolve + 'static, D: Dial> Starter for Start<R, D> {
         origin: teapot_core::flow::Origin,
         sessions: Option<&crate::sessions::Sessions>,
     ) -> Result<JobListener, JobListenerError> {
-        let bound = listener::bind(ListenSpec {
-            address: self.address,
-            port: PortChoice::Exact(0),
-            backlog: self.backlog,
-        })?;
+        // A job listener opened here is a browser's: gated (bn-3a3c).
+        let gate = SandboxGate::new();
+        let bound = self.reserve(&gate)?;
         JobListener::serve_on(
             job,
             origin,
             &self.ctx,
-            bound.listener,
+            bound,
             self.config,
             sessions,
+            Some(gate),
         )
     }
 
@@ -185,12 +199,16 @@ impl<R: Resolve + 'static, D: Dial> Starter for Start<R, D> {
         job: &crate::jobs::JobRef,
         capture: Arc<crate::clearance::jobs::JobCapture>,
     ) -> Result<JobListener, JobListenerError> {
-        let bound = listener::bind(ListenSpec {
-            address: self.address,
-            port: PortChoice::Exact(0),
-            backlog: self.backlog,
-        })?;
-        JobListener::serve_clearance_solve_on(job, &self.ctx, bound.listener, self.config, capture)
+        let gate = SandboxGate::new();
+        let bound = self.reserve(&gate)?;
+        JobListener::serve_clearance_solve_on(
+            job,
+            &self.ctx,
+            bound,
+            self.config,
+            capture,
+            Some(gate),
+        )
     }
 }
 
@@ -287,7 +305,8 @@ impl BrowserListeners {
     pub fn open(self: &Arc<Self>, refuse_own_traffic: bool) -> Result<SessionListener, OpenError> {
         let starter = self.starter.get().ok_or(OpenError::NotReady)?;
         let own = refuse_own_traffic.then(|| Arc::new(OwnTraffic::new()));
-        let opened = starter.open(own.clone())?;
+        let gate = SandboxGate::new();
+        let opened = starter.open(own.clone(), gate.clone())?;
         let live = Arc::new(Live {
             addr: opened.addr,
             own,
@@ -303,6 +322,7 @@ impl BrowserListeners {
             registry: Arc::clone(self),
             _joined: opened.joined,
             capture_capability: opened.capture_capability,
+            gate,
         })
     }
 
@@ -382,6 +402,7 @@ pub struct SessionListener {
     registry: Arc<BrowserListeners>,
     _joined: Joined,
     capture_capability: Option<crate::clearance::capture::CaptureCapability>,
+    gate: SandboxGate,
 }
 
 impl std::fmt::Debug for SessionListener {
@@ -407,6 +428,13 @@ impl SessionListener {
         &self,
     ) -> Option<&crate::clearance::capture::CaptureCapability> {
         self.capture_capability.as_ref()
+    }
+
+    /// Its sandbox gate (bn-3a3c), closed until the session's browser
+    /// passes it: give it to the session.
+    #[must_use]
+    pub fn sandbox_gate(&self) -> SandboxGate {
+        self.gate.clone()
     }
 
     /// The browser's own requests refused so far.

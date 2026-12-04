@@ -36,6 +36,9 @@ mod active_xxe;
 mod allocator;
 #[path = "lab/authz_compare.rs"]
 mod authz_compare;
+// bn-3a3c: the sandbox gate with a real Chromium (ignored).
+#[path = "lab/browser_gate.rs"]
+mod browser_gate;
 #[path = "lab/capture.rs"]
 mod capture;
 #[path = "lab/challenge.rs"]
@@ -72,6 +75,8 @@ mod gate;
 mod h2_client;
 #[path = "lab/h2_driver.rs"]
 mod h2_driver;
+#[path = "lab/h2_gate_lanes.rs"]
+mod h2_gate_lanes;
 #[path = "lab/h2_race.rs"]
 mod h2_race;
 #[path = "lab/h2_relay_open.rs"]

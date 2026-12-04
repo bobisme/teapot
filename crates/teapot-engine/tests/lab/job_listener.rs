@@ -33,6 +33,7 @@ use teapot_core::flow::connection::{Destination, Scheme};
 use teapot_core::flow::{FlowId, Origin};
 use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_engine::allocator::{Allocator, SpendOn, StateDirSpender};
+use teapot_engine::browser::sandbox::SandboxGate;
 use teapot_engine::clearance::Clearances;
 use teapot_engine::clearance::jobs::{CLEARANCE_SOLVE_TAG, JobCapture};
 use teapot_engine::clock::SharedClock;
@@ -424,6 +425,28 @@ impl Ctl {
                 regions: RegionMode::Shared,
             },
             None,
+            None,
+        )
+        .expect("job listener");
+        (job, listener)
+    }
+
+    /// [`Ctl::start`] for a browser's listener: gated by `gate` (bn-3a3c).
+    async fn start_gated(&self, cx: &Cx, gate: SandboxGate) -> (JobHandle, JobListener) {
+        let spec = JobSpec::new("crawl", json!({})).max_requests(50);
+        let job = self.jobs.start(cx, spec).await.expect("job starts");
+        let listener = JobListener::serve_on(
+            &job,
+            Origin::Crawl,
+            &self.ctx,
+            self.net.listen(addr(JOB)),
+            ServeConfig {
+                max_connections: 64,
+                shutdown_grace: Duration::from_secs(1),
+                regions: RegionMode::Shared,
+            },
+            None,
+            Some(gate),
         )
         .expect("job listener");
         (job, listener)
@@ -465,6 +488,7 @@ impl Ctl {
                 regions: RegionMode::Shared,
             },
             capture,
+            None,
         )
         .expect("clearance solve listener");
         (job, listener)
@@ -770,6 +794,15 @@ async fn exchange(mut stream: NetStream, request: String) -> String {
     read_response(&mut stream).await
 }
 
+/// [`exchange`] for a connection the listener may close before it reads:
+/// the write may fail, and the answer is then empty.
+async fn exchange_or_closed(mut stream: NetStream, request: String) -> String {
+    if stream.write_all(request.as_bytes()).await.is_err() {
+        return String::new();
+    }
+    read_response(&mut stream).await
+}
+
 fn get(url: &str) -> String {
     let host = url
         .split("://")
@@ -790,6 +823,48 @@ fn refused_code(response: &str) -> Option<String> {
         .lines()
         .find_map(|l| l.strip_prefix(&format!("{REFUSED_HEADER}: ")))
         .map(str::to_owned)
+}
+
+// ---- bn-3a3c: the browser's sandbox gate -------------------------------------------
+
+#[test]
+fn a_closed_sandbox_gate_lets_no_connection_reach_a_target_until_it_opens() {
+    let ran = run(
+        41,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let gate = SandboxGate::new();
+            let (job, listener) = ctl.start_gated(&cx, gate.clone()).await;
+            // The browser's sandbox is not verified yet: a page request and a
+            // tunnel are closed unread.
+            let before =
+                exchange_or_closed(ctl.job_client(), get("http://app.example.test/a")).await;
+            let tunnel =
+                exchange_or_closed(ctl.job_client(), connect("app.example.test:443")).await;
+            // Verified: the same request goes through.
+            gate.open();
+            let after = exchange(ctl.job_client(), get("http://app.example.test/a")).await;
+            // A renderer was seen without its filter: closed again.
+            gate.close();
+            let closed_again =
+                exchange_or_closed(ctl.job_client(), get("http://app.example.test/b")).await;
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (before, tunnel, after, closed_again, outcome)
+        },
+    );
+    let (before, tunnel, after, closed_again, outcome) = &ran.out;
+    assert_eq!(before, "", "answered before the gate opened");
+    assert_eq!(tunnel, "", "a tunnel before the gate opened");
+    assert!(after.starts_with("HTTP/1.1 200"), "{after}");
+    assert_eq!(closed_again, "", "answered after the gate closed");
+    // At the wire: exactly the one request made while the gate was open.
+    let requests = ran.net.handle(sock(APP_IP, 80)).requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(ran.net.dials_to(sock(APP_IP, 443)).len(), 0);
+    assert_eq!(outcome.counters.sent, 1);
+    assert_eq!(ran.flows.len(), 1, "{:#?}", ran.flows);
 }
 
 // ---- in scope, off scope, a redirect off scope, off the pass ----------------------

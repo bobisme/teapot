@@ -29,6 +29,7 @@ use teapot_core::discover::Url;
 use teapot_engine::browser::cdp::{self, Cdp, Pipes};
 use teapot_engine::browser::launch::{LaunchError, LiveBrowser};
 use teapot_engine::browser::profile::Profile;
+use teapot_engine::browser::sandbox::SandboxGate;
 use teapot_engine::clock::SystemClock;
 use teapot_engine::crawl::browser::driver::DriverConfig;
 use teapot_engine::crawl::browser::explore::ExploreConfig;
@@ -377,6 +378,7 @@ fn crawl(mode: Mode, renderers: Renderers, end: End, spec: JobSpec, plan: Browse
             clock: SystemClock::shared(),
             logged_out: Box::new(|| None),
             headers: Box::new(|| None),
+            gate: SandboxGate::new(),
         };
         let jobs = w.jobs.clone();
         let stopper = watched;

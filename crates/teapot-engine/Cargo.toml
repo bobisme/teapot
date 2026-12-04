@@ -40,6 +40,9 @@ serde_json.workspace = true
 sha2.workspace = true
 # bn-9lrq: offline doctor stops its `--version` child on SIGINT and SIGTERM.
 signal-hook = "=0.3.18"
+# bn-3a3c: a browser's listener binds without listening until its sandbox
+# gate opens (`browser/gate_listener.rs`); already in the tree via asupersync.
+socket2 = "=0.6.5"
 teapot-api.workspace = true
 teapot-core.workspace = true
 # bn-3pqx (M3): the two Lua states (notes/m3-layout.md); `engine/lua/` hosts them.

@@ -37,6 +37,8 @@ pub struct ImpersonateBackend {
     default_profile: BrowserProfile,
     #[cfg(feature = "test-hooks")]
     dispatch_pause: Option<DispatchPause>,
+    #[cfg(feature = "test-hooks")]
+    stream_pauses: StreamPauses,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -113,6 +115,8 @@ impl ImpersonateBackend {
             default_profile,
             #[cfg(feature = "test-hooks")]
             dispatch_pause: None,
+            #[cfg(feature = "test-hooks")]
+            stream_pauses: StreamPauses::default(),
         }))
     }
 
@@ -136,6 +140,7 @@ impl ImpersonateBackend {
                 client,
                 default_profile,
                 dispatch_pause: Some(pause.clone()),
+                stream_pauses: StreamPauses::default(),
             }),
             pause,
         ))
@@ -157,6 +162,7 @@ impl ImpersonateBackend {
                 client: Arc::new(client),
                 default_profile,
                 dispatch_pause: None,
+                stream_pauses: StreamPauses::default(),
             }),
             pause,
         ))
@@ -179,6 +185,7 @@ impl ImpersonateBackend {
                 client: Arc::new(client),
                 default_profile,
                 dispatch_pause: None,
+                stream_pauses: StreamPauses::default(),
             }),
             pause,
         ))
@@ -200,9 +207,26 @@ impl ImpersonateBackend {
                 client: Arc::new(client),
                 default_profile,
                 dispatch_pause: None,
+                stream_pauses: StreamPauses::default(),
             }),
             pause,
         ))
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl ImpersonateBackend {
+    /// bn-3a3c: the same backend, its streams paused at `pauses`.
+    ///
+    /// # Panics
+    ///
+    /// The backend is already shared.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_stream_pauses_for_test(self: Arc<Self>, pauses: StreamPauses) -> Arc<Self> {
+        let mut backend = Arc::into_inner(self).expect("an unshared backend");
+        backend.stream_pauses = pauses;
+        Arc::new(backend)
     }
 }
 
@@ -224,7 +248,12 @@ impl<S> Backend<S> for ImpersonateBackend {
             let Ok(permit) = self.client.try_reserve_owned() else {
                 return Err(checked.refused(cx, "the impersonate backend is busy"));
             };
-            let stream = ImpersonateStream::new(permit, request, expected);
+            #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
+            let mut stream = ImpersonateStream::new(permit, request, expected);
+            #[cfg(feature = "test-hooks")]
+            {
+                stream.pauses = self.stream_pauses.clone();
+            }
             #[cfg(feature = "test-hooks")]
             if let Some(pause) = &self.dispatch_pause {
                 pause.arrive_and_wait();
@@ -401,6 +430,53 @@ pub struct ImpersonateStream {
     lease_bound: bool,
     response: Arc<SharedResponse>,
     current: Option<(Vec<u8>, usize)>,
+    /// bn-3a3c: whether the sandbox gate was consulted, and the
+    /// registration that cancels this transaction in the gate's close.
+    gate_bound: GateBinding,
+    #[cfg(feature = "test-hooks")]
+    pauses: StreamPauses,
+}
+
+/// bn-3a3c: a stream's binding to the sandbox gate of the task polling it.
+#[derive(Debug)]
+enum GateBinding {
+    /// The gate has not been consulted yet.
+    Unchecked,
+    /// Polled outside any gated task.
+    Ungated,
+    /// The gate's close cancels this transaction; held only so that the
+    /// registration ends with the stream.
+    Bound(#[allow(dead_code, reason = "held for its Drop")] crate::browser::gate::OnClose),
+}
+
+/// bn-3a3c test seams in a gated stream's dispatch (an ungated one never
+/// pauses): before the bridge worker is spawned, after it is spawned (the
+/// polling task still inside its poll), and on the worker before it hands
+/// the request to the transport and after the transport returned.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct StreamPauses {
+    /// After the sandbox gate was consulted, before the worker is spawned.
+    pub before_spawn: Option<DispatchPause>,
+    /// After the worker was spawned, still inside the poll.
+    pub after_spawn: Option<DispatchPause>,
+    /// On the worker, before it hands the request to the transport.
+    pub worker: Option<DispatchPause>,
+    /// On the worker, after the transport returned (started or not).
+    pub worker_done: Option<DispatchPause>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl StreamPauses {
+    /// The seams that apply to `stream`: none unless it is gated.
+    fn for_stream(&self, stream: &ImpersonateStream) -> Self {
+        if matches!(stream.gate_bound, GateBinding::Bound(_)) {
+            self.clone()
+        } else {
+            Self::default()
+        }
+    }
 }
 
 impl std::fmt::Debug for ImpersonateStream {
@@ -444,7 +520,42 @@ impl ImpersonateStream {
             lease_bound: false,
             response,
             current: None,
+            gate_bound: GateBinding::Unchecked,
+            #[cfg(feature = "test-hooks")]
+            pauses: StreamPauses::default(),
         }
+    }
+
+    /// bn-3a3c: binds this transaction to the sandbox-gate ticket of the
+    /// task polling it, before the worker exists. A close of that ticket's
+    /// generation then cancels the transaction synchronously, under the
+    /// same lock as the worker's start decision: one cancelled first never
+    /// starts. A ticket already revoked refuses the request here. Outside a
+    /// gated task nothing is bound.
+    fn bind_sandbox_gate(&mut self) -> io::Result<()> {
+        if !matches!(self.gate_bound, GateBinding::Unchecked) {
+            return Ok(());
+        }
+        self.gate_bound = match crate::browser::gate::current_ticket() {
+            None => GateBinding::Ungated,
+            Some(ticket) => {
+                // The census first (th-ipnd1r): a renderer not verified
+                // closes the gate here, and the registration below fails.
+                let _ = ticket.allowed();
+                let cancellation = self.cancellation.clone();
+                let registered = ticket.on_close(Arc::new(move || {
+                    let _ = cancellation.cancel();
+                }));
+                let Some(registered) = registered else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        crate::browser::gate::SANDBOX_UNVERIFIED,
+                    ));
+                };
+                GateBinding::Bound(registered)
+            }
+        };
+        Ok(())
     }
 
     fn begin_dispatch(&mut self) -> io::Result<()> {
@@ -465,9 +576,21 @@ impl ImpersonateStream {
         });
         let worker = Arc::clone(&shared);
         let cancellation = self.cancellation.clone();
+        #[cfg(feature = "test-hooks")]
+        let pauses = self.pauses.for_stream(self);
         thread::Builder::new()
             .name("teapot-impersonate-bridge".to_owned())
-            .spawn(move || deliver(permit, request, &cancellation, &worker))
+            .spawn(move || {
+                #[cfg(feature = "test-hooks")]
+                if let Some(pause) = &pauses.worker {
+                    pause.arrive_and_wait();
+                }
+                deliver(permit, request, &cancellation, &worker);
+                #[cfg(feature = "test-hooks")]
+                if let Some(pause) = &pauses.worker_done {
+                    pause.arrive_and_wait();
+                }
+            })
             .map_err(|error| io::Error::other(format!("cannot start response bridge: {error}")))?;
         self.dispatch = Some(shared);
         Ok(())
@@ -581,10 +704,26 @@ impl AsyncWrite for ImpersonateStream {
             return Poll::Ready(Err(io::Error::other(error.clone())));
         }
         if self.dispatch.is_none()
-            && let Err(error) = self.begin_dispatch()
+            && let Err(error) = self.bind_sandbox_gate()
         {
             self.dispatch_error = Some(error.to_string());
             return Poll::Ready(Err(error));
+        }
+        #[cfg(feature = "test-hooks")]
+        if self.dispatch.is_none()
+            && let Some(pause) = &self.pauses.for_stream(&self).before_spawn
+        {
+            pause.arrive_and_wait();
+        }
+        if self.dispatch.is_none() {
+            if let Err(error) = self.begin_dispatch() {
+                self.dispatch_error = Some(error.to_string());
+                return Poll::Ready(Err(error));
+            }
+            #[cfg(feature = "test-hooks")]
+            if let Some(pause) = &self.pauses.for_stream(&self).after_spawn {
+                pause.arrive_and_wait();
+            }
         }
         let result = {
             let mut state = self

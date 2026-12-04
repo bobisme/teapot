@@ -223,6 +223,12 @@ pub struct ConnContext<R, D: Dial> {
     /// (`jobs::lanes`, [`crate::jobs::Lanes::relayed`]). Relayed traffic is
     /// never held. `None` (nothing counted) by default.
     pub lanes: Option<crate::jobs::Lanes>,
+    /// bn-3a3c: set only on a browser's listener (a `teapot browser`
+    /// session's, a browser crawl's job listener, a clearance solve's): a
+    /// connection accepted while the gate is closed is closed at once, and
+    /// a close ends every live connection and refuses their upstream writes
+    /// (`browser::gate`). `None` everywhere else.
+    pub sandbox_gate: Option<crate::browser::sandbox::SandboxGate>,
 }
 
 impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
@@ -277,6 +283,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             socks: SocksDispatch::Auto,
             job: None,
             lanes: None,
+            sandbox_gate: None,
         }
     }
 
@@ -325,6 +332,8 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             job: None,
             // bn-2umc: a browser session's traffic is relayed too.
             lanes: self.lanes.clone(),
+            // bn-3a3c: each browser listener sets its own.
+            sandbox_gate: None,
         }
     }
 

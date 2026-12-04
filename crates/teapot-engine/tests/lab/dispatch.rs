@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -22,12 +23,16 @@ use asupersync::runtime::TaskHandle;
 use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
 use std::net::ToSocketAddrs;
-use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher};
+use teapot_engine::browser::gate::{Census, GateChecked};
+use teapot_engine::browser::sandbox::SandboxGate;
+use teapot_engine::dispatch::{ConnContext, ConnSettings, Connection, Dispatcher, Ended, Handler};
 use teapot_engine::engine::NoResolver;
 use teapot_engine::listener::{
     self, ListenerStats, RegionMode, ServeConfig, ServeError, ServeReport, StatsSnapshot, Stopped,
 };
+use teapot_engine::stream::ConnStream;
 use teapot_engine::upstream::dial::{Dial, DialError};
+use teapot_engine::upstream::resolve::Resolve;
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, name_task};
 use teapot_lab::seed_loop::SeedLoop;
@@ -64,7 +69,8 @@ fn origin_addr() -> SocketAddr {
 
 /// Answers every request head on `stream` with [`ORIGIN_REPLY`] until the
 /// proxy closes the connection.
-async fn serve_origin_conn(mut stream: VirtualTcpStream) {
+async fn serve_origin_conn(mut stream: VirtualTcpStream, origin: Arc<OriginLog>) {
+    let _closed = Closed(origin.clone());
     let mut buffered = Vec::new();
     let mut buf = [0_u8; 1024];
     loop {
@@ -76,8 +82,57 @@ async fn serve_origin_conn(mut stream: VirtualTcpStream) {
         }
         match stream.read(&mut buf).await {
             Ok(0) | Err(_) => return,
-            Ok(n) => buffered.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                origin
+                    .bytes
+                    .lock()
+                    .expect("lock")
+                    .extend_from_slice(&buf[..n]);
+                buffered.extend_from_slice(&buf[..n]);
+            }
         }
+    }
+}
+
+/// What the rig's origin received: every byte, and how many of its
+/// connections have ended.
+#[derive(Default)]
+struct OriginLog {
+    bytes: Mutex<Vec<u8>>,
+    closed: AtomicUsize,
+}
+
+impl OriginLog {
+    fn received(&self) -> Vec<u8> {
+        self.bytes.lock().expect("lock").clone()
+    }
+}
+
+struct Closed(Arc<OriginLog>);
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        self.0.closed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The production [`Dispatcher`], optionally held until `hold` is set: a
+/// connection's task is spawned but does nothing yet (bn-3a3c).
+struct MaybeHeld(Option<Arc<AtomicBool>>);
+
+impl Handler for MaybeHeld {
+    async fn handle<S, R, D>(&self, cx: &Cx, conn: Connection<S>, ctx: &ConnContext<R, D>) -> Ended
+    where
+        S: ConnStream,
+        R: Resolve + 'static,
+        D: Dial,
+    {
+        if let Some(hold) = &self.0 {
+            while !hold.load(Ordering::SeqCst) {
+                sleep(cx.now(), Duration::from_millis(1)).await;
+            }
+        }
+        Dispatcher.handle(cx, conn, ctx).await
     }
 }
 
@@ -102,15 +157,16 @@ impl LabDial {
 }
 
 impl Dial for LabDial {
-    type Stream = VirtualTcpStream;
+    /// Gate-checked as the production dialer's streams are (bn-3a3c).
+    type Stream = GateChecked<VirtualTcpStream>;
 
     fn dial<'a>(
         &'a self,
         _cx: &'a Cx,
         addr: SocketAddr,
         _timeout: Duration,
-    ) -> impl std::future::Future<Output = Result<VirtualTcpStream, DialError>> + Send + 'a {
-        std::future::ready(self.connect(addr))
+    ) -> impl std::future::Future<Output = Result<Self::Stream, DialError>> + Send + 'a {
+        std::future::ready(self.connect(addr).map(GateChecked))
     }
 }
 
@@ -159,6 +215,7 @@ impl TcpListenerApi for Flaky {
 /// A running `serve` and the handles to drive it.
 struct Rig {
     injector: VirtualConnectionInjector,
+    origin: Arc<OriginLog>,
     stats: Arc<ListenerStats>,
     shutdown: Arc<ShutdownController>,
     serve: TaskHandle<Result<ServeReport, ServeError>>,
@@ -170,6 +227,10 @@ struct RigConfig {
     upstream: Option<VirtualTcpListener>,
     fails: usize,
     regions: RegionMode,
+    /// bn-3a3c: the browser sandbox gate the listener holds.
+    gate: Option<SandboxGate>,
+    /// bn-3a3c: hold every connection's handler until this is set.
+    hold: Option<Arc<AtomicBool>>,
 }
 
 impl Default for RigConfig {
@@ -180,6 +241,8 @@ impl Default for RigConfig {
             fails: 0,
             // The engine's mode.
             regions: RegionMode::Shared,
+            gate: None,
+            hold: None,
         }
     }
 }
@@ -194,7 +257,7 @@ impl Rig {
         }
         let origin = VirtualTcpListener::new(origin_addr());
         dial.upstreams.insert(origin_addr(), origin.injector());
-        let ctx = Arc::new(ConnContext::new(
+        let mut ctx = ConnContext::new(
             LabClock::default().shared(),
             Arc::new(NoResolver),
             Arc::new(dial),
@@ -202,7 +265,12 @@ impl Rig {
                 upstream_timeout: UPSTREAM_TIMEOUT,
                 ..ConnSettings::new(HEADER_TIMEOUT, IDLE_TIMEOUT)
             },
-        ));
+        );
+        ctx.sandbox_gate = config.gate;
+        let ctx = Arc::new(ctx);
+        let handler = Arc::new(MaybeHeld(config.hold));
+        let origin_log = Arc::new(OriginLog::default());
+        let log = Arc::clone(&origin_log);
         let serve_config = ServeConfig {
             max_connections: config.max_connections,
             shutdown_grace: GRACE,
@@ -229,9 +297,10 @@ impl Rig {
                 let Some(Ok((stream, _))) = accepted else {
                     return;
                 };
+                let log = Arc::clone(&log);
                 let _ = ocx.spawn(move |hcx| async move {
                     name_task(&hcx, "origin conn");
-                    serve_origin_conn(stream).await;
+                    serve_origin_conn(stream, log).await;
                 });
             }
         })
@@ -243,37 +312,21 @@ impl Rig {
                 name_task(&scx, "serve");
                 let stop = async move { rx.wait().await };
                 if fails == 0 {
-                    listener::serve(
-                        &scx,
-                        listener,
-                        Arc::new(Dispatcher),
-                        ctx,
-                        serve_config,
-                        task_stats,
-                        stop,
-                    )
-                    .await
+                    listener::serve(&scx, listener, handler, ctx, serve_config, task_stats, stop)
+                        .await
                 } else {
                     let flaky = Flaky {
                         inner: listener,
                         fails: AtomicUsize::new(fails),
                     };
-                    listener::serve(
-                        &scx,
-                        flaky,
-                        Arc::new(Dispatcher),
-                        ctx,
-                        serve_config,
-                        task_stats,
-                        stop,
-                    )
-                    .await
+                    listener::serve(&scx, flaky, handler, ctx, serve_config, task_stats, stop).await
                 }
             })
             .expect("spawn serve");
         (
             Self {
                 injector,
+                origin: origin_log,
                 stats,
                 shutdown,
                 serve,
@@ -661,4 +714,249 @@ fn tls_without_connect_is_closed() {
         let (_, stats) = rig.stop(&cx).await;
         assert_eq!(stats.ended_error, 1);
     });
+}
+
+// ---- bn-3a3c: the browser sandbox gate, per connection ------------------------------
+
+/// Waits on virtual time until `done` holds (bounded: a stuck rig fails).
+async fn until(cx: &Cx, what: &str, done: impl Fn() -> bool) {
+    for _ in 0..10_000 {
+        if done() {
+            return;
+        }
+        sleep(cx.now(), Duration::from_millis(1)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// Bytes that are neither HTTP nor TLS: a `CONNECT` carrying them is a raw
+/// tunnel.
+const RAW: &[u8] = b"\x01\x02raw tunnel bytes\n";
+
+/// Writes `bytes` (a closed connection may refuse them), then reads to the
+/// end of the connection or of one origin reply.
+async fn send_after_close(stream: &mut VirtualTcpStream, bytes: &[u8]) -> Vec<u8> {
+    let _ = stream.write_all(bytes).await;
+    read_until(stream, b"\r\n\r\nok").await
+}
+
+fn gated(gate: &SandboxGate) -> RigConfig {
+    RigConfig {
+        gate: Some(gate.clone()),
+        ..RigConfig::default()
+    }
+}
+
+/// (a) A connection accepted while the gate is closed, whose task has not
+/// run yet when the gate opens, never reaches the origin and is closed.
+#[test]
+fn a_connection_accepted_while_the_gate_is_closed_stays_dead_after_it_opens() {
+    Lab::new("gate accept").workers(2).run(3, |cx| async move {
+        let gate = SandboxGate::new();
+        let hold = Arc::new(AtomicBool::new(false));
+        let (mut rig, _) = Rig::start(
+            &cx,
+            RigConfig {
+                hold: Some(Arc::clone(&hold)),
+                ..gated(&gate)
+            },
+        );
+        let mut client = rig.connect();
+        client.write_all(REQUEST).await.expect("buffered");
+        let stats = Arc::clone(&rig.stats);
+        until(&cx, "accepted", || stats.snapshot().accepted == 1).await;
+        gate.open();
+        hold.store(true, Ordering::SeqCst);
+        let got = read_until(&mut client, b"\r\n\r\nok").await;
+        sleep(cx.now(), Duration::from_millis(50)).await;
+        assert_eq!(got, b"", "the connection was answered");
+        assert_eq!(rig.origin.received(), b"", "bytes reached the origin");
+        // The gate is open: a new connection goes through.
+        let mut fresh = rig.connect();
+        fresh.write_all(REQUEST).await.expect("write");
+        assert!(read_reply(&mut fresh).await.starts_with("HTTP/1.1 200"));
+        assert_eq!(rig.origin.received(), REQUEST);
+        drop((client, fresh));
+        rig.stop(&cx).await;
+    });
+}
+
+/// (b) A keep-alive connection: a request passes while the gate is open;
+/// the close drops the connection, and the next request on it sends
+/// nothing upstream.
+#[test]
+fn a_close_drops_a_keep_alive_connection_before_its_next_request() {
+    Lab::new("gate keep-alive")
+        .workers(2)
+        .run(5, |cx| async move {
+            let gate = SandboxGate::new();
+            gate.open();
+            let (mut rig, _) = Rig::start(&cx, gated(&gate));
+            let mut client = rig.connect();
+            client.write_all(REQUEST).await.expect("write");
+            assert!(read_reply(&mut client).await.starts_with("HTTP/1.1 200"));
+            gate.close();
+            // The upstream connection went back to the pool idle after the
+            // first exchange: it is no side of this connection any more.
+            let got = send_after_close(&mut client, REQUEST).await;
+            assert_eq!(got, b"", "the second request was answered");
+            assert_eq!(rig.origin.received(), REQUEST, "only the first request");
+            drop(client);
+            rig.stop(&cx).await;
+        });
+}
+
+/// (c) An established `CONNECT` tunnel: bytes flow while the gate is open;
+/// the close tears the tunnel down and nothing more reaches the origin.
+#[test]
+fn a_close_tears_down_an_established_tunnel() {
+    Lab::new("gate tunnel").workers(2).run(7, |cx| async move {
+        let gate = SandboxGate::new();
+        gate.open();
+        let (mut rig, _) = Rig::start(&cx, gated(&gate));
+        let mut client = rig.connect();
+        client
+            .write_all(b"CONNECT 192.0.2.8:80 HTTP/1.1\r\nhost: 192.0.2.8:80\r\n\r\n")
+            .await
+            .expect("write");
+        let head = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            head.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
+        // Neither HTTP nor TLS inside: a raw tunnel, copied both ways.
+        client.write_all(RAW).await.expect("write");
+        let origin = Arc::clone(&rig.origin);
+        until(&cx, "the raw bytes reached the origin", || {
+            origin.received() == RAW
+        })
+        .await;
+        gate.close();
+        let got = send_after_close(&mut client, RAW).await;
+        let origin = Arc::clone(&rig.origin);
+        until(&cx, "the tunnel's upstream closed", || {
+            origin.closed.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        assert_eq!(got, b"", "the tunnel still answered");
+        assert_eq!(rig.origin.received(), RAW, "bytes after the close");
+        drop(client);
+        rig.stop(&cx).await;
+    });
+}
+
+/// (d) Reopening never revives a connection from before the close; a new
+/// connection works.
+#[test]
+fn a_reopen_revives_no_old_connection_and_serves_new_ones() {
+    Lab::new("gate reopen").workers(2).run(9, |cx| async move {
+        let gate = SandboxGate::new();
+        gate.open();
+        let (mut rig, _) = Rig::start(&cx, gated(&gate));
+        let mut old = rig.connect();
+        old.write_all(REQUEST).await.expect("write");
+        assert!(read_reply(&mut old).await.starts_with("HTTP/1.1 200"));
+        gate.close();
+        gate.open();
+        let got = send_after_close(&mut old, REQUEST).await;
+        assert_eq!(got, b"", "an old connection was answered after the reopen");
+        let mut new = rig.connect();
+        new.write_all(REQUEST).await.expect("write");
+        assert!(read_reply(&mut new).await.starts_with("HTTP/1.1 200"));
+        let mut twice = REQUEST.to_vec();
+        twice.extend_from_slice(REQUEST);
+        assert_eq!(
+            rig.origin.received(),
+            twice,
+            "one request per live connection"
+        );
+        drop((old, new));
+        rig.stop(&cx).await;
+    });
+}
+
+// ---- bn-3a3c, th-ipnd1r: the renderer census before every gated byte ---------------
+
+/// A census the test decides: `holds` answers it, and every question is
+/// counted.
+struct TestCensus {
+    holds: Box<dyn Fn() -> bool + Send + Sync>,
+    asked: AtomicUsize,
+}
+
+impl TestCensus {
+    fn new(holds: impl Fn() -> bool + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            holds: Box::new(holds),
+            asked: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl Census for TestCensus {
+    fn holds(&self, _full: bool) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        (self.holds)()
+    }
+}
+
+/// (e) While the census sees a renderer it has not verified, a request on a
+/// connection accepted with the gate open is refused before its first byte
+/// goes upstream, and the gate is closed.
+#[test]
+fn the_census_refuses_a_request_while_a_renderer_is_unverified() {
+    Lab::new("census dispatch")
+        .workers(2)
+        .run(11, |cx| async move {
+            let gate = SandboxGate::new();
+            let census = TestCensus::new(|| false);
+            let as_census: Arc<dyn Census> = census.clone();
+            gate.set_census(Some(as_census));
+            gate.open();
+            let (mut rig, _) = Rig::start(&cx, gated(&gate));
+            let mut client = rig.connect();
+            let got = send_after_close(&mut client, REQUEST).await;
+            sleep(cx.now(), Duration::from_millis(50)).await;
+            assert_eq!(got, b"", "the request was answered");
+            assert_eq!(rig.origin.received(), b"", "bytes reached the origin");
+            assert!(census.asked.load(Ordering::SeqCst) >= 1, "never asked");
+            assert!(!gate.is_open(), "the census closed nothing");
+            drop(client);
+            rig.stop(&cx).await;
+        });
+}
+
+/// (f) A renderer that is not verified by the time the origin's answer
+/// comes back: not one byte of the answer reaches the browser, and the
+/// gate is closed.
+#[test]
+fn the_census_refuses_the_response_write_while_a_renderer_is_unverified() {
+    Lab::new("census response")
+        .workers(2)
+        .run(13, |cx| async move {
+            let gate = SandboxGate::new();
+            let origin_slot: Arc<Mutex<Option<Arc<OriginLog>>>> = Arc::default();
+            let seen = Arc::clone(&origin_slot);
+            // Verified until the origin has the request: the new renderer
+            // shows up while the answer is on its way.
+            let census = TestCensus::new(move || {
+                seen.lock()
+                    .expect("lock")
+                    .as_ref()
+                    .is_none_or(|origin| origin.received().is_empty())
+            });
+            let as_census: Arc<dyn Census> = census.clone();
+            gate.set_census(Some(as_census));
+            gate.open();
+            let (mut rig, _) = Rig::start(&cx, gated(&gate));
+            *origin_slot.lock().expect("lock") = Some(Arc::clone(&rig.origin));
+            let mut client = rig.connect();
+            let got = send_after_close(&mut client, REQUEST).await;
+            assert_eq!(rig.origin.received(), REQUEST, "the request went up");
+            assert_eq!(got, b"", "bytes of the answer reached the browser");
+            assert!(!gate.is_open(), "the census closed nothing");
+            drop(client);
+            rig.stop(&cx).await;
+        });
 }
