@@ -65,12 +65,23 @@ impl Refused {
 type Result<T> = std::result::Result<T, Refused>;
 
 /// Writes `value` at `point` (a point of the request itself).
-pub fn write(src: &Source<'_>, point: &Point, value: &[u8], mode: Mode) -> Result<Changes> {
+///
+/// `raw` is raw payload mode (bn-1iab, [`super::Options::raw`]): a query,
+/// form or multipart write skips the bn-26rd guards against a request
+/// teapot's own readers find ambiguous (the `;` escape, the file name
+/// refusals and escape, the read-again refusal). Every other check stays.
+pub fn write(
+    src: &Source<'_>,
+    point: &Point,
+    value: &[u8],
+    mode: Mode,
+    raw: bool,
+) -> Result<Changes> {
     let mut changes = Changes::default();
     let escaped = match point.location {
-        Location::Query => query(src, point, value, mode, &mut changes)?,
+        Location::Query => query(src, point, value, mode, raw, &mut changes)?,
         Location::Path => path(src, point, value, mode, &mut changes)?,
-        Location::Form => form(src, point, value, mode, &mut changes)?,
+        Location::Form => form(src, point, value, mode, raw, &mut changes)?,
         Location::Json => json(src, point, value, &mut changes)?,
         Location::Xml => {
             whole_body(src)?;
@@ -79,7 +90,7 @@ pub fn write(src: &Source<'_>, point: &Point, value: &[u8], mode: Mode) -> Resul
         Location::Multipart => {
             let analysis = whole_body(src)?;
             same_part(&analysis, point)?;
-            multipart(src, point, value, &mut changes)?
+            multipart(src, point, value, raw, &mut changes)?
         }
         Location::Cookie => cookie(src, point, value, &mut changes)?,
         Location::Header => header(src, point, value, &mut changes)?,
@@ -246,6 +257,7 @@ fn query(
     point: &Point,
     value: &[u8],
     mode: Mode,
+    raw: bool,
     changes: &mut Changes,
 ) -> Result<usize> {
     let line = line_of(src)?;
@@ -256,15 +268,17 @@ fn query(
         .ok_or_else(|| Refused::stale("the request has no query"))?;
     let (start, end) = ranged(point, Part::Query, qs, qe)?;
     check_raw(&target[start..end], point)?;
-    let (enc, escaped) = encode_url(value, mode, b"&#;");
+    // bn-1iab: raw payload mode writes a `;` as it is.
+    let also: &[u8] = if raw { b"&#" } else { b"&#;" };
+    let (enc, escaped) = encode_url(value, mode, also);
     let enc = with_equals(target, start, end, enc);
     let spliced = splice(target, start, end, &enc);
     // bn-26rd (review th-es91ee): the result is read again, and refused if
-    // the query is cut or ambiguous.
+    // the query is cut or ambiguous (not in raw payload mode, bn-1iab).
     let edited = Layout::of(&spliced)
         .query
         .map_or(&[][..], |(s, e)| &spliced[s..e]);
-    if crate::shape::query_cut(edited) {
+    if !raw && crate::shape::query_cut(edited) {
         return Err(Refused::new(
             SkipReason::UnwritableBytes,
             "the query would not be read whole after this write (a size cap or a raw `;`)",
@@ -306,17 +320,20 @@ fn form(
     point: &Point,
     value: &[u8],
     mode: Mode,
+    raw: bool,
     changes: &mut Changes,
 ) -> Result<usize> {
     let (start, end) = ranged(point, Part::Body, 0, src.body.len())?;
     check_raw(&src.body[start..end], point)?;
-    let (enc, escaped) = encode_url(value, mode, b"&;");
+    // bn-1iab: raw payload mode writes a `;` as it is.
+    let also: &[u8] = if raw { b"&" } else { b"&;" };
+    let (enc, escaped) = encode_url(value, mode, also);
     let enc = with_equals(src.body, start, end, enc);
     let spliced = splice(src.body, start, end, &enc);
     // bn-26rd (review th-es91ee): the form is read again, and refused if it
-    // is cut or ambiguous.
+    // is cut or ambiguous (not in raw payload mode, bn-1iab).
     let read = crate::shape::body_analysis(&src.request.headers, &spliced);
-    if read.analysis.truncated || read.doubtful {
+    if !raw && (read.analysis.truncated || read.doubtful) {
         return Err(Refused::new(
             SkipReason::UnwritableBytes,
             "the form would not be read whole after this write (a size cap or a raw `;`)",
@@ -443,13 +460,18 @@ fn content_types<'a>(src: &'a Source<'_>) -> Vec<&'a [u8]> {
 /// body (the `Content-Type` did not parse), the bytes written decide it: a
 /// NUL or bytes that are not UTF-8 make `core::sniff` call the body binary,
 /// and every part's point would be gone (bn-21ea).
-fn still_multipart(src: &Source<'_>, boundary: Option<&str>, edited: Vec<u8>) -> Result<Vec<u8>> {
-    // bn-26rd (review th-s9c2x4): and the body must still read whole.
+fn still_multipart(
+    src: &Source<'_>,
+    boundary: Option<&str>,
+    edited: Vec<u8>,
+    raw: bool,
+) -> Result<Vec<u8>> {
+    // bn-26rd (review th-s9c2x4): and the body must still read whole, unless
+    // raw payload mode asked for an ambiguous body (bn-1iab). The boundary
+    // must hold in either mode.
     let read = crate::shape::body_analysis(&src.request.headers, &edited);
-    if multipart_boundary(&content_types(src), &edited).as_deref() == boundary
-        && !read.analysis.truncated
-        && !read.doubtful
-    {
+    let whole = raw || (!read.analysis.truncated && !read.doubtful);
+    if multipart_boundary(&content_types(src), &edited).as_deref() == boundary && whole {
         return Ok(edited);
     }
     Err(Refused::new(
@@ -462,11 +484,12 @@ fn multipart(
     src: &Source<'_>,
     point: &Point,
     value: &[u8],
+    raw: bool,
     changes: &mut Changes,
 ) -> Result<usize> {
     let boundary = boundary(src);
     if point.file {
-        return file_name(src, point, value, boundary.as_deref(), changes);
+        return file_name(src, point, value, boundary.as_deref(), raw, changes);
     }
     let (start, end) = ranged(point, Part::Body, 0, src.body.len())?;
     if let Some(boundary) = &boundary {
@@ -479,7 +502,7 @@ fn multipart(
         }
     }
     let edited = splice(src.body, start, end, value);
-    changes.body = Some(still_multipart(src, boundary.as_deref(), edited)?);
+    changes.body = Some(still_multipart(src, boundary.as_deref(), edited, raw)?);
     Ok(0)
 }
 
@@ -539,6 +562,7 @@ fn file_name(
     point: &Point,
     value: &[u8],
     boundary: Option<&str>,
+    raw: bool,
     changes: &mut Changes,
 ) -> Result<usize> {
     let Address::Name { name, occurrence } = &point.address else {
@@ -552,7 +576,9 @@ fn file_name(
     }
     // A quote or backslash would need an escape, and parsers read an escape
     // differently (th-3ib4u6): the reader treats the result as ambiguous.
-    if value.iter().any(|b| matches!(b, b'"' | b'\\')) {
+    // Raw payload mode (bn-1iab) writes them, and the bytes below, as they
+    // are: that is the test.
+    if !raw && value.iter().any(|b| matches!(b, b'"' | b'\\')) {
         return Err(Refused::new(
             SkipReason::UnwritableBytes,
             "a file name with a quote or a backslash needs an escape that parsers read differently",
@@ -560,9 +586,10 @@ fn file_name(
     }
     // bn-26rd (review th-s9c2x4): the reader takes only printable ASCII in a
     // part header, and a `'` or `;` in a value is ambiguous to it.
-    if value
-        .iter()
-        .any(|b| !(0x20..=0x7e).contains(b) || matches!(b, b'\'' | b';'))
+    if !raw
+        && value
+            .iter()
+            .any(|b| !(0x20..=0x7e).contains(b) || matches!(b, b'\'' | b';'))
     {
         return Err(Refused::new(
             SkipReason::UnwritableBytes,
@@ -584,9 +611,13 @@ fn file_name(
     let (start, end) = boundary
         .and_then(|b| filename_range(src.body, b, name, *occurrence))
         .ok_or_else(|| Refused::stale("this body has no such file part"))?;
-    let (bytes, escaped) = encode::quoted(value);
+    let (bytes, escaped) = if raw {
+        (value.to_vec(), 0)
+    } else {
+        encode::quoted(value)
+    };
     let edited = splice(src.body, start, end, &bytes);
-    changes.body = Some(still_multipart(src, boundary, edited)?);
+    changes.body = Some(still_multipart(src, boundary, edited, raw)?);
     Ok(escaped)
 }
 

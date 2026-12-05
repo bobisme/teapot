@@ -112,6 +112,10 @@ pub struct PointSet {
     pub body: Vec<u8>,
     /// Indexes into `points` of the positions, in position order.
     pub selected: Vec<usize>,
+    /// How each payload is written: the default, or raw payload mode
+    /// (`write.raw`, `--raw-payloads`, bn-1iab), which nothing sets
+    /// implicitly.
+    pub write: WriteOptions,
 }
 
 /// The positions of a run.
@@ -235,7 +239,7 @@ fn write_points(
     wire: Option<&[u8]>,
     assigns: &[(usize, &[u8])],
 ) -> Result<Message, Skip> {
-    let options = WriteOptions::default();
+    let options = set.write;
     let mut current: Option<(Request, Option<Vec<u8>>)> = None;
     // Last point of the request first: a payload that changes the structure
     // (a `/` in a path segment, a rewritten array) can only move what comes
@@ -302,6 +306,7 @@ impl PointSet {
             points: found,
             body,
             selected: Vec::new(),
+            write: WriteOptions::default(),
         }
     }
 

@@ -148,6 +148,9 @@ struct Stored {
     macro_each: Option<String>,
     #[serde(default)]
     earlier_steps: u64,
+    /// `--raw-payloads` (bn-1iab).
+    #[serde(default)]
+    raw_payloads: bool,
     positions: Vec<FuzzPosition>,
     payloads: Vec<String>,
     planned: u64,
@@ -176,6 +179,7 @@ fn base(stored: &Stored) -> FuzzReport {
         step: stored.step,
         macro_each: stored.macro_each.clone(),
         earlier_steps: stored.earlier_steps,
+        raw_payloads: stored.raw_payloads,
         positions: stored.positions.clone(),
         payloads: stored.payloads.clone(),
         planned: stored.planned,
@@ -571,6 +575,23 @@ fn check_options(args: &FuzzStartArgs) -> Result<(), CommandError> {
     if args.rate == Some(0) {
         return Err(bad("--rate must be at least 1".to_owned()));
     }
+    // bn-1iab: raw payload mode is for the point writer's payloads only.
+    if args.raw_payloads {
+        let other = if args.macro_name.is_some() {
+            Some("--macro")
+        } else if args.preset.is_some() {
+            Some("--preset")
+        } else if args.raw_file.is_some() {
+            Some("--raw-file (a template is already written exactly)")
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            return Err(bad(format!(
+                "--raw-payloads is for --at positions on a flow, not with {other}"
+            )));
+        }
+    }
     // bn-2ouu: --macro NAME --step N fuzzes a macro step's points.
     if args.macro_name.is_some() {
         return check_macro_options(args);
@@ -784,6 +805,7 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
             Positions::Template(template)
         } else {
             let mut set = PointSet::of(&flow.request, body.as_deref(), point_options(&args.at));
+            set.write.raw = args.raw_payloads;
             set.choose(&specs).map_err(|e| {
                 usage(reasons::BAD_AT, format!("--at: {e}")).with_fix(CommandLine::with_classed(
                     "teapot params list --host {}",
@@ -840,6 +862,13 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
             "Content discovery sends without login credentials to protect shared sessions."
                 .to_owned(),
         );
+    }
+
+    if args.raw_payloads {
+        notes.push(format!(
+            "raw payload mode: payloads are written as they are, even where the request becomes ambiguous to teapot's readers; each payload flow is tagged `{}` and redacted exports mask its doubtful query and body whole",
+            teapot_core::flow::RAW_PAYLOAD_TAG
+        ));
     }
 
     // The shape and the budget.
@@ -901,6 +930,7 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
         step: None,
         macro_each: None,
         earlier_steps: 0,
+        raw_payloads: args.raw_payloads,
         source: if content_plan.is_some() {
             content::PRESET.to_owned()
         } else {
@@ -955,6 +985,7 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
             extract,
             content: content_plan,
             macro_plan: None,
+            raw_payloads: args.raw_payloads,
         },
         spec,
         session: if raw { None } else { chosen.reference },
@@ -1099,6 +1130,7 @@ fn prepare_macro(
         step: Some(step_no),
         macro_each: Some(each.as_str().to_owned()),
         earlier_steps: earlier,
+        raw_payloads: false,
         positions: positions.describe(),
         payloads: sources.iter().map(|p| clip(p)).collect(),
         planned,
@@ -1157,6 +1189,7 @@ fn prepare_macro(
                 point_opts,
                 earlier,
             }),
+            raw_payloads: false,
         },
         spec,
         session: chosen.reference,
@@ -1575,6 +1608,7 @@ fn shown(
                 step: None,
                 macro_each: None,
                 earlier_steps: 0,
+                raw_payloads: false,
                 positions: Vec::new(),
                 payloads: Vec::new(),
                 planned: 0,

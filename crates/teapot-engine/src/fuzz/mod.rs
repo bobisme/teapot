@@ -57,7 +57,7 @@ use teapot_core::baseline::{
 };
 use teapot_core::challenge::Matcher;
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
-use teapot_core::flow::{Destination, FlowId, Headers, Origin, Request, Response};
+use teapot_core::flow::{Destination, FlowId, Headers, Origin, RAW_PAYLOAD_TAG, Request, Response};
 use teapot_core::fuzz::payloads::Payload;
 use teapot_core::fuzz::rules::{ExtractRule, MatchRule, Shape};
 use teapot_core::session::SessionRef;
@@ -131,6 +131,11 @@ pub struct Plan {
     /// `--macro NAME --step N` (bn-2ouu): the macro whose step N is fuzzed;
     /// `None` for every other run.
     pub macro_plan: Option<MacroPlan>,
+    /// `--raw-payloads` (bn-1iab): the payloads are written in raw payload
+    /// mode (the point set's `write.raw`), and every payload flow is tagged
+    /// [`RAW_PAYLOAD_TAG`] besides `fuzz`. The baseline's flows are the
+    /// original request and are not tagged.
+    pub raw_payloads: bool,
 }
 
 pub use crate::macros::step::MacroEach;
@@ -317,9 +322,22 @@ fn decoded(headers: &Headers, wire: &[u8]) -> Vec<u8> {
     }
 }
 
+/// The tags of a fuzz flow: `fuzz`, and [`RAW_PAYLOAD_TAG`] for a payload
+/// written in raw payload mode (bn-1iab).
+fn tags(raw_payload: bool) -> Vec<String> {
+    let mut tags = vec![TAG.to_owned()];
+    if raw_payload {
+        tags.push(RAW_PAYLOAD_TAG.to_owned());
+    }
+    tags
+}
+
 /// One admission and one send. `Err` is a [`Stop`]. `caller_set` are the
 /// names the caller set itself (a macro's substitutions), which the session's
 /// CSRF tracking leaves alone; it is empty for an ordinary fuzz request.
+/// `raw_payload`: the message was written in raw payload mode (bn-1iab), so
+/// its flow is tagged [`RAW_PAYLOAD_TAG`] too. Nothing else about the send
+/// changes: the same admission, the same session sender and its checks.
 #[allow(
     clippy::too_many_arguments,
     reason = "the send's context, its message and label, and the run's counters"
@@ -332,6 +350,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     message: Message,
     label: String,
     caller_set: &BTreeSet<String>,
+    raw_payload: bool,
     written: &mut u64,
 ) -> Result<Got, Stop> {
     let destination = &target.destination;
@@ -357,7 +376,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     send.label = label;
     send.follow = 0;
     send.keep_answer = true;
-    send.tags = vec![TAG.to_owned()];
+    send.tags = tags(raw_payload);
     send.job = Some(job.id());
     let mut options = SendOptions::default().in_job(job.clone());
     if !caller_set.is_empty() {
@@ -646,6 +665,7 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
                 message,
                 label,
                 &BTreeSet::new(),
+                false,
                 &mut out.sent,
             )
             .await
@@ -728,6 +748,7 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
             message,
             label,
             &BTreeSet::new(),
+            plan.raw_payloads,
             &mut out.sent,
         )
         .await
@@ -859,7 +880,19 @@ pub async fn run_macro<R: Resolve + 'static, D: Dial>(
                 body: built.body,
             };
             let label = format!("fuzz {flow_label}: original {n}");
-            match send_one(cx, env, job, target, message, label, &caller, &mut out.sent).await {
+            match send_one(
+                cx,
+                env,
+                job,
+                target,
+                message,
+                label,
+                &caller,
+                false,
+                &mut out.sent,
+            )
+            .await
+            {
                 Ok(Got::Answer(a)) => {
                     recorded.get_or_insert_with(|| class_word(a.status, a.blocked));
                     answers.push(*a);
@@ -962,7 +995,19 @@ pub async fn run_macro<R: Resolve + 'static, D: Dial>(
                 }
             };
             let label = format!("fuzz {flow_label}: payload {}", seq + 1);
-            match send_one(cx, env, job, target, message, label, &caller, &mut out.sent).await {
+            match send_one(
+                cx,
+                env,
+                job,
+                target,
+                message,
+                label,
+                &caller,
+                false,
+                &mut out.sent,
+            )
+            .await
+            {
                 Ok(Got::Answer(a)) => {
                     let class = class_word(a.status, a.blocked);
                     let rec = *recorded.get_or_insert(class);

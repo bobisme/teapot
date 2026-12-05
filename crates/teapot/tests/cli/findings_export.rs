@@ -1685,3 +1685,114 @@ fn walk(root: &Value, schema: &Value, v: &Value, path: &str, errors: &mut Vec<St
         }
     }
 }
+
+/// A multipart upload to `/upload` with `body`.
+fn upload(body: &[u8]) -> Spec<'_> {
+    Spec {
+        method: "POST",
+        target: b"/upload",
+        request_headers: vec![
+            ("host", b"shop.example.test"),
+            ("content-type", b"multipart/form-data; boundary=B"),
+        ],
+        request_body: Some(body),
+        status: 200,
+        response_headers: vec![("content-type", b"text/plain")],
+        response_body: Some(b"ok"),
+    }
+}
+
+/// bn-1iab: a request sent in raw payload mode (its flow tagged
+/// `raw-payload`) may be deliberately ambiguous. Every redacted findings
+/// export masks its doubtful body whole and says it was sent that way;
+/// `findings show` says so too. The same body untagged keeps the plain part
+/// before the doubt, so the tag is what masks it.
+#[test]
+fn raw_payload_evidence_is_masked_whole_and_named_in_every_format() {
+    const TAGGED: &str = "RAWTAGGED1iab";
+    const PLAIN: &str = "RAWPLAIN1iab";
+    let body = |marker: &str| {
+        format!(
+            "--B\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n{marker}\r\n--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\".php\"\r\nContent-Type: text/plain\r\n\r\nx\r\n--B--\r\n"
+        )
+    };
+    let (tagged_body, plain_body) = (body(TAGGED), body(PLAIN));
+    let flows = [
+        flow(&upload(tagged_body.as_bytes())),
+        flow(&upload(plain_body.as_bytes())),
+    ];
+    let w = World::new();
+    w.fill(&flows, |conn| {
+        conn.execute(
+            "INSERT INTO flow_tags (flow_id, tag) VALUES (1, ?1)",
+            [teapot_core::flow::RAW_PAYLOAD_TAG],
+        )
+        .expect("tag");
+        for (n, flow) in [(1, 1), (2, 2)] {
+            let f = finding(
+                "upload.name",
+                Severity::Medium,
+                &format!("File name probe {n}"),
+                "The file name was reflected.",
+                endpoint(SHAPE_A, "shop.example.test", "POST", "/upload"),
+                None,
+                &[(flow, EvidenceRole::Evidence)],
+            );
+            record(conn, &f, None, n);
+        }
+    });
+    for format in ["json", "sarif", "markdown"] {
+        for bodies in [false, true] {
+            let mut args = vec!["--as", format];
+            if bodies {
+                args.push("--bodies");
+            }
+            let out = w.export(&args);
+            assert!(!out.contains(TAGGED), "{format} bodies={bodies}: {out}");
+        }
+    }
+    let doc = w.export_json(&["--bodies"]);
+    let text = doc.to_string();
+    assert!(
+        text.contains(PLAIN),
+        "the untagged twin keeps its plain part"
+    );
+    let evidence: Vec<&Value> = doc["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|f| f["evidence"].as_array().into_iter().flatten())
+        .collect();
+    let raw: Vec<Option<u64>> = evidence
+        .iter()
+        .filter(|e| e["raw_payload"] == json!(true))
+        .map(|e| e["flow"].as_u64())
+        .collect();
+    assert_eq!(raw, vec![Some(1)], "{text}");
+    let markdown = w.export(&["--as", "markdown"]);
+    assert_eq!(
+        markdown.matches("sent in raw payload mode").count(),
+        1,
+        "{markdown}"
+    );
+    // `findings show` names it, in text and JSON.
+    let shown = w.run(&["findings", "show", "1"]);
+    assert_eq!(code(&shown), 0, "{}", stderr(&shown));
+    assert!(
+        stdout(&shown).contains("sent in raw payload mode"),
+        "{}",
+        stdout(&shown)
+    );
+    let shown = w.run(&["findings", "show", "2"]);
+    assert!(
+        !stdout(&shown).contains("raw payload"),
+        "{}",
+        stdout(&shown)
+    );
+    let shown = w.run(&["findings", "show", "1", "--json"]);
+    assert!(
+        stdout(&shown).contains("\"raw_payload\":true"),
+        "{}",
+        stdout(&shown)
+    );
+}

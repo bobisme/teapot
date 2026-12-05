@@ -137,6 +137,11 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "raw_payloads": {
+            "default": false,
+            "description": "Raw payload mode (with `--at` only): write each payload's bytes as\nthey are where they make the request ambiguous to teapot's own\nreaders: a `;` in a query or form value (not `%3B`), a quote,\nbackslash, `'`, `;` or other byte in a file name (not refused or\nescaped), and a query, form or multipart result that reads cut or\ndoubtful. Every flow it sends is tagged `raw-payload` and redacted\nexports mask its doubtful query and body whole. Scope, the pass and\nevery send check are unchanged.",
+            "type": "boolean"
+          },
           "ref": {
             "default": null,
             "description": "A caller reference for this job. Each originated request is charged\nas its own Hallpass debit and can be verified with `jobs lookup`.",
@@ -569,6 +574,10 @@ expression: pretty(schema)
               "$ref": "#/$defs/FuzzPosition"
             },
             "type": "array"
+          },
+          "raw_payloads": {
+            "description": "Raw payload mode (`--raw-payloads`): payloads are written as they\nare, and each payload flow is tagged `raw-payload`. Left out when\nfalse.",
+            "type": "boolean"
           },
           "reason": {
             "description": "Why it ended, when it did not complete (`budget-requests`,\n`operator`, `original-blocked`, ...).",

@@ -157,7 +157,10 @@ fn writing_the_original_value_gives_the_original_bytes_for_every_point() {
         let found = extraction(&request, &body);
         for point in &found.points {
             let src = Source::new(&request, &body, &found.points);
-            let jwt = Options { jwt: true };
+            let jwt = Options {
+                jwt: true,
+                raw: false,
+            };
             let outcome = write(&src, point, point.value.as_bytes(), &jwt, None);
             let Some(edited) = &outcome.edited else {
                 // Only an absent header or an empty element may say no.
@@ -429,7 +432,15 @@ fn a_jwt_payload_is_read_only_until_the_check_asks() {
     assert_eq!(outcome.report.skip, Some(SkipReason::ReadOnly));
     assert_eq!(outcome.report.encoding, ["jwt"]);
 
-    let (outcome, wire) = put_with(&raw, id, b"mallory", Options { jwt: true });
+    let (outcome, wire) = put_with(
+        &raw,
+        id,
+        b"mallory",
+        Options {
+            jwt: true,
+            raw: false,
+        },
+    );
     let wire = text(&wire.unwrap_or_default());
     let token = jwt();
     let parts: Vec<&str> = token.split('.').collect();
@@ -725,7 +736,10 @@ fn check_any_payload(payload: &[u8]) -> Result<(), TestCaseError> {
         let (request, body) = captured(&raw);
         let found = extraction(&request, &body);
         let src = Source::new(&request, &body, &found.points);
-        let jwt = Options { jwt: true };
+        let jwt = Options {
+            jwt: true,
+            raw: false,
+        };
         for point in &found.points {
             let outcome = write(&src, point, payload, &jwt, None);
             prop_assert_eq!(outcome.written(), outcome.report.status == Status::Written);
@@ -1641,5 +1655,170 @@ mod php_cases {
         }
         let (ok, _) = put(&raw, &id, b"fine-name.txt");
         assert!(ok.edited.is_some());
+    }
+}
+
+// ---- bn-1iab: raw payload mode ------------------------------------------------
+
+mod raw_payload {
+    use super::*;
+    use crate::shape::MAX_VALUE;
+
+    const RAW: Options = Options {
+        jwt: false,
+        raw: true,
+    };
+
+    /// The edited body of a write, as the readers see it.
+    fn body_of(outcome: &Outcome) -> Vec<u8> {
+        outcome
+            .edited
+            .as_ref()
+            .and_then(|e| e.body().map(<[u8]>::to_vec))
+            .unwrap_or_default()
+    }
+
+    fn ids(raw: &[u8]) -> (String, String) {
+        let found = query_form_points(raw);
+        let q = found.iter().find(|i| i.starts_with("p1:query:")).cloned();
+        let f = found.iter().find(|i| i.starts_with("p1:form:")).cloned();
+        (
+            q.unwrap_or_else(|| panic!("no query point")),
+            f.unwrap_or_else(|| panic!("no form point")),
+        )
+    }
+
+    /// The opt-in is explicit: the default options are not raw, so every
+    /// caller that does not ask (`Options::default()`) keeps the guards.
+    #[test]
+    fn the_default_is_not_raw_and_still_refuses_and_encodes() {
+        assert!(!Options::default().raw);
+        // A `;` in a query or form payload is written %3B.
+        let raw = form_post("/f?a=1", "c=3");
+        let (q, f) = ids(&raw);
+        for id in [&q, &f] {
+            let (outcome, wire) = put(&raw, id, b"x;is_admin=true");
+            let wire = text(&wire.unwrap_or_default());
+            assert!(wire.contains("x%3Bis_admin=true"), "{id}: {wire}");
+            assert!(!outcome.report.notes.contains(&WriteNote::RawPayload));
+        }
+        // A query or form left cut is refused.
+        let (over, _) = put(&raw, &q, &vec![b'v'; MAX_VALUE + 1]);
+        assert_eq!(over.report.skip, Some(SkipReason::UnwritableBytes));
+        // A file name with a quote, backslash, `'`, `;` or a byte that is not
+        // printable ASCII is refused.
+        let multipart = multipart_request();
+        for bad in [&b"a\".php"[..], b"..\\x", b"o'tp", b"a;b.php", b"a\x01"] {
+            let (outcome, wire) = put(&multipart, "p1:multipart:avatar", bad);
+            assert!(wire.is_none(), "{bad:?}");
+            assert_eq!(outcome.report.skip, Some(SkipReason::UnwritableBytes));
+        }
+        // A multipart value the reader would read cut is refused.
+        let (outcome, _) = put(&multipart, "p1:multipart:title", &vec![b'v'; MAX_VALUE + 1]);
+        assert_eq!(outcome.report.skip, Some(SkipReason::BreaksFraming));
+    }
+
+    #[test]
+    fn a_semicolon_in_a_query_or_form_is_written_as_it_is() {
+        let raw = form_post("/f?a=1", "c=3");
+        let (q, f) = ids(&raw);
+        for id in [&q, &f] {
+            let (outcome, wire) = put_with(&raw, id, b"x;is_admin=true", RAW);
+            let wire = text(&wire.unwrap_or_default());
+            assert!(wire.contains("x;is_admin=true"), "{id}: {wire}");
+            assert!(!wire.contains("%3B"), "{id}: {wire}");
+            assert!(outcome.report.notes.contains(&WriteNote::RawPayload));
+        }
+        let (_, wire) = put_with(&raw, &q, b"x;y", RAW);
+        assert!(text(&wire.unwrap_or_default()).starts_with("POST /f?a=x;y HTTP/1.1\r\n"));
+        // The readers are not loosened: the result reads ambiguous.
+        assert!(crate::shape::query_cut(b"a=x;y"));
+        let (outcome, wire) = put_with(&raw, &f, b"x;y", RAW);
+        assert!(text(&wire.unwrap_or_default()).ends_with("\r\n\r\nc=x;y"));
+        let body = body_of(&outcome);
+        let read = crate::shape::body_analysis(
+            &outcome
+                .edited
+                .as_ref()
+                .map_or_else(Default::default, |e| e.request.headers.clone()),
+            &body,
+        );
+        assert!(read.doubtful || read.analysis.truncated);
+        // A query left over the cap is written too.
+        let (over, _) = put_with(&raw, &q, &vec![b'v'; MAX_VALUE + 1], RAW);
+        assert!(over.edited.is_some());
+    }
+
+    #[test]
+    fn a_quote_backslash_or_semicolon_file_name_is_written_exactly() {
+        let multipart = multipart_request();
+        for name in [
+            &b"a\".php"[..],
+            b"..\\..\\x.php",
+            b"a;b.php",
+            b"o'tp",
+            b"a\x01",
+        ] {
+            let (outcome, _) = put_with(&multipart, "p1:multipart:avatar", name, RAW);
+            assert!(outcome.edited.is_some(), "{name:?}: {:?}", outcome.report);
+            assert!(outcome.report.notes.contains(&WriteNote::RawPayload));
+            let body = body_of(&outcome);
+            let mut want = b"name=\"avatar\"; filename=\"".to_vec();
+            want.extend_from_slice(name);
+            want.extend_from_slice(b"\"\r\nContent-Type: image/png");
+            assert!(
+                memchr::memmem::find(&body, &want).is_some(),
+                "{name:?}: {}",
+                text(&body)
+            );
+        }
+        // The reader still doubts such a body (it is not loosened).
+        let (outcome, _) = put_with(&multipart, "p1:multipart:avatar", b"a\".php", RAW);
+        let headers = outcome
+            .edited
+            .as_ref()
+            .map_or_default(|e| e.request.headers.clone());
+        let read = crate::shape::body_analysis(&headers, &body_of(&outcome));
+        assert!(read.doubtful || read.analysis.truncated);
+    }
+
+    #[test]
+    fn a_multipart_splice_may_leave_the_body_ambiguous() {
+        let multipart = multipart_request();
+        let long = vec![b'v'; MAX_VALUE + 1];
+        let (outcome, _) = put_with(&multipart, "p1:multipart:title", &long, RAW);
+        assert!(outcome.edited.is_some(), "{:?}", outcome.report);
+        let body = body_of(&outcome);
+        let mut want = b"name=\"title\"\r\n\r\n".to_vec();
+        want.extend_from_slice(&long);
+        want.extend_from_slice(b"\r\n--B\r\n");
+        assert!(memchr::memmem::find(&body, &want).is_some());
+        let headers = outcome
+            .edited
+            .as_ref()
+            .map_or_default(|e| e.request.headers.clone());
+        let read = crate::shape::body_analysis(&headers, &body);
+        assert!(read.doubtful || read.analysis.truncated);
+    }
+
+    /// Raw payload mode drops only the ambiguity guards: what would break
+    /// the request or its framing is still refused.
+    #[test]
+    fn framing_and_line_breaks_are_still_refused() {
+        let multipart = multipart_request();
+        let (outcome, _) = put_with(&multipart, "p1:multipart:avatar", b"a\r\nX: y", RAW);
+        assert_eq!(outcome.report.skip, Some(SkipReason::UnwritableBytes));
+        let (outcome, _) = put_with(&multipart, "p1:multipart:avatar", b"x--Bx", RAW);
+        assert_eq!(outcome.report.skip, Some(SkipReason::BreaksFraming));
+        let (outcome, _) = put_with(&multipart, "p1:multipart:title", b"x\r\n--B--", RAW);
+        assert_eq!(outcome.report.skip, Some(SkipReason::BreaksFraming));
+        let json = json_request(JSON);
+        let (outcome, _) = put_with(&json, "p1:header:user-agent", b"a\r\nX: y", RAW);
+        assert_eq!(outcome.report.skip, Some(SkipReason::UnwritableBytes));
+        // A query keeps its line: a space or line break is still escaped.
+        let raw = form_post("/f?a=1", "c=3");
+        let (q, _) = ids(&raw);
+        let (_, wire) = put_with(&raw, &q, b"a b\r\n", RAW);
+        assert!(text(&wire.unwrap_or_default()).starts_with("POST /f?a=a%20b%0D%0A HTTP/1.1\r\n"));
     }
 }

@@ -8,7 +8,8 @@
 //! sniper|pitchfork|cluster`, `--match <filter>`, `--extract <rule>`,
 //! `--session`, `--preset content` (bn-2b2e), `--macro NAME --step N`
 //! (bn-2ouu), `--max-requests`, `--max-time`, `--rate`, `--wait`,
-//! `--dry-run`, and `--methods all --yes` for a non-GET/HEAD base request.
+//! `--dry-run`, `--methods all --yes` for a non-GET/HEAD base request, and
+//! `--raw-payloads` (bn-1iab: raw payload mode, with `--at` only).
 //!
 //! # What a run is
 //!
@@ -243,6 +244,16 @@ pub struct FuzzStartArgs {
     /// Requests a second to the host, at most `[jobs] rate`.
     #[serde(default)]
     pub rate: Option<u32>,
+    /// Raw payload mode (with `--at` only): write each payload's bytes as
+    /// they are where they make the request ambiguous to teapot's own
+    /// readers: a `;` in a query or form value (not `%3B`), a quote,
+    /// backslash, `'`, `;` or other byte in a file name (not refused or
+    /// escaped), and a query, form or multipart result that reads cut or
+    /// doubtful. Every flow it sends is tagged `raw-payload` and redacted
+    /// exports mask its doubtful query and body whole. Scope, the pass and
+    /// every send check are unchanged.
+    #[serde(default)]
+    pub raw_payloads: bool,
     /// Show the contained browser when a challenge needs operator action.
     #[serde(default)]
     pub headed: bool,
@@ -391,6 +402,11 @@ pub struct FuzzReport {
     /// Steps run before the fuzzed one (`step - 1`); 0 without `--macro`.
     #[serde(default)]
     pub earlier_steps: u64,
+    /// Raw payload mode (`--raw-payloads`): payloads are written as they
+    /// are, and each payload flow is tagged `raw-payload`. Left out when
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_payloads: bool,
     /// The positions.
     pub positions: Vec<FuzzPosition>,
     /// The payload sources as given (`range:1-100`, a file path, ...).
@@ -518,7 +534,9 @@ impl Command for FuzzStart {
          --wait follows it to the end; Ctrl-C stops the run while waiting; `teapot fuzz stop` stops a detached run. Positions: --at (repeat it for more: `query:id`, \
          `json:user.role`, `header:X-Api`, `cookie:sid`, `path:2`, `class:query,body`, `all`) writes the \
          payload through the point writer, which escapes only what the location cannot carry (a space in a query, a quote in JSON) \
-         and never touches `%` or `+`; or --raw-file FILE, a request template whose `§...§` pairs are the positions, written exactly as \
+         and never touches `%` or `+` (--raw-payloads writes the bytes it would refuse or turn into %3B because they make the request \
+         ambiguous: a `;` in a query or form, a quote, backslash or `;` in a file name; each such flow is tagged raw-payload and \
+         masked whole in redacted exports); or --raw-file FILE, a request template whose `§...§` pairs are the positions, written exactly as \
          the file has it (no escaping, no Content-Length correction: it is for requests the writer would not make; a position's \
          default is the text between the marks). Payloads: --payloads takes a file (one per line, at most 4096 bytes a line), \
          range:A-B[:STEP], list:NAME (bundled) or cmd:NAME (a Lua command that only returns values and must not send: a send is refused with not-in-payload); at most 100,000 a source. --mode sniper (default) \

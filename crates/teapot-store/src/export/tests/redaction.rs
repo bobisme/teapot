@@ -2450,3 +2450,103 @@ mod php_cases {
         }
     }
 }
+
+// ---- bn-1iab: a request sent in raw payload mode -------------------------
+
+const RAW_M: &str = "PLANTED-raw-payload-4e1b";
+
+/// Requests raw payload mode can send, each with the marker in a plain
+/// (not sensitive) place the ordinary rules would keep: before the doubt in
+/// a multipart body, and in a query read cut by its size cap.
+fn raw_payload_flows(tagged: bool) -> Vec<(&'static str, Flow)> {
+    let multipart = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n{RAW_M}\r\n--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\".php\"\r\nContent-Type: text/plain\r\n\r\nx\r\n--B--\r\n"
+    );
+    let long = "v".repeat(teapot_core::shape::MAX_VALUE + 1);
+    let target = format!("/q?a={long}&note={RAW_M}");
+    let form = format!("a=1;note={RAW_M}");
+    let flows = vec![
+        (
+            "multipart",
+            request(
+                "POST",
+                b"/m",
+                "HTTP/1.1",
+                &[
+                    (b"Host", b"api.test"),
+                    (b"Content-Type", b"multipart/form-data; boundary=B"),
+                    (b"Content-Length", b"auto"),
+                ],
+                Some(multipart.as_bytes()),
+            ),
+        ),
+        (
+            "query",
+            request(
+                "GET",
+                target.as_bytes(),
+                "HTTP/1.1",
+                &[(b"Host", b"api.test")],
+                None,
+            ),
+        ),
+        (
+            "form",
+            request(
+                "POST",
+                b"/f",
+                "HTTP/1.1",
+                &[
+                    (b"Host", b"api.test"),
+                    (b"Content-Type", b"application/x-www-form-urlencoded"),
+                    (b"Content-Length", b"auto"),
+                ],
+                Some(form.as_bytes()),
+            ),
+        ),
+    ];
+    flows
+        .into_iter()
+        .map(|(name, req)| {
+            let mut flow = mk(90, Scheme::Https, "api.test", 443, req.clone(), None);
+            flow.request_sent = Some(req);
+            flow.origin = teapot_core::flow::Origin::Fuzz;
+            flow.provenance = teapot_core::flow::Provenance::Originated;
+            flow.annotations.tags.insert("fuzz".to_owned());
+            if tagged {
+                flow.annotations
+                    .tags
+                    .insert(teapot_core::flow::RAW_PAYLOAD_TAG.to_owned());
+            }
+            (name, flow)
+        })
+        .collect()
+}
+
+#[test]
+fn a_raw_payload_request_is_masked_in_every_redacted_export() {
+    for (name, flow) in raw_payload_flows(true) {
+        let out = outputs(&flow, true);
+        assert!(!out.is_empty(), "{name}");
+        for (what, bytes) in &out {
+            assert!(
+                !contains(bytes, RAW_M),
+                "{name}: {what}: {}",
+                String::from_utf8_lossy(bytes)
+            );
+            assert!(contains(bytes, "[REDACTED]"), "{name}: {what}");
+        }
+    }
+}
+
+/// The tag is what masks the multipart body and the capped query whole:
+/// the ordinary rules keep the plain value before the doubt.
+#[test]
+fn the_ordinary_rules_keep_what_the_raw_payload_tag_masks() {
+    for (name, flow) in raw_payload_flows(false) {
+        let out = outputs(&flow, true);
+        let kept = out.iter().any(|(_, bytes)| contains(bytes, RAW_M));
+        // A raw `;` in a form is masked by the ordinary rules as well.
+        assert_eq!(kept, name != "form", "{name}");
+    }
+}

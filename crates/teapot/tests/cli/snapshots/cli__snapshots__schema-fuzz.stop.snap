@@ -369,6 +369,10 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "raw_payloads": {
+            "description": "Raw payload mode (`--raw-payloads`): payloads are written as they\nare, and each payload flow is tagged `raw-payload`. Left out when\nfalse.",
+            "type": "boolean"
+          },
           "reason": {
             "description": "Why it ended, when it did not complete (`budget-requests`,\n`operator`, `original-blocked`, ...).",
             "type": [

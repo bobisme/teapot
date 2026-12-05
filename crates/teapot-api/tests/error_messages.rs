@@ -675,6 +675,7 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("teapot-core/src/redact.rs", "strip_userinfo", RECORDED),
     ("teapot-core/src/redact.rs", "text_url_at", RECORDED),
+    ("teapot-core/src/redact.rs", "request_target", RECORDED),
     ("teapot-core/src/redact/url.rs", "authority", RECORDED),
     ("teapot-core/src/redact/url.rs", "param", RECORDED),
     ("teapot-core/src/redact/url.rs", "sensitive_pair", RECORDED),

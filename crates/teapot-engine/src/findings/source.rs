@@ -204,6 +204,7 @@ mod tests {
             role,
             note: serde_json::json!({}),
             at: time::macros::datetime!(2026-11-23 00:00:00 UTC),
+            raw_payload: false,
         }
     }
 

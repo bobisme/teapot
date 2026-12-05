@@ -361,6 +361,10 @@ pub struct EvidenceFlow {
     pub note: serde_json::Value,
     /// When it was recorded (RFC 3339).
     pub at: String,
+    /// The flow was sent in raw payload mode (`fuzz start --raw-payloads`):
+    /// its request may be deliberately ambiguous. Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_payload: bool,
 }
 
 /// The reproduction of a finding.

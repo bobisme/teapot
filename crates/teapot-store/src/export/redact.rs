@@ -24,7 +24,7 @@ impl RedactMessage for Redactor {
     /// head and the body. Notes anything that could not be checked.
     fn message(&self, msg: &mut Msg) {
         if let Line::Request { target, .. } = &mut msg.line {
-            *target = self.url(target);
+            *target = self.request_target(target);
         }
         self.headers(&mut msg.headers);
         if let Some(trailers) = &mut msg.trailers {
@@ -123,7 +123,7 @@ fn start_line(r: &Redactor, line: &[u8]) -> Vec<u8> {
     match (first, last) {
         (Some(f), Some(l)) if l > f && !body.starts_with(b"HTTP/") => {
             out.extend_from_slice(&body[..=f]);
-            out.extend_from_slice(&r.url(&body[f + 1..l]));
+            out.extend_from_slice(&r.request_target(&body[f + 1..l]));
             out.extend_from_slice(&body[l..]);
         }
         _ => out.extend_from_slice(&r.scrub(body)),

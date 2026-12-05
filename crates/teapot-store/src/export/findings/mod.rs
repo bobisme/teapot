@@ -771,6 +771,8 @@ pub struct EvidenceView {
     pub url: Option<String>,
     /// The response status, when there was one.
     pub status: Option<u16>,
+    /// The flow was sent in raw payload mode (bn-1iab).
+    pub raw_payload: bool,
 }
 
 /// One finding with its evidence, redacted as the export is.

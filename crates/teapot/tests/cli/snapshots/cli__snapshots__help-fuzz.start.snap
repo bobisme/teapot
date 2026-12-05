@@ -72,6 +72,15 @@ Options:
           A raw request template file: each `§...§` pair is a position (the text
           between is its default). Written exactly: no escaping and no
           `Content-Length` correction.
+      --raw-payloads
+          Raw payload mode (with `--at` only): write each payload's bytes as
+          they are where they make the request ambiguous to teapot's own
+          readers: a `;` in a query or form value (not `%3B`), a quote,
+          backslash, `'`, `;` or other byte in a file name (not refused or
+          escaped), and a query, form or multipart result that reads cut or
+          doubtful. Every flow it sends is tagged `raw-payload` and redacted
+          exports mask its doubtful query and body whole. Scope, the pass and
+          every send check are unchanged.
       --ref <REF>
           A caller reference for this job. Each originated request is charged
           as its own Hallpass debit and can be verified with `jobs lookup`.
@@ -122,11 +131,14 @@ ordinary run starts in the engine and returns its job id at once.
 Positions: --at (repeat it for more: `query:id`, `json:user.role`,
 `header:X-Api`, `cookie:sid`, `path:2`, `class:query,body`, `all`) writes the
 payload through the point writer, which escapes only what the location cannot
-carry (a space in a query, a quote in JSON) and never touches `%` or `+`; or
---raw-file FILE, a request template whose `§...§` pairs are the positions,
-written exactly as the file has it (no escaping, no Content-Length correction:
-it is for requests the writer would not make; a position's default is the text
-between the marks).
+carry (a space in a query, a quote in JSON) and never touches `%` or `+`
+(--raw-payloads writes the bytes it would refuse or turn into %3B because they
+make the request ambiguous: a `;` in a query or form, a quote, backslash or `;`
+in a file name; each such flow is tagged raw-payload and masked whole in
+redacted exports); or --raw-file FILE, a request template whose `§...§` pairs
+are the positions, written exactly as the file has it (no escaping, no
+Content-Length correction: it is for requests the writer would not make; a
+position's default is the text between the marks).
 
 Payloads: --payloads takes a file (one per line, at most 4096 bytes a line),
 range:A-B[:STEP], list:NAME (bundled) or cmd:NAME (a Lua command that only

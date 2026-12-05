@@ -101,6 +101,14 @@ pub fn validate_tag(tag: &str) -> Result<(), AnnotateError> {
             "the `clearance:` prefix is reserved for immutable flow provenance",
         ));
     }
+    // bn-1iab: teapot sets it on a request sent in raw payload mode, and
+    // redaction and findings read it, so a person can neither add nor
+    // remove it.
+    if tag == teapot_core::flow::RAW_PAYLOAD_TAG {
+        return Err(bad(
+            "it is reserved: teapot sets it on a request sent in raw payload mode",
+        ));
+    }
     if tag.starts_with('-') {
         return Err(bad(
             "it starts with `-`, which a command line reads as a flag",
@@ -299,7 +307,7 @@ mod tests {
         for good in ["todo", "sqli:suspected", "a/b", "v1.2", "über"] {
             assert!(validate_tag(good).is_ok(), "{good:?}");
         }
-        for reserved in ["clearance:api.example.test", "clearance:"] {
+        for reserved in ["clearance:api.example.test", "clearance:", "raw-payload"] {
             let error = validate_tag(reserved).expect_err("reserved provenance prefix");
             assert!(error.to_string().contains("reserved"), "{error}");
         }

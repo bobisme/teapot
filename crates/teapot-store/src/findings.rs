@@ -233,6 +233,9 @@ pub struct EvidenceRow {
     pub note: serde_json::Value,
     /// When.
     pub at: OffsetDateTime,
+    /// The flow was sent in raw payload mode (it carries the `raw-payload`
+    /// tag, bn-1iab): its request may be deliberately ambiguous.
+    pub raw_payload: bool,
 }
 
 /// One thing done to an endpoint, to record.
@@ -1006,11 +1009,13 @@ pub fn evidence(
     limit: usize,
 ) -> rusqlite::Result<Vec<EvidenceRow>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, finding, flow, job, role, note, at FROM finding_evidence \
-         WHERE finding = ?1 ORDER BY at, id LIMIT ?2",
+        "SELECT e.id, e.finding, e.flow, e.job, e.role, e.note, e.at, \
+         EXISTS (SELECT 1 FROM flow_tags t WHERE t.flow_id = e.flow AND t.tag = ?3) \
+         FROM finding_evidence e WHERE e.finding = ?1 ORDER BY e.at, e.id LIMIT ?2",
     )?;
     let limit = i64::try_from(limit.min(MAX_PAGE)).unwrap_or(1);
-    let rows = stmt.query_map(params![finding, limit], |r| {
+    let raw = teapot_core::flow::RAW_PAYLOAD_TAG;
+    let rows = stmt.query_map(params![finding, limit, raw], |r| {
         Ok(EvidenceRow {
             id: r.get(0)?,
             finding: r.get(1)?,
@@ -1019,6 +1024,7 @@ pub fn evidence(
             role: name_at(r, 4)?,
             note: json_at(r, 5)?,
             at: time_at(r, 6)?,
+            raw_payload: r.get(7)?,
         })
     })?;
     rows.collect()

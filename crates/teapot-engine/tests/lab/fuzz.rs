@@ -211,20 +211,38 @@ impl Store {
         self.supervisor.as_ref().expect("running").handle()
     }
 
-    /// Stops the writer and reads the rows of `job`.
-    fn finish(mut self, job: u64) -> Vec<ResultRow> {
+    /// Stops the writer and reads the rows of `job`, and the tags of each
+    /// of its flows in id order.
+    fn finish(mut self, job: u64) -> (Vec<ResultRow>, Vec<Vec<String>>) {
         if let Some(supervisor) = self.supervisor.take() {
             supervisor.shutdown().expect("writer");
         }
         let conn = open_read(&self.dir).expect("reader");
-        rows(
+        let found = rows(
             &conn,
             &Query {
                 job,
                 ..Query::default()
             },
         )
-        .expect("rows")
+        .expect("rows");
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.id, \
+                 (SELECT group_concat(t.tag, ',') FROM \
+                  (SELECT tag FROM flow_tags WHERE flow_id = f.id ORDER BY tag) t) \
+                 FROM flows f WHERE f.job = ?1 ORDER BY f.id",
+            )
+            .expect("flows query");
+        let flows = stmt
+            .query_map([i64::try_from(job).expect("job")], |r| {
+                let tags: Option<String> = r.get(1)?;
+                Ok(tags.map_or_default(|t| t.split(',').map(str::to_owned).collect()))
+            })
+            .expect("flows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("flow rows");
+        (found, flows)
     }
 }
 
@@ -413,6 +431,8 @@ struct Ctl {
 struct Ran<T> {
     out: T,
     rows: Vec<ResultRow>,
+    /// The tags of the job's flows, in id order.
+    flows: Vec<Vec<String>>,
     /// Units used by the run.
     units: u64,
     /// Requests the testbed read (its recorder).
@@ -539,11 +559,12 @@ where
             (out, CEILING - units.left().expect("metered"))
         });
     let ((job, out), units) = lab.output;
-    let rows = store.finish(job);
+    let (rows, flows) = store.finish(job);
     drop(dir);
     Ran {
         out,
         rows,
+        flows,
         units,
         testbed: peer.request_count(),
         job,
@@ -607,6 +628,7 @@ fn plan(host: &str, target: &str, at: &str, payloads: &[&str], baseline: u64) ->
         extract: Vec::new(),
         content: None,
         macro_plan: None,
+        raw_payloads: false,
     }
 }
 
@@ -717,6 +739,38 @@ fn a_refused_send_costs_no_unit_and_ends_the_run_with_its_row() {
     assert_eq!(ran.rows[0].status, None);
 }
 
+/// bn-1iab: raw payload mode changes the splice bytes and the tag, and
+/// nothing else: the origin reads the `;` as written, every payload flow is
+/// tagged `raw-payload` (the baseline's are not), and the same run without
+/// it writes `%3B` and tags nothing. Both go through the same admission.
+#[test]
+fn raw_payload_mode_sends_the_bytes_as_written_and_tags_the_flow() {
+    for raw in [false, true] {
+        let _turn = crate::testbed_spa::turn();
+        let ran = run_world(7, move |cx, ctl| async move {
+            let mut plan = plan(HOSTILE, "/r?x=1", "query:x", &["a;b=c"], 1);
+            if let Positions::Points(set) = &mut plan.positions {
+                set.write.raw = raw;
+            }
+            plan.raw_payloads = raw;
+            let (id, done, state) = fuzz(&cx, &ctl, &plan, 10).await;
+            (id, (done, state))
+        });
+        let (done, _) = &ran.out;
+        assert_eq!(done.sent, 2, "{done:?}");
+        let payload = if raw { "/r?x=a;b=c" } else { "/r?x=a%3Bb=c" };
+        assert_eq!(ran.hostile, ["/r?x=1", payload], "raw={raw}");
+        assert_eq!(ran.flows.len(), 2, "{:?}", ran.flows);
+        assert_eq!(ran.flows[0], ["fuzz"], "the baseline: {:?}", ran.flows);
+        let want: &[&str] = if raw {
+            &["fuzz", "raw-payload"]
+        } else {
+            &["fuzz"]
+        };
+        assert_eq!(ran.flows[1], want, "raw={raw}");
+    }
+}
+
 /// A hostile origin: 50 MiB, a lie about the length, bytes that are no
 /// HTTP, escape sequences in a header and the body. Every payload is a row,
 /// the run ends by itself, nothing panics, and the rows say what happened.
@@ -806,6 +860,7 @@ fn content_plan(dir: &str, words: &[String], baseline: u64) -> Plan {
         extract: Vec::new(),
         content: Some(built.content),
         macro_plan: None,
+        raw_payloads: false,
     }
 }
 

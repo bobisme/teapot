@@ -882,7 +882,10 @@ fn written(
         &target.source(),
         point,
         &edit.payload,
-        &write::Options { jwt: edit.jwt },
+        &write::Options {
+            jwt: edit.jwt,
+            raw: false,
+        },
         None,
     );
     let Some(edited) = outcome.edited else {

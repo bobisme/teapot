@@ -257,7 +257,7 @@ impl ExportOptions {
     /// identity is present in the upstream form; on originated flows there is
     /// no separate client form, so the one recorded request is also upstream.
     fn request_redactor(&self, flow: &Flow) -> Option<Redactor> {
-        let redactor = self.redactor_for_flow(flow)?;
+        let redactor = ambiguous_request(self.redactor_for_flow(flow)?, flow);
         let clearance = match self.view {
             msg::View::Upstream => flow.provenance.clearance_on_sent(),
             msg::View::Client => flow.provenance.clearance_on_received(),
@@ -270,17 +270,32 @@ impl ExportOptions {
     }
 
     fn raw_redactor(&self, flow: &Flow) -> Option<Redactor> {
-        let redactor = self.redactor_for_flow(flow)?;
+        let mut redactor = self.redactor_for_flow(flow)?;
         let clearance = match self.raw_part {
             RawPart::Request => flow.provenance.clearance_on_received(),
             RawPart::RequestSent | RawPart::Best => flow.provenance.clearance_on_sent(),
             RawPart::Response | RawPart::ResponseSent => false,
         };
+        if !matches!(self.raw_part, RawPart::Response | RawPart::ResponseSent) {
+            redactor = ambiguous_request(redactor, flow);
+        }
         Some(if clearance {
             redactor.with_clearance_identity()
         } else {
             redactor
         })
+    }
+}
+
+/// `redactor` for the request of `flow`: one sent in raw payload mode (its
+/// `raw-payload` tag, bn-1iab) may be deliberately ambiguous, so its
+/// doubtful query and body are masked whole
+/// ([`Redactor::with_ambiguous_request`]).
+pub(crate) fn ambiguous_request(redactor: Redactor, flow: &Flow) -> Redactor {
+    if flow.annotations.raw_payload() {
+        redactor.with_ambiguous_request()
+    } else {
+        redactor
     }
 }
 

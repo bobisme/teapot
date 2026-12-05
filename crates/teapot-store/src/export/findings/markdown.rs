@@ -314,6 +314,9 @@ fn finding_section(out: &mut dyn Write, f: &Exported) -> Result<(), ExportError>
             if let Some(status) = e.status {
                 let _ = write!(item, ", status {status}");
             }
+            if e.raw_payload {
+                item.push_str(", sent in raw payload mode");
+            }
             writeln!(out, "{item}")?;
         }
     }

@@ -32,3 +32,20 @@ pub struct Annotations {
     #[serde(default)]
     pub noise: NoiseClass,
 }
+
+/// The tag on a request sent in raw payload mode (bn-1iab).
+///
+/// `points::write::Options::raw` wrote it: its query or body may be
+/// deliberately ambiguous to teapot's own readers. Redacted exports mask such a
+/// request's doubtful query and body whole, and findings say so of their
+/// evidence. It is reserved: `flows tag` and `flows import` neither add nor
+/// remove it.
+pub const RAW_PAYLOAD_TAG: &str = "raw-payload";
+
+impl Annotations {
+    /// The flow carries [`RAW_PAYLOAD_TAG`].
+    #[must_use]
+    pub fn raw_payload(&self) -> bool {
+        self.tags.contains(RAW_PAYLOAD_TAG)
+    }
+}

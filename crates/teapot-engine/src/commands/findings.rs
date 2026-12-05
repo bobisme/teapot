@@ -811,6 +811,7 @@ fn evidence_flow(row: &EvidenceRow, mask: &Mask) -> EvidenceFlow {
         job: row.job,
         note: mask.json(&row.note),
         at: time_text(row.at),
+        raw_payload: row.raw_payload,
     }
 }
 
@@ -1010,7 +1011,12 @@ fn evidence_section(page: &mut String, d: &FindingDetail) {
             .flow
             .map_or_else(|| "(no flow)".to_owned(), |f| format!("flow {f}"));
         let job = ev.job.map_or_else(String::new, |j| format!("  job {j}"));
-        let _ = writeln!(page, "  {flow}  {}{job}", ev.role);
+        let raw = if ev.raw_payload {
+            "  sent in raw payload mode"
+        } else {
+            ""
+        };
+        let _ = writeln!(page, "  {flow}  {}{job}{raw}", ev.role);
         let note = compact(&ev.note);
         if note != "-" && note != "(-)" && !note.is_empty() {
             for line in wrap(&note, WIDTH - 4) {

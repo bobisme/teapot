@@ -478,7 +478,10 @@ proptest! {
         let (request, body) = captured(raw.as_bytes()).unwrap();
         let found = check_extraction(&request, &body, &Options::default());
         let src = Source::new(&request, &body, &found.points);
-        let opts = write::Options { jwt: true };
+        let opts = write::Options {
+        jwt: true,
+        raw: false,
+    };
         for point in found.points.iter().filter(|p| p.id.as_str().contains('>')) {
             // The own value back: the request as captured.
             let same = write(&src, point, point.value.as_bytes(), &opts, None);

@@ -425,6 +425,7 @@ fn fuzz_report(job: u64, state: &str, rows: u64, matched: u64) -> FuzzReport {
         step: None,
         macro_each: None,
         earlier_steps: 0,
+        raw_payloads: false,
         positions: positions(),
         payloads: vec!["range:0-500".to_owned()],
         planned: 500,

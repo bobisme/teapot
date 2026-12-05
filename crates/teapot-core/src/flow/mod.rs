@@ -109,7 +109,7 @@ pub mod websocket;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub use annotations::Annotations;
+pub use annotations::{Annotations, RAW_PAYLOAD_TAG};
 pub use anomaly::{Anomaly, AnomalyKind};
 pub use body::{Body, BodyHash, BodyRef, Completeness, Delivery, IncompleteBody};
 pub use bytes::WireBytes;

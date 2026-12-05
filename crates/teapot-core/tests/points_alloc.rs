@@ -220,7 +220,10 @@ fn check(case: &Case) {
 
     // Writes copy the body once each, never more.
     let src = Source::new(request, body, &found.points);
-    let options = WriteOptions { jwt: true };
+    let options = WriteOptions {
+        jwt: true,
+        raw: false,
+    };
     let payload = b"payload'\"<>&";
     let some: Vec<&Point> = found
         .points

@@ -38,6 +38,29 @@
 //! A value a nested rewrite computed is decoded text, so it is fully
 //! percent-encoded where it lands in a query, form or path.
 //!
+//! # Raw payload mode
+//!
+//! The escapes and refusals of bn-26rd keep a written request one that
+//! teapot's own readers (`sniff::readable_body`, `multipart::frame`,
+//! `shape`) read exactly one way: a `;` in a query or form payload is
+//! written `%3B`; a file name holding `"`, `\`, `'`, `;` or a byte that is
+//! not printable ASCII is refused; a quote or backslash is never escaped
+//! in; and a query, form or multipart write whose result reads cut or
+//! doubtful is refused. That also refuses real tests: file-name injection
+//! (`a".php`), parameter pollution through `;`, multipart parser
+//! differentials.
+//!
+//! [`Options::raw`] (bn-1iab) drops exactly those: the `;` goes as it is,
+//! the file name goes as it is between its quotes (nothing escaped), and
+//! the result is not read again. Everything else stays: CR, LF or NUL in a
+//! file name, the boundary in a value or file name, a boundary read from
+//! the body that would no longer be found, a stale point, the size limits.
+//! The readers are not changed: they read such a request as ambiguous, so
+//! redaction masks it and the crawl's `StateBoundary` refuses it. The
+//! report says [`WriteNote::RawPayload`]; the fuzzer tags each flow it
+//! sends this way `raw-payload` ([`crate::flow::RAW_PAYLOAD_TAG`]). Off by
+//! default; nothing turns it on but a person's explicit choice.
+//!
 //! A payload that cannot be written at a point is **skipped, not changed**:
 //! CR, LF or NUL in a header, cookie or file name (a raw send writes those),
 //! bytes that are not UTF-8 in JSON, XML or a nested value, the boundary in
@@ -199,6 +222,12 @@ impl<'a> Source<'a> {
 pub struct Options {
     /// Write inside a JWT payload (off by default: [`SkipReason::ReadOnly`]).
     pub jwt: bool,
+    /// Raw payload mode (bn-1iab; module docs, "Raw payload mode"): write
+    /// the payload's bytes at a query, form or multipart point even where
+    /// they make the request ambiguous to teapot's own readers. Off by
+    /// default; only a person's explicit choice turns it on (`fuzz start
+    /// --raw-payloads`).
+    pub raw: bool,
 }
 
 /// Why a point was not written. Codes are stable: JSON and help use
@@ -300,6 +329,9 @@ pub enum WriteNote {
     /// The body was coded: it is sent uncompressed with `Content-Encoding`
     /// removed, as every edit does.
     ContentEncodingRemoved,
+    /// Written in raw payload mode ([`Options::raw`], bn-1iab): the request
+    /// may be deliberately ambiguous.
+    RawPayload,
 }
 
 /// Written or not.
@@ -557,7 +589,10 @@ fn write_bytes(src: &Source<'_>, point: &Point, bytes: &[u8], options: Options) 
         notes.push(WriteNote::UnchangedOriginal);
         (None, None, None, Vec::new())
     } else {
-        match direct::write(src, target, value, mode) {
+        // Raw payload mode is for the payload's own bytes: a nested value is
+        // decoded text, fully encoded where it lands, so it changes nothing.
+        let raw = options.raw && mode == direct::Mode::Payload;
+        match direct::write(src, target, value, mode, raw) {
             Ok(changes) => (changes.line, changes.headers, changes.body, changes.notes),
             Err(refused) => return skip(refused.reason, refused.detail),
         }
@@ -587,6 +622,9 @@ fn write_bytes(src: &Source<'_>, point: &Point, bytes: &[u8], options: Options) 
         .any(|n| matches!(n, crate::edit::Note::ContentEncodingRemoved))
     {
         notes.push(WriteNote::ContentEncodingRemoved);
+    }
+    if options.raw {
+        notes.push(WriteNote::RawPayload);
     }
     Outcome {
         report: Report {

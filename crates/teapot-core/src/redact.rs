@@ -532,6 +532,7 @@ pub struct Redactor {
     names: BTreeSet<String>,
     patterns: Vec<Regex>,
     clearance_identity: bool,
+    ambiguous_request: bool,
 }
 
 fn normalise(name: &[u8]) -> String {
@@ -569,6 +570,52 @@ impl Redactor {
     pub const fn with_clearance_identity(mut self) -> Self {
         self.clearance_identity = true;
         self
+    }
+
+    /// For a request sent in raw payload mode (bn-1iab, the flow's
+    /// `raw-payload` tag): its query or body may be deliberately ambiguous,
+    /// so [`Redactor::request_target`] masks a doubtful query whole and
+    /// [`Redactor::body_bytes`] a doubtful body whole, where the ordinary
+    /// rules may keep the part before the first doubt. Selected from the flow,
+    /// for its request only.
+    #[must_use]
+    pub const fn with_ambiguous_request(mut self) -> Self {
+        self.ambiguous_request = true;
+        self
+    }
+
+    /// Whether [`Redactor::with_ambiguous_request`] was asked for.
+    #[must_use]
+    pub const fn ambiguous_request(&self) -> bool {
+        self.ambiguous_request
+    }
+
+    /// A request target redacted ([`Redactor::url`]). For an ambiguous
+    /// request ([`Redactor::with_ambiguous_request`]) a query the reader
+    /// reads cut or ambiguous (a raw `;`, a size cap) is masked whole.
+    #[must_use]
+    pub fn request_target(&self, target: &[u8]) -> Vec<u8> {
+        let out = self.url(target);
+        if !self.ambiguous_request {
+            return out;
+        }
+        let Some(q) = target.iter().position(|&b| b == b'?') else {
+            return out;
+        };
+        let end = target[q..]
+            .iter()
+            .position(|&b| b == b'#')
+            .map_or(target.len(), |h| q + h);
+        if !crate::shape::query_cut(&target[q + 1..end]) {
+            return out;
+        }
+        // The redacted URL keeps its path up to the first `?`; everything
+        // after it (the query and any fragment) is the mask.
+        let cut = out.iter().position(|&b| b == b'?').unwrap_or(out.len());
+        let mut masked = out[..cut].to_vec();
+        masked.push(b'?');
+        masked.extend_from_slice(MASK);
+        masked
     }
 
     /// Adds a pattern whose matches are replaced by the mask.
@@ -1036,6 +1083,14 @@ impl Redactor {
     /// Redacts body bytes by their content type, then by secret format.
     #[must_use]
     pub fn body_bytes(&self, headers: &Headers, bytes: &[u8]) -> Vec<u8> {
+        // bn-1iab: a raw payload request's body that does not read whole
+        // and unambiguous is masked whole.
+        if self.ambiguous_request && !bytes.is_empty() && bytes != MASK {
+            let read = crate::shape::body_analysis(headers, bytes);
+            if read.doubtful || read.analysis.truncated {
+                return MASK.to_vec();
+            }
+        }
         // bn-26rd (review th-370rrl): the body is routed by the parsed
         // media type alone (`type/subtype`), never by text in a parameter.
         let shaped = match route_body(headers, bytes) {

@@ -272,6 +272,9 @@ impl<'a> Source<'a> {
         object.insert("job".into(), json!(row.job));
         object.insert("at".into(), json!(rfc3339(row.at)));
         object.insert("note".into(), self.json(row.note.clone()));
+        if row.raw_payload {
+            object.insert("raw_payload".into(), json!(true));
+        }
         let mut view = EvidenceView {
             json: Value::Null,
             flow: row.flow.map(|f| f.0),
@@ -279,6 +282,7 @@ impl<'a> Source<'a> {
             method: None,
             url: None,
             status: None,
+            raw_payload: row.raw_payload,
         };
         if let Some(id) = row.flow {
             match self.reader.get(id) {
@@ -333,13 +337,13 @@ impl<'a> Source<'a> {
             .clone()
             .or_else(|| clearance.then(Redactor::standard));
         if let Some(redactor) = &redactor {
+            // bn-1iab: a raw payload request's doubtful query and body are
+            // masked whole.
+            let for_request = crate::export::ambiguous_request(redactor.clone(), flow);
             if clearance {
-                redactor
-                    .clone()
-                    .with_clearance_identity()
-                    .message(&mut request);
+                for_request.with_clearance_identity().message(&mut request);
             } else {
-                redactor.message(&mut request);
+                for_request.message(&mut request);
             }
             if let Some(response) = &mut response {
                 redactor.message(response);

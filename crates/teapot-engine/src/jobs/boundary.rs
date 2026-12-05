@@ -631,6 +631,67 @@ mod tests {
         );
     }
 
+    /// bn-1iab: a form written in raw payload mode gets no exemption. The
+    /// approval holds exactly the pairs an `&` splitter reads from the raw
+    /// body, and the guard still refuses it as a changed form, because a raw
+    /// `;` makes the body ambiguous. The default write of the same payload
+    /// (`%3B`) passes the same approval: the raw `;` is the reason.
+    #[test]
+    fn a_raw_payload_form_is_refused_as_a_changed_form() {
+        use teapot_core::flow::{Body, Headers, HttpVersion, Request, RequestLine, Timing};
+        use teapot_core::points::write::{Options, Source, write};
+        use teapot_core::points::{Options as PointOptions, points};
+
+        let body = b"q=hello+world&b=2".to_vec();
+        let mut headers = Headers::new();
+        headers.push("Host", "a.test");
+        headers.push("Content-Type", "application/x-www-form-urlencoded");
+        headers.push("Content-Length", body.len().to_string());
+        let request = Request {
+            line: Some(RequestLine {
+                method: "POST".into(),
+                target: "/f".into(),
+                version: HttpVersion::Http11,
+            }),
+            headers,
+            body: Some(Body::complete_bytes(body.clone())),
+            trailers: None,
+            raw_head: teapot_core::flow::WireBytes::default(),
+            anomalies: Vec::new(),
+            timing: Timing::starting(time::macros::datetime!(2026-12-01 00:00 UTC)),
+        };
+        let found = points(&request, &body, &PointOptions::default());
+        let point = found
+            .iter()
+            .find(|p| p.id.as_str() == "p1:form:b")
+            .expect("the b point");
+        let src = Source::new(&request, &body, &found);
+        let written = |raw: bool| {
+            let options = Options { jwt: false, raw };
+            let outcome = write(&src, point, b"2;is_admin=true", &options, None);
+            let edited = outcome.edited.expect("written");
+            edited.body().map_or_default(<[u8]>::to_vec)
+        };
+        let raw = written(true);
+        assert_eq!(raw, b"q=hello+world&b=2;is_admin=true");
+        let pairs = [("q", "hello world"), ("b", "2;is_admin=true")];
+        let b = boundary(true);
+        b.approve(approval(&pairs));
+        assert_eq!(
+            b.judge(&url("http://a.test/f"), &post(&raw, FORM))
+                .as_deref(),
+            Some("form-changed")
+        );
+        let default = written(false);
+        assert_eq!(default, b"q=hello+world&b=2%3Bis_admin=true");
+        let b = boundary(true);
+        b.approve(approval(&pairs));
+        assert_eq!(
+            b.judge(&url("http://a.test/f"), &post(&default, FORM)),
+            None
+        );
+    }
+
     #[test]
     fn a_changed_value_an_added_pair_a_new_order_or_another_url_is_form_changed() {
         for (body, at) in [

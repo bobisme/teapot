@@ -332,7 +332,10 @@ pub fn check_writes(
     flags: Flags,
 ) {
     let opts = options(flags);
-    let write_options = write::Options { jwt: flags.jwt };
+    let write_options = write::Options {
+        jwt: flags.jwt,
+        raw: false,
+    };
     let src = Source::new(request, body, &found.points);
     let ids: BTreeSet<&str> = found.points.iter().map(|p| p.id.as_str()).collect();
     let mut markers = flags.marker.map(|weave| Markers::new(7, weave));

@@ -244,6 +244,10 @@ expression: pretty(schema)
           "note": {
             "description": "What the flow shows, as the recorder wrote it (masked)."
           },
+          "raw_payload": {
+            "description": "The flow was sent in raw payload mode (`fuzz start --raw-payloads`):\nits request may be deliberately ambiguous. Left out when false.",
+            "type": "boolean"
+          },
           "role": {
             "description": "`evidence`, `baseline`, `control` or `reference`.",
             "type": "string"

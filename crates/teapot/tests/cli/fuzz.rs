@@ -1388,6 +1388,93 @@ fn refusals_name_the_reason_and_send_nothing() {
     );
 }
 
+/// bn-1iab: `--raw-payloads` is the only way to raw payload mode. Without
+/// it a `;` goes out as `%3B`; with it the origin reads the `;` as written,
+/// the report says so, and the payload flow is tagged `raw-payload`. It is
+/// for `--at` positions only.
+#[test]
+fn raw_payloads_is_an_explicit_opt_in_that_writes_the_bytes_as_given() {
+    let w = World::new();
+    let id = w.record("GET", "/echo?id=7", &[]).to_string();
+    w.file("semi.txt", b"a;is_admin=true\n");
+    let run = |extra: &[&str]| -> (i32, Value) {
+        let mut all = vec![
+            "start",
+            id.as_str(),
+            "--at",
+            "query:id",
+            "--payloads",
+            "semi.txt",
+            "--baseline",
+            "0",
+            "--wait",
+        ];
+        all.extend_from_slice(extra);
+        w.fuzz(&all)
+    };
+    let mark = w.seen("GET /echo").len();
+    let (exit, plain) = run(&[]);
+    assert_eq!(exit, 0, "{plain:#}");
+    assert!(plain["fuzz"].get("raw_payloads").is_none(), "{plain:#}");
+    let (exit, raw) = run(&["--raw-payloads"]);
+    assert_eq!(exit, 0, "{raw:#}");
+    assert_eq!(raw["fuzz"]["raw_payloads"], true, "{raw:#}");
+    assert!(
+        raw["fuzz"]["notes"].as_array().is_some_and(|n| n
+            .iter()
+            .any(|t| t.as_str().is_some_and(|t| t.contains("raw payload mode")))),
+        "{raw:#}"
+    );
+    let sent = w.seen("GET /echo");
+    assert_eq!(
+        sent[mark..],
+        [
+            "GET /echo?id=a%3Bis_admin=true".to_owned(),
+            "GET /echo?id=a;is_admin=true".to_owned()
+        ],
+        "{sent:?}"
+    );
+    let (exit, tagged) = w.json(&["flows", "list", "tag:raw-payload"]);
+    assert_eq!(exit, 0, "{tagged:#}");
+    let listed = tagged["flows"].as_array().map_or(0, Vec::len);
+    assert_eq!(listed, 1, "only the raw payload flow: {tagged:#}");
+    // The tag is reserved: a person can neither add nor remove it.
+    for args in [
+        &["flows", "tag", "@last", "raw-payload", "--remove"][..],
+        &["flows", "tag", &id, "raw-payload"],
+    ] {
+        let (exit, refused) = w.json(args);
+        assert_eq!(exit, 1, "{args:?}: {refused:#}");
+    }
+    let (_, still) = w.json(&["flows", "list", "tag:raw-payload"]);
+    assert_eq!(
+        still["flows"].as_array().map_or(0, Vec::len),
+        1,
+        "{still:#}"
+    );
+    // Only with --at.
+    let (exit, value) = w.fuzz(&[
+        "start",
+        &id,
+        "--raw-file",
+        "semi.txt",
+        "--payloads",
+        "semi.txt",
+        "--raw-payloads",
+    ]);
+    assert_eq!(
+        (exit, value["error"]["reason"].as_str()),
+        (1, Some("bad-option")),
+        "{value:#}"
+    );
+    let (exit, value) = w.fuzz(&["start", &id, "--preset", "content", "--raw-payloads"]);
+    assert_eq!(
+        (exit, value["error"]["reason"].as_str()),
+        (1, Some("bad-option")),
+        "{value:#}"
+    );
+}
+
 /// `status` and `results` read the store: a finished run reads the same with
 /// no engine, and a run left running reads as interrupted.
 #[test]
