@@ -607,8 +607,9 @@ fn stand_in_site_with(
     (addr, site)
 }
 
-/// bn-oy72 re-review: a cookie value of 1, 2 or 3 bytes (here one the login
-/// sets; a short password refuses the capture outright) is never dropped
+/// bn-oy72 re-review: a cookie value of 1, 2 or 3 bytes under a strict name
+/// (bn-u8x9: here `auth`, one the login sets; a short password refuses the
+/// capture outright) is never dropped
 /// from what a proposed page or rule may not hold; it cannot be looked for as a
 /// substring, so no path is proposed at all (fail closed). The login's
 /// redirect target and the later pages, raw and percent-encoded, hold it;
@@ -633,7 +634,7 @@ fn a_short_cookie_value_withholds_every_proposed_path() {
             format!("/app/{marker}"),
             vec![
                 "sid=short-site-session-77; Path=/; HttpOnly".to_owned(),
-                format!("pref={marker}; Path=/"),
+                format!("auth={marker}; Path=/"),
             ],
             None,
         );
@@ -722,7 +723,8 @@ fn a_short_cookie_value_withholds_every_proposed_path() {
 }
 
 /// bn-oy72 re-review A: every cookie value the login set or a step sent is
-/// secret, however short or weak. A response cookie `pref=ab` (2 bytes)
+/// secret, however weak, and short under a strict name (bn-u8x9). A
+/// response cookie `auth=ab` (2 bytes)
 /// withholds every path; a weak request cookie `theme=darkmode` keeps
 /// `/theme/darkmode` from being the probe.
 #[test]
@@ -734,7 +736,7 @@ fn a_short_or_weak_cookie_value_never_reaches_the_probe() {
         "/home".to_owned(),
         vec![
             "sid=long-session-token-31; Path=/; HttpOnly".to_owned(),
-            "pref=ab; Path=/".to_owned(),
+            "auth=ab; Path=/".to_owned(),
         ],
         None,
     );
@@ -746,7 +748,7 @@ fn a_short_or_weak_cookie_value_never_reaches_the_probe() {
     assert!(
         send(Some(&listener), site, "POST", "/signin", &form, body).starts_with("HTTP/1.1 302")
     );
-    let cookie = "sid=long-session-token-31; pref=ab";
+    let cookie = "sid=long-session-token-31; auth=ab";
     assert!(
         send(
             Some(&listener),
@@ -976,8 +978,8 @@ fn a_short_credential_refuses_the_capture_outright() {
     }
 }
 
-/// bn-oy72 re-review, rule B: a cookie value of 1-3 bytes (one the login
-/// set or a step sent) refuses the capture when it is a whole word of
+/// bn-oy72 re-review, rule B: a cookie value of 1-3 bytes under a strict
+/// name (bn-u8x9: `auth`; one the login set or a step sent) refuses the capture when it is a whole word of
 /// anything the macro sends, read raw and decoded (`%2F`, a doubly encoded
 /// `%252F`, a `+`): the login path, an earlier kept step's path, a query, a
 /// header, a form body. A short cookie value that holds a byte that is not
@@ -988,9 +990,9 @@ fn a_short_cookie_value_in_what_the_macro_sends_refuses_the_capture() {
     const COOKIE: &str = "Zqx";
     let password = "csrf_token={csrf}&username=alice&password=long-password-1";
     let noted = format!("{password}&note={COOKIE}");
-    let sent = [("cookie", "pref=Zqx")];
+    let sent = [("cookie", "auth=Zqx")];
     let header = [("x-note", "a Zqx")];
-    let answered = ["pref=Zqx; Path=/"];
+    let answered = ["auth=Zqx; Path=/"];
     let cases: Vec<CookieCase<'_>> = vec![
         ("/form", "/login/%2FZqx", &sent, password, &[]),
         ("/form/x%252FZqx", "/signin", &sent, password, &[]),
@@ -1010,12 +1012,12 @@ fn a_short_cookie_value_in_what_the_macro_sends_refuses_the_capture() {
 
     // A short cookie value with a separator in it: refused outright.
     let (world, engine) = two_step_login(
-        ("/form", &[("cookie", "pref=a.b")]),
-        ("/signin", &[("cookie", "pref=a.b")]),
+        ("/form", &[("cookie", "auth=a.b")]),
+        ("/signin", &[("cookie", "auth=a.b")]),
         password,
         &[],
     );
-    assert_refused(&world, "pref=a.b", &["a.b"]);
+    assert_refused(&world, "auth=a.b", &["a.b"]);
     world.stop(&engine);
 
     // The control: `lang=en`, and no word `en` in the macro.
@@ -1023,6 +1025,26 @@ fn a_short_cookie_value_in_what_the_macro_sends_refuses_the_capture() {
     let (world, engine) = two_step_login(("/form", &lang), ("/signin", &lang), password, &[]);
     let (made, _) = world.json(&["sessions", "capture", "alice", "--from", "2"], 0);
     assert_eq!(made["capture"]["saved"], true, "{made}");
+    world.stop(&engine);
+}
+
+/// bn-u8x9 (owner decision 2026-12-04), through the proxy and the CLI: a
+/// short value of a plain cookie (`lang=en`, `consent=1`) is no secret, so
+/// with `/en/` in both paths the capture is taken and the probe chosen.
+#[test]
+fn a_short_plain_cookie_is_captured() {
+    let password = "csrf_token={csrf}&username=alice&password=long-password-1";
+    let plain = [("cookie", "lang=en; consent=1")];
+    let (world, engine) = two_step_login(
+        ("/en/form", &plain),
+        ("/en/signin", &plain),
+        password,
+        &["consent=1; Path=/"],
+    );
+    let (made, _) = world.json(&["sessions", "capture", "alice", "--from", "2"], 0);
+    assert_eq!(made["capture"]["saved"], true, "{made}");
+    let probe = made["capture"]["probe"].as_str().expect("a probe");
+    assert!(probe.ends_with("/home"), "{made}");
     world.stop(&engine);
 }
 
@@ -1074,7 +1096,7 @@ fn a_captured_value_with_braces_in_a_step_url_refuses_the_capture() {
         ("/form", NO_HEADERS),
         ("/login/a{{", NO_HEADERS),
         normal,
-        &["pref=a{{; Path=/"],
+        &["auth=a{{; Path=/"],
     );
     assert_refused(
         &world,
@@ -1108,10 +1130,10 @@ fn a_captured_value_with_braces_in_a_step_url_refuses_the_capture() {
 
 /// bn-oy72 re-review: a candidate probe page is checked against what its
 /// own requests sent as well as what the capture saw. The login sends no
-/// `pref`, `theme` or `Authorization`; a later page carries the session
+/// `auth`, `theme` or `Authorization`; a later page carries the session
 /// cookie and one of them, and its path holds that value (the login also
-/// redirects there). That page is never the probe (a short value withholds
-/// it outright); the next clean page is. No output, advice, config or
+/// redirects there). That page is never the probe (a short value under a
+/// strict name withholds it outright); the next clean page is. No output, advice, config or
 /// `sessions check` output names it.
 #[test]
 fn a_value_only_the_candidate_page_sent_keeps_it_from_being_the_probe() {
@@ -1119,7 +1141,7 @@ fn a_value_only_the_candidate_page_sent_keeps_it_from_being_the_probe() {
         (
             "/account/ab",
             "cookie",
-            "sid=long-session-token-31; pref=ab",
+            "sid=long-session-token-31; auth=ab",
         ),
         (
             "/theme/darkmode",
@@ -1188,7 +1210,7 @@ fn a_value_only_the_candidate_page_sent_keeps_it_from_being_the_probe() {
 }
 
 /// bn-oy72 re-review: a page's requests BEFORE the login count too. An
-/// earlier `GET /account/ab` sent `pref=ab` (the login does not), and the
+/// earlier `GET /account/ab` sent `auth=ab` (the login does not), and the
 /// login redirects there: that page is not the probe, and with no other
 /// page there is none. An earlier logged-out `GET /account` sent
 /// `theme=darkmode` and was redirected to `/login/darkmode`: the probe is
@@ -1217,7 +1239,7 @@ fn an_earlier_request_for_the_page_counts_for_its_path_and_its_rule() {
         site,
         "GET",
         "/account/ab",
-        &[("cookie", "pref=ab")],
+        &[("cookie", "auth=ab")],
         "",
     );
     assert!(got.starts_with("HTTP/1.1 200"), "{got}");

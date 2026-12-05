@@ -28,7 +28,13 @@
 //!
 //! Fail closed: a captured value shorter than [`MIN_KNOWN`] bytes cannot
 //! be told apart from ordinary text, so when there is one, no path is
-//! proposed at all: no probe, and no rule that holds a path.
+//! proposed at all: no probe, and no rule that holds a path. A short value
+//! of a plain cookie is no captured value (bn-u8x9,
+//! [`capture::plain_cookie`]): it is left out of the marks and of the
+//! cookies a candidate page's requests sent too. So it is no evidence of
+//! the session either (review th-g0o1nx): a page whose request sends only
+//! such cookies is not authenticated, so it is no probe page and no
+//! answer with the session.
 //!
 //! # The rule
 //!
@@ -61,7 +67,7 @@ use teapot_core::session::logged_out::{
     resolve_location, url_path_query,
 };
 
-use super::capture::{Loaded, origin_text};
+use super::capture::{self, Loaded, origin_text};
 
 /// Longest login-page path used as a literal in a rule.
 pub const MAX_PAGE_PATH: usize = 128;
@@ -167,7 +173,12 @@ pub struct Marks {
 
 impl Marks {
     /// The cookies `response` sets (named in `names`; every cookie it sets
-    /// when `names` is empty), and `authorization`.
+    /// when `names` is empty), and `authorization`. bn-u8x9 (review
+    /// th-g0o1nx): never a short value of a plain cookie
+    /// ([`capture::plain_cookie`]): it is no secret, so it is no evidence
+    /// of the session either, and a request that sends only such cookies
+    /// carries none of the marks. With no other mark there is none, as for
+    /// a login that sets no cookie.
     #[must_use]
     pub fn of(
         response: Option<&Response>,
@@ -180,6 +191,7 @@ impl Marks {
                 if let Ok(c) = parse_set_cookie(line)
                     && !c.value.is_empty()
                     && (names.is_empty() || names.contains(&c.name))
+                    && !capture::plain_cookie(&c.name, c.value.expose_secret().as_bytes())
                 {
                     cookies.push((c.name, c.value));
                 }
@@ -242,9 +254,10 @@ pub struct Input<'a> {
 /// The values a path or rule must not hold.
 ///
 /// They are `known` and the marks, every one that is not empty; for an
-/// `Authorization` value, its credential too. None is dropped: a value shorter than [`MIN_KNOWN`] cannot be
-/// looked for as a substring, so it makes every path unsafe
-/// ([`any_short`]) instead.
+/// `Authorization` value, its credential too. None is dropped but a short
+/// value of a plain cookie (bn-u8x9, [`capture::plain_cookie`]): a value
+/// shorter than [`MIN_KNOWN`] cannot be looked for as a substring, so it
+/// makes every path unsafe ([`any_short`]) instead.
 #[must_use]
 pub fn known_values(known: &[Secret], marks: &Marks) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = known
@@ -255,6 +268,7 @@ pub fn known_values(known: &[Secret], marks: &Marks) -> Vec<Vec<u8>> {
         marks
             .cookies
             .iter()
+            .filter(|(n, v)| !capture::plain_cookie(n, v.expose_secret().as_bytes()))
             .map(|(_, v)| v.expose_secret().as_bytes().to_vec()),
     );
     if let Some(auth) = &marks.authorization {
@@ -698,7 +712,9 @@ pub fn propose(input: Input<'_>, body: impl FnOnce(&Flow) -> Option<Vec<u8>>) ->
 /// non-empty `Cookie` value and every `Authorization` (and
 /// `Proxy-Authorization`) value, with its credential, of each request for
 /// that path (the earlier flows', the login's and the later flows'),
-/// however short or weak; a short one withholds the page.
+/// however short or weak; a short one withholds the page. The one value
+/// left out is a short value of a plain cookie (bn-u8x9,
+/// [`capture::plain_cookie`]).
 fn candidate_values(values: &[Vec<u8>], path: &str, input: &Input<'_>) -> Vec<Vec<u8>> {
     let mut out = values.to_vec();
     let earlier = input.earlier.iter().map(|l| &l.flow);
@@ -707,7 +723,10 @@ fn candidate_values(values: &[Vec<u8>], path: &str, input: &Input<'_>) -> Vec<Ve
         .chain(input.later)
     {
         if target_path(f).as_deref() == Some(path) {
-            out.extend(request_values(&f.request.headers));
+            out.extend(request_values_but(
+                &f.request.headers,
+                capture::plain_cookie,
+            ));
         }
     }
     out
@@ -716,15 +735,18 @@ fn candidate_values(values: &[Vec<u8>], path: &str, input: &Input<'_>) -> Vec<Ve
 /// Every non-empty `Cookie` value and `Authorization` or
 /// `Proxy-Authorization` value (and its credential) of a request.
 pub(crate) fn request_values(headers: &Headers) -> Vec<Vec<u8>> {
+    request_values_but(headers, |_, _| false)
+}
+
+/// [`request_values`] without the cookie values `skip` (name, value) says.
+fn request_values_but(headers: &Headers, skip: impl Fn(&str, &[u8]) -> bool) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     for line in headers.get_all(b"cookie") {
         for pair in line.split(|&b| b == b';') {
-            let value = pair
-                .splitn(2, |&b| b == b'=')
-                .nth(1)
-                .unwrap_or_default()
-                .trim_ascii();
-            if !value.is_empty() {
+            let mut parts = pair.splitn(2, |&b| b == b'=');
+            let name = String::from_utf8_lossy(parts.next().unwrap_or_default().trim_ascii());
+            let value = parts.next().unwrap_or_default().trim_ascii();
+            if !value.is_empty() && !skip(&name, value) {
                 out.push(value.to_vec());
             }
         }

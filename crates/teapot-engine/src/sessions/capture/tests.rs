@@ -403,3 +403,453 @@ fn secret_names_are_made_valid() {
     assert_eq!(origin_text("https", "h.test", 443), "https://h.test");
     assert_eq!(origin_text("http", "::1", 8080), "http://[::1]:8080");
 }
+
+// bn-u8x9 (owner decision 2026-12-04): short plain cookie values are not
+// in the secrecy set; everything else stays strict.
+
+/// A form page at `form` (a CSRF token) and a POST login to `action` with `body`, each step
+/// sending `cookie` when not empty, the login answered `302` to `/home2024`
+/// with `sid` and `set`.
+fn site(form: &str, action: &str, cookie: &str, body: &str, set: &[&str]) -> (Vec<Loaded>, Loaded) {
+    let mut request_headers = vec![("Host", "app.example.test:8000")];
+    if !cookie.is_empty() {
+        request_headers.push(("Cookie", cookie));
+    }
+    let page_html = format!(
+        r#"<html><body><form method="post" action="{action}">
+<input type="hidden" name="csrf_token" value="csrf-0001-7f3a9c">
+<input name="username"><input type="password" name="password">
+</form></body></html>"#
+    );
+    let page = loaded(
+        1,
+        "GET",
+        form,
+        &request_headers,
+        "",
+        200,
+        &[("Content-Type", "text/html")],
+        &page_html,
+    );
+    let mut login_sent = request_headers.clone();
+    login_sent.push(("Content-Type", "application/x-www-form-urlencoded"));
+    let mut answer = vec![
+        ("Location", "/home2024"),
+        ("Set-Cookie", "sid=sess-0001-9b8c7d6e; Path=/; HttpOnly"),
+    ];
+    answer.extend(set.iter().map(|c| ("Set-Cookie", *c)));
+    let login = loaded(2, "POST", action, &login_sent, body, 302, &answer, "");
+    (vec![page], login)
+}
+
+const FORM_BODY: &str = "csrf_token=csrf-0001-7f3a9c&username=alice&password=alice-pass-1";
+
+/// Captured: built, no short credential and nothing the macro would leak.
+fn captures(earlier: &[Loaded], login: &Loaded) -> Capture {
+    let c = build(login, earlier, options(&[])).expect("built");
+    let text = canonical_toml(&c.mac).expect("toml");
+    assert!(!c.short_credential(), "{text}");
+    assert!(!c.leaks(&c.mac, text.as_bytes()), "refused:\n{text}");
+    c
+}
+
+/// Refused as the handler refuses it: a short credential, or a leak.
+fn refused(earlier: &[Loaded], login: &Loaded) -> bool {
+    let c = build(login, earlier, options(&[])).expect("built");
+    let text = canonical_toml(&c.mac).expect("toml");
+    c.short_credential() || c.leaks(&c.mac, text.as_bytes())
+}
+
+/// The proposal `sessions capture` makes for `c` (no later flows).
+fn proposal(c: &Capture, earlier: &[Loaded], login: &Loaded) -> crate::sessions::expiry::Proposal {
+    use crate::sessions::expiry;
+    let marks = expiry::Marks::of(
+        login.flow.response.as_ref(),
+        &c.login.session_cookies,
+        c.bearer.clone(),
+    );
+    expiry::propose(
+        expiry::Input {
+            flow: login,
+            marks: &marks,
+            login_page: Some("/signin"),
+            earlier,
+            later: &[],
+            known: c.seen(),
+        },
+        |_| None,
+    )
+}
+
+#[test]
+fn a_short_plain_cookie_in_a_step_path_does_not_refuse_the_capture() {
+    // `lang=en` sent by both steps, and `/en/` in both paths.
+    let (earlier, login) = site(
+        "/en/form",
+        "/en/signin",
+        "lang=en",
+        FORM_BODY,
+        &["lang=en; Path=/"],
+    );
+    let c = captures(&earlier, &login);
+    assert!(c.seen().iter().all(|v| v.expose_secret() != "en"));
+    let p = proposal(&c, &earlier, &login);
+    assert_eq!(p.probe.map(|p| p.path).as_deref(), Some("/home2024"));
+    assert!(!p.probe_withheld);
+}
+
+#[test]
+fn a_short_plain_cookie_keeps_the_automatic_probe() {
+    // `consent=1`, sent and set: the automatic probe is kept.
+    for cookie in ["consent=1", "lang=en; consent=1", "c=a.b"] {
+        let (earlier, login) = site(
+            "/form",
+            "/signin",
+            cookie,
+            FORM_BODY,
+            &["consent=1; Path=/"],
+        );
+        let c = captures(&earlier, &login);
+        let p = proposal(&c, &earlier, &login);
+        assert!(!p.probe_withheld, "{cookie}");
+        assert_eq!(
+            p.probe.map(|p| p.path).as_deref(),
+            Some("/home2024"),
+            "{cookie}"
+        );
+    }
+    // Every cookie the login sets is a mark when none is session-like: a
+    // short plain one is still no secret.
+    let (earlier, login) = site("/form", "/signin", "", FORM_BODY, &["consent=1; Path=/"]);
+    let c = captures(&earlier, &login);
+    let marks = crate::sessions::expiry::Marks::of(login.flow.response.as_ref(), &[], None);
+    let values = crate::sessions::expiry::known_values(c.seen(), &marks);
+    assert!(!crate::sessions::expiry::any_short(&values));
+}
+
+#[test]
+fn a_short_cookie_with_a_strict_name_a_short_password_and_a_long_cookie_stay_strict() {
+    // A sensitive or session-like name: strict at 1-3 bytes.
+    for (cookie, form, action) in [
+        ("sid=ab", "/ab/form", "/signin"),
+        ("session=en", "/form", "/en/signin"),
+        ("token=en", "/en/form", "/signin"),
+        ("auth=en", "/en/form", "/signin"),
+        ("remember_me=en", "/en/form", "/signin"),
+        ("=en", "/en/form", "/signin"),
+    ] {
+        let (earlier, login) = site(form, action, cookie, FORM_BODY, &[]);
+        assert!(refused(&earlier, &login), "{cookie} {form} {action}");
+    }
+    // ... and it still withholds the probe.
+    for (cookie, set) in [
+        ("sid=ab", "x=1; Path=/"),
+        ("", "sid=ab; Path=/"),
+        ("", "auth=1; Path=/"),
+    ] {
+        let (earlier, login) = site("/form", "/signin", cookie, FORM_BODY, &[set]);
+        let c = captures(&earlier, &login);
+        let p = proposal(&c, &earlier, &login);
+        assert!(
+            p.probe.is_none() && p.probe_withheld,
+            "{cookie} {set}: {p:?}"
+        );
+    }
+    // A password of 3 bytes (or 1) refuses the capture outright, wherever
+    // it is or is not.
+    for pw in ["pw1", "p"] {
+        let body = format!("csrf_token=csrf-0001-7f3a9c&username=alice&password={pw}");
+        let (earlier, login) = site("/form", "/signin", "lang=en", &body, &[]);
+        assert!(refused(&earlier, &login), "{pw}");
+        let c = build(&login, &earlier, options(&[])).expect("built");
+        assert!(c.short_credential(), "{pw}");
+    }
+    // A short hidden field (`--hide-field`) too.
+    let body = "csrf_token=csrf-0001-7f3a9c&username=alice&password=alice-pass-1&tenant=en";
+    let (earlier, login) = site("/form", "/signin", "", body, &[]);
+    let named = ["tenant".to_owned()];
+    let c = build(&login, &earlier, options(&named)).expect("built");
+    assert!(c.short_credential());
+    // A cookie value of 4 bytes: in the set as before, anywhere in the macro.
+    let (earlier, login) = site("/enus/form", "/signin", "lang=enus", FORM_BODY, &[]);
+    assert!(refused(&earlier, &login));
+    let (earlier, login) = site("/form", "/signin", "lang=enus", FORM_BODY, &[]);
+    let c = captures(&earlier, &login);
+    assert!(c.seen().iter().any(|v| v.expose_secret() == "enus"));
+}
+
+/// A `POST /app/login` with `query` on its target, `extra` request headers
+/// and `body` (`content_type`), answered `302` to `/home` with a session
+/// cookie: a login on its own.
+fn lone_login(query: &str, extra: &[(&str, &str)], content_type: &str, body: &[u8]) -> Loaded {
+    let target = if query.is_empty() {
+        "/app/login".to_owned()
+    } else {
+        format!("/app/login?{query}")
+    };
+    let length = body.len().to_string();
+    let mut headers = vec![
+        ("Host", "app.example.test:8000"),
+        ("Content-Type", content_type),
+        ("Content-Length", length.as_str()),
+    ];
+    headers.extend_from_slice(extra);
+    let mut flow = loaded(
+        3,
+        "POST",
+        &target,
+        &headers,
+        "",
+        302,
+        &[
+            ("Location", "/home"),
+            ("Set-Cookie", "sid=sess-0001-9b8c7d6e; Path=/; HttpOnly"),
+        ],
+        "",
+    );
+    flow.request_body = body.to_vec();
+    flow
+}
+
+const FORM: &str = "application/x-www-form-urlencoded";
+
+/// `n` copies of `pair`, joined by `sep`.
+fn filler(pair: &str, n: usize, sep: &str) -> String {
+    vec![pair; n].join(sep)
+}
+
+/// bn-u8x9 (review th-2rxtd5): a kept step whose parameter analysis a limit
+/// cut (more than `MAX_PARAMS` parameters) may hold a value past what was
+/// read, so the capture is refused, naming the reason and no value,
+/// wherever the parameters stand: the body, the query, the cookies, or
+/// headers with the query. One parameter fewer, and it is captured.
+#[test]
+fn a_kept_step_past_the_parameter_limit_refuses_the_capture() {
+    let credentials = "username=alice&password=alice-pass-1";
+    let at = shape::MAX_PARAMS - 2;
+    // A step may send at most 128 headers, so headers fill part of the
+    // budget and query pairs the rest.
+    let forwarded: Vec<(&str, &str)> = vec![("X-Forwarded-For", "10.0.0.1"); 100];
+    let body = |n: usize| format!("{credentials}&{}", filler("f=1", n, "&"));
+    // The login's fields come after the query, cookies and headers, so one
+    // more field (`tail`) is the 257th parameter.
+    let fields = format!("{credentials}&tail=1");
+    let fields = fields.as_bytes();
+    let cases: Vec<(&str, Loaded, Loaded)> = vec![
+        (
+            "body",
+            lone_login("", &[], FORM, body(at + 1).as_bytes()),
+            lone_login("", &[], FORM, body(at).as_bytes()),
+        ),
+        (
+            "query",
+            lone_login(&filler("q=1", at, "&"), &[], FORM, fields),
+            lone_login(&filler("q=1", at - 1, "&"), &[], FORM, fields),
+        ),
+        (
+            "cookies",
+            lone_login("", &[("Cookie", &filler("c=1", at, "; "))], FORM, fields),
+            lone_login(
+                "",
+                &[("Cookie", &filler("c=1", at - 1, "; "))],
+                FORM,
+                fields,
+            ),
+        ),
+        (
+            "headers",
+            lone_login(&filler("q=1", at - 100, "&"), &forwarded, FORM, fields),
+            lone_login(&filler("q=1", at - 101, "&"), &forwarded, FORM, fields),
+        ),
+    ];
+    for (case, over, under) in cases {
+        let err = build(&over, &[], options(&[])).expect_err(case);
+        let CaptureError::Unwritable { part, why, .. } = &err else {
+            panic!("{case}: {err:?}");
+        };
+        assert_eq!(part, "request", "{case}");
+        assert!(why.contains("parameters"), "{case}: {why}");
+        assert!(
+            !format!("{err}\n{err:?}").contains("alice-pass-1"),
+            "{case}"
+        );
+        captures(&[], &under);
+    }
+}
+
+/// bn-u8x9 (review th-2n87x7): a multipart disposition with more fields
+/// than the reader reads (16) marks the analysis cut, so a kept step with
+/// one refuses the capture; with two extension fields it is captured.
+#[test]
+fn a_multipart_disposition_read_only_in_part_refuses_the_capture() {
+    let body = |extensions: &str| -> Vec<u8> {
+        format!(
+            "--XyZ\r\nContent-Disposition: form-data; name=\"username\"\r\n\r\nalice\r\n--XyZ\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nalice-pass-1\r\n--XyZ\r\nContent-Disposition: form-data; {extensions}name=\"note\"\r\n\r\nhello\r\n--XyZ--\r\n"
+        )
+        .into_bytes()
+    };
+    let kind = "multipart/form-data; boundary=XyZ";
+    let over = lone_login("", &[], kind, &body(&"x=a; ".repeat(16)));
+    let err = build(&over, &[], options(&[])).expect_err("cut");
+    let CaptureError::Unwritable { part, .. } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(part, "request");
+    assert!(!format!("{err}\n{err:?}").contains("alice-pass-1"));
+    captures(&[], &lone_login("", &[], kind, &body(&"x=a; ".repeat(2))));
+}
+
+/// bn-u8x9 (split, bn-1yqm): a redirect field is handled exactly as on
+/// main 4045b549: a login whose form page and body carry `next=/dashboard`
+/// is captured (not refused), and the macro sends `next=%2Fdashboard` as
+/// the login sent it. This test passes unchanged on main's code.
+#[test]
+fn a_redirect_field_is_handled_as_on_main() {
+    let page = loaded(
+        2,
+        "GET",
+        "/app/login?next=%2Fdashboard",
+        &[("Host", "app.example.test:8000")],
+        "",
+        200,
+        &[("Content-Type", "text/html")],
+        r#"<form method="post" action="/app/login"><input type="hidden" name="csrf_token" value="csrf-0001-7f3a9c"><input name="username"><input type="password" name="password"></form>"#,
+    );
+    let login = loaded(
+        3,
+        "POST",
+        "/app/login",
+        &[("Host", "app.example.test:8000"), ("Content-Type", FORM)],
+        &format!("{FORM_BODY}&next=%2Fdashboard"),
+        302,
+        &[
+            ("Location", "/dashboard"),
+            ("Set-Cookie", "sid=sess-0001-9b8c7d6e; Path=/; HttpOnly"),
+        ],
+        "",
+    );
+    let c = captures(&[page], &login);
+    let text = canonical_toml(&c.mac).expect("toml");
+    assert!(text.contains("next=%2Fdashboard"), "{text}");
+    assert!(!text.contains("alice-pass-1"), "{text}");
+}
+
+/// A `POST /signin` answered `200` with `set` as its cookies (no redirect,
+/// so the probe can only be a later authenticated page).
+fn signin_setting(set: &[&str]) -> Loaded {
+    let mut answer = vec![("Content-Type", "text/html")];
+    answer.extend(set.iter().map(|c| ("Set-Cookie", *c)));
+    loaded(
+        3,
+        "POST",
+        "/signin",
+        &[("Host", "app.example.test:8000"), ("Content-Type", FORM)],
+        "username=alice&password=alice-pass-1",
+        200,
+        &answer,
+        "<html>welcome</html>",
+    )
+}
+
+/// A `GET <path>` sending `cookie`, answered `status` (HTML, or a redirect
+/// to `/signin`).
+fn page_with(id: u64, path: &str, cookie: &str, status: u16) -> Flow {
+    let mut answer = vec![("Content-Type", "text/html")];
+    if status == 302 {
+        answer.push(("Location", "/signin"));
+    }
+    loaded(
+        id,
+        "GET",
+        path,
+        &[("Host", "app.example.test:8000"), ("Cookie", cookie)],
+        "",
+        status,
+        &answer,
+        "<html>page</html>",
+    )
+    .flow
+}
+
+/// The proposal for `login` with `earlier` and `later` flows, its marks as
+/// `sessions capture` makes them.
+fn proposal_with(
+    login: &Loaded,
+    earlier: &[Loaded],
+    later: &[Flow],
+) -> (
+    crate::sessions::expiry::Marks,
+    crate::sessions::expiry::Proposal,
+) {
+    use crate::sessions::expiry;
+    let c = build(login, earlier, options(&[])).expect("built");
+    let marks = expiry::Marks::of(
+        login.flow.response.as_ref(),
+        &c.login.session_cookies,
+        c.bearer.clone(),
+    );
+    let p = expiry::propose(
+        expiry::Input {
+            flow: login,
+            marks: &marks,
+            login_page: Some("/signin"),
+            earlier,
+            later,
+            known: c.seen(),
+        },
+        |_| Some(b"<html>page</html>".to_vec()),
+    );
+    (marks, p)
+}
+
+/// bn-u8x9 (review th-g0o1nx): a cookie `plain_cookie` exempts is never
+/// evidence of the session. The login sets `k=<long opaque>` (no
+/// session-like name, so every cookie it sets is a mark) and `lang=en`. A
+/// public page that sends only `lang=en` is not taken as authenticated: no
+/// probe rests on it, and an earlier request that sent only `lang=en` is
+/// the logged-out answer. A page sending `k` still is authenticated.
+#[test]
+fn a_short_plain_cookie_is_no_evidence_of_the_session() {
+    use crate::sessions::expiry::{ProbeFrom, RuleFrom};
+    const K: &str = "k=Qm9vbGVhbi1vcGFxdWUtOTk4Nw";
+    let login = signin_setting(&[&format!("{K}; Path=/"), "lang=en; Path=/"]);
+    let public = page_with(4, "/public", "lang=en", 200);
+    let (marks, p) = proposal_with(&login, &[], std::slice::from_ref(&public));
+    assert!(p.probe.is_none(), "{p:?}");
+    assert!(!marks.carried_by(&public.request.headers));
+    assert_eq!(
+        marks
+            .cookies
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>(),
+        ["k"]
+    );
+    assert_ne!(p.rule_from, Some(RuleFrom::AnonAnswer), "{p:?}");
+
+    // `k` carried: that page is the probe; the earlier `lang=en`-only
+    // request of it is the answer without the session.
+    let account = page_with(5, "/account", &format!("{K}; lang=en"), 200);
+    let anon = Loaded {
+        flow: page_with(2, "/account", "lang=en", 302),
+        request_body: Vec::new(),
+        request_decoded: false,
+        response_body: Vec::new(),
+    };
+    let (_, p) = proposal_with(&login, std::slice::from_ref(&anon), &[public, account]);
+    let probe = p.probe.as_ref().expect("a probe");
+    assert_eq!(probe.path, "/account", "{p:?}");
+    assert_eq!(probe.from, ProbeFrom::FirstAuthenticatedGet);
+    assert_eq!(p.anon_flow, Some(FlowId(2)), "{p:?}");
+}
+
+/// bn-u8x9 (review th-g0o1nx): a login whose only cookies are short plain
+/// ones has no marks, so no page it sends them to is the probe.
+#[test]
+fn a_login_with_only_short_plain_cookies_proposes_no_probe_from_them() {
+    let login = signin_setting(&["lang=en; Path=/", "consent=1; Path=/"]);
+    let later = [page_with(4, "/home", "lang=en; consent=1", 200)];
+    let (marks, p) = proposal_with(&login, &[], &later);
+    assert!(p.probe.is_none(), "{p:?}");
+    assert!(marks.is_empty(), "{marks:?}");
+}

@@ -166,7 +166,11 @@ impl Held {
         let at: OffsetDateTime = flow.request.timing.start;
         self.sessions.iter().any(|s| {
             let holds = match kind {
-                OfferKind::Login => !s.jar.is_empty(),
+                OfferKind::Login => holds_session_cookie(
+                    s.jar
+                        .iter()
+                        .map(|c| (c.name.as_str(), c.value.expose_secret().as_bytes())),
+                ),
                 OfferKind::Bearer => s
                     .headers()
                     .iter()
@@ -177,6 +181,16 @@ impl Held {
                 && s.sends_credentials_to(&d.scheme.to_string(), &d.host, d.port)
         })
     }
+}
+
+/// bn-u8x9 (review th-g0o1nx): true when one of `cookies` is evidence of a
+/// session. A short value of a plain cookie ([`capture::plain_cookie`]) is
+/// no secret, so it is no evidence: a session whose jar holds only such
+/// cookies holds no login.
+fn holds_session_cookie<'a>(cookies: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> bool {
+    cookies
+        .into_iter()
+        .any(|(name, value)| !capture::plain_cookie(name, value))
 }
 
 /// The methods a subject may name; any other is [`OTHER_METHOD`].
@@ -391,4 +405,29 @@ fn load(reader: &FlowReader, flow: Flow) -> Option<Loaded> {
         request_decoded,
         response_body,
     })
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::holds_session_cookie;
+
+    /// bn-u8x9 (review th-g0o1nx): a jar of only short plain cookies holds
+    /// no login; a long cookie, or a short one under a strict name, does.
+    #[test]
+    fn only_short_plain_cookies_are_no_session() {
+        let pairs = |list: &'static [(&'static str, &'static str)]| {
+            list.iter().map(|(n, v)| (*n, v.as_bytes()))
+        };
+        assert!(!holds_session_cookie(pairs(&[])));
+        assert!(!holds_session_cookie(pairs(&[
+            ("lang", "en"),
+            ("consent", "1")
+        ])));
+        assert!(holds_session_cookie(pairs(&[
+            ("lang", "en"),
+            ("k", "Qm9vbGVhbi1vcGFxdWU")
+        ])));
+        assert!(holds_session_cookie(pairs(&[("sid", "ab")])));
+        assert!(holds_session_cookie(pairs(&[("lang", "enus")])));
+    }
 }

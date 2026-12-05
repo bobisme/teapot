@@ -729,3 +729,91 @@ fn a_captured_login_tells_when_it_expires_with_no_rule_written_by_hand() {
     assert_eq!(after.state.as_deref(), Some("logged-out"), "{after:?}");
     assert_eq!(after.matched.as_deref(), Some(rule.as_str()));
 }
+
+/// bn-u8x9 (owner decision 2026-12-04), on the testbed's own login: the
+/// person's browser sends `lang=en; consent=1` (short values of plain
+/// cookies). The capture is taken (no short credential, nothing the macro
+/// would leak) and gets the probe page its redirect leads to (the short
+/// plain cookies withhold nothing); with a strict short cookie (`sid=ab`)
+/// the probe is withheld.
+#[test]
+fn a_testbed_login_with_short_plain_cookies_is_captured() {
+    let ran = run(7, |cx, sender| async move {
+        let mut out = Vec::new();
+        for cookie in ["lang=en; consent=1", "lang=en; sid=ab"] {
+            let mut page_request = request("GET", "/app/login", false);
+            page_request.headers.push("Cookie", cookie);
+            let mut page = send("GET", "/app/login", None);
+            page.message = Message::Request {
+                request: Box::new(page_request.clone()),
+                body: None,
+            };
+            let form = plain(&cx, &sender, page).await;
+            let html = String::from_utf8_lossy(
+                form.replayed.hops[0]
+                    .answer
+                    .as_ref()
+                    .and_then(|a| a.response_body.as_deref())
+                    .expect("the form"),
+            )
+            .into_owned();
+            let marker = "name=\"csrf_token\" value=\"";
+            let start = html.find(marker).expect("a token") + marker.len();
+            let token = &html[start..start + html[start..].find('"').expect("quote")];
+            let fields = format!("csrf_token={token}&username=alice&password=alice-pass-1");
+            let mut login_request = request("POST", "/app/login", true);
+            login_request.headers.push("Cookie", cookie);
+            let mut post = send("POST", "/app/login", Some(fields.clone().into_bytes()));
+            post.message = Message::Request {
+                request: Box::new(login_request.clone()),
+                body: Some(fields.clone().into_bytes()),
+            };
+            let posted = plain(&cx, &sender, post).await;
+            assert_eq!(status(&posted), Some(302), "the login");
+
+            let earlier = vec![stored(1, page_request, b"", &form)];
+            let login = stored(2, login_request, fields.as_bytes(), &posted);
+            let built = capture::build(
+                &login,
+                &earlier,
+                capture::Options {
+                    session: "alice",
+                    macro_name: "login-alice",
+                    secret_fields: &[],
+                },
+            )
+            .expect("a login");
+            let text = teapot_store::macros::canonical_toml(&built.mac).expect("toml");
+            let accepted = !built.short_credential() && !built.leaks(&built.mac, text.as_bytes());
+            let marks = expiry::Marks::of(
+                login.flow.response.as_ref(),
+                &built.login.session_cookies,
+                built.bearer.clone(),
+            );
+            let proposal = expiry::propose(
+                expiry::Input {
+                    flow: &login,
+                    marks: &marks,
+                    login_page: Some("/app/login"),
+                    earlier: &earlier,
+                    later: &[],
+                    known: built.seen(),
+                },
+                |_| None,
+            );
+            out.push((cookie, accepted, text, proposal));
+        }
+        out
+    });
+    let mut cases = ran.out.into_iter();
+    let (_, accepted, text, proposal) = cases.next().expect("plain");
+    assert!(accepted, "refused:\n{text}");
+    let probe = proposal.probe.expect("a probe page");
+    assert_eq!(probe.url, url("/app/account"));
+    assert_eq!(probe.from, expiry::ProbeFrom::LoginRedirect);
+    assert!(!proposal.probe_withheld);
+
+    let (cookie, _, _, proposal) = cases.next().expect("strict");
+    assert!(proposal.probe.is_none(), "{cookie}: {proposal:?}");
+    assert!(proposal.probe_withheld, "{cookie}");
+}

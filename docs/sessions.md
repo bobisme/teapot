@@ -53,9 +53,26 @@ The capture is refused (`capture-leak`) and writes nothing when:
   (a run of letters and digits) of any of those, as is or decoded; a short
   cookie value that holds any other byte refuses the capture outright.
 
-Capture the login again against an endpoint that holds no such value. A short
-cookie that is no word of the macro (`lang=en` with no `en` in any step) does
-not refuse the capture, but it still withholds the automatic probe page
-(bn-u8x9 tracks whether short cookie values should be exempt).
+Capture the login again against an endpoint that holds no such value.
+
+A cookie value of one to three bytes (`lang=en`, `consent=1`) is not a
+secret, so it neither refuses a capture nor withholds the probe page: so
+short a value can be guessed. This holds only for a cookie value, and only
+when the cookie's name is not sensitive: a name the redactor masks, or one
+with `sess`, `sid`, `auth`, `token`, `jwt` or `remember` in it (`sid=ab`
+stays strict). Such a cookie is no sign of the session either: a page whose
+request sends only such cookies is not taken as logged in, so it is never
+the probe page, and a login that sets only such cookies gets no probe page
+from them.
+
+When a kept step holds more than 256 parameters (query, body, cookies and
+the listed headers together), a query or body longer than teapot reads, or
+a multipart part whose headers teapot reads only in part, a secret could
+be past what was read, so the capture is refused; the refusal says why and
+names no value.
+
+Everything else stays strict at every length: a password, a hidden field,
+a token, an `Authorization` value. A password of three bytes still refuses
+the capture.
 
 See [Crawl](crawl.md) for authenticated discovery.

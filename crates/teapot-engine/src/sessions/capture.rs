@@ -52,6 +52,11 @@
 //! value the capture saw that must not be there (secrets, cookie values,
 //! the bearer token, the values replaced by variables).
 //!
+//! One kind of value is not a secret (bn-u8x9, owner decision
+//! 2026-12-04), decided here and nowhere else: a cookie value of 1-3 bytes
+//! under a name that is not strict ([`plain_cookie`]). Every other value
+//! stays in the secrecy set at every length.
+//!
 //! Owner: bn-17hn (M4, notes/m4-layout.md).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -304,7 +309,8 @@ pub struct Capture {
     /// bn-oy72: every value the capture parsed or learned that is not
     /// empty, with no filter by length or correlation strength: each
     /// request and response cookie of every kept step, passwords, hidden
-    /// fields, tokens, `Authorization` values.
+    /// fields, tokens, `Authorization` values. bn-u8x9: but not a short
+    /// value of a plain cookie ([`plain_cookie`]).
     seen: Vec<Secret>,
     /// bn-oy72: the credentials among them (passwords, hidden fields,
     /// tokens, `Authorization` values, explained values): none may be
@@ -330,7 +336,8 @@ impl Capture {
     }
 
     /// Every value the capture parsed or learned that is not empty, however
-    /// short or weak (the secrecy set): no proposed probe page or rule may
+    /// short or weak, but a short value of a plain cookie (bn-u8x9) (the
+    /// secrecy set): no proposed probe page or rule may
     /// hold one (bn-oy72; `crate::sessions::expiry` fails closed on a short
     /// one), nor a step's path or query ([`Capture::leaks`]).
     #[must_use]
@@ -424,6 +431,33 @@ pub fn secret_name(raw: &str) -> String {
         "secret".clone_into(&mut out);
     }
     out
+}
+
+/// bn-u8x9 (owner decision 2026-12-04): true for a plain short cookie.
+///
+/// Its value is left out of the capture's secrecy set ([`Capture::seen`]):
+/// it is 1, 2 or 3 bytes long and the cookie's name is not strict
+/// ([`strict_cookie_name`]). So short a value is guessable and carries no
+/// secrecy (`lang=en`, `consent=1`): it neither refuses a capture nor
+/// withholds the automatic probe. The rule is by value class: it is asked
+/// only of a cookie value. A password, hidden field, token or
+/// `Authorization` value of any length stays in the set, and so does the
+/// same bytes reached by any of those.
+#[must_use]
+pub fn plain_cookie(name: &str, value: &[u8]) -> bool {
+    (1..MIN_SECRET_LEN).contains(&value.len()) && !strict_cookie_name(name)
+}
+
+/// bn-u8x9: a cookie name whose value stays in the secrecy set at every
+/// length: a sensitive name for the redactor (`sid`, `session`, `token`,
+/// `auth`), a session-like name (`teapot_core::session::login`), a
+/// credential-like name for correlation, or no name at all.
+fn strict_cookie_name(name: &str) -> bool {
+    let name = name.trim();
+    name.is_empty()
+        || Redactor::standard().is_sensitive_name(name.as_bytes())
+        || is_session_cookie_name(name)
+        || is_credential_name(name)
 }
 
 /// What [`build`] is told.
@@ -556,10 +590,14 @@ pub fn build(
     let last = flows.len() - 1;
     let correlation = correlate(&exchanges);
     let rules = Redactor::standard();
-    let params: Vec<Vec<Param>> = exchanges
+    // bn-u8x9 (review th-2rxtd5): the analysis, which says when a limit cut
+    // it, not only its parameters.
+    let analyses: Vec<shape::Analysis> = exchanges
         .iter()
-        .map(|e| shape::params(&e.request))
+        .map(|e| shape::analyze(&e.request))
         .collect();
+    let truncated: Vec<bool> = analyses.iter().map(|a| a.truncated).collect();
+    let params: Vec<Vec<Param>> = analyses.into_iter().map(|a| a.params).collect();
     let explained_at = |step: usize, location: Location, name: &str| {
         correlation
             .explained
@@ -605,6 +643,22 @@ pub fn build(
         }
     }
     let order: Vec<usize> = kept.iter().copied().collect();
+    // bn-u8x9 (review th-2rxtd5): fail closed. A kept step whose parameter
+    // analysis a limit cut (more than `MAX_PARAMS` parameters, a query or
+    // body longer than is read, too many key names, a multipart disposition
+    // read only in part) may hold a secret past what was read, which
+    // nothing could check; the capture is refused, naming the reason and no
+    // value.
+    if let Some(&step) = order.iter().find(|&&s| truncated[s]) {
+        return Err(CaptureError::Unwritable {
+            flow: flows[step].id(),
+            part: "request".to_owned(),
+            why: format!(
+                "it holds more than {} parameters, or a longer query, body or more key names than a capture reads, so teapot cannot check every value in it",
+                shape::MAX_PARAMS
+            ),
+        });
+    }
     let number = |step: usize| -> u32 {
         u32::try_from(order.iter().position(|&s| s == step).unwrap_or(0) + 1).unwrap_or(u32::MAX)
     };
@@ -774,7 +828,9 @@ pub fn build(
         });
         forbidden.push(u.value().clone());
         if u.location == Location::Cookie {
-            seen.push(u.value().clone());
+            if !plain_cookie(&u.name, u.value().expose_secret().as_bytes()) {
+                seen.push(u.value().clone());
+            }
         } else {
             credentials.push(u.value().clone());
         }
@@ -850,8 +906,11 @@ pub fn build(
             }
             for line in response.headers.get_all(b"set-cookie") {
                 if let Ok(c) = parse_set_cookie(line) {
-                    // bn-oy72: secrecy is not length.
-                    seen.push(c.value.clone());
+                    // bn-oy72: secrecy is not length. bn-u8x9: but a
+                    // short value of a plain cookie is no secret.
+                    if !plain_cookie(&c.name, c.value.expose_secret().as_bytes()) {
+                        seen.push(c.value.clone());
+                    }
                     if c.value.len() >= 4 {
                         forbidden.push(c.value);
                     }
@@ -861,9 +920,13 @@ pub fn build(
         if let Some(cookies) = input.headers.map(|h| h.get_all(b"cookie")) {
             for line in cookies {
                 for pair in String::from_utf8_lossy(line).split(';') {
-                    if let Some((_, v)) = pair.split_once('=') {
+                    if let Some((n, v)) = pair.split_once('=') {
                         // bn-oy72: secrecy is not correlation strength.
-                        seen.push(Secret::new(v.trim()));
+                        // bn-u8x9: a short value of a plain cookie is no
+                        // secret.
+                        if !plain_cookie(n, v.trim().as_bytes()) {
+                            seen.push(Secret::new(v.trim()));
+                        }
                         if strength(v.trim()) != Strength::Weak {
                             forbidden.push(Secret::new(v.trim()));
                         }

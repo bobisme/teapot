@@ -368,7 +368,8 @@ fn part_param(out: &mut Collector, part: &[u8], base: usize) {
     }) else {
         return;
     };
-    let fields = disposition_fields(disposition);
+    let (fields, cut) = disposition_fields(disposition);
+    out.truncated |= cut;
     let Some(name) = fields.iter().find(|(k, _)| k == "name").map(|(_, v)| v) else {
         return;
     };
@@ -396,7 +397,7 @@ fn part_param(out: &mut Collector, part: &[u8], base: usize) {
 /// `form-data; name="a"; filename="b.txt"` as lower-case keys and values,
 /// quotes removed (a backslash escapes the next character). At most 16
 /// fields.
-fn disposition_fields(raw: &[u8]) -> Vec<(String, String)> {
+fn disposition_fields(raw: &[u8]) -> (Vec<(String, String)>, bool) {
     let text = String::from_utf8_lossy(cap_bytes(raw, 4 * MAX_NAME));
     let mut fields = Vec::new();
     let mut chars = text.chars().peekable();
@@ -453,7 +454,10 @@ fn disposition_fields(raw: &[u8]) -> Vec<(String, String)> {
             break;
         }
     }
-    fields
+    // bn-u8x9 (review th-2n87x7): fields past the first 16, or bytes past
+    // what is read, are not read; the caller marks the analysis truncated.
+    let cut = raw.len() > 4 * MAX_NAME || chars.peek().is_some();
+    (fields, cut)
 }
 
 /// A GraphQL operation name as GraphQL writes one: `[_A-Za-z][_0-9A-Za-z]*`,
@@ -482,7 +486,8 @@ mod tests {
 
     #[test]
     fn disposition_quotes_and_escapes() {
-        let fields = disposition_fields(br#" form-data; name="a\"b"; filename=c.txt"#);
+        let (fields, cut) = disposition_fields(br#" form-data; name="a\"b"; filename=c.txt"#);
+        assert!(!cut);
         assert_eq!(
             fields,
             [

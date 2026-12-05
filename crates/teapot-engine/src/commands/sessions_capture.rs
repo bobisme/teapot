@@ -583,8 +583,10 @@ fn header_proposal(
         .get_all(b"cookie")
         .flat_map(|line| line.split(|&b| b == b';'))
         .filter_map(|pair| {
-            let (_, value) = std::str::from_utf8(pair).ok()?.split_once('=')?;
-            Some(Secret::new(value.trim()))
+            let (name, value) = std::str::from_utf8(pair).ok()?.split_once('=')?;
+            // bn-u8x9: a short value of a plain cookie is no secret.
+            (!capture::plain_cookie(name, value.trim().as_bytes()))
+                .then(|| Secret::new(value.trim()))
         })
         .collect();
     let values = expiry::known_values(&known, &marks);
