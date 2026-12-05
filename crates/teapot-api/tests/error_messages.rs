@@ -996,6 +996,46 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("teapot-engine/src/sessions/registry.rs", "target_path", CAP),
     ("teapot-engine/src/sessions/capture.rs", "secret_name", NAME),
+    (
+        "teapot-engine/src/sessions/capture/redirect.rs",
+        "without_query_pairs",
+        SLICE,
+    ),
+    (
+        "teapot-engine/src/sessions/capture/redirect.rs",
+        "raw_pairs",
+        SLICE,
+    ),
+    (
+        "teapot-engine/src/sessions/capture/redirect.rs",
+        "multipart_problem",
+        SLICE,
+    ),
+    (
+        "teapot-engine/src/sessions/capture/redirect.rs",
+        "name_parameters",
+        SLICE,
+    ),
+    (
+        "teapot-engine/src/sessions/capture/redirect.rs",
+        "part_head_allowed",
+        SLICE,
+    ),
+    (
+        "teapot-engine/src/sessions/capture/redirect.rs",
+        "disposition_file",
+        SLICE,
+    ),
+    (
+        "teapot-engine/src/sessions/capture/redirect.rs",
+        "part_type_allowed",
+        SLICE,
+    ),
+    (
+        "teapot-engine/src/sessions/capture/redirect.rs",
+        "charsets_read",
+        SLICE,
+    ),
     ("teapot-engine/src/sessions/csrf.rs", "page_url", CAP),
     ("teapot-engine/src/sessions/csrf.rs", "decoded", CAP),
     ("teapot-engine/src/sessions/csrf.rs", "source_label", NAME),

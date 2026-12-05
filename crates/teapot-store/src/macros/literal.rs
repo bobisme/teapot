@@ -1097,10 +1097,17 @@ pub fn overlaps(text: &[u8], values: &[&[u8]]) -> bool {
 /// be told apart that way, and is always a hit.
 #[must_use]
 pub fn literal_holds(mac: &Macro, values: &[&[u8]], secrets: &[SecretValue]) -> bool {
+    // bn-1yqm (review th-3p9mvf): a value no secret holds sets nothing
+    // aside, so the forms of `mac` itself are prepared once for all of them.
+    let mut shared: Option<Vec<Vec<u8>>> = None;
     values.iter().filter(|v| !v.is_empty()).any(|v| {
-        // bn-39fr: the one place the value may stand is set aside.
-        let forms = literal_forms(&mask_exempt(mac, v, secrets));
-        forms_hold(&forms, v)
+        if secrets.iter().any(|s| s.value == *v) {
+            // bn-39fr: the one place the value may stand is set aside.
+            let forms = literal_forms(&mask_exempt(mac, v, secrets));
+            forms_hold(&forms, v)
+        } else {
+            forms_hold(shared.get_or_insert_with(|| literal_forms(mac)), v)
+        }
     })
 }
 

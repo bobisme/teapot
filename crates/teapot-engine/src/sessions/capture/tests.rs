@@ -154,6 +154,7 @@ fn options(secret_fields: &[String]) -> Options<'_> {
         session: "alice",
         macro_name: "login-alice",
         secret_fields,
+        work_budget: WORK_BUDGET,
     }
 }
 
@@ -679,7 +680,9 @@ fn a_kept_step_past_the_parameter_limit_refuses_the_capture() {
 
 /// bn-u8x9 (review th-2n87x7): a multipart disposition with more fields
 /// than the reader reads (16) marks the analysis cut, so a kept step with
-/// one refuses the capture; with two extension fields it is captured.
+/// one refuses the capture. bn-1yqm (review th-361s7r): a part carries
+/// only a plain `name` and `filename` now, so two extension fields refuse
+/// too (as the multipart body); with none it is captured.
 #[test]
 fn a_multipart_disposition_read_only_in_part_refuses_the_capture() {
     let body = |extensions: &str| -> Vec<u8> {
@@ -696,42 +699,16 @@ fn a_multipart_disposition_read_only_in_part_refuses_the_capture() {
     };
     assert_eq!(part, "request");
     assert!(!format!("{err}\n{err:?}").contains("alice-pass-1"));
-    captures(&[], &lone_login("", &[], kind, &body(&"x=a; ".repeat(2))));
-}
-
-/// bn-u8x9 (split, bn-1yqm): a redirect field is handled exactly as on
-/// main 4045b549: a login whose form page and body carry `next=/dashboard`
-/// is captured (not refused), and the macro sends `next=%2Fdashboard` as
-/// the login sent it. This test passes unchanged on main's code.
-#[test]
-fn a_redirect_field_is_handled_as_on_main() {
-    let page = loaded(
-        2,
-        "GET",
-        "/app/login?next=%2Fdashboard",
-        &[("Host", "app.example.test:8000")],
-        "",
-        200,
-        &[("Content-Type", "text/html")],
-        r#"<form method="post" action="/app/login"><input type="hidden" name="csrf_token" value="csrf-0001-7f3a9c"><input name="username"><input type="password" name="password"></form>"#,
+    let two = build(
+        &lone_login("", &[], kind, &body(&"x=a; ".repeat(2))),
+        &[],
+        options(&[]),
     );
-    let login = loaded(
-        3,
-        "POST",
-        "/app/login",
-        &[("Host", "app.example.test:8000"), ("Content-Type", FORM)],
-        &format!("{FORM_BODY}&next=%2Fdashboard"),
-        302,
-        &[
-            ("Location", "/dashboard"),
-            ("Set-Cookie", "sid=sess-0001-9b8c7d6e; Path=/; HttpOnly"),
-        ],
-        "",
+    assert!(
+        matches!(&two, Err(CaptureError::Unwritable { part, .. }) if part == "multipart body"),
+        "{two:?}"
     );
-    let c = captures(&[page], &login);
-    let text = canonical_toml(&c.mac).expect("toml");
-    assert!(text.contains("next=%2Fdashboard"), "{text}");
-    assert!(!text.contains("alice-pass-1"), "{text}");
+    captures(&[], &lone_login("", &[], kind, &body("")));
 }
 
 /// A `POST /signin` answered `200` with `set` as its cookies (no redirect,
@@ -853,3 +830,5 @@ fn a_login_with_only_short_plain_cookies_proposes_no_probe_from_them() {
     assert!(p.probe.is_none(), "{p:?}");
     assert!(marks.is_empty(), "{marks:?}");
 }
+
+mod redirects;

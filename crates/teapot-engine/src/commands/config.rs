@@ -26,7 +26,7 @@ use teapot_api::commands::config::{
     ConfigUnsetArgs, ReloadResult, Setting, SettingChange, SettingValue,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, NoArgs, Reply};
-use teapot_store::config::{Config, ConfigError, SECTIONS, SectionEntry};
+use teapot_store::config::{Config, ConfigError, ConfigLock, SECTIONS, SectionEntry};
 use toml_edit::{Item, Table, Value};
 
 use super::Offline;
@@ -490,6 +490,12 @@ fn remove(config: &mut Config, parts: &[String]) -> Option<Item> {
     go(config.document_mut().as_table_mut(), parts)
 }
 
+/// The project's `config.toml` lock ([`ConfigLock`]), waited for.
+fn held_config(ctx: &impl ProjectCtx) -> Result<ConfigLock, CommandError> {
+    let path = existing(ctx)?.config_path();
+    ConfigLock::acquire(&path).map_err(|e| load_error(&e))
+}
+
 fn load(
     ctx: &impl ProjectCtx,
     registry: &'static [SectionEntry],
@@ -664,6 +670,8 @@ pub(crate) fn set(
         registry,
     };
     check_section(key, &parts, asked)?;
+    // bn-1yqm (review th-30yu3f): held from the read to the write.
+    let _held = held_config(ctx)?;
     let config = load(ctx, registry, true)?;
     let previous = lookup(&config, &parts).map(to_json);
     let mut first_error = None;
@@ -731,6 +739,7 @@ pub(crate) fn unset(
         registry,
     };
     check_section(key, &parts, asked)?;
+    let _held = held_config(ctx)?;
     let mut config = load(ctx, registry, true)?;
     check_known(&config, key, &parts, asked)?;
     let previous = remove(&mut config, &parts).map(|i| to_json(&i));

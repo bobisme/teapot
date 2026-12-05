@@ -97,6 +97,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -427,6 +428,9 @@ pub struct Config {
     path: PathBuf,
     doc: DocumentMut,
     registry: &'static [SectionEntry],
+    /// The file's lock, when it was loaded to be changed
+    /// ([`Config::load_for_edit`]); released when the last clone goes.
+    held: Option<Arc<ConfigLock>>,
 }
 
 impl Config {
@@ -448,6 +452,24 @@ impl Config {
     pub fn load_with(path: &Path, registry: &'static [SectionEntry]) -> Result<Self, ConfigError> {
         let config = Self::read(path, registry)?;
         config.validate()?;
+        Ok(config)
+    }
+
+    /// As [`Config::load_with`], after taking the file's [`ConfigLock`],
+    /// which this `Config` (and its clones) keep until dropped: no other
+    /// command reads the file to change it until this one has saved
+    /// (bn-1yqm review th-30yu3f).
+    ///
+    /// # Errors
+    ///
+    /// As [`Config::load`], or the lock's.
+    pub fn load_for_edit(
+        path: &Path,
+        registry: &'static [SectionEntry],
+    ) -> Result<Self, ConfigError> {
+        let held = ConfigLock::acquire(path)?;
+        let mut config = Self::load_with(path, registry)?;
+        config.held = Some(Arc::new(held));
         Ok(config)
     }
 
@@ -508,6 +530,7 @@ impl Config {
             path: path.to_owned(),
             doc,
             registry,
+            held: None,
         })
     }
 
@@ -681,6 +704,61 @@ fn read_limited(path: &Path) -> Result<String, ConfigError> {
         path: path.to_owned(),
         message: format!("not UTF-8: {e}"),
     })
+}
+
+/// An exclusive hold on a project's `config.toml` (bn-1yqm review th-30yu3f).
+///
+/// Every command that reads the file to change it takes this first and
+/// keeps it until it has written, so no two of them interleave, and a
+/// command that checks the file and then writes elsewhere (the session
+/// capture) can keep every other writer out until it is done.
+///
+/// It is a blocking `flock(2)` on the directory that holds the file (the
+/// file itself is replaced on every save, so it cannot carry the lock).
+/// The kernel releases it when the holder exits. It is taken per open file
+/// description: a second [`ConfigLock::acquire`], even on the same thread,
+/// waits for the first to be dropped.
+///
+/// Threat model: the lock is advisory and keeps teapot's own writers apart.
+/// A process that writes `config.toml` without it is a local actor with
+/// write access to the user's configuration, which can put any value there
+/// at any time; nothing teapot proves about the file (such as the session
+/// capture's proof that no removed redirect value is declared, which
+/// defends against values that arrive in recorded traffic) defends against
+/// it, and such a writer is out of scope. Teapot only notices when the file
+/// is not what it wrote, and then neither overwrites it nor reports success.
+#[derive(Debug)]
+pub struct ConfigLock {
+    _dir: File,
+}
+
+impl ConfigLock {
+    /// Waits for, then takes, the lock of the `config.toml` at `path`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Io`] when its directory cannot be opened or locked.
+    pub fn acquire(path: &Path) -> Result<Self, ConfigError> {
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let io_err = |source| ConfigError::Io {
+            path: dir.to_owned(),
+            source,
+        };
+        let file = File::open(dir).map_err(io_err)?;
+        file.lock().map_err(io_err)?;
+        Ok(Self { _dir: file })
+    }
+}
+
+/// Replaces the file at `path` with `contents` atomically (a temporary file,
+/// mode 0600, renamed over it), as [`Config::save`] writes `config.toml`;
+/// for a caller that puts back bytes it read, under the [`ConfigLock`].
+///
+/// # Errors
+///
+/// [`ConfigError::Io`]; the old file is then left as it was.
+pub fn replace_file(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
+    write_atomic(path, contents)
 }
 
 /// Replaces `path` with `contents` atomically, mode 0600.

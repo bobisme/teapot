@@ -57,9 +57,15 @@
 //! under a name that is not strict ([`plain_cookie`]). Every other value
 //! stays in the secrecy set at every length.
 //!
+//! bn-1yqm (owner decision 2026-12-04): a redirect field (`next=`,
+//! [`REDIRECT_FIELDS`]) is removed from the query and urlencoded body of
+//! every flow before anything reads it, so its value never reaches the
+//! macro; the capture is refused whenever teapot cannot prove no copy of
+//! the value survives in a kept step (`redirect` module doc).
+//!
 //! Owner: bn-17hn (M4, notes/m4-layout.md).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use base64::Engine as _;
 use teapot_api::commands::sessions_capture::{
@@ -78,10 +84,15 @@ use teapot_core::session::Secret;
 use teapot_core::session::login::{Answer, Field, Login, Role, is_session_cookie_name, recognise};
 use teapot_core::shape::{self, Input, Location, Param, Part};
 use teapot_store::export::redact::Redactor;
-use teapot_store::macros::{MIN_SECRET_LEN, SecretValue, canonical_toml, literal_holds, text_view};
+use teapot_store::macros::{
+    MIN_SECRET_LEN, SecretValue, canonical_toml, literal_forms, literal_holds, text_view,
+};
 use time::OffsetDateTime;
 
+pub use redirect::{OverBudget, REDIRECT_FIELDS, RemovedCheck, WORK_BUDGET};
 pub use teapot_api::commands::sessions_capture::MAX_EARLIER_FLOWS;
+
+mod redirect;
 
 /// Most flow IDs before the login read for candidates.
 pub const MAX_SCAN: u64 = 500;
@@ -310,12 +321,18 @@ pub struct Capture {
     /// empty, with no filter by length or correlation strength: each
     /// request and response cookie of every kept step, passwords, hidden
     /// fields, tokens, `Authorization` values. bn-u8x9: but not a short
-    /// value of a plain cookie ([`plain_cookie`]).
+    /// value of a plain cookie ([`plain_cookie`]). bn-1yqm: and each
+    /// removed redirect value of 4 bytes or more.
     seen: Vec<Secret>,
     /// bn-oy72: the credentials among them (passwords, hidden fields,
     /// tokens, `Authorization` values, explained values): none may be
     /// shorter than four bytes ([`Capture::short_credential`]).
     credentials: Vec<Secret>,
+    /// bn-1yqm: the distinct removed redirect values of 4 bytes or more of
+    /// the kept steps, and the capture's work budget.
+    check: redirect::RemovedCheck,
+    /// bn-1yqm (review th-3p9mvf): the work [`Capture::leaks`] was charged.
+    leak_allowance: usize,
 }
 
 impl Capture {
@@ -345,6 +362,32 @@ impl Capture {
         &self.seen
     }
 
+    /// True when `value`, something the session will store or send outside
+    /// the macro (a cookie of its jar, an extra header, a secret, its probe,
+    /// rule or identity), holds a removed redirect value as it is or in any
+    /// form the macro check reads, or is encoded past those forms (bn-1yqm,
+    /// reviews th-3p9mvf, th-mfkfi6). Never true when nothing was removed.
+    ///
+    /// # Errors
+    ///
+    /// [`OverBudget`] when the capture's work budget is spent.
+    pub fn sink_holds_removed(&self, value: &[u8]) -> Result<bool, OverBudget> {
+        self.check.holds(value)
+    }
+
+    /// The removed values and the work budget, for a check where the
+    /// session is written (review th-30yu3f).
+    #[must_use]
+    pub fn removed_check(&self) -> RemovedCheck {
+        self.check.clone()
+    }
+
+    /// True when the capture removed a redirect value of 4 bytes or more.
+    #[must_use]
+    pub const fn removed_any(&self) -> bool {
+        !self.check.matcher.is_empty()
+    }
+
     /// True when a credential the capture saw is shorter than four bytes
     /// (bn-oy72): no check can prove so short a value is absent from the
     /// macro, so the capture is refused.
@@ -360,39 +403,156 @@ impl Capture {
     /// send one of the secrecy set ([`Capture::seen`];
     /// [`teapot_store::macros::literal_holds`], bn-oy72): the macro and
     /// the capture's output would carry it.
+    ///
+    /// bn-1yqm (review th-3p9mvf): the macro's text view and literal forms
+    /// are prepared once and searched for every value of 4 bytes or more in
+    /// one pass ([`redirect::Matcher`]); only a value a secret holds (which
+    /// may set a name aside, bn-39fr) or a shorter one (read as a whole
+    /// word) is tested on its own. The work was charged to the capture's
+    /// budget when it was built; past it, this is true: nothing is proved.
     #[must_use]
     pub fn leaks(&self, mac: &Macro, text: &[u8]) -> bool {
-        let values: Vec<&[u8]> = self
-            .seen
-            .iter()
-            .map(|v| v.expose_secret().as_bytes())
-            .collect();
-        // The secrets the macro's references name: a name is exempt only
-        // when its value is a reference to the secret that holds this value.
-        let known: Vec<SecretValue> = self
-            .secrets
-            .iter()
-            .map(|s| SecretValue {
-                session: self.session.clone(),
-                name: s.name.clone(),
-                value: s.value.expose_secret().as_bytes().to_vec(),
-            })
-            .collect();
+        let known = secret_values(&self.secrets, &self.session);
+        if leak_cost(mac, text.len(), &self.forbidden, &self.seen, &known) > self.leak_allowance {
+            return true;
+        }
+        let exempt = |v: &[u8]| known.iter().any(|s| s.value == v);
         // bn-39fr: the one place a value may stand (the name of a field the
         // macro sets by reference, DVWA's `password=`) is set aside, by
         // the macro's structure (`mask_exempt`), never by text pattern.
-        self.forbidden.iter().any(|v| {
-            let v = v.expose_secret().as_bytes();
-            if v.is_empty() {
-                return false;
-            }
-            let own = canonical_toml(&text_view(mac, v, &known));
+        let (own, shared): (Vec<&[u8]>, Vec<&[u8]>) = self
+            .forbidden
+            .iter()
+            .map(|v| v.expose_secret().as_bytes())
+            .filter(|v| !v.is_empty())
+            .partition(|v| exempt(v));
+        if !shared.is_empty() {
+            count_leak_work(1, text.len());
+            let plain = canonical_toml(&text_view(mac, b"", &[])).ok();
             // Not writable as text: nothing is exempt.
-            let text = own.as_ref().map_or(text, |t| t.as_bytes());
-            text.windows(v.len()).any(|w| w == v)
-        }) || literal_holds(mac, &values, &known)
+            let text = plain.as_ref().map_or(text, |t| t.as_bytes());
+            if redirect::Matcher::new(&shared).found_in(text) {
+                return true;
+            }
+        }
+        for v in own {
+            count_leak_work(1, text.len());
+            let view = canonical_toml(&text_view(mac, v, &known)).ok();
+            let text = view.as_ref().map_or(text, |t| t.as_bytes());
+            if memchr::memmem::find(text, v).is_some() {
+                return true;
+            }
+        }
+        let (own, shared): (Vec<&[u8]>, Vec<&[u8]>) = self
+            .seen
+            .iter()
+            .map(|v| v.expose_secret().as_bytes())
+            .filter(|v| !v.is_empty())
+            .partition(|v| exempt(v) || v.len() < MIN_SECRET_LEN);
+        if !shared.is_empty() {
+            let forms = literal_forms(mac);
+            count_leak_work(1, forms.iter().map(Vec::len).sum());
+            let matcher = redirect::Matcher::new(&shared);
+            if forms.iter().any(|f| matcher.found_in(f)) {
+                return true;
+            }
+        }
+        own.into_iter().any(|v| {
+            count_leak_work(1, 0);
+            literal_holds(mac, &[v], &known)
+        })
     }
 }
+
+/// The secrets of `list` as the macro's references name them in `session`.
+fn secret_values(list: &[StoredSecret], session: &str) -> Vec<SecretValue> {
+    list.iter()
+        .map(|s| SecretValue {
+            session: session.to_owned(),
+            name: s.name.clone(),
+            value: s.value.expose_secret().as_bytes().to_vec(),
+        })
+        .collect()
+}
+
+/// The bytes of every literal text of `mac` that [`literal_forms`] reads
+/// (a base64 body counted twice: as stored and decoded).
+fn literal_bytes(mac: &Macro) -> usize {
+    mac.steps
+        .iter()
+        .map(|step| {
+            let r = &step.request;
+            let body = match &r.body {
+                Some(Body::Text(t)) => t.masked("\0").len(),
+                Some(Body::Base64(b)) => b.len().saturating_mul(2),
+                None => 0,
+            };
+            r.method.len()
+                + r.url.masked("\0").len()
+                + r.headers
+                    .iter()
+                    .map(|HeaderLine(n, v)| n.len() + v.masked("\0").len())
+                    .sum::<usize>()
+                + body
+                + step
+                    .substitute
+                    .iter()
+                    .map(|s| s.value.masked("\0").len())
+                    .sum::<usize>()
+                + step.extract.iter().map(|e| e.expr.len()).sum::<usize>()
+        })
+        .sum()
+}
+
+/// Most [`literal_forms`] of each literal byte: as is, and up to three
+/// percent rounds each with `+` kept and as a space.
+const LITERAL_FORMS: usize = 7;
+
+/// The bytes [`Capture::leaks`] prepares and scans for `mac` (its file text
+/// `text_len` bytes) and the values `forbidden` and `seen`: the text once
+/// and again per value a secret holds; the literal forms once and again
+/// per value a secret holds or shorter than 4 bytes (review th-3p9mvf).
+fn leak_cost(
+    mac: &Macro,
+    text_len: usize,
+    forbidden: &[Secret],
+    seen: &[Secret],
+    known: &[SecretValue],
+) -> usize {
+    let exempt = |v: &Secret| {
+        known
+            .iter()
+            .any(|s| s.value == v.expose_secret().as_bytes())
+    };
+    let own_text = forbidden.iter().filter(|v| exempt(v)).count();
+    let own_forms = seen
+        .iter()
+        .filter(|v| exempt(v) || (1..MIN_SECRET_LEN).contains(&v.len()))
+        .count();
+    let forms = literal_bytes(mac).saturating_mul(LITERAL_FORMS);
+    text_len
+        .saturating_mul(own_text + 1)
+        .saturating_add(forms.saturating_mul(own_forms + 1))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: what [`Capture::leaks`] did on this thread: how many
+    /// times it prepared the macro's forms or text view, and how many bytes
+    /// it searched.
+    pub static LEAK_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+fn count_leak_work(prepared: usize, bytes: usize) {
+    LEAK_WORK.with(|w| {
+        let (p, b) = w.get();
+        w.set((p + prepared, b + bytes));
+    });
+}
+
+#[cfg(not(test))]
+const fn count_leak_work(_: usize, _: usize) {}
 
 /// `scheme://host[:port]`.
 #[must_use]
@@ -469,6 +629,9 @@ pub struct Options<'a> {
     pub macro_name: &'a str,
     /// `--hide-field` names.
     pub secret_fields: &'a [String],
+    /// bn-1yqm (review th-3p9mvf): the bytes the capture's checks may
+    /// prepare and scan ([`WORK_BUDGET`] for a command; smaller in tests).
+    pub work_budget: usize,
 }
 
 const fn location_word(location: Location) -> &'static str {
@@ -572,6 +735,37 @@ pub fn build(
     options: Options<'_>,
 ) -> Result<Capture, CaptureError> {
     let id = login.id();
+    // bn-1yqm: the redirect fields of every flow are removed before anything
+    // reads them; what was removed, and why a flow cannot be proved free of
+    // a redirect value (refused below when the flow is a kept step).
+    //
+    // bn-1yqm (reviews th-3p9mvf, th-jfo93b): one budget for the whole
+    // capture, made first and charged before each piece of work, the
+    // removal itself included.
+    let budget = redirect::Budget::new(options.work_budget);
+    let over_budget = || CaptureError::Unwritable {
+        flow: id,
+        part: "macro".to_owned(),
+        why: "work budget: the capture is too large to check for every value it removed or saw"
+            .to_owned(),
+    };
+    let mut dropped: BTreeMap<u64, Vec<redirect::Dropped>> = BTreeMap::new();
+    let mut unchecked: BTreeMap<u64, redirect::Unchecked> = BTreeMap::new();
+    let mut strip = |f: &Loaded| -> Result<Loaded, CaptureError> {
+        let out = redirect::without_redirects(f, &budget).map_err(|_| over_budget())?;
+        if !out.dropped.is_empty() {
+            dropped.insert(f.id().0, out.dropped);
+        }
+        if let Some(why) = out.unchecked {
+            unchecked.insert(f.id().0, why);
+        }
+        Ok(out.flow)
+    };
+    let login = &strip(login)?;
+    let earlier: &[Loaded] = &earlier
+        .iter()
+        .map(&mut strip)
+        .collect::<Result<Vec<_>, _>>()?;
     let recognised = recognise_flow(login).ok_or(CaptureError::NotALogin(id))?;
     let destination = login
         .flow
@@ -643,6 +837,19 @@ pub fn build(
         }
     }
     let order: Vec<usize> = kept.iter().copied().collect();
+    // bn-1yqm: fail closed. A kept step that may hold a redirect value
+    // teapot could not remove or check refuses the capture, naming the part
+    // and the reason, never a value.
+    if let Some((step, why)) = order
+        .iter()
+        .find_map(|&s| unchecked.get(&flows[s].id().0).map(|u| (s, u)))
+    {
+        return Err(CaptureError::Unwritable {
+            flow: flows[step].id(),
+            part: why.part.clone(),
+            why: why.why.clone(),
+        });
+    }
     // bn-u8x9 (review th-2rxtd5): fail closed. A kept step whose parameter
     // analysis a limit cut (more than `MAX_PARAMS` parameters, a query or
     // body longer than is read, too many key names, a multipart disposition
@@ -961,9 +1168,97 @@ pub fn build(
     }
     forbidden.extend(credentials.iter().cloned());
     forbidden.extend(secrets.list.iter().map(|s| s.value.clone()));
+    // bn-1yqm: every distinct removed redirect value of 4 bytes or more of
+    // a kept step (review th-3p9mvf: only flows that become steps; a value
+    // of a flow left out is never written) joins the secrecy set:
+    // `Capture::leaks` (`literal_holds`) then refuses a copy of one anywhere
+    // in the macro, raw or percent-decoded, and no probe page or rule holds
+    // one. An empty value and `/` carry nothing; any other shorter value was
+    // refused above. Past `MAX_REMOVED` values or `MAX_REMOVED_BYTES` bytes
+    // the capture is refused: the checks below are bounded by them.
+    let distinct: BTreeSet<&str> = order
+        .iter()
+        .filter_map(|&s| dropped.get(&flows[s].id().0))
+        .flatten()
+        .map(|d| d.value.expose_secret())
+        .filter(|v| v.len() >= MIN_SECRET_LEN)
+        .collect();
+    if distinct.len() > redirect::MAX_REMOVED
+        || distinct.iter().map(|v| v.len()).sum::<usize>() > redirect::MAX_REMOVED_BYTES
+    {
+        return Err(CaptureError::Unwritable {
+            flow: id,
+            part: "redirect fields".to_owned(),
+            why: format!(
+                "the kept steps send more than {} distinct redirect values or {} bytes of them, more than a capture checks",
+                redirect::MAX_REMOVED,
+                redirect::MAX_REMOVED_BYTES
+            ),
+        });
+    }
+    let removed: Vec<Secret> = distinct.into_iter().map(Secret::new).collect();
+    forbidden.extend(removed.iter().cloned());
+    // bn-1yqm (review th-3p9mvf): one automaton over every removed value,
+    // so a text is scanned once whatever their number.
     seen.extend(forbidden.iter().cloned());
     seen.retain(|v| !v.is_empty());
     forbidden.retain(|v| v.len() >= 4);
+    // bn-1yqm: the macro check reads percent escapes, not JSON's (`\/`,
+    // `\u002f`): a kept step's JSON body is read key by key and string by
+    // string through JSON's escapes, in the same forms.
+    let searched: Vec<&[u8]> = removed
+        .iter()
+        .map(|v| v.expose_secret().as_bytes())
+        .collect();
+    let check = redirect::RemovedCheck {
+        matcher: redirect::Matcher::new(&searched),
+        budget: budget.clone(),
+    };
+    // bn-1yqm (review th-3p9mvf): the session keeps and sends more than the
+    // macro: its stored secrets (passwords, `--hide-field`, sensitive
+    // unexplained fields), the cookies learned into its jar, and its extra
+    // `Authorization` header. A removed value in one of those, as it is or
+    // in any form the macro check reads, refuses the capture; no secret
+    // reference makes it exempt. (The session's origin and login macro name
+    // are the macro's URL and name, which the macro check reads; its expiry
+    // rules are checked against every value the capture saw.)
+    let cookies = learn
+        .iter()
+        .flat_map(|(headers, _)| headers.get_all(b"set-cookie"));
+    let sinks = secrets
+        .list
+        .iter()
+        .map(|s| ("secret", s.value.expose_secret().as_bytes()))
+        .chain(cookies.map(|line| ("cookie", line)))
+        .chain(
+            bearer
+                .iter()
+                .map(|b| ("header", b.expose_secret().as_bytes())),
+        );
+    for (kind, value) in sinks {
+        if check.holds(value).map_err(|_| over_budget())? {
+            return Err(CaptureError::Unwritable {
+                flow: id,
+                part: "redirect fields".to_owned(),
+                why: format!(
+                    "a redirect value was left out, and the session would store or send a copy of it in a {kind}"
+                ),
+            });
+        }
+    }
+    for &step in &order {
+        let Some(input) = flows[step].input() else {
+            continue;
+        };
+        if !redirect::json_holds(&input, &check).map_err(|_| over_budget())? {
+            continue;
+        }
+        return Err(CaptureError::Unwritable {
+            flow: flows[step].id(),
+            part: "JSON body".to_owned(),
+            why: "read through JSON's escapes and the percent decodings the macro check reads, it holds a copy of a redirect value that was left out, or text encoded more deeply than teapot reads".to_owned(),
+        });
+    }
     // bn-oy72: a field name shown only when it passes the disclosure gate
     // against every value the capture saw.
     let values: Vec<Vec<u8>> = seen
@@ -983,7 +1278,7 @@ pub fn build(
     for secret in &mut secrets.list {
         secret.info.field = gated(&secret.info.field);
     }
-    let notes: Vec<String> = quoted_json
+    let mut notes: Vec<String> = quoted_json
         .iter()
         .map(|name| {
             let field = if super::expiry::disclosed_safely(name, &values) {
@@ -996,6 +1291,21 @@ pub fn build(
             )
         })
         .collect();
+    // bn-1yqm: the redirect fields left out of a kept step, by name only.
+    for &step in &order {
+        let Some(left_out) = dropped.get(&flows[step].id().0) else {
+            continue;
+        };
+        let fields: BTreeSet<String> = left_out
+            .iter()
+            .map(|d| format!("{} field `{}`", location_word(d.location), gated(d.name)))
+            .collect();
+        notes.push(format!(
+            "step {}: the redirect {} was left out of the macro and its value is not stored; if the login needs it, the macro may not replay",
+            number(step),
+            fields.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
     // The steps shown: a method by the offer's label, a path only when it
     // passes the gate.
     for step in &mut shown {
@@ -1008,6 +1318,35 @@ pub fn build(
     let mac = Macro::new(options.macro_name, steps);
     mac.validate()
         .map_err(|p| CaptureError::Invalid(p.to_string()))?;
+    // bn-1yqm: every literal of the macro, in its decoded forms and their
+    // frontier (`+` as a space, one more percent round; review th-3k08yf),
+    // prepared once and searched for every removed value (th-3p9mvf). A
+    // copy refuses the capture, and so does a text still encoded past the
+    // rounds read.
+    if !check.matcher.is_empty() {
+        budget
+            .charge(literal_bytes(&mac).saturating_mul(redirect::FORMS_PER_BYTE))
+            .map_err(|_| over_budget())?;
+        let prepared = redirect::Prepared::new(literal_forms(&mac));
+        if prepared.encoded || prepared.holds(&check.matcher) {
+            return Err(CaptureError::Unwritable {
+                flow: id,
+                part: "macro".to_owned(),
+                why: "a redirect value was left out, and a text of the macro holds a copy of it in a spelling teapot reads, or is encoded more deeply than teapot reads, so a copy could hide in it".to_owned(),
+            });
+        }
+    }
+    // bn-1yqm (review th-3p9mvf): each value once, and the final leak check
+    // charged to the same budget now, before it runs.
+    dedup_values(&mut forbidden);
+    dedup_values(&mut seen);
+    budget
+        .charge(literal_bytes(&mac).saturating_mul(2))
+        .map_err(|_| over_budget())?;
+    let text = canonical_toml(&mac).map_err(|e| CaptureError::Invalid(e.to_string()))?;
+    let known = secret_values(&secrets.list, options.session);
+    let leak_allowance = leak_cost(&mac, text.len(), &forbidden, &seen, &known);
+    budget.charge(leak_allowance).map_err(|_| over_budget())?;
     Ok(Capture {
         login: recognised,
         mac,
@@ -1031,7 +1370,15 @@ pub fn build(
         forbidden,
         seen,
         credentials,
+        check,
+        leak_allowance,
     })
+}
+
+/// `values` with each value kept once, in order.
+fn dedup_values(values: &mut Vec<Secret>) {
+    let mut kept: HashSet<Vec<u8>> = HashSet::new();
+    values.retain(|v| kept.insert(v.expose_secret().as_bytes().to_vec()));
 }
 
 /// The field names that name who logs in (bn-y9m6), compared ignoring case.

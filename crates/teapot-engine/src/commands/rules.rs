@@ -167,7 +167,7 @@ fn refuse_when_locked(ctx: &impl RulesCtx) -> Result<(), CommandError> {
 
 fn load(ctx: &impl ProjectCtx) -> Result<(Config, RulesSection), CommandError> {
     let path = existing(ctx)?.config_path();
-    let config = Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))?;
+    let config = Config::load_for_edit(&path, SECTIONS).map_err(|e| config_error(&e))?;
     let rules = config
         .section::<RulesSection>()
         .map_err(|e| config_error(&e))?;

@@ -623,9 +623,10 @@ fn a_captured_login_tells_when_it_expires_with_no_rule_written_by_hand() {
         let marker = "name=\"csrf_token\" value=\"";
         let start = page.find(marker).expect("a token") + marker.len();
         let token = page[start..start + page[start..].find('"').expect("quote")].to_owned();
-        let fields = format!(
-            "username=alice&password=alice-pass-1&csrf_token={token}&next=%2Fapp%2Faccount"
-        );
+        // bn-1yqm: no `next`: a redirect field is left out of the macro and
+        // its value is never the probe (the testbed goes to `/app/account`
+        // all the same).
+        let fields = format!("username=alice&password=alice-pass-1&csrf_token={token}");
         let posted = plain(
             &cx,
             &sender,
@@ -666,6 +667,7 @@ fn a_captured_login_tells_when_it_expires_with_no_rule_written_by_hand() {
                 session: "alice",
                 macro_name: "login-alice",
                 secret_fields: &[],
+                work_budget: teapot_engine::sessions::capture::WORK_BUDGET,
             },
         )
         .expect("a login");
@@ -780,6 +782,7 @@ fn a_testbed_login_with_short_plain_cookies_is_captured() {
                     session: "alice",
                     macro_name: "login-alice",
                     secret_fields: &[],
+                    work_budget: teapot_engine::sessions::capture::WORK_BUDGET,
                 },
             )
             .expect("a login");

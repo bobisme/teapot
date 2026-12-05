@@ -169,7 +169,7 @@ fn engine_not_running(what: &str) -> CommandError {
 /// The section for editing: the project must exist.
 pub(super) fn load(ctx: &impl ProjectCtx) -> Result<(Config, Section), CommandError> {
     let path = existing(ctx)?.config_path();
-    let config = Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))?;
+    let config = Config::load_for_edit(&path, SECTIONS).map_err(|e| config_error(&e))?;
     let section = config.section::<Section>().map_err(|e| config_error(&e))?;
     Ok((config, section))
 }

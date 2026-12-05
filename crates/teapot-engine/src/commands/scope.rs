@@ -124,7 +124,7 @@ fn scope_error(error: &ScopeError) -> CommandError {
 /// `config.toml` for editing: the project must exist.
 fn load_for_edit(ctx: &impl ProjectCtx) -> Result<Config, CommandError> {
     let path = existing(ctx)?.config_path();
-    Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))
+    Config::load_for_edit(&path, SECTIONS).map_err(|e| config_error(&e))
 }
 
 /// The scope in force for a read: the engine's own, else what `config.toml`

@@ -471,6 +471,22 @@ impl MacroDir {
             .collect())
     }
 
+    /// The exact text [`MacroDir::write`] writes for `mac` with `rules` and
+    /// `secrets` (its values made references, a stale verification
+    /// dropped), byte for byte, for a caller that must check what is stored
+    /// before it writes (bn-1yqm review th-29ge74).
+    ///
+    /// # Errors
+    ///
+    /// [`MacroError::Serialize`] when it cannot be written as text.
+    pub fn file_text(
+        mac: &Macro,
+        rules: &Redactor,
+        secrets: &[SecretValue],
+    ) -> Result<String, MacroError> {
+        file_text_of(sanitize(mac, rules, secrets)).map(|(_, text)| text)
+    }
+
     /// Writes `mac` as `<name>.toml`, mode 0600, atomically.
     ///
     /// Values with an obvious reference are replaced first ([`sanitize`],
@@ -494,14 +510,9 @@ impl MacroDir {
         secrets: &[SecretValue],
     ) -> Result<Macro, MacroError> {
         let path = self.path_of(&mac.name)?;
-        let mut clean = sanitize(mac, rules, secrets);
+        let clean = sanitize(mac, rules, secrets);
         check(&clean, &path, rules)?;
-        if let Some(v) = &clean.verified
-            && v.digest != digest(&clean)?
-        {
-            clean.verified = None;
-        }
-        let text = to_file_text(&clean)?;
+        let (clean, text) = file_text_of(clean)?;
         let values: Vec<&[u8]> = secrets.iter().map(|s| s.value.as_slice()).collect();
         // bn-oy72: a short value too, as a whole word of what is sent.
         if macro_text_holds(&clean, &text, secrets) || literal_holds(&clean, &values, secrets) {
@@ -645,6 +656,18 @@ fn read_regular(path: &Path) -> Result<String, MacroError> {
     String::from_utf8(bytes).map_err(|_| MacroError::NotUtf8 {
         path: path.to_owned(),
     })
+}
+
+/// `clean` with a verification that no longer matches it dropped, and its
+/// file text.
+fn file_text_of(mut clean: Macro) -> Result<(Macro, String), MacroError> {
+    if let Some(v) = &clean.verified
+        && v.digest != digest(&clean)?
+    {
+        clean.verified = None;
+    }
+    let text = to_file_text(&clean)?;
+    Ok((clean, text))
 }
 
 #[cfg(test)]

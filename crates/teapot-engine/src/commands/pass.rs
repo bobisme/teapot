@@ -69,7 +69,7 @@ use teapot_core::names::canonical::{
     CanonicalName, WireHost, canonicalize_server_name, spelled_canonically,
 };
 use teapot_store::config::pass::Pass as PassConfig;
-use teapot_store::config::{Config, ConfigError, SECTIONS};
+use teapot_store::config::{Config, ConfigError, ConfigLock, SECTIONS};
 use teapot_store::project::ProjectDir;
 use toml_edit::{Item, Table, Value};
 
@@ -369,6 +369,7 @@ fn attach<C: PassCtx>(ctx: &C, args: &PassAttachArgs) -> Result<Reply<PassChange
         ))
     })?;
     let dir = existing(ctx)?;
+    let _held = ConfigLock::acquire(&dir.config_path()).map_err(|e| config_error(&e))?;
     let mut config =
         Config::load_with(&dir.config_path(), SECTIONS).map_err(|e| config_error(&e))?;
     let previous = config
@@ -423,6 +424,7 @@ fn attach<C: PassCtx>(ctx: &C, args: &PassAttachArgs) -> Result<Reply<PassChange
 
 fn detach<C: PassCtx>(ctx: &C, args: &PassDetachArgs) -> Result<Reply<PassChange>, CommandError> {
     let dir = existing(ctx)?;
+    let _held = ConfigLock::acquire(&dir.config_path()).map_err(|e| config_error(&e))?;
     let mut config =
         Config::load_with(&dir.config_path(), SECTIONS).map_err(|e| config_error(&e))?;
     let previous = config

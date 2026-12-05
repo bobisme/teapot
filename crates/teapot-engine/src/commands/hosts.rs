@@ -41,7 +41,7 @@ use teapot_api::commands::hosts::{
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, NoArgs, Reply};
 use teapot_core::names::canonical::{CanonicalName, WireHost, canonicalize_server_name};
 use teapot_store::config::hosts::{Hosts, remove_pin, set_pin};
-use teapot_store::config::{Config, ConfigError, SECTIONS};
+use teapot_store::config::{Config, ConfigError, ConfigLock, SECTIONS};
 
 use super::Offline;
 use super::pass::PassCtx;
@@ -181,6 +181,7 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<Pin>>, CommandError> {
 
 fn add(ctx: &impl ProjectCtx, args: &HostsAddArgs) -> Result<Reply<PinChange>, CommandError> {
     let (name, addrs) = parse_pin(&args.pin)?;
+    let _held = ConfigLock::acquire(&existing(ctx)?.config_path()).map_err(|e| config_error(&e))?;
     let mut config = load(ctx, true)?;
     let existing_pin = config
         .section::<Hosts>()
@@ -239,6 +240,7 @@ fn add(ctx: &impl ProjectCtx, args: &HostsAddArgs) -> Result<Reply<PinChange>, C
 
 fn remove(ctx: &impl ProjectCtx, args: &HostsRemoveArgs) -> Result<Reply<PinChange>, CommandError> {
     let name = pin_name(args.name.trim())?;
+    let _held = ConfigLock::acquire(&existing(ctx)?.config_path()).map_err(|e| config_error(&e))?;
     let mut config = load(ctx, true)?;
     let Some(previous) = remove_pin(&mut config, &name).map_err(|e| config_error(&e))? else {
         let hosts = config.section::<Hosts>().map_err(|e| config_error(&e))?;

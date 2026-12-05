@@ -237,7 +237,8 @@ pub fn resume(path: &Path, origin: SocketAddr) -> Result<ProjectDir, CommandErro
         )
     };
     let anchored = dir.anchored(&acquired).map_err(|e| failed(&e))?;
-    let mut config = Config::load(&anchored.config_path()).map_err(|e| failed(&e))?;
+    let mut config = Config::load_for_edit(&anchored.config_path(), teapot_store::config::SECTIONS)
+        .map_err(|e| failed(&e))?;
     let mut scope = config
         .section::<teapot_store::config::scope::Scope>()
         .map_err(|e| failed(&e))?
@@ -278,7 +279,8 @@ fn configure_project(
         )
     };
     let anchored = dir.anchored(&acquired).map_err(|e| failed(&e))?;
-    let mut config = Config::load(&anchored.config_path()).map_err(|e| failed(&e))?;
+    let mut config = Config::load_for_edit(&anchored.config_path(), teapot_store::config::SECTIONS)
+        .map_err(|e| failed(&e))?;
     let entry = ScopeEntry::parse(&format!("http://{origin}")).map_err(|e| failed(&e))?;
     let mut scope = Scope::default();
     scope.add(entry).map_err(|e| failed(&e))?;

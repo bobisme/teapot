@@ -19,6 +19,8 @@ test-watchdog = ["teapot-lua/test-watchdog"]
 test-hooks = ["teapot-impersonate/test-hooks"]
 
 [dependencies]
+# bn-1yqm: one pass over a text for every removed redirect value.
+aho-corasick.workspace = true
 asupersync.workspace = true
 base64.workspace = true
 getrandom.workspace = true

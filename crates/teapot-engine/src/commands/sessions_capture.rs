@@ -41,6 +41,8 @@ use teapot_core::session::login::{Flag, bearer_token, fingerprint};
 use teapot_core::session::{
     ExtraHeader, LoggedOutRule, MacroName, OriginPattern, Secret, SecretName, Session, SessionName,
 };
+use teapot_store::annotate::Connection;
+use teapot_store::config::{ConfigLock, replace_file};
 use teapot_store::export::redact::Redactor;
 use teapot_store::macros::{MacroDir, MacroError, SecretValue, WriteMode, canonical_toml};
 use teapot_store::query::{BodyRead, Decoding, FlowReader};
@@ -52,8 +54,9 @@ use super::Offline;
 use super::flows::{Written, open_reader, query_error, selector_error, written};
 use super::projects::existing;
 use super::sessions::{
-    SessionHost, declared, edit_declarations, load_config, load_session, origin_texts,
-    origins_changed, reader, sends, session_error, session_name, store_error,
+    SessionHost, config_lock, config_text_with, declared, edit_declarations,
+    edit_declarations_checked, load_config, load_session, origin_texts, origins_changed, reader,
+    sends, session_error, session_name, store_error,
 };
 use crate::engine::EngineCtx;
 use crate::sessions::capture::{
@@ -84,6 +87,234 @@ fn capture_error(error: &CaptureError, flow: FlowId) -> CommandError {
                 .with_fix(CommandLine::with_ids("teapot flows show {}", &[&flow]))
         }
     }
+}
+
+/// One text teapot persists for a session (bn-1yqm review th-3inyd0), by
+/// where it goes (`kind`, for the refusal), and whether it is JSON.
+struct Persisted {
+    kind: &'static str,
+    text: Vec<u8>,
+    json: bool,
+}
+
+/// Every text column of the `sessions` row `session` is written as, exactly
+/// as the store writes it ([`store::persisted_row`]): every key and value
+/// of its jar, headers, CSRF tokens (names, values, sources, pages),
+/// origins and state, and whatever field it gains later.
+fn row_persisted(session: &Session) -> Result<Vec<Persisted>, CommandError> {
+    Ok(store::persisted_row(session)
+        .map_err(|e| store_error(&e))?
+        .into_iter()
+        .map(|c| Persisted {
+            kind: match c.column {
+                "jar" => "cookie",
+                "headers" => "header",
+                "csrf" => "CSRF token",
+                "origins" => "origin",
+                _ => "session row",
+            },
+            text: c.text.into_bytes(),
+            json: c.json,
+        })
+        .collect())
+}
+
+/// A `session_secrets` row: its name and its value.
+fn secret_persisted(name: &SecretName, value: &[u8]) -> [Persisted; 2] {
+    [
+        Persisted {
+            kind: "secret name",
+            text: name.as_str().as_bytes().to_vec(),
+            json: false,
+        },
+        Persisted {
+            kind: "secret",
+            text: value.to_vec(),
+            json: false,
+        },
+    ]
+}
+
+/// Where a copy in `config.toml` is reported.
+const CONFIG_KIND: &str = "declaration (config.toml)";
+
+/// True when `text`, the exact bytes `config.toml` will hold (bn-1yqm
+/// review th-29ge74: the whole file, not the session's table, and never a
+/// re-encoding of it), may hold a removed value: the bytes as they are, or
+/// any key or string in them read through TOML's escapes; or text that
+/// does not parse as TOML.
+fn toml_holds(check: &capture::RemovedCheck, text: &[u8]) -> Result<bool, capture::OverBudget> {
+    if check.holds(text)? {
+        return Ok(true);
+    }
+    let Ok(doc) = std::str::from_utf8(text).map(str::parse::<toml_edit::DocumentMut>) else {
+        return Ok(true);
+    };
+    let Ok(doc) = doc else {
+        return Ok(true);
+    };
+    let mut texts: Vec<String> = Vec::new();
+    toml_texts(doc.as_item(), &mut texts);
+    for t in &texts {
+        if check.holds(t.as_bytes())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Every key and string of `item`, at any depth, after TOML's escapes.
+fn toml_texts(item: &toml_edit::Item, out: &mut Vec<String>) {
+    match item {
+        toml_edit::Item::None => {}
+        toml_edit::Item::Value(v) => toml_value_texts(v, out),
+        toml_edit::Item::Table(t) => {
+            for (k, v) in t {
+                out.push(k.to_owned());
+                toml_texts(v, out);
+            }
+        }
+        toml_edit::Item::ArrayOfTables(a) => {
+            for t in a {
+                for (k, v) in t {
+                    out.push(k.to_owned());
+                    toml_texts(v, out);
+                }
+            }
+        }
+    }
+}
+
+fn toml_value_texts(value: &toml_edit::Value, out: &mut Vec<String>) {
+    match value {
+        toml_edit::Value::String(s) => out.push(s.value().clone()),
+        toml_edit::Value::Array(a) => a.iter().for_each(|v| toml_value_texts(v, out)),
+        toml_edit::Value::InlineTable(t) => {
+            for (k, v) in t {
+                out.push(k.to_owned());
+                toml_value_texts(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The kind of the first of `items` that holds a removed redirect value
+/// ([`capture::RemovedCheck`]: plain text as is, JSON as is and through its
+/// escapes), or the budget spent.
+fn first_holding(
+    check: &capture::RemovedCheck,
+    items: impl IntoIterator<Item = Persisted>,
+) -> Result<Option<&'static str>, capture::OverBudget> {
+    for item in items {
+        let holds = if item.json {
+            check.holds_json(&item.text)?
+        } else {
+            check.holds(&item.text)?
+        };
+        if holds {
+            return Ok(Some(item.kind));
+        }
+    }
+    Ok(None)
+}
+
+/// The refusal of a capture whose session would keep a removed redirect
+/// value in a `kind` (`Ok`), or whose work budget is spent (`Err`).
+fn session_refusal(flow: FlowId, found: Result<&'static str, capture::OverBudget>) -> CommandError {
+    let why = found.map_or_else(
+        |_| format!(
+            "flow {flow}: macro: work budget: the capture is too large to check for every value it removed; nothing was written"
+        ),
+        |kind| format!(
+            "flow {flow}: redirect fields: a redirect value was left out, and the session as it would be stored holds a copy of it in a {kind}; nothing was written"
+        ),
+    );
+    CommandError::usage("login-not-capturable", why)
+        .with_fix(CommandLine::with_ids("teapot flows show {}", &[&flow]))
+}
+
+/// Puts `config.toml` at `path` back to `before` (removes it when there was
+/// none) after a capture failed past its declaration write (review
+/// th-30yu3f), but only when the file still holds `written`, the bytes the
+/// capture wrote: any other bytes are a later change, and are left as they
+/// are. The compare and the write are one critical section under the
+/// capture's [`ConfigLock`] (`_held`): the file is read once, and put back
+/// by an atomic rename, never truncated in place. `None` when it was put
+/// back; otherwise the error to report in place of the failure, which
+/// names no value.
+fn restore_config(
+    _held: &ConfigLock,
+    path: &std::path::Path,
+    before: Option<&[u8]>,
+    written: Option<&[u8]>,
+) -> Option<CommandError> {
+    if std::fs::read(path).ok().as_deref() != written {
+        return Some(CommandError::system(
+            "config-changed",
+            "the capture failed after it declared the session, and config.toml changed after that write, so teapot left the file as it is; check the session's declaration with `teapot sessions show`",
+        ));
+    }
+    let put = before.map_or_else(
+        || std::fs::remove_file(path).map_err(|e| e.to_string()),
+        |bytes| replace_file(path, bytes).map_err(|e| e.to_string()),
+    );
+    put.err().map(|e| {
+        CommandError::system(
+            "config-unrestored",
+            format!("the capture failed after it declared the session, and config.toml could not be put back: {e}"),
+        )
+    })
+}
+
+/// After the capture wrote the session and its macro (review th-30yu3f),
+/// still under its [`ConfigLock`] (`_held`): `config.toml` read once more
+/// must hold exactly `written`, the bytes the capture saved. When it does
+/// not, a writer outside teapot's lock changed it during the capture; the
+/// database and macro are written, and the error says so, naming no value.
+fn config_unchanged(
+    _held: &ConfigLock,
+    path: &std::path::Path,
+    written: Option<&[u8]>,
+) -> Result<(), CommandError> {
+    if std::fs::read(path).ok().as_deref() == written {
+        return Ok(());
+    }
+    Err(CommandError::system(
+        "config-changed",
+        "config.toml changed during the capture, outside teapot's lock; the session and its login macro were written, but teapot cannot vouch for the declaration; check the session with `teapot sessions show`",
+    ))
+}
+
+/// The kind of the first thing the session persists, as `conn` holds it
+/// now and as the capture writes it, that holds a removed redirect value
+/// (bn-1yqm, reviews th-30yu3f, th-3inyd0): the row the capture writes
+/// (`stored`, every column as written), the secrets it writes (`new`), and
+/// every other secret row of the session, name and value, read here.
+fn written_holding(
+    conn: &Connection,
+    flow: FlowId,
+    check: &capture::RemovedCheck,
+    stored: &Session,
+    new: &[(SecretName, StoredSecret)],
+) -> Result<Option<&'static str>, CommandError> {
+    let mut items = row_persisted(stored)?;
+    for (name, s) in new {
+        items.extend(secret_persisted(name, s.value.expose_secret().as_bytes()));
+    }
+    if store::exists(conn, &stored.name).map_err(|e| store_error(&e))? {
+        for secret in store::secret_names(conn, &stored.name).map_err(|e| store_error(&e))? {
+            if new.iter().any(|(n, _)| *n == secret) {
+                continue;
+            }
+            let value = store::secret(conn, &stored.name, &secret).map_err(|e| store_error(&e))?;
+            let value = value
+                .as_ref()
+                .map_or(&b""[..], |v| v.expose_secret().as_bytes());
+            items.extend(secret_persisted(&secret, value));
+        }
+    }
+    first_holding(check, items).map_err(|e| session_refusal(flow, Err(e)))
 }
 
 fn macro_error(error: &MacroError) -> CommandError {
@@ -812,6 +1043,7 @@ async fn capture_flow(
             session: name.as_str(),
             macro_name: &mac_name,
             secret_fields: &args.hide_field,
+            work_budget: capture::WORK_BUDGET,
         },
     ) {
         Ok(built) => built,
@@ -875,6 +1107,16 @@ async fn capture_flow(
     } else {
         Vec::new()
     };
+    // bn-1yqm (review th-mfkfi6): the values of the secrets a replaced
+    // session keeps, read only when a redirect value was removed, for the
+    // check of the session as it will be stored.
+    let mut old_values: Vec<(SecretName, Secret)> = Vec::new();
+    if built.removed_any() {
+        for secret in &old_secrets {
+            let value = store::secret(&conn, name, secret).map_err(|e| store_error(&e))?;
+            old_values.push((secret.clone(), value.unwrap_or_else(|| Secret::new(""))));
+        }
+    }
     drop(conn);
 
     // The origin rule: set when there is none, never widened.
@@ -951,6 +1193,13 @@ async fn capture_flow(
         )
         .with_fix(CommandLine::with_ids("teapot flows show {}", &[&flow])));
     }
+    // bn-1yqm (review th-mfkfi6): the session as it will be stored (its
+    // jar, extra headers, CSRF tokens, every secret it keeps, its probe,
+    // rule, origins and declared identity, old and new alike) holds no
+    // removed redirect value, raw or in a form the macro check reads.
+    // This is the early answer, on what was read above (a dry run gets it
+    // too); the proof is made again where the session is written, on the
+    // state read there (review th-30yu3f).
     let values: Vec<SecretValue> = built
         .secrets
         .iter()
@@ -960,6 +1209,36 @@ async fn capture_flow(
             value: s.value.expose_secret().as_bytes().to_vec(),
         })
         .collect();
+    let check = built.removed_check();
+    if built.removed_any() {
+        let mut items = row_persisted(&session)?;
+        for (secret, name) in built.secrets.iter().zip(&secret_names) {
+            items.extend(secret_persisted(
+                name,
+                secret.value.expose_secret().as_bytes(),
+            ));
+        }
+        for (name, value) in old_values.iter().filter(|(n, _)| !secret_names.contains(n)) {
+            items.extend(secret_persisted(name, value.expose_secret().as_bytes()));
+        }
+        let config_text = config_text_with(&config, &sessions)?;
+        let mac_text = MacroDir::file_text(&mac, &Redactor::standard(), &values)
+            .map_err(|e| macro_error(&e))?;
+        let found = (|| {
+            if let Some(kind) = first_holding(&check, items)? {
+                return Ok(Some(kind));
+            }
+            if toml_holds(&check, config_text.as_bytes())? {
+                return Ok(Some(CONFIG_KIND));
+            }
+            Ok(toml_holds(&check, mac_text.as_bytes())?.then_some("macro"))
+        })();
+        match found {
+            Ok(None) => {}
+            Ok(Some(kind)) => return Err(session_refusal(flow, Ok(kind))),
+            Err(e) => return Err(session_refusal(flow, Err(e))),
+        }
+    }
 
     let verified_kept = if args.dry_run {
         false
@@ -967,7 +1246,6 @@ async fn capture_flow(
         let stored = session.clone();
         let declaration = session.clone();
         let changed = name.clone();
-        let macro_name = mac_name.clone();
         let pairs: Vec<(SecretName, StoredSecret)> = secret_names
             .iter()
             .cloned()
@@ -978,8 +1256,60 @@ async fn capture_flow(
         } else {
             WriteMode::Create
         };
+        let removed = built.removed_any();
         ctx.mutate(move |ctx| {
-            ctx.write(move |conn| {
+            // bn-1yqm (reviews th-30yu3f): the proof that the session keeps
+            // no removed redirect value is made where it is written, on the
+            // state read there, under one lock. The project's `config.toml`
+            // lock ([`ConfigLock`], which every command that changes the
+            // file takes from its read to its write) is taken before the
+            // file is read again and held to the end: the declaration
+            // check, its write, the database check and write, and the
+            // macro. No declaration can change in between. `config.toml`
+            // and `project.db` cannot be written atomically together, so in
+            // this order:
+            // 1. the declaration: `config.toml` read again, the declaration
+            //    (with the identity it keeps) checked, then written; a hit
+            //    writes nothing;
+            // 2. the database, in the writer: every secret row the session
+            //    keeps read again and checked with the row and secrets the
+            //    capture writes, before any write; a hit writes nothing to
+            //    the database, and the declaration goes back to what it was;
+            // 3. the macro; a failure takes the session and the declaration
+            //    back as before.
+            let declared_check = check.clone();
+            let config_path = existing(ctx)?.config_path();
+            let held = config_lock(ctx)?;
+            // The file as it was, put back when a later step fails, but only
+            // over the bytes this capture wrote.
+            let config_before = std::fs::read(&config_path).ok();
+            edit_declarations_checked(
+                ctx,
+                &held,
+                |sessions| {
+                    sessions.declare(&declaration);
+                    ((), true)
+                },
+                |text| {
+                    // The exact bytes the save writes: the whole file.
+                    match removed.then(|| toml_holds(&declared_check, text)) {
+                        None | Some(Ok(false)) => Ok(()),
+                        Some(Ok(true)) => Err(session_refusal(flow, Ok(CONFIG_KIND))),
+                        Some(Err(e)) => Err(session_refusal(flow, Err(e))),
+                    }
+                },
+            )?;
+            let config_written = std::fs::read(&config_path).ok();
+            let restore = |failure: CommandError| -> CommandError {
+                restore_config(
+                    &held,
+                    &config_path,
+                    config_before.as_deref(),
+                    config_written.as_deref(),
+                )
+                .unwrap_or(failure)
+            };
+            let wrote = ctx.write(move |conn| {
                 if found {
                     let current = store::load(conn, &stored.name)
                         .map_err(|e| store_error(&e))?
@@ -987,6 +1317,12 @@ async fn capture_flow(
                     if current.origins() != previous_origins {
                         return Err(origins_changed(&stored.name));
                     }
+                }
+                if removed && let Some(kind) = written_holding(conn, flow, &check, &stored, &pairs)?
+                {
+                    return Err(session_refusal(flow, Ok(kind)));
+                }
+                if found {
                     // bn-20g8: a capture over an existing session is a new
                     // life of it, whatever the captured bytes.
                     store::save_new_life(conn, &stored).map_err(|e| store_error(&e))?;
@@ -1003,7 +1339,10 @@ async fn capture_flow(
                     }
                 }
                 Ok(())
-            })??;
+            });
+            if let Err(e) = wrote.and_then(|w| w) {
+                return Err(restore(e));
+            }
             // A new session's row goes again when a later write fails, so a
             // retry starts clean.
             let rollback = || {
@@ -1018,20 +1357,12 @@ async fn capture_flow(
                 Ok(m) => m,
                 Err(e) => {
                     rollback();
-                    return Err(macro_error(&e));
+                    return Err(restore(macro_error(&e)));
                 }
             };
-            if let Err(e) = edit_declarations(ctx, |sessions| {
-                sessions.declare(&declaration);
-                ((), true)
-            }) {
-                rollback();
-                if !found {
-                    let _ = macros.remove(&macro_name);
-                }
-                return Err(e);
-            }
             ctx.changed(Some(&changed));
+            config_unchanged(&held, &config_path, config_written.as_deref())?;
+            drop(held);
             Ok(written.verified.is_some())
         })
         .await?
@@ -1360,3 +1691,6 @@ impl Handler<EngineCtx> for SessionsCapture {
         wait(ctx, args)
     }
 }
+
+#[cfg(test)]
+mod tests;

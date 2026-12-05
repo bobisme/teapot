@@ -70,7 +70,7 @@ use teapot_core::session::{
 use teapot_store::annotate::Connection;
 use teapot_store::budget::GcError;
 use teapot_store::config::sessions::{Declared, Sessions};
-use teapot_store::config::{Config, ConfigError, SECTIONS};
+use teapot_store::config::{Config, ConfigError, ConfigLock, SECTIONS};
 use teapot_store::lock::{EngineLock, LockError};
 use teapot_store::open::{self, OpenError};
 use teapot_store::sessions::{self as store, SessionStoreError};
@@ -412,9 +412,29 @@ fn save_config(config: &mut Config, sessions: &Sessions) -> Result<(), CommandEr
     config.save().map_err(|e| config_error(&e))
 }
 
-/// Reads the current declarations after the command takes its mutation turn.
+/// The project's [`ConfigLock`], waited for (bn-1yqm review th-30yu3f):
+/// every path that changes `config.toml` holds it from its read to its
+/// write, offline and in the engine alike.
+pub(crate) fn config_lock(ctx: &impl ProjectCtx) -> Result<ConfigLock, CommandError> {
+    let path = existing(ctx)?.config_path();
+    ConfigLock::acquire(&path).map_err(|e| config_error(&e))
+}
+
+/// Reads the current declarations after the command takes its mutation
+/// turn, under the project's [`ConfigLock`] from the read to the write.
 pub(super) fn edit_declarations<R>(
     ctx: &impl ProjectCtx,
+    edit: impl FnOnce(&mut Sessions) -> (R, bool),
+) -> Result<R, CommandError> {
+    let held = config_lock(ctx)?;
+    edit_declarations_held(ctx, &held, edit)
+}
+
+/// [`edit_declarations`] for a caller that already holds the project's
+/// [`ConfigLock`] (`held`), and keeps it past the edit.
+pub(super) fn edit_declarations_held<R>(
+    ctx: &impl ProjectCtx,
+    _held: &ConfigLock,
     edit: impl FnOnce(&mut Sessions) -> (R, bool),
 ) -> Result<R, CommandError> {
     let mut config = load_config(ctx)?;
@@ -424,6 +444,40 @@ pub(super) fn edit_declarations<R>(
         save_config(&mut config, &sessions)?;
     }
     Ok(out)
+}
+
+/// [`edit_declarations_held`], with `check` given the exact bytes the save
+/// is about to write to `config.toml` (bn-1yqm review th-29ge74): an `Err`
+/// from it writes nothing.
+pub(super) fn edit_declarations_checked<R>(
+    ctx: &impl ProjectCtx,
+    _held: &ConfigLock,
+    edit: impl FnOnce(&mut Sessions) -> (R, bool),
+    check: impl FnOnce(&[u8]) -> Result<(), CommandError>,
+) -> Result<R, CommandError> {
+    let mut config = load_config(ctx)?;
+    let mut sessions = declared(&config)?;
+    let (out, changed) = edit(&mut sessions);
+    if changed {
+        config
+            .set_section(&sessions)
+            .map_err(|e| config_error(&e))?;
+        config.validate().map_err(|e| config_error(&e))?;
+        check(config.to_text().as_bytes())?;
+        config.save().map_err(|e| config_error(&e))?;
+    }
+    Ok(out)
+}
+
+/// The exact text `config.toml` would hold were `config`'s sessions
+/// section `sessions` ([`Config::save`] writes these bytes).
+pub(super) fn config_text_with(
+    config: &Config,
+    sessions: &Sessions,
+) -> Result<String, CommandError> {
+    let mut config = config.clone();
+    config.set_section(sessions).map_err(|e| config_error(&e))?;
+    Ok(config.to_text())
 }
 
 pub(super) fn reader(ctx: &impl ProjectCtx) -> Result<Connection, CommandError> {

@@ -16,7 +16,7 @@ use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, re
 use teapot_api::registry::{ArgClass, CommandLine};
 use teapot_core::session::SessionName;
 use teapot_store::config::sessions::Sessions;
-use teapot_store::config::{Config, ConfigError, SECTIONS};
+use teapot_store::config::{Config, ConfigError, ConfigLock, SECTIONS};
 
 use super::projects::existing;
 use crate::engine::EngineCtx;
@@ -39,6 +39,8 @@ async fn save(ctx: &EngineCtx, name: &str, rule: String) -> Result<(), CommandEr
     })?;
     ctx.run_mutation(move |ctx| {
         let path = existing(ctx)?.config_path();
+        // bn-1yqm (review th-30yu3f): held from the read to the write.
+        let _held = ConfigLock::acquire(&path).map_err(|e| config_error(&e))?;
         let mut config = Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))?;
         let mut sessions: Sessions = config.section().map_err(|e| config_error(&e))?;
         let mut table = sessions.get(&name).cloned().unwrap_or_default();

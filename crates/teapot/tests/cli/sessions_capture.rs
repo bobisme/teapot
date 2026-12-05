@@ -234,20 +234,14 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
 }
 
 /// The testbed's login through the proxy: the page, then the POST. The
-/// CSRF token and the session cookie's value.
+/// CSRF token and the session cookie's value. bn-1yqm: with no `next` (a
+/// redirect field is left out of a captured macro and its value is never
+/// the probe page); the testbed goes to `/app/account` all the same.
 pub fn log_in(listener: &str, testbed: SocketAddr, user: &str, password: &str) -> (String, String) {
-    let page = send(
-        Some(listener),
-        testbed,
-        "GET",
-        "/app/login?next=/app/account",
-        &[],
-        "",
-    );
+    let page = send(Some(listener), testbed, "GET", "/app/login", &[], "");
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
     let csrf = between(&page, "name=\"csrf_token\" value=\"", "\"").to_owned();
-    let form =
-        format!("csrf_token={csrf}&next=%2Fapp%2Faccount&username={user}&password={password}");
+    let form = format!("csrf_token={csrf}&username={user}&password={password}");
     let answer = send(
         Some(listener),
         testbed,
@@ -723,8 +717,12 @@ fn hostile_login() -> teapot_core::flow::Flow {
     }
 }
 
+/// bn-1yqm (review th-2qegkn): a field name that holds a control character
+/// (here a terminal escape) refuses the capture, since a reader may cut the
+/// name there; the refusal names the part, prints no control character
+/// and no value, in every format.
 #[test]
-fn captured_field_names_are_escaped_in_text_and_intact_in_json() {
+fn a_field_name_with_terminal_controls_is_refused_and_not_echoed() {
     let (_tmp, root) = crate::flows::store_flows(&[hostile_login()]);
     let run = |args: &[&str], format: &str| {
         Command::new(env!("CARGO_BIN_EXE_teapot"))
@@ -743,9 +741,9 @@ fn captured_field_names_are_escaped_in_text_and_intact_in_json() {
             .expect("teapot runs")
     };
     let args = ["sessions", "capture", "h", "--from", "1", "--dry-run"];
-    for format in ["text", "pretty"] {
+    for format in ["text", "pretty", "json"] {
         let out = run(&args, format);
-        assert_eq!(code(&out), 0, "{format}: {}{}", stdout(&out), stderr(&out));
+        assert_ne!(code(&out), 0, "{format}: {}{}", stdout(&out), stderr(&out));
         let text = format!("{}{}", stdout(&out), stderr(&out));
         for (i, c) in text.char_indices() {
             assert!(
@@ -753,20 +751,10 @@ fn captured_field_names_are_escaped_in_text_and_intact_in_json() {
                 "{format}: control {c:?} at {i} in {text:?}"
             );
         }
+        assert!(text.contains("login-not-capturable"), "{format}: {text}");
+        assert!(text.contains("control character"), "{format}: {text}");
         assert_none_in(format, &text, &["pw-hostile-9", "sess-hostile-1"]);
     }
-    let out = run(&args, "json");
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let v: Value = serde_json::from_str(stdout(&out).trim()).expect("json");
-    check_schema(0, &v);
-    let fields: Vec<&str> = v["capture"]["secrets"]
-        .as_array()
-        .expect("secrets")
-        .iter()
-        .map(|s| s["field"].as_str().expect("field"))
-        .collect();
-    assert_eq!(fields, ["pass\u{1b}[2Jword"], "{v}");
-    assert_none_in("json", &stdout(&out), &["pw-hostile-9", "sess-hostile-1"]);
 }
 
 #[test]
@@ -1024,10 +1012,9 @@ fn capture_names_the_login_identity_and_points_a_wrong_flow_at_the_login() {
     let message = refused["error"]["message"].as_str().expect("message");
     assert!(
         message.contains("flow 4 is not a login")
-            // bn-oy72: the login's `next=/app/account` holds the segment
-            // `app`, so the gate leaves the path out; the fix still names
-            // the flow.
-            && message.contains("flow 3 looks like the login: POST (its path is not shown"),
+            // bn-1yqm: the login sends no `next` now (`log_in`), so no
+            // value of it holds a segment of the path, and the path is shown.
+            && message.contains("flow 3 looks like the login: POST /app/login"),
         "{message}"
     );
     let fix = bare(&refused["error"]["fix"]);
@@ -1279,4 +1266,254 @@ fn a_password_that_is_also_a_field_name_is_captured_and_written_nowhere() {
         }
         assert!(!text.contains("password=password"), "{}", path.display());
     }
+}
+
+/// bn-1yqm (review th-3p9mvf): a removed redirect value the session would
+/// keep outside the macro (a password, a learned cookie) refuses the
+/// capture before anything is written: no session row, no secret, no jar,
+/// no macro file, and no output holds the value.
+#[test]
+fn a_redirect_value_the_session_would_keep_refuses_and_writes_nothing() {
+    let value = "/redeem/abc123x";
+    let mut password = plain_login();
+    password.request.line.as_mut().expect("line").target = teapot_core::flow::WireBytes(
+        b"/login?user=alice&password=%2Fredeem%2Fabc123x&next=%2Fredeem%2Fabc123x".to_vec(),
+    );
+    let mut cookie = plain_login();
+    cookie.request.line.as_mut().expect("line").target = teapot_core::flow::WireBytes(
+        b"/login?user=alice&password=pw-plain-7&next=%2Fredeem%2Fabc123x".to_vec(),
+    );
+    cookie.response.as_mut().expect("response").headers.push(
+        b"set-cookie".to_vec(),
+        format!("back={value}; Path=/").into_bytes(),
+    );
+    for (case, flow, sink) in [
+        ("password", password, "secret"),
+        ("cookie", cookie, "cookie"),
+    ] {
+        let (_tmp, root) = crate::flows::store_flows(&[flow]);
+        let run = |args: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+                .args(args)
+                .args(["--project"])
+                .arg(&root)
+                .args(["--format", "json"])
+                .env("HOME", &root)
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("TEAPOT_FORMAT")
+                .env("NO_COLOR", "1")
+                .current_dir(&root)
+                .stdin(Stdio::null())
+                .output()
+                .expect("teapot runs");
+            (code(&out), stdout(&out), stderr(&out))
+        };
+        let (exit, out, err) = run(&["sessions", "capture", "kept", "--from", "1"]);
+        assert_ne!(exit, 0, "{case}: {out}{err}");
+        let json = if out.trim().is_empty() { &err } else { &out };
+        let v: Value = serde_json::from_str(json.trim()).expect("json");
+        assert_eq!(v["error"]["reason"], "login-not-capturable", "{case}: {v}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("redirect fields"), "{case}: {message}");
+        assert!(
+            message.contains(&format!("in a {sink}")),
+            "{case}: {message}"
+        );
+        assert_none_in(case, &format!("{out}{err}"), &["abc123x"]);
+        let (exit, list, _) = run(&["sessions", "list"]);
+        assert_eq!(exit, 0, "{case}: {list}");
+        assert!(!list.contains("kept"), "{case}: {list}");
+        assert!(
+            !root.join(".teapot/macros/login-kept.toml").exists(),
+            "{case}: a macro was written"
+        );
+        let dir = ProjectDir::new(&root);
+        let conn = teapot_store::open::open_read(&dir).expect("reader");
+        for table in ["sessions", "session_secrets"] {
+            let rows: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .expect("count");
+            assert_eq!(rows, 0, "{case}: {table}");
+        }
+    }
+}
+
+/// bn-1yqm (review th-mfkfi6): `--replace` keeps state of the session it
+/// replaces. A removed redirect value that the kept jar, an extra header,
+/// a kept secret, the probe or the declared identity holds (as it is or
+/// percent-encoded) refuses the capture, naming the kind, and nothing
+/// changes: the session row, its secrets, `config.toml` and the macros. A
+/// session holding unrelated state is replaced.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one replaced session per sink")]
+fn a_replace_keeping_a_removed_redirect_value_refuses_and_changes_nothing() {
+    let login = || {
+        let mut flow = plain_login();
+        flow.request.line.as_mut().expect("line").target = teapot_core::flow::WireBytes(
+            b"/login?user=alice&password=pw-plain-7&next=%2Fredeem%2Fabc123x".to_vec(),
+        );
+        flow
+    };
+    let copy = "/redeem/abc123x";
+    let encoded = "%252Fredeem%252Fabc123x";
+    let cases: [(&str, Vec<String>, Option<String>, &str); 7] = [
+        (
+            "cookie",
+            vec!["--cookie".into(), format!("back={copy}")],
+            None,
+            "cookie",
+        ),
+        (
+            "cookie encoded",
+            vec!["--cookie".into(), format!("back={encoded}")],
+            None,
+            "cookie",
+        ),
+        (
+            "header",
+            vec!["--header".into(), format!("X-Back: {copy}")],
+            None,
+            "header",
+        ),
+        (
+            "secret",
+            vec!["--secret".into(), format!("old={copy}")],
+            None,
+            "secret",
+        ),
+        (
+            "secret encoded",
+            vec!["--secret".into(), format!("old={encoded}")],
+            None,
+            "secret",
+        ),
+        (
+            "probe",
+            vec![],
+            Some(format!("probe = \"http://app.example.test{copy}\"")),
+            "declaration",
+        ),
+        (
+            "identity",
+            vec![],
+            Some(format!("identity = [\"{copy}\"]")),
+            "declaration",
+        ),
+    ];
+    for (case, extra, declared, kind) in cases {
+        let (_tmp, root) = crate::flows::store_flows(&[login()]);
+        let run = |args: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+                .args(args)
+                .args(["--project"])
+                .arg(&root)
+                .args(["--format", "json"])
+                .env("HOME", &root)
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("TEAPOT_FORMAT")
+                .env("NO_COLOR", "1")
+                .current_dir(&root)
+                .stdin(Stdio::null())
+                .output()
+                .expect("teapot runs");
+            (code(&out), stdout(&out), stderr(&out))
+        };
+        let mut create = vec![
+            "sessions",
+            "create",
+            "kept",
+            "--origin",
+            "http://app.example.test",
+            "--domain",
+            "app.example.test",
+        ];
+        create.extend(extra.iter().map(String::as_str));
+        let (exit, out, err) = run(&create);
+        assert_eq!(exit, 0, "{case}: {out}{err}");
+        let config = root.join(".teapot/config.toml");
+        if let Some(line) = &declared {
+            let text = fs::read_to_string(&config).expect("config");
+            let text = if text.contains("[sessions.kept]\n") {
+                text.replacen(
+                    "[sessions.kept]\n",
+                    &format!("[sessions.kept]\n{line}\n"),
+                    1,
+                )
+            } else {
+                format!("{text}\n[sessions.kept]\n{line}\n")
+            };
+            assert!(text.contains(line.as_str()), "{case}: {text}");
+            fs::write(&config, text).expect("config written");
+        }
+        let state = || {
+            let dir = ProjectDir::new(&root);
+            let conn = teapot_store::open::open_read(&dir).expect("reader");
+            let rows = |sql: &str| -> Vec<String> {
+                conn.prepare(sql)
+                    .expect("prepare")
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .expect("query")
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("rows")
+            };
+            (
+                rows(
+                    "SELECT name || state || jar || headers || csrf || origins || login_generation || updated_at FROM sessions",
+                ),
+                rows("SELECT name || '=' || quote(value) FROM session_secrets ORDER BY name"),
+                fs::read_to_string(&config).expect("config"),
+                root.join(".teapot/macros").exists(),
+            )
+        };
+        let before = state();
+        let (exit, out, err) = run(&["sessions", "capture", "kept", "--from", "1", "--replace"]);
+        assert_ne!(exit, 0, "{case}: {out}{err}");
+        let json = if out.trim().is_empty() { &err } else { &out };
+        let v: Value = serde_json::from_str(json.trim()).expect("json");
+        assert_eq!(v["error"]["reason"], "login-not-capturable", "{case}: {v}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("in a {kind}")),
+            "{case}: {message}"
+        );
+        assert_none_in(case, &format!("{out}{err}"), &["abc123x"]);
+        assert_eq!(state(), before, "{case}: something changed");
+    }
+    // Unrelated state: replaced.
+    let (_tmp, root) = crate::flows::store_flows(&[login()]);
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+            .args(args)
+            .args(["--project"])
+            .arg(&root)
+            .args(["--format", "json"])
+            .env("HOME", &root)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("TEAPOT_FORMAT")
+            .env("NO_COLOR", "1")
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .output()
+            .expect("teapot runs");
+        (code(&out), stdout(&out), stderr(&out))
+    };
+    let (exit, out, err) = run(&[
+        "sessions",
+        "create",
+        "kept",
+        "--origin",
+        "http://app.example.test",
+        "--domain",
+        "app.example.test",
+        "--cookie",
+        "back=/other/zz99",
+        "--header",
+        "X-Back: /other/zz99",
+        "--secret",
+        "old=/other/zz99",
+    ]);
+    assert_eq!(exit, 0, "{out}{err}");
+    let (exit, out, err) = run(&["sessions", "capture", "kept", "--from", "1", "--replace"]);
+    assert_eq!(exit, 0, "{out}{err}");
+    assert!(root.join(".teapot/macros/login-kept.toml").exists());
 }

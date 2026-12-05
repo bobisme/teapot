@@ -241,6 +241,46 @@ fn encode(session: &Session) -> Result<Encoded> {
     })
 }
 
+/// One text column of a `sessions` row exactly as [`create`], [`save`] and
+/// [`save_new_life`] write it (bn-1yqm review th-3inyd0).
+#[derive(Debug, Clone)]
+pub struct PersistedColumn {
+    /// The column's name.
+    pub column: &'static str,
+    /// Its text as written.
+    pub text: String,
+    /// True when the text is JSON (`jar`, `headers`, `csrf`,
+    /// `paused_evidence`, `origins`).
+    pub json: bool,
+}
+
+/// Every text column of the row `session` is written as.
+///
+/// It comes from the same encoder the writes use: whatever field a session
+/// gains is in it. A new life ([`save_new_life`]) changes only the generation and marks CSRF
+/// tokens spent, which hold no text.
+///
+/// # Errors
+///
+/// As the writes' encoding (a time out of range).
+pub fn persisted_row(session: &Session) -> Result<Vec<PersistedColumn>> {
+    let e = encode(session)?;
+    let text = |column, text: String, json| PersistedColumn { column, text, json };
+    let mut out = vec![
+        text("name", session.name.to_string(), false),
+        text("state", e.state.to_owned(), false),
+        text("paused_evidence", e.paused_evidence, true),
+        text("jar", e.jar, true),
+        text("headers", e.headers, true),
+        text("csrf", e.csrf, true),
+        text("origins", e.origins, true),
+    ];
+    if let Some(reason) = e.paused_reason {
+        out.push(text("paused_reason", reason, false));
+    }
+    Ok(out)
+}
+
 /// The raw columns of a row.
 struct Raw {
     name: String,

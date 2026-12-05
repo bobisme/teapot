@@ -3245,4 +3245,4 @@ flows_handlers!(Offline, ctx => None);
 flows_handlers!(EngineCtx, ctx => Some(&ctx.decoded_body_cache));
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

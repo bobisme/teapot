@@ -45,7 +45,7 @@ impl Wake for ThreadWaker {
     }
 }
 
-fn block_on<F: Future>(future: F) -> F::Output {
+pub fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
     let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
     let mut cx = Context::from_waker(&waker);
@@ -61,7 +61,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 const T0: OffsetDateTime = time::macros::datetime!(2026-11-19 10:00:00 UTC);
 
-struct Project {
+pub struct Project {
     tmp: tempfile::TempDir,
     dir: ProjectDir,
     acquired: Acquired,
@@ -69,8 +69,17 @@ struct Project {
 }
 
 impl Project {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self::with_batch_window(Duration::from_millis(5))
+    }
+
+    /// bn-1yqm: the project with its writer stopped and its lock let go,
+    /// so an offline command may write it.
+    pub fn release(self) -> tempfile::TempDir {
+        self.committed();
+        self.writer.shutdown().expect("shutdown");
+        drop(self.acquired);
+        self.tmp
     }
 
     /// A writer that commits a lone record `window` after it was queued.
@@ -98,7 +107,7 @@ impl Project {
         }
     }
 
-    fn store(&self, flow: &Flow) -> FlowId {
+    pub fn store(&self, flow: &Flow) -> FlowId {
         let id = store(&self.writer.sender(), flow);
         self.committed();
         id

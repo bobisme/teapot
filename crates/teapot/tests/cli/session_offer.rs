@@ -394,8 +394,8 @@ fn a_login_offer_names_no_path_even_when_the_path_holds_a_credential() {
 /// named: not in the capture's JSON, text or advice, nor in config.toml.
 /// The login's redirect target is; with none and no safe page left, no
 /// probe is set and `sessions check` still asks for `--url`. (A redirect
-/// target named in the login's `next` field is in the macro, so a
-/// credential there refuses the capture: see the leak tests below.)
+/// field such as `next` is left out of the macro, and its value is never
+/// the probe: bn-1yqm.)
 #[test]
 #[allow(
     clippy::too_many_lines,

@@ -3529,6 +3529,7 @@ dependencies = [
 name = "teapot-engine"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "asupersync",
  "base64",
  "getrandom 0.4.3",

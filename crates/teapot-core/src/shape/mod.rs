@@ -863,13 +863,16 @@ fn body_kind(content_type: Option<&[u8]>, body: &[u8]) -> BodyKind {
     }
 }
 
-/// The boundary the inventory reads a multipart body with: the declared
-/// `boundary` parameter, or, when the `Content-Type` cannot be parsed (not
+/// The boundary the inventory reads a multipart body with.
+///
+/// It is the declared `boundary` parameter, or, when the `Content-Type` cannot be parsed (not
 /// UTF-8, say), the one `core::sniff` takes from the body's first line.
 /// `None` when the body is not read as multipart. The points writer checks
 /// a payload against this one, so that what it refuses is what would end a
-/// part for the reader (bn-21ea).
-pub(crate) fn multipart_boundary(content_type: Option<&[u8]>, body: &[u8]) -> Option<String> {
+/// part for the reader (bn-21ea); the session capture reads a kept step's
+/// multipart body with it (bn-1yqm).
+#[must_use]
+pub fn multipart_boundary(content_type: Option<&[u8]>, body: &[u8]) -> Option<String> {
     match body_kind(content_type, body) {
         BodyKind::Multipart(boundary) => Some(boundary),
         _ => None,
