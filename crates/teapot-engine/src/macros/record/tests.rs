@@ -526,15 +526,23 @@ fn a_binary_body_is_base64_and_a_decoded_body_drops_its_coding() {
     let mut binary = spec("POST", "/blob")
         .header("Content-Type", "application/octet-stream")
         .flow(3);
-    binary.request_body = vec![0xff, 0x00, 0xfe, 0x01];
-    let built = build("blob", &[binary], opts(&rules)).expect("builds");
+    binary.request_body = vec![0xff, 0x02, 0xfe, 0x01];
+    // Before bn-26rd round 8 a binary body was kept as base64. It is no JSON,
+    // form or multipart, so it is masked whole and is a literal now.
     assert!(matches!(
-        built.mac.steps[0].request.body,
-        Some(Body::Base64(_))
+        build("blob", &[binary], opts(&rules)),
+        Err(BuildError::Literal(_))
     ));
+    let mut json = spec("POST", "/j")
+        .header("Content-Type", "application/json")
+        .flow(5);
+    json.request_body = br#"{"a":1}"#.to_vec();
+    let built = build("j", &[json], opts(&rules)).expect("builds");
+    assert!(built.mac.steps[0].request.body.is_some());
     let mut decoded = spec("POST", "/z")
         .header("Content-Encoding", "gzip")
-        .body("plain")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body("a=1")
         .flow(4);
     decoded.request_body_decoded = true;
     let built = build("z", &[decoded], opts(&rules)).expect("builds");

@@ -400,10 +400,11 @@ fn the_default_har_has_no_marker_in_header_cookie_url_or_body() {
     let e = &har["log"]["entries"][0];
     // Benign data stays.
     assert_eq!(e["request"]["method"], "POST");
-    assert!(e["request"]["url"].as_str().expect("url").contains("q=1"));
+    // Before bn-26rd round 10 the query kept `q=1` and masked each secret; a raw
+    // `;` in a query makes it ambiguous, and the whole query is masked.
     assert_eq!(
         e["request"]["url"],
-        "http://user:[REDACTED]@api.test/x?access_token=[REDACTED]&q=1;jsessionid=[REDACTED]"
+        "http://user:[REDACTED]@api.test/x?[REDACTED]"
     );
     let text = e["request"]["postData"]["text"].as_str().expect("text");
     let body: Value = serde_json::from_str(text).expect("a redacted JSON body is JSON");
@@ -480,13 +481,14 @@ fn form_multipart_and_xml_bodies_are_redacted_by_field_name() {
     assert!(out.contains("bob") && out.contains("hello") && out.contains("filename=\"a.txt\""));
     assert!(out.contains("name=\"password\"\r\n\r\n[REDACTED]\r\n--XyZ"));
     assert!(out.ends_with("--XyZ--\r\n"));
+    // No element-aware XML redactor yet (review th-2t3jee): every XML body
+    // is masked whole.
     let xml = redactor.body_bytes(
         &headers("text/xml"),
         format!("<a><user>bob</user><wsse:Password>{M}</wsse:Password><token> {M} </token></a>")
             .as_bytes(),
     );
-    let xml = String::from_utf8(xml).expect("utf8");
-    assert!(!xml.contains(M) && xml.contains("<user>bob</user>"));
+    assert_eq!(xml, b"[REDACTED]");
 }
 
 #[test]
@@ -509,9 +511,11 @@ fn secret_formats_are_masked_wherever_they_appear() {
             &super::fixtures::headers(&[]),
             format!("x {secret} y").as_bytes(),
         );
+        // Before bn-26rd round 8 only the secret was masked; a body of no
+        // known type is masked whole now.
         assert_eq!(
             String::from_utf8(body).expect("utf8"),
-            "x [REDACTED] y",
+            "[REDACTED]",
             "{secret}"
         );
         let value = redactor.header_value(b"X-Innocent", format!("see {secret}.").as_bytes());
@@ -1102,4 +1106,1347 @@ fn files_are_written_with_mode_0600() {
     symlink(&target, &link).expect("symlink");
     assert!(write_private_file(&link, b"x").is_err());
     assert_eq!(std::fs::read(&target).expect("read"), b"keep");
+}
+
+// ---- bn-26rd (review cr-2ks2tr): multipart redaction reads framing like the
+// shape analysis does (one strict reader), and masks what it cannot prove.
+
+const CANARY: &str = "CANARY-26rd-7c1e";
+
+fn multipart_headers(content_type: &str) -> teapot_core::flow::Headers {
+    super::fixtures::headers(&[(b"Content-Type", content_type.as_bytes())])
+}
+
+/// `body_bytes` of a multipart body: no canary, and redacting again changes
+/// nothing.
+fn redact_multipart(content_type: &str, body: &str) -> String {
+    let r = Redactor::standard();
+    let headers = multipart_headers(content_type);
+    let once = r.body_bytes(&headers, body.as_bytes());
+    let text = String::from_utf8_lossy(&once).into_owned();
+    assert!(
+        !text.contains(CANARY),
+        "{content_type}: {body:?} -> {text:?}"
+    );
+    assert_eq!(
+        r.body_bytes(&headers, &once),
+        once,
+        "not idempotent: {content_type}: {body:?}"
+    );
+    text
+}
+
+fn password_part(value: &str) -> String {
+    format!("--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{value}\r\n")
+}
+
+#[test]
+fn multipart_redaction_does_not_split_at_a_false_delimiter() {
+    let ct = "multipart/form-data; boundary=B";
+    // Each body hides the canary behind a near-match of the delimiter.
+    let bodies = [
+        // A token with a suffix, after CRLF.
+        format!(
+            "{}--Bmore\r\n{CANARY}\r\n--B--\r\n",
+            password_part("prefix")
+        ),
+        // A token in the middle of a line.
+        format!("{}--B--\r\n", password_part(&format!("x--B\r\n{CANARY}"))),
+        // A false close with junk after it.
+        format!(
+            "{}--B--junk\r\n{CANARY}\r\n--B--\r\n",
+            password_part("prefix")
+        ),
+        format!("{}--B---\r\n{CANARY}\r\n--B--\r\n", password_part("prefix")),
+        // A token after a bare LF.
+        format!(
+            "{}prefix\n--B\r\n{CANARY}\r\n--B--\r\n",
+            password_part("").replace("\r\n\r\n\r\n", "\r\n\r\n")
+        ),
+    ];
+    for body in &bodies {
+        let out = redact_multipart(ct, body);
+        assert!(out.contains("[REDACTED]"), "{out:?}");
+    }
+    // A clean body: the sensitive part is masked, the rest is kept.
+    let body = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nbob\r\n{}--B--\r\n",
+        password_part(CANARY)
+    );
+    let r = Redactor::standard();
+    let out = r.body_bytes(&multipart_headers(ct), body.as_bytes());
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        "--B\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nbob\r\n--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n[REDACTED]\r\n--B--\r\n"
+    );
+}
+
+#[test]
+fn multipart_redaction_masks_framing_it_cannot_prove() {
+    let ct = "multipart/form-data; boundary=B";
+    let pw = "Content-Disposition: form-data; name=\"password\"";
+    let bodies = [
+        // Bare LF everywhere: there is no delimiter.
+        format!("--B\n{pw}\n\n{CANARY}\n--B--\n"),
+        // No delimiter at all.
+        format!("{pw}\r\n\r\n{CANARY}\r\n"),
+        // No close delimiter.
+        format!("--B\r\n{pw}\r\n\r\n{CANARY}\r\n"),
+        format!("--B\r\n{pw}\r\n\r\n{CANARY}\r\n--B--junk"),
+        // A folded header.
+        format!(
+            "--B\r\nContent-Disposition: form-data;\r\n name=\"password\"\r\n\r\n{CANARY}\r\n--B--\r\n"
+        ),
+        // A duplicate disposition and a duplicate name.
+        format!(
+            "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n{pw}\r\n\r\n{CANARY}\r\n--B--\r\n"
+        ),
+        format!(
+            "--B\r\nContent-Disposition: form-data; name=\"a\"; name=\"password\"\r\n\r\n{CANARY}\r\n--B--\r\n"
+        ),
+        // An unterminated quote; a bare LF in the header block.
+        format!(
+            "--B\r\nContent-Disposition: form-data; name=\"password\r\n\r\n{CANARY}\r\n--B--\r\n"
+        ),
+        format!("--B\r\nX: y\n{pw}\r\n\r\n{CANARY}\r\n--B--\r\n"),
+        // An epilogue that carries data.
+        format!("--B\r\n{pw}\r\n\r\nx\r\n--B--\r\n{CANARY}"),
+        // A good first part, then a doubtful one: masked from the doubt on.
+        format!(
+            "--B\r\nContent-Disposition: form-data; name=\"ok\"\r\n\r\nfine\r\n--B\r\nX: y\n{pw}\r\n\r\n{CANARY}\r\n--B--\r\n"
+        ),
+    ];
+    for body in &bodies {
+        redact_multipart(ct, body);
+    }
+    let out = redact_multipart(ct, &bodies[10]);
+    assert!(out.contains("fine"), "{out:?}");
+    assert!(out.ends_with("[REDACTED]"), "{out:?}");
+    assert_eq!(redact_multipart(ct, &bodies[0]), "[REDACTED]");
+}
+
+#[test]
+fn multipart_redaction_reads_the_boundary_as_a_parameter() {
+    let body = format!(
+        "--Real\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nbob\r\n--Real\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{CANARY}\r\n--Real--\r\n"
+    );
+    let expected = "--Real\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nbob\r\n--Real\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n[REDACTED]\r\n--Real--\r\n";
+    for ct in [
+        "multipart/form-data; boundary=Real",
+        "multipart/form-data;boundary=Real",
+        "multipart/form-data; BOUNDARY=\"Real\"",
+        "multipart/form-data; boundary=Real; charset=utf-8",
+    ] {
+        assert_eq!(redact_multipart(ct, &body), expected, "{ct}");
+    }
+    // Duplicate, empty, over 200 bytes, malformed or absent: the body is
+    // masked, not guessed at.
+    let long = format!("multipart/form-data; boundary={}", "R".repeat(71));
+    for ct in [
+        "multipart/form-data; boundary = Real",
+        "multipart/form-data; boundary=Wrong; boundary=Real",
+        "multipart/form-data; boundary=Real; boundary=Wrong",
+        "multipart/form-data; boundary=",
+        "multipart/form-data; boundary=\"Real",
+        "multipart/form-data; xboundary=Real",
+        // Round 14 (th-1g2rmg): any other parameter, or a second `boundary`
+        // anywhere in the field, is ambiguous.
+        "multipart/form-data; xboundary=Wrong; boundary=Real",
+        "multipart/form-data; notboundary=Wrong; boundary=Real",
+        "multipart/form-data; note=\"boundary=Wrong\"; boundary=Real",
+        "multipart/form-data; boundary=Real; charset=\"BOUNDARY\"",
+        "multipart/form-data",
+        long.as_str(),
+    ] {
+        assert_eq!(redact_multipart(ct, &body), "[REDACTED]", "{ct}");
+    }
+}
+
+#[test]
+fn an_exported_multipart_request_body_never_carries_the_canary() {
+    let body = format!(
+        "{}--Bmore\r\n{CANARY}\r\n--B--junk\r\n{CANARY}\r\n--B--\r\n",
+        password_part("prefix")
+    );
+    let req = request(
+        "POST",
+        b"/upload",
+        "HTTP/1.1",
+        &[
+            (b"Host", b"h.test"),
+            (b"Content-Type", b"multipart/form-data; boundary = B"),
+        ],
+        Some(body.as_bytes()),
+    );
+    let f = mk(9, Scheme::Http, "h.test", 80, req, None);
+    let bodies = Bodies::default();
+    let item = [ExportItem {
+        flow: &f,
+        bodies: &bodies,
+    }];
+    for format in [Format::Har, Format::Raw, Format::Curl, Format::Httpie] {
+        let mut options = ExportOptions::for_format(format).redact(Redactor::standard());
+        options.raw_part = RawPart::Request;
+        let Ok(out) = render(format, &item, &options) else {
+            continue;
+        };
+        assert!(!contains(&out.bytes, CANARY), "{format:?}");
+    }
+    // The unredacted export does carry it, so the test can see it.
+    let mut options = ExportOptions::for_format(Format::Raw).no_redact();
+    options.raw_part = RawPart::Request;
+    let out = render(Format::Raw, &item, &options).expect("raw");
+    assert!(contains(&out.bytes, CANARY));
+}
+
+// ---- review th-2a6gtn: a sensitive part keeps its name and nothing else ----
+
+#[test]
+fn a_sensitive_file_part_masks_its_file_name_and_other_headers() {
+    let r = Redactor::standard().with_names(["tenant-code"]);
+    let ct = "multipart/form-data; boundary=B";
+    let headers = multipart_headers(ct);
+    let disposition = |d: &str, content: &str| {
+        format!(
+            "--B\r\nContent-Disposition: {d}\r\nContent-Type: text/plain; note={CANARY}-h\r\n\r\n{content}\r\n--B--\r\n"
+        )
+    };
+    let cases = [
+        // Quoted, unquoted, filename first, escaped quote, custom name.
+        format!("form-data; name=\"password\"; filename=\"{CANARY}-f\""),
+        format!("form-data; name=password; filename={CANARY}-f"),
+        format!("form-data; filename=\"{CANARY}-f\"; name=\"password\""),
+        format!("form-data; name=\"tenant-code\"; filename=\"{CANARY}-f\""),
+        format!("form-data; name=\"token\"; filename=\"{CANARY}-f\""),
+    ];
+    for d in &cases {
+        // With content, and with empty content.
+        for content in [CANARY, ""] {
+            let body = disposition(d, content);
+            let once = r.body_bytes(&headers, body.as_bytes());
+            let text = String::from_utf8_lossy(&once).into_owned();
+            assert!(!text.contains(CANARY), "{d}: {text:?}");
+            assert!(
+                text.starts_with("--B\r\nContent-Disposition: form-data; name=\""),
+                "{text:?}"
+            );
+            assert!(text.ends_with("\r\n[REDACTED]\r\n--B--\r\n"), "{text:?}");
+            assert_eq!(r.body_bytes(&headers, &once), once, "{d}");
+        }
+    }
+    // The exact output for one: only the name survives.
+    let body = disposition(
+        &format!("form-data; filename=\"{CANARY}\"; name=\"password\""),
+        "x",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&r.body_bytes(&headers, body.as_bytes())),
+        "--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n[REDACTED]\r\n--B--\r\n"
+    );
+    // A part that is not sensitive keeps its file name and headers.
+    let body = disposition("form-data; name=\"avatar\"; filename=\"me.png\"", "PNG");
+    let out = r.body_bytes(&headers, body.as_bytes());
+    assert!(String::from_utf8_lossy(&out).contains("filename=\"me.png\""));
+    // Rendered exports: no canary in any format.
+    let body = disposition(
+        &format!("form-data; name=\"password\"; filename=\"{CANARY}-f\""),
+        "x",
+    );
+    let req = request(
+        "POST",
+        b"/u",
+        "HTTP/1.1",
+        &[(b"Host", b"h.test"), (b"Content-Type", ct.as_bytes())],
+        Some(body.as_bytes()),
+    );
+    let f = mk(11, Scheme::Http, "h.test", 80, req, None);
+    let bodies = Bodies::default();
+    let item = [ExportItem {
+        flow: &f,
+        bodies: &bodies,
+    }];
+    for format in [Format::Har, Format::Raw, Format::Curl, Format::Httpie] {
+        let mut options = ExportOptions::for_format(format).redact(Redactor::standard());
+        options.raw_part = RawPart::Request;
+        let Ok(out) = render(format, &item, &options) else {
+            continue;
+        };
+        assert!(!contains(&out.bytes, CANARY), "{format:?}");
+    }
+}
+
+// ---- review th-370rrl: two Content-Type fields: the body is masked --------
+
+#[test]
+fn a_body_with_two_content_type_fields_is_masked_whole() {
+    let r = Redactor::standard();
+    let mp = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{CANARY}\r\n--B--\r\n"
+    );
+    let two = |a: &str, b: &str| {
+        super::fixtures::headers(&[
+            (b"Content-Type", a.as_bytes()),
+            (b"Content-Type", b.as_bytes()),
+        ])
+    };
+    let multi = "multipart/form-data; boundary=B";
+    for (a, b) in [
+        ("text/plain", multi),
+        (multi, "text/plain"),
+        (multi, multi),
+        ("application/x-www-form-urlencoded", multi),
+        ("multipart/form-data; boundary=A", multi),
+    ] {
+        let h = two(a, b);
+        let out = r.body_bytes(&h, mp.as_bytes());
+        assert_eq!(out, b"[REDACTED]", "{a} / {b}");
+        assert_eq!(r.body_bytes(&h, &out), out);
+    }
+    // XML, JSON and form bodies under two types.
+    for body in [
+        format!("<a><password>{CANARY}</password></a>"),
+        format!("{{\"password\":\"{CANARY}\"}}"),
+        format!("password={CANARY}"),
+    ] {
+        let h = two("text/plain", "text/xml");
+        assert_eq!(r.body_bytes(&h, body.as_bytes()), b"[REDACTED]");
+    }
+    // A list of types in one field, and an empty body.
+    let h =
+        super::fixtures::headers(&[(b"Content-Type", format!("text/plain, {multi}").as_bytes())]);
+    assert_eq!(r.body_bytes(&h, mp.as_bytes()), b"[REDACTED]");
+    let empty: &[u8] = &[];
+    assert_eq!(r.body_bytes(&two("a/b", "c/d"), b""), empty);
+    // One field, as before.
+    let h = super::fixtures::headers(&[(b"Content-Type", multi.as_bytes())]);
+    assert!(
+        String::from_utf8_lossy(&r.body_bytes(&h, mp.as_bytes())).contains("[REDACTED]\r\n--B--")
+    );
+    // Exports of the message in every format hold no canary.
+    let req = request(
+        "POST",
+        b"/u",
+        "HTTP/1.1",
+        &[
+            (b"Host", b"h.test"),
+            (b"Content-Type", b"text/plain"),
+            (b"Content-Type", multi.as_bytes()),
+        ],
+        Some(mp.as_bytes()),
+    );
+    let f = mk(12, Scheme::Http, "h.test", 80, req, None);
+    let bodies = Bodies::default();
+    let item = [ExportItem {
+        flow: &f,
+        bodies: &bodies,
+    }];
+    for format in [Format::Har, Format::Raw, Format::Curl, Format::Httpie] {
+        let mut options = ExportOptions::for_format(format).redact(Redactor::standard());
+        options.raw_part = RawPart::Request;
+        let Ok(out) = render(format, &item, &options) else {
+            continue;
+        };
+        assert!(!contains(&out.bytes, CANARY), "{format:?}");
+    }
+}
+
+// ---- review th-3c3rev: RFC 2231 continuations and look-alike parameters ----
+
+#[test]
+fn a_continued_or_look_alike_name_masks_from_its_part_on() {
+    let r = Redactor::standard();
+    let ct = "multipart/form-data; boundary=B";
+    let headers = multipart_headers(ct);
+    let specs = [
+        "name=\"note\"; name*0=\"pass\"; name*1=\"word\"",
+        "name*0*=utf-8''pa; name*1*=ss",
+        "name=\"note\"; name*0*=utf-8''pa; name*1*=ss",
+        "name=\"password\"; name*=utf-8''note",
+        "name=\"note\"; filename*0=\"a\"; filename*1*=\"b\"",
+        "name=\"note\"; filename=\"a\"; filename*=utf-8''b",
+        "name=\"note\"; x*=1",
+        "name=\"note\"; names=\"password\"",
+        "name=\"note\"; name2=\"password\"",
+        "name=\"note\"; Name*0=\"pass\"",
+        "name=\"note\"; filename2=\"a\"",
+    ];
+    for spec in specs {
+        let body = format!(
+            "--B\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nbob\r\n--B\r\nContent-Disposition: form-data; {spec}\r\n\r\n{CANARY}\r\n--B--\r\n"
+        );
+        let once = r.body_bytes(&headers, body.as_bytes());
+        let text = String::from_utf8_lossy(&once).into_owned();
+        assert!(!text.contains(CANARY), "{spec}: {text:?}");
+        assert!(text.contains("bob"), "{spec}: {text:?}");
+        assert!(text.ends_with("--B\r\n[REDACTED]"), "{spec}: {text:?}");
+        assert_eq!(r.body_bytes(&headers, &once), once, "{spec}");
+        // Every render holds no canary.
+        let req = request(
+            "POST",
+            b"/u",
+            "HTTP/1.1",
+            &[(b"Host", b"h.test"), (b"Content-Type", ct.as_bytes())],
+            Some(body.as_bytes()),
+        );
+        let f = mk(13, Scheme::Http, "h.test", 80, req, None);
+        let bodies = Bodies::default();
+        let item = [ExportItem {
+            flow: &f,
+            bodies: &bodies,
+        }];
+        for format in [Format::Har, Format::Raw, Format::Curl, Format::Httpie] {
+            let mut options = ExportOptions::for_format(format).redact(Redactor::standard());
+            options.raw_part = RawPart::Request;
+            let Ok(out) = render(format, &item, &options) else {
+                continue;
+            };
+            assert!(!contains(&out.bytes, CANARY), "{spec} {format:?}");
+        }
+    }
+}
+
+// ---- review th-370rrl: the media type alone picks the parser ---------------
+
+#[test]
+fn parameter_text_never_selects_the_body_parser() {
+    let r = Redactor::standard();
+    let form = "application/x-www-form-urlencoded";
+    let multi = "multipart/form-data";
+    // (essence line, a marker the old substring routing took, body, a
+    // structural piece that must survive)
+    let mp = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nbob\r\n--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{CANARY}\r\n--B--\r\n"
+    );
+    let cases: Vec<(String, &str, String, &str)> = vec![
+        (format!("{multi}; boundary=B"), form, mp, "bob"),
+        (
+            "text/xml".to_owned(),
+            form,
+            format!("<a><user>bob</user><password>{CANARY}</password></a>"),
+            "<user>bob</user>",
+        ),
+        (
+            "application/json".to_owned(),
+            multi,
+            format!("{{\"user\":\"bob\",\"password\":\"{CANARY}\"}}"),
+            "\"user\":\"bob\"",
+        ),
+        (
+            form.to_owned(),
+            "xml json",
+            format!("user=bob&password={CANARY}"),
+            "user=bob",
+        ),
+    ];
+    for (essence, marker, body, kept) in cases {
+        let styles = [
+            format!("{essence}; note=\"{marker}\""),
+            format!("{essence}; note={}", marker.replace(' ', "-")),
+            format!("{essence}; note=\"a\\\"{marker}\""),
+            format!("{essence}; note='{marker}'"),
+            format!("{essence}; {marker}=1"),
+        ];
+        for ct in styles {
+            let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+            let out = r.body_bytes(&headers, body.as_bytes());
+            let text = String::from_utf8_lossy(&out).into_owned();
+            assert!(!text.contains(CANARY), "{ct}: {text:?}");
+            // A backslash in a quoted value is ambiguous: masked whole.
+            // (Round 14: a multipart type allows only a boundary and a charset.)
+            if essence.contains("xml") || ct.contains('\\') || essence.starts_with(multi) {
+                assert_eq!(text, "[REDACTED]", "{ct}");
+            } else {
+                assert!(text.contains(kept), "{ct}: {text:?}");
+            }
+            assert_eq!(r.body_bytes(&headers, &out), out, "{ct}");
+        }
+        // An unterminated quote: the Content-Type is malformed, so the body
+        // is masked whole.
+        let ct = format!("{essence}; note=\"{marker}");
+        let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+        assert_eq!(
+            r.body_bytes(&headers, body.as_bytes()),
+            b"[REDACTED]",
+            "{ct}"
+        );
+    }
+    // A type that does not parse, and a cut one, mask the body.
+    for ct in [
+        "nonsense",
+        "/json",
+        &format!("text/plain; x={}", "x".repeat(300)),
+    ] {
+        let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+        assert_eq!(r.body_bytes(&headers, b"password=1"), b"[REDACTED]", "{ct}");
+    }
+    // No Content-Type: JSON by its first byte, else plain text.
+    let none = super::fixtures::headers(&[]);
+    assert!(
+        !String::from_utf8_lossy(
+            &r.body_bytes(&none, format!("{{\"password\":\"{CANARY}\"}}").as_bytes())
+        )
+        .contains(CANARY)
+    );
+    // Before round 8 plain text was kept; it is masked whole now.
+    assert_eq!(r.body_bytes(&none, b"hello"), b"[REDACTED]");
+    // A longer type name that merely starts like the form type is not it.
+    let headers =
+        super::fixtures::headers(&[(b"Content-Type", b"application/x-www-form-urlencoded-x")]);
+    assert_eq!(r.body_bytes(&headers, b"a=b"), b"[REDACTED]");
+}
+
+// ---- review th-r57qxj: extended and look-alike boundary parameters ----------
+
+#[test]
+fn an_extended_or_look_alike_boundary_masks_the_body() {
+    let r = Redactor::standard();
+    // A decoy part that holds a whole `Real` multipart body.
+    let inner = format!(
+        "--Real\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{CANARY}\r\n--Real--\r\n"
+    );
+    let body = format!(
+        "--Decoy\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n{inner}\r\n--Decoy--\r\n"
+    );
+    let cts = [
+        "multipart/form-data; boundary=Decoy; boundary*=utf-8''Real",
+        "multipart/form-data; boundary*=utf-8''Real; boundary=Decoy",
+        "multipart/form-data; boundary=Decoy; boundary*0=\"Re\"; boundary*1=\"al\"",
+        "multipart/form-data; boundary=Decoy; boundary*0*=utf-8''Re",
+        "multipart/form-data; boundary=Decoy; x*=1",
+        "multipart/form-data; boundary=Decoy; boundary2=Real",
+    ];
+    for ct in cts {
+        let headers = multipart_headers(ct);
+        let out = r.body_bytes(&headers, body.as_bytes());
+        assert_eq!(out, b"[REDACTED]", "{ct}");
+        assert_eq!(r.body_bytes(&headers, &out), out, "{ct}");
+        let req = request(
+            "POST",
+            b"/u",
+            "HTTP/1.1",
+            &[(b"Host", b"h.test"), (b"Content-Type", ct.as_bytes())],
+            Some(body.as_bytes()),
+        );
+        let f = mk(14, Scheme::Http, "h.test", 80, req, None);
+        let bodies = Bodies::default();
+        let item = [ExportItem {
+            flow: &f,
+            bodies: &bodies,
+        }];
+        for format in [Format::Har, Format::Raw, Format::Curl, Format::Httpie] {
+            let mut options = ExportOptions::for_format(format).redact(Redactor::standard());
+            options.raw_part = RawPart::Request;
+            let Ok(out) = render(format, &item, &options) else {
+                continue;
+            };
+            assert!(!contains(&out.bytes, CANARY), "{ct} {format:?}");
+        }
+    }
+}
+
+// ---- review th-2t3jee: XML bodies are masked whole -------------------------
+
+#[test]
+fn every_xml_body_is_masked_whole_in_every_render() {
+    let r = Redactor::standard();
+    let bodies = [
+        format!("<password>{CANARY}</password>"),
+        format!("<password><v>{CANARY}</v></password>"),
+        format!("<password><![CDATA[{CANARY}]]></password>"),
+        format!("<password value=\"{CANARY}\"></password>"),
+        format!("<password value=\"{CANARY}\"/>"),
+        format!("<a><b><password>{CANARY}</password></b></a>"),
+        format!("<?xml version=\"1.0\"?><a x=\"{CANARY}\"/>"),
+    ];
+    for xml in &bodies {
+        for ct in [
+            "text/xml",
+            "application/xml",
+            "application/soap+xml; charset=utf-8",
+            "image/svg+xml",
+        ] {
+            let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+            let out = r.body_bytes(&headers, xml.as_bytes());
+            assert_eq!(out, b"[REDACTED]", "{ct}: {xml}");
+            assert_eq!(r.body_bytes(&headers, &out), out);
+        }
+        let req = request(
+            "POST",
+            b"/u",
+            "HTTP/1.1",
+            &[(b"Host", b"h.test"), (b"Content-Type", b"text/xml")],
+            Some(xml.as_bytes()),
+        );
+        let f = mk(15, Scheme::Http, "h.test", 80, req, None);
+        let bodies = Bodies::default();
+        let item = [ExportItem {
+            flow: &f,
+            bodies: &bodies,
+        }];
+        for format in [Format::Har, Format::Raw, Format::Curl, Format::Httpie] {
+            let mut options = ExportOptions::for_format(format).redact(Redactor::standard());
+            options.raw_part = RawPart::Request;
+            let Ok(out) = render(format, &item, &options) else {
+                continue;
+            };
+            assert!(!contains(&out.bytes, CANARY), "{xml} {format:?}");
+        }
+    }
+}
+
+// ---- review th-1w24fk: other encodings are masked whole --------------------
+
+fn wide(text: &str, width: usize, big_endian: bool, bom: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if bom {
+        out.extend_from_slice(match (width, big_endian) {
+            (2, false) => &[0xff, 0xfe][..],
+            (2, true) => &[0xfe, 0xff],
+            (_, false) => &[0xff, 0xfe, 0, 0],
+            (_, true) => &[0, 0, 0xfe, 0xff],
+        });
+    }
+    for c in text.chars() {
+        let n = u32::from(c);
+        let bytes = n.to_be_bytes();
+        let unit = &bytes[4 - width..];
+        if big_endian {
+            out.extend_from_slice(unit);
+        } else {
+            out.extend(unit.iter().rev());
+        }
+    }
+    out
+}
+
+#[test]
+fn a_body_in_another_encoding_is_masked_whole() {
+    let r = Redactor::standard();
+    let texts = [
+        (format!("password={CANARY}"), "text/plain"),
+        (
+            format!("password={CANARY}"),
+            "application/x-www-form-urlencoded",
+        ),
+        (format!("{{\"password\":\"{CANARY}\"}}"), "application/json"),
+        (format!("<password>{CANARY}</password>"), "text/xml"),
+    ];
+    for (text, ct) in &texts {
+        for width in [2, 4] {
+            for big_endian in [false, true] {
+                for bom in [false, true] {
+                    let body = wide(text, width, big_endian, bom);
+                    // Declared with a charset, or not (the BOM or the NULs
+                    // give it away).
+                    for ct in [
+                        (*ct).to_owned(),
+                        format!(
+                            "{ct}; charset=utf-{}{}",
+                            width * 8,
+                            if big_endian { "be" } else { "le" }
+                        ),
+                    ] {
+                        let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+                        let out = r.body_bytes(&headers, &body);
+                        assert_eq!(
+                            out, b"[REDACTED]",
+                            "{ct} width {width} be {big_endian} bom {bom}"
+                        );
+                        assert_eq!(r.body_bytes(&headers, &out), out);
+                    }
+                }
+            }
+        }
+        // The same text in UTF-8 is read.
+        let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+        let out = r.body_bytes(&headers, text.as_bytes());
+        assert!(
+            !String::from_utf8_lossy(&out).contains(CANARY) || ct.contains("plain"),
+            "{ct}"
+        );
+    }
+    // No type at all: a BOM, or text that is mostly NUL, is masked; a short
+    // binary body is not.
+    let none = super::fixtures::headers(&[]);
+    for body in [
+        wide("password=abcdef", 2, false, true),
+        wide("password=abcdef", 2, true, false),
+        wide("password=abcdef", 4, false, false),
+    ] {
+        assert_eq!(r.body_bytes(&none, &body), b"[REDACTED]");
+    }
+    // A short binary body is masked too (before round 8, one without a NUL
+    // was kept).
+    assert_eq!(r.body_bytes(&none, &[0, 1, 2, 3]), b"[REDACTED]");
+    assert_eq!(r.body_bytes(&none, &[1, 2, 3, 4]), b"[REDACTED]");
+    // Aliases and case of the ASCII-compatible charsets are read.
+    for charset in [
+        "utf-8",
+        "UTF-8",
+        "utf8",
+        "US-ASCII",
+        "ascii",
+        "ISO-8859-1",
+        "\"utf-8\"",
+    ] {
+        let ct = format!("application/x-www-form-urlencoded; charset={charset}");
+        let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+        let out = r.body_bytes(&headers, format!("password={CANARY}&user=bob").as_bytes());
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "password=[REDACTED]&user=bob",
+            "{charset}"
+        );
+    }
+    // Duplicate or conflicting charsets, and an XML declaration.
+    for ct in [
+        "text/plain; charset=utf-8; charset=utf-8",
+        "text/plain; charset=utf-8; charset=utf-16",
+        "text/plain; charset=koi8-r",
+    ] {
+        let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+        assert_eq!(r.body_bytes(&headers, b"password=x"), b"[REDACTED]", "{ct}");
+    }
+    for decl in [
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>",
+        "<?xml version='1.0' encoding='shift_jis'?>",
+        "<?xml version=\"1.0\" encoding=utf-16?>",
+    ] {
+        let body = format!("{decl}<a>password={CANARY}</a>");
+        for ct in ["text/plain", "application/json"] {
+            let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+            assert_eq!(
+                r.body_bytes(&headers, body.as_bytes()),
+                b"[REDACTED]",
+                "{ct}: {decl}"
+            );
+        }
+        assert_eq!(r.body_bytes(&none, body.as_bytes()), b"[REDACTED]");
+    }
+}
+
+#[test]
+fn a_utf16_body_leaves_no_canary_in_any_render() {
+    let body = wide(&format!("password={CANARY}"), 2, false, false);
+    let req = request(
+        "POST",
+        b"/u",
+        "HTTP/1.1",
+        &[
+            (b"Host", b"h.test"),
+            (b"Content-Type", b"text/plain; charset=utf-16le"),
+        ],
+        Some(&body),
+    );
+    let f = mk(16, Scheme::Http, "h.test", 80, req, None);
+    let bodies = Bodies::default();
+    let item = [ExportItem {
+        flow: &f,
+        bodies: &bodies,
+    }];
+    let canary_wide = wide(CANARY, 2, false, false);
+    for format in [Format::Har, Format::Raw, Format::Curl, Format::Httpie] {
+        let mut options = ExportOptions::for_format(format).redact(Redactor::standard());
+        options.raw_part = RawPart::Request;
+        let Ok(out) = render(format, &item, &options) else {
+            continue;
+        };
+        assert!(!contains(&out.bytes, CANARY), "{format:?}");
+        assert!(
+            !out.bytes
+                .windows(canary_wide.len())
+                .any(|w| w == canary_wide),
+            "{format:?}"
+        );
+    }
+}
+
+// ---- review th-19tiyf: structured bodies under another or no type ----------
+
+#[test]
+fn a_structured_body_under_another_or_no_type_is_masked_whole() {
+    let r = Redactor::standard();
+    let multi = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{CANARY}\r\n--B--\r\n"
+    );
+    let bodies = [
+        multi,
+        format!("\r\n--B\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n{CANARY}\r\n--B--"),
+        format!("<a><b><password>{CANARY}</password></b></a>"),
+        format!("<a><![CDATA[password={CANARY}]]></a>"),
+        format!("  <a password=\"{CANARY}\"/>"),
+        format!("\u{feff}<a>{CANARY}</a>"),
+    ];
+    for body in &bodies {
+        for ct in [None, Some("text/plain"), Some("application/octet-stream")] {
+            let headers = ct.map_or_else(
+                || super::fixtures::headers(&[]),
+                |ct| super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]),
+            );
+            let out = r.body_bytes(&headers, body.as_bytes());
+            assert_eq!(out, b"[REDACTED]", "{ct:?}: {body}");
+            assert_eq!(r.body_bytes(&headers, &out), out);
+        }
+        let req = request(
+            "POST",
+            b"/u",
+            "HTTP/1.1",
+            &[(b"Host", b"h.test"), (b"Content-Type", b"text/plain")],
+            Some(body.as_bytes()),
+        );
+        let f = mk(17, Scheme::Http, "h.test", 80, req, None);
+        let store = Bodies::default();
+        let item = [ExportItem {
+            flow: &f,
+            bodies: &store,
+        }];
+        for format in [Format::Har, Format::Raw, Format::Curl, Format::Httpie] {
+            let mut options = ExportOptions::for_format(format).redact(Redactor::standard());
+            options.raw_part = RawPart::Request;
+            let Ok(out) = render(format, &item, &options) else {
+                continue;
+            };
+            assert!(!contains(&out.bytes, CANARY), "{body} {format:?}");
+        }
+    }
+    // Plain text is masked too (bn-26rd round 8: an allow list).
+    let none = super::fixtures::headers(&[]);
+    assert_eq!(
+        r.body_bytes(&none, b"user=bob and -- dashes"),
+        b"[REDACTED]"
+    );
+}
+
+// ---- review th-19tiyf (round 6): HTML, preambles and wide text ---------------
+
+#[test]
+fn every_html_body_is_masked_whole() {
+    let r = Redactor::standard();
+    let page = format!(
+        "<!DOCTYPE html><html><head><title>Login</title></head><body><form>\
+         <input type=\"hidden\" name=\"csrf\" value=\"abc123\"><input name=\"password\"></form>\
+         <p>password={CANARY}</p></body></html>"
+    );
+    for ct in [
+        "text/html",
+        "text/html; charset=utf-8",
+        "TEXT/HTML",
+        "application/xhtml+xml",
+    ] {
+        let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+        for body in [
+            page.clone(),
+            format!("<a><password>{CANARY}</password></a>"),
+            format!("<html><body><password><![CDATA[{CANARY}]]></password></body></html>"),
+            format!("<html><body><Token value=\"{CANARY}\"/></body></html>"),
+            format!("<?xml version=\"1.0\"?><a>{CANARY}</a>"),
+            "plain words in html".to_owned(),
+        ] {
+            let out = r.body_bytes(&headers, body.as_bytes());
+            assert_eq!(out, b"[REDACTED]", "{ct}: {body}");
+            assert_eq!(r.body_bytes(&headers, &out), out);
+        }
+    }
+}
+
+#[test]
+fn a_multipart_with_a_preamble_under_another_type_is_masked_whole() {
+    let r = Redactor::standard();
+    let body = format!(
+        "This is the preamble.\r\n--XyZ\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{CANARY}\r\n--XyZ--\r\n"
+    );
+    for ct in [
+        None,
+        Some("text/plain"),
+        Some("application/octet-stream"),
+        Some("text/html"),
+    ] {
+        let headers = ct.map_or_else(
+            || super::fixtures::headers(&[]),
+            |ct| super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]),
+        );
+        let out = r.body_bytes(&headers, body.as_bytes());
+        assert_eq!(out, b"[REDACTED]", "{ct:?}");
+        assert_eq!(r.body_bytes(&headers, &out), out);
+    }
+    // Before round 8 one `--X` line alone was kept as text; it is masked.
+    let none = super::fixtures::headers(&[]);
+    assert_eq!(r.body_bytes(&none, b"a\n--X\nb"), b"[REDACTED]");
+}
+
+#[test]
+fn wide_text_without_a_bom_is_masked_under_any_type() {
+    let r = Redactor::standard();
+    for text in [
+        format!("{{\"password\":\"{CANARY}\"}}"),
+        format!("<a><password>{CANARY}</password></a>"),
+        format!("password={CANARY}&user=bob"),
+    ] {
+        for width in [2, 4] {
+            for big_endian in [false, true] {
+                let body = wide(&text, width, big_endian, false);
+                for ct in [Some("application/octet-stream"), Some("text/plain"), None] {
+                    let headers = ct.map_or_else(
+                        || super::fixtures::headers(&[]),
+                        |ct| super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]),
+                    );
+                    let out = r.body_bytes(&headers, &body);
+                    assert_eq!(out, b"[REDACTED]", "{ct:?} width {width} be {big_endian}");
+                    assert_eq!(r.body_bytes(&headers, &out), out);
+                }
+            }
+        }
+    }
+}
+
+// ---- review th-2nobjv, th-1wc4c9 (round 8): an allow list, no plain scan ----
+
+#[test]
+fn a_body_that_is_not_json_form_or_multipart_is_masked_whole() {
+    let r = Redactor::standard();
+    // A boundary the old detector's grammar did not take (a space inside, 71
+    // characters, other punctuation), after a preamble.
+    let long = "b".repeat(71);
+    let mut bodies = vec![
+        format!(
+            "preamble\r\n--a b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{CANARY}\r\n--a b--\r\n"
+        ),
+        format!(
+            "preamble\r\n--{long}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{CANARY}\r\n--{long}--\r\n"
+        ),
+        format!(
+            "lead\n--=_x@y\nContent-Disposition: form-data; name=\"password\"\n\n{CANARY}\n--=_x@y--"
+        ),
+    ];
+    // HTML and XML after leading text.
+    bodies.push(format!(
+        "leading text <html><body><password>{CANARY}</password></body></html>"
+    ));
+    bodies.push(format!(
+        "x\n<a><password><![CDATA[{CANARY}]]></password></a>"
+    ));
+    // Plain text, a lone token, and a secret in prose.
+    bodies.push(format!("note: password={CANARY}"));
+    bodies.push(CANARY.to_owned());
+    for body in &bodies {
+        for ct in [
+            None,
+            Some("text/plain"),
+            Some("text/html"),
+            Some("application/octet-stream"),
+            Some("application/xml"),
+            Some("text/x-unknown"),
+            Some("application/jsonx"),
+        ] {
+            let headers = ct.map_or_else(
+                || super::fixtures::headers(&[]),
+                |ct| super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]),
+            );
+            let out = r.body_bytes(&headers, body.as_bytes());
+            assert_eq!(out, b"[REDACTED]", "{ct:?}: {body}");
+            assert_eq!(r.body_bytes(&headers, &out), out);
+        }
+    }
+    // An empty body stays empty.
+    assert_eq!(r.body_bytes(&super::fixtures::headers(&[]), b""), b"");
+    // JSON and form bodies are still read, not masked whole.
+    let json = super::fixtures::headers(&[(b"Content-Type", b"application/json")]);
+    let out = String::from_utf8_lossy(&r.body_bytes(&json, br#"{"user":"bob","password":"x"}"#))
+        .into_owned();
+    assert!(out.contains("bob") && !out.contains("\"x\""), "{out}");
+    let none = super::fixtures::headers(&[]);
+    let out = String::from_utf8_lossy(&r.body_bytes(&none, br#" {"user":"bob","password":"x"} "#))
+        .into_owned();
+    assert!(out.contains("bob") && !out.contains("\"x\""), "{out}");
+    // Invalid JSON, under a JSON type or none, is not read.
+    assert_eq!(r.body_bytes(&json, br#"{"password":"x"#), b"[REDACTED]");
+    assert_eq!(r.body_bytes(&none, br#"{"a":1} trailing"#), b"[REDACTED]");
+    let form = super::fixtures::headers(&[(b"Content-Type", b"application/x-www-form-urlencoded")]);
+    let out = String::from_utf8_lossy(&r.body_bytes(&form, b"user=bob&password=x")).into_owned();
+    assert_eq!(out, "user=bob&password=[REDACTED]");
+}
+
+// ---- review th-3jn7y9 (round 7): a NUL anywhere is not plain text ----------
+
+#[test]
+fn a_nul_anywhere_in_a_plain_body_masks_it() {
+    let r = Redactor::standard();
+    // UTF-16BE JSON with a first value of 120 CJK characters: few NULs.
+    let cjk: String = "\u{4e2d}".repeat(120);
+    let json16 = wide(
+        &format!("{{\"a\":\"{cjk}\",\"password\":\"{CANARY}\"}}"),
+        2,
+        true,
+        false,
+    );
+    // UTF-32 with mixed content.
+    let json32 = wide(
+        &format!("{{\"a\":\"{cjk}\u{1f600}\",\"password\":\"{CANARY}\"}}"),
+        4,
+        false,
+        false,
+    );
+    for body in [&json16, &json32] {
+        for ct in [None, Some("application/octet-stream"), Some("text/plain")] {
+            let headers = ct.map_or_else(
+                || super::fixtures::headers(&[]),
+                |ct| super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]),
+            );
+            let out = r.body_bytes(&headers, body);
+            assert_eq!(out, b"[REDACTED]", "{ct:?}");
+            assert_eq!(r.body_bytes(&headers, &out), out);
+        }
+    }
+    // One NUL at the very end is enough.
+    let none = super::fixtures::headers(&[]);
+    assert_eq!(r.body_bytes(&none, b"password=abc\0"), b"[REDACTED]");
+}
+
+// ---- review th-3ib4u6: a backslash in a quoted parameter ----------------------
+
+#[test]
+fn a_backslash_in_a_quoted_parameter_masks_the_body() {
+    let r = Redactor::standard();
+    let nested = format!(
+        "--BC\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\n--B\\C\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{CANARY}\r\n--B\\C--\r\n\r\n--BC--\r\n"
+    );
+    let cases = [
+        (r#"multipart/form-data; boundary="B\C""#, nested.clone()),
+        (r#"multipart/form-data; boundary="B\"C""#, nested.clone()),
+        (r"multipart/form-data; boundary=B\C", nested),
+        (
+            "multipart/form-data; boundary=B",
+            format!(
+                "--B\r\nContent-Disposition: form-data; name=\"pass\\word\"\r\n\r\n{CANARY}\r\n--B--\r\n"
+            ),
+        ),
+        (
+            "multipart/form-data; boundary=B",
+            format!(
+                "--B\r\nContent-Disposition: form-data; name=\"a\"; filename=\"a\\b\"\r\n\r\n{CANARY}\r\n--B--\r\n"
+            ),
+        ),
+    ];
+    for (ct, body) in &cases {
+        let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+        let out = r.body_bytes(&headers, body.as_bytes());
+        assert!(
+            !contains(&out, CANARY),
+            "{ct}: {}",
+            String::from_utf8_lossy(&out)
+        );
+        assert_eq!(r.body_bytes(&headers, &out), out, "{ct}");
+        let req = request(
+            "POST",
+            b"/u",
+            "HTTP/1.1",
+            &[(b"Host", b"h.test"), (b"Content-Type", ct.as_bytes())],
+            Some(body.as_bytes()),
+        );
+        let f = mk(18, Scheme::Http, "h.test", 80, req, None);
+        let store = Bodies::default();
+        let item = [ExportItem {
+            flow: &f,
+            bodies: &store,
+        }];
+        for format in [Format::Har, Format::Raw, Format::Curl, Format::Httpie] {
+            let mut options = ExportOptions::for_format(format).redact(Redactor::standard());
+            options.raw_part = RawPart::Request;
+            let Ok(out) = render(format, &item, &options) else {
+                continue;
+            };
+            assert!(!contains(&out.bytes, CANARY), "{ct} {format:?}");
+        }
+    }
+    // The same without a backslash is read: the safe part stays, the secret goes.
+    let headers =
+        super::fixtures::headers(&[(b"Content-Type", br#"multipart/form-data; boundary="B""#)]);
+    let ok = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nkeepme\r\n--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{CANARY}\r\n--B--\r\n"
+    );
+    let out = String::from_utf8_lossy(&r.body_bytes(&headers, ok.as_bytes())).into_owned();
+    assert!(out.contains("keepme") && !out.contains(CANARY), "{out}");
+}
+
+// ---- review th-pilve3, th-3gqlo0, th-34bbbf (round 10) ----------------------
+
+fn assert_masked_in_every_render(ct: &str, body: &str, what: &str) {
+    let r = Redactor::standard();
+    let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+    let out = r.body_bytes(&headers, body.as_bytes());
+    assert!(
+        !contains(&out, "SECRET"),
+        "{what}: {}",
+        String::from_utf8_lossy(&out)
+    );
+    assert_eq!(r.body_bytes(&headers, &out), out, "{what}");
+    let req = request(
+        "POST",
+        b"/u",
+        "HTTP/1.1",
+        &[(b"Host", b"h.test"), (b"Content-Type", ct.as_bytes())],
+        Some(body.as_bytes()),
+    );
+    let f = mk(19, Scheme::Http, "h.test", 80, req, None);
+    let store = Bodies::default();
+    let item = [ExportItem {
+        flow: &f,
+        bodies: &store,
+    }];
+    for format in [Format::Har, Format::Raw, Format::Curl, Format::Httpie] {
+        let mut options = ExportOptions::for_format(format).redact(Redactor::standard());
+        options.raw_part = RawPart::Request;
+        let Ok(out) = render(format, &item, &options) else {
+            continue;
+        };
+        assert!(!contains(&out.bytes, "SECRET"), "{what} {format:?}");
+    }
+}
+
+#[test]
+fn bare_lf_frames_and_unlisted_part_headers_are_masked() {
+    let ct = "multipart/form-data; boundary=B";
+    let cases: [(&str, &str); 11] = [
+        // th-pilve3: a delimiter after a bare LF (start, preamble, inside a part, after the close).
+        (
+            "lf frame first",
+            "--B\nContent-Disposition: form-data; name=\"password\"\n\nSECRET\n--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\r\n--B--\r\n",
+        ),
+        (
+            "lf in preamble",
+            "pre\n--B\nContent-Disposition: form-data; name=\"password\"\n\nSECRET\n--B--\n--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\r\n--B--\r\n",
+        ),
+        (
+            "lf inside a part",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\n--B\nContent-Disposition: form-data; name=\"password\"\n\nSECRET\r\n--B--\r\n",
+        ),
+        (
+            "lf after the close",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\r\n--B--\r\nepilogue\n--B\nContent-Disposition: form-data; name=\"password\"\n\nSECRET\n--B--\n",
+        ),
+        // th-3gqlo0: part headers outside the allow list.
+        (
+            "quoted-printable",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nBearer=20SECRET\r\n--B--\r\n",
+        ),
+        (
+            "base64 part",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Transfer-Encoding: base64\r\n\r\nU0VDUkVU\r\n--B--\r\n",
+        ),
+        (
+            "utf-16 charset",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Type: text/plain;charset=utf-16le\r\n\r\nSECRET\r\n--B--\r\n",
+        ),
+        (
+            "extra header",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nX-Extra: 1\r\n\r\nSECRET\r\n--B--\r\n",
+        ),
+        (
+            "non-text field type",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Type: application/json\r\n\r\nSECRET\r\n--B--\r\n",
+        ),
+        (
+            "file with encoding",
+            "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Transfer-Encoding: base64\r\n\r\nSECRET\r\n--B--\r\n",
+        ),
+        (
+            "file with utf-16",
+            "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain; charset=utf-16\r\n\r\nSECRET\r\n--B--\r\n",
+        ),
+    ];
+    for (what, body) in cases {
+        assert_masked_in_every_render(ct, body, what);
+    }
+    // Whole body masked for the framing doubt; a doubtful part masked from it.
+    let r = Redactor::standard();
+    let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+    assert_eq!(r.body_bytes(&headers, cases[0].1.as_bytes()), b"[REDACTED]");
+    // Plain and file parts still read.
+    for body in [
+        "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nok\r\n--B--\r\n",
+        "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nPNG\r\n--B--\r\n",
+    ] {
+        let out = r.body_bytes(&headers, body.as_bytes());
+        assert_eq!(out, body.as_bytes(), "{body}");
+    }
+}
+
+#[test]
+fn a_raw_semicolon_in_a_urlencoded_body_or_query_is_masked() {
+    let r = Redactor::standard();
+    let form = super::fixtures::headers(&[(b"Content-Type", b"application/x-www-form-urlencoded")]);
+    assert_eq!(r.body_bytes(&form, b"safe=ok;is_admin=true"), b"[REDACTED]");
+    assert_eq!(
+        String::from_utf8_lossy(&r.body_bytes(&form, b"safe=ok%3Bis_admin%3Dtrue&password=x")),
+        "safe=ok%3Bis_admin%3Dtrue&password=[REDACTED]"
+    );
+    let url =
+        String::from_utf8_lossy(&r.url(b"https://h.test/p?safe=ok;is_admin=true&b=2")).into_owned();
+    assert_eq!(url, "https://h.test/p?[REDACTED]");
+    let url = String::from_utf8_lossy(&r.url(b"https://h.test/p?q=a%3Bb&password=x")).into_owned();
+    assert_eq!(url, "https://h.test/p?q=a%3Bb&password=[REDACTED]");
+}
+
+#[test]
+fn an_lf_or_cr_terminated_delimiter_line_is_masked() {
+    let ct = "multipart/form-data; boundary=B";
+    let cases: [(&str, &str); 4] = [
+        (
+            "lf-terminated opening line after a preamble",
+            "pre\r\n--B\nContent-Disposition: form-data; name=\"password\"\r\n\r\nSECRET\r\n--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\r\n--B--\r\n",
+        ),
+        (
+            "lf-terminated close only",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nSECRET\r\n--B--\n",
+        ),
+        (
+            "padding then a bare lf",
+            "--B \t\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nSECRET\r\n--B \t\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--B--\r\n",
+        ),
+        (
+            "bare cr terminator",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nSECRET\r\n--B\rContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--B--\r\n",
+        ),
+    ];
+    for (what, body) in cases {
+        assert_masked_in_every_render(ct, body, what);
+    }
+}
+
+// ---- round 12: th-cvsov5, th-3hxv48 -------------------------------------------
+
+fn part_with_head_of(len: usize) -> String {
+    let base = "Content-Disposition: form-data; name=\"password\"\r\nContent-Type: text/plain";
+    format!(
+        "--B\r\n{base}{}\r\n\r\nSECRET\r\n--B--\r\n",
+        " ".repeat(len - base.len())
+    )
+}
+
+#[test]
+fn a_comma_in_a_content_type_or_two_fields_mask_the_body_in_every_render() {
+    let mp = "--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nSECRET\r\n--B--\r\n";
+    for ct in [
+        "multipart/form-data; boundary=B; x=y, application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=B; note=\"a,b\"",
+    ] {
+        assert_masked_in_every_render(ct, mp, ct);
+    }
+    // Two fields: multipart, then urlencoded.
+    let r = Redactor::standard();
+    let h = super::fixtures::headers(&[
+        (b"Content-Type", b"multipart/form-data; boundary=B"),
+        (b"Content-Type", b"application/x-www-form-urlencoded"),
+    ]);
+    assert_eq!(r.body_bytes(&h, mp.as_bytes()), b"[REDACTED]");
+    assert_eq!(
+        teapot_core::redact::route_body(&h, mp.as_bytes()),
+        teapot_core::redact::BodyRoute::Mask
+    );
+}
+
+#[test]
+fn content_type_parameter_and_part_header_caps_mask_at_the_boundary() {
+    let r = Redactor::standard();
+    // 32 parameters are read, 33 are not (a form type: a multipart type may
+    // carry only a boundary and a charset).
+    let ct = |n: usize| format!("application/x-www-form-urlencoded{}", "; p=1".repeat(n));
+    let form = "password=SECRET&a=1";
+    let h = super::fixtures::headers(&[(b"Content-Type", ct(32).as_bytes())]);
+    let out = String::from_utf8_lossy(&r.body_bytes(&h, form.as_bytes())).into_owned();
+    assert!(!out.contains("SECRET") && out.contains("a=1"), "{out}");
+    assert_masked_in_every_render(&ct(33), form, "33 parameters");
+    let at = part_with_head_of(teapot_core::multipart::MAX_PART_HEAD);
+    let h = super::fixtures::headers(&[(b"Content-Type", b"multipart/form-data; boundary=B")]);
+    let out = String::from_utf8_lossy(&r.body_bytes(&h, at.as_bytes())).into_owned();
+    assert!(!out.contains("SECRET") && out.contains("--B--"), "{out}");
+    let over = part_with_head_of(teapot_core::multipart::MAX_PART_HEAD + 1);
+    assert_masked_in_every_render("multipart/form-data; boundary=B", &over, "head over");
+}
+
+// ---- round 13: one gate, one table (th-cvsov5) --------------------------------
+
+mod gate_table {
+    use super::*;
+    include!("../../../../teapot-core/src/sniff/hostile_bodies.in");
+
+    fn headers_of(types: &[Vec<u8>]) -> teapot_core::flow::Headers {
+        let fields: Vec<(&[u8], &[u8])> = types
+            .iter()
+            .map(|t| (&b"Content-Type"[..], t.as_slice()))
+            .collect();
+        super::super::fixtures::headers(&fields)
+    }
+
+    #[test]
+    fn every_hostile_type_and_body_is_masked_whole_and_every_clean_one_is_read() {
+        let r = Redactor::standard();
+        for (what, types, body) in hostile_bodies() {
+            let h = headers_of(&types);
+            let out = r.body_bytes(&h, &body);
+            assert_eq!(out, b"[REDACTED]", "{what}");
+            assert_eq!(r.body_bytes(&h, &out), out, "{what}");
+            if let (Ok(text), [ct]) = (std::str::from_utf8(&body), types.as_slice())
+                && let Ok(ct) = std::str::from_utf8(ct)
+            {
+                assert_masked_in_every_render(ct, text, &what);
+            }
+        }
+        for (_, (what, types, body)) in clean_bodies() {
+            let out = r.body_bytes(&headers_of(&types), &body);
+            assert_ne!(out, b"[REDACTED]", "{what}");
+            assert!(!contains(&out, "SECRET"), "{what}");
+        }
+    }
+}
+
+// ---- round 14: PHP rfc1867 differentials (th-1g2rmg, th-s9c2x4) -------------
+
+mod php_cases {
+    use super::*;
+    include!("../../../../teapot-core/src/sniff/php_cases.in");
+
+    #[test]
+    fn only_the_canonical_multipart_shape_is_read_in_every_render() {
+        for (what, ct, body) in hostile_raw() {
+            assert_masked_in_every_render(&ct, &body, &what);
+        }
+        let r = Redactor::standard();
+        for (what, ct, body, _) in real_clients() {
+            let h = super::super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+            let out = String::from_utf8_lossy(&r.body_bytes(&h, body.as_bytes())).into_owned();
+            assert!(
+                !out.contains("SECRET") && out != "[REDACTED]",
+                "{what}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_boundary_or_disposition_is_masked_in_every_render() {
+        for (what, ct) in boundary_cases() {
+            assert_masked_in_every_render(ct, NESTED_BODY, what);
+        }
+        for (what, spec) in disposition_cases() {
+            assert_masked_in_every_render(
+                "multipart/form-data; boundary=B",
+                &disposition_body(&spec),
+                &what,
+            );
+        }
+        // Read: the plain boundary and the plain names keep their structure.
+        let r = Redactor::standard();
+        let h = super::super::fixtures::headers(&[(b"Content-Type", PLAIN_TYPE.as_bytes())]);
+        let out = String::from_utf8_lossy(&r.body_bytes(&h, PLAIN_BODY.as_bytes())).into_owned();
+        assert!(!out.contains("SECRET") && out.contains("--X--"), "{out}");
+        let h = super::super::fixtures::headers(&[(
+            b"Content-Type",
+            b"multipart/form-data; boundary=B",
+        )]);
+        for spec in GOOD_DISPOSITIONS {
+            let out = r.body_bytes(&h, disposition_body(spec).as_bytes());
+            let out = String::from_utf8_lossy(&out).into_owned();
+            assert_ne!(out, "[REDACTED]", "{spec}");
+        }
+    }
 }

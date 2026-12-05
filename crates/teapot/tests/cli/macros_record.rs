@@ -1827,7 +1827,7 @@ fn a_ten_megabyte_request_body_is_refused_with_its_flow_and_nothing_is_written()
     binary
         .headers
         .push(("content-type", "application/octet-stream".to_owned()));
-    binary.body = vec![0xff, 0x00, 0xfe, 0x01, 0x80];
+    binary.body = vec![0xff, 0x02, 0xfe, 0x01, 0x80];
     let (_tmp, root) = offline(&[big, binary]);
     let out = run_offline(&root, &["macros", "create", "up", "--from", "1", "--json"]);
     assert_eq!(code(&out), 1);
@@ -1840,11 +1840,13 @@ fn a_ten_megabyte_request_body_is_refused_with_its_flow_and_nothing_is_written()
         "{err:#}"
     );
     assert!(!root.join(".teapot/macros/up.toml").exists());
-    // A binary body is written as base64.
+    // A binary body is no JSON, form or multipart: it cannot be proven free of
+    // a credential, so no macro holds it (before bn-26rd round 8 it was
+    // written as base64).
     let out = run_offline(&root, &["macros", "create", "blob", "--from", "2"]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let file = fs::read_to_string(root.join(".teapot/macros/blob.toml")).expect("file");
-    assert!(file.contains("base64"), "{file}");
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    assert!(stderr(&out).contains("literal-secret"), "{}", stderr(&out));
+    assert!(!root.join(".teapot/macros/blob.toml").exists());
 }
 
 #[test]

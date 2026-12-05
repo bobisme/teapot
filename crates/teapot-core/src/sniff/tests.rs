@@ -386,8 +386,28 @@ fn content_type_parsing() {
             essence: "multipart/form-data".to_owned(),
             charset: Some("UTF-8".to_owned()),
             boundary: Some("a b".to_owned()),
+            cut: false,
+            malformed: false,
+            charset_doubt: false,
         })
     );
+    // bn-26rd: parameters are a list, and a cut or doubtful header says so.
+    let long = format!("multipart/form-data; x={}; boundary=B", "x".repeat(300));
+    let ct = parse_content_type(long.as_bytes()).expect("parses");
+    assert!(ct.cut);
+    assert_eq!(ct.boundary, None);
+    let ct = parse_content_type(b"multipart/form-data; xboundary=W; boundary = R").expect("parses");
+    assert_eq!(
+        (ct.boundary.as_deref(), ct.cut, ct.malformed),
+        (Some("R"), false, false)
+    );
+    let ct = parse_content_type(b"multipart/form-data; boundary=A; boundary=B").expect("parses");
+    assert_eq!((ct.boundary, ct.malformed), (None, true));
+    let ct = parse_content_type(b"multipart/form-data; boundary=\"a;b\"").expect("parses");
+    assert_eq!(ct.boundary.as_deref(), Some("a;b"));
+    // A cut that splits a character is not a failure to parse.
+    let split = format!("multipart/form-data; x={}\u{e9}", "x".repeat(232));
+    assert!(parse_content_type(split.as_bytes()).is_some_and(|c| c.cut));
     assert_eq!(parse_content_type(b"nonsense"), None);
     assert_eq!(parse_content_type(b"/json"), None);
     assert_eq!(parse_content_type(b"\xff/\xfe"), None);
@@ -541,4 +561,89 @@ fn arb_json() -> impl Strategy<Value = serde_json::Value> {
                 .prop_map(|m| serde_json::Value::Object(m.into_iter().collect())),
         ]
     })
+}
+
+#[test]
+fn the_body_gate_gives_an_exact_type_or_doubt() {
+    use super::{Doubt, Readable, readable_body};
+    let ok = |fields: &[&[u8]], body: &[u8]| readable_body(fields, body);
+    assert_eq!(ok(&[], b"x=1"), Ok(Readable::Absent));
+    assert_eq!(
+        ok(&[b"Application/JSON; charset=utf-8"], b"{}"),
+        Ok(Readable::Json)
+    );
+    assert_eq!(
+        ok(&[b"multipart/form-data; boundary=B"], b"x"),
+        Ok(Readable::Multipart("B".to_owned()))
+    );
+    assert_eq!(ok(&[b"multipart/form-data"], b"x"), Err(Doubt));
+    assert_eq!(ok(&[b"text/html"], b"<p>"), Ok(Readable::Html));
+    assert_eq!(
+        ok(&[b"text/plain"], b"x"),
+        Ok(Readable::Other("text/plain".to_owned()))
+    );
+    // No field and a BOM, or wide text: doubt.
+    assert_eq!(ok(&[], b"\xff\xfea\0"), Err(Doubt));
+}
+
+mod gate_table {
+    use super::super::{Doubt, readable_body};
+    include!("hostile_bodies.in");
+
+    #[test]
+    fn the_shared_table_is_doubt_or_read() {
+        for (what, types, body) in hostile_bodies() {
+            let fields: Vec<&[u8]> = types.iter().map(Vec::as_slice).collect();
+            assert_eq!(readable_body(&fields, &body), Err(Doubt), "{what}");
+        }
+        for (_, (what, types, body)) in clean_bodies() {
+            let fields: Vec<&[u8]> = types.iter().map(Vec::as_slice).collect();
+            assert!(readable_body(&fields, &body).is_ok(), "{what}");
+        }
+    }
+}
+
+mod php_cases {
+    use super::super::{Doubt, Readable, readable_body};
+    include!("php_cases.in");
+
+    #[test]
+    fn only_the_canonical_multipart_type_is_read() {
+        for (what, ct) in hostile_types() {
+            assert_eq!(
+                readable_body(&[ct.as_bytes()], canon_body("B").as_bytes()),
+                Err(Doubt),
+                "{what}"
+            );
+        }
+        for (what, ct, body, boundary) in real_clients() {
+            assert_eq!(
+                readable_body(&[ct.as_bytes()], body.as_bytes()),
+                Ok(Readable::Multipart(boundary)),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_multipart_type_names_one_boundary_or_is_doubtful() {
+        for (what, ct) in boundary_cases() {
+            assert_eq!(
+                readable_body(&[ct.as_bytes()], NESTED_BODY.as_bytes()),
+                Err(Doubt),
+                "{what}"
+            );
+        }
+        assert_eq!(
+            readable_body(&[PLAIN_TYPE.as_bytes()], PLAIN_BODY.as_bytes()),
+            Ok(Readable::Multipart("X".to_owned()))
+        );
+        assert_eq!(
+            readable_body(
+                &[b"multipart/form-data; Boundary=\"X\"; charset=US-ASCII"],
+                b"x"
+            ),
+            Ok(Readable::Multipart("X".to_owned()))
+        );
+    }
 }

@@ -279,9 +279,15 @@ fn form_multipart_and_xml_values_are_spliced_in_place() {
     let (_, wire) = put(&multipart, "p1:multipart:title", b"bye\r\nbye");
     let wire = text(&wire.unwrap_or_default());
     assert!(wire.contains("\r\n\r\nbye\r\nbye\r\n--B\r\n"), "{wire}");
-    let (_, wire) = put(&multipart, "p1:multipart:avatar", b"a\"b\\c.php");
+    // Before bn-26rd round 9 a quote or backslash in a file name was written
+    // escaped (`a\"b\\c.php`); parsers read the escape differently, so the
+    // writer refuses it (th-3ib4u6).
+    let (outcome, wire) = put(&multipart, "p1:multipart:avatar", b"a\"b\\c.php");
+    assert!(wire.is_none());
+    assert_eq!(outcome.report.status, Status::Skipped);
+    let (_, wire) = put(&multipart, "p1:multipart:avatar", b"abc.php");
     let wire = text(&wire.unwrap_or_default());
-    assert!(wire.contains(r#"filename="a\"b\\c.php""#), "{wire}");
+    assert!(wire.contains(r#"filename="abc.php""#), "{wire}");
     assert!(wire.contains("name=\"avatar\"; filename"), "{wire}");
 
     let xml = xml_request(XML);
@@ -333,39 +339,49 @@ fn a_payload_a_point_cannot_carry_is_skipped_with_its_reason() {
 /// (here its `b` is the byte 0x80) leaves the reader to take the boundary
 /// from the body. The writer checks the payload against that same boundary,
 /// so a payload holding it is refused, not written to end the body early.
+/// bn-26rd (review th-kqe2hv): a present `Content-Type` that cannot be parsed
+/// (here a name that is not UTF-8) is not sniffed: no boundary, no write
+/// point, whatever the first line of the body says.
 #[test]
-fn a_payload_holding_a_sniffed_boundary_is_refused_as_breaking_the_framing() {
-    let parts = "--B\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n\
-                 --B\r\nContent-Disposition: form-data; name=\"g\"\r\n\r\nw\r\n--B--\r\n";
-    let mut raw = format!(
-        "POST /u HTTP/1.1\r\nHost: t.example\r\nContent-Length: {}\r\n\
-         Content-Type: multipart/form-data; ",
-        parts.len()
-    )
-    .into_bytes();
-    raw.extend_from_slice(b"\x80oundary=B\r\n\r\n");
-    raw.extend_from_slice(parts.as_bytes());
-
-    // The boundary in the payload ends the part; a NUL makes the sniffed
-    // body binary, so no part would be read at all.
-    for payload in [&b"--B--"[..], b"x\r\n--B\r\n", b"a\0b"] {
-        let (outcome, wire) = put(&raw, "p1:multipart:f", payload);
-        assert!(wire.is_none(), "{payload:?} was written");
-        assert_eq!(outcome.report.status, Status::Skipped);
-        assert_eq!(outcome.report.skip, Some(SkipReason::BreaksFraming));
+fn an_unparseable_content_type_gives_no_multipart_point() {
+    let parts = "--B\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--B--\r\n";
+    for ct in [
+        &b"multipart/form-data; \x80oundary=B"[..],
+        b"multipart/form-data; boundary=B\xff",
+        b"mult\x80/form-data; boundary=B",
+        b"no slash",
+    ] {
+        let mut raw = format!(
+            "POST /u HTTP/1.1\r\nHost: t.example\r\nContent-Length: {}\r\nContent-Type: ",
+            parts.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(ct);
+        raw.extend_from_slice(b"\r\n\r\n");
+        raw.extend_from_slice(parts.as_bytes());
+        let (request, bytes) = captured(&raw);
+        let found = extraction(&request, &bytes);
+        assert!(
+            found
+                .points
+                .iter()
+                .all(|p| !p.id.as_str().starts_with("p1:multipart:")),
+            "{ct:?}"
+        );
     }
-    // A payload without the boundary is still written, and the next part stays.
-    let (outcome, wire) = put(&raw, "p1:multipart:f", b"'\"><");
-    assert_eq!(outcome.report.status, Status::Written);
-    let wire = text(&wire.unwrap_or_default());
-    assert!(
-        wire.contains("name=\"f\"\r\n\r\n'\"><\r\n--B\r\n"),
-        "{wire}"
+    // A declared boundary that disagrees with the first line is no point either.
+    let raw = format!(
+        "POST /u HTTP/1.1\r\nHost: t.example\r\nContent-Length: {}\r\nContent-Type: multipart/form-data; boundary=Other\r\n\r\n{parts}",
+        parts.len()
     );
-    assert!(wire.contains("name=\"g\"\r\n\r\nw\r\n--B--"), "{wire}");
-    // Bytes that are not UTF-8 but leave the body reading as multipart go in.
-    let (outcome, _) = put(&raw, "p1:multipart:f", b"\xd2\xba\xbe\xfc");
-    assert_eq!(outcome.report.status, Status::Written);
+    let (request, bytes) = captured(raw.as_bytes());
+    let found = extraction(&request, &bytes);
+    assert!(
+        found
+            .points
+            .iter()
+            .all(|p| !p.id.as_str().starts_with("p1:multipart:"))
+    );
 }
 
 #[test]
@@ -928,5 +944,702 @@ fn an_absolute_request_with_no_host_two_hosts_or_another_port_is_written_at_no_p
         );
         assert!(wire.is_none());
         assert!(notes.contains(&Note::HostFromTarget), "{}", text(raw));
+    }
+}
+
+/// bn-26rd (review th-25vnei): the file name edit finds its part with the
+/// reader the inventory used, so a boundary token and a forged header inside
+/// an earlier value are content, and only the real file part changes.
+#[test]
+fn a_file_name_edit_hits_the_real_part_not_a_forged_header_in_a_value() {
+    let body = "--B\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nx--B\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"fake\"\r\n\r\ny\r\n--B\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"real.png\"\r\n\r\nDATA\r\n--B--\r\n";
+    let raw = format!(
+        "POST /m HTTP/1.1\r\nHost: t.example\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (outcome, wire) = put(raw.as_bytes(), "p1:multipart:upload", b"evil.php");
+    let wire = text(&wire.unwrap_or_default());
+    assert!(outcome.edited.is_some(), "{wire}");
+    assert!(wire.contains(r#"filename="evil.php""#), "{wire}");
+    assert!(!wire.contains("real.png"), "{wire}");
+    // The forged header is still the note's value, byte for byte.
+    assert!(
+        wire.contains("x--B\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"fake\"\r\n\r\ny\r\n--B\r\n"),
+        "{wire}"
+    );
+    assert_eq!(wire.matches("evil.php").count(), 1, "{wire}");
+}
+
+/// A body the reader cannot frame (no close delimiter) is not guessed at.
+#[test]
+fn a_file_name_edit_is_refused_when_the_framing_is_not_proven() {
+    let body = "--B\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"a.png\"\r\n\r\nDATA\r\n--B--junk\r\n";
+    let raw = format!(
+        "POST /m HTTP/1.1\r\nHost: t.example\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (request, bytes) = captured(raw.as_bytes());
+    let found = extraction(&request, &bytes);
+    if let Some(point) = found
+        .points
+        .iter()
+        .find(|p| p.id.as_str() == "p1:multipart:upload")
+    {
+        let src = Source::new(&request, &bytes, &found.points);
+        let outcome = write(&src, point, b"evil.php", &Options::default(), None);
+        assert!(outcome.edited.is_none());
+    }
+}
+
+/// bn-26rd (review th-r57qxj): a continued or look-alike boundary leaves no
+/// multipart point to write at, so no file name or value is edited in a
+/// reading another parser may not share.
+#[test]
+fn an_extended_boundary_gives_no_multipart_point() {
+    let body = "--Real\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n--Real--\r\n";
+    for ct in [
+        "multipart/form-data; boundary=Decoy; boundary*=utf-8''Real",
+        "multipart/form-data; boundary=Real; boundary*0=\"x\"",
+        "multipart/form-data; boundary=Real; x*=1",
+    ] {
+        let raw = format!(
+            "POST /m HTTP/1.1\r\nHost: t.example\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (request, bytes) = captured(raw.as_bytes());
+        let found = extraction(&request, &bytes);
+        assert!(
+            found
+                .points
+                .iter()
+                .all(|p| !p.id.as_str().starts_with("p1:multipart:")),
+            "{ct}"
+        );
+    }
+}
+
+// ---- review th-2wyel3: no points from a body the reader cannot prove --------
+
+fn post(content_type: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut raw = format!(
+        "POST /u HTTP/1.1\r\nHost: t.example\r\nContent-Length: {}\r\nContent-Type: ",
+        body.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(content_type);
+    raw.extend_from_slice(b"\r\n\r\n");
+    raw.extend_from_slice(body);
+    raw
+}
+
+fn body_points(raw: &[u8]) -> Vec<String> {
+    let (request, body) = captured(raw);
+    extraction(&request, &body)
+        .points
+        .iter()
+        .map(|p| p.id.as_str().to_owned())
+        .filter(|id| id.starts_with("p1:multipart:") || id.starts_with("p1:xml:"))
+        .collect()
+}
+
+#[test]
+fn a_body_the_reader_cannot_prove_lists_no_points() {
+    let part =
+        |n: &str| format!("--B\r\nContent-Disposition: form-data; name=\"{n}\"\r\n\r\nv\r\n");
+    let good = format!("{}{}--B--\r\n", part("a"), part("b"));
+    let ct = b"multipart/form-data; boundary=B";
+    assert_eq!(body_points(&post(ct, good.as_bytes())).len(), 2, "control");
+
+    // A Content-Type cut at 256 bytes: the boundary may not be the real one.
+    let mut long = ct.to_vec();
+    long.extend_from_slice(b"; x=");
+    long.extend(std::iter::repeat_n(b'y', 300));
+    assert!(
+        body_points(&post(&long, good.as_bytes())).is_empty(),
+        "cut Content-Type"
+    );
+
+    // A second name hidden after the 16-field cap of a disposition.
+    let fields = "; x=1".repeat(20);
+    let hidden = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"a\"{fields}; name=\"b\"\r\n\r\nv\r\n--B--\r\n"
+    );
+    assert!(
+        body_points(&post(ct, hidden.as_bytes())).is_empty(),
+        "disposition cap"
+    );
+
+    // No close delimiter.
+    let open = format!("{}{}", part("a"), part("b"));
+    assert!(
+        body_points(&post(ct, open.as_bytes())).is_empty(),
+        "no close"
+    );
+
+    // More parts than the inventory reads.
+    let many: String = (0..600).map(|i| part(&format!("n{i}"))).collect();
+    let many = format!("{many}--B--\r\n");
+    assert!(
+        body_points(&post(ct, many.as_bytes())).is_empty(),
+        "part cap"
+    );
+
+    // XML under a Content-Type that does not parse.
+    let xml = b"<a><b>1</b></a>";
+    assert!(!body_points(&post(b"text/xml", xml)).is_empty(), "control");
+    assert!(
+        body_points(&post(b"no slash", xml)).is_empty(),
+        "xml, bad type"
+    );
+    assert!(
+        body_points(&post(b"text/xml; charset=utf-16", xml)).is_empty(),
+        "xml, charset"
+    );
+}
+
+#[test]
+fn the_writer_refuses_a_point_of_a_body_it_cannot_prove_or_that_moved() {
+    let part = |n: &str, v: &str| {
+        format!("--B\r\nContent-Disposition: form-data; name=\"{n}\"\r\n\r\n{v}\r\n")
+    };
+    let ct = b"multipart/form-data; boundary=B";
+    let good = format!("{}{}--B--\r\n", part("a", "1"), part("b", "2"));
+    let raw = post(ct, good.as_bytes());
+    let (request, body) = captured(&raw);
+    let found = extraction(&request, &body);
+    let point = find(&found, "p1:multipart:b");
+
+    // The same request: written.
+    let src = Source::new(&request, &body, &found.points);
+    assert_eq!(
+        write(&src, point, b"x", &Options::default(), None)
+            .report
+            .status,
+        Status::Written
+    );
+
+    // The part at the span is another name now.
+    let moved = format!("{}{}--B--\r\n", part("b", "1"), part("a", "2"));
+    let raw2 = post(ct, moved.as_bytes());
+    let (request2, body2) = captured(&raw2);
+    let src = Source::new(&request2, &body2, &found.points);
+    let out = write(&src, point, b"x", &Options::default(), None);
+    assert_eq!(out.report.status, Status::Skipped);
+    assert!(out.edited.is_none());
+
+    // The body lost its close delimiter: not read whole.
+    let open = format!("{}{}", part("a", "1"), part("b", "2"));
+    let raw3 = post(ct, open.as_bytes());
+    let (request3, body3) = captured(&raw3);
+    let src = Source::new(&request3, &body3, &found.points);
+    let out = write(&src, point, b"x", &Options::default(), None);
+    assert_eq!(out.report.status, Status::Skipped);
+
+    // An XML point against a request whose Content-Type no longer parses.
+    let xml = post(b"text/xml", b"<a><b>1</b></a>");
+    let (rx, bx) = captured(&xml);
+    let fx = extraction(&rx, &bx);
+    let xp = find(&fx, "p1:xml:/a/b");
+    let bad = post(b"no slash", b"<a><b>1</b></a>");
+    let (rb, bb) = captured(&bad);
+    let src = Source::new(&rb, &bb, &fx.points);
+    let out = write(&src, xp, b"x", &Options::default(), None);
+    assert_eq!(out.report.status, Status::Skipped);
+}
+
+// ---- review th-2mfpw1: XML points only from a document read whole ----------
+
+fn xml_points(content_type: &[u8], body: &[u8]) -> Vec<String> {
+    let (request, body) = captured(&post(content_type, body));
+    extraction(&request, &body)
+        .points
+        .iter()
+        .map(|p| p.id.as_str().to_owned())
+        .filter(|id| id.starts_with("p1:xml:"))
+        .collect()
+}
+
+#[test]
+fn an_xml_document_not_read_whole_lists_no_point() {
+    let ct = b"application/xml";
+    assert_eq!(
+        xml_points(ct, b"<a><b>1</b></a>"),
+        ["p1:xml:/a/b"],
+        "control"
+    );
+    // A malformed suffix, and an unclosed element.
+    assert_eq!(
+        xml_points(ct, b"<a><b>1</b><c>2</d></a>"),
+        Vec::<String>::new()
+    );
+    assert_eq!(xml_points(ct, b"<a><b>1</b>"), Vec::<String>::new());
+    // Depth, element and leaf caps.
+    let deep = format!("<r>{}x{}</r>", "<a>".repeat(40), "</a>".repeat(40));
+    assert_eq!(
+        xml_points(ct, deep.as_bytes()),
+        Vec::<String>::new(),
+        "depth"
+    );
+    let elements = format!(
+        "<r>{}</r>",
+        "<i/>".repeat(crate::points::MAX_XML_ELEMENTS + 5)
+    );
+    assert_eq!(
+        xml_points(ct, elements.as_bytes()),
+        Vec::<String>::new(),
+        "elements"
+    );
+    let leaves = format!(
+        "<r>{}</r>",
+        "<i>1</i>".repeat(crate::points::MAX_POINTS + 5)
+    );
+    assert_eq!(
+        xml_points(ct, leaves.as_bytes()),
+        Vec::<String>::new(),
+        "leaves"
+    );
+}
+
+#[test]
+fn the_writer_refuses_an_xml_point_whose_path_no_longer_owns_the_span() {
+    let write_at = |from: &[u8], to_ct: &[u8], to: &[u8], id: &str, payload: &[u8]| {
+        let (request, body) = captured(&post(b"application/xml", from));
+        let found = extraction(&request, &body);
+        let point = find(&found, id);
+        let (request2, body2) = captured(&post(to_ct, to));
+        let src = Source::new(&request2, &body2, &found.points);
+        write(&src, point, payload, &Options::default(), None)
+    };
+    let xml = b"application/xml";
+    let a = b"<a><b>1</b><c>2</c></a>";
+    // Control: the same body.
+    let out = write_at(a, xml, a, "p1:xml:/a/b", b"x");
+    assert_eq!(out.report.status, Status::Written);
+    // The path moved: the span at /a/b now belongs to /a/c.
+    let moved = write_at(a, xml, b"<a><c>1</c><b>2</b></a>", "p1:xml:/a/b", b"x");
+    assert_eq!(moved.report.status, Status::Skipped);
+    // The same offsets, a different element.
+    let other = write_at(a, xml, b"<a><x>1</x><c>2</c></a>", "p1:xml:/a/b", b"x");
+    assert_eq!(other.report.status, Status::Skipped);
+    // A malformed suffix, a body that is no longer XML, a changed format.
+    for to in [&b"<a><b>1</b><c>2</d></a>"[..], b"{\"a\":1}"] {
+        let out = write_at(a, xml, to, "p1:xml:/a/b", b"x");
+        assert_eq!(out.report.status, Status::Skipped, "{to:?}");
+    }
+    let out = write_at(a, xml, a, "p1:xml:/a/b", b"x");
+    assert_eq!(out.report.status, Status::Written);
+    let out = write_at(a, b"application/json", a, "p1:xml:/a/b", b"x");
+    assert_eq!(out.report.status, Status::Skipped);
+    // A payload that would stop the result reading as the same XML.
+    let out = write_at(a, xml, a, "p1:xml:/a/b", b"x\0y");
+    assert_eq!(out.report.status, Status::Skipped);
+}
+
+/// bn-26rd (review th-3ib4u6): a backslash in a quoted boundary or
+/// disposition parameter lists no multipart point.
+#[test]
+fn a_backslash_in_a_quoted_parameter_lists_no_point() {
+    let nested = "--BC\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\n--B\\C\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nx\r\n--B\\C--\r\n\r\n--BC--\r\n";
+    for ct in [
+        &br#"multipart/form-data; boundary="B\C""#[..],
+        br#"multipart/form-data; boundary="B\"C""#,
+        br"multipart/form-data; boundary=B\C",
+    ] {
+        assert_eq!(
+            body_points(&post(ct, nested.as_bytes())),
+            Vec::<String>::new(),
+            "{ct:?}"
+        );
+    }
+    assert_ne!(
+        body_points(&post(
+            br#"multipart/form-data; boundary="BC""#,
+            nested.as_bytes()
+        ))
+        .len(),
+        0
+    );
+    for d in [
+        r#"form-data; name="pass\word""#,
+        r#"form-data; name="a"; filename="a\b""#,
+    ] {
+        let body = format!("--B\r\nContent-Disposition: {d}\r\n\r\nv\r\n--B--\r\n");
+        let ct = b"multipart/form-data; boundary=B";
+        assert_eq!(
+            body_points(&post(ct, body.as_bytes())),
+            Vec::<String>::new(),
+            "{d}"
+        );
+    }
+}
+
+/// bn-26rd (reviews th-pilve3, th-3gqlo0): no point from a body with bare LF
+/// delimiters or part headers outside the allow list.
+#[test]
+fn bare_lf_delimiters_and_unlisted_part_headers_list_no_point() {
+    let ct = b"multipart/form-data; boundary=B";
+    let cases: [(&str, &str); 11] = [
+        // th-pilve3: a delimiter after a bare LF (start, preamble, inside a part, after the close).
+        (
+            "lf frame first",
+            "--B\nContent-Disposition: form-data; name=\"password\"\n\nSECRET\n--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\r\n--B--\r\n",
+        ),
+        (
+            "lf in preamble",
+            "pre\n--B\nContent-Disposition: form-data; name=\"password\"\n\nSECRET\n--B--\n--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\r\n--B--\r\n",
+        ),
+        (
+            "lf inside a part",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\n--B\nContent-Disposition: form-data; name=\"password\"\n\nSECRET\r\n--B--\r\n",
+        ),
+        (
+            "lf after the close",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\r\n--B--\r\nepilogue\n--B\nContent-Disposition: form-data; name=\"password\"\n\nSECRET\n--B--\n",
+        ),
+        // th-3gqlo0: part headers outside the allow list.
+        (
+            "quoted-printable",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nBearer=20SECRET\r\n--B--\r\n",
+        ),
+        (
+            "base64 part",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Transfer-Encoding: base64\r\n\r\nU0VDUkVU\r\n--B--\r\n",
+        ),
+        (
+            "utf-16 charset",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Type: text/plain;charset=utf-16le\r\n\r\nSECRET\r\n--B--\r\n",
+        ),
+        (
+            "extra header",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nX-Extra: 1\r\n\r\nSECRET\r\n--B--\r\n",
+        ),
+        (
+            "non-text field type",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Type: application/json\r\n\r\nSECRET\r\n--B--\r\n",
+        ),
+        (
+            "file with encoding",
+            "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Transfer-Encoding: base64\r\n\r\nSECRET\r\n--B--\r\n",
+        ),
+        (
+            "file with utf-16",
+            "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain; charset=utf-16\r\n\r\nSECRET\r\n--B--\r\n",
+        ),
+    ];
+    for (what, body) in cases {
+        assert_eq!(
+            body_points(&post(ct, body.as_bytes())),
+            Vec::<String>::new(),
+            "{what}"
+        );
+    }
+    for body in [
+        "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nok\r\n--B--\r\n",
+        "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nPNG\r\n--B--\r\n",
+    ] {
+        assert_ne!(body_points(&post(ct, body.as_bytes())).len(), 0, "{body}");
+    }
+}
+
+/// bn-26rd (review th-pilve3, round 11): an LF- or CR-terminated delimiter
+/// line lists no point; a strict CRLF body still does.
+#[test]
+fn lf_terminated_delimiter_lines_list_no_point() {
+    let ct = b"multipart/form-data; boundary=B";
+    let cases: [(&str, &str); 3] = [
+        (
+            "lf-terminated opening line after a preamble",
+            "pre\r\n--B\nContent-Disposition: form-data; name=\"password\"\r\n\r\nSECRET\r\n--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\r\n--B--\r\n",
+        ),
+        (
+            "lf-terminated close only",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nSECRET\r\n--B--\n",
+        ),
+        (
+            "bare cr terminator",
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nSECRET\r\n--B\rContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--B--\r\n",
+        ),
+    ];
+    for (what, body) in cases {
+        assert_eq!(
+            body_points(&post(ct, body.as_bytes())),
+            Vec::<String>::new(),
+            "{what}"
+        );
+    }
+    let strict = "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nSECRET\r\n--B\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--B--\r\n";
+    assert_eq!(body_points(&post(ct, strict.as_bytes())).len(), 2);
+}
+
+fn query_form_points(raw: &[u8]) -> Vec<String> {
+    let (request, body) = captured(raw);
+    extraction(&request, &body)
+        .points
+        .iter()
+        .map(|p| p.id.as_str().to_owned())
+        .filter(|id| id.starts_with("p1:query:") || id.starts_with("p1:form:"))
+        .collect()
+}
+
+fn form_post(target: &str, body: &str) -> Vec<u8> {
+    format!(
+        "POST {target} HTTP/1.1\r\nHost: t.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// bn-26rd (review th-es91ee, round 11): query and form points.
+#[test]
+fn a_semicolon_in_a_query_or_form_lists_no_point_and_is_written_as_3b() {
+    // An existing `;`: no point of that query or form.
+    assert_eq!(query_form_points(&form_post("/f?a=1;b=2", "c=3")).len(), 1);
+    assert!(
+        query_form_points(&form_post("/f?a=1;b=2", "c=3"))
+            .iter()
+            .all(|id| id.starts_with("p1:form:"))
+    );
+    assert_eq!(query_form_points(&form_post("/f?a=1", "c=3;d=4")).len(), 1);
+    assert!(
+        query_form_points(&form_post("/f?a=1", "c=3;d=4"))
+            .iter()
+            .all(|id| id.starts_with("p1:query:"))
+    );
+    // `%3B` stays a value.
+    assert_eq!(
+        query_form_points(&form_post("/f?a=1%3Bb", "c=3%3Bd")).len(),
+        2
+    );
+
+    // A newly supplied `;` is written as %3B, in query and form.
+    let raw = form_post("/f?a=1", "c=3");
+    let ids = query_form_points(&raw);
+    let q = ids.iter().find(|i| i.starts_with("p1:query:"));
+    let f = ids.iter().find(|i| i.starts_with("p1:form:"));
+    assert!(q.is_some() && f.is_some());
+    for id in q.into_iter().chain(f) {
+        let (outcome, wire) = put(&raw, id, b"x;is_admin=true");
+        assert!(outcome.edited.is_some(), "{id}");
+        let wire = text(&wire.unwrap_or_default());
+        assert!(wire.contains("x%3Bis_admin=true"), "{id}: {wire}");
+        assert!(!wire.contains("x;"), "{id}: {wire}");
+        // An escaped value stays as it is.
+        let (_, wire) = put(&raw, id, b"y%3Bz");
+        assert!(text(&wire.unwrap_or_default()).contains("y%3Bz"), "{id}");
+    }
+}
+
+/// bn-26rd (review th-es91ee, round 11): a write that would leave the
+/// query or form cut is refused, at the exact size caps.
+#[test]
+fn a_write_that_leaves_the_query_or_form_cut_is_refused() {
+    use crate::shape::MAX_VALUE;
+    // A query value at the value cap is written; one byte over is refused.
+    let raw = form_post("/f?a=1", "c=3");
+    let ids = query_form_points(&raw);
+    let q = ids.iter().find(|i| i.starts_with("p1:query:"));
+    let q = q.unwrap_or_else(|| panic!("no query point"));
+    let (same, _) = put(&raw, q, &vec![b'v'; MAX_VALUE]);
+    assert!(same.edited.is_some());
+    let (over, _) = put(&raw, q, &vec![b'v'; MAX_VALUE + 1]);
+    assert!(over.edited.is_none());
+    assert_eq!(over.report.skip, Some(SkipReason::UnwritableBytes));
+    // A form value exactly at the value cap is written; one byte over is
+    // refused (the result would be read cut).
+    let raw = form_post("/f", &format!("a={}&c=3", "v".repeat(MAX_VALUE)));
+    let ids = query_form_points(&raw);
+    if let Some(f) = ids.iter().rev().find(|i| i.starts_with("p1:form:")) {
+        let (same, _) = put(&raw, f, &vec![b'v'; MAX_VALUE]);
+        assert!(same.edited.is_some());
+        let (over, _) = put(&raw, f, &vec![b'v'; MAX_VALUE + 1]);
+        assert!(over.edited.is_none());
+        assert_eq!(over.report.skip, Some(SkipReason::UnwritableBytes));
+    } else {
+        panic!("no form point at the cap");
+    }
+}
+
+/// bn-26rd (reviews th-cvsov5, th-3hxv48, round 12): a comma, two fields,
+/// and the exact caps through the writer's point list.
+#[test]
+fn comma_two_fields_and_exact_caps_list_no_point_over_the_boundary() {
+    let mp = "--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nSECRET\r\n--B--\r\n";
+    for ct in [
+        "multipart/form-data; boundary=B; x=y, application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=B; note=\"a,b\"",
+    ] {
+        assert_eq!(
+            body_points(&post(ct.as_bytes(), mp.as_bytes())).len(),
+            0,
+            "{ct}"
+        );
+    }
+    // Two fields.
+    let raw = format!(
+        "POST /u HTTP/1.1\r\nHost: t.example\r\nContent-Length: {}\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n{mp}",
+        mp.len()
+    );
+    assert_eq!(body_points(raw.as_bytes()).len(), 0);
+    // 32 parameters are read, 33 are not (a form type: a multipart type may
+    // carry only a boundary and a charset).
+    let ct = |n: usize| format!("application/x-www-form-urlencoded{}", "; p=1".repeat(n));
+    let form_ids = |n: usize| {
+        let raw = post(ct(n).as_bytes(), b"c=3");
+        query_form_points(&raw).len()
+    };
+    assert_eq!(form_ids(32), 1);
+    assert_eq!(form_ids(33), 0);
+    let head = |len: usize| {
+        let base = "Content-Disposition: form-data; name=\"password\"\r\nContent-Type: text/plain";
+        format!(
+            "--B\r\n{base}{}\r\n\r\nSECRET\r\n--B--\r\n",
+            " ".repeat(len - base.len())
+        )
+    };
+    let b = b"multipart/form-data; boundary=B";
+    let max = crate::multipart::MAX_PART_HEAD;
+    assert_eq!(body_points(&post(b, head(max).as_bytes())).len(), 1);
+    assert_eq!(body_points(&post(b, head(max + 1).as_bytes())).len(), 0);
+}
+
+/// bn-26rd (review th-3mg7nc, round 12): the edited query is read alone
+/// under a short path, so a long path neither hides nor causes a cut.
+#[test]
+fn the_edited_query_is_checked_under_a_short_path() {
+    use crate::shape::MAX_VALUE;
+    // One segment past the 32 the shape reads, and a path one byte past its
+    // 8 KiB cap.
+    let many = format!("/{}", vec!["s"; 33].join("/"));
+    let long = format!("/{}", "p".repeat(8 * 1024));
+    for path in ["/f".to_owned(), many, long] {
+        let raw = form_post(&format!("{path}?a=1"), "c=3");
+        let ids = query_form_points(&raw);
+        let q = ids
+            .iter()
+            .find(|i| i.starts_with("p1:query:"))
+            .unwrap_or_else(|| panic!("no query point on {}", path.len()));
+        let (at, _) = put(&raw, q, &vec![b'v'; MAX_VALUE]);
+        assert!(at.edited.is_some(), "{}", path.len());
+        let (over, _) = put(&raw, q, &vec![b'v'; MAX_VALUE + 1]);
+        assert!(over.edited.is_none(), "{}", path.len());
+        assert_eq!(over.report.skip, Some(SkipReason::UnwritableBytes));
+    }
+}
+
+// ---- round 13: one gate, one table (th-cvsov5) -------------------------------
+
+mod gate_table {
+    use super::*;
+    include!("../../sniff/hostile_bodies.in");
+
+    fn raw(types: &[Vec<u8>], body: &[u8]) -> Vec<u8> {
+        let mut raw = format!(
+            "POST /u HTTP/1.1\r\nHost: t.example\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+        .into_bytes();
+        for t in types {
+            raw.extend_from_slice(b"Content-Type: ");
+            raw.extend_from_slice(t);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(body);
+        raw
+    }
+
+    fn body_ids(raw: &[u8]) -> Vec<String> {
+        let (request, body) = captured(raw);
+        extraction(&request, &body)
+            .points
+            .iter()
+            .map(|p| p.id.as_str().to_owned())
+            .filter(|id| {
+                ["p1:form:", "p1:json:", "p1:multipart:", "p1:xml:"]
+                    .iter()
+                    .any(|p| id.starts_with(p))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_hostile_type_and_body_lists_no_point_and_every_clean_one_does() {
+        for (what, types, body) in hostile_bodies() {
+            assert_eq!(
+                body_ids(&raw(&types, &body)),
+                Vec::<String>::new(),
+                "{what}"
+            );
+        }
+        for (_, (what, types, body)) in clean_bodies() {
+            assert!(!body_ids(&raw(&types, &body)).is_empty(), "{what}");
+        }
+    }
+}
+
+// ---- round 14: PHP rfc1867 differentials (th-1g2rmg, th-s9c2x4) -------------
+
+mod php_cases {
+    use super::*;
+    include!("../../sniff/php_cases.in");
+
+    fn ids(ct: &str, body: &str) -> usize {
+        body_points(&post(ct.as_bytes(), body.as_bytes())).len()
+    }
+
+    #[test]
+    fn only_the_canonical_multipart_shape_lists_points() {
+        for (what, ct, body) in hostile_raw() {
+            // A request line parse strips white space at either end of a
+            // field value, so those cases never reach the writer.
+            if ct.starts_with(' ') || ct.ends_with(' ') {
+                continue;
+            }
+            assert_eq!(ids(&ct, &body), 0, "{what}");
+        }
+        for (what, ct, body, _) in real_clients() {
+            assert_eq!(ids(&ct, &body), 1, "{what}");
+        }
+    }
+
+    #[test]
+    fn no_point_is_listed_from_an_ambiguous_boundary_or_disposition() {
+        for (what, ct) in boundary_cases() {
+            assert_eq!(ids(ct, NESTED_BODY), 0, "{what}");
+        }
+        assert_eq!(ids(PLAIN_TYPE, PLAIN_BODY), 1);
+        for (what, spec) in disposition_cases() {
+            assert_eq!(
+                ids("multipart/form-data; boundary=B", &disposition_body(&spec)),
+                0,
+                "{what}"
+            );
+        }
+        for spec in GOOD_DISPOSITIONS {
+            assert!(
+                ids("multipart/form-data; boundary=B", &disposition_body(spec)) > 0,
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_name_payload_the_reader_would_doubt_is_refused() {
+        let body = "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nx\r\n--B--\r\n";
+        let raw = post(b"multipart/form-data; boundary=B", body.as_bytes());
+        let (request, parsed) = captured(&raw);
+        let found = extraction(&request, &parsed);
+        let id = found
+            .points
+            .iter()
+            .find(|p| p.file)
+            .map_or_else(|| panic!("no file point"), |p| p.id.as_str().to_owned());
+        for bad in [&b"o'tp"[..], b"a;b", b"a\tb", b"caf\xc3\xa9", b"a\x01"] {
+            let (outcome, _) = put(&raw, &id, bad);
+            assert!(outcome.edited.is_none(), "{bad:?}");
+            assert_eq!(outcome.report.skip, Some(SkipReason::UnwritableBytes));
+        }
+        let (ok, _) = put(&raw, &id, b"fine-name.txt");
+        assert!(ok.edited.is_some());
     }
 }

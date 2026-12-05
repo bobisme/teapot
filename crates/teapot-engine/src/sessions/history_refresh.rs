@@ -40,7 +40,7 @@ use teapot_core::filter::Filter;
 use teapot_core::flow::{Destination, FlowId, Origin, Request};
 use teapot_core::html::Url;
 use teapot_core::session::csrf::history::{self, PageField, RequestField};
-use teapot_core::session::csrf::{MAX_SCAN_BYTES, Replaced};
+use teapot_core::session::csrf::{BodyMedia, MAX_SCAN_BYTES, Replaced, body_media};
 use teapot_store::query::{BodyRead, FlowReader, ListOptions, Order, SortKey};
 use teapot_store::record::MessageKind;
 
@@ -295,6 +295,14 @@ pub fn find(
         let Some(response) = &flow.response else {
             continue;
         };
+        // bn-26rd (review th-1m2n94): the exact type of the one field
+        // decides; the summary's text above only narrows the list.
+        if !matches!(
+            body_media(&response.headers, &[]),
+            BodyMedia::Html | BodyMedia::Json
+        ) {
+            continue;
+        }
         let Ok(Some(bytes)) = reader.read_body(
             summary.id,
             MessageKind::Response,

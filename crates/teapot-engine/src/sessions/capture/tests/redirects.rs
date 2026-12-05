@@ -472,17 +472,18 @@ fn class_3_a_value_not_read_exactly_refuses_the_capture() {
             ),
             "UTF-8",
         ),
-        (
-            "cut",
-            lone_login("", &[], FORM, format!("{CREDS}&next={long}").as_bytes()),
-            "whole",
-        ),
     ];
     for (case, login, want) in cases {
         let (part, why) = refusal(case, &[], &login, &["%FF", "\u{FFFD}", "aaaa"]);
         assert_eq!(part, "redirect field `next`", "{case}");
         assert!(why.contains(want), "{case}: {why}");
     }
+    // A value past `MAX_VALUE` cuts the analysis (bn-24zw), so the step is
+    // refused as one a limit cuts, before its value is judged.
+    let cut = lone_login("", &[], FORM, format!("{CREDS}&next={long}").as_bytes());
+    let (part, why) = refusal("cut", &[], &cut, &["aaaa"]);
+    assert_eq!(part, "request");
+    assert!(why.contains("every value"), "{why}");
     for (case, login) in [
         (
             "body",
@@ -720,7 +721,9 @@ fn class_6_a_multipart_redirect_field_or_an_unreadable_body_refuses_the_capture(
             "backslash",
             kind,
             head("Content-Disposition: form-data; name=\"ne\\xt\""),
-            "redirect field `next`",
+            // The one reader does not read a backslash in a quoted value
+            // (bn-26rd, th-s9c2x4), so the part is no field it can name.
+            "multipart body",
         ),
         (
             "backslash, another name",
@@ -750,13 +753,15 @@ fn class_6_a_multipart_redirect_field_or_an_unreadable_body_refuses_the_capture(
             "disposition read in part",
             kind,
             head(&format!("Content-Disposition: form-data; {extensions}name=\"next\"")),
-            "request",
+            "multipart body",
         ),
         (
             "boundary named twice",
             "multipart/form-data; boundary=XyZ; boundary=Other",
             multipart_body(&[user, pass, ("note", "/redeem/abc123x")]),
-            "multipart body",
+            // The gate doubts a type that names `boundary` twice, so the
+            // body is one teapot cannot read.
+            "body",
         ),
     ];
     for (case, content_type, body, want) in cases {
@@ -772,7 +777,8 @@ fn class_6_a_multipart_redirect_field_or_an_unreadable_body_refuses_the_capture(
     );
     let login = lone_login("", &[], FORM, FORM_BODY.as_bytes());
     let (part, _) = refusal("declared, no boundary", &[page], &login, &[]);
-    assert_eq!(part, "multipart body");
+    // The gate reads no body for a multipart type without a boundary.
+    assert_eq!(part, "body");
     let plain = lone_login(
         "",
         &[],
@@ -2180,8 +2186,8 @@ fn th_361s7r_only_allow_listed_bodies_are_captured() {
 
 /// Review th-3p9mvf (one budget): every check of a capture is charged to one
 /// work budget before it runs, and a capture past it is refused (`work
-/// budget`) before the work is done. With a 4 MiB budget, a kept page of
-/// 480 KB and 64 absent removed values is refused, and the redirect checks
+/// budget`) before the work is done. With a 512 KiB budget, a kept page of
+/// 100 KB and 64 absent removed values is refused, and the redirect checks
 /// scanned no more than the budget (nothing of the page); with the
 /// command's budget the same capture is made, every value searched in one
 /// pass of each text.
@@ -2196,11 +2202,14 @@ fn th_3p9mvf_one_work_budget_refuses_before_the_work() {
         FORM,
         format!("{FORM_BODY}&{}", nexts.join("&")).as_bytes(),
     );
-    let page = kept_page(
-        "application/json",
-        format!(r#"{{"text":"{}"}}"#, "lorem ipsum ".repeat(40_000)).as_bytes(),
-    );
-    let budget = 4 * 1024 * 1024;
+    // A body no limit cuts (a cut analysis stops the capture before the
+    // budget does): 100 pairs of 1,000 bytes, 100 KB, each at most
+    // `MAX_VALUE`.
+    let big: Vec<String> = (0..100)
+        .map(|j| format!("k{j:03}={}", "x".repeat(1000)))
+        .collect();
+    let page = kept_page(FORM, big.join("&").as_bytes());
+    let budget = 512 * 1024;
     let small = Options {
         work_budget: budget,
         ..options(&[])
@@ -2531,4 +2540,33 @@ fn th_2qegkn_a_name_that_is_not_ascii_or_utf_8_refuses_the_capture() {
             &multipart(b"name=\"upload\"; filename=\"a.png\""),
         ),
     );
+}
+
+/// Round 15 (th-1g2rmg): only the canonical multipart shape is read, the
+/// capture included. Every hostile type or frame refuses a login that
+/// carries it; what browsers and clients send is captured.
+mod canonical_multipart {
+    use super::*;
+    include!("../../../../../teapot-core/src/sniff/php_cases.in");
+
+    #[test]
+    fn a_hostile_multipart_type_or_frame_refuses_the_capture() {
+        for (what, ct, body) in hostile_raw() {
+            let login = lone_login("", &[], &ct, body.as_bytes());
+            let err = build(&login, &[], options(&[]));
+            assert!(
+                matches!(err, Err(CaptureError::Unwritable { .. })),
+                "{what}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_browsers_and_clients_send_is_captured() {
+        for (what, ct, body, _) in real_clients() {
+            let login = lone_login("", &[], &ct, body.as_bytes());
+            let built = build(&login, &[], options(&[]));
+            assert!(built.is_ok(), "{what}: {:?}", built.err());
+        }
+    }
 }

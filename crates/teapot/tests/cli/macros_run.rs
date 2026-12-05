@@ -1115,7 +1115,7 @@ state_changing = true
 [steps.request]
 method = "POST"
 url = "http://ORIGIN_A/buy"
-headers = [["X-Token", "{{secret:alice.token}}"]]
+headers = [["X-Token", "{{secret:alice.token}}"], ["Content-Type", "application/x-www-form-urlencoded"]]
 body = { text = "csrf={{csrf}}" }
 
 [[steps]]
@@ -1308,6 +1308,7 @@ state_changing = true
 [steps.request]
 method = "POST"
 url = "http://ORIGIN_A/login"
+headers = [["Content-Type", "application/x-www-form-urlencoded"]]
 body = { text = "password={{secret:bob.password}}" }
 "#,
     );
@@ -1400,7 +1401,7 @@ state_changing = true
 [steps.request]
 method = "POST"
 url = "http://ORIGIN_A/start"
-headers = [["X-Token", "{{secret:alice.token}}"], ["Content-Type", "text/plain"]]
+headers = [["X-Token", "{{secret:alice.token}}"], ["Content-Type", "application/x-www-form-urlencoded"]]
 body = { text = "t={{secret:alice.token}}" }
 
 [[steps.extract]]

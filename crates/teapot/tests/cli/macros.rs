@@ -45,6 +45,7 @@ url = "https://shop.test/cart"
 headers = [
     ["Cookie", "sid={{session.cookie.sid}}"],
     ["X-Pass", "{{secret:alice.password}}"],
+    ["Content-Type", "application/x-www-form-urlencoded"],
 ]
 body = { text = "item=7&qty=1&csrf={{csrf}}" }
 

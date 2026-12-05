@@ -1,0 +1,208 @@
+// Cases for the PHP rfc1867 differentials (bn-26rd round 14, reviews
+// th-1g2rmg and th-s9c2x4), `include!`d by the tests of every consumer.
+
+/// Content-Types that name no single boundary, with the body the nested
+/// boundary hides a field in.
+#[allow(dead_code)]
+pub fn boundary_cases() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("xboundary", "multipart/form-data; xboundary=Wrong; boundary=Real"),
+        ("notboundary", "multipart/form-data; notboundary=Wrong; boundary=Real"),
+        ("a quoted note", "multipart/form-data; note=\"boundary=Wrong\"; boundary=Real"),
+        ("BOUNDARY in a charset", "multipart/form-data; boundary=Real; charset=\"BOUNDARY\""),
+        ("an other charset", "multipart/form-data; boundary=Real; charset=utf-16"),
+        ("an other parameter", "multipart/form-data; boundary=Real; format=x"),
+    ]
+}
+
+/// The reviewer's nested body: read with `Wrong` it holds a `password` field.
+#[allow(dead_code)]
+pub const NESTED_BODY: &str = "--Real\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\n--Wrong\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nSECRET\r\n--Wrong--\r\n\r\n--Real--\r\n";
+
+/// A boundary that is read.
+#[allow(dead_code)]
+pub const PLAIN_TYPE: &str = "multipart/form-data; boundary=X";
+#[allow(dead_code)]
+pub const PLAIN_BODY: &str =
+    "--X\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nSECRET\r\n--X--\r\n";
+
+/// Disposition parameters that are ambiguous: the part header after
+/// `Content-Disposition: form-data; `.
+#[allow(dead_code)]
+pub fn disposition_cases() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = [
+        ("single quotes", "name='otp'"),
+        ("a trailing word", "name=otp extra"),
+        ("a tab", "name=otp\tx"),
+        ("a quoted semicolon", "name=\"o;tp\""),
+        ("a quoted apostrophe", "name=\"o'tp\""),
+        ("a NUL suffix", "name=\"otp\"\0"),
+        ("a non-ASCII byte", "name=\"otp\u{e9}\""),
+    ]
+    .iter()
+    .map(|(w, s)| ((*w).to_owned(), (*s).to_owned()))
+    .collect();
+    for sensitive in ["pin", "cvv", "cvc", "ssn", "sig", "sid"] {
+        out.push((format!("single-quoted {sensitive}"), format!("name='{sensitive}'")));
+        out.push((
+            format!("apostrophe-led {sensitive}"),
+            format!("name='{sensitive}"),
+        ));
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub fn disposition_body(spec: &str) -> String {
+    format!(
+        "--B\r\nContent-Disposition: form-data; {spec}\r\n\r\nSECRET\r\n--B--\r\n"
+    )
+}
+
+/// Names that are read: a quoted name and a token.
+#[allow(dead_code)]
+pub const GOOD_DISPOSITIONS: [&str; 3] = ["name=\"otp\"", "name=otp", "name=\"pin\"; filename=\"a.txt\""];
+
+// ---- round 15 (th-1g2rmg): only the canonical shape is read -----------------
+
+/// A well-formed body for `boundary`: one `password` part.
+#[allow(dead_code)]
+pub fn canon_body(boundary: &str) -> String {
+    format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nSECRET\r\n--{boundary}--\r\n"
+    )
+}
+
+/// `Content-Type` values the strict reader refuses (each is paired with
+/// [`canon_body`] of `B`).
+#[allow(dead_code)]
+pub fn hostile_types() -> Vec<(String, String)> {
+    let long = "a".repeat(71);
+    [
+        ("OWS before =", "multipart/form-data; boundary =B".to_owned()),
+        ("OWS after =", "multipart/form-data; boundary= B".to_owned()),
+        ("OWS both sides of =", "multipart/form-data; boundary = B".to_owned()),
+        ("OWS before a quoted value", "multipart/form-data; boundary= \"B\"".to_owned()),
+        ("trailing SP", "multipart/form-data; boundary=B ".to_owned()),
+        ("trailing SP before ;", "multipart/form-data; boundary=B ; charset=utf-8".to_owned()),
+        ("SP before the first ;", "multipart/form-data ; boundary=B".to_owned()),
+        ("two SP after ;", "multipart/form-data;  boundary=B".to_owned()),
+        ("a tab after ;", "multipart/form-data;\tboundary=B".to_owned()),
+        ("a leading SP", " multipart/form-data; boundary=B".to_owned()),
+        ("U+00A0 around the value", "multipart/form-data; boundary=\u{a0}B\u{a0}".to_owned()),
+        ("U+3000 around the value", "multipart/form-data; boundary=\u{3000}B\u{3000}".to_owned()),
+        ("U+00A0 inside quotes", "multipart/form-data; boundary=\"\u{a0}B\"".to_owned()),
+        ("71 bytes", format!("multipart/form-data; boundary={long}")),
+        ("empty", "multipart/form-data; boundary=".to_owned()),
+        ("a quoted SP", "multipart/form-data; boundary=\"B B\"".to_owned()),
+        ("a trailing ;", "multipart/form-data; boundary=B;".to_owned()),
+        ("charset first", "multipart/form-data; charset=utf-8; boundary=B".to_owned()),
+        ("a quoted charset", "multipart/form-data; boundary=B; charset=\"utf-8\"".to_owned()),
+        ("a punctuation boundary", "multipart/form-data; boundary=B+C".to_owned()),
+    ]
+    .into_iter()
+    .map(|(w, t)| (w.to_owned(), t))
+    .collect()
+}
+
+/// Bodies the strict reader refuses (each is paired with
+/// `multipart/form-data; boundary=B`): padded delimiters, a preamble, an
+/// epilogue, and the frame-order polyglots.
+#[allow(dead_code)]
+pub fn hostile_frames() -> Vec<(String, String)> {
+    let part = |name: &str, value: &str| {
+        format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+    };
+    let safe = part("safe", "x");
+    let secret = part("password", "SECRET");
+    [
+        ("padded open", format!("--B \r\n{secret}--B--\r\n")),
+        ("padded open, a tab", format!("--B\t\r\n{secret}--B--\r\n")),
+        ("padded close", format!("--B\r\n{secret}--B-- \r\n")),
+        ("padded close at the end", format!("--B\r\n{secret}--B-- ")),
+        ("padded both", format!("--B \r\n{secret}--B-- \r\n")),
+        ("a preamble", format!("junk\r\n--B\r\n{secret}--B--\r\n")),
+        ("a blank preamble line", format!("\r\n--B\r\n{secret}--B--\r\n")),
+        ("an epilogue", format!("--B\r\n{secret}--B--\r\njunk")),
+        ("two CRLF after the close", format!("--B\r\n{secret}--B--\r\n\r\n")),
+        ("an LF after the close", format!("--B\r\n{secret}--B--\n")),
+        // A padded delimiter another reader takes as a delimiter hides the
+        // field from this one, in both orders.
+        (
+            "a padded delimiter before the field",
+            format!("--B\r\n{safe}--B \r\n{secret}--B--\r\n"),
+        ),
+        (
+            "a padded delimiter after the close",
+            format!("--B\r\n{safe}--B--\r\n--B \r\n{secret}--B--\r\n"),
+        ),
+        // A preamble that holds a whole body, then a body that hides it.
+        (
+            "a body inside the preamble",
+            format!("--B\r\n{secret}--B--\r\n--B\r\n{safe}--B--\r\n"),
+        ),
+        (
+            "a body in the epilogue",
+            format!("--B\r\n{safe}--B--\r\n--B\r\n{secret}--B--\r\n"),
+        ),
+    ]
+    .into_iter()
+    .map(|(w, b)| (w.to_owned(), b))
+    .collect()
+}
+
+/// Every hostile case: what it is, the `Content-Type` and the body.
+#[allow(dead_code)]
+pub fn hostile_raw() -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = hostile_types()
+        .into_iter()
+        .map(|(w, t)| (w, t, canon_body("B")))
+        .collect();
+    out.extend(
+        hostile_frames()
+            .into_iter()
+            .map(|(w, b)| (w, "multipart/form-data; boundary=B".to_owned(), b)),
+    );
+    out
+}
+
+/// What browsers and clients send: still read, with the boundary written
+/// exactly.
+#[allow(dead_code)]
+pub fn real_clients() -> Vec<(String, String, String, String)> {
+    let case = |what: &str, ct: &str, boundary: &str| {
+        (
+            what.to_owned(),
+            ct.to_owned(),
+            canon_body(boundary),
+            boundary.to_owned(),
+        )
+    };
+    vec![
+        case(
+            "WebKit",
+            "multipart/form-data; boundary=----WebKitFormBoundaryAbC123",
+            "----WebKitFormBoundaryAbC123",
+        ),
+        case(
+            "Firefox",
+            "multipart/form-data; boundary=---------------------------123456",
+            "---------------------------123456",
+        ),
+        case(
+            "curl",
+            "multipart/form-data; boundary=------------------------abc123",
+            "------------------------abc123",
+        ),
+        case("quoted", "multipart/form-data; boundary=\"X.y_z-1\"", "X.y_z-1"),
+        case("no space after ;", "multipart/form-data;boundary=B", "B"),
+        case("any case", "Multipart/Form-Data; Boundary=B", "B"),
+        case("charset", "multipart/form-data; boundary=B; charset=UTF-8", "B"),
+        case("charset, no space", "multipart/form-data; boundary=B;charset=us-ascii", "B"),
+        case(
+            "70 bytes",
+            &format!("multipart/form-data; boundary={}", "a".repeat(70)),
+            &"a".repeat(70),
+        ),
+    ]
+}

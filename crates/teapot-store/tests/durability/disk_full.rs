@@ -285,7 +285,7 @@ fn populated(root: &Path) -> ProjectDir {
     dir
 }
 
-/// The HAR of every flow, rendered with the defaults.
+/// The HAR of every flow, rendered complete.
 fn har(dir: &ProjectDir) -> Vec<u8> {
     let reader = FlowReader::open(dir).expect("reader");
     let mut flows = Vec::new();
@@ -304,7 +304,11 @@ fn har(dir: &ProjectDir) -> Vec<u8> {
         .zip(&bodies)
         .map(|(flow, bodies)| ExportItem { flow, bodies })
         .collect();
-    export::render(Format::Har, &items, &ExportOptions::for_format(Format::Har))
+    // Complete, not redacted: a redacted HAR masks the binary bodies whole
+    // (bn-26rd, th-3jn7y9) and would not be larger than the space.
+    let mut options = ExportOptions::for_format(Format::Har);
+    options.redactor = None;
+    export::render(Format::Har, &items, &options)
         .expect("render")
         .bytes
 }

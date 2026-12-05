@@ -276,13 +276,15 @@ fn xml_leaves_attributes_and_positions() {
 }
 
 #[test]
-fn xml_malformed_and_too_deep_keep_what_came_before() {
+fn xml_malformed_and_too_deep_list_no_point() {
     let out = run(
         "/x",
         &[("Content-Type", "application/xml")],
         b"<a><b>1</b><c>2</d></a>",
     );
-    assert_eq!(ids(&out)[1..], ["p1:xml:/a/b"]);
+    // bn-26rd (review th-2mfpw1): a document not proven whole lists no
+    // point, only the note.
+    assert_eq!(ids(&out)[1..], [] as [&str; 0]);
     assert_eq!(out.notes, [Note::XmlMalformed]);
 
     let deep = format!("<r>{}x{}</r>", "<a>".repeat(40), "</a>".repeat(40));
@@ -294,7 +296,7 @@ fn xml_malformed_and_too_deep_keep_what_came_before() {
     assert_eq!(out.notes, [Note::XmlLimit]);
 
     let unclosed = run("/x", &[("Content-Type", "application/xml")], b"<a><b>1</b>");
-    assert_eq!(ids(&unclosed)[1..], ["p1:xml:/a/b"]);
+    assert_eq!(ids(&unclosed)[1..], [] as [&str; 0]);
     assert_eq!(unclosed.notes, [Note::XmlMalformed]);
 }
 
@@ -856,7 +858,9 @@ fn the_point_cap_holds() {
         s
     }) + "</r>";
     let out = run("/", &[("Content-Type", "application/xml")], xml.as_bytes());
-    assert_eq!(out.points.len(), MAX_POINTS);
+    // More leaves than the cap: the document is not proven whole, so no XML
+    // point is listed (th-2mfpw1).
+    assert_eq!(out.points.len(), 0);
     assert!(out.notes.contains(&Note::Cap));
 
     let exact: String = (0..(MAX_POINTS - 1)).fold(String::from("<r>"), |mut s, _| {
@@ -1225,8 +1229,12 @@ proptest! {
         // With no leaves the body is `<r></r>`: an empty element is itself a
         // point, so the root counts once (bn-2n7z).
         let from_xml = if leaves == 0 { 1 } else { leaves * (1 + attributes) };
-        let wanted = 3 + cookies + Options::default().headers.len() + from_xml;
-        prop_assert_eq!(out.points.len(), wanted.min(MAX_POINTS));
+        let others = 3 + cookies + Options::default().headers.len();
+        let wanted = others + from_xml;
+        // A document that does not fit lists no XML point (th-2mfpw1).
+        let expected = if wanted > MAX_POINTS { others.min(MAX_POINTS) } else { wanted };
+        prop_assert_eq!(out.points.len(), expected);
+        prop_assert!(out.points.len() <= MAX_POINTS);
         prop_assert_eq!(out.notes.contains(&Note::Cap), wanted > MAX_POINTS);
     }
 }

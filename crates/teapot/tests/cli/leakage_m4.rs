@@ -36,9 +36,10 @@
 //! directory 0700 (the CA's public certificate is 0644 by design).
 //!
 //! Two boundaries are written down here, not hidden:
-//! - the default HAR keeps arbitrary text in a response body (plan 6.6), so
-//!   the CSRF token the login page prints is searched for in the HAR with
-//!   response bodies taken out, and shown present with them;
+//! - an HTML body is masked whole in the default HAR (bn-26rd, review
+//!   th-19tiyf; structure-aware HTML redaction is bn-2k90), so the CSRF
+//!   token the login page prints is searched for in the default HAR with
+//!   its bodies as they are, and shown present in the `--no-redact` HAR;
 //! - a trusted Lua script that asked for values holds them as plain strings
 //!   (`a_script_that_asked_for_values_holds_them_and_the_engine_does_not_mask_them`).
 
@@ -908,10 +909,11 @@ impl Lab {
         let entries = har_json["log"]["entries"].as_array().map_or(0, Vec::len);
         assert!(entries > 0, "the HAR has no entries");
         let with_bodies = har_json.to_string();
-        // By design (plan 6.6) a body is kept: the login page's token.
+        // Before bn-26rd round 7 the default HAR kept the login page body, so
+        // the token was shown present here. An HTML body is masked whole now.
         assert!(
-            self.app.count("GET /app/login") == 0 || with_bodies.contains(CSRF),
-            "the HAR no longer keeps response bodies: the boundary in this file's header changed"
+            !with_bodies.contains(CSRF),
+            "the default HAR carries the login page's CSRF token: an HTML body is masked whole"
         );
         if let Some(entries) = har_json["log"]["entries"].as_array_mut() {
             for entry in entries {
@@ -932,6 +934,12 @@ impl Lab {
         assert!(
             raw.contains(COOKIE) || raw.contains(BEARER),
             "the unredacted HAR does not carry the credentials, so the redacted one proves nothing"
+        );
+        // The usefulness the old check showed: a complete export keeps the
+        // login page, token included.
+        assert!(
+            self.app.count("GET /app/login") == 0 || raw.contains(CSRF),
+            "the unredacted HAR does not keep response bodies"
         );
         // Everything printed, again, whole (a late edit of `record` cannot
         // loosen the check), and enough of it to mean something.

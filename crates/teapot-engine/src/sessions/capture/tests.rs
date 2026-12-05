@@ -697,7 +697,7 @@ fn a_multipart_disposition_read_only_in_part_refuses_the_capture() {
     let CaptureError::Unwritable { part, .. } = &err else {
         panic!("{err:?}");
     };
-    assert_eq!(part, "request");
+    assert_eq!(part, "multipart body");
     assert!(!format!("{err}\n{err:?}").contains("alice-pass-1"));
     let two = build(
         &lone_login("", &[], kind, &body(&"x=a; ".repeat(2))),
@@ -832,3 +832,154 @@ fn a_login_with_only_short_plain_cookies_proposes_no_probe_from_them() {
 }
 
 mod redirects;
+
+/// Each case is refused when `over` (a value past the limit) and captured
+/// when `under` (at it); no error or output names the canary or password.
+fn assert_limit_cases(cases: Vec<(&str, Loaded, Loaded)>, canary: &str) {
+    for (case, over, under) in cases {
+        let err = build(&over, &[], options(&[])).expect_err(case);
+        let CaptureError::Unwritable { part, .. } = &err else {
+            panic!("{case}: {err:?}");
+        };
+        assert_eq!(part, "request", "{case}");
+        let shown = format!("{err}\n{err:?}");
+        assert!(
+            !shown.contains(canary) && !shown.contains("alice-pass-1"),
+            "{case}"
+        );
+        let c = build(&under, &[], options(&[])).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let text = canonical_toml(&c.mac).expect("toml");
+        assert!(!text.contains("alice-pass-1"), "{case}");
+    }
+}
+
+/// bn-24zw (review th-3azy80): a name or value past the read limits (1024
+/// bytes of value, 256 of name) holds bytes the secret lists never saw, so
+/// a kept step with one is refused; at the limit it is captured. No error
+/// or output names the canary.
+#[test]
+fn a_kept_step_with_a_value_or_name_past_the_limit_refuses_the_capture() {
+    let credentials = "username=alice&password=alice-pass-1";
+    let canary = "CANARY-24zw-tail";
+    let long = |n: usize| format!("{}{canary}", "a".repeat(n - canary.len()));
+    let exact = |n: usize| "a".repeat(n);
+    let cases: Vec<(&str, Loaded, Loaded)> = vec![
+        (
+            "form value",
+            lone_login(
+                "",
+                &[],
+                FORM,
+                format!("{credentials}&note={}", long(1025)).as_bytes(),
+            ),
+            lone_login(
+                "",
+                &[],
+                FORM,
+                format!("{credentials}&note={}", exact(1024)).as_bytes(),
+            ),
+        ),
+        (
+            "form name",
+            lone_login(
+                "",
+                &[],
+                FORM,
+                format!("{credentials}&{}=1", long(257)).as_bytes(),
+            ),
+            lone_login(
+                "",
+                &[],
+                FORM,
+                format!("{credentials}&{}=1", exact(255)).as_bytes(),
+            ),
+        ),
+        (
+            "percent-encoded form value",
+            lone_login(
+                "",
+                &[],
+                FORM,
+                format!("{credentials}&note={}", "%41".repeat(1025)).as_bytes(),
+            ),
+            lone_login(
+                "",
+                &[],
+                FORM,
+                format!("{credentials}&note={}", "%41".repeat(1024)).as_bytes(),
+            ),
+        ),
+        (
+            "query value",
+            lone_login(
+                &format!("n={}", long(1025)),
+                &[],
+                FORM,
+                credentials.as_bytes(),
+            ),
+            lone_login(
+                &format!("n={}", exact(1024)),
+                &[],
+                FORM,
+                credentials.as_bytes(),
+            ),
+        ),
+        (
+            "cookie value",
+            lone_login(
+                "",
+                &[("Cookie", &format!("c={}", long(1025)))],
+                FORM,
+                credentials.as_bytes(),
+            ),
+            lone_login(
+                "",
+                &[("Cookie", &format!("c={}", exact(1024)))],
+                FORM,
+                credentials.as_bytes(),
+            ),
+        ),
+        (
+            "header value",
+            lone_login(
+                "",
+                &[("X-Api-Key", &long(1025))],
+                FORM,
+                credentials.as_bytes(),
+            ),
+            lone_login(
+                "",
+                &[("X-Api-Key", &exact(1024))],
+                FORM,
+                credentials.as_bytes(),
+            ),
+        ),
+    ];
+    assert_limit_cases(cases, canary);
+}
+
+/// bn-26rd (review th-370rrl): two `Content-Type` fields on a kept step are
+/// ambiguous (a recipient may route the body by either), so the analysis is
+/// cut and the capture refused (or the login not read at all); the error
+/// names no value.
+#[test]
+fn a_kept_step_with_two_content_types_refuses_the_capture() {
+    let body = "--XyZ\r\nContent-Disposition: form-data; name=\"username\"\r\n\r\nalice\r\n--XyZ\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nalice-pass-1\r\n--XyZ--\r\n";
+    let multi = "multipart/form-data; boundary=XyZ";
+    for (first, second) in [(FORM, multi), (multi, FORM), ("text/plain", multi)] {
+        let login = lone_login("", &[("Content-Type", second)], first, body.as_bytes());
+        // The body is not read at all, so the login is not recognised, or
+        // (as a kept step) the capture is refused as cut: never captured.
+        let err = build(&login, &[], options(&[])).expect_err("ambiguous");
+        assert!(
+            matches!(
+                err,
+                CaptureError::NotALogin(_) | CaptureError::Unwritable { .. }
+            ),
+            "{err:?}"
+        );
+        assert!(!format!("{err}\n{err:?}").contains("alice-pass-1"));
+    }
+    // One field: captured.
+    captures(&[], &lone_login("", &[], multi, body.as_bytes()));
+}

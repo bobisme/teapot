@@ -22,7 +22,7 @@
 //!   a URL keeps the free-text rules.
 //! - **Bodies.** Form bodies and the fields of `multipart/form-data` by field
 //!   name; JSON by key, at any depth (a sensitive key's whole value is
-//!   masked); XML by element name. A body that is a JSON document is read
+//!   masked); an XML body is masked whole (no element-aware redactor yet). A body that is a JSON document is read
 //!   as one: the secret formats and `password=...` pairs below are looked
 //!   for in each of its strings, decoded (and a string that is itself a JSON
 //!   document is redacted as one), never across its quotes. A coded body (gzip and the like) is
@@ -497,8 +497,6 @@ struct Patterns {
     pem: Regex,
     scheme_credential: Regex,
     path_param: Regex,
-    xml: Regex,
-    disposition_name: Regex,
 }
 
 static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
@@ -519,8 +517,6 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
         // bn-13yf round 12: any `;name=value` path parameter; the name is
         // judged by `is_sensitive_name`, the one list.
         path_param: re(r";([A-Za-z0-9_.-]+)=([^;/?#\s]*)"),
-        xml: re(r"(?s)(<([A-Za-z_][A-Za-z0-9_.:-]*)(?:\s[^>]*)?>)([^<]*)(</)"),
-        disposition_name: re(r#"(?i)content-disposition:[^\r\n]*?[; ]name="([^"]*)""#),
     }
 });
 
@@ -877,7 +873,13 @@ impl Redactor {
         if tail.first() == Some(&b'?') {
             let end = tail.iter().position(|&b| b == b'#').unwrap_or(tail.len());
             out.push(b'?');
-            out.extend_from_slice(&self.pairs_at(&tail[1..end], false, depth));
+            // A raw `;` may split pairs on some servers (th-34bbbf): the
+            // whole query is masked.
+            if tail[1..end].contains(&b';') {
+                out.extend_from_slice(MASK);
+            } else {
+                out.extend_from_slice(&self.pairs_at(&tail[1..end], false, depth));
+            }
             tail = &tail[end..];
         }
         if tail.first() == Some(&b'#') {
@@ -1034,25 +1036,28 @@ impl Redactor {
     /// Redacts body bytes by their content type, then by secret format.
     #[must_use]
     pub fn body_bytes(&self, headers: &Headers, bytes: &[u8]) -> Vec<u8> {
-        let content_type = headers.get(b"content-type").map_or_else(String::new, |v| {
-            String::from_utf8_lossy(v).to_ascii_lowercase()
-        });
-        let first = bytes.iter().find(|b| !b.is_ascii_whitespace());
-        let shaped = if content_type.contains("x-www-form-urlencoded") {
-            self.pairs_at(bytes, true, 0)
-        } else if content_type.contains("multipart/form-data") {
-            multipart_boundary(&content_type, headers)
-                .map_or_else(|| bytes.to_vec(), |b| self.multipart(bytes, &b))
-        } else if content_type.contains("xml") {
-            self.xml(bytes)
-        } else if content_type.contains("json") || matches!(first, Some(b'{' | b'[')) {
+        // bn-26rd (review th-370rrl): the body is routed by the parsed
+        // media type alone (`type/subtype`), never by text in a parameter.
+        let shaped = match route_body(headers, bytes) {
+            BodyRoute::Form => self.pairs_at(bytes, true, 0),
+            // The one strict reader. A body whose boundary or framing
+            // cannot be proven is masked from the first doubt.
+            BodyRoute::Multipart(boundary) => self.multipart(bytes, &boundary),
             // bn-oex6 (th-2bh6sf): a JSON-routed body is read by the one
             // JSON walker ([`Redactor::json`]), valid or not, however deep:
             // the whole-text scanner never runs over it, where it cannot
             // tell a structural quote from an escaped one.
-            return self.json(bytes, 0).0;
-        } else {
-            bytes.to_vec()
+            BodyRoute::Json => return self.json(bytes, 0).0,
+            // A sole `Content-Type` that does not parse (or was cut, or
+            // has a malformed parameter, or a multipart with no usable
+            // boundary): no parser is proven, so none is guessed.
+            BodyRoute::Mask => {
+                return if bytes.is_empty() {
+                    Vec::new()
+                } else {
+                    MASK.to_vec()
+                };
+            }
         };
         self.scrub(&shaped)
     }
@@ -1087,22 +1092,6 @@ impl Redactor {
             serde_json::to_vec(&String::from_utf8_lossy(&scrubbed))
                 .unwrap_or_else(|_| QUOTED_MASK.to_vec()),
         )
-    }
-
-    fn xml(&self, text: &[u8]) -> Vec<u8> {
-        PATTERNS
-            .xml
-            .replace_all(text, |c: &Captures<'_>| {
-                let mut out = c[1].to_vec();
-                if self.is_sensitive_name(&c[2]) && !c[3].is_empty() {
-                    out.extend_from_slice(MASK);
-                } else {
-                    out.extend_from_slice(&c[3]);
-                }
-                out.extend_from_slice(&c[4]);
-                out
-            })
-            .into_owned()
     }
 
     /// The one JSON walker (bn-oex6, th-2bh6sf, th-3696t2): `input` with
@@ -1147,61 +1136,86 @@ impl Redactor {
         scan::decode_key(inner, false).is_none_or(|n| self.is_sensitive_name(n.as_bytes()))
     }
 
-    fn multipart(&self, body: &[u8], boundary: &[u8]) -> Vec<u8> {
-        let mut delim = b"--".to_vec();
-        delim.extend_from_slice(boundary);
-        let mut starts = Vec::new();
-        let mut from = 0;
-        while let Some(p) = find(&body[from..], &delim) {
-            let at = from + p;
-            if at == 0 || body[at - 1] == b'\n' {
-                starts.push(at);
-            }
-            from = at + delim.len();
+    /// A `multipart/form-data` body, framed and read by the one strict
+    /// reader (`crate::multipart`, bn-26rd). A part named by a sensitive name
+    /// has its content masked. Framing or part headers the reader cannot
+    /// prove a server reads the same way are not trusted: the body is masked
+    /// from the first doubt to its end (no delimiter at all, a preamble,
+    /// transport padding or an epilogue: all of it; no close delimiter: from
+    /// the last part). Masked output reads back as the same masked
+    /// output, so redacting twice changes nothing.
+    fn multipart(&self, body: &[u8], boundary: &str) -> Vec<u8> {
+        use crate::multipart::frame;
+        let framed = frame(body, boundary, crate::multipart::MAX_PARTS);
+        if framed.first.is_none() {
+            return if body.is_empty() {
+                Vec::new()
+            } else {
+                MASK.to_vec()
+            };
         }
-        let Some(&first) = starts.first() else {
-            return body.to_vec();
+        // No preamble: the reader frames only a body that starts with its
+        // first delimiter (bn-26rd, review th-1g2rmg).
+        let mut out = Vec::new();
+        let last = framed.parts.len().saturating_sub(1);
+        for (n, part) in framed.parts.iter().enumerate() {
+            out.extend_from_slice(&body[part.delim..part.start]);
+            let unterminated = n == last && framed.close.is_none();
+            let one = if unterminated {
+                None
+            } else {
+                self.multipart_part(&body[part.start..part.end])
+            };
+            let Some(one) = one else {
+                out.extend_from_slice(MASK);
+                return out;
+            };
+            out.extend_from_slice(&one);
+        }
+        let Some((at, _)) = framed.close else {
+            return out;
         };
-        let mut out = body[..first].to_vec();
-        for (n, &start) in starts.iter().enumerate() {
-            let stop = starts.get(n + 1).copied().unwrap_or(body.len());
-            let part = &body[start..stop];
-            out.extend_from_slice(&delim);
-            let inner = &part[delim.len()..];
-            out.extend_from_slice(&self.multipart_part(inner));
-        }
+        // Only nothing or one CRLF follows the close: no epilogue.
+        out.extend_from_slice(&body[at..]);
         out
     }
 
-    /// One part: the text after the delimiter, up to the next delimiter.
-    fn multipart_part(&self, inner: &[u8]) -> Vec<u8> {
-        let split = find(inner, b"\r\n\r\n")
-            .map(|p| (p, 4))
-            .or_else(|| find(inner, b"\n\n").map(|p| (p, 2)));
-        let Some((at, sep)) = split else {
-            return inner.to_vec();
+    /// One part: the text after the delimiter line, up to the next
+    /// delimiter. `None` when its headers are not provable.
+    fn multipart_part(&self, part: &[u8]) -> Option<Vec<u8>> {
+        use crate::multipart::{disposition, disposition_fields, split_head};
+        let (head, _) = split_head(part).ok()?;
+        let Some((_, value)) = disposition(head).ok()? else {
+            return Some(part.to_vec());
         };
-        let head = &inner[..at];
-        let content = &inner[at + sep..];
-        let name = PATTERNS
-            .disposition_name
-            .captures(head)
-            .map(|c| c[1].to_vec());
-        if !name.is_some_and(|n| self.is_sensitive_name(&n)) {
-            return inner.to_vec();
+        let fields = disposition_fields(value, 4096);
+        if fields.doubtful() {
+            return None;
         }
-        // The content ends before the line break that precedes the delimiter.
-        let tail: &[u8] = if content.ends_with(b"\r\n") {
-            b"\r\n"
-        } else if content.ends_with(b"\n") {
-            b"\n"
-        } else {
-            b""
-        };
-        let mut out = inner[..at + sep].to_vec();
+        let sensitive = fields
+            .get("name")
+            .is_some_and(|name| self.is_sensitive_name(&name.value));
+        if !sensitive {
+            return Some(part.to_vec());
+        }
+        // The header block is rebuilt: a `filename`, or any other
+        // parameter or header, may carry the secret as well, so only the
+        // name is kept (bn-26rd, review th-2a6gtn). Masking it again gives
+        // the same bytes.
+        let mut out = b"Content-Disposition: form-data; name=\"".to_vec();
+        if let Some(name) = fields.get("name") {
+            for &b in &name.value {
+                if b == b'"' || b == b'\\' {
+                    out.push(b'\\');
+                }
+                out.push(b);
+            }
+        }
+        out.extend_from_slice(b"\"\r\n\r\n");
         out.extend_from_slice(MASK);
-        out.extend_from_slice(tail);
-        out
+        // The content ends before the CRLF that precedes the next delimiter.
+        out.extend_from_slice(b"\r\n");
+        Some(out)
     }
 }
 
@@ -1212,22 +1226,66 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn multipart_boundary(content_type: &str, headers: &Headers) -> Option<Vec<u8>> {
-    // The boundary is case-sensitive: read it from the original value.
-    let original = headers.get(b"content-type")?;
-    let lower = content_type.as_bytes();
-    let at = find(lower, b"boundary=")?;
-    let rest = original.get(at + 9..)?;
-    let rest = rest.trim_ascii_start();
-    let boundary = if let Some(quoted) = rest.strip_prefix(b"\"") {
-        &quoted[..quoted.iter().position(|&b| b == b'"')?]
-    } else {
-        &rest[..rest
-            .iter()
-            .position(|&b| matches!(b, b';' | b' ' | b'\t'))
-            .unwrap_or(rest.len())]
-    };
-    (!boundary.is_empty()).then(|| boundary.to_vec())
+/// How [`Redactor::body_bytes`] reads a body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyRoute {
+    /// `application/x-www-form-urlencoded`.
+    Form,
+    /// `multipart/form-data`, with its boundary.
+    Multipart(String),
+    /// `application/json` or a `+json` type, or no type, with a body that is
+    /// one whole valid UTF-8 JSON value.
+    Json,
+    /// Everything else that is not empty: text, HTML, XML, binary, unknown
+    /// and absent types that are not JSON, and anything not proven. The body
+    /// is masked whole (bn-2k90 is the structure-aware redactor).
+    Mask,
+}
+
+/// The route of a body (bn-26rd, reviews th-370rrl, th-19tiyf): an allow
+/// list. Only three kinds of body are read, and only when proven:
+///
+/// - [`BodyRoute::Form`]: the media type of the one `Content-Type` field,
+///   parsed by the shared parser, is exactly
+///   `application/x-www-form-urlencoded`.
+/// - [`BodyRoute::Multipart`]: `multipart/form-data` with a usable boundary.
+/// - [`BodyRoute::Json`]: `application/json` or a `+json` type with one
+///   whole valid UTF-8 JSON value, or no `Content-Type` and a body that is
+///   one.
+///
+/// Every other non-empty body is [`BodyRoute::Mask`]: text, HTML, XML,
+/// binary, unknown and absent types that are not JSON, a type that does not
+/// parse, a cut value, a malformed parameter list, a charset or encoding the
+/// reader cannot read. Parameter text never selects a parser. The generic
+/// text scanner is for parts that are not bodies (headers, URLs).
+#[must_use]
+pub fn route_body(headers: &Headers, bytes: &[u8]) -> BodyRoute {
+    // The mask that stands for a whole body stays that (idempotence).
+    if bytes == MASK || bytes.is_empty() {
+        return BodyRoute::Mask;
+    }
+    // bn-26rd (review th-cvsov5): the one gate; a type it doubts is masked.
+    let types: Vec<&[u8]> = headers.get_all(b"content-type").collect();
+    match crate::sniff::readable_body(&types, bytes) {
+        Ok(crate::sniff::Readable::Absent | crate::sniff::Readable::Json) => {
+            if json_whole(bytes) {
+                BodyRoute::Json
+            } else {
+                BodyRoute::Mask
+            }
+        }
+        // bn-26rd (review th-34bbbf): some servers also split pairs at `;`.
+        // A raw `;` (not `%3B`) makes the body ambiguous: masked whole.
+        Ok(crate::sniff::Readable::Form) if !bytes.contains(&b';') => BodyRoute::Form,
+        Ok(crate::sniff::Readable::Multipart(boundary)) => BodyRoute::Multipart(boundary),
+        _ => BodyRoute::Mask,
+    }
+}
+
+/// `bytes` is UTF-8 and, after optional white space, one whole JSON value
+/// (the strict walker, [`Redactor::json`]).
+fn json_whole(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok() && Redactor::standard().json(bytes, 0).1
 }
 
 /// What the JSON grammar lets come next ([`JsonWalk`]).

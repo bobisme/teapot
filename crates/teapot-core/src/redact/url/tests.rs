@@ -50,11 +50,9 @@ fn matrix() -> Vec<(String, String)> {
             "/p?id=1&api_key=[REDACTED]&page=2",
         ),
         // A `;` inside a query value stays in the value (as before).
-        ("/p?token=SECRET1;id=3", "/p?token=[REDACTED]"),
-        (
-            "/p?a=1;jsessionid=SECRET1&id=2",
-            "/p?a=1;jsessionid=[REDACTED]&id=2",
-        ),
+        // A raw `;` in a query is ambiguous (bn-26rd th-34bbbf): the query is masked whole.
+        ("/p?token=SECRET1;id=3", "/p?[REDACTED]"),
+        ("/p?a=1;jsessionid=SECRET1&id=2", "/p?[REDACTED]"),
         (
             "/p#access_token=SECRET1&state=ok",
             "/p#access_token=[REDACTED]&state=ok",
@@ -107,7 +105,7 @@ fn matrix() -> Vec<(String, String)> {
         ),
         (
             "/items;type=a/list?sort=asc&tags=x;y#top",
-            "/items;type=a/list?sort=asc&tags=x;y#top",
+            "/items;type=a/list?[REDACTED]#top",
         ),
         ("/p?next=/a/b&x=1", "/p?next=/a/b&x=1"),
         // Text that is not a URL, and a relative reference: fail closed.

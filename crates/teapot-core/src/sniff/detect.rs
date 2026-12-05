@@ -45,39 +45,258 @@ pub struct ContentType {
     pub essence: String,
     /// The `charset` parameter, if any.
     pub charset: Option<String>,
-    /// The `boundary` parameter, if any.
+    /// The `boundary` parameter, if there is exactly one that is not empty
+    /// and not over 200 bytes.
     pub boundary: Option<String>,
+    /// The value was longer than [`MAX_CONTENT_TYPE`] and was cut, so a
+    /// parameter (a `boundary`, a second `boundary`) may have been lost.
+    pub cut: bool,
+    /// The parameters could not be read with certainty: an unterminated
+    /// quote, or a `boundary` that is repeated, empty or over 200 bytes.
+    pub malformed: bool,
+    /// The `charset` is repeated, or names an encoding other than UTF-8,
+    /// US-ASCII or ISO-8859-1 (any case; a quoted value is unquoted): a body
+    /// in it cannot be read as the ASCII text the scanners expect.
+    pub charset_doubt: bool,
 }
 
+/// Whether `text` is a non-empty RFC 9110 token.
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// How much of a `Content-Type` value is read.
+pub const MAX_CONTENT_TYPE: usize = 256;
+
 /// Parse a `Content-Type` value. `None` when it is not text or has no
-/// `type/subtype`. Values are cut at 256 bytes, which no real type reaches.
+/// `type/subtype`.
+///
+/// Values are cut at [`MAX_CONTENT_TYPE`] bytes, which no real type reaches;
+/// [`ContentType::cut`] says so, so a caller that needs the whole header can
+/// tell. Parameters are read as a list (exact names, quoted strings), not
+/// searched for as text.
 #[must_use]
 pub fn parse_content_type(value: &[u8]) -> Option<ContentType> {
-    let value = std::str::from_utf8(value.get(..256).unwrap_or(value)).ok()?;
-    let mut parts = value.split(';');
-    let essence = parts.next()?.trim().to_ascii_lowercase();
+    let cut = value.len() > MAX_CONTENT_TYPE;
+    let window = value.get(..MAX_CONTENT_TYPE).unwrap_or(value);
+    let value = match std::str::from_utf8(window) {
+        Ok(text) => text,
+        // A character split by the cut is not an error: read what is whole.
+        Err(e) if cut && e.error_len().is_none() => {
+            std::str::from_utf8(&window[..e.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    let essence = value.split(';').next()?.trim().to_ascii_lowercase();
     let (kind, sub) = essence.split_once('/')?;
-    if kind.is_empty() || sub.is_empty() || essence.contains(char::is_whitespace) {
+    // `type/subtype`, each a non-empty RFC 9110 token: no second `/`, no
+    // white space, no `,` or quote.
+    if !is_token(kind) || !is_token(sub) {
         return None;
     }
-    let mut charset = None;
-    let mut boundary = None;
-    for param in parts {
-        let Some((name, val)) = param.split_once('=') else {
-            continue;
-        };
-        let val = val.trim().trim_matches('"').to_owned();
-        match name.trim().to_ascii_lowercase().as_str() {
-            "charset" if charset.is_none() => charset = Some(val),
-            "boundary" if boundary.is_none() => boundary = Some(val),
-            _ => {}
+    // One parse of the parameters. A comma anywhere in the field is a list a
+    // recipient may split (bn-26rd, review th-cvsov5): malformed.
+    let params = crate::multipart::content_type_params(value);
+    let (boundary, charsets) = match params {
+        Ok(params) => {
+            let charsets: Vec<String> = params
+                .iter()
+                .filter(|(k, _)| k == "charset")
+                .map(|(_, v)| v.clone())
+                .collect();
+            (crate::multipart::boundary_of(params), charsets)
         }
-    }
+        Err(e) => (Err(e), Vec::new()),
+    };
+    let malformed = boundary.is_err() || value.contains(',');
+    let boundary = boundary.ok().flatten();
+    let charset_doubt = charsets.len() > 1
+        || charsets
+            .first()
+            .is_some_and(|c| !ASCII_COMPATIBLE.contains(&c.trim().to_ascii_lowercase().as_str()));
     Some(ContentType {
         essence,
-        charset,
+        charset: charsets.into_iter().next(),
         boundary,
+        cut,
+        malformed,
+        charset_doubt,
     })
+}
+
+/// What a request or response body is read as, by the one gate
+/// [`readable_body`] (bn-26rd, reviews th-cvsov5 and th-35gk5r).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Readable {
+    /// No `Content-Type` field: the content decides, where a consumer lets it.
+    Absent,
+    /// Exactly `application/x-www-form-urlencoded`.
+    Form,
+    /// Exactly `application/json` or `+json`.
+    Json,
+    /// Exactly `text/html`.
+    Html,
+    /// Exactly `multipart/form-data`: its `boundary` parameter, `None` when
+    /// it has no usable one.
+    Multipart(String),
+    /// Any other well-formed type: its `type/subtype`, lower case.
+    Other(String),
+}
+
+/// The body cannot be proven to be read the way a recipient reads it: no
+/// format is picked, a writer refuses, a redactor masks, analysis is cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Doubt;
+
+/// The one gate every consumer of a message body goes through. `content_types`
+/// are all the `Content-Type` field values, in order.
+///
+/// It is [`Doubt`] when there are two fields or a comma in one; when the one
+/// value does not parse, is cut, has a malformed parameter list or more than
+/// 32 parameters; or when [`encoding_doubtful`] says the body (with the
+/// declared charset) may not be the ASCII-compatible text the scanners read:
+/// a repeated or non-ASCII charset, a UTF-16/32 BOM, wide text, a NUL in a
+/// text type, or an XML declaration in another encoding. Otherwise it gives
+/// the exact type. A multipart type is read on the strictest reading
+/// ([`crate::multipart::strict_multipart_boundary`]).
+///
+/// # Errors
+///
+/// [`Doubt`], as above.
+pub fn readable_body(content_types: &[&[u8]], body: &[u8]) -> Result<Readable, Doubt> {
+    if crate::multipart::content_type_ambiguous(content_types.iter().copied()) {
+        return Err(Doubt);
+    }
+    let Some(value) = content_types.first() else {
+        return if encoding_doubtful(None, body) {
+            Err(Doubt)
+        } else {
+            Ok(Readable::Absent)
+        };
+    };
+    let ct = parse_content_type(value).ok_or(Doubt)?;
+    if ct.cut || ct.malformed || encoding_doubtful(Some(&ct), body) {
+        return Err(Doubt);
+    }
+    Ok(match ct.essence.as_str() {
+        "application/x-www-form-urlencoded" => Readable::Form,
+        "multipart/form-data" => {
+            let text = std::str::from_utf8(value).map_err(|_| Doubt)?;
+            Readable::Multipart(
+                crate::multipart::strict_multipart_boundary(text).map_err(|_| Doubt)?,
+            )
+        }
+        "application/json" => Readable::Json,
+        e if e.strip_suffix("+json").is_some_and(|p| !p.ends_with('/')) => Readable::Json,
+        "text/html" => Readable::Html,
+        _ => Readable::Other(ct.essence),
+    })
+}
+
+/// Charsets whose bytes the ASCII scanners read as they are.
+const ASCII_COMPATIBLE: &[&str] = &["utf-8", "utf8", "us-ascii", "ascii", "iso-8859-1"];
+
+/// Whether a body may be in an encoding the byte scanners cannot read
+/// (bn-26rd, review th-1w24fk).
+///
+/// That is so when the `Content-Type` declares a charset outside
+/// [`ASCII_COMPATIBLE`] (or two); the body starts with a UTF-16 or UTF-32
+/// byte order mark; a text, XML, JSON or form body (or one with no type)
+/// holds a NUL byte; or an XML declaration names an encoding outside the
+/// list. Redaction masks such a body whole and shape analysis is cut.
+#[must_use]
+pub fn encoding_doubtful(ct: Option<&ContentType>, body: &[u8]) -> bool {
+    if ct.is_some_and(|c| c.charset_doubt) {
+        return true;
+    }
+    if body.starts_with(&[0xff, 0xfe])
+        || body.starts_with(&[0xfe, 0xff])
+        || body.starts_with(&[0, 0, 0xfe, 0xff])
+    {
+        return true;
+    }
+    // No type: binary data may hold NULs; wide text may not. A declared text,
+    // XML, JSON or form body is text, so a NUL is another encoding.
+    // Wide text (UTF-16 or UTF-32, either byte order, no BOM) under any type
+    // or none (th-19tiyf).
+    let wide_or_nul = looks_wide(body)
+        || ct.is_some_and(|c| {
+            let e = c.essence.as_str();
+            let textual = e.starts_with("text/")
+                || e.contains("xml")
+                || e.contains("json")
+                || e == "application/x-www-form-urlencoded";
+            textual && memchr::memchr(0, body).is_some()
+        });
+    if wide_or_nul {
+        return true;
+    }
+    xml_declaration_doubtful(body)
+}
+
+/// Whether the start of an untyped body looks like UTF-16 or UTF-32 text: a
+/// third or more of its bytes are NUL, all at the same position modulo 2.
+/// Binary data with a few NULs does not.
+fn looks_wide(body: &[u8]) -> bool {
+    let head = body.get(..body.len().min(256)).unwrap_or(body);
+    let nuls: Vec<usize> = head
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == 0).then_some(i))
+        .collect();
+    if head.len() < 4 || nuls.len() * 3 < head.len() {
+        return false;
+    }
+    // UTF-16: every other byte; UTF-32: three of four.
+    nuls.iter().all(|i| i % 2 == nuls[0] % 2) || nuls.len() * 5 >= head.len() * 3
+}
+
+/// `<?xml version="1.0" encoding="utf-16"?>` at the start of the body, with
+/// an encoding outside [`ASCII_COMPATIBLE`].
+fn xml_declaration_doubtful(body: &[u8]) -> bool {
+    let head = body.get(..body.len().min(512)).unwrap_or(body);
+    let head = head.trim_ascii_start();
+    if !head
+        .get(..5)
+        .is_some_and(|h| h.eq_ignore_ascii_case(b"<?xml"))
+    {
+        return false;
+    }
+    let end = memchr::memmem::find(head, b"?>").unwrap_or(head.len());
+    let decl = String::from_utf8_lossy(&head[..end]).to_ascii_lowercase();
+    let Some(at) = decl.find("encoding") else {
+        return false;
+    };
+    let rest = decl[at + "encoding".len()..].trim_start();
+    let Some(rest) = rest.strip_prefix('=') else {
+        return true;
+    };
+    let rest = rest.trim_start();
+    let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return true;
+    };
+    let value = rest[1..].split(quote).next().unwrap_or_default();
+    !ASCII_COMPATIBLE.contains(&value.trim())
 }
 
 /// The kind a `Content-Type` alone claims.

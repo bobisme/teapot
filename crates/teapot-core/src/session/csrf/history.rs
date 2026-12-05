@@ -37,7 +37,7 @@ use std::collections::BTreeSet;
 use url::Url;
 
 use super::{
-    Accept, Carried, MAX_ELEMENTS, MAX_SCAN_BYTES, Replaced, TokenLocation, content_type,
+    Accept, BodyMedia, Carried, MAX_ELEMENTS, MAX_SCAN_BYTES, Replaced, TokenLocation, body_media,
     cut_bytes, discover, good_value, is_token_name, occurrences_by, substitute_found, token_key,
 };
 use crate::flow::{Headers, Request};
@@ -173,10 +173,10 @@ pub fn page_fields(url: &Url, headers: &Headers, body: &[u8]) -> Vec<PageField> 
             value: t.value,
         })
         .collect();
-    let kind = content_type(headers);
     let body = cut_bytes(body, MAX_SCAN_BYTES);
-    let html = kind.contains("html")
-        || (kind.is_empty() && body.trim_ascii_start().first() == Some(&b'<'));
+    let kind = body_media(headers, body);
+    let html = kind == BodyMedia::Html
+        || (kind == BodyMedia::Absent && body.trim_ascii_start().first() == Some(&b'<'));
     if !html || body.is_empty() {
         return out;
     }
@@ -272,7 +272,7 @@ pub fn page_fields_for(
             });
         }
     }
-    if !content_type(headers).contains("json") {
+    if body_media(headers, body) != BodyMedia::Json {
         return out;
     }
     let Ok(document) = serde_json::from_slice::<serde_json::Value>(cut_bytes(body, MAX_SCAN_BYTES))

@@ -22,6 +22,8 @@ use teapot_core::macros::{
     Body, HeaderLine, Macro, Piece, Reference, Site, Step, Sub, SubAt, Template, decode_base64,
 };
 
+use teapot_core::redact::{BodyRoute, route_body};
+
 use crate::export::redact::{MASK, Redactor};
 
 /// The mask as text.
@@ -146,21 +148,10 @@ fn content_headers(step: &Step) -> Headers {
     h
 }
 
-/// Whether [`Redactor::body_bytes`] reads `body` as JSON: no form,
-/// multipart or XML content type, and a JSON one or an object or array
-/// first.
+/// Whether [`Redactor::body_bytes`] reads `body` as JSON: the redactor's own
+/// route ([`route_body`], by the parsed media type), so the two never differ.
 fn json_routed(headers: &Headers, body: &[u8]) -> bool {
-    let kind = headers.get(b"content-type").map_or_else(String::new, |v| {
-        String::from_utf8_lossy(v).to_ascii_lowercase()
-    });
-    if ["x-www-form-urlencoded", "multipart/form-data", "xml"]
-        .iter()
-        .any(|k| kind.contains(k))
-    {
-        return false;
-    }
-    let first = body.iter().find(|b| !b.is_ascii_whitespace());
-    kind.contains("json") || matches!(first, Some(b'{' | b'['))
+    route_body(headers, body) == BodyRoute::Json
 }
 
 /// `body` with each mask outside a JSON string written as the JSON string
@@ -280,8 +271,11 @@ fn literal_in_step(i: usize, step: &Step, rules: &Redactor) -> Option<Site> {
         None => None,
     };
     if let Some(body) = body {
-        let body = if json_routed(&headers, &body) {
-            quote_bare_masks(&body)
+        // A bare mask is no JSON value (the route is an allow list that asks
+        // for one whole value), so the route is asked of the quoted body.
+        let quoted = quote_bare_masks(&body);
+        let body = if json_routed(&headers, &quoted) {
+            quoted
         } else {
             body
         };
@@ -750,112 +744,13 @@ fn body_type(step: &Step) -> BodyType {
     if value.has_references() {
         return BodyType::Other;
     }
-    media_body_type(&value.masked(MASK_STR))
-}
-
-/// True for an RFC 9110 `tchar`.
-const fn tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-/// The length of the token that starts `s`.
-fn token_len(s: &[u8]) -> usize {
-    s.iter().take_while(|b| tchar(**b)).count()
-}
-
-/// The length of the quoted-string that starts `s` (RFC 9110 5.6.4), or
-/// `None` when it is not one.
-fn quoted_len(s: &[u8]) -> Option<usize> {
-    if s.first() != Some(&b'"') {
-        return None;
-    }
-    let mut i = 1;
-    while let Some(&b) = s.get(i) {
-        match b {
-            b'"' => return Some(i + 1),
-            b'\\' => {
-                let next = *s.get(i + 1)?;
-                if (next < b' ' && next != b'\t') || next == 0x7f {
-                    return None;
-                }
-                i += 2;
-            }
-            b'\t' | b' ' | 0x21 | 0x23..=0x5b | 0x5d..=0x7e | 0x80..=0xff => i += 1,
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// Leading spaces and tabs (OWS) of `s`.
-fn ows(s: &[u8]) -> usize {
-    s.iter().take_while(|c| matches!(c, b' ' | b'\t')).count()
-}
-
-/// The [`BodyType`] of one `Content-Type` value, by the media-type grammar
-/// of RFC 9110 8.3.1: `type "/" subtype *( OWS ";" OWS parameter )`, each
-/// of type and subtype a non-empty token, a parameter `token "="
-/// ( token / quoted-string )`. Anything that is not exactly that (a comma,
-/// a second slash, an empty token, a parameter with no `=`, a trailing
-/// `;`) is [`BodyType::Other`]. Compared without case.
-fn media_body_type(text: &str) -> BodyType {
-    let text = text.trim_matches([' ', '\t']);
-    let b = text.as_bytes();
-    let ty = token_len(b);
-    if ty == 0 || b.get(ty) != Some(&b'/') {
-        return BodyType::Other;
-    }
-    let sub = token_len(&b[ty + 1..]);
-    if sub == 0 {
-        return BodyType::Other;
-    }
-    let essence_end = ty + 1 + sub;
-    let mut rest = &b[essence_end..];
-    while !rest.is_empty() {
-        let Some(after) = rest[ows(rest)..].strip_prefix(b";") else {
-            return BodyType::Other;
-        };
-        let after = &after[ows(after)..];
-        let name = token_len(after);
-        if name == 0 || after.get(name) != Some(&b'=') {
-            return BodyType::Other;
-        }
-        let value = &after[name + 1..];
-        let len = quoted_len(value).unwrap_or_else(|| token_len(value));
-        if len == 0 {
-            return BodyType::Other;
-        }
-        rest = &value[len..];
-    }
-    let essence = text[..essence_end].to_ascii_lowercase();
-    if essence == "application/x-www-form-urlencoded" {
-        BodyType::Form
-    } else if essence == "application/json"
-        || essence
-            .split_once('/')
-            .and_then(|(_, sub)| sub.strip_suffix("+json"))
-            .is_some_and(|prefix| !prefix.is_empty())
-    {
-        BodyType::Json
-    } else {
-        BodyType::Other
+    // bn-26rd (review th-cvsov5): the one gate, with no body to read; a
+    // type it doubts (a comma, a bad parameter, a charset) is no type.
+    let text = value.masked(MASK_STR);
+    match teapot_core::sniff::readable_body(&[text.as_bytes()], &[]) {
+        Ok(teapot_core::sniff::Readable::Form) => BodyType::Form,
+        Ok(teapot_core::sniff::Readable::Json) => BodyType::Json,
+        _ => BodyType::Other,
     }
 }
 

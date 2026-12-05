@@ -1,6 +1,5 @@
 # teapot flow 4: curl, redacted
 # note: redacted: masked values will not authenticate
-printf '\000\001\002\377\376'\''%%\\\000@' | \
 curl \
   --noproxy '*' \
   --globoff \
@@ -13,4 +12,4 @@ curl \
   -H 'User-Agent:' \
   -H 'Accept:' \
   -H 'Expect:' \
-  --data-binary @-
+  --data-binary '[REDACTED]'

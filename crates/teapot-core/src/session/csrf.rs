@@ -244,10 +244,44 @@ impl Discovered {
     }
 }
 
-fn content_type(headers: &Headers) -> String {
-    headers
-        .get(b"content-type")
-        .map_or_default(|v| String::from_utf8_lossy(cut_bytes(v, 256)).to_ascii_lowercase())
+/// What a message body is read as, by its exact media type.
+///
+/// One `Content-Type` field decides (bn-26rd, reviews th-370rrl and
+/// th-1m2n94): a parameter's text, a longer type that merely starts or contains the name
+/// (`...urlencoded-evil`, `text/notjson`), two fields, a comma, a cut or
+/// malformed value or a charset the scanners cannot read never picks a
+/// reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyMedia {
+    /// No `Content-Type`.
+    Absent,
+    /// Exactly `application/x-www-form-urlencoded`.
+    Form,
+    /// Exactly `application/json` or `+json`.
+    Json,
+    /// Exactly `text/html`.
+    Html,
+    /// Any other well-formed type.
+    Other,
+    /// Not one type that is read whole: nothing is discovered or replaced.
+    Doubtful,
+}
+
+/// The [`BodyMedia`] of a message: the one body gate
+/// ([`crate::sniff::readable_body`]) over every `Content-Type` field and the
+/// body.
+#[must_use]
+pub fn body_media(headers: &Headers, body: &[u8]) -> BodyMedia {
+    use crate::sniff::Readable;
+    let types: Vec<&[u8]> = headers.get_all(b"content-type").collect();
+    match crate::sniff::readable_body(&types, body) {
+        Err(_) => BodyMedia::Doubtful,
+        Ok(Readable::Absent) => BodyMedia::Absent,
+        Ok(Readable::Form) => BodyMedia::Form,
+        Ok(Readable::Json) => BodyMedia::Json,
+        Ok(Readable::Html) => BodyMedia::Html,
+        Ok(Readable::Multipart(_) | Readable::Other(_)) => BodyMedia::Other,
+    }
 }
 
 fn cut_bytes(bytes: &[u8], max: usize) -> &[u8] {
@@ -285,13 +319,13 @@ pub fn discover(url: &Url, headers: &Headers, body: &[u8]) -> Discovered {
         found.truncated = true;
     }
     let body = cut_bytes(body, MAX_SCAN_BYTES);
-    let kind = content_type(headers);
-    if kind.contains("json") {
-        json_tokens(body, &mut found);
-    } else if kind.contains("html")
-        || (kind.is_empty() && body.trim_ascii_start().first() == Some(&b'<'))
-    {
-        html_tokens(url, body, &mut found);
+    match body_media(headers, body) {
+        BodyMedia::Json => json_tokens(body, &mut found),
+        BodyMedia::Html => html_tokens(url, body, &mut found),
+        BodyMedia::Absent if body.trim_ascii_start().first() == Some(&b'<') => {
+            html_tokens(url, body, &mut found);
+        }
+        _ => {}
     }
     found
 }
@@ -676,10 +710,10 @@ fn occurrences_by(request: &Request, body: Option<&[u8]>, accept: &Accept<'_>) -
     let Some(body) = body.filter(|b| !b.is_empty() && b.len() <= MAX_SCAN_BYTES) else {
         return out;
     };
-    let kind = content_type(&request.headers);
-    if kind.starts_with("application/x-www-form-urlencoded") {
+    let media = body_media(&request.headers, body);
+    if media == BodyMedia::Form {
         pair_occurrences(body, TokenLocation::Form, &mut out, accept);
-    } else if kind.contains("json")
+    } else if media == BodyMedia::Json
         && let Ok(document) = serde_json::from_slice::<Value>(body)
     {
         let mut truncated = false;

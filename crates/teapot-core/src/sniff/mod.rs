@@ -23,7 +23,9 @@ mod tests;
 use serde::Serialize;
 
 pub use charset::{Charset, Text, decode_text};
-pub use detect::{ContentType, parse_content_type, sniff};
+pub use detect::{
+    ContentType, Doubt, Readable, encoding_doubtful, parse_content_type, readable_body, sniff,
+};
 
 use crate::flow::Headers;
 

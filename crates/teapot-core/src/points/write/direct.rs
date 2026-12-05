@@ -72,8 +72,15 @@ pub fn write(src: &Source<'_>, point: &Point, value: &[u8], mode: Mode) -> Resul
         Location::Path => path(src, point, value, mode, &mut changes)?,
         Location::Form => form(src, point, value, mode, &mut changes)?,
         Location::Json => json(src, point, value, &mut changes)?,
-        Location::Xml => xml(src, point, value, &mut changes)?,
-        Location::Multipart => multipart(src, point, value, &mut changes)?,
+        Location::Xml => {
+            whole_body(src)?;
+            xml(src, point, value, &mut changes)?
+        }
+        Location::Multipart => {
+            let analysis = whole_body(src)?;
+            same_part(&analysis, point)?;
+            multipart(src, point, value, &mut changes)?
+        }
         Location::Cookie => cookie(src, point, value, &mut changes)?,
         Location::Header => header(src, point, value, &mut changes)?,
         Location::Nested => {
@@ -97,6 +104,40 @@ pub fn write(src: &Source<'_>, point: &Point, value: &[u8], mode: Mode) -> Resul
         ));
     }
     Ok(changes)
+}
+
+/// The body analysed again before a splice (bn-26rd, review th-2wyel3):
+/// refused unless the reader proves it whole, as it did when the points were
+/// listed.
+fn whole_body(src: &Source<'_>) -> Result<crate::shape::Analysis> {
+    let read = crate::shape::body_analysis(&src.request.headers, src.body);
+    let analysis = read.analysis;
+    if analysis.truncated || read.doubtful {
+        return Err(Refused::stale(
+            "the body is not read whole (a cap, an ambiguity or a Content-Type that does not parse): no part of it is written",
+        ));
+    }
+    Ok(analysis)
+}
+
+/// The part the point names is still where the point says: the same name and
+/// occurrence read the same value range (a file point has none; its file
+/// name is found by [`filename_range`]).
+fn same_part(analysis: &crate::shape::Analysis, point: &Point) -> Result<()> {
+    let Address::Name { name, occurrence } = &point.address else {
+        return Err(Refused::stale("a multipart point without a name"));
+    };
+    let found = analysis.params.iter().find(|p| {
+        p.location == crate::shape::Location::Multipart
+            && p.name == *name
+            && p.occurrence == *occurrence
+    });
+    match found {
+        Some(p) if p.value_range == point.span => Ok(()),
+        _ => Err(Refused::stale(
+            "the part at the point is not the one the point was read from",
+        )),
+    }
 }
 
 /// `bytes` with `start..end` replaced by `with`.
@@ -215,9 +256,21 @@ fn query(
         .ok_or_else(|| Refused::stale("the request has no query"))?;
     let (start, end) = ranged(point, Part::Query, qs, qe)?;
     check_raw(&target[start..end], point)?;
-    let (enc, escaped) = encode_url(value, mode, b"&#");
+    let (enc, escaped) = encode_url(value, mode, b"&#;");
     let enc = with_equals(target, start, end, enc);
-    changes.line = Some(with_target(line, splice(target, start, end, &enc)));
+    let spliced = splice(target, start, end, &enc);
+    // bn-26rd (review th-es91ee): the result is read again, and refused if
+    // the query is cut or ambiguous.
+    let edited = Layout::of(&spliced)
+        .query
+        .map_or(&[][..], |(s, e)| &spliced[s..e]);
+    if crate::shape::query_cut(edited) {
+        return Err(Refused::new(
+            SkipReason::UnwritableBytes,
+            "the query would not be read whole after this write (a size cap or a raw `;`)",
+        ));
+    }
+    changes.line = Some(with_target(line, spliced));
     Ok(escaped)
 }
 
@@ -257,9 +310,19 @@ fn form(
 ) -> Result<usize> {
     let (start, end) = ranged(point, Part::Body, 0, src.body.len())?;
     check_raw(&src.body[start..end], point)?;
-    let (enc, escaped) = encode_url(value, mode, b"&");
+    let (enc, escaped) = encode_url(value, mode, b"&;");
     let enc = with_equals(src.body, start, end, enc);
-    changes.body = Some(splice(src.body, start, end, &enc));
+    let spliced = splice(src.body, start, end, &enc);
+    // bn-26rd (review th-es91ee): the form is read again, and refused if it
+    // is cut or ambiguous.
+    let read = crate::shape::body_analysis(&src.request.headers, &spliced);
+    if read.analysis.truncated || read.doubtful {
+        return Err(Refused::new(
+            SkipReason::UnwritableBytes,
+            "the form would not be read whole after this write (a size cap or a raw `;`)",
+        ));
+    }
+    changes.body = Some(spliced);
     Ok(escaped)
 }
 
@@ -298,6 +361,12 @@ fn json(src: &Source<'_>, point: &Point, value: &[u8], changes: &mut Changes) ->
     Ok(escaped)
 }
 
+/// The XML leaf paths of `body`, when the reader proves the document whole.
+fn xml_whole(body: &[u8]) -> Option<Vec<crate::points::xml::Leaf>> {
+    let read = crate::points::xml::read(body, crate::points::MAX_POINTS);
+    read.stop.is_none().then_some(read.leaves)
+}
+
 fn xml(src: &Source<'_>, point: &Point, value: &[u8], changes: &mut Changes) -> Result<usize> {
     let text = std::str::from_utf8(value).map_err(|_| {
         Refused::new(
@@ -315,8 +384,43 @@ fn xml(src: &Source<'_>, point: &Point, value: &[u8], changes: &mut Changes) -> 
             Refused::stale("the point is outside this body")
         });
     };
+    // bn-26rd (review th-2mfpw1): the body is read as XML again, whole, and
+    // the point's path must own exactly this span.
+    let Address::Xml { path } = &point.address else {
+        return Err(Refused::stale("an XML point without an XML path"));
+    };
+    if !crate::points::extract::xml_body(&content_types(src), src.body) {
+        return Err(Refused::stale("the body is no longer read as XML"));
+    }
+    let before = xml_whole(src.body)
+        .ok_or_else(|| Refused::stale("the body is not well-formed XML read whole"))?;
+    if !before
+        .iter()
+        .any(|l| l.path == *path && l.span == Some((start, end)))
+    {
+        return Err(Refused::stale(
+            "the path no longer owns this span of the body",
+        ));
+    }
     let (bytes, escaped) = encode::xml_text(text);
-    changes.body = Some(splice(src.body, start, end, &bytes));
+    let edited = splice(src.body, start, end, &bytes);
+    // The result must read whole, with the same leaf paths.
+    let paths = |leaves: &[crate::points::xml::Leaf]| -> Vec<String> {
+        leaves.iter().map(|l| l.path.clone()).collect()
+    };
+    let same = xml_whole(&edited).is_some_and(|after| paths(&after) == paths(&before));
+    // And not as a body that is no longer text (a NUL is another encoding).
+    let readable = {
+        let read = crate::shape::body_analysis(&src.request.headers, &edited);
+        !read.doubtful && !read.analysis.truncated
+    };
+    if !same || !readable {
+        return Err(Refused::new(
+            SkipReason::UnwritableBytes,
+            "the payload would leave a body that does not read as the same XML",
+        ));
+    }
+    changes.body = Some(edited);
     Ok(escaped)
 }
 
@@ -326,7 +430,12 @@ fn xml(src: &Source<'_>, point: &Point, value: &[u8], changes: &mut Changes) -> 
 /// sniffed boundary, so a payload holding it went in and ended the part
 /// (bn-21ea).
 fn boundary(src: &Source<'_>) -> Option<String> {
-    multipart_boundary(src.request.headers.get(b"content-type"), src.body)
+    multipart_boundary(&content_types(src), src.body)
+}
+
+/// Every `Content-Type` field of the request.
+fn content_types<'a>(src: &'a Source<'_>) -> Vec<&'a [u8]> {
+    src.request.headers.get_all(b"content-type").collect()
 }
 
 /// `edited` when the reader still reads it as multipart with `boundary`.
@@ -335,8 +444,12 @@ fn boundary(src: &Source<'_>) -> Option<String> {
 /// NUL or bytes that are not UTF-8 make `core::sniff` call the body binary,
 /// and every part's point would be gone (bn-21ea).
 fn still_multipart(src: &Source<'_>, boundary: Option<&str>, edited: Vec<u8>) -> Result<Vec<u8>> {
-    let content_type = src.request.headers.get(b"content-type");
-    if multipart_boundary(content_type, &edited).as_deref() == boundary {
+    // bn-26rd (review th-s9c2x4): and the body must still read whole.
+    let read = crate::shape::body_analysis(&src.request.headers, &edited);
+    if multipart_boundary(&content_types(src), &edited).as_deref() == boundary
+        && !read.analysis.truncated
+        && !read.doubtful
+    {
         return Ok(edited);
     }
     Err(Refused::new(
@@ -370,142 +483,53 @@ fn multipart(
     Ok(0)
 }
 
-/// One `key=value` of a `Content-Disposition`, with the range of the value
-/// inside its quotes.
-struct Field {
-    key: String,
-    value: Vec<u8>,
-    range: (usize, usize),
-    quoted: bool,
-}
-
-/// The fields of a `Content-Disposition` value, by the inventory's rules
-/// (`shape::params`): lower-case keys, a backslash escapes the next byte in
-/// quotes, at most 16.
-fn disposition_fields(raw: &[u8]) -> Vec<Field> {
-    let len = raw.len();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < len && out.len() < 16 {
-        let key_start = i;
-        while i < len && raw[i] != b'=' && raw[i] != b';' {
-            i += 1;
-        }
-        let key = String::from_utf8_lossy(raw[key_start..i].trim_ascii()).to_lowercase();
-        let mut value = Vec::new();
-        let (mut vs, mut ve, mut quoted) = (i, i, false);
-        if raw.get(i) == Some(&b'=') {
-            i += 1;
-            while raw.get(i) == Some(&b' ') {
-                i += 1;
-            }
-            if raw.get(i) == Some(&b'"') {
-                i += 1;
-                vs = i;
-                quoted = true;
-                while i < len && raw[i] != b'"' {
-                    if raw[i] == b'\\' {
-                        if let Some(&c) = raw.get(i + 1) {
-                            value.push(c);
-                        }
-                        i += 2;
-                    } else {
-                        value.push(raw[i]);
-                        i += 1;
-                    }
-                }
-                i = i.min(len);
-                ve = i;
-                if raw.get(i) == Some(&b'"') {
-                    i += 1;
-                }
-                while i < len && raw[i] != b';' {
-                    i += 1;
-                }
-            } else {
-                vs = i;
-                while i < len && raw[i] != b';' {
-                    value.push(raw[i]);
-                    i += 1;
-                }
-                ve = i;
-            }
-        }
-        if !key.is_empty() {
-            out.push(Field {
-                key,
-                value,
-                range: (vs, ve),
-                quoted,
-            });
-        }
-        i += 1;
-    }
-    out
-}
-
 /// Most parts looked through when finding a file part.
 const MAX_PARTS: usize = 2048;
 
 /// The byte range inside the quotes of the `filename` of the `occurrence`-th
-/// part named `name`, found the way `shape::params::multipart` walks parts.
+/// part named `name`, found the way `shape::params::multipart` walks parts:
+/// by the one strict reader (`crate::multipart`, bn-26rd). A false boundary
+/// token or a forged part header inside an earlier value is content there,
+/// so it is content here and cannot be the target. A part whose headers the
+/// reader cannot prove is not guessed at: no range, and the edit is
+/// refused.
 fn filename_range(
     body: &[u8],
     boundary: &str,
     name: &str,
     occurrence: usize,
 ) -> Option<(usize, usize)> {
-    let delimiter = [b"--", boundary.as_bytes()].concat();
-    let finder = memmem::Finder::new(&delimiter);
-    let mut at = finder.find(body)?;
+    use crate::multipart::{disposition, disposition_fields, frame, split_head};
+    let framed = frame(body, boundary, MAX_PARTS);
+    if !framed.whole() {
+        return None;
+    }
     let mut seen = 0;
-    for _ in 0..MAX_PARTS {
-        let after = at + delimiter.len();
-        if body.get(after..after + 2) == Some(b"--") {
+    for part in &framed.parts {
+        let bytes = &body[part.start..part.end];
+        let (head, _) = split_head(bytes).ok()?;
+        let Some((offset, value)) = disposition(head).ok()? else {
+            continue;
+        };
+        let fields = disposition_fields(value, 4 * MAX_NAME);
+        if fields.doubtful() {
             return None;
         }
-        let start = after + memchr::memchr(b'\n', &body[after..])? + 1;
-        let next = finder.find(&body[start..]).map(|n| start + n);
-        let part = &body[start..next.unwrap_or(body.len())];
-        let head_end = memmem::find(part, b"\r\n\r\n").or_else(|| memmem::find(part, b"\n\n"));
-        if let Some(head_end) = head_end {
-            let head = &part[..head_end];
-            let mut line_at = 0;
-            for line in head.split(|&b| b == b'\n') {
-                let this = line_at;
-                line_at += line.len() + 1;
-                let lead = line.len() - line.trim_ascii_start().len();
-                let line = line.trim_ascii();
-                let Some(colon) = line.iter().position(|&b| b == b':') else {
-                    continue;
-                };
-                if !line[..colon]
-                    .trim_ascii()
-                    .eq_ignore_ascii_case(b"content-disposition")
-                {
-                    continue;
-                }
-                let base = start + this + lead + colon + 1;
-                let fields = disposition_fields(&line[colon + 1..]);
-                let part_name = fields.iter().find(|f| f.key == "name");
-                let matches = part_name.is_some_and(|f| {
-                    !f.value.is_empty()
-                        && String::from_utf8_lossy(f.value.get(..MAX_NAME).unwrap_or(&f.value))
-                            == name
-                });
-                if matches {
-                    if seen == occurrence {
-                        let file = fields.iter().find(|f| f.key == "filename")?;
-                        return file
-                            .quoted
-                            .then_some((base + file.range.0, base + file.range.1));
-                    }
-                    seen += 1;
-                }
-                break;
-            }
+        let matches = fields.get("name").is_some_and(|f| {
+            !f.value.is_empty()
+                && String::from_utf8_lossy(f.value.get(..MAX_NAME).unwrap_or(&f.value)) == name
+        });
+        if !matches {
+            continue;
         }
-        at = next?;
+        if seen == occurrence {
+            let file = fields.get("filename")?;
+            let base = part.start + offset;
+            return file
+                .quoted
+                .then_some((base + file.range.0, base + file.range.1));
+        }
+        seen += 1;
     }
     None
 }
@@ -524,6 +548,25 @@ fn file_name(
         return Err(Refused::new(
             SkipReason::UnwritableBytes,
             "a file name cannot carry CR, LF or NUL",
+        ));
+    }
+    // A quote or backslash would need an escape, and parsers read an escape
+    // differently (th-3ib4u6): the reader treats the result as ambiguous.
+    if value.iter().any(|b| matches!(b, b'"' | b'\\')) {
+        return Err(Refused::new(
+            SkipReason::UnwritableBytes,
+            "a file name with a quote or a backslash needs an escape that parsers read differently",
+        ));
+    }
+    // bn-26rd (review th-s9c2x4): the reader takes only printable ASCII in a
+    // part header, and a `'` or `;` in a value is ambiguous to it.
+    if value
+        .iter()
+        .any(|b| !(0x20..=0x7e).contains(b) || matches!(b, b'\'' | b';'))
+    {
+        return Err(Refused::new(
+            SkipReason::UnwritableBytes,
+            "a file name holds only printable ASCII without ' or ; (another reader may split it)",
         ));
     }
     // The reader finds a delimiter anywhere in the body, so a file name
@@ -727,8 +770,8 @@ mod tests {
     #[test]
     fn disposition_ranges_cover_the_quoted_value() {
         let raw = br#" form-data; name="a"; filename="b\"c.txt""#;
-        let fields = disposition_fields(raw);
-        let file = fields.iter().find(|f| f.key == "filename");
+        let fields = crate::multipart::disposition_fields(raw, 1024);
+        let file = fields.get("filename");
         let Some(file) = file else {
             panic!("no filename");
         };

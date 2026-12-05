@@ -178,7 +178,7 @@ state_changing = true
 [steps.request]
 method = "POST"
 url = "http://ORIGIN_A/one"
-headers = [["Content-Type", "text/plain"]]
+headers = [["Content-Type", "application/x-www-form-urlencoded"]]
 body = { text = "a=1" }
 
 [[steps]]
@@ -261,7 +261,7 @@ state_changing = true
 [steps.request]
 method = "POST"
 url = "http://ORIGIN_A/second"
-headers = [["Content-Type", "text/plain"]]
+headers = [["Content-Type", "application/x-www-form-urlencoded"]]
 body = { text = "x=1" }
 "#,
     );
@@ -308,7 +308,7 @@ state_changing = true
 [steps.request]
 method = "POST"
 url = "http://ORIGIN_A/second"
-headers = [["Content-Type", "text/plain"]]
+headers = [["Content-Type", "application/x-www-form-urlencoded"]]
 body = { text = "x={{gone}}" }
 "#,
     );
@@ -349,7 +349,7 @@ state_changing = true
 [steps.request]
 method = "POST"
 url = "http://ORIGIN_A/leak"
-headers = [["X-Token", "{{secret:alice.token}}"], ["Content-Type", "text/plain"]]
+headers = [["X-Token", "{{secret:alice.token}}"], ["Content-Type", "application/x-www-form-urlencoded"]]
 body = { text = "t=1" }
 "#;
 

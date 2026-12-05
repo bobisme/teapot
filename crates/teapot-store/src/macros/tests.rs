@@ -76,7 +76,8 @@ state_changing = true
 [steps.request]
 method = "POST"
 url = "https://shop.test/orders/{{order}}/confirm"
-body = { base64 = "AAECAw==" }
+headers = [["Content-Type", "application/json"]]
+body = { base64 = "eyJhIjoxfQ==" }
 
 [[steps.substitute]]
 at = "header:X-Nonce"
@@ -118,7 +119,7 @@ fn a_four_step_macro_round_trips() {
     );
     assert_eq!(
         mac.steps[3].request.body,
-        Some(Body::Base64("AAECAw==".into()))
+        Some(Body::Base64("eyJhIjoxfQ==".into()))
     );
 
     // Through the file: write, read back, the same macro; and the text is
@@ -228,8 +229,8 @@ fn an_unknown_key_fails_with_its_line() {
         ),
         ("sets = [\"sig\"]\n", "sets = [\"sig\"]\nargs = []\n"),
         (
-            "body = { base64 = \"AAECAw==\" }",
-            "body = { base64 = \"AAECAw==\", gzip = true }",
+            "body = { base64 = \"eyJhIjoxfQ==\" }",
+            "body = { base64 = \"eyJhIjoxfQ==\", gzip = true }",
         ),
         ("from = \"regex\"", "from = \"xpath\""),
     ] {
@@ -1124,4 +1125,46 @@ fn disclosure_safe_reads_every_form_and_piece_both_ways() {
     }
     // A piece with no letter or digit discloses nothing.
     assert!(disclosure_safe(b"/-/", &[b"a-b-c-d".as_slice()]));
+}
+
+/// bn-26rd (reviews th-2t3jee, th-1w24fk): the literal check reads a body as
+/// the redactor does, so an XML body (masked whole) and a body in another
+/// encoding are literals, not "nothing to hide".
+#[test]
+fn xml_and_wide_text_bodies_are_literals_to_the_macro_check() {
+    use base64::Engine as _;
+    let step = |content_type: &str, body: &[u8]| {
+        format!(
+            "format = 1\n\n[[steps]]\nstate_changing = true\n\n[steps.request]\nmethod = \"POST\"\nurl = \"https://shop.test/x\"\nheaders = [[\"Content-Type\", \"{content_type}\"]]\nbody = {{ base64 = \"{}\" }}\n",
+            base64::engine::general_purpose::STANDARD.encode(body)
+        )
+    };
+    let wide: Vec<u8> = "password=hunter22"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for (ct, body) in [
+        (
+            "text/xml",
+            b"<a><password><v>hunter22</v></password></a>".to_vec(),
+        ),
+        ("text/xml", b"<password value=\\\"hunter22\\\"/>".to_vec()),
+        ("text/plain; charset=utf-16le", wide.clone()),
+        ("text/plain", wide.clone()),
+        ("application/octet-stream", wide),
+        ("text/html", b"<a><password>hunter22</password></a>".to_vec()),
+        ("text/plain", b"preamble\r\n--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nhunter22\r\n--B--\r\n".to_vec()),
+        ("text/plain", b"<a><password><![CDATA[hunter22]]></password></a>".to_vec()),
+        ("text/plain", b"--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nhunter22\r\n--B--\r\n".to_vec()),
+    ] {
+        let err = load_text(&step(ct, &body)).expect_err(ct);
+        assert!(
+            matches!(err, MacroError::LiteralSecret { .. }),
+            "{ct}: {err:?}"
+        );
+    }
+    // A body with nothing to hide still loads.
+    // (A text body of no known type is masked whole, so it does not.)
+    assert!(load_text(&step("application/x-www-form-urlencoded", b"a=1")).is_ok());
+    assert!(load_text(&step("text/plain", b"hello")).is_err());
 }

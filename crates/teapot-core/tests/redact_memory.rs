@@ -54,6 +54,20 @@ fn text(shape: &str) -> Vec<u8> {
     format!("password={CANARY} {shape} token={CANARY}\n").into_bytes()
 }
 
+/// A valid multipart body at the size limit: one sensitive part, then as
+/// many empty parts (seven bytes each) as fit, then a sensitive part and the
+/// close delimiter. The reader frames at most `MAX_PARTS` parts and the
+/// redactor masks from there on (bn-26rd, review th-3jf0c9), so the canary
+/// in the last part is gone and the span list stays small.
+fn dense_multipart(len: usize) -> Vec<u8> {
+    let first =
+        format!("--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{CANARY}\r\n");
+    let last = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\n{CANARY}\r\n--B--\r\n"
+    );
+    format!("{first}{}{last}", "--B\r\n\r\n".repeat(len / 7)).into_bytes()
+}
+
 /// The cases: a name, a content type and a body.
 fn cases() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     let plain = "text/plain";
@@ -121,6 +135,11 @@ fn cases() -> Vec<(&'static str, &'static str, Vec<u8>)> {
             format!(r#"{{"password":"{CANARY}","x":{}"#, "[".repeat(len())).into_bytes(),
         ),
         (
+            "multipart: dense valid parts (th-3jf0c9)",
+            "multipart/form-data; boundary=B",
+            dense_multipart(len()),
+        ),
+        (
             "JSON: dense strings",
             json,
             format!(
@@ -161,6 +180,15 @@ fn redacting_hostile_bodies_holds_the_budget_and_withholds_the_canaries() {
         }
         if out.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()) {
             failures.push(format!("{name}: a canary is in the output"));
+        }
+        // Redacting what was redacted changes nothing (the fail-closed
+        // output of a body past the part cap included).
+        // Past the part cap the rest is masked, not kept.
+        if name.starts_with("multipart") && !out.ends_with(b"[REDACTED]") {
+            failures.push(format!("{name}: the parts past the cap were kept"));
+        }
+        if name.starts_with("multipart") && redactor.body_bytes(&headers, &out) != out {
+            failures.push(format!("{name}: not idempotent"));
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");

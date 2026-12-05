@@ -444,6 +444,11 @@ fn assert_stored(dir: &ProjectDir) {
 /// The default HAR of every flow, from the real `teapot flows export`
 /// (no engine runs, so the CLI reads the store itself).
 fn har(scratch: &Scratch) -> Vec<u8> {
+    har_with(scratch, false)
+}
+
+/// The HAR of every flow, redacted or (`complete`) not.
+fn har_with(scratch: &Scratch, complete: bool) -> Vec<u8> {
     let listed = scratch.teapot(&["flows", "list", "--limit", "1000"]);
     assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
     let listed: Value = serde_json::from_str(stdout(&listed).trim()).expect("one JSON object");
@@ -455,12 +460,18 @@ fn har(scratch: &Scratch) -> Vec<u8> {
         .collect();
     let mut args = vec!["flows", "export"];
     args.extend(ids.iter().map(String::as_str));
+    if complete {
+        args.push("--no-redact");
+    }
     let out = scratch.teapot(&args);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let reply: Value = serde_json::from_str(stdout(&out).trim()).expect("one JSON object");
     let export = &reply["export"];
     assert_eq!(export["format"], "har", "{export}");
-    assert_eq!(export["redacted"], true, "the default export is redacted");
+    assert_eq!(
+        export["redacted"], !complete,
+        "the default export is redacted, the complete one is not"
+    );
     let flows = export["flows"].as_array().expect("flows");
     assert!(flows.len() >= 4, "{} flows", flows.len());
     export["content"]
@@ -658,17 +669,21 @@ fn every_marker_stays_in_the_project() {
     }
     let har = har(&scratch);
     for marker in SECRETS {
-        if BODIES.contains(&marker) {
-            assert!(
-                contains(&har, marker),
-                "{marker}: arbitrary body text is kept"
-            );
-        } else {
-            assert!(
-                !contains(&har, marker),
-                "{marker} in the default HAR export"
-            );
-        }
+        // Before bn-26rd round 8 the default HAR kept arbitrary response body
+        // text (plan 6.6); every body that is not JSON, form or multipart is
+        // masked whole now, so no marker is in it.
+        assert!(
+            !contains(&har, marker),
+            "{marker} in the default HAR export"
+        );
+    }
+    // The complete export is where a body is kept.
+    let complete = har_with(&scratch, true);
+    for marker in BODIES {
+        assert!(
+            contains(&complete, marker),
+            "{marker}: the complete export keeps body text"
+        );
     }
     assert!(contains(&har, HOST) && contains(&har, PATH));
 

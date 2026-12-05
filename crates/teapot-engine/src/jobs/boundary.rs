@@ -29,7 +29,9 @@ use teapot_core::crawl::Avoid;
 #[cfg(test)]
 use teapot_core::crawl::{MAX_TEXT_BYTES, MAX_WORDS};
 use teapot_core::discover::Url;
+use teapot_core::multipart;
 use teapot_core::redact::RecordedUrl;
+use teapot_core::sniff;
 
 /// Most hits kept.
 const MAX_BOUNDARY_HITS: usize = 64;
@@ -77,8 +79,9 @@ pub struct WireRequest<'a> {
     pub dest: Option<&'a [u8]>,
     /// `Sec-Fetch-Mode` (script cannot set it).
     pub mode: Option<&'a [u8]>,
-    /// `Content-Type`.
-    pub content_type: Option<&'a [u8]>,
+    /// Every `Content-Type` field, in order (bn-26rd, review th-cvsov5):
+    /// two fields or a comma is a form that changed.
+    pub content_types: &'a [&'a [u8]],
     /// The body.
     pub body: WireBody<'a>,
 }
@@ -295,7 +298,7 @@ impl StateBoundary {
         };
         let changed = || Some("form-changed".to_owned());
         let key = strip_fragment(url.as_str());
-        let Some(sent) = read_form(request.content_type, body) else {
+        let Some(sent) = read_form(request.content_types, body) else {
             return changed();
         };
         let mut approvals = self
@@ -353,35 +356,39 @@ struct Sent {
 
 /// The entries of a `urlencoded` or `multipart` body; `None` for any other
 /// type, a malformed body, or a file part.
-fn read_form(content_type: Option<&[u8]>, body: &[u8]) -> Option<Sent> {
-    let ctype = String::from_utf8_lossy(content_type?).into_owned();
-    let lower = ctype.to_ascii_lowercase();
-    if lower.starts_with("application/x-www-form-urlencoded") {
-        let pairs = body
-            .split(|b| *b == b'&')
-            .filter(|pair| !pair.is_empty())
-            .map(|pair| {
-                let mut parts = pair.splitn(2, |b| *b == b'=');
-                let name = parts.next().unwrap_or_default();
-                let value = parts.next().unwrap_or_default();
-                (newlines(&decode(name)), newlines(&decode(value)))
+fn read_form(content_types: &[&[u8]], body: &[u8]) -> Option<Sent> {
+    // The one gate (bn-26rd, reviews th-cvsov5, th-15xpz8): two fields, a
+    // comma, a type that does not parse, a cut or malformed one, a charset or
+    // an encoding the readers cannot read is a form that changed.
+    match sniff::readable_body(content_types, body).ok()? {
+        sniff::Readable::Form => {
+            // A raw `;` may separate pairs on some servers (th-34bbbf).
+            if body.contains(&b';') {
+                return None;
+            }
+            let pairs = body
+                .split(|b| *b == b'&')
+                .filter(|pair| !pair.is_empty())
+                .map(|pair| {
+                    let mut parts = pair.splitn(2, |b| *b == b'=');
+                    let name = parts.next().unwrap_or_default();
+                    let value = parts.next().unwrap_or_default();
+                    (newlines(&decode(name)), newlines(&decode(value)))
+                })
+                .collect();
+            Some(Sent {
+                multipart: false,
+                pairs,
             })
-            .collect();
-        return Some(Sent {
-            multipart: false,
-            pairs,
-        });
-    }
-    if lower.starts_with("multipart/form-data") {
-        let at = lower.find("boundary=")?;
-        let raw = ctype[at + 9..].split(';').next()?.trim().trim_matches('"');
-        let pairs = read_multipart(body, raw.as_bytes())?;
-        return Some(Sent {
+        }
+        // The boundary is a parameter read by the shared strict reader; a
+        // repeated, empty, over-long or malformed one is a changed form.
+        sniff::Readable::Multipart(boundary) => Some(Sent {
             multipart: true,
-            pairs,
-        });
+            pairs: read_multipart(body, &boundary)?,
+        }),
+        _ => None,
     }
-    None
 }
 
 /// A form-urlencoded component: `+` is a space, `%XX` a byte.
@@ -409,48 +416,31 @@ fn decode(raw: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+/// The `(name, value)` of each part of a multipart body, read by the shared
+/// strict reader (`teapot_core::multipart`): `None` when the framing or a
+/// part header is not proven (a false close, no close, a folded or repeated
+/// header, a repeated `name`), or when a part is a file.
+fn read_multipart(body: &[u8], boundary: &str) -> Option<Vec<(String, String)>> {
+    let framed = multipart::frame(body, boundary, multipart::MAX_PARTS);
+    if !framed.whole() {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-/// The `(name, value)` of each part of a multipart body; `None` when it is
-/// malformed or has a file part.
-fn read_multipart(body: &[u8], boundary: &[u8]) -> Option<Vec<(String, String)>> {
-    let mut delimiter = b"--".to_vec();
-    delimiter.extend_from_slice(boundary);
-    let mut closing = b"\r\n".to_vec();
-    closing.extend_from_slice(&delimiter);
-    let mut rest = &body[find(body, &delimiter)? + delimiter.len()..];
     let mut pairs = Vec::new();
-    loop {
-        if rest.starts_with(b"--") {
-            return Some(pairs);
+    for part in &framed.parts {
+        let bytes = &body[part.start..part.end];
+        let (head, content_at) = multipart::split_head(bytes).ok()?;
+        let (_, value) = multipart::disposition(head).ok()??;
+        let fields = multipart::disposition_fields(value, 4096);
+        if fields.doubtful() || fields.get("filename").is_some() {
+            return None;
         }
-        rest = rest.strip_prefix(b"\r\n")?;
-        let end = find(rest, &closing)?;
-        let part = &rest[..end];
-        rest = &rest[end + closing.len()..];
-        let split = find(part, b"\r\n\r\n")?;
-        let head = String::from_utf8_lossy(&part[..split]).into_owned();
-        let value = String::from_utf8_lossy(&part[split + 4..]).into_owned();
-        let mut name = None;
-        for line in head.split("\r\n") {
-            let lower = line.to_ascii_lowercase();
-            if !lower.starts_with("content-disposition:") {
-                continue;
-            }
-            if lower.contains("filename") {
-                return None;
-            }
-            let at = lower.find("name=\"")?;
-            let tail = &line[at + 6..];
-            name = Some(tail[..tail.find('"')?].to_owned());
-        }
-        pairs.push((newlines(&name?), newlines(&value)));
+        let name = String::from_utf8_lossy(&fields.get("name")?.value).into_owned();
+        let content = &bytes[content_at..];
+        let content = content.strip_suffix(b"\r\n").unwrap_or(content);
+        let value = String::from_utf8_lossy(content).into_owned();
+        pairs.push((newlines(&name), newlines(&value)));
     }
+    Some(pairs)
 }
 
 #[cfg(test)]
@@ -459,6 +449,12 @@ mod tests {
 
     fn url(text: &str) -> Url {
         Url::parse(text).expect("url")
+    }
+
+    /// One field, or none.
+    fn read_form(content_type: Option<&[u8]>, body: &[u8]) -> Option<Sent> {
+        let fields: Vec<&[u8]> = content_type.into_iter().collect();
+        super::read_form(&fields, body)
     }
 
     fn boundary(forms_all: bool) -> StateBoundary {
@@ -470,7 +466,7 @@ mod tests {
             method: b"POST",
             dest: Some(b"document"),
             mode: Some(b"navigate"),
-            content_type: Some(ctype),
+            content_types: Box::leak(Box::new([ctype])),
             body: WireBody::Held(body),
         }
     }
@@ -480,7 +476,7 @@ mod tests {
             method: b"GET",
             dest: Some(dest),
             mode: Some(b"cors"),
-            content_type: None,
+            content_types: &[],
             body: WireBody::Absent,
         }
     }
@@ -675,7 +671,7 @@ mod tests {
                 method,
                 dest: Some(dest),
                 mode: Some(mode),
-                content_type: Some(FORM),
+                content_types: &[FORM],
                 body: WireBody::Held(b"q=x"),
             };
             assert_eq!(b.judge(&u, &req).as_deref(), Some("post-form"));
@@ -685,7 +681,7 @@ mod tests {
             method: b"POST",
             dest: None,
             mode: None,
-            content_type: Some(FORM),
+            content_types: &[FORM],
             body: WireBody::Held(b"q=x"),
         };
         assert_eq!(b.judge(&u, &req).as_deref(), Some("post-form"));
@@ -740,7 +736,7 @@ mod tests {
             Some("form-too-large")
         );
         let text = WireRequest {
-            content_type: Some(b"text/plain"),
+            content_types: &[b"text/plain"],
             ..post(b"q=x", FORM)
         };
         assert_eq!(b.judge(&u, &text).as_deref(), Some("form-changed"));
@@ -776,6 +772,204 @@ mod tests {
                 .as_deref(),
             Some("form-changed")
         );
+    }
+
+    /// bn-26rd (review th-15xpz8): a multipart body is read by the shared
+    /// strict reader, so a false close, a decoy boundary parameter or a
+    /// look-alike parameter name cannot make the guard read fewer or other
+    /// fields than the server does.
+    #[test]
+    fn multipart_is_read_like_a_server_reads_it() {
+        let ct = b"multipart/form-data; boundary=B";
+        let safe = "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\n1\r\n";
+        let pass = "--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nx\r\n";
+        let pairs = |ct: &[u8], body: &str| read_form(Some(ct), body.as_bytes()).map(|s| s.pairs);
+        let one = |n: &str, v: &str| vec![(n.to_owned(), v.to_owned())];
+        // A good body.
+        assert_eq!(
+            pairs(ct, &format!("{safe}--B--\r\n")),
+            Some(one("safe", "1"))
+        );
+        // `--B--junk` is not a close: the guard sees the later field too.
+        let body = format!("{safe}--B--junk\r\n{pass}--B--\r\n");
+        let got = pairs(ct, &body).expect("read");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[1].0, "password");
+        let b = boundary(true);
+        b.approve(FormApproval {
+            multipart: true,
+            ..approval(&[("safe", "1")])
+        });
+        assert!(
+            b.judge(&url("http://a.test/f"), &post(body.as_bytes(), ct))
+                .is_some()
+        );
+        // Only a false close: no close at all.
+        assert!(pairs(ct, &format!("{safe}--B--junk")).is_none());
+        // A look-alike name: the exact `name` is the field.
+        let body = "--B\r\nContent-Disposition: form-data; xname=\"safe\"; name=\"password\"\r\n\r\nx\r\n--B--\r\n";
+        assert_eq!(pairs(ct, body), Some(one("password", "x")));
+        // Repeated name, folded header, repeated disposition: refused.
+        for body in [
+            "--B\r\nContent-Disposition: form-data; name=\"safe\"; name=\"password\"\r\n\r\nx\r\n--B--\r\n",
+            "--B\r\nContent-Disposition: form-data;\r\n name=\"password\"\r\n\r\nx\r\n--B--\r\n",
+            "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nx\r\n--B--\r\n",
+        ] {
+            assert!(pairs(ct, body).is_none(), "{body}");
+        }
+        // The boundary is the only parameter (a charset aside), once, and the
+        // word occurs once (round 14, th-1g2rmg): `xboundary`, a note, a
+        // second one are refused, and (round 15) so is a space around `=`.
+        let good = format!("{safe}--B--\r\n");
+        assert!(pairs(b"multipart/form-data; boundary = B", &good).is_none());
+        assert_eq!(
+            pairs(b"multipart/form-data; boundary=B; charset=utf-8", &good),
+            Some(one("safe", "1"))
+        );
+        for bad in [
+            &b"multipart/form-data; xboundary=Z; boundary = B"[..],
+            b"multipart/form-data; notboundary=Z; boundary=B",
+            b"multipart/form-data; note=\"boundary=Z\"; boundary=B",
+            b"multipart/form-data; boundary=B; charset=\"BOUNDARY\"",
+        ] {
+            assert!(pairs(bad, &good).is_none(), "{bad:?}");
+        }
+        assert!(pairs(b"multipart/form-data; xboundary=B", &good).is_none());
+        assert!(pairs(b"multipart/form-data; boundary=B; boundary=C", &good).is_none());
+        assert!(pairs(b"multipart/form-data; boundary=", &good).is_none());
+    }
+
+    /// bn-26rd (review th-3c3rev, th-370rrl): a continued name or file name
+    /// is no field the guard can name, and parameter text never picks the
+    /// reader.
+    #[test]
+    fn continued_names_and_parameter_text_do_not_fool_the_guard() {
+        let ct = b"multipart/form-data; boundary=B";
+        for spec in [
+            "name=\"note\"; name*0=\"pass\"; name*1=\"word\"",
+            "name*0*=utf-8''pa; name*1*=ss",
+            "name=\"note\"; filename*0=\"a\"",
+            "name=\"note\"; names=\"x\"",
+        ] {
+            let body =
+                format!("--B\r\nContent-Disposition: form-data; {spec}\r\n\r\nx\r\n--B--\r\n");
+            assert!(read_form(Some(ct), body.as_bytes()).is_none(), "{spec}");
+        }
+        let good = b"--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\n1\r\n--B--\r\n";
+        // A form marker in a parameter does not make a multipart body a form.
+        let marked = b"multipart/form-data; boundary=B; note=\"application/x-www-form-urlencoded\"";
+        // (Round 14, th-1g2rmg: a parameter beyond `boundary` and `charset`
+        // is ambiguous, so this is a changed form.)
+        assert!(read_form(Some(marked), good).is_none());
+        // A longer type, an unterminated quote and a cut type are no form.
+        assert!(read_form(Some(b"application/x-www-form-urlencoded-x"), b"a=b").is_none());
+        assert!(read_form(Some(b"application/x-www-form-urlencoded; a=\"b"), b"a=b").is_none());
+        assert!(read_form(Some(b"nonsense"), b"a=b").is_none());
+    }
+
+    /// bn-26rd (review th-r57qxj): an extended or look-alike boundary, and
+    /// a charset the guard cannot read, make the form unreadable.
+    #[test]
+    fn an_extended_boundary_or_other_charset_is_a_changed_form() {
+        let body = b"--Real\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--Real--\r\n";
+        for ct in [
+            &b"multipart/form-data; boundary=Real; boundary*=utf-8''Real"[..],
+            b"multipart/form-data; boundary*=utf-8''Real; boundary=Real",
+            b"multipart/form-data; boundary*0=\"Re\"; boundary*1=\"al\"",
+            b"multipart/form-data; boundary=Real; x*=1",
+            b"multipart/form-data; boundary=Real; boundary2=x",
+        ] {
+            assert!(read_form(Some(ct), body).is_none(), "{ct:?}");
+        }
+        assert!(read_form(Some(b"multipart/form-data; boundary=Real"), body).is_some());
+    }
+
+    /// bn-26rd (review th-3ib4u6): a backslash in a quoted boundary or in a
+    /// disposition parameter makes the form unreadable.
+    #[test]
+    fn a_backslash_in_a_quoted_parameter_is_a_changed_form() {
+        let nested = b"--BC\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\n--B\\C\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nx\r\n--B\\C--\r\n\r\n--BC--\r\n";
+        for ct in [
+            &br#"multipart/form-data; boundary="B\C""#[..],
+            br#"multipart/form-data; boundary="B\"C""#,
+            br"multipart/form-data; boundary=B\C",
+        ] {
+            assert!(read_form(Some(ct), nested).is_none(), "{ct:?}");
+        }
+        assert!(read_form(Some(br#"multipart/form-data; boundary="BC""#), nested).is_some());
+        for d in [
+            &br#"form-data; name="pass\word""#[..],
+            br#"form-data; name="a"; filename="a\b""#,
+        ] {
+            let mut body = b"--B\r\nContent-Disposition: ".to_vec();
+            body.extend_from_slice(d);
+            body.extend_from_slice(b"\r\n\r\nv\r\n--B--\r\n");
+            assert!(read_form(Some(b"multipart/form-data; boundary=B"), &body).is_none());
+        }
+    }
+
+    /// bn-26rd (reviews th-pilve3, th-3gqlo0, th-34bbbf): bare LF delimiters,
+    /// part headers outside the allow list and a raw `;` in a form make it a
+    /// changed form.
+    #[test]
+    fn mixed_endings_part_headers_and_semicolons_are_a_changed_form() {
+        let ct = Some(&b"multipart/form-data; boundary=B"[..]);
+        let cases: [(&str, &str); 11] = [
+            // th-pilve3: a delimiter after a bare LF (start, preamble, inside a part, after the close).
+            (
+                "lf frame first",
+                "--B\nContent-Disposition: form-data; name=\"password\"\n\nSECRET\n--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\r\n--B--\r\n",
+            ),
+            (
+                "lf in preamble",
+                "pre\n--B\nContent-Disposition: form-data; name=\"password\"\n\nSECRET\n--B--\n--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\r\n--B--\r\n",
+            ),
+            (
+                "lf inside a part",
+                "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\n--B\nContent-Disposition: form-data; name=\"password\"\n\nSECRET\r\n--B--\r\n",
+            ),
+            (
+                "lf after the close",
+                "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\nok\r\n--B--\r\nepilogue\n--B\nContent-Disposition: form-data; name=\"password\"\n\nSECRET\n--B--\n",
+            ),
+            // th-3gqlo0: part headers outside the allow list.
+            (
+                "quoted-printable",
+                "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nBearer=20SECRET\r\n--B--\r\n",
+            ),
+            (
+                "base64 part",
+                "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Transfer-Encoding: base64\r\n\r\nU0VDUkVU\r\n--B--\r\n",
+            ),
+            (
+                "utf-16 charset",
+                "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Type: text/plain;charset=utf-16le\r\n\r\nSECRET\r\n--B--\r\n",
+            ),
+            (
+                "extra header",
+                "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nX-Extra: 1\r\n\r\nSECRET\r\n--B--\r\n",
+            ),
+            (
+                "non-text field type",
+                "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Type: application/json\r\n\r\nSECRET\r\n--B--\r\n",
+            ),
+            (
+                "file with encoding",
+                "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Transfer-Encoding: base64\r\n\r\nSECRET\r\n--B--\r\n",
+            ),
+            (
+                "file with utf-16",
+                "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain; charset=utf-16\r\n\r\nSECRET\r\n--B--\r\n",
+            ),
+        ];
+        for (what, body) in cases {
+            assert!(read_form(ct, body.as_bytes()).is_none(), "{what}");
+        }
+        let body = "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nok\r\n--B--\r\n";
+        assert!(read_form(ct, body.as_bytes()).is_some());
+        let form = Some(&b"application/x-www-form-urlencoded"[..]);
+        assert!(read_form(form, b"safe=ok;is_admin=true").is_none());
+        assert!(read_form(form, b"safe=ok%3Bis_admin%3Dtrue&b=2").is_some());
     }
 
     #[test]
@@ -893,6 +1087,159 @@ mod tests {
             assert!(kept.contains("a.test"), "{kept}");
             for leak in ["SEC", "pass@", "user:"] {
                 assert!(!kept.contains(leak), "a hit keeps {leak:?}: {kept}");
+            }
+        }
+    }
+
+    /// bn-26rd (review th-cvsov5, round 12): every `Content-Type` field is
+    /// judged; a comma anywhere, or two fields, is a form that changed.
+    #[test]
+    fn two_fields_or_a_comma_in_a_content_type_is_a_changed_form() {
+        let multi: &[u8] = b"multipart/form-data; boundary=B";
+        let mp = "--B\r\nContent-Disposition: form-data; name=\"safe\"\r\n\r\n1\r\n--B--\r\n";
+        let b = boundary(true);
+        let mut approved = approval(&[("safe", "1")]);
+        approved.multipart = true;
+        // The control: one field, read and let through.
+        b.approve(approved.clone());
+        let one = WireRequest {
+            content_types: &[multi],
+            body: WireBody::Held(mp.as_bytes()),
+            ..post(b"", FORM)
+        };
+        assert_eq!(b.judge(&url("http://a.test/f"), &one), None);
+        let hostile: [&[&[u8]]; 4] = [
+            // The reviewer's one-field case.
+            &[b"multipart/form-data; boundary=B; x=y, application/x-www-form-urlencoded"],
+            &[b"multipart/form-data; boundary=B; note=\"a,b\""],
+            // Two fields, multipart then urlencoded, and the reverse.
+            &[multi, FORM],
+            &[FORM, multi],
+        ];
+        for fields in hostile {
+            b.approve(approved.clone());
+            let req = WireRequest {
+                content_types: fields,
+                body: WireBody::Held(mp.as_bytes()),
+                ..post(b"", FORM)
+            };
+            assert_eq!(
+                b.judge(&url("http://a.test/f"), &req).as_deref(),
+                Some("form-changed"),
+                "{fields:?}"
+            );
+            assert!(super::read_form(fields, mp.as_bytes()).is_none());
+        }
+        // A urlencoded body under two fields.
+        let two: &[&[u8]] = &[FORM, FORM];
+        assert!(super::read_form(two, b"a=b").is_none());
+        assert!(super::read_form(&[FORM], b"a=b").is_some());
+    }
+
+    /// bn-26rd (review th-3hxv48, round 12): 32 parameters and an 8 KiB
+    /// part header block are read; one more of either is a changed form.
+    #[test]
+    fn the_parameter_and_part_header_caps_are_exact_for_the_guard() {
+        // 32 parameters are read, 33 are not (a form type: a multipart type
+        // may carry only a boundary and a charset).
+        let ct = |n: usize| format!("application/x-www-form-urlencoded{}", "; p=1".repeat(n));
+        let read = |ct: &str, body: &str| super::read_form(&[ct.as_bytes()], body.as_bytes());
+        assert!(read(&ct(32), "a=b").is_some());
+        assert!(read(&ct(33), "a=b").is_none());
+        let ct = |_: usize| "multipart/form-data; boundary=B".to_owned();
+        let head = |len: usize| {
+            let base = "Content-Disposition: form-data; name=\"safe\"\r\nContent-Type: text/plain";
+            format!(
+                "--B\r\n{base}{}\r\n\r\n1\r\n--B--\r\n",
+                " ".repeat(len - base.len())
+            )
+        };
+        let max = multipart::MAX_PART_HEAD;
+        assert!(read(&ct(1), &head(max)).is_some());
+        assert!(read(&ct(1), &head(max + 1)).is_none());
+    }
+
+    mod gate_table {
+        use super::*;
+        include!("../../../teapot-core/src/sniff/hostile_bodies.in");
+
+        /// bn-26rd round 13 (th-cvsov5): the guard reads a form or multipart
+        /// body through the one gate only.
+        #[test]
+        fn every_hostile_type_and_body_is_a_changed_form_and_every_clean_one_is_read() {
+            for (what, types, body) in hostile_bodies() {
+                let fields: Vec<&[u8]> = types.iter().map(Vec::as_slice).collect();
+                assert!(super::super::read_form(&fields, &body).is_none(), "{what}");
+                let b = boundary(true);
+                b.approve(approval(&[("password", "SECRET")]));
+                let req = WireRequest {
+                    content_types: &fields,
+                    body: WireBody::Held(&body),
+                    ..post(b"", FORM)
+                };
+                assert_eq!(
+                    b.judge(&url("http://a.test/f"), &req).as_deref(),
+                    Some("form-changed"),
+                    "{what}"
+                );
+            }
+            for (kind, (what, types, body)) in clean_bodies() {
+                let fields: Vec<&[u8]> = types.iter().map(Vec::as_slice).collect();
+                let read = super::super::read_form(&fields, &body);
+                assert_eq!(read.is_some(), kind != CleanKind::Json, "{what}");
+            }
+        }
+    }
+
+    mod php_cases {
+        include!("../../../teapot-core/src/sniff/php_cases.in");
+
+        /// bn-26rd round 14 (th-1g2rmg, th-s9c2x4): the guard reads the
+        /// strictest boundary and disposition only.
+        /// Round 15 (th-1g2rmg): only the canonical shape is read.
+        #[test]
+        fn only_the_canonical_multipart_shape_is_read() {
+            for (what, ct, body) in hostile_raw() {
+                assert!(
+                    super::super::read_form(&[ct.as_bytes()], body.as_bytes()).is_none(),
+                    "{what}"
+                );
+            }
+            for (what, ct, body, _) in real_clients() {
+                assert!(
+                    super::super::read_form(&[ct.as_bytes()], body.as_bytes())
+                        .is_some_and(|s| s.multipart),
+                    "{what}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_ambiguous_boundary_or_disposition_is_a_changed_form() {
+            for (what, ct) in boundary_cases() {
+                assert!(
+                    super::super::read_form(&[ct.as_bytes()], NESTED_BODY.as_bytes()).is_none(),
+                    "{what}"
+                );
+            }
+            assert!(
+                super::super::read_form(&[PLAIN_TYPE.as_bytes()], PLAIN_BODY.as_bytes())
+                    .is_some_and(|s| s.multipart)
+            );
+            let ct: &[&[u8]] = &[b"multipart/form-data; boundary=B"];
+            for (what, spec) in disposition_cases() {
+                let body = disposition_body(&spec);
+                assert!(
+                    super::super::read_form(ct, body.as_bytes()).is_none(),
+                    "{what}"
+                );
+            }
+            for spec in ["name=\"otp\"", "name=otp"] {
+                let body = disposition_body(spec);
+                assert!(
+                    super::super::read_form(ct, body.as_bytes()).is_some(),
+                    "{spec}"
+                );
             }
         }
     }

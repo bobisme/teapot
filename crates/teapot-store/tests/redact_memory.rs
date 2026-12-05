@@ -116,6 +116,20 @@ fn text(shape: &str) -> Vec<u8> {
     format!("password={CANARY} {shape} token={CANARY}\n").into_bytes()
 }
 
+/// A valid multipart body at the size limit: one sensitive part, then as
+/// many empty parts (seven bytes each) as fit, then a sensitive part and the
+/// close delimiter. The reader frames at most `MAX_PARTS` parts and the
+/// redactor masks from there on (bn-26rd, review th-3jf0c9), so the canary
+/// in the last part is gone and the span list stays small.
+fn dense_multipart(len: usize) -> Vec<u8> {
+    let first =
+        format!("--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{CANARY}\r\n");
+    let last = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\n{CANARY}\r\n--B--\r\n"
+    );
+    format!("{first}{}{last}", "--B\r\n\r\n".repeat(len / 7)).into_bytes()
+}
+
 #[test]
 fn exporting_hostile_bodies_holds_the_budget_and_withholds_the_canaries() {
     let plain = "text/plain";
@@ -153,6 +167,11 @@ fn exporting_hostile_bodies_holds_the_budget_and_withholds_the_canaries() {
                 "[password=".repeat(len() / 20),
                 "]x".repeat(len() / 20)
             )),
+        ),
+        (
+            "multipart: dense valid parts (th-3jf0c9)",
+            "multipart/form-data; boundary=B",
+            dense_multipart(len()),
         ),
         (
             "JSON: deep arrays",

@@ -1,0 +1,137 @@
+// Cases shared by the tests of every consumer of the body gate
+// (`readable_body`, bn-26rd round 13, reviews th-cvsov5 and th-35gk5r). The
+// file is `include!`d, so each consumer runs the same table.
+
+/// A `Content-Type` and body case: what it is, every `Content-Type` field,
+/// and the body.
+pub type BodyCase = (String, Vec<Vec<u8>>, Vec<u8>);
+
+/// Which clean case it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CleanKind {
+    Form,
+    Json,
+    Multipart,
+}
+
+const HOSTILE_FORM: &str = "application/x-www-form-urlencoded";
+const HOSTILE_MULTI: &str = "multipart/form-data; boundary=B";
+const HOSTILE_FORM_BODY: &[u8] = b"password=SECRET&a=1";
+const HOSTILE_JSON_BODY: &[u8] = b"{\"password\":\"SECRET\"}";
+const HOSTILE_MULTI_BODY: &[u8] =
+    b"--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nSECRET\r\n--B--\r\n";
+
+/// Clean cases: still read, by every consumer.
+pub fn clean_bodies() -> Vec<(CleanKind, BodyCase)> {
+    let one = |t: &str| vec![t.as_bytes().to_vec()];
+    vec![
+        (
+            CleanKind::Form,
+            ("form".to_owned(), one(HOSTILE_FORM), HOSTILE_FORM_BODY.to_vec()),
+        ),
+        (
+            CleanKind::Form,
+            (
+                "form with a charset".to_owned(),
+                one("application/x-www-form-urlencoded; charset=UTF-8"),
+                HOSTILE_FORM_BODY.to_vec(),
+            ),
+        ),
+        (
+            CleanKind::Json,
+            ("json".to_owned(), one("application/json"), HOSTILE_JSON_BODY.to_vec()),
+        ),
+        (
+            CleanKind::Json,
+            (
+                "+json".to_owned(),
+                one("application/vnd.api+json"),
+                HOSTILE_JSON_BODY.to_vec(),
+            ),
+        ),
+        (
+            CleanKind::Multipart,
+            ("multipart".to_owned(), one(HOSTILE_MULTI), HOSTILE_MULTI_BODY.to_vec()),
+        ),
+    ]
+}
+
+/// Hostile cases: no consumer may read any of them.
+pub fn hostile_bodies() -> Vec<BodyCase> {
+    let mut out: Vec<BodyCase> = Vec::new();
+    let mut add = |what: String, types: Vec<String>, body: &[u8]| {
+        out.push((
+            what,
+            types.into_iter().map(String::into_bytes).collect(),
+            body.to_vec(),
+        ));
+    };
+    // The type is wrong: a charset repeated or unreadable, a cut value, a
+    // malformed or overlong parameter list, a list of types.
+    let many = "; p=1".repeat(33);
+    let long = format!("; x={}", "a".repeat(300));
+    let suffixes: [(&str, String); 10] = [
+        ("repeated charset", "; charset=utf-8; charset=utf-8".to_owned()),
+        ("utf-16", "; charset=utf-16".to_owned()),
+        ("latin-1", "; charset=latin-1".to_owned()),
+        ("unknown charset", "; charset=x-weird".to_owned()),
+        ("cut over 256 bytes", long),
+        ("malformed parameter", "; a=\"b".to_owned()),
+        ("33 parameters", many),
+        ("a comma list", ", text/plain".to_owned()),
+        ("a quoted comma", "; n=\"a,b\"".to_owned()),
+        ("a bare backslash", "; n=a\\b".to_owned()),
+    ];
+    for (kind, base, body) in [
+        ("form", HOSTILE_FORM, HOSTILE_FORM_BODY),
+        ("multipart", HOSTILE_MULTI, HOSTILE_MULTI_BODY),
+    ] {
+        for (what, suffix) in &suffixes {
+            add(
+                format!("{kind}: {what}"),
+                vec![format!("{base}{suffix}")],
+                body,
+            );
+        }
+    }
+    // Two fields.
+    add(
+        "multipart then urlencoded".to_owned(),
+        vec![HOSTILE_MULTI.to_owned(), HOSTILE_FORM.to_owned()],
+        HOSTILE_MULTI_BODY,
+    );
+    add(
+        "urlencoded then multipart".to_owned(),
+        vec![HOSTILE_FORM.to_owned(), HOSTILE_MULTI.to_owned()],
+        HOSTILE_FORM_BODY,
+    );
+    add(
+        "urlencoded twice".to_owned(),
+        vec![HOSTILE_FORM.to_owned(), HOSTILE_FORM.to_owned()],
+        HOSTILE_FORM_BODY,
+    );
+    // The type is fine, the body is in another encoding.
+    let wide = |s: &[u8]| -> Vec<u8> { s.iter().flat_map(|&b| [b, 0]).collect() };
+    let with = |prefix: &[u8], s: &[u8]| -> Vec<u8> { [prefix, s].concat() };
+    for (kind, ct, body) in [
+        ("form", HOSTILE_FORM, HOSTILE_FORM_BODY),
+        ("json", "application/json", HOSTILE_JSON_BODY),
+        ("multipart", HOSTILE_MULTI, HOSTILE_MULTI_BODY),
+    ] {
+        add(format!("{kind}: UTF-16LE BOM"), vec![ct.to_owned()], &with(&[0xff, 0xfe], body));
+        add(format!("{kind}: UTF-16BE BOM"), vec![ct.to_owned()], &with(&[0xfe, 0xff], body));
+        add(
+            format!("{kind}: UTF-32BE BOM"),
+            vec![ct.to_owned()],
+            &with(&[0, 0, 0xfe, 0xff], body),
+        );
+        add(format!("{kind}: wide text, no BOM"), vec![ct.to_owned()], &wide(body));
+    }
+    for (kind, ct, body) in [
+        ("form", HOSTILE_FORM, HOSTILE_FORM_BODY),
+        ("json", "application/json", HOSTILE_JSON_BODY),
+    ] {
+        add(format!("{kind}: NUL in the body"), vec![ct.to_owned()], &with(body, &[0]));
+    }
+    out
+}

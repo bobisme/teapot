@@ -753,11 +753,12 @@ impl JobTraffic {
             None if !declared => super::boundary::WireBody::Absent,
             None => super::boundary::WireBody::Streamed,
         };
+        let content_types: Vec<&[u8]> = headers.get_all(b"content-type").collect();
         let request = super::boundary::WireRequest {
             method: line.method.0.as_slice(),
             dest: headers.get(b"sec-fetch-dest"),
             mode: headers.get(b"sec-fetch-mode"),
-            content_type: headers.get(b"content-type"),
+            content_types: &content_types,
             body,
         };
         let rule = boundary.judge(&url, &request)?;

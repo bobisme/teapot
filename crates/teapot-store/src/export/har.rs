@@ -265,9 +265,11 @@ fn request_json(
                         bytes.clone()
                     }
                 };
-                let form = mime_type
-                    .to_ascii_lowercase()
-                    .starts_with("application/x-www-form-urlencoded");
+                // The media type alone, never a parameter's text.
+                let form = mime_type.split(';').next().is_some_and(|t| {
+                    t.trim()
+                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                });
                 let params: Option<Vec<Value>> = form.then(|| form_params(&plain)).flatten();
                 if let Some(params) = params {
                     post.insert("params".into(), Value::Array(params));

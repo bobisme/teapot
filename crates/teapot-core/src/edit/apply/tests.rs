@@ -692,3 +692,44 @@ fn a_method_edit_that_fails_never_shows_the_method() {
     assert!(!shown.contains("OPAQUE"), "{shown}");
     assert!(shown.contains("--set method:="), "{shown}");
 }
+
+// ---- round 13: one gate, one table (th-cvsov5, th-35gk5r) ---------------------
+
+mod gate_table {
+    use super::*;
+    include!("../../sniff/hostile_bodies.in");
+
+    fn raw(types: &[Vec<u8>], body: &[u8]) -> Vec<u8> {
+        let mut raw = format!(
+            "POST /u HTTP/1.1\r\nHost: t.example\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+        .into_bytes();
+        for t in types {
+            raw.extend_from_slice(b"Content-Type: ");
+            raw.extend_from_slice(t);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(body);
+        raw
+    }
+
+    #[test]
+    fn a_form_edit_needs_a_type_the_gate_reads_as_a_form() {
+        for edit in ["form:a=2", "form-:a"] {
+            let list = edits(&[edit], &[], None);
+            for (what, types, body) in hostile_bodies() {
+                let err = run(&raw(&types, &body), &list).expect_err(&what);
+                assert!(
+                    matches!(err.kind, ApplyErrorKind::NotAForm { .. }),
+                    "{what}: {err}"
+                );
+            }
+            for (kind, (what, types, body)) in clean_bodies() {
+                let done = run(&raw(&types, &body), &list);
+                assert_eq!(done.is_ok(), kind == CleanKind::Form, "{what}");
+            }
+        }
+    }
+}

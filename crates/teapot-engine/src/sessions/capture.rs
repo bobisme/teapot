@@ -766,7 +766,20 @@ pub fn build(
         .iter()
         .map(&mut strip)
         .collect::<Result<Vec<_>, _>>()?;
-    let recognised = recognise_flow(login).ok_or(CaptureError::NotALogin(id))?;
+    // A login whose body teapot cannot read is no login it can recognise;
+    // it is refused for that reason, which names the part (bn-26rd, with the
+    // one body gate: a doubted body reads no fields).
+    let recognised = recognise_flow(login).ok_or_else(|| {
+        unchecked
+            .get(&id.0)
+            .map_or(CaptureError::NotALogin(id), |why| {
+                CaptureError::Unwritable {
+                    flow: id,
+                    part: why.part.clone(),
+                    why: why.why.clone(),
+                }
+            })
+    })?;
     let destination = login
         .flow
         .destination

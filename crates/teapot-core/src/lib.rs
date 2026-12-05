@@ -33,6 +33,8 @@ pub mod leads;
 pub mod macros;
 pub mod minimise;
 pub mod mode;
+// bn-26rd: the one strict multipart reader (framing, part headers, boundary).
+pub mod multipart;
 pub mod names;
 // bn-272e (M3, notes/m3-layout.md): noise classification.
 pub mod noise;

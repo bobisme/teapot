@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 
-use memchr::memmem;
 use serde_json::Value;
 
 use super::path::{PathVar, is_variable_name};
@@ -54,7 +53,13 @@ impl Collector {
 
     /// Adds one parameter; names and value are capped here, the occurrence
     /// is counted by the caller of the collector at the end.
+    ///
+    /// A cut name or value sets `truncated` (bn-24zw): bytes dropped here
+    /// never reach the secret lists a caller builds from the analysis.
     fn add(&mut self, mut param: Param) {
+        self.truncated |= param.shape_name.len() > MAX_NAME
+            || param.name.len() > MAX_NAME
+            || param.value.len() > MAX_VALUE;
         param.shape_name = cap(param.shape_name, MAX_NAME);
         self.key_name(param.location, &param.shape_name);
         if !self.room() {
@@ -142,6 +147,11 @@ pub fn pairs(out: &mut Collector, location: Location, part: Part, raw: &[u8], ma
         out.truncated = true;
     }
     let raw = raw.get(..max).unwrap_or(raw);
+    // bn-26rd (review th-34bbbf): a raw `;` may separate pairs on some
+    // servers; the reading is not proven.
+    if raw.contains(&b';') {
+        out.truncated = true;
+    }
     let mut start = 0;
     for pair in raw.split(|&b| b == b'&') {
         let at = start;
@@ -151,6 +161,8 @@ pub fn pairs(out: &mut Collector, location: Location, part: Part, raw: &[u8], ma
         }
         let (name, value) = split_pair(pair);
         let value_start = at + pair.len() - value.len();
+        // Bytes cut before decoding are lost whatever the decoded length.
+        out.truncated |= name.len() > 4 * MAX_NAME || value.len() > 4 * MAX_VALUE;
         let name = percent_decode(&String::from_utf8_lossy(cap_bytes(name, 4 * MAX_NAME)));
         if name.is_empty() {
             continue;
@@ -189,6 +201,7 @@ pub fn cookies(out: &mut Collector, headers: &Headers) {
             if name.is_empty() {
                 continue;
             }
+            out.truncated |= name.len() > MAX_NAME || value.len() > MAX_VALUE;
             let name = String::from_utf8_lossy(cap_bytes(name, MAX_NAME)).into_owned();
             let value = String::from_utf8_lossy(cap_bytes(value, MAX_VALUE));
             out.add(plain(Location::Cookie, name.clone(), name, &value));
@@ -205,6 +218,7 @@ pub fn headers(out: &mut Collector, headers: &Headers) {
         else {
             continue;
         };
+        out.truncated |= header.value().len() > MAX_VALUE;
         let value = String::from_utf8_lossy(cap_bytes(header.value(), MAX_VALUE));
         out.add(plain(
             Location::Header,
@@ -248,6 +262,7 @@ pub fn json(out: &mut Collector, body: &[u8]) -> Option<String> {
             Value::Object(map) if !map.is_empty() && concrete.len() < MAX_JSON_DEPTH => map
                 .iter()
                 .map(|(k, v)| {
+                    out.truncated |= k.len() > MAX_NAME;
                     let keyed = if is_variable_name(k.as_bytes()) {
                         Segment::Key("{id}".to_owned())
                     } else {
@@ -292,10 +307,12 @@ fn emit_leaf(out: &mut Collector, leaf: &Value, concrete: Vec<Segment>, keyed: &
         return;
     }
     let value = match leaf {
-        Value::String(text) => cap(text.clone(), MAX_VALUE),
+        Value::String(text) => text.clone(),
         Value::Null => "null".to_owned(),
-        other => cap(other.to_string(), MAX_VALUE),
+        other => other.to_string(),
     };
+    out.truncated |= value.len() > MAX_VALUE;
+    let value = cap(value, MAX_VALUE);
     let path = JsonPath::new(concrete);
     let name = path.rooted().to_string();
     let mut param = plain(Location::Json, name, shape_name, &value);
@@ -306,158 +323,100 @@ fn emit_leaf(out: &mut Collector, leaf: &Value, concrete: Vec<Segment>, keyed: &
 /// A `multipart/form-data` body: one parameter per part with a `name` in
 /// its `Content-Disposition`. A file part's value is its file name, not its
 /// content. At most the first [`MAX_BODY`] bytes are read.
-pub fn multipart(out: &mut Collector, body: &[u8], boundary: &str) {
-    if boundary.is_empty() || boundary.len() > 200 {
-        return;
-    }
-    if body.len() > MAX_BODY {
+///
+/// The one strict reader (`crate::multipart`) frames the body by RFC 2046
+/// and reads the part headers, so a part value that holds `--<boundary>` is
+/// not split. Whatever it cannot prove a server reads the same way sets
+/// `truncated`, the signal that not everything was read:
+///
+/// * no boundary (`None`), an empty one or one over 200 bytes, or a
+///   `Content-Type` that was `header_cut` before its parameters ended;
+/// * a body over [`MAX_BODY`];
+/// * no delimiter, a bare-LF body (it has none), no close delimiter;
+/// * a part header block with a folded line, a bare LF, a duplicate
+///   `Content-Disposition`, or one that has no blank CRLF line; a
+///   disposition with an unterminated quote, a repeated `name` or
+///   `filename`, or more fields or bytes than are read.
+pub fn multipart(out: &mut Collector, body: &[u8], boundary: Option<&str>, header_cut: bool) {
+    // The size check comes first: a body that cannot be read whole is cut
+    // whatever its boundary is.
+    if body.len() > MAX_BODY || header_cut {
         out.truncated = true;
     }
     let body = cap_bytes(body, MAX_BODY);
-    let delimiter = [b"--", boundary.as_bytes()].concat();
-    let finder = memmem::Finder::new(&delimiter);
-    let Some(mut at) = finder.find(body) else {
+    let Some(boundary) = boundary else {
+        out.truncated = true;
         return;
     };
-    let mut parts = 0usize;
-    loop {
-        let after = at + delimiter.len();
-        if body.get(after..after + 2) == Some(b"--") {
-            break;
-        }
-        let Some(eol) = memchr::memchr(b'\n', &body[after..]) else {
-            break;
-        };
-        let start = after + eol + 1;
-        let next = finder.find(&body[start..]).map(|n| start + n);
-        let part = &body[start..next.unwrap_or(body.len())];
-        parts += 1;
-        if parts > 2 * MAX_PARAMS {
-            out.truncated = true;
-            break;
-        }
-        part_param(out, part, start);
-        match next {
-            Some(n) => at = n,
-            None => break,
-        }
+    if boundary.is_empty() || boundary.len() > crate::multipart::MAX_BOUNDARY {
+        out.truncated = true;
+        return;
+    }
+    if body.is_empty() {
+        return;
+    }
+    let framed = crate::multipart::frame(body, boundary, 2 * MAX_PARAMS);
+    // No delimiter, no close delimiter or too many parts: the last part may
+    // be cut, or the server may read a different body.
+    out.truncated |= !framed.whole();
+    for part in &framed.parts {
+        part_param(out, &body[part.start..part.end], part.start);
     }
 }
 
 /// One part, which starts at byte `base` of the body.
 fn part_param(out: &mut Collector, part: &[u8], base: usize) {
-    let (head, content_at) = match memmem::find(part, b"\r\n\r\n") {
-        Some(n) => (&part[..n], n + 4),
-        None => match memmem::find(part, b"\n\n") {
-            Some(n) => (&part[..n], n + 2),
-            None => return,
-        },
+    use crate::multipart::{disposition, disposition_fields, split_head};
+    let Ok((head, content_at)) = split_head(part) else {
+        // No blank CRLF line ends the headers (a bare-LF one included): a
+        // server might read the part in another way.
+        out.truncated = true;
+        return;
+    };
+    let value = match disposition(head) {
+        Ok(Some((_, value))) => value,
+        Ok(None) => return,
+        Err(_) => {
+            out.truncated = true;
+            return;
+        }
     };
     let content = &part[content_at..];
-    let content = content
-        .strip_suffix(b"\r\n")
-        .or_else(|| content.strip_suffix(b"\n"))
-        .unwrap_or(content);
-    let Some(disposition) = head.split(|&b| b == b'\n').find_map(|line| {
-        let line = line.trim_ascii();
-        let colon = line.iter().position(|&b| b == b':')?;
-        line[..colon]
-            .trim_ascii()
-            .eq_ignore_ascii_case(b"content-disposition")
-            .then(|| &line[colon + 1..])
-    }) else {
+    let content = content.strip_suffix(b"\r\n").unwrap_or(content);
+    let fields = disposition_fields(value, 4 * MAX_NAME);
+    out.truncated |= fields.doubtful();
+    if fields.ambiguous {
+        return;
+    }
+    let Some(name) = fields.get("name") else {
         return;
     };
-    let (fields, cut) = disposition_fields(disposition);
-    out.truncated |= cut;
-    let Some(name) = fields.iter().find(|(k, _)| k == "name").map(|(_, v)| v) else {
-        return;
-    };
+    let name = String::from_utf8_lossy(&name.value).into_owned();
     if name.is_empty() {
         return;
     }
-    let (value, value_range) = match fields.iter().find(|(k, _)| k == "filename") {
-        Some((_, filename)) => (filename.clone(), None),
-        None => (
-            String::from_utf8_lossy(cap_bytes(content, MAX_VALUE)).into_owned(),
-            range(
-                Part::Body,
-                base + content_at,
-                base + content_at + content.len(),
-            ),
-        ),
-    };
-    let name = cap(name.clone(), MAX_NAME);
+    if fields.get("filename").is_none() {
+        out.truncated |= content.len() > MAX_VALUE;
+    }
+    let (value, value_range) = fields.get("filename").map_or_else(
+        || {
+            (
+                String::from_utf8_lossy(cap_bytes(content, MAX_VALUE)).into_owned(),
+                range(
+                    Part::Body,
+                    base + content_at,
+                    base + content_at + content.len(),
+                ),
+            )
+        },
+        |filename| (String::from_utf8_lossy(&filename.value).into_owned(), None),
+    );
+    out.truncated |= name.len() > MAX_NAME;
+    let name = cap(name, MAX_NAME);
     let shape_name = pair_shape_name(&name);
     let mut param = plain(Location::Multipart, name, shape_name, &value);
     param.value_range = value_range;
     out.add(param);
-}
-
-/// `form-data; name="a"; filename="b.txt"` as lower-case keys and values,
-/// quotes removed (a backslash escapes the next character). At most 16
-/// fields.
-fn disposition_fields(raw: &[u8]) -> (Vec<(String, String)>, bool) {
-    let text = String::from_utf8_lossy(cap_bytes(raw, 4 * MAX_NAME));
-    let mut fields = Vec::new();
-    let mut chars = text.chars().peekable();
-    while fields.len() < 16 {
-        // Key up to `=` or `;`.
-        let mut key = String::new();
-        while let Some(&c) = chars.peek() {
-            if c == '=' || c == ';' {
-                break;
-            }
-            key.push(c);
-            chars.next();
-        }
-        let mut value = String::new();
-        if chars.peek() == Some(&'=') {
-            chars.next();
-            while chars.peek() == Some(&' ') {
-                chars.next();
-            }
-            if chars.peek() == Some(&'"') {
-                chars.next();
-                while let Some(c) = chars.next() {
-                    match c {
-                        '\\' => {
-                            if let Some(escaped) = chars.next() {
-                                value.push(escaped);
-                            }
-                        }
-                        '"' => break,
-                        _ => value.push(c),
-                    }
-                }
-                while let Some(&c) = chars.peek() {
-                    if c == ';' {
-                        break;
-                    }
-                    chars.next();
-                }
-            } else {
-                while let Some(&c) = chars.peek() {
-                    if c == ';' {
-                        break;
-                    }
-                    value.push(c);
-                    chars.next();
-                }
-            }
-        }
-        let key = key.trim().to_ascii_lowercase();
-        if !key.is_empty() {
-            fields.push((key, value.trim().to_owned()));
-        }
-        if chars.next().is_none() {
-            break;
-        }
-    }
-    // bn-u8x9 (review th-2n87x7): fields past the first 16, or bytes past
-    // what is read, are not read; the caller marks the analysis truncated.
-    let cut = raw.len() > 4 * MAX_NAME || chars.peek().is_some();
-    (fields, cut)
 }
 
 /// A GraphQL operation name as GraphQL writes one: `[_A-Za-z][_0-9A-Za-z]*`,
@@ -486,14 +445,22 @@ mod tests {
 
     #[test]
     fn disposition_quotes_and_escapes() {
-        let (fields, cut) = disposition_fields(br#" form-data; name="a\"b"; filename=c.txt"#);
-        assert!(!cut);
+        use crate::multipart::disposition_fields;
+        // A backslash in a quoted value is ambiguous (th-3ib4u6): the value
+        // is still read, but the disposition is doubtful.
+        let d = disposition_fields(br#" form-data; name="a\"b"; filename=c.txt"#, 1024);
+        assert!(d.doubtful());
+        let got: Vec<(&str, &[u8])> = d
+            .fields
+            .iter()
+            .map(|f| (f.key.as_str(), f.value.as_slice()))
+            .collect();
         assert_eq!(
-            fields,
+            got,
             [
-                ("form-data".to_owned(), String::new()),
-                ("name".to_owned(), "a\"b".to_owned()),
-                ("filename".to_owned(), "c.txt".to_owned()),
+                ("form-data", &b""[..]),
+                ("name", &b"a\"b"[..]),
+                ("filename", &b"c.txt"[..]),
             ]
         );
     }

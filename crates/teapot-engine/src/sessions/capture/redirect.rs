@@ -284,19 +284,21 @@ pub fn without_redirects(flow: &Loaded, budget: &Budget) -> Result<Stripped, Ove
         ))));
     }
     let analysis = shape::analyze(&input);
-    if analysis.truncated {
+    if analysis.truncated && !shape::cut_by_doubt(&input) {
         return Ok(unchanged(Some(Unchecked::truncated())));
     }
-    let mut problems: Vec<Unchecked> = Vec::new();
-    let (found, named) = structured(&input, &analysis.params);
-    problems.extend(named);
-    let found: Vec<(&'static str, &Param)> = found;
-    problems.extend(found.iter().find_map(|(n, p)| value_problem(&input, n, p)));
-    problems.extend(body_problem(flow, &input));
-    problems.extend(encoding_problem(&input));
-    problems.extend(raw_problem(&input, &analysis.params));
-    problems.extend(multipart_problem(&input, &analysis.params));
-    problems.extend(json_problem(&input));
+    let (found, mut problems) = body_checks(flow, &input, &analysis.params);
+    if analysis.truncated {
+        // A cut analysis removes nothing. The body gate cuts it too for a
+        // body it doubts (bn-26rd); the checks above name that better than
+        // the limit does, so the first of them wins (bn-1yqm).
+        return Ok(unchanged(Some(
+            problems
+                .into_iter()
+                .next()
+                .unwrap_or_else(Unchecked::truncated),
+        )));
+    }
     let dropped: Vec<Dropped> = found
         .iter()
         .map(|(name, p)| Dropped {
@@ -350,6 +352,25 @@ pub fn without_redirects(flow: &Loaded, budget: &Budget) -> Result<Stripped, Ove
         dropped,
         unchecked: problems.into_iter().next(),
     })
+}
+
+/// The redirect fields of `input` and every reason its body cannot be
+/// proved free of one, in the order they are reported.
+fn body_checks<'p>(
+    flow: &Loaded,
+    input: &Input<'_>,
+    params: &'p [Param],
+) -> (Vec<(&'static str, &'p Param)>, Vec<Unchecked>) {
+    let mut problems: Vec<Unchecked> = Vec::new();
+    let (found, named) = structured(input, params);
+    problems.extend(named);
+    problems.extend(found.iter().find_map(|(n, p)| value_problem(input, n, p)));
+    problems.extend(body_problem(flow, input));
+    problems.extend(encoding_problem(input));
+    problems.extend(raw_problem(input, params));
+    problems.extend(multipart_problem(input, params));
+    problems.extend(json_problem(input));
+    (found, problems)
 }
 
 /// The longest request `Content-Type` a capture reads (review th-27qsu6); a
@@ -562,6 +583,17 @@ enum BodyClass {
     Multipart,
 }
 
+/// Every `Content-Type` field of `input`: the headers' fields, or the one
+/// set by hand when it is not theirs.
+fn content_type_fields<'a>(input: &Input<'a>) -> Vec<&'a [u8]> {
+    match input.headers {
+        Some(h) if h.get(b"content-type") == input.content_type => {
+            h.get_all(b"content-type").collect()
+        }
+        _ => input.content_type.into_iter().collect(),
+    }
+}
+
 /// What `input`'s body is read as, or `None` when it is none of
 /// [`BodyClass`]: a declared type is believed (exactly
 /// `application/x-www-form-urlencoded`, `application/json` or
@@ -573,6 +605,10 @@ fn body_class(input: &Input<'_>) -> Option<BodyClass> {
         return Some(BodyClass::Empty);
     }
     if let Some(declared) = input.content_type {
+        // bn-26rd: the one body gate first (every field, the charset, the
+        // body's encoding); what it doubts is no class. Then the allow-list
+        // below, which is narrower (no `+json`).
+        sniff::readable_body(&content_type_fields(input), input.body).ok()?;
         let declared = sniff::parse_content_type(declared)?;
         return match declared.essence.as_str() {
             "application/x-www-form-urlencoded" => Some(BodyClass::Form),
@@ -705,7 +741,7 @@ fn encoding_problem(input: &Input<'_>) -> Option<Unchecked> {
             "a header that says how to read it holds an RFC 2047 encoded word, which teapot does not decode",
         ));
     }
-    let multipart = shape::multipart_boundary(input.content_type, input.body).is_some()
+    let multipart = shape::multipart_boundary(&content_type_fields(input), input.body).is_some()
         || contains(&lower, b"multipart");
     let wide = [
         &b"\x00\x00\xFE\xFF"[..],
@@ -818,7 +854,7 @@ fn multipart_problem(input: &Input<'_>, params: &[Param]) -> Option<Unchecked> {
         .content_type
         .map_or_default(<[u8]>::to_ascii_lowercase);
     let declared = contains(&content_type, b"multipart");
-    let boundary = shape::multipart_boundary(input.content_type, input.body);
+    let boundary = shape::multipart_boundary(&content_type_fields(input), input.body);
     let problem = |why: &str| Some(Unchecked::new("multipart body", why));
     let Some(boundary) = boundary else {
         return if declared && !input.body.is_empty() {
@@ -829,19 +865,11 @@ fn multipart_problem(input: &Input<'_>, params: &[Param]) -> Option<Unchecked> {
             None
         };
     };
-    if boundary.is_empty()
-        || boundary.len() > 200
-        || content_type
-            .windows(8)
-            .filter(|w| *w == b"boundary")
-            .count()
-            > 1
-        || content_type.contains(&b'*')
-        || content_type.contains(&b'\\')
-    {
-        return problem(
-            "its boundary is one teapot cannot read for certain (empty, too long, named twice or encoded)",
-        );
+    // The gate takes only a plain boundary of at most 70 bytes of
+    // `[A-Za-z0-9_.-]`, named once (bn-26rd, th-1g2rmg); a client's own
+    // boundary may hold the word `boundary` (`WebKitFormBoundary`).
+    if boundary.is_empty() || boundary.len() > 70 {
+        return problem("its boundary is one teapot cannot read for certain (empty or too long)");
     }
     let delimiter = [b"--", boundary.as_bytes()].concat();
     let body = input.body;

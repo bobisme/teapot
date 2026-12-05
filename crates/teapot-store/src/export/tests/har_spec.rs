@@ -184,7 +184,11 @@ fn binary_bodies_are_base64_and_text_bodies_are_text() {
         flow,
         bodies: &bodies,
     }];
-    let out = render(Format::Har, &items, &ExportOptions::for_format(Format::Har)).expect("har");
+    // Redacted, a body with a NUL is masked whole (bn-26rd, th-3jn7y9); the
+    // encoding is asserted on the complete export.
+    let mut options = ExportOptions::for_format(Format::Har);
+    options.redactor = None;
+    let out = render(Format::Har, &items, &options).expect("har");
     let v: Value = serde_json::from_slice(&out.bytes).expect("JSON");
     let e = &v["log"]["entries"][0];
     assert_eq!(e["response"]["content"]["encoding"], "base64");

@@ -547,3 +547,112 @@ proptest! {
         }
     }
 }
+
+/// bn-26rd (review th-1m2n94, round 12): the exact media type of the one
+/// field decides; anything near it, doubtful or doubled finds nothing.
+#[test]
+fn only_exact_types_pick_a_reader_and_a_doubtful_type_finds_nothing() {
+    let page = r#"<form><input type="hidden" name="csrf_token" value="tok-abcdef123456"></form>"#;
+    let json = r#"{"csrf_token":"tok-abcdef123456"}"#;
+    let ok = |lines: &[(&str, &str)], body: &str| !found(&headers(lines), body).is_empty();
+    // The exact types still work.
+    assert!(ok(&[HTML], page));
+    assert!(ok(&[("Content-Type", "text/html")], page));
+    assert!(ok(&[JSON], json));
+    assert!(ok(&[("Content-Type", "application/vnd.api+json")], json));
+    // Near misses, other types, duplicates and lists find nothing.
+    for (what, lines) in [
+        ("text/notjson", vec![("Content-Type", "text/notjson")]),
+        ("a longer html type", vec![("Content-Type", "text/htmlx")]),
+        (
+            "json with an html twin",
+            vec![JSON, ("Content-Type", "text/html")],
+        ),
+        (
+            "a list",
+            vec![("Content-Type", "text/plain, application/json")],
+        ),
+        (
+            "a comma in a parameter",
+            vec![("Content-Type", "application/json; note=\"a,b\"")],
+        ),
+        (
+            "a cut or malformed type",
+            vec![("Content-Type", "application/json; a=\"b")],
+        ),
+        (
+            "a charset the scanners cannot read",
+            vec![("Content-Type", "application/json; charset=utf-16")],
+        ),
+    ] {
+        assert!(!ok(&lines, json), "{what}");
+        assert!(!ok(&lines, page), "{what}");
+    }
+}
+
+#[test]
+fn substitution_reads_a_body_only_by_the_exact_type() {
+    let form = "csrf_token=old-token-123456&a=1";
+    let json = r#"{"csrf_token":"old-token-123456"}"#;
+    let swapped = |lines: &[(&str, &str)], body: &str| {
+        let (_, _, body, tags) = swap(request("POST", "/p", lines), body, "new-token-654321");
+        (body, tags)
+    };
+    // The exact types still substitute.
+    assert_eq!(swapped(&[FORM], form).1.len(), 1);
+    assert_eq!(swapped(&[JSON], json).1.len(), 1);
+    assert_eq!(
+        swapped(&[("Content-Type", "application/hal+json")], json)
+            .1
+            .len(),
+        1
+    );
+    // Near misses, duplicates, lists and doubtful types leave the body alone.
+    for (what, lines, body) in [
+        (
+            "urlencoded-evil",
+            vec![("Content-Type", "application/x-www-form-urlencoded-evil")],
+            form,
+        ),
+        ("text/notjson", vec![("Content-Type", "text/notjson")], json),
+        ("duplicates", vec![FORM, FORM], form),
+        (
+            "form and json",
+            vec![FORM, ("Content-Type", "application/json")],
+            form,
+        ),
+        (
+            "a comma list",
+            vec![(
+                "Content-Type",
+                "text/plain, application/x-www-form-urlencoded",
+            )],
+            form,
+        ),
+        (
+            "a comma in a parameter",
+            vec![(
+                "Content-Type",
+                "application/x-www-form-urlencoded; a=\"b,c\"",
+            )],
+            form,
+        ),
+        (
+            "a malformed parameter",
+            vec![("Content-Type", "application/json; a=\"b")],
+            json,
+        ),
+        (
+            "a charset the scanners cannot read",
+            vec![(
+                "Content-Type",
+                "application/x-www-form-urlencoded; charset=utf-16",
+            )],
+            form,
+        ),
+    ] {
+        let (out, tags) = swapped(&lines, body);
+        assert!(tags.is_empty(), "{what}");
+        assert_eq!(out, body, "{what}");
+    }
+}

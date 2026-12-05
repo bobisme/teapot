@@ -128,6 +128,12 @@
 //!   `--set json:...`;
 //! * `multipart` (`multipart/form-data`): each part's `name`; a file part's
 //!   value is its file name, not its content.
+//!   Delimiters follow RFC 2046: `--boundary` at the body start or after a
+//!   CRLF, then CRLF or `--` (the one reader, `crate::multipart`). A body it
+//!   cannot prove a server reads the same way sets [`Analysis::truncated`]:
+//!   no usable boundary or a cut `Content-Type`, no delimiter (a bare-LF body
+//!   has none), no close delimiter, or a part header with a folded line, a
+//!   bare LF, or a repeated `Content-Disposition`, `name` or `filename`.
 //!
 //! Each parameter also says where it is in this request, so a value can be
 //! written back to the exact place it came from (M5 insertion points,
@@ -170,7 +176,7 @@ use sha2::{Digest, Sha256};
 use crate::edit::json_path::JsonPath;
 use crate::flow::{Destination, Headers, Request};
 use crate::names::canonical::{WireHost, canonicalize_authority};
-use crate::sniff::{Kind, parse_content_type, sniff};
+use crate::sniff::{Kind, Readable, readable_body, sniff};
 
 /// Most parameters [`params`] lists for one request.
 pub const MAX_PARAMS: usize = 256;
@@ -265,6 +271,17 @@ impl<'a> Input<'a> {
             content_type: None,
             body: &[],
             headers: None,
+        }
+    }
+
+    /// Every `Content-Type` field of the request, for the body gate: the
+    /// headers' fields, or the one set by hand when it is not theirs.
+    pub(crate) fn content_types(&self) -> Vec<&'a [u8]> {
+        match self.headers {
+            Some(h) if h.get(b"content-type") == self.content_type => {
+                h.get_all(b"content-type").collect()
+            }
+            _ => self.content_type.into_iter().collect(),
         }
     }
 
@@ -721,6 +738,69 @@ pub struct Analysis {
     pub truncated: bool,
 }
 
+/// What [`body_analysis`] found.
+pub(crate) struct BodyReading {
+    /// The analysis of the body alone.
+    pub analysis: Analysis,
+    /// The body is not read as any format because nothing about it is
+    /// proven (a `Content-Type` that does not parse, a malformed parameter,
+    /// a charset or encoding the reader cannot read).
+    pub doubtful: bool,
+    /// The body is read as multipart.
+    pub multipart: bool,
+}
+
+/// The analysis of a body alone, read through the request's `Content-Type`
+/// header or headers and nothing else (bn-26rd, review th-2wyel3): a cap in
+/// the path, query, cookies or other headers does not count. Points are
+/// neither listed nor written for a multipart or XML body the reader cannot
+/// prove whole, nor for a doubtful one.
+pub(crate) fn body_analysis(headers: &crate::flow::Headers, body: &[u8]) -> BodyReading {
+    let mut only = crate::flow::Headers::new();
+    for value in headers.get_all(b"content-type") {
+        only.push(b"Content-Type", value.to_vec());
+    }
+    let contents: Vec<&[u8]> = only.get_all(b"content-type").collect();
+    let kind = body_kind(&contents, body);
+    let analysis = analyze(
+        &Input::new(b"POST", "http", "", 0, b"/")
+            .with_headers(&only)
+            .with_body(body),
+    );
+    BodyReading {
+        analysis,
+        doubtful: matches!(kind, BodyKind::Doubtful),
+        multipart: matches!(kind, BodyKind::Multipart { .. }),
+    }
+}
+
+/// Whether `query` is read cut or ambiguous (a cap, a raw `;` separator).
+/// It is analysed alone, under the fixed short path `/` (bn-26rd, review
+/// th-3mg7nc): a long path, or one with many segments, neither hides nor
+/// causes a cut of the query.
+pub(crate) fn query_cut(query: &[u8]) -> bool {
+    let mut target = Vec::with_capacity(query.len() + 2);
+    target.extend_from_slice(b"/?");
+    target.extend_from_slice(query);
+    analyze(&Input::new(b"GET", "http", "", 0, &target)).truncated
+}
+
+/// Whether `input` may be cut by a doubt rather than a limit.
+///
+/// A doubt is a body type teapot cannot prove (see [`BodyKind::Doubtful`]), a
+/// multipart body, or a raw `;` in the query or a form body. The session
+/// capture names these by its own checks (bn-1yqm) before it says "a limit".
+#[must_use]
+pub fn cut_by_doubt(input: &Input<'_>) -> bool {
+    let contents = input.content_types();
+    let semicolon = |text: &[u8]| text.contains(&b';');
+    match body_kind(&contents, input.body) {
+        BodyKind::Doubtful | BodyKind::Multipart { .. } => true,
+        BodyKind::Form => semicolon(input.body) || semicolon(input.query.unwrap_or_default()),
+        _ => semicolon(input.query.unwrap_or_default()),
+    }
+}
+
 /// The parameters of one request. Same as `analyze(input).params`.
 #[must_use]
 pub fn params(input: &Input<'_>) -> Vec<Param> {
@@ -741,14 +821,20 @@ pub fn analyze(input: &Input<'_>) -> Analysis {
         params::headers(&mut out, headers);
     }
     let mut operation = None;
-    match body_kind(input.content_type, input.body) {
+    // bn-26rd (reviews th-370rrl, th-cvsov5): the one gate decides what the
+    // body is; a type it doubts is cut, not guessed at.
+    let contents = input.content_types();
+    match body_kind(&contents, input.body) {
         BodyKind::Form => params::pairs(&mut out, Location::Form, Part::Body, input.body, MAX_BODY),
         BodyKind::Json { graphql } => {
             operation = params::json(&mut out, input.body).or(graphql);
         }
         BodyKind::GraphQl(name) => operation = name,
-        BodyKind::Multipart(boundary) => params::multipart(&mut out, input.body, &boundary),
+        BodyKind::Multipart { boundary, cut } => {
+            params::multipart(&mut out, input.body, boundary.as_deref(), cut);
+        }
         BodyKind::Other => {}
+        BodyKind::Doubtful => out.truncated = true,
     }
     if operation.is_none() {
         operation = out
@@ -808,39 +894,46 @@ enum BodyKind {
     },
     /// A bare GraphQL document and its operation name.
     GraphQl(Option<String>),
-    Multipart(String),
+    /// A multipart body: its boundary (`None` when the `Content-Type` has
+    /// no usable one) and whether the `Content-Type` was cut before its
+    /// parameters ended. The analysis says so (`truncated`) when it cannot
+    /// read the body, rather than reading none of it.
+    Multipart {
+        boundary: Option<String>,
+        cut: bool,
+    },
+    /// Not read, and cut: the `Content-Type` does not parse, was cut, has a
+    /// malformed parameter list, or the body may be in an encoding the
+    /// readers cannot read (`core::sniff::encoding_doubtful`).
+    Doubtful,
     Other,
 }
 
 /// A declared form, multipart or JSON type is believed, so that what the
 /// values look like never changes how the body is read (and so the key);
 /// with no such declaration the content decides (`core::sniff`).
-fn body_kind(content_type: Option<&[u8]>, body: &[u8]) -> BodyKind {
+fn body_kind(content_types: &[&[u8]], body: &[u8]) -> BodyKind {
     if body.is_empty() {
         return BodyKind::Other;
     }
-    let declared = content_type.and_then(parse_content_type);
-    if let Some(ct) = &declared {
-        match ct.essence.as_str() {
-            "application/x-www-form-urlencoded" => return BodyKind::Form,
-            "multipart/form-data" => {
-                return ct
-                    .boundary
-                    .clone()
-                    .map_or(BodyKind::Other, BodyKind::Multipart);
-            }
-            "application/json" => {
-                return BodyKind::Json {
-                    graphql: graphql_operation(content_type, body),
-                };
-            }
-            essence if essence.ends_with("+json") => {
-                return BodyKind::Json {
-                    graphql: graphql_operation(content_type, body),
-                };
-            }
-            _ => {}
+    let content_type = content_types.first().copied();
+    // bn-26rd (reviews th-r57qxj, th-1w24fk, th-kqe2hv, th-cvsov5): a type
+    // the gate doubts is not read as any format, and not sniffed.
+    match readable_body(content_types, body) {
+        Err(_) => return BodyKind::Doubtful,
+        Ok(Readable::Form) => return BodyKind::Form,
+        Ok(Readable::Multipart(boundary)) => {
+            return BodyKind::Multipart {
+                boundary: Some(boundary),
+                cut: false,
+            };
         }
+        Ok(Readable::Json) => {
+            return BodyKind::Json {
+                graphql: graphql_operation(content_type, body),
+            };
+        }
+        Ok(Readable::Absent | Readable::Html | Readable::Other(_)) => {}
     }
     match sniff(content_type, body).kind {
         Kind::Form => BodyKind::Form,
@@ -858,7 +951,10 @@ fn body_kind(content_type: Option<&[u8]>, body: &[u8]) -> BodyKind {
         }
         Kind::Multipart {
             boundary: Some(boundary),
-        } => BodyKind::Multipart(boundary),
+        } => BodyKind::Multipart {
+            boundary: Some(boundary),
+            cut: false,
+        },
         _ => BodyKind::Other,
     }
 }
@@ -870,11 +966,12 @@ fn body_kind(content_type: Option<&[u8]>, body: &[u8]) -> BodyKind {
 /// `None` when the body is not read as multipart. The points writer checks
 /// a payload against this one, so that what it refuses is what would end a
 /// part for the reader (bn-21ea); the session capture reads a kept step's
-/// multipart body with it (bn-1yqm).
+/// multipart body with it (bn-1yqm). `content_types` are every `Content-Type`
+/// field (bn-26rd, the one body gate).
 #[must_use]
-pub fn multipart_boundary(content_type: Option<&[u8]>, body: &[u8]) -> Option<String> {
-    match body_kind(content_type, body) {
-        BodyKind::Multipart(boundary) => Some(boundary),
+pub fn multipart_boundary(content_types: &[&[u8]], body: &[u8]) -> Option<String> {
+    match body_kind(content_types, body) {
+        BodyKind::Multipart { boundary, .. } => boundary,
         _ => None,
     }
 }

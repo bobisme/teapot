@@ -416,8 +416,9 @@ impl<'a> State<'a> {
             }
             Edit::FormRemove { name } => {
                 check_name(name)?;
-                self.check_form_content_type()?;
+                let types = self.content_types();
                 let bytes = self.working()?;
+                check_form_content_type(&types, bytes)?;
                 let out = fields::remove_pair(bytes, name)
                     .ok_or_else(|| no_such_field("form field", name, fields::pair_names(bytes)))?;
                 self.put_body(out)
@@ -446,8 +447,9 @@ impl<'a> State<'a> {
             }
             Edit::Form { name, value } => {
                 check_name(name)?;
-                self.check_form_content_type()?;
+                let types = self.content_types();
                 let bytes = self.working()?;
+                check_form_content_type(&types, bytes)?;
                 let (out, added) = fields::set_pair(bytes, name, value);
                 self.put_body(out)?;
                 self.note_added(added, index, Location::Form, name);
@@ -515,22 +517,12 @@ impl<'a> State<'a> {
         }
     }
 
-    fn check_form_content_type(&self) -> Result<(), ApplyErrorKind> {
-        let Some(content_type) = self.headers.get(b"content-type") else {
-            return Ok(());
-        };
-        let media = content_type
-            .split(|&b| b == b';')
-            .next()
-            .unwrap_or_default()
-            .trim_ascii();
-        if media.eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
-            Ok(())
-        } else {
-            Err(ApplyErrorKind::NotAForm {
-                found: clip_lossy(content_type, 60),
-            })
-        }
+    /// Every `Content-Type` field of the working request.
+    fn content_types(&self) -> Vec<Vec<u8>> {
+        self.headers
+            .get_all(b"content-type")
+            .map(<[u8]>::to_vec)
+            .collect()
     }
 
     /// The TUI's whole request: its line, headers and (decoded) body replace
@@ -600,6 +592,19 @@ const fn coding_name(coding: crate::decode::Coding) -> &'static str {
         crate::decode::Coding::Deflate => "deflate",
         crate::decode::Coding::Brotli => "br",
         crate::decode::Coding::Zstd => "zstd",
+    }
+}
+
+/// The one gate (bn-26rd, reviews th-cvsov5, th-35gk5r): a form edit needs a
+/// body that is exactly urlencoded (or has no `Content-Type`) and readable as
+/// such.
+fn check_form_content_type(types: &[Vec<u8>], body: &[u8]) -> Result<(), ApplyErrorKind> {
+    let fields: Vec<&[u8]> = types.iter().map(Vec::as_slice).collect();
+    match crate::sniff::readable_body(&fields, body) {
+        Ok(crate::sniff::Readable::Form | crate::sniff::Readable::Absent) => Ok(()),
+        _ => Err(ApplyErrorKind::NotAForm {
+            found: clip_lossy(fields.first().copied().unwrap_or_default(), 60),
+        }),
     }
 }
 

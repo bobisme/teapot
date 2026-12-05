@@ -159,7 +159,13 @@ impl Redactor {
         }
         if let Some(query) = parts.query {
             out.push(b'?');
-            out.extend_from_slice(&self.url_pairs(&u[query], depth));
+            // A raw `;` may split pairs on some servers (th-34bbbf): the
+            // whole query is masked.
+            if u[query.clone()].contains(&b';') {
+                out.extend_from_slice(MASK);
+            } else {
+                out.extend_from_slice(&self.url_pairs(&u[query], depth));
+            }
         }
         if let Some(fragment) = parts.fragment {
             out.push(b'#');

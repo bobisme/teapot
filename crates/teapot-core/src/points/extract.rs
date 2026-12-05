@@ -16,7 +16,7 @@ use crate::edit::json_path::{JsonPath, Segment};
 use crate::flow::Headers;
 use crate::shape::{self, Input, MAX_BODY, MAX_NAME, MAX_PARAMS, MAX_QUERY, Param};
 use crate::sniff::pretty::percent_decode;
-use crate::sniff::{Kind, parse_content_type, sniff};
+use crate::sniff::{Kind, Readable, readable_body, sniff};
 
 /// Most path bytes read: the inventory's limit (`shape::path::MAX_PATH`,
 /// private there; a test checks the two agree).
@@ -87,10 +87,13 @@ pub fn run(parts: &Parts<'_>, options: &Options) -> Extraction {
         out.notes.insert(Note::QueryTooLarge);
     }
     path(&mut out, input.path, analysis.shape.template());
+    // bn-26rd (review th-es91ee): a query with a raw `;` is read by some
+    // servers as more than one pair: no point of it is listed.
+    let query_cut = input.query.is_some_and(|q| q.contains(&b';'));
     for param in analysis
         .params
         .iter()
-        .filter(|p| p.location == shape::Location::Query)
+        .filter(|p| p.location == shape::Location::Query && !query_cut)
     {
         if let Some(point) = from_param(param, &input, None, &mut out.cut) {
             out.push(point);
@@ -397,25 +400,23 @@ fn headers(out: &mut Out, headers: &Headers, options: &Options) {
 /// never changes how the body is read (content sniffing alone would take
 /// `<a><b>..` for HTML); a declared form, multipart or JSON type is never
 /// XML; with any other type `core::sniff` decides from the content.
-fn xml_body(content_type: Option<&[u8]>, body: &[u8]) -> bool {
-    let declared = content_type.and_then(parse_content_type);
-    if let Some(ct) = &declared {
-        let essence = ct.essence.as_str();
-        if essence == "application/xhtml+xml" {
-            return false;
+pub(super) fn xml_body(content_types: &[&[u8]], body: &[u8]) -> bool {
+    // bn-26rd (review th-cvsov5): the one gate; a doubted type is no XML.
+    match readable_body(content_types, body) {
+        Ok(Readable::Other(essence)) => {
+            if essence == "application/xhtml+xml" {
+                return false;
+            }
+            if matches!(essence.as_str(), "application/xml" | "text/xml")
+                || essence.ends_with("+xml")
+            {
+                return true;
+            }
         }
-        if matches!(essence, "application/xml" | "text/xml") || essence.ends_with("+xml") {
-            return true;
-        }
-        if matches!(
-            essence,
-            "application/x-www-form-urlencoded" | "multipart/form-data" | "application/json"
-        ) || essence.ends_with("+json")
-        {
-            return false;
-        }
+        Ok(Readable::Absent | Readable::Html) => {}
+        Ok(Readable::Form | Readable::Json | Readable::Multipart(_)) | Err(_) => return false,
     }
-    sniff(content_type, body).kind == Kind::Xml
+    sniff(content_types.first().copied(), body).kind == Kind::Xml
 }
 
 /// Form, JSON and multipart points from the inventory, or XML leaves.
@@ -424,7 +425,11 @@ fn body(out: &mut Out, params: &[Param], input: &Input<'_>) {
     if body.is_empty() {
         return;
     }
-    let is_xml = xml_body(input.content_type, body);
+    // bn-26rd (review th-2wyel3): a body the reader cannot prove whole (a cut
+    // header, a cap, a missing close, a Content-Type that does not parse, a
+    // charset it cannot read) lists no point: the writer would splice at
+    // a place another reader may not share.
+    let is_xml = xml_body(&input.content_types(), body);
     let readable = is_xml
         || !params.is_empty()
         || matches!(
@@ -434,13 +439,25 @@ fn body(out: &mut Out, params: &[Param], input: &Input<'_>) {
     if body.len() > MAX_BODY && readable {
         out.notes.insert(Note::BodyTooLarge);
     }
+    if let Some(headers) = input.headers {
+        let read = shape::body_analysis(headers, body);
+        if read.doubtful || (read.analysis.truncated && (read.multipart || is_xml)) {
+            return;
+        }
+    }
+    // bn-26rd (review th-es91ee): a form read cut, for any reason, lists no
+    // point: the writer would splice into a body another reader parses
+    // differently.
+    let form_cut = input
+        .headers
+        .is_some_and(|h| shape::body_analysis(h, body).analysis.truncated);
     let body_params: Vec<&Param> = params
         .iter()
         .filter(|p| {
             matches!(
                 p.location,
-                shape::Location::Form | shape::Location::Json | shape::Location::Multipart
-            )
+                shape::Location::Json | shape::Location::Multipart
+            ) || (p.location == shape::Location::Form && !form_cut)
         })
         .collect();
     if !body_params.is_empty() {
@@ -464,6 +481,9 @@ fn body(out: &mut Out, params: &[Param], input: &Input<'_>) {
     }
     let room = MAX_POINTS.saturating_sub(out.points.len());
     let read = xml::read(body, room);
+    // bn-26rd (review th-2mfpw1): a document the reader did not prove whole
+    // (malformed, a limit, the leaf cap) lists no point: only the note.
+    let whole = read.stop.is_none();
     match read.stop {
         Some(xml::Stop::Malformed) => out.notes.insert(Note::XmlMalformed),
         Some(xml::Stop::Limit) => out.notes.insert(Note::XmlLimit),
@@ -471,6 +491,9 @@ fn body(out: &mut Out, params: &[Param], input: &Input<'_>) {
         None => false,
     };
     out.cut |= read.value_cut;
+    if !whole {
+        return;
+    }
     for leaf in read.leaves {
         let mut point = Point::new(
             Location::Xml,
