@@ -150,6 +150,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::ca::CaExport>,
     Registry::register::<teapot_api::commands::ca::CaInstall>,
     Registry::register::<teapot_api::commands::ca::CaRegenerate>,
+    Registry::register::<teapot_api::commands::ca::CaRemoval>,
     // bn-30v: flows list, flows show, flows export; flows tail answers that it needs an engine.
     Registry::register::<teapot_api::commands::flows::FlowsList>,
     Registry::register::<teapot_api::commands::flows::FlowsShow>,
@@ -355,7 +356,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::ca::CaShow>,
     Registry::register::<teapot_api::commands::ca::CaExport>,
     Registry::register::<teapot_api::commands::ca::CaInstall>,
-    Registry::register::<teapot_api::commands::ca::CaRegenerate>, // bn-lxs: config list|get|set|unset|path|reload, projects init|list|show|remove|backup|verify.
+    Registry::register::<teapot_api::commands::ca::CaRegenerate>,
+    Registry::register::<teapot_api::commands::ca::CaRemoval>, // bn-lxs: config list|get|set|unset|path|reload, projects init|list|show|remove|backup|verify.
     Registry::register::<teapot_api::commands::config::ConfigList>,
     Registry::register::<teapot_api::commands::config::ConfigGet>,
     Registry::register::<teapot_api::commands::config::ConfigSet>,

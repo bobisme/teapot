@@ -139,7 +139,15 @@ expression: pretty(&listing)
       "effect": "mutating",
       "name": "ca.regenerate",
       "streaming": false,
-      "summary": "Replace the CA with a new one (distrusts the old root)"
+      "summary": "Replace the CA with a new one (does not revoke the old root)"
+    },
+    {
+      "command": "ca removal",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "ca.removal",
+      "streaming": false,
+      "summary": "Print the steps that remove a CA root from trust stores"
     },
     {
       "command": "flows list",

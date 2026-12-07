@@ -18,7 +18,7 @@ use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::{ServerName, UnixTime};
 use serde_json::{Value, json};
-use teapot_api::commands::ca::{CaExport, CaInstall, CaRegenerate, CaShow};
+use teapot_api::commands::ca::{CaExport, CaInstall, CaRegenerate, CaRemoval, CaShow};
 use teapot_api::registry::{
     AuditLog, Client, ClientKind, Confirmation, Envelope, Exit, MemorySink, NoItems, Registry,
     Request,
@@ -119,6 +119,7 @@ fn registry(sink: &Arc<MemorySink>) -> Registry<TestHost> {
     registry.register::<CaExport>().expect("export");
     registry.register::<CaInstall>().expect("install");
     registry.register::<CaRegenerate>().expect("regenerate");
+    registry.register::<CaRemoval>().expect("removal");
     registry.add_middleware(AuditLog::new(sink.clone()));
     registry
 }
@@ -172,6 +173,24 @@ fn scrub(value: &Value, tmp: &Path) -> Value {
     let text = value
         .to_string()
         .replace(&tmp.display().to_string(), "<tmp>");
+    // The CA is new on every run: mask each fingerprint form (colon SHA-256,
+    // SHA-1, SHA-256 in a file name, and the 16-digit nickname suffix).
+    let text = regex::Regex::new(r"(?:[0-9A-F]{2}:){31}[0-9A-F]{2}")
+        .expect("regex")
+        .replace_all(&text, "[SHA256-COLON]")
+        .into_owned();
+    let text = regex::Regex::new(r"\b[0-9A-Fa-f]{64}\b")
+        .expect("regex")
+        .replace_all(&text, "[SHA256]")
+        .into_owned();
+    let text = regex::Regex::new(r"\b[0-9A-F]{40}\b")
+        .expect("regex")
+        .replace_all(&text, "[SHA1]")
+        .into_owned();
+    let text = regex::Regex::new(r"(root |teapot-ca-|certificate )[0-9a-f]{16}")
+        .expect("regex")
+        .replace_all(&text, "${1}[FP16]")
+        .into_owned();
     let mut value: Value = serde_json::from_str(&text).expect("json");
     scrub_keys(&mut value);
     value
@@ -242,7 +261,13 @@ fn offline_flags_and_levels_are_declared() {
 #[test]
 fn the_offline_registry_has_the_ca_commands() {
     let registry = crate::commands::offline_registry(None).expect("registry");
-    for name in ["ca.show", "ca.export", "ca.install", "ca.regenerate"] {
+    for name in [
+        "ca.show",
+        "ca.export",
+        "ca.install",
+        "ca.regenerate",
+        "ca.removal",
+    ] {
         assert!(registry.get(name).is_some(), "{name} is registered offline");
     }
 }
@@ -786,6 +811,502 @@ fn regenerate_replaces_the_root_and_old_leaves_stop_verifying() {
     assert_eq!(last.destructive.level(), 2);
 }
 
+/// The fingerprint forms a trust store takes, computed here from the DER.
+fn forms(der: &[u8]) -> (String, String, String) {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let sha256 = Sha256::digest(der);
+    let mut fp16 = String::new();
+    for byte in sha256.iter().take(8) {
+        let _ = write!(fp16, "{byte:02x}");
+    }
+    let mut colon = String::new();
+    for (i, byte) in sha256.iter().enumerate() {
+        if i > 0 {
+            colon.push(':');
+        }
+        let _ = write!(colon, "{byte:02X}");
+    }
+    let mut sha1 = String::new();
+    for byte in sha1::Sha1::digest(der) {
+        let _ = write!(sha1, "{byte:02X}");
+    }
+    (fp16, colon, sha1)
+}
+
+#[test]
+fn install_removal_names_the_installed_certificate_by_fingerprint() {
+    let host = TestHost::with_ca();
+    let registry = registry(&Arc::new(MemorySink::new()));
+    let root = host.store().load().expect("root");
+    let (fp16, colon, sha1) = forms(root.cert_der().as_ref());
+    for (platform, expect) in [
+        (
+            "linux",
+            vec![
+                format!("teapot interception root {fp16}"),
+                format!("teapot-ca-{fp16}.crt"),
+                format!("teapot-ca-{fp16}.pem"),
+                colon,
+            ],
+        ),
+        (
+            "macos",
+            vec![
+                format!("delete-certificate -Z {sha1}"),
+                "remove-trusted-cert -d".to_owned(),
+                "dump-trust-settings -d".to_owned(),
+            ],
+        ),
+    ] {
+        let envelope = ok(
+            &registry,
+            &host,
+            "ca.install",
+            json!({"platform": platform}),
+            Confirmation::None,
+        );
+        let targets = envelope["install"]["targets"].as_array().expect("targets");
+        let removal: String = targets
+            .iter()
+            .map(|t| t["removal"].to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for want in &expect {
+            assert!(removal.contains(want), "{platform} removal lacks {want}");
+        }
+        assert!(
+            !removal.contains("delete-certificate -c") && !removal.contains(" -t "),
+            "no removal matches by subject substring or deletes only user trust"
+        );
+        // What install adds is named the same way as what removal removes.
+        let install: String = targets
+            .iter()
+            .map(|t| t["commands"].to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if platform == "linux" {
+            assert!(install.contains(&format!("teapot interception root {fp16}")));
+            assert!(install.contains(&format!("teapot-ca-{fp16}.crt")));
+        }
+        assert!(
+            envelope["install"]["warning"]
+                .as_str()
+                .expect("warning")
+                .contains("forge")
+        );
+    }
+}
+
+#[test]
+fn regenerate_prints_removal_for_the_old_fingerprint_and_keeps_the_old_certificate() {
+    let host = TestHost::with_ca();
+    let registry = registry(&Arc::new(MemorySink::new()));
+    let old = host.store().load().expect("old root");
+    let (old16, old_colon, old_sha1) = forms(old.cert_der().as_ref());
+    let old_pem = old.cert_pem().to_owned();
+
+    let envelope = ok(
+        &registry,
+        &host,
+        "ca.regenerate",
+        json!({}),
+        Confirmation::Yes,
+    );
+    let new = host.store().load().expect("new root");
+    let (new16, new_colon, new_sha1) = forms(new.cert_der().as_ref());
+    assert_ne!(old16, new16);
+
+    let regenerated = &envelope["regenerated"];
+    let removal = regenerated["removal"].to_string();
+    let platforms: Vec<&str> = regenerated["removal"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .map(|g| g["platform"].as_str().expect("platform"))
+        .collect();
+    assert_eq!(
+        platforms,
+        ["linux", "macos", "windows", "mobile"],
+        "every platform is printed, not only the host"
+    );
+    assert!(
+        removal.contains("remove-trusted-cert -d"),
+        "macOS admin trust"
+    );
+    assert!(
+        removal.contains(&old_sha1),
+        "macOS and Windows name the old SHA-1"
+    );
+    assert!(
+        removal.contains("teapot interception root'"),
+        "legacy NSS name"
+    );
+    assert!(removal.contains("teapot-ca.crt"), "legacy Debian file");
+    assert!(removal.contains(&format!("teapot interception root {old16}")));
+    assert!(
+        removal.contains(&old_colon),
+        "the Arch guard names the old fingerprint"
+    );
+    assert!(removal.contains(&format!("teapot-ca-{old16}.crt")));
+    for new_form in [&new16, &new_colon, &new_sha1] {
+        assert!(
+            !removal.contains(new_form.as_str()),
+            "removal never names the new root"
+        );
+    }
+    assert!(
+        regenerated["warning"]
+            .as_str()
+            .expect("warning")
+            .contains("does NOT revoke")
+    );
+    assert!(
+        envelope["advice"]
+            .to_string()
+            .contains("old-root-still-trusted")
+    );
+
+    // The outgoing certificate is saved, public part only, under its fingerprint.
+    let retired = host.store().dir().join("retired");
+    let saved = retired.join(format!(
+        "{}.pem",
+        old_colon.replace(':', "").to_ascii_lowercase()
+    ));
+    assert_eq!(
+        regenerated["retired_certificate"],
+        saved.display().to_string().as_str()
+    );
+    assert_eq!(fs::read_to_string(&saved).expect("saved"), old_pem);
+    assert!(
+        !fs::read_to_string(&saved)
+            .expect("saved")
+            .contains("PRIVATE")
+    );
+    assert_eq!(mode(&saved.display().to_string()), 0o644);
+    assert!(removal.contains(&saved.display().to_string()));
+}
+
+/// A second, unrelated root. Its subject differs: NSS answers a nickname
+/// query with every certificate that shares the subject, which the single
+/// certificate gate rightly refuses.
+fn other_root(_host: &TestHost) -> CertificateAuthority {
+    CertificateAuthority::generate(
+        &CaSubject::new("other"),
+        &RingKeys::ecdsa_p256(),
+        &OsRandom,
+        NOW,
+    )
+    .expect("other root")
+}
+
+/// Whether the tools these trust-store tests run are installed. A missing tool
+/// FAILS the test, so a green run always exercised the real tools; only
+/// `TEAPOT_SKIP_TRUST_STORE_TESTS=1` skips them, with a SKIPPED line.
+fn tools_available(tools: &[&str]) -> bool {
+    let missing: Vec<&&str> = tools.iter().filter(|t| find_tool(t).is_none()).collect();
+    if missing.is_empty() {
+        return true;
+    }
+    assert!(
+        std::env::var("TEAPOT_SKIP_TRUST_STORE_TESTS").as_deref() == Ok("1"),
+        "the trust-store tests need {missing:?}: install the NSS tools (libnss3-tools or nss-tools) and OpenSSL, or set TEAPOT_SKIP_TRUST_STORE_TESTS=1 to skip them"
+    );
+    eprintln!(
+        "SKIPPED: trust-store test, {missing:?} not installed (TEAPOT_SKIP_TRUST_STORE_TESTS=1)"
+    );
+    false
+}
+
+#[test]
+fn regenerate_refuses_an_unreadable_or_corrupt_certificate_unless_forced() {
+    for damage in ["delete", "corrupt"] {
+        let host = TestHost::with_ca();
+        let registry = registry(&Arc::new(MemorySink::new()));
+        let cert = host.store().cert_path();
+        let key_before = fs::read(host.store().key_path()).expect("key");
+        match damage {
+            "delete" => fs::remove_file(&cert).expect("remove"),
+            _ => fs::write(&cert, b"not a certificate").expect("corrupt"),
+        }
+        let error = err(
+            &registry,
+            &host,
+            "ca.regenerate",
+            json!({}),
+            Confirmation::Yes,
+        );
+        assert_eq!(error.reason(), "old-root-unidentified", "{damage}");
+        assert_eq!(error.fix(), Some("teapot ca regenerate --yes --force"));
+        assert_eq!(
+            fs::read(host.store().key_path()).expect("key"),
+            key_before,
+            "{damage}: nothing was replaced"
+        );
+        assert!(!host.store().dir().join("retired").exists());
+        // The dry run refuses too.
+        let dry = err(
+            &registry,
+            &host,
+            "ca.regenerate",
+            json!({"dry_run": true}),
+            Confirmation::None,
+        );
+        assert_eq!(dry.reason(), "old-root-unidentified");
+
+        let forced = ok(
+            &registry,
+            &host,
+            "ca.regenerate",
+            json!({"force": true}),
+            Confirmation::Yes,
+        );
+        let regenerated = &forced["regenerated"];
+        assert!(
+            regenerated["warning"]
+                .as_str()
+                .expect("warning")
+                .contains("could not be identified")
+        );
+        assert!(regenerated["retired_certificate"].is_null());
+        assert_eq!(regenerated["old_root"], "unidentified");
+        assert_eq!(regenerated["removal"], json!([]), "no commands at all");
+        let warning = regenerated["warning"].as_str().expect("warning");
+        assert!(warning.contains("ca removal --certificate"), "{warning}");
+        assert!(warning.contains("by hand"), "{warning}");
+        assert_ne!(fs::read(host.store().key_path()).expect("key"), key_before);
+    }
+}
+
+#[test]
+fn regenerate_refuses_a_retired_file_that_holds_another_certificate() {
+    let host = TestHost::with_ca();
+    let registry = registry(&Arc::new(MemorySink::new()));
+    let old = host.store().load().expect("old");
+    let (_, old_colon, _) = forms(old.cert_der().as_ref());
+    let retired = host.store().dir().join("retired");
+    fs::create_dir_all(&retired).expect("dir");
+    let squatter = retired.join(format!(
+        "{}.pem",
+        old_colon.replace(':', "").to_ascii_lowercase()
+    ));
+    fs::write(&squatter, other_root(&host).cert_pem()).expect("squat");
+    let key_before = fs::read(host.store().key_path()).expect("key");
+    let error = err(
+        &registry,
+        &host,
+        "ca.regenerate",
+        json!({}),
+        Confirmation::Yes,
+    );
+    assert_eq!(error.reason(), "retired-file-mismatch");
+    assert_eq!(fs::read(host.store().key_path()).expect("key"), key_before);
+
+    // The same certificate already saved is accepted, and no temporary file stays.
+    fs::write(&squatter, old.cert_pem()).expect("same");
+    ok(
+        &registry,
+        &host,
+        "ca.regenerate",
+        json!({}),
+        Confirmation::Yes,
+    );
+    let names: Vec<String> = fs::read_dir(&retired)
+        .expect("dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+}
+
+#[test]
+fn removal_certificate_targets_the_given_fingerprint() {
+    let host = TestHost::with_ca();
+    let registry = registry(&Arc::new(MemorySink::new()));
+    let old = host.store().load().expect("old");
+    let (old16, old_colon, old_sha1) = forms(old.cert_der().as_ref());
+    let regenerated = ok(
+        &registry,
+        &host,
+        "ca.regenerate",
+        json!({}),
+        Confirmation::Yes,
+    );
+    let retired = regenerated["regenerated"]["retired_certificate"]
+        .as_str()
+        .expect("retired")
+        .to_owned();
+    let new = host.store().load().expect("new");
+    let (new16, new_colon, new_sha1) = forms(new.cert_der().as_ref());
+
+    let steps = ok(
+        &registry,
+        &host,
+        "ca.removal",
+        json!({"certificate": retired}),
+        Confirmation::None,
+    );
+    assert_eq!(steps["removal"]["performed"], false);
+    assert_eq!(steps["removal"]["fingerprint_sha256"], old_colon.as_str());
+    let text = steps["removal"]["removal"].to_string();
+    for want in [&old16, &old_colon, &old_sha1, &retired] {
+        assert!(text.contains(want.as_str()), "lacks {want}");
+    }
+    for not in [&new16, &new_colon, &new_sha1] {
+        assert!(!text.contains(not.as_str()), "names the new root: {not}");
+    }
+    // Without the argument it is the current certificate.
+    let current = ok(
+        &registry,
+        &host,
+        "ca.removal",
+        json!({}),
+        Confirmation::None,
+    );
+    assert_eq!(current["removal"]["fingerprint_sha256"], new_colon.as_str());
+    // A file that is not a certificate is refused.
+    let junk = host.scratch("junk.pem");
+    fs::write(&junk, b"nope").expect("junk");
+    let error = err(
+        &registry,
+        &host,
+        "ca.removal",
+        json!({"certificate": junk}),
+        Confirmation::None,
+    );
+    assert_eq!(error.reason(), "ca-unreadable");
+}
+
+#[test]
+fn file_removal_acts_only_on_the_matching_certificate() {
+    if !tools_available(&["openssl", "bash"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let dir = host.dir.path().join("files");
+    fs::create_dir_all(&dir).expect("dir");
+    let ours = dir.join("ours.crt");
+    let theirs = dir.join("theirs.crt");
+    fs::write(&ours, root.cert_pem()).expect("ours");
+    fs::write(&theirs, other_root(&host).cert_pem()).expect("theirs");
+    // A stand-in for sudo that runs the command as itself.
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let sudo = bin.join("sudo");
+    fs::write(&sudo, "#!/bin/sh\nexec \"$@\"\n").expect("sudo");
+    fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).expect("mode");
+    let files = [
+        ours.display().to_string(),
+        theirs.display().to_string(),
+        dir.join("missing.crt").display().to_string(),
+    ];
+    let command =
+        super::removal::remove_files(&files, &super::Root::from_der(root.cert_der().as_ref()));
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(&command)
+        .env("PATH", path)
+        .output()
+        .expect("bash");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!ours.exists(), "the matching file is removed: {text}");
+    assert!(
+        theirs.exists(),
+        "another certificate is never removed: {text}"
+    );
+    assert!(
+        text.contains("skipped, holds another certificate"),
+        "{text}"
+    );
+}
+
+#[test]
+fn nss_removal_acts_only_on_the_matching_certificate_under_every_name() {
+    if !tools_available(&["openssl", "certutil", "bash"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let other = other_root(&host);
+    let home = host.dir.path().join("home");
+    let db = home.join(".pki/nssdb");
+    fs::create_dir_all(&db).expect("db");
+    let sql = format!("sql:{}", db.display());
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("certutil")
+            .args(args)
+            .output()
+            .expect("certutil");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["-d", &sql, "-N", "--empty-password"]);
+    let ours = home.join("ours.pem");
+    let theirs = home.join("theirs.pem");
+    fs::write(&ours, root.cert_pem()).expect("ours");
+    fs::write(&theirs, other.cert_pem()).expect("theirs");
+    let (fp16, _, _) = forms(root.cert_der().as_ref());
+    // Our root under the legacy name, another certificate under the current name.
+    run(&[
+        "-d",
+        &sql,
+        "-A",
+        "-t",
+        "C,,",
+        "-n",
+        "teapot interception root",
+        "-i",
+        &ours.display().to_string(),
+    ]);
+    run(&[
+        "-d",
+        &sql,
+        "-A",
+        "-t",
+        "C,,",
+        "-n",
+        &format!("teapot interception root {fp16}"),
+        "-i",
+        &theirs.display().to_string(),
+    ]);
+
+    let removal = super::removal::linux_removal(
+        &super::shell_quote(&ours.display().to_string()),
+        &super::Root::from_der(root.cert_der().as_ref()),
+    );
+    let chromium = removal
+        .iter()
+        .find(|t| t.name == "chromium")
+        .expect("chromium");
+    for command in &chromium.commands {
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(command)
+            .env("HOME", &home)
+            .output()
+            .expect("bash");
+        assert!(out.status.success(), "{command}");
+    }
+    let listing = std::process::Command::new("certutil")
+        .args(["-d", &sql, "-L"])
+        .output()
+        .expect("list");
+    let listing = String::from_utf8_lossy(&listing.stdout).into_owned();
+    assert!(
+        !listing.contains("teapot interception root  ")
+            && listing.contains(&format!("teapot interception root {fp16}")),
+        "the legacy-named copy of our root is removed; another certificate under the current name stays: {listing}"
+    );
+}
+
 #[test]
 fn regenerate_reports_a_running_engine_as_updated() {
     let mut host = TestHost::with_ca();
@@ -820,4 +1341,1057 @@ fn regenerate_creates_a_missing_ca() {
         ok(&registry, &host, "ca.show", json!({}), Confirmation::None)["ca"]["usable"],
         true
     );
+}
+
+// ---- removal results are tri-state --------------------------------------
+
+/// Finds a real tool in the usual places.
+fn find_tool(name: &str) -> Option<std::path::PathBuf> {
+    ["/usr/bin", "/bin", "/usr/local/bin"]
+        .iter()
+        .map(|dir| Path::new(dir).join(name))
+        .find(|path| path.exists())
+}
+
+/// Runs `command` under bash with a PATH that holds only `stubs` (name,
+/// script body) and symlinks to the `real` tools. `None` when a real tool
+/// is not installed here.
+fn run_sandboxed(
+    host: &TestHost,
+    command: &str,
+    stubs: &[(&str, &str)],
+    real: &[&str],
+) -> Option<String> {
+    use std::sync::atomic::AtomicUsize;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let mut needed = real.to_vec();
+    needed.push("bash");
+    if !tools_available(&needed) {
+        return None;
+    }
+    let bin = host
+        .dir
+        .path()
+        .join(format!("sandbox-{}", NEXT.fetch_add(1, Ordering::SeqCst)));
+    fs::create_dir_all(&bin).expect("bin");
+    for tool in real {
+        std::os::unix::fs::symlink(find_tool(tool)?, bin.join(tool)).expect("link");
+    }
+    for (name, body) in stubs {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("stub");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+    let out = std::process::Command::new(find_tool("bash")?)
+        .arg("-c")
+        .arg(command)
+        .env("PATH", &bin)
+        .env("HOME", host.dir.path())
+        .output()
+        .expect("bash");
+    Some(format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
+}
+
+/// `output` says unknown, and never claims the root is gone.
+fn assert_unknown(output: Option<String>, why: &str) {
+    let Some(output) = output else { return };
+    assert!(output.contains("UNKNOWN"), "{why}: {output}");
+    for claim in ["removed", "not present", "no teapot root"] {
+        assert!(
+            !output.contains(claim),
+            "{why} must not say {claim}: {output}"
+        );
+    }
+}
+
+fn root_of(host: &TestHost) -> super::Root {
+    super::Root::from_der(host.store().load().expect("root").cert_der().as_ref())
+}
+
+#[test]
+fn nss_results_are_unknown_unless_the_query_succeeds() {
+    let host = TestHost::with_ca();
+    let root = root_of(&host);
+    let targets = super::removal::linux_removal("'/x.pem'", &root);
+    let chromium = targets.iter().find(|t| t.name == "chromium").expect("t");
+    let command = &chromium.commands[0];
+    let tools = ["openssl", "grep", "cut", "tr"];
+    assert_unknown(
+        run_sandboxed(&host, command, &[], &tools),
+        "certutil is missing",
+    );
+    assert_unknown(
+        run_sandboxed(
+            &host,
+            command,
+            &[("certutil", "echo boom >&2; exit 1")],
+            &tools,
+        ),
+        "certutil fails",
+    );
+    assert_unknown(
+        run_sandboxed(
+            &host,
+            command,
+            &[("certutil", "echo garbage; exit 0")],
+            &tools,
+        ),
+        "garbage output",
+    );
+    assert_unknown(
+        run_sandboxed(
+            &host,
+            command,
+            &[("certutil", "echo garbage; exit 0")],
+            &["grep", "cut", "tr"],
+        ),
+        "openssl is missing",
+    );
+    if let Some(out) = run_sandboxed(
+        &host,
+        command,
+        &[(
+            "certutil",
+            "echo 'certutil: Could not find cert: x' >&2; exit 255",
+        )],
+        &tools,
+    ) {
+        assert!(out.contains("not present"), "{out}");
+    }
+}
+
+#[test]
+fn bundle_results_are_unknown_unless_every_certificate_was_read() {
+    let host = TestHost::with_ca();
+    let root = root_of(&host);
+    let other = other_root(&host);
+    let path = |name: &str| host.dir.path().join(name).display().to_string();
+    let write = |name: &str, content: &str| {
+        fs::write(path(name), content).expect("write");
+        path(name)
+    };
+    let tools = ["awk", "openssl", "mktemp", "grep", "rm", "rmdir"];
+    let check = |bundle: &str, stubs: &[(&str, &str)], real: &[&str]| {
+        run_sandboxed(
+            &host,
+            &super::removal::bundle_check(bundle, &root),
+            stubs,
+            real,
+        )
+    };
+    let empty = write("empty.crt", "");
+    let garbage = write(
+        "garbage.crt",
+        "-----BEGIN CERTIFICATE-----\nzzzz\n-----END CERTIFICATE-----\n",
+    );
+    let others = write("others.crt", other.cert_pem());
+    let ours = write(
+        "ours.crt",
+        &format!(
+            "{}{}",
+            other.cert_pem(),
+            host.store().load().expect("r").cert_pem()
+        ),
+    );
+    assert_unknown(check(&empty, &[], &tools), "empty bundle");
+    assert_unknown(check(&path("missing.crt"), &[], &tools), "missing bundle");
+    assert_unknown(check(&garbage, &[], &tools), "unparseable certificate");
+    assert_unknown(
+        check(&others, &[], &["openssl", "mktemp", "grep", "rm", "rmdir"]),
+        "awk is missing",
+    );
+    assert_unknown(
+        check(
+            &others,
+            &[("awk", "exit 2")],
+            &["openssl", "mktemp", "grep", "rm", "rmdir"],
+        ),
+        "awk fails",
+    );
+    assert_unknown(
+        check(
+            &others,
+            &[("openssl", "exit 1")],
+            &["awk", "mktemp", "grep", "rm", "rmdir"],
+        ),
+        "openssl fails",
+    );
+    if let Some(out) = check(&others, &[], &tools) {
+        assert!(out.contains("removed from"), "{out}");
+    }
+    if let Some(out) = check(&ours, &[], &tools) {
+        assert!(out.contains("STILL TRUSTED"), "{out}");
+    }
+}
+
+#[test]
+fn macos_results_are_unknown_unless_security_answers() {
+    let host = TestHost::with_ca();
+    let root = root_of(&host);
+    let targets = super::removal::macos_removal("'/x.pem'", &root);
+    let commands: Vec<&String> = targets.iter().flat_map(|t| &t.commands).collect();
+    let keychain: Vec<&&String> = commands
+        .iter()
+        .filter(|c| c.contains("teapot_mac_keychain "))
+        .collect();
+    // The trust step is pinned to a file; test its mutation and re-read alone.
+    let trust_command = super::removal::mutated(
+        "security remove-trusted-cert x",
+        super::removal::MAC_TRUST_FN,
+        "teapot_mac_trust ",
+        "user trust settings",
+        "STILL TRUSTED (by name)",
+    );
+    let trust = [&trust_command];
+    assert_eq!(keychain.len(), 2, "login and system");
+    let tools = ["grep"];
+    for command in keychain {
+        // The sandbox has no sudo; the stub `security` stands in for the tool.
+        let command = &command.replace("sudo ", "");
+        assert_unknown(
+            run_sandboxed(&host, command, &[], &tools),
+            "security is missing",
+        );
+        assert_unknown(
+            run_sandboxed(&host, command, &[("security", "exit 1")], &tools),
+            "security fails",
+        );
+        assert_unknown(
+            run_sandboxed(&host, command, &[("security", "echo garbage")], &tools),
+            "garbage output",
+        );
+        if let Some(out) = run_sandboxed(&host, command, &[("security", "exit 44")], &tools) {
+            assert!(out.contains("not present"), "exit 44 is not found: {out}");
+        }
+        let other = "echo 'SHA-1 hash: 0000000000000000000000000000000000000000'";
+        if let Some(out) = run_sandboxed(&host, command, &[("security", other)], &tools) {
+            assert!(out.contains("removed: "), "{out}");
+        }
+        let ours = format!("echo 'SHA-1 hash: {}'", root.sha1);
+        if let Some(out) = run_sandboxed(&host, command, &[("security", &ours)], &tools) {
+            assert!(out.contains("STILL TRUSTED in"), "{out}");
+        }
+    }
+    for command in trust {
+        assert_unknown(
+            run_sandboxed(&host, command, &[], &tools),
+            "security is missing",
+        );
+        assert_unknown(
+            run_sandboxed(&host, command, &[("security", "exit 1")], &tools),
+            "security fails",
+        );
+        assert_unknown(
+            run_sandboxed(&host, command, &[("security", "echo garbage")], &tools),
+            "garbage output",
+        );
+        if let Some(out) = run_sandboxed(
+            &host,
+            command,
+            &[(
+                "security",
+                "echo 'No Trust Settings were found' >&2; exit 1",
+            )],
+            &tools,
+        ) {
+            assert!(out.contains("not present"), "{out}");
+        }
+        if let Some(out) = run_sandboxed(
+            &host,
+            command,
+            &[("security", "echo 'Cert 0: teapot interception root for x'")],
+            &tools,
+        ) {
+            assert!(out.contains("STILL TRUSTED (by name)"), "{out}");
+        }
+    }
+}
+
+#[test]
+fn windows_is_manual_and_prints_both_fingerprints() {
+    let host = TestHost::with_ca();
+    let root = root_of(&host);
+    let targets = super::removal::windows_removal(&root);
+    assert_eq!(targets.len(), 1);
+    let target = &targets[0];
+    assert!(target.commands.is_empty(), "no Windows store command");
+    for needle in [
+        "certmgr.msc",
+        "certlm.msc",
+        "teapot interception root",
+        "Thumbprint (SHA-1)",
+        root.sha1.as_str(),
+        root.sha256.as_str(),
+    ] {
+        assert!(
+            target.covers.contains(needle),
+            "{needle}: {}",
+            target.covers
+        );
+    }
+    assert!(!target.covers.contains("certutil"), "{}", target.covers);
+}
+
+#[test]
+fn firefox_profiles_in_every_location_are_installed_removed_and_listed() {
+    let host = TestHost::with_ca();
+    let root = root_of(&host);
+    for location in [
+        ".mozilla/firefox",
+        "snap/firefox/common/.mozilla/firefox",
+        ".var/app/org.mozilla.firefox/.mozilla/firefox",
+    ] {
+        assert!(
+            super::FIREFOX_PROFILE_GLOBS.contains(location),
+            "{location}"
+        );
+    }
+    let steps = super::steps_for(teapot_api::commands::ca::Platform::Linux, "'/x.pem'", &root).1;
+    let install = steps.iter().find(|s| s.name == "firefox").expect("firefox");
+    let removal = super::removal::linux_removal("'/x.pem'", &root);
+    let firefox = removal
+        .iter()
+        .find(|t| t.name == "firefox")
+        .expect("firefox");
+    for text in [install.commands.join(" "), firefox.commands.join(" ")] {
+        assert!(text.contains("org.mozilla.firefox"), "{text}");
+        assert!(text.contains("snap/firefox"), "{text}");
+    }
+    // The settings-imported root is a separate manual step.
+    assert!(
+        removal
+            .iter()
+            .any(|t| t.name == "firefox-settings" && t.commands.is_empty())
+    );
+
+    // Profiles in all three places, each with our root under the current name.
+    if !tools_available(&["openssl", "certutil", "bash"]) {
+        return;
+    }
+    let home = host.dir.path().join("ffhome");
+    let ours = home.join("ours.pem");
+    fs::create_dir_all(&home).expect("home");
+    fs::write(&ours, host.store().load().expect("r").cert_pem()).expect("pem");
+    let nick = root.nick;
+    for location in [
+        ".mozilla/firefox/a.default",
+        "snap/firefox/common/.mozilla/firefox/b.default",
+        ".var/app/org.mozilla.firefox/.mozilla/firefox/c.default",
+    ] {
+        let db = home.join(location);
+        fs::create_dir_all(&db).expect("db");
+        let sql = format!("sql:{}", db.display());
+        for args in [
+            vec!["-d", &sql, "-N", "--empty-password"],
+            vec![
+                "-d",
+                &sql,
+                "-A",
+                "-t",
+                "C,,",
+                "-n",
+                &nick,
+                "-i",
+                ours.to_str().expect("p"),
+            ],
+        ] {
+            let out = std::process::Command::new("certutil")
+                .args(&args)
+                .output()
+                .expect("certutil");
+            assert!(out.status.success(), "{args:?}");
+        }
+    }
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(&firefox.commands[0])
+        .env("HOME", &home)
+        .output()
+        .expect("bash");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.matches("removed: ").count(), 3, "{text}");
+    for profile in ["a.default", "b.default", "c.default"] {
+        assert!(text.contains(profile), "{text}");
+    }
+}
+
+// ---- exactly one certificate ---------------------------------------------
+
+#[test]
+fn a_certificate_file_is_exactly_one_object() {
+    let host = TestHost::with_ca();
+    let ours = host.store().load().expect("root");
+    let other = other_root(&host);
+    let one = ours.cert_pem().to_owned();
+    // One PEM, with trailing whitespace; and its DER.
+    assert_eq!(
+        super::parse_single_certificate(format!("{one}\n \n").as_bytes()).expect("one"),
+        ours.cert_der().as_ref()
+    );
+    assert_eq!(
+        super::parse_single_certificate(ours.cert_der().as_ref()).expect("der"),
+        ours.cert_der().as_ref()
+    );
+    // A bundle, trailing bytes, a key object and an empty file are refused.
+    for bad in [
+        format!("{one}{}", other.cert_pem()),
+        format!("{one}junk"),
+        format!("{one}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"),
+        String::new(),
+    ] {
+        assert!(
+            super::parse_single_certificate(bad.as_bytes()).is_err(),
+            "{bad}"
+        );
+    }
+    let mut der = ours.cert_der().as_ref().to_vec();
+    der.push(0);
+    assert!(super::parse_single_certificate(&der).is_err());
+}
+
+#[test]
+fn ca_removal_refuses_a_bundle_and_retire_writes_canonical_pem() {
+    let host = TestHost::with_ca();
+    let registry = registry(&Arc::new(MemorySink::new()));
+    let old = host.store().load().expect("old");
+    let bundle = host.scratch("bundle.pem");
+    fs::write(
+        &bundle,
+        format!("{}{}", old.cert_pem(), other_root(&host).cert_pem()),
+    )
+    .expect("b");
+    let error = err(
+        &registry,
+        &host,
+        "ca.removal",
+        json!({"certificate": bundle}),
+        Confirmation::None,
+    );
+    assert_eq!(error.reason(), "ca-unreadable");
+
+    // The saved certificate is the canonical PEM of the one certificate.
+    let regenerated = ok(
+        &registry,
+        &host,
+        "ca.regenerate",
+        json!({}),
+        Confirmation::Yes,
+    );
+    let saved = regenerated["regenerated"]["retired_certificate"]
+        .as_str()
+        .expect("retired");
+    let text = fs::read_to_string(saved).expect("saved");
+    assert_eq!(text.matches("-----BEGIN").count(), 1);
+    assert_eq!(
+        super::parse_single_certificate(text.as_bytes()).expect("one"),
+        old.cert_der().as_ref()
+    );
+    assert_eq!(text, super::canonical_pem(old.cert_der().as_ref()));
+
+    // A retired file that holds the right certificate plus another object is refused.
+    let host = TestHost::with_ca();
+    let old = host.store().load().expect("old");
+    let (_, colon, _) = forms(old.cert_der().as_ref());
+    let retired = host.store().dir().join("retired");
+    fs::create_dir_all(&retired).expect("dir");
+    fs::write(
+        retired.join(format!(
+            "{}.pem",
+            colon.replace(':', "").to_ascii_lowercase()
+        )),
+        format!("{}{}", old.cert_pem(), other_root(&host).cert_pem()),
+    )
+    .expect("squat");
+    let error = err(
+        &registry,
+        &host,
+        "ca.regenerate",
+        json!({}),
+        Confirmation::Yes,
+    );
+    assert_eq!(error.reason(), "retired-file-mismatch");
+}
+
+#[test]
+fn file_removal_never_deletes_a_file_with_several_certificates() {
+    if !tools_available(&["openssl", "bash", "grep", "cut"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let dir = host.dir.path().join("bundlefiles");
+    fs::create_dir_all(&dir).expect("dir");
+    let bundle = dir.join("anchors.crt");
+    fs::write(
+        &bundle,
+        format!("{}{}", root.cert_pem(), other_root(&host).cert_pem()),
+    )
+    .expect("b");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let sudo = bin.join("sudo");
+    fs::write(&sudo, "#!/bin/sh\nexec \"$@\"\n").expect("sudo");
+    fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).expect("mode");
+    let command = super::removal::remove_files(
+        &[bundle.display().to_string()],
+        &super::Root::from_der(root.cert_der().as_ref()),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(&command)
+        .env("PATH", path)
+        .output()
+        .expect("bash");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        bundle.exists(),
+        "a file with two certificates stays: {text}"
+    );
+    assert!(
+        text.contains("UNKNOWN") && text.contains("not-a-single-certificate"),
+        "{text}"
+    );
+}
+
+/// Runs a shell script with `$1` set, in a fresh `HOME`, and returns its stdout.
+fn bash_with(
+    script: &str,
+    arg: &str,
+    home: &std::path::Path,
+    bin: Option<&std::path::Path>,
+) -> String {
+    let mut path = std::env::var("PATH").unwrap_or_default();
+    if let Some(bin) = bin {
+        path = format!("{}:{path}", bin.display());
+    }
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(arg)
+        .env("HOME", home)
+        .env("PATH", path)
+        .output()
+        .expect("bash");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn the_file_gate_proves_exactly_one_certificate() {
+    if !tools_available(&["openssl", "bash", "cmp", "tr"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let other = other_root(&host);
+    let model = super::Root::from_der(root.cert_der().as_ref());
+    let dir = host.dir.path().join("gate");
+    fs::create_dir_all(&dir).expect("dir");
+    let pem = root.cert_pem().to_owned();
+    let der = root.cert_der().as_ref().to_vec();
+    let mut der_tail = der.clone();
+    der_tail.extend_from_slice(b"tail");
+    let mut der_two = der.clone();
+    der_two.extend_from_slice(other.cert_der().as_ref());
+    let marker = "-----BEGIN CERTIFICATE-----";
+    let cases: Vec<(&str, Vec<u8>, bool)> = vec![
+        ("pem", pem.clone().into_bytes(), true),
+        ("pem-crlf", pem.replace('\n', "\r\n").into_bytes(), true),
+        (
+            "pem-trailing-space",
+            format!("{pem}\n \n").into_bytes(),
+            true,
+        ),
+        ("der", der, true),
+        ("pem-text", format!("{pem}junk\n").into_bytes(), false),
+        (
+            "pem-bundle",
+            format!("{pem}{}", other.cert_pem()).into_bytes(),
+            false,
+        ),
+        (
+            "pem-two-markers-one-line",
+            pem.replacen(marker, &format!("{marker}{marker}"), 1)
+                .into_bytes(),
+            false,
+        ),
+        (
+            "pem-leading-text",
+            format!("note\n{pem}").into_bytes(),
+            false,
+        ),
+        ("der-tail", der_tail, false),
+        ("der-two", der_two, false),
+        ("empty", Vec::new(), false),
+    ];
+    for (name, bytes, ok) in cases {
+        let file = dir.join(name);
+        fs::write(&file, bytes).expect("write");
+        let script = format!("{}; teapot_file_fp \"$1\"", super::removal::FILE_FN);
+        let out = bash_with(&script, &file.display().to_string(), &dir, None);
+        if ok {
+            assert_eq!(out.trim(), format!("PRESENT:{}", model.sha256), "{name}");
+        } else {
+            assert_eq!(out.trim(), "UNKNOWN:not-a-single-certificate", "{name}");
+        }
+    }
+}
+
+/// Adds `pem` to the NSS database at `db` under `nick`.
+fn nss_add(db: &std::path::Path, nick: &str, pem: &std::path::Path) {
+    let sql = format!("sql:{}", db.display());
+    let out = std::process::Command::new("certutil")
+        .args(["-d", &sql, "-A", "-t", "C,,", "-n", nick, "-i"])
+        .arg(pem)
+        .output()
+        .expect("certutil");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn nss_new(db: &std::path::Path) {
+    fs::create_dir_all(db).expect("db");
+    let sql = format!("sql:{}", db.display());
+    let out = std::process::Command::new("certutil")
+        .args(["-d", &sql, "-N", "--empty-password"])
+        .output()
+        .expect("certutil");
+    assert!(out.status.success());
+}
+
+/// The PEM stored under `nick`, or an empty string.
+fn nss_pem(db: &std::path::Path, nick: &str) -> String {
+    let sql = format!("sql:{}", db.display());
+    let out = std::process::Command::new("certutil")
+        .args(["-d", &sql, "-L", "-a", "-n", nick])
+        .output()
+        .expect("certutil");
+    String::from_utf8_lossy(&out.stdout).replace('\r', "")
+}
+
+#[test]
+fn install_never_overwrites_another_certificate_in_nss() {
+    if !tools_available(&["openssl", "certutil", "bash", "cmp", "tr"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let other = other_root(&host);
+    let model = super::Root::from_der(root.cert_der().as_ref());
+    let home = host.dir.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    let ours = home.join("ours.pem");
+    let theirs = home.join("theirs.pem");
+    fs::write(&ours, root.cert_pem()).expect("ours");
+    fs::write(&theirs, other.cert_pem()).expect("theirs");
+    let steps = super::steps_for(
+        teapot_api::commands::ca::Platform::Linux,
+        &super::shell_quote(&ours.display().to_string()),
+        &model,
+    )
+    .1;
+    let run = |name: &str| -> String {
+        let step = steps.iter().find(|s| s.name == name).expect("step");
+        step.commands
+            .iter()
+            .map(|c| bash_with(c, "", &home, None))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // Chromium and one Firefox location: another certificate under our nickname.
+    let chromium = home.join(".pki/nssdb");
+    let firefox = home.join(".mozilla/firefox/p1");
+    nss_new(&chromium);
+    nss_new(&firefox);
+    nss_add(&chromium, &model.nick, &theirs);
+    nss_add(&firefox, &model.nick, &theirs);
+    for (name, db) in [("chromium", &chromium), ("firefox", &firefox)] {
+        let out = run(name);
+        assert!(out.contains("REFUSED"), "{name}: {out}");
+        assert!(!out.contains("installed:"), "{name}: {out}");
+        assert_eq!(
+            nss_pem(db, &model.nick).trim(),
+            other.cert_pem().trim(),
+            "{name}: the other certificate is left intact"
+        );
+    }
+    // The same certificate is skipped.
+    let skip = home.join(".mozilla/firefox/p2");
+    nss_new(&skip);
+    nss_add(&skip, &model.nick, &ours);
+    assert!(run("firefox").contains("already installed"), "same");
+    // A free name is added and verified.
+    let fresh = home.join("fresh");
+    nss_new(&fresh);
+    let out = bash_with(
+        &super::removal::nss_install(
+            &format!("\"{}\"", fresh.display()),
+            &model.nick,
+            &format!("\"{}\"", ours.display()),
+            &model,
+        ),
+        "",
+        &home,
+        None,
+    );
+    assert!(
+        out.contains("installed:") && !out.contains("REFUSED"),
+        "{out}"
+    );
+    assert_eq!(nss_pem(&fresh, &model.nick).trim(), root.cert_pem().trim());
+}
+
+#[test]
+fn install_never_overwrites_an_anchor_file() {
+    if !tools_available(&["openssl", "bash", "cmp", "tr"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let other = other_root(&host);
+    let model = super::Root::from_der(root.cert_der().as_ref());
+    let dir = host.dir.path().join("anchors");
+    fs::create_dir_all(&dir).expect("dir");
+    let ours = dir.join("ours.pem");
+    fs::write(&ours, root.cert_pem()).expect("ours");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let sudo = bin.join("sudo");
+    fs::write(&sudo, "#!/bin/sh\nexec \"$@\"\n").expect("sudo");
+    fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).expect("mode");
+    let quoted = super::shell_quote(&ours.display().to_string());
+    let target = dir.join("teapot-ca-x.crt");
+    let command = super::removal::file_install(&quoted, &target.display().to_string(), &model);
+    let run = || bash_with(&command, "", &dir, Some(&bin));
+    // Free: copied and verified.
+    let out = run();
+    assert!(
+        out.contains("installed:") && !out.contains("FAILED"),
+        "{out}"
+    );
+    // The same certificate: skipped.
+    assert!(run().contains("already installed"));
+    // Another certificate, or something unreadable: left intact and reported.
+    for content in [
+        other.cert_pem().to_owned(),
+        "not a certificate\n".to_owned(),
+    ] {
+        fs::write(&target, &content).expect("occupy");
+        let out = run();
+        assert!(out.contains("REFUSED"), "{out}");
+        assert_eq!(fs::read_to_string(&target).expect("read"), content);
+    }
+    // A copy that fails is reported, not claimed.
+    fs::remove_file(&target).expect("remove");
+    fs::write(&sudo, "#!/bin/sh\nexit 1\n").expect("failing sudo");
+    let out = run();
+    assert!(
+        out.contains("FAILED") && !out.contains("installed:"),
+        "{out}"
+    );
+}
+
+#[test]
+fn install_refuses_every_target_when_the_certificate_file_changed() {
+    if !tools_available(&["openssl", "certutil", "bash", "cmp", "tr"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let other = other_root(&host);
+    let model = super::Root::from_der(root.cert_der().as_ref());
+    let home = host.dir.path().join("home");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let marker = home.join("store-touched");
+    for tool in ["sudo", "security"] {
+        let path = bin.join(tool);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho {tool} >> {}\nexit 1\n", marker.display()),
+        )
+        .expect("stub");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+    let file = home.join("teapot-ca.pem");
+    fs::write(&file, root.cert_pem()).expect("ours");
+    let quoted = super::shell_quote(&file.display().to_string());
+    let linux = super::steps_for(teapot_api::commands::ca::Platform::Linux, &quoted, &model).1;
+    let mac = super::steps_for(teapot_api::commands::ca::Platform::Macos, &quoted, &model).1;
+    // The commands were printed for our root; the file is now another one.
+    fs::write(&file, other.cert_pem()).expect("swap");
+    let chromium = home.join(".pki/nssdb");
+    let firefox = home.join(".mozilla/firefox/p1");
+    nss_new(&chromium);
+    nss_new(&firefox);
+    for step in linux.iter().chain(mac.iter()) {
+        for command in &step.commands {
+            // The setup and rebuild commands carry no certificate.
+            if !command.starts_with("( ") {
+                continue;
+            }
+            let out = bash_with(command, "", &home, Some(&bin));
+            assert!(out.contains("REFUSED"), "{}: {out}", step.name);
+            assert!(!out.contains("installed"), "{}: {out}", step.name);
+        }
+    }
+    assert!(!marker.exists(), "no store tool ran");
+    for db in [&chromium, &firefox] {
+        assert_eq!(nss_pem(db, &model.nick).trim(), "", "no store changed");
+    }
+    // The same file as printed installs and verifies.
+    fs::write(&file, root.cert_pem()).expect("restore");
+    for step in linux
+        .iter()
+        .filter(|s| s.name == "chromium" || s.name == "firefox")
+    {
+        for command in &step.commands {
+            let out = bash_with(command, "", &home, Some(&bin));
+            assert!(!out.contains("REFUSED") && !out.contains("FAILED"), "{out}");
+        }
+    }
+    assert_eq!(
+        nss_pem(&chromium, &model.nick).trim(),
+        root.cert_pem().trim()
+    );
+    assert_eq!(
+        nss_pem(&firefox, &model.nick).trim(),
+        root.cert_pem().trim()
+    );
+}
+
+#[test]
+fn arch_and_macos_install_pin_the_source_and_check_afterwards() {
+    let host = TestHost::with_ca();
+    let root = root_of(&host);
+    let quoted = "'/x/teapot-ca.pem'";
+    let arch = super::steps_for(teapot_api::commands::ca::Platform::Linux, quoted, &root)
+        .1
+        .into_iter()
+        .find(|s| s.name == "system-arch")
+        .expect("arch");
+    let mac = super::steps_for(teapot_api::commands::ca::Platform::Macos, quoted, &root).1;
+    let mut commands = arch.commands;
+    for step in &mac {
+        commands.extend_from_slice(&step.commands);
+    }
+    assert_eq!(commands.len(), 3);
+    for command in &commands {
+        assert!(command.contains("mktemp") && command.contains("cp -- '/x/teapot-ca.pem'"));
+        assert!(
+            command.contains(&format!("PRESENT:{}", root.sha256)),
+            "{command}"
+        );
+        assert!(command.contains("REFUSED"), "{command}");
+        assert!(command.contains("\"$src\""), "{command}");
+        assert!(command.contains("FAILED"), "{command}");
+        // The original path is read once, by the copy.
+        assert_eq!(command.matches("/x/teapot-ca.pem").count(), 1, "{command}");
+    }
+    assert!(commands[0].contains("trust anchor --store \"$src\""));
+    assert!(commands[0].contains(&root.sha256));
+    for command in &commands[1..] {
+        assert!(command.contains("add-trusted-cert"), "{command}");
+        assert!(command.contains("teapot_mac_keychain"), "{command}");
+        assert!(command.contains(&root.sha1), "{command}");
+    }
+}
+
+#[test]
+fn removal_refuses_a_swapped_certificate_file_for_arch_and_macos() {
+    if !tools_available(&["openssl", "bash", "cmp", "tr"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let other = other_root(&host);
+    let model = super::Root::from_der(root.cert_der().as_ref());
+    let home = host.dir.path().join("home");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let marker = home.join("tool-ran");
+    for tool in ["sudo", "security", "trust"] {
+        let path = bin.join(tool);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho {tool} >> {}\nexit 1\n", marker.display()),
+        )
+        .expect("stub");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+    let file = home.join("old.pem");
+    fs::write(&file, root.cert_pem()).expect("old");
+    let quoted = super::shell_quote(&file.display().to_string());
+    let groups = super::removal::removal_groups(&quoted, &model);
+    fs::write(&file, other.cert_pem()).expect("swap");
+    let mut ran = 0;
+    for group in groups
+        .iter()
+        .filter(|g| g.platform == "linux" || g.platform == "macos")
+    {
+        for target in &group.targets {
+            for command in target.commands.iter().filter(|c| c.starts_with("( ")) {
+                ran += 1;
+                let out = bash_with(command, "", &home, Some(&bin));
+                assert!(out.contains("REFUSED"), "{}: {out}", target.name);
+            }
+        }
+    }
+    assert_eq!(
+        ran, 3,
+        "Arch and both macOS trust-setting removals are pinned"
+    );
+    assert!(!marker.exists(), "no privileged tool read the swapped file");
+}
+
+#[test]
+fn fedora_bundle_check_uses_the_extracted_bundle_first() {
+    if !tools_available(&["openssl", "bash", "awk", "mktemp", "grep"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let model = super::Root::from_der(root.cert_der().as_ref());
+    let dir = host.dir.path().join("fedora");
+    fs::create_dir_all(&dir).expect("dir");
+    let new = dir.join("tls-ca-bundle.pem");
+    let old = dir.join("ca-bundle.crt");
+    let command = super::removal::fedora_bundle_check(&model, "STILL TRUSTED in", "removed from")
+        .replace(
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            &new.display().to_string(),
+        )
+        .replace(
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            &old.display().to_string(),
+        );
+    let run = || bash_with(&command, "", &dir, None);
+    // Neither file exists: UNKNOWN.
+    assert!(run().contains("UNKNOWN"), "neither");
+    // Fedora 44: only the new path, holding another certificate, then ours.
+    fs::write(&new, other_root(&host).cert_pem()).expect("new");
+    assert!(
+        run().contains("removed from the Fedora bundle"),
+        "{}",
+        run()
+    );
+    fs::write(&new, root.cert_pem()).expect("new");
+    assert!(
+        run().contains("STILL TRUSTED in the Fedora bundle"),
+        "{}",
+        run()
+    );
+    // The old path is read only when the new one is absent.
+    fs::write(&old, root.cert_pem()).expect("old");
+    fs::write(&new, other_root(&host).cert_pem()).expect("new");
+    assert!(run().contains("removed from"), "new path wins");
+    fs::remove_file(&new).expect("rm");
+    assert!(run().contains("STILL TRUSTED in"), "legacy fallback");
+}
+
+#[test]
+fn a_mutation_that_exits_zero_never_prints_removed_unless_the_reread_says_absent() {
+    if !tools_available(&["openssl", "bash", "cmp", "tr", "awk", "mktemp", "grep"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let model = super::Root::from_der(root.cert_der().as_ref());
+    let dir = host.dir.path().join("reread");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let script = |name: &str, body: &str| {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("stub");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
+    };
+    // sudo runs the command; trust succeeds and changes nothing.
+    script("sudo", "exec \"$@\"");
+    script("trust", "exit 0");
+    let file = dir.join("old.pem");
+    fs::write(&file, root.cert_pem()).expect("old");
+    let bundle = dir.join("bundle.pem");
+    fs::write(&bundle, root.cert_pem()).expect("bundle");
+    let quoted = super::shell_quote(&file.display().to_string());
+    let groups = super::removal::removal_groups(&quoted, &model);
+    let commands = |platform: &str, target: &str| -> Vec<String> {
+        groups
+            .iter()
+            .find(|g| g.platform == platform)
+            .and_then(|g| g.targets.iter().find(|t| t.name == target))
+            .expect("target")
+            .commands
+            .clone()
+    };
+    let run = |command: &str| bash_with(command, "", &dir, Some(&bin));
+    // Arch: the bundle still holds the root after a successful removal.
+    let arch = commands("linux", "system-arch");
+    assert_eq!(arch.len(), 1, "one line for the store");
+    let arch = arch[0].replace(
+        "/etc/ssl/certs/ca-certificates.crt",
+        &bundle.display().to_string(),
+    );
+    let out = run(&arch);
+    assert!(
+        out.contains("STILL TRUSTED") && !out.contains("removed"),
+        "{out}"
+    );
+    fs::write(&bundle, other_root(&host).cert_pem()).expect("bundle");
+    assert!(run(&arch).contains("removed: "), "absent after success");
+    // macOS: every mutation exits 0 and the re-read still sees the root.
+    script(
+        "security",
+        &format!(
+            "case \"$1\" in dump-trust-settings) echo 'Cert 0: teapot interception root for x';; find-certificate) echo 'SHA-1 hash: {}';; esac\nexit 0",
+            model.sha1
+        ),
+    );
+    for target in ["login-keychain", "system-keychain"] {
+        let steps = commands("macos", target);
+        assert_eq!(steps.len(), 2, "{target}: one line per store");
+        for command in &steps {
+            let out = run(command);
+            assert!(
+                out.contains("STILL TRUSTED") && !out.contains("removed"),
+                "{target}: {out}"
+            );
+        }
+    }
+    // The same stubs with the root gone: removed. A failing mutation never says removed.
+    script(
+        "security",
+        "case \"$1\" in dump-trust-settings) echo 'No Trust Settings were found' >&2; exit 1;; find-certificate) exit 44;; esac\nexit 0",
+    );
+    for command in &commands("macos", "login-keychain") {
+        assert!(run(command).contains("removed: "), "{command}");
+    }
+    script(
+        "security",
+        "case \"$1\" in dump-trust-settings) echo 'No Trust Settings were found' >&2; exit 1;; find-certificate) exit 44;; esac\nexit 1",
+    );
+    for command in &commands("macos", "login-keychain") {
+        let out = run(command);
+        assert!(!out.contains("removed"), "{out}");
+    }
+    for platform in ["linux", "macos"] {
+        for group in groups.iter().filter(|g| g.platform == platform) {
+            for target in &group.targets {
+                for command in &target.commands {
+                    assert!(!command.contains("&& echo 'removed"), "{command}");
+                }
+            }
+        }
+    }
 }

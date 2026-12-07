@@ -12,6 +12,11 @@ expression: pretty(schema)
             "default": false,
             "description": "Show what would be replaced and change nothing.",
             "type": "boolean"
+          },
+          "force": {
+            "default": false,
+            "description": "Replace the CA even when its current certificate is missing, unreadable\nor malformed. The old root cannot then be identified, so no exact\nremoval steps can be printed.",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -231,6 +236,13 @@ expression: pretty(schema)
             "description": "Whether a running engine now signs with the new root. False when no\nengine runs: the next start uses it.",
             "type": "boolean"
           },
+          "old_root": {
+            "description": "`unidentified` when `--force` replaced a certificate that could not be\nread: no removal steps exist, and `warning` says what to do instead.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "previous": {
             "anyOf": [
               {
@@ -241,12 +253,32 @@ expression: pretty(schema)
               }
             ],
             "description": "The root that was (or would be) replaced; absent if there was none."
+          },
+          "removal": {
+            "description": "How to remove the OLD root, by its fingerprint, for every platform.\nEmpty on a dry run, and when `--force` replaced a certificate that\ncould not be read (`old_root` is then `unidentified`).",
+            "items": {
+              "$ref": "#/$defs/RemovalGroup"
+            },
+            "type": "array"
+          },
+          "retired_certificate": {
+            "description": "The outgoing certificate, saved (public part only) before it was\nreplaced; the removal steps use this file. Absent on a dry run or when\nthere was no readable certificate.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "warning": {
+            "description": "Regenerating does not revoke the old root: it stays trusted wherever\nit was installed until the removal steps are run.",
+            "type": "string"
           }
         },
         "required": [
           "dry_run",
           "engine_updated",
-          "consequence"
+          "consequence",
+          "warning",
+          "removal"
         ],
         "type": "object"
       },
@@ -271,6 +303,58 @@ expression: pretty(schema)
       "CommandLine": {
         "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
         "type": "string"
+      },
+      "RemovalGroup": {
+        "description": "The removal steps for one platform.",
+        "properties": {
+          "platform": {
+            "description": "`linux`, `macos` or `windows`.",
+            "type": "string"
+          },
+          "targets": {
+            "description": "The places to remove the root on that platform.",
+            "items": {
+              "$ref": "#/$defs/RemovalTarget"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "platform",
+          "targets"
+        ],
+        "type": "object"
+      },
+      "RemovalTarget": {
+        "description": "One place an installed root must be removed, and the commands that do it.",
+        "properties": {
+          "commands": {
+            "description": "The exact commands, in order. macOS matches the exact SHA-1 certificate\nhash; every other platform matches the full SHA-256 fingerprint. The\nWindows group has no commands: it lists manual steps.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "covers": {
+            "description": "What it covers, one line.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Short name: `chromium`, `firefox`, `system-debian`, `login-keychain`.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "`user` (no administrator rights) or `system` (needs `sudo`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "covers",
+          "scope",
+          "commands"
+        ],
+        "type": "object"
       }
     },
     "additionalProperties": false,
@@ -292,5 +376,5 @@ expression: pretty(schema)
     "type": "object"
   },
   "streaming": false,
-  "summary": "Replace the CA with a new one (distrusts the old root)"
+  "summary": "Replace the CA with a new one (does not revoke the old root)"
 }

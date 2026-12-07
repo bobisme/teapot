@@ -12,12 +12,14 @@ expression: "scrub(&envelope, host.dir.path())"
     }
   ],
   "regenerated": {
-    "consequence": "every browser profile, device and tool that trusted the old root stops trusting teapot's certificates until it trusts the new one, and the old key is deleted",
+    "consequence": "every browser profile, device and tool must trust the new root before it trusts teapot's new certificates; the old key is deleted here, but the old root stays trusted wherever it was installed (and a copy of the old key still works there) until you remove it",
     "dry_run": true,
     "engine_updated": false,
     "previous": {
       "fingerprint_sha256": "[varies]",
       "not_after": "2033-03-03T05:06:07Z"
-    }
+    },
+    "removal": [],
+    "warning": "Regenerating does NOT revoke the old root. It stays trusted in every browser, device and system store where it was installed until you run the removal steps below, and anyone with a copy of the old private key can still forge certificates there. Remove the old root from every store, on every machine and device that trusted it, then check that it is gone. `teapot ca removal --certificate <retired file>` prints these steps again."
   }
 }

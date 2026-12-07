@@ -48,7 +48,7 @@ Agent workflow:
   # Check the CA exists and is safe
   teapot ca show --json
 
-  # Trust it in your browser
+  # Trust it for an external client (teapot browser needs no install)
   teapot ca install
 
 Read-only; runs without an engine when none is running.

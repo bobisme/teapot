@@ -245,6 +245,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # The CA removal tests run the real NSS tools (certutil) and fail without
+      # them; TEAPOT_SKIP_TRUST_STORE_TESTS must not be set here (bn-2mxd).
+      - name: install the NSS tools for the trust-store tests
+        run: sudo apt-get update && sudo apt-get install -y libnss3-tools
+
       # No Rust toolchain: `just test-slice` with an archive runs cargo-nextest
       # alone (checked: no cargo, rustc or rustdoc runs).
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8

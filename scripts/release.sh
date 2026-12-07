@@ -72,7 +72,9 @@ install -m 0755 -- "$binary" "$stage/teapot"
 install -m 0644 -- LICENSE-MIT LICENSE-APACHE README.md "$stage/"
 cat > "$stage/INSTALL" <<'INSTALL'
 In the download directory, run sha256sum -c with the adjacent .tar.gz.sha256
-filename. Unpack the verified archive and copy teapot to a directory on PATH
+filename. This checks for corruption or a mismatched download. The checksum
+comes from the same release as the archive, so it does not prove who published
+the archive. Unpack the checked archive and copy teapot to a directory on PATH
 (for example ~/.local/bin). Keep THIRD-PARTY-NOTICES with the binary.
 
 Run teapot version --json to confirm the target, revision, release profile

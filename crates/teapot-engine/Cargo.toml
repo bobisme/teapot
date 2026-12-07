@@ -39,6 +39,7 @@ rustls-pki-types.workspace = true
 rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "fs"] }
 serde.workspace = true
 serde_json.workspace = true
+sha1 = "0.11.0"
 sha2.workspace = true
 # bn-9lrq: offline doctor stops its `--version` child on SIGINT and SIGTERM.
 signal-hook = "=0.3.18"

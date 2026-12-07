@@ -1,0 +1,324 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "CaRemovalArgs": {
+        "description": "Arguments of `teapot ca removal`.",
+        "properties": {
+          "certificate": {
+            "default": null,
+            "description": "A saved certificate (for example `retired/<sha256>.pem` in the CA\ndirectory, or one copied to another machine). Without it, the current\nCA certificate.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/CaRemovalArgs"
+  },
+  "command": "ca removal",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "ca.removal",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CaRemovalSteps": {
+        "description": "What `ca removal` prints. It performs none of it.",
+        "properties": {
+          "certificate_path": {
+            "description": "The certificate file the commands use.",
+            "type": "string"
+          },
+          "fingerprint_sha256": {
+            "description": "The SHA-256 fingerprint of the certificate (macOS commands use its SHA-1 hash; Windows is manual).",
+            "type": "string"
+          },
+          "performed": {
+            "description": "Always false: teapot changes no trust store itself.",
+            "type": "boolean"
+          },
+          "removal": {
+            "description": "The steps for every platform.",
+            "items": {
+              "$ref": "#/$defs/RemovalGroup"
+            },
+            "type": "array"
+          },
+          "warning": {
+            "description": "What removing the root does and does not do.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "certificate_path",
+          "fingerprint_sha256",
+          "warning",
+          "performed",
+          "removal"
+        ],
+        "type": "object"
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "RemovalGroup": {
+        "description": "The removal steps for one platform.",
+        "properties": {
+          "platform": {
+            "description": "`linux`, `macos` or `windows`.",
+            "type": "string"
+          },
+          "targets": {
+            "description": "The places to remove the root on that platform.",
+            "items": {
+              "$ref": "#/$defs/RemovalTarget"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "platform",
+          "targets"
+        ],
+        "type": "object"
+      },
+      "RemovalTarget": {
+        "description": "One place an installed root must be removed, and the commands that do it.",
+        "properties": {
+          "commands": {
+            "description": "The exact commands, in order. macOS matches the exact SHA-1 certificate\nhash; every other platform matches the full SHA-256 fingerprint. The\nWindows group has no commands: it lists manual steps.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "covers": {
+            "description": "What it covers, one line.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Short name: `chromium`, `firefox`, `system-debian`, `login-keychain`.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "`user` (no administrator rights) or `system` (needs `sudo`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "covers",
+          "scope",
+          "commands"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "removal": {
+        "$ref": "#/$defs/CaRemovalSteps"
+      }
+    },
+    "required": [
+      "removal",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Print the steps that remove a CA root from trust stores"
+}

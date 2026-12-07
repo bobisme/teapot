@@ -10,14 +10,25 @@ easy for a coding agent to drive as for a person.
 
 ## Install
 
-teapot is pre-release; commands and file formats may change. When a release
-archive is available, download the archive for your platform and its adjacent
-`.sha256` file from [GitHub releases](https://github.com/bobisme/teapot/releases).
-In the download directory, run `sha256sum -c` with the downloaded checksum
-filename. Unpack the verified archive and copy `teapot` to a directory on your
-PATH, such as `~/.local/bin`. Keep the included `THIRD-PARTY-NOTICES` with the
-binary. The archive includes an `INSTALL` file.
-The first packaged release targets Linux x86_64 with glibc.
+Releases are published on the
+[GitHub Releases page](https://github.com/bobisme/teapot/releases). They target
+Linux x86_64 with glibc. Commands and file formats may change before 1.0.
+
+Download `teapot-<version>-x86_64-unknown-linux-gnu.tar.gz` and its adjacent
+`.tar.gz.sha256` file from a release. In the download directory, check the
+archive for corruption or a mismatched download. The checksum comes from the
+same release as the archive, so it does not prove who published the archive.
+
+```sh
+# Set version to the release you downloaded.
+version=0.1.0
+sha256sum -c "teapot-${version}-x86_64-unknown-linux-gnu.tar.gz.sha256"
+```
+
+Unpack the checked archive. Copy `teapot` to a directory on your PATH, such as
+`~/.local/bin`. Keep the included `THIRD-PARTY-NOTICES` with the binary. The
+archive also holds the licences, this README and an `INSTALL` file with the
+same steps.
 
 Check the installed binary's build metadata.
 
@@ -46,6 +57,13 @@ teapot guide demo
 For an authorized real target, begin with `teapot doctor` and
 `teapot guide start`. A Chromium-based browser is needed for browser launch and
 browser crawl. Only test systems you are allowed to test.
+
+Start capture with the built-in browser, `teapot browser <url>`. It uses a
+throwaway profile and trusts the CA by key pin there, so it installs no
+certificate on your system. Run `teapot ca install` only for an external
+client. Anyone who holds the CA private key can forge TLS certificates for
+every site wherever that root is trusted. See
+[Removing the CA](docs/capture.md#removing-the-ca) to undo an install.
 
 ## Guides
 

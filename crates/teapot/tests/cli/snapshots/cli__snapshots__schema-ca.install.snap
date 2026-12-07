@@ -250,12 +250,17 @@ expression: pretty(schema)
               "$ref": "#/$defs/InstallTarget"
             },
             "type": "array"
+          },
+          "warning": {
+            "description": "What trusting the root exposes you to, and to remove it when done.",
+            "type": "string"
           }
         },
         "required": [
           "platform",
           "certificate_path",
           "fingerprint_sha256",
+          "warning",
           "performed",
           "targets"
         ],
@@ -283,6 +288,13 @@ expression: pretty(schema)
             "description": "Short name: `chromium`, `firefox`, `system-debian`, `login-keychain`.",
             "type": "string"
           },
+          "removal": {
+            "description": "The commands that remove what `commands` added, in order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "scope": {
             "description": "`user` (no administrator rights) or `system` (needs `sudo`).",
             "type": "string"
@@ -292,7 +304,8 @@ expression: pretty(schema)
           "name",
           "covers",
           "scope",
-          "commands"
+          "commands",
+          "removal"
         ],
         "type": "object"
       }

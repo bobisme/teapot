@@ -32,6 +32,17 @@ its matching source checkout. Set `TEAPOT_RELEASE_TARGET` if the archive was
 cross-built. `just release` runs the same checks before it publishes files to
 `dist/`.
 
+## Publishing a release
+
+Pushing a tag such as `v0.1.0` runs `.github/workflows/release.yml`. The tag
+must match the Cargo version. The workflow runs `just release`, checks the
+checksum, smoke-tests the installed binary, and creates a draft GitHub release
+with the archive and its `.sha256` file. A tag with a hyphen, such as
+`v0.1.0-rc.1`, makes a draft prerelease. The workflow never publishes: the
+owner reviews the draft and publishes it. Users download the published archive
+from the [GitHub Releases page](https://github.com/bobisme/teapot/releases) and
+follow the install steps in the [README](../README.md).
+
 ### First M6 release-profile qualification
 
 On 2026-11-25, a cold `x86_64-unknown-linux-gnu` build with two Cargo jobs on
@@ -57,7 +68,9 @@ Bash, GNU tar (`gtar` on macOS), gzip, and either `sha256sum` or `shasum`.
 It writes `dist/NAME-VERSION-TARGET/`, a gzip-compressed tar archive of that
 directory, and a `.tar.gz.sha256` file. Check the digest from inside `dist/`
 with `sha256sum -c NAME-VERSION-TARGET.tar.gz.sha256` or
-`shasum -a 256 -c NAME-VERSION-TARGET.tar.gz.sha256`.
+`shasum -a 256 -c NAME-VERSION-TARGET.tar.gz.sha256`. This is an integrity
+check against corruption or a mismatched download. The checksum comes from the
+same release as the archive, so it does not prove who published the archive.
 
 With the same archive tools, identical input bytes and the same
 `SOURCE_DATE_EPOCH` produce the same archive. The timestamp defaults to zero.

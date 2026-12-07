@@ -13,7 +13,7 @@ Usage: teapot [OPTIONS] <COMMAND>
 Commands:
   authz       compare, matrix
   browser     Launch a browser that uses the proxy and trusts the CA
-  ca          export, install, regenerate, show
+  ca          export, install, regenerate, removal, show
   checks      list, show
   clearances  drop, list, show
   clients     attach, list, select

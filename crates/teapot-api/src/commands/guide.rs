@@ -188,13 +188,24 @@ pub const TOPICS: &[Topic] = &[
     Topic {
         name: "capture",
         title: "Capture traffic through the proxy",
-        summary: "trust the CA, start the engine, send traffic through it, stop it",
+        summary: "start the engine, use the built-in browser or trust the CA for another client, send traffic through it, stop it",
         steps: &[
             step(
                 "The CA that signs intercepted certificates",
                 "teapot ca show",
             ),
-            step("How to trust it on this machine", "teapot ca install"),
+            step(
+                "A browser already set up to use it. It trusts the CA by key pin in a throwaway profile, with no system install, so start here",
+                "teapot browser https://app.example.test/",
+            ),
+            step(
+                "For an external client only, how to trust the CA on this machine. Anyone holding the CA private key can forge TLS certificates for every site wherever the root is trusted: install it only where needed, keep the teapot data directory private, and remove the root when done (the output lists the removal commands)",
+                "teapot ca install",
+            ),
+            step(
+                "Remove a root from the trust stores when done, or an old root after a regenerate (`--certificate` takes a saved old certificate; every command acts only on that exact certificate (Linux and NSS stores by full SHA-256, macOS by exact SHA-1 hash; Windows is manual) and prints one of removed, not present, skipped (holds another certificate), STILL TRUSTED, FAILED or UNKNOWN; anything but removed or not present means the root may still be trusted)",
+                "teapot ca removal",
+            ),
             step(
                 "Write the certificate to a file for another tool",
                 "teapot ca export ./teapot-ca.pem",
@@ -202,10 +213,6 @@ pub const TOPICS: &[Topic] = &[
             step(
                 "Start the engine in the background",
                 "teapot proxy start --detach --listen 127.0.0.1:8080",
-            ),
-            step(
-                "A browser already set up to use it",
-                "teapot browser https://app.example.test/",
             ),
             // bn-3rgp: browser approve.
             step(

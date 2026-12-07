@@ -942,6 +942,8 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["ca", "export"], &[0]);
     seen.case(&lab, &["ca", "export", &ca_out], &[0]);
     seen.case(&lab, &["ca", "install"], &[0]);
+    seen.case(&lab, &["ca", "removal"], &[0]);
+    seen.case(&lab, &["ca", "removal", "--certificate", &ca_out], &[0]);
 
     seen.case(&lab, &["config", "list"], &[0]);
     seen.case(&lab, &["config", "keys"], &[0]);
@@ -1789,6 +1791,7 @@ const FIXTURES: &[(&str, &[&str])] = &[
     ("ca.show", &["ca"]),
     ("ca.export", &["ca"]),
     ("ca.install", &["ca"]),
+    ("ca.removal", &["ca"]),
     ("pass.show", &["pass"]),
     ("pass.detach", &["pass"]),
     ("pass.check", &["pass", "pin"]),
@@ -2162,6 +2165,10 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     ("ca.export", "the certificate teapot made"),
     ("ca.install", "instructions"),
     ("ca.regenerate", "certificate facts teapot made"),
+    (
+        "ca.removal",
+        "the path the caller typed and a fingerprint teapot computed",
+    ),
     ("config.list", "settings the operator wrote"),
     ("config.keys", "the key catalog teapot ships"),
     ("config.get", "settings the operator wrote"),

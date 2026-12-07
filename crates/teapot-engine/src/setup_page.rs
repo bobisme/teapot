@@ -400,7 +400,11 @@ fn download(content_type: &str, file: &str, body: Vec<u8>) -> LocalReply {
 
 fn page(ca: &CertificateAuthority) -> LocalReply {
     let fingerprint = colon_hex(&Sha256::digest(ca.cert_der().as_ref()));
-    let body = html(&fingerprint);
+    let mut sha1 = String::new();
+    for byte in sha1::Sha1::digest(ca.cert_der().as_ref()) {
+        let _ = write!(sha1, "{byte:02X}");
+    }
+    let body = html(&fingerprint, &sha1);
     let csp = format!(
         "default-src 'none'; style-src 'sha256-{}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         STANDARD.encode(Sha256::digest(STYLE.as_bytes()))
@@ -417,8 +421,11 @@ fn page(ca: &CertificateAuthority) -> LocalReply {
     }
 }
 
-fn html(fingerprint: &str) -> String {
+fn html(fingerprint: &str, sha1: &str) -> String {
     let fp = html_escape(fingerprint);
+    // The root's name in a trust store carries the start of its fingerprint, so
+    // a later root is never mistaken for this one.
+    let sha1 = html_escape(sha1);
     let pem = html_escape(PEM_PATH);
     let der = html_escape(DER_PATH);
     let crt = html_escape(CRT_PATH);
@@ -445,28 +452,32 @@ remove it afterwards.</p>\n\
 <p>It must equal the fingerprint that <code>teapot ca show</code> prints on the \
 machine running teapot. If it does not, do not install it.</p>\n\
 <h2>3. Trust it</h2>\n\
-<p>On the machine running teapot, <code>teapot ca install</code> does the system \
-steps for you. By hand:</p>\n\
+<p><strong>Warning.</strong> Anyone who holds teapot&rsquo;s private key can \
+forge certificates for every site, on every device that trusts this root. Trust \
+it only on the machines and profiles you need, keep teapot&rsquo;s data \
+directory private, and remove the root when the test is over (section 4). The \
+built-in browser, <code>teapot browser</code>, needs none of this.</p>\n\
+<p>On the machine running teapot, run <code>teapot ca install</code>. It \
+prints the steps and runs none of them. Each step first copies the \
+certificate file to a private temporary file and refuses, changing nothing, if \
+that copy is not the certificate with the fingerprint above. Then it adds the \
+root only when its name is free, skips it when this same root is already there, and refuses, \
+changing nothing, when the name holds another certificate. Then check the \
+result line. For other devices:</p>\n\
 <h3>Firefox</h3>\n\
 <p>Settings, Privacy &amp; Security, Certificates, View Certificates, Authorities, \
 Import. Pick the PEM file and tick &ldquo;Trust this CA to identify websites&rdquo;.</p>\n\
 <h3>Chrome, Chromium, Edge on Linux</h3>\n\
 <p>Settings, Privacy and security, Security, Manage certificates, Authorities, \
-Import. Or from a terminal:</p>\n\
-<pre>certutil -d sql:$HOME/.pki/nssdb -A -t \"C,,\" -n teapot -i teapot-ca.pem</pre>\n\
-<h3>Linux, system store</h3>\n\
-<pre>Debian, Ubuntu: sudo cp teapot-ca.pem /usr/local/share/ca-certificates/teapot-ca.crt\n\
-                sudo update-ca-certificates\n\
-Fedora:         sudo cp teapot-ca.pem /etc/pki/ca-trust/source/anchors/\n\
-                sudo update-ca-trust\n\
-Arch:           sudo trust anchor --store teapot-ca.pem</pre>\n\
-<h3>macOS (Safari, Chrome)</h3>\n\
-<pre>sudo security add-trusted-cert -d -r trustRoot \\\n\
-  -k /Library/Keychains/System.keychain teapot-ca.pem</pre>\n\
+Import. Or run <code>teapot ca install</code> and use its chromium step.</p>\n\
+<h3>Linux, system store, and macOS</h3>\n\
+<p>Run <code>teapot ca install</code> and use the system step for your \
+distribution, or for macOS.</p>\n\
 <h3>Windows (Edge, Chrome)</h3>\n\
-<pre>certutil -addstore -f Root teapot-ca.crt</pre>\n\
-<p>Run it in an administrator prompt, or open the file and choose Install \
-Certificate, Local Machine, Trusted Root Certification Authorities.</p>\n\
+<p>Open <code>teapot-ca.crt</code>, choose Install Certificate, Local Machine, \
+and place it in Trusted Root Certification Authorities. Then run \
+<code>certmgr.msc</code> or <code>certlm.msc</code> and check, on Details, \
+that Thumbprint (SHA-1) and SHA-256 equal the values in section 4.</p>\n\
 <h3>Android</h3>\n\
 <p>Settings, Security, Encryption &amp; credentials, Install a certificate, CA \
 certificate. Pick <code>teapot-ca.crt</code>. Since Android 7 most apps ignore \
@@ -474,13 +485,58 @@ user certificates; browsers that use them still work.</p>\n\
 <h3>iOS</h3>\n\
 <p>Open the downloaded file and install the profile in Settings. Then Settings, \
 General, About, Certificate Trust Settings, and switch the root on.</p>\n\
-<h2>4. Remove it afterwards</h2>\n\
-<p>Delete the certificate from the same place when the test is over. \
-<code>teapot ca regenerate</code> makes a new root and the old one stops \
-working.</p>\n\
-</body>\n</html>\n"
+"
     );
+    remove_section(&mut out, &fp, &sha1);
+    out.push_str("</body>\n</html>\n");
     out
+}
+
+/// Section 4 of the page: remove the root, by fingerprint.
+fn remove_section(out: &mut String, fp: &str, sha1: &str) {
+    let _ = write!(
+        out,
+        "<h2>4. Remove it afterwards</h2>\n\
+<p>Remove the root from every place you trusted it when the test is over. \
+Anyone with a copy of the key can forge certificates wherever it stays \
+trusted.</p>\n\
+<p>On the machine that runs teapot, run <code>teapot ca removal</code>. It \
+prints guarded removal commands for every platform; each acts only on the \
+exact certificate (Linux and NSS stores by full SHA-256, macOS by exact SHA-1 \
+hash; Windows is manual; fingerprints below), and reports <em>removed</em>, \
+<em>not present</em>, <em>skipped</em>, <em>STILL TRUSTED</em>, \
+<em>FAILED</em> or <em>UNKNOWN</em>. A command prints \
+<em>removed</em> only after it reads the store again and finds the root gone; \
+a tool&rsquo;s exit status alone never does. Anything but <em>removed</em> or \
+<em>not present</em> means the root may still be trusted. After \
+<code>teapot ca regenerate</code>, which does not revoke the old root, run \
+<code>teapot ca removal --certificate FILE</code> on the saved old \
+certificate (the <code>retired</code> folder in the CA directory).</p>\n\
+<p>On a device without teapot (a phone, or Windows), compare the fingerprint \
+of the root in the settings with these values, and remove only a match. \
+SHA-256: <code>{fp}</code>. SHA-1: <code>{sha1}</code>.</p>\n\
+<h3>Firefox</h3>\n\
+<p>A root you imported through Firefox Settings can only be removed there, in \
+every profile you used: Settings, Privacy &amp; Security, Certificates, View \
+Certificates, Authorities.</p>\n\
+<h3>Windows</h3>\n\
+<p>Manual; teapot prints no command. Run <code>certmgr.msc</code> (Current \
+User) and <code>certlm.msc</code> (Local Computer), open Trusted Root \
+Certification Authorities, Certificates, find <em>teapot interception \
+root</em>, open it, and on Details compare Thumbprint (SHA-1) with the SHA-1 \
+above and SHA-256 with the SHA-256 above. Delete only an exact match.</p>\n\
+<h3>Android</h3>\n\
+<p>Settings, Security, Encryption &amp; credentials, User credentials. Open the \
+teapot root and remove it.</p>\n\
+<h3>iOS</h3>\n\
+<p>Settings, General, VPN &amp; Device Management. Open the teapot profile and \
+remove it. Also check Certificate Trust Settings.</p>\n\
+<h3>Linux and macOS</h3>\n\
+<p>Use <code>teapot ca removal</code> on the machine with teapot. To remove by \
+hand, open the system or browser certificate manager and compare the \
+fingerprint first.</p>\n\
+"
+    );
 }
 
 /// `text` safe inside HTML text and quoted attribute values.

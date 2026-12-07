@@ -2,12 +2,15 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-Replace the CA with a new one (distrusts the old root)
+Replace the CA with a new one (does not revoke the old root)
 
 Usage: teapot ca regenerate [OPTIONS]
 
 Options:
-  -h, --help  Print help
+      --force  Replace the CA even when its current certificate is missing,
+               unreadable or malformed. The old root cannot then be identified,
+               so no exact removal steps can be printed.
+  -h, --help   Print help
 
 Global options:
       --project <DIR>       Project directory [default: nearest .teapot/ upward
@@ -32,14 +35,24 @@ Global options:
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
 
-Creates a new root key and certificate and replaces the old ones. EVERY browser
-profile, device and tool that trusted the old root stops trusting teapot's
-certificates until it trusts the new one (`teapot ca install`), and the old key
-is gone. Use it when the key may have leaked or the root has expired.
+Creates a new root key and certificate and replaces the old ones. Every browser
+profile, device and tool that trusted the old root does not trust teapot's new
+certificates until it trusts the new root (`teapot ca install`).
 
-A running engine switches to the new root at once; certificates it minted before
-no longer match it. Needs `--yes` when not interactive; `--dry-run` shows what
-would be replaced.
+This is NOT revocation: the old root stays trusted wherever it was installed,
+and a copy of the old key can still forge certificates there, until you remove
+the old root from every store.
+
+Before replacing, teapot saves the old public certificate under the CA directory
+in retired/ and prints the removal steps for exactly that fingerprint
+(`teapot ca removal --certificate` prints them again later).
+
+It refuses when the current certificate cannot be read, because the old root
+could then not be identified; `--force` replaces it anyway. Use it when the key
+may have leaked or the root has expired. A running engine switches to the new
+root at once.
+
+Needs `--yes` when not interactive; `--dry-run` shows what would be replaced.
 
 Examples:
   # See what would be replaced

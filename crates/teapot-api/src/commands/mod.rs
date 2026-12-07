@@ -102,6 +102,7 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<ca::CaExport>,
     CommandInfo::of::<ca::CaInstall>,
     CommandInfo::of::<ca::CaRegenerate>,
+    CommandInfo::of::<ca::CaRemoval>,
     // bn-30v: flows list|show|tail|export.
     CommandInfo::of::<flows::FlowsList>,
     CommandInfo::of::<flows::FlowsShow>,

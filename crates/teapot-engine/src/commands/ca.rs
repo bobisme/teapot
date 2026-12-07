@@ -37,7 +37,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::future::{Ready, ready};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -46,7 +46,7 @@ use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
 use teapot_api::commands::ca::{
     CaExportArgs, CaExported, CaFile, CaInfo, CaInstallArgs, CaInstructions, CaRegenerateArgs,
-    CaRegenerated, CaSummary, ExportedKey, InstallTarget, Platform,
+    CaRegenerated, CaRemovalArgs, CaRemovalSteps, CaSummary, ExportedKey, InstallTarget, Platform,
 };
 use teapot_api::registry::{
     Advice, AdviceLevel, ArgClass, CommandError, CommandLine, ErrorClass, Failure, Reply,
@@ -68,6 +68,7 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 /// The name under which the root is stored in NSS databases.
 const NSS_NICKNAME: &str = "teapot interception root";
+// A root is installed under `NSS_NICKNAME` plus the start of its fingerprint.
 
 /// What the handlers need from their surroundings; see the module docs.
 pub trait CaHost: Sync {
@@ -195,6 +196,21 @@ pub enum CaCommandError {
         /// What is wrong with it.
         why: String,
     },
+    /// The current certificate cannot be read, so the old root could not be
+    /// identified for removal.
+    #[error(
+        "the current CA certificate cannot be read ({why}), so the root that clients trust could not be identified for removal"
+    )]
+    OldRootUnidentified {
+        /// What is wrong with it.
+        why: String,
+    },
+    /// A saved old certificate under that name holds another certificate.
+    #[error("{path} exists and does not hold the certificate being replaced; nothing was replaced")]
+    RetiredMismatch {
+        /// The saved file.
+        path: PathBuf,
+    },
     /// Formatting or serializing failed (a bug).
     #[error("internal error: {0}")]
     Internal(String),
@@ -209,7 +225,9 @@ impl Failure for CaCommandError {
             | Self::RelativePath { .. }
             | Self::InsideCaDir { .. }
             | Self::Exists { .. }
-            | Self::Symlink { .. } => ErrorClass::Usage,
+            | Self::Symlink { .. }
+            | Self::OldRootUnidentified { .. }
+            | Self::RetiredMismatch { .. } => ErrorClass::Usage,
             _ => ErrorClass::System,
         }
     }
@@ -228,6 +246,8 @@ impl Failure for CaCommandError {
             Self::Symlink { .. } => "destination-is-symlink",
             Self::Write { .. } => "export-write-failed",
             Self::Unreadable { .. } => "ca-unreadable",
+            Self::OldRootUnidentified { .. } => "old-root-unidentified",
+            Self::RetiredMismatch { .. } => "retired-file-mismatch",
             Self::Internal(_) => "internal",
         }
     }
@@ -237,6 +257,9 @@ impl Failure for CaCommandError {
             Self::Location(_) => Some(CommandLine::fixed("set HOME or XDG_DATA_HOME")),
             Self::Missing { .. } | Self::Unreadable { .. } => {
                 Some(CommandLine::fixed("teapot ca regenerate"))
+            }
+            Self::OldRootUnidentified { .. } => {
+                Some(CommandLine::fixed("teapot ca regenerate --yes --force"))
             }
             Self::KeyDestinationRequired => Some(CommandLine::fixed(
                 "teapot ca export --with-key --key-out ./teapot-ca.key",
@@ -672,95 +695,179 @@ fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-fn target(name: &str, covers: &str, scope: &str, commands: &[String]) -> InstallTarget {
-    InstallTarget {
-        name: name.to_owned(),
-        covers: covers.to_owned(),
-        scope: scope.to_owned(),
-        commands: commands.to_vec(),
+/// Said with every set of install steps: the risk of the trust, and the way out.
+const TRUST_WARNING: &str = "Anyone who holds the teapot CA private key can forge TLS certificates for every site, wherever this root is trusted. Install it only where you need it, keep the teapot data directory private, and remove the root when you are done (each target lists its removal commands, which act only on this exact certificate: Linux and NSS stores are matched by full SHA-256, macOS by the certificate's exact SHA-1 hash, and Windows is manual; `teapot ca removal` prints them for every platform). `teapot browser` needs no install: it trusts the CA by key pin in a throwaway profile.";
+
+/// Said with `ca regenerate`: a new root does not revoke the old one.
+const REGENERATE_WARNING: &str = "Regenerating does NOT revoke the old root. It stays trusted in every browser, device and system store where it was installed until you run the removal steps below, and anyone with a copy of the old private key can still forge certificates there. Remove the old root from every store, on every machine and device that trusted it, then check that it is gone. `teapot ca removal --certificate <retired file>` prints these steps again.";
+
+/// Names an older teapot used in NSS databases, besides the current one.
+const LEGACY_NICKNAMES: [&str; 2] = ["teapot interception root", "teapot"];
+
+/// The identity of one root certificate, in the forms the trust stores use.
+struct Root {
+    /// The NSS nickname: carries the start of the SHA-256 fingerprint.
+    nick: String,
+    /// The first 16 hex digits of the SHA-256 fingerprint, lower case.
+    fp16: String,
+    /// The SHA-256 fingerprint, colon-separated upper-case hex (OpenSSL form).
+    sha256: String,
+    /// The SHA-1 hash, upper-case hex (what macOS `security` and Windows
+    /// `certutil` take).
+    sha1: String,
+}
+
+impl Root {
+    fn from_der(der: &[u8]) -> Self {
+        let digest = Sha256::digest(der);
+        let mut fp16 = String::new();
+        for byte in digest.iter().take(8) {
+            let _ = write!(fp16, "{byte:02x}");
+        }
+        let mut sha1 = String::new();
+        for byte in sha1::Sha1::digest(der) {
+            let _ = write!(sha1, "{byte:02X}");
+        }
+        Self {
+            nick: format!("{NSS_NICKNAME} {fp16}"),
+            sha256: colon_hex(&digest),
+            fp16,
+            sha1,
+        }
     }
 }
 
-/// The NSS steps for one database directory (`dir` is a shell expression).
-fn nss_commands(db: &str, cert: &str) -> Vec<String> {
-    let nick = shell_quote(NSS_NICKNAME);
-    vec![
-        // An older teapot root with the same nickname would make the add fail.
-        format!("certutil -d sql:{db} -D -n {nick} 2>/dev/null || true"),
-        format!("certutil -d sql:{db} -A -t 'C,,' -n {nick} -i {cert}"),
-    ]
+/// One target on install: what it covers and its commands.
+struct Step {
+    name: &'static str,
+    covers: &'static str,
+    scope: &'static str,
+    commands: Vec<String>,
 }
 
-fn linux_targets(cert: &str) -> Vec<InstallTarget> {
+/// Where Firefox keeps profiles with a `cert9.db`: native, Snap and Flatpak.
+/// One list for install, removal and the forced-regeneration listing.
+const FIREFOX_PROFILE_GLOBS: &str = "\"$HOME\"/.mozilla/firefox/*/cert9.db \"$HOME\"/snap/firefox/common/.mozilla/firefox/*/cert9.db \"$HOME\"/.var/app/org.mozilla.firefox/.mozilla/firefox/*/cert9.db";
+
+fn debian_file(root: &Root) -> String {
+    format!(
+        "/usr/local/share/ca-certificates/teapot-ca-{}.crt",
+        root.fp16
+    )
+}
+
+fn fedora_file(root: &Root) -> String {
+    format!(
+        "/etc/pki/ca-trust/source/anchors/teapot-ca-{}.pem",
+        root.fp16
+    )
+}
+
+fn linux_steps(cert: &str, root: &Root) -> Vec<Step> {
     let nssdb = r#""$HOME/.pki/nssdb""#;
-    let mut chromium = vec![
+    let chromium = vec![
         r#"mkdir -p "$HOME/.pki/nssdb""#.to_owned(),
         format!("[ -f {nssdb}/cert9.db ] || certutil -d sql:{nssdb} -N --empty-password"),
+        removal::pinned(
+            cert,
+            root,
+            &removal::nss_install(nssdb, &root.nick, removal::SRC, root),
+        ),
     ];
-    chromium.extend(nss_commands(nssdb, cert));
-    let nick = shell_quote(NSS_NICKNAME);
-    let firefox = vec![format!(
-        "for db in \"$HOME\"/.mozilla/firefox/*/cert9.db \"$HOME\"/snap/firefox/common/.mozilla/firefox/*/cert9.db; do [ -f \"$db\" ] || continue; d=\"$(dirname \"$db\")\"; certutil -d sql:\"$d\" -D -n {nick} 2>/dev/null; certutil -d sql:\"$d\" -A -t 'C,,' -n {nick} -i {cert}; done"
+    let firefox = vec![removal::pinned(
+        cert,
+        root,
+        &removal::firefox_install(removal::SRC, root),
     )];
     vec![
-        target(
-            "chromium",
-            "Chromium, Chrome, Edge and Brave on Linux (shared NSS database; certutil is in nss-tools or libnss3-tools); restart the browser",
-            "user",
-            &chromium,
-        ),
-        target(
-            "firefox",
-            "every Firefox profile with a certificate database; restart Firefox",
-            "user",
-            &firefox,
-        ),
-        target(
-            "system-arch",
-            "the system bundle on Arch Linux and derivatives (curl, wget, Python, Go, most tools)",
-            "system",
-            &[format!("sudo trust anchor --store {cert}")],
-        ),
-        target(
-            "system-debian",
-            "the system bundle on Debian, Ubuntu and derivatives",
-            "system",
-            &[
-                format!("sudo cp {cert} /usr/local/share/ca-certificates/teapot-ca.crt"),
+        Step {
+            name: "chromium",
+            covers: "Chromium, Chrome, Edge and Brave on Linux (shared NSS database; certutil is in nss-tools or libnss3-tools); restart the browser",
+            scope: "user",
+            commands: chromium,
+        },
+        Step {
+            name: "firefox",
+            covers: "the Firefox profiles with a certificate database in the native, Snap and Flatpak locations; restart Firefox. Firefox Settings can also import a root; remove that one in Settings",
+            scope: "user",
+            commands: firefox,
+        },
+        Step {
+            name: "system-arch",
+            covers: "the system bundle on Arch Linux and derivatives (curl, wget, Python, Go, most tools)",
+            scope: "system",
+            commands: vec![removal::arch_install(cert, root)],
+        },
+        Step {
+            name: "system-debian",
+            covers: "the system bundle on Debian, Ubuntu and derivatives",
+            scope: "system",
+            commands: vec![
+                removal::pinned(
+                    cert,
+                    root,
+                    &removal::file_install(removal::SRC, &debian_file(root), root),
+                ),
                 "sudo update-ca-certificates".to_owned(),
             ],
-        ),
-        target(
-            "system-fedora",
-            "the system bundle on Fedora, RHEL and derivatives",
-            "system",
-            &[
-                format!("sudo cp {cert} /etc/pki/ca-trust/source/anchors/teapot-ca.pem"),
+        },
+        Step {
+            name: "system-fedora",
+            covers: "the system bundle on Fedora, RHEL and derivatives",
+            scope: "system",
+            commands: vec![
+                removal::pinned(
+                    cert,
+                    root,
+                    &removal::file_install(removal::SRC, &fedora_file(root), root),
+                ),
                 "sudo update-ca-trust".to_owned(),
+                removal::fedora_bundle_check(root, "installed in", "FAILED: not in"),
             ],
-        ),
+        },
     ]
 }
 
-fn macos_targets(cert: &str) -> Vec<InstallTarget> {
+fn macos_steps(cert: &str, root: &Root) -> Vec<Step> {
+    let login = "\"$HOME/Library/Keychains/login.keychain-db\"";
+    let system = "/Library/Keychains/System.keychain";
     vec![
-        target(
-            "login-keychain",
-            "Safari and Chrome for your account (Firefox: set security.enterprise_roots.enabled to true in about:config); macOS asks for your password",
-            "user",
-            &[format!(
-                "security add-trusted-cert -r trustRoot -k \"$HOME/Library/Keychains/login.keychain-db\" {cert}"
+        Step {
+            name: "login-keychain",
+            covers: "Safari and Chrome for your account (Firefox: set security.enterprise_roots.enabled to true in about:config); macOS asks for your password",
+            scope: "user",
+            commands: vec![removal::mac_install(
+                cert,
+                root,
+                &format!("security add-trusted-cert -r trustRoot -k {login}"),
+                login,
             )],
-        ),
-        target(
-            "system-keychain",
-            "every account on this Mac",
-            "system",
-            &[format!(
-                "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain {cert}"
+        },
+        Step {
+            name: "system-keychain",
+            covers: "every account on this Mac",
+            scope: "system",
+            commands: vec![removal::mac_install(
+                cert,
+                root,
+                &format!("sudo security add-trusted-cert -d -r trustRoot -k {system}"),
+                system,
             )],
-        ),
+        },
     ]
+}
+
+/// The steps for `platform`.
+fn steps_for(platform: Platform, cert: &str, root: &Root) -> (&'static str, Vec<Step>) {
+    let platform = match platform {
+        Platform::Auto if cfg!(target_os = "macos") => Platform::Macos,
+        Platform::Auto => Platform::Linux,
+        chosen => chosen,
+    };
+    match platform {
+        Platform::Macos => ("macos", macos_steps(cert, root)),
+        Platform::Linux | Platform::Auto => ("linux", linux_steps(cert, root)),
+    }
 }
 
 fn install(
@@ -769,25 +876,38 @@ fn install(
 ) -> Result<Reply<CaInstructions>, CommandError> {
     let store = host.ca_store()?;
     let ca = load(&store)?;
-    let platform = match args.platform {
-        Platform::Auto if cfg!(target_os = "macos") => Platform::Macos,
-        Platform::Auto => Platform::Linux,
-        chosen => chosen,
-    };
     let cert_path = store.cert_path();
     let cert = shell_quote(&cert_path.to_string_lossy());
-    let (name, targets) = match platform {
-        Platform::Macos => ("macos", macos_targets(&cert)),
-        Platform::Linux | Platform::Auto => ("linux", linux_targets(&cert)),
-    };
+    let root = Root::from_der(ca.cert_der().as_ref());
+    let (name, steps) = steps_for(args.platform, &cert, &root);
+    let removal = removal_groups(&cert, &root);
+    let group = removal
+        .iter()
+        .find(|group| group.platform == name)
+        .map_or(&[][..], |group| group.targets.as_slice());
+    let targets = steps
+        .into_iter()
+        .map(|step| InstallTarget {
+            removal: group
+                .iter()
+                .find(|target| target.name == step.name)
+                .map_or_else(Vec::new, |target| target.commands.clone()),
+            name: step.name.to_owned(),
+            covers: step.covers.to_owned(),
+            scope: step.scope.to_owned(),
+            commands: step.commands,
+        })
+        .collect();
     let instructions = CaInstructions {
         platform: name.to_owned(),
         certificate_path: cert_path.display().to_string(),
         fingerprint_sha256: fingerprint(ca.cert_der().as_ref()),
+        warning: TRUST_WARNING.to_owned(),
         performed: false,
         targets,
     };
     Ok(Reply::new(instructions)
+        .advise(Advice::new(AdviceLevel::Warn, "trust-risk", TRUST_WARNING))
         .advise(Advice::new(
             AdviceLevel::Info,
             "nothing-changed",
@@ -796,16 +916,123 @@ fn install(
         .next("teapot ca show"))
 }
 
+mod removal;
+use removal::removal_groups;
+
+// ---- ca removal ----------------------------------------------------------
+
+fn removal(
+    host: &impl CaHost,
+    args: &CaRemovalArgs,
+) -> Result<Reply<CaRemovalSteps>, CommandError> {
+    let path = match &args.certificate {
+        Some(given) => {
+            let path = PathBuf::from(given);
+            if path.is_relative() && !host.relative_paths_ok() {
+                return Err(CaCommandError::RelativePath {
+                    path: given.clone(),
+                }
+                .into());
+            }
+            path
+        }
+        None => host.ca_store()?.cert_path(),
+    };
+    let bytes = read_public(&path)?;
+    let der = parse_single_certificate(&bytes).map_err(|why| CaCommandError::Unreadable {
+        path: path.clone(),
+        why,
+    })?;
+    CertFacts::from_der(&path, &der)?;
+    let root = Root::from_der(&der);
+    let cert = shell_quote(&path.to_string_lossy());
+    let steps = CaRemovalSteps {
+        certificate_path: path.display().to_string(),
+        fingerprint_sha256: fingerprint(&der),
+        warning: REGENERATE_WARNING.to_owned(),
+        performed: false,
+        removal: removal_groups(&cert, &root),
+    };
+    Ok(Reply::new(steps)
+        .advise(Advice::new(
+            AdviceLevel::Info,
+            "nothing-changed",
+            "teapot ran none of these commands; run them on each machine where the root was installed, and read each result line",
+        ))
+        .next("teapot ca show"))
+}
+
 // ---- ca regenerate -------------------------------------------------------
 
-const CONSEQUENCE: &str = "every browser profile, device and tool that trusted the old root stops trusting teapot's certificates until it trusts the new one, and the old key is deleted";
+const CONSEQUENCE: &str = "every browser profile, device and tool must trust the new root before it trusts teapot's new certificates; the old key is deleted here, but the old root stays trusted wherever it was installed (and a copy of the old key still works there) until you remove it";
+
+/// The certificate about to be replaced.
+struct Outgoing {
+    /// The certificate.
+    der: Vec<u8>,
+}
+
+/// Exactly one certificate: one PEM object (or one DER certificate) and
+/// nothing after it but whitespace. A bundle, a second object or trailing
+/// bytes are refused, so a file is never taken for the identity of a root it
+/// merely starts with.
+fn parse_single_certificate(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.windows(10).any(|w| w == b"-----BEGIN") {
+        let (rest, pem) = x509_parser::pem::parse_x509_pem(bytes)
+            .map_err(|_| "not a PEM certificate".to_owned())?;
+        if pem.label != "CERTIFICATE" {
+            return Err(format!("a PEM {} object, not a certificate", pem.label));
+        }
+        if !rest.iter().all(u8::is_ascii_whitespace) {
+            return Err("more than one object, or bytes after the certificate".to_owned());
+        }
+        Ok(pem.contents)
+    } else {
+        let (rest, _) = x509_parser::parse_x509_certificate(bytes)
+            .map_err(|_| "not a certificate".to_owned())?;
+        if !rest.is_empty() {
+            return Err("bytes after the certificate".to_owned());
+        }
+        Ok(bytes.to_vec())
+    }
+}
+
+/// The canonical PEM text of one certificate: 64-column base64 under the
+/// `CERTIFICATE` label.
+fn canonical_pem(der: &[u8]) -> String {
+    let encoded = STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in encoded.as_bytes().chunks(64) {
+        out.push_str(&String::from_utf8_lossy(line));
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+/// The current certificate, `Ok(None)` when the CA does not exist at all (a
+/// first `regenerate` creates it), or why the old root cannot be identified.
+fn outgoing(store: &CaStore) -> Result<Option<Outgoing>, String> {
+    if is_missing(store) {
+        return Ok(None);
+    }
+    let path = store.cert_path();
+    let bytes = read_public(&path).map_err(|e| e.to_string())?;
+    let der =
+        parse_single_certificate(&bytes).map_err(|why| format!("{}: {why}", path.display()))?;
+    CertFacts::from_der(&path, &der).map_err(|e| e.to_string())?;
+    Ok(Some(Outgoing { der }))
+}
 
 fn regenerate(
     host: &impl CaHost,
     args: &CaRegenerateArgs,
 ) -> Result<Reply<CaRegenerated>, CommandError> {
     let store = host.ca_store()?;
-    // A CA that is missing or damaged is replaced all the same.
+    let old = outgoing(&store);
+    if let (Err(why), false) = (&old, args.force) {
+        return Err(CaCommandError::OldRootUnidentified { why: why.clone() }.into());
+    }
     let previous = lenient_facts(&store).and_then(|facts| facts.summary()).ok();
     if args.dry_run {
         let result = CaRegenerated {
@@ -814,29 +1041,116 @@ fn regenerate(
             current: None,
             engine_updated: false,
             consequence: CONSEQUENCE.to_owned(),
+            warning: REGENERATE_WARNING.to_owned(),
+            retired_certificate: None,
+            old_root: None,
+            removal: Vec::new(),
         };
         return Ok(Reply::new(result).next("teapot ca regenerate --yes"));
     }
+    // Keep the old certificate's identity before the files are replaced: the
+    // removal steps must name the old fingerprint, not the new certificate.
+    let retired = match &old {
+        Ok(Some(outgoing)) => Some(retire(&store, outgoing)?),
+        _ => None,
+    };
     let now = host.clock().now_utc();
     let ca = store
         .regenerate(&host.subject(), &RingKeys::ecdsa_p256(), &OsRandom, now)
         .map_err(CaCommandError::from)?;
     let current = CertFacts::from_der(&store.cert_path(), ca.cert_der().as_ref())?.summary()?;
     let engine_updated = host.adopt(&Arc::new(ca));
+    let mut warning = REGENERATE_WARNING.to_owned();
+    let removal = match (&retired, &old) {
+        (Some((path, root)), _) => removal_groups(&shell_quote(&path.to_string_lossy()), root),
+        (None, Err(why)) => {
+            let _ = write!(
+                warning,
+                " The old root could not be identified ({why}), so its cleanup cannot be generated or verified, and no commands are printed. If you still have the old certificate (from a device, a backup or a browser export), run `teapot ca removal --certificate <file>` on it. Otherwise remove every root named teapot by hand in each store, on every machine and device that trusted it."
+            );
+            Vec::new()
+        }
+        (None, Ok(_)) => Vec::new(),
+    };
     let result = CaRegenerated {
         dry_run: false,
         previous,
         current: Some(current),
         engine_updated,
         consequence: CONSEQUENCE.to_owned(),
+        warning: warning.clone(),
+        retired_certificate: retired.as_ref().map(|(path, _)| path.display().to_string()),
+        old_root: old.is_err().then(|| "unidentified".to_owned()),
+        removal,
     };
     Ok(Reply::new(result)
+        .advise(Advice::new(
+            AdviceLevel::Warn,
+            "old-root-still-trusted",
+            &warning,
+        ))
         .advise(Advice::new(
             AdviceLevel::Warn,
             "ca-replaced",
             "trust the new root wherever the old one was trusted",
         ))
         .next("teapot ca install"))
+}
+
+/// Saves the public certificate about to be replaced as
+/// `<ca dir>/retired/<sha256>.pem` (never the key). A file already there must
+/// hold the same certificate, or nothing is replaced. The write is atomic.
+fn retire(store: &CaStore, old: &Outgoing) -> Result<(PathBuf, Root), CaCommandError> {
+    let mut name = String::new();
+    for byte in Sha256::digest(&old.der) {
+        let _ = write!(name, "{byte:02x}");
+    }
+    let dir = store.dir().join("retired");
+    let path = dir.join(format!("{name}.pem"));
+    let failed = |e: io::Error| CaCommandError::Unreadable {
+        path: path.clone(),
+        why: format!("cannot save the old certificate before replacing it: {e}"),
+    };
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(DIR_MODE)
+        .create(&dir)
+        .map_err(failed)?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            // The same single certificate, compared on its DER.
+            let same = read_public(&path).is_ok_and(|bytes| {
+                parse_single_certificate(&bytes).is_ok_and(|der| der == old.der)
+            });
+            if !same {
+                return Err(CaCommandError::RetiredMismatch { path });
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let tmp = dir.join(format!(".{name}.tmp"));
+            match fs::remove_file(&tmp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(failed(e)),
+            }
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(CERT_MODE)
+                .open(&tmp)
+                .map_err(failed)?;
+            file.write_all(canonical_pem(&old.der).as_bytes())
+                .map_err(failed)?;
+            file.sync_all().map_err(failed)?;
+            drop(file);
+            fs::rename(&tmp, &path).map_err(failed)?;
+            File::open(&dir)
+                .and_then(|d| d.sync_all())
+                .map_err(failed)?;
+        }
+        Err(e) => return Err(failed(e)),
+    }
+    Ok((path, Root::from_der(&old.der)))
 }
 
 // ---- Handlers ------------------------------------------------------------
@@ -888,6 +1202,20 @@ macro_rules! ca_handlers {
             }
         }
 
+        impl ::teapot_api::registry::Handler<$ctx> for ::teapot_api::commands::ca::CaRemoval {
+            fn run(
+                ctx: &$ctx,
+                args: ::teapot_api::commands::ca::CaRemovalArgs,
+            ) -> impl ::std::future::Future<
+                Output = Result<
+                    ::teapot_api::registry::Reply<::teapot_api::commands::ca::CaRemovalSteps>,
+                    ::teapot_api::registry::CommandError,
+                >,
+            > + Send {
+                $crate::commands::ca::run_removal(ctx, &args)
+            }
+        }
+
         impl ::teapot_api::registry::Handler<$ctx> for ::teapot_api::commands::ca::CaRegenerate {
             fn run(
                 ctx: &$ctx,
@@ -933,6 +1261,15 @@ pub fn run_install(
     args: &CaInstallArgs,
 ) -> Ready<Result<Reply<CaInstructions>, CommandError>> {
     ready(install(host, args))
+}
+
+/// The `ca removal` handler body, for [`ca_handlers!`].
+#[doc(hidden)]
+pub fn run_removal(
+    host: &impl CaHost,
+    args: &CaRemovalArgs,
+) -> Ready<Result<Reply<CaRemovalSteps>, CommandError>> {
+    ready(removal(host, args))
 }
 
 /// The `ca regenerate` handler body, for [`ca_handlers!`].

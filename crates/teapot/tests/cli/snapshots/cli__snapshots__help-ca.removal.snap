@@ -1,0 +1,67 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Print the steps that remove a CA root from trust stores
+
+Usage: teapot ca removal [OPTIONS]
+
+Options:
+      --certificate <CERTIFICATE>
+          A saved certificate (for example `retired/<sha256>.pem` in the CA
+          directory, or one copied to another machine). Without it, the current
+          CA certificate.
+  -h, --help
+          Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+Prints the exact commands that remove one CA certificate from the trust stores
+of every supported platform (Linux NSS, Firefox and system bundles; macOS login
+and system keychains with their trust settings; Windows), including the names
+older teapot versions used.
+
+Linux and NSS stores are matched by full SHA-256, macOS by the certificate's
+exact SHA-1 hash; Windows is manual. A command that deletes something reads the
+store again in the same command, and prints `removed` only when that read finds
+the root absent; the exit status of the tool alone never does.
+
+It runs nothing: you run the commands you need, on each machine where the root
+was installed. Use `--certificate` with a saved old root (the `retired/`
+directory in the CA directory) to clean up after `teapot ca regenerate`, or on
+another device.
+
+Examples:
+  # Remove the current root
+  teapot ca removal
+
+Agent workflow:
+  # Get the steps
+  teapot ca removal --json
+
+  # Check the fingerprint
+  teapot ca show
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

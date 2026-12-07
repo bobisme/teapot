@@ -5,7 +5,7 @@ expression: "stdout(&teapot(&[\"guide\"]))"
 topic           summary
 demo            start the loopback-only practice target and work through the tour
 start           make a project, check that teapot can run here, learn the commands
-capture         trust the CA, start the engine, send traffic through it, stop it
+capture         start the engine, use the built-in browser or trust the CA for another client, send traffic through it, stop it
 intercept       pause a request, read it, send it edited or drop it
 rules           rewrite headers and bodies automatically with rules, and approve file-reading ones
 replay          send a captured request again with one value changed, then diff the two

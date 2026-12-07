@@ -115,7 +115,10 @@ impl Command for CaShow {
     ])
     .workflow(&[
         Example::new("Check the CA exists and is safe", "teapot ca show --json"),
-        Example::new("Trust it in your browser", "teapot ca install"),
+        Example::new(
+            "Trust it for an external client (teapot browser needs no install)",
+            "teapot ca install",
+        ),
     ]);
 }
 
@@ -272,6 +275,32 @@ pub struct InstallTarget {
     pub scope: String,
     /// The exact commands, in order, with the real certificate path quoted.
     pub commands: Vec<String>,
+    /// The commands that remove what `commands` added, in order.
+    pub removal: Vec<String>,
+}
+
+/// One place an installed root must be removed, and the commands that do it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RemovalTarget {
+    /// Short name: `chromium`, `firefox`, `system-debian`, `login-keychain`.
+    pub name: String,
+    /// What it covers, one line.
+    pub covers: String,
+    /// `user` (no administrator rights) or `system` (needs `sudo`).
+    pub scope: String,
+    /// The exact commands, in order. macOS matches the exact SHA-1 certificate
+    /// hash; every other platform matches the full SHA-256 fingerprint. The
+    /// Windows group has no commands: it lists manual steps.
+    pub commands: Vec<String>,
+}
+
+/// The removal steps for one platform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RemovalGroup {
+    /// `linux`, `macos` or `windows`.
+    pub platform: String,
+    /// The places to remove the root on that platform.
+    pub targets: Vec<RemovalTarget>,
 }
 
 /// What `ca install` prints. It performs none of it.
@@ -283,6 +312,8 @@ pub struct CaInstructions {
     pub certificate_path: String,
     /// The fingerprint to compare with what the trust store shows.
     pub fingerprint_sha256: String,
+    /// What trusting the root exposes you to, and to remove it when done.
+    pub warning: String,
     /// Always false: teapot changes no trust store itself.
     pub performed: bool,
     /// The places to trust the root, user level first.
@@ -327,6 +358,11 @@ pub struct CaRegenerateArgs {
     /// Show what would be replaced and change nothing.
     #[serde(default)]
     pub dry_run: bool,
+    /// Replace the CA even when its current certificate is missing, unreadable
+    /// or malformed. The old root cannot then be identified, so no exact
+    /// removal steps can be printed.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// A CA identified by its fingerprint and expiry.
@@ -354,6 +390,80 @@ pub struct CaRegenerated {
     pub engine_updated: bool,
     /// What the replacement breaks.
     pub consequence: String,
+    /// Regenerating does not revoke the old root: it stays trusted wherever
+    /// it was installed until the removal steps are run.
+    pub warning: String,
+    /// The outgoing certificate, saved (public part only) before it was
+    /// replaced; the removal steps use this file. Absent on a dry run or when
+    /// there was no readable certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_certificate: Option<String>,
+    /// `unidentified` when `--force` replaced a certificate that could not be
+    /// read: no removal steps exist, and `warning` says what to do instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_root: Option<String>,
+    /// How to remove the OLD root, by its fingerprint, for every platform.
+    /// Empty on a dry run, and when `--force` replaced a certificate that
+    /// could not be read (`old_root` is then `unidentified`).
+    pub removal: Vec<RemovalGroup>,
+}
+
+// ---- ca removal ----------------------------------------------------------
+
+/// Arguments of `teapot ca removal`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CaRemovalArgs {
+    /// A saved certificate (for example `retired/<sha256>.pem` in the CA
+    /// directory, or one copied to another machine). Without it, the current
+    /// CA certificate.
+    #[serde(default)]
+    pub certificate: Option<String>,
+}
+
+/// What `ca removal` prints. It performs none of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CaRemovalSteps {
+    /// The certificate file the commands use.
+    pub certificate_path: String,
+    /// The SHA-256 fingerprint of the certificate (macOS commands use its SHA-1 hash; Windows is manual).
+    pub fingerprint_sha256: String,
+    /// What removing the root does and does not do.
+    pub warning: String,
+    /// Always false: teapot changes no trust store itself.
+    pub performed: bool,
+    /// The steps for every platform.
+    pub removal: Vec<RemovalGroup>,
+}
+
+/// `teapot ca removal`: how to remove a CA root from the trust stores.
+#[derive(Debug)]
+pub struct CaRemoval;
+
+impl Command for CaRemoval {
+    type Args = CaRemovalArgs;
+    type Output = CaRemovalSteps;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "ca.removal",
+        "Print the steps that remove a CA root from trust stores",
+        "removal",
+    )
+    .about(
+        "Prints the exact commands that remove one CA certificate from the trust stores \
+         of every supported platform (Linux NSS, Firefox and system bundles; macOS login \
+         and system keychains with their trust settings; Windows), including the names \
+         older teapot versions used. Linux and NSS stores are matched by \
+         full SHA-256, macOS by the certificate's exact SHA-1 hash; Windows is manual. \
+         A command that deletes something reads the store again in the same command, and prints `removed` only when that read finds the root absent; the exit status of the tool alone never does. It runs nothing: you run the commands \
+         you need, on each machine where the root was installed. Use `--certificate` with \
+         a saved old root (the `retired/` directory in the CA directory) to clean up \
+         after `teapot ca regenerate`, or on another device.",
+    )
+    .args(&[])
+    .examples(&[Example::new("Remove the current root", "teapot ca removal")])
+    .workflow(&[
+        Example::new("Get the steps", "teapot ca removal --json"),
+        Example::new("Check the fingerprint", "teapot ca show"),
+    ]);
 }
 
 /// `teapot ca regenerate`: replace the CA with a new one.
@@ -365,17 +475,23 @@ impl Command for CaRegenerate {
     type Output = CaRegenerated;
     const SPEC: CommandSpec = CommandSpec::new(
         "ca.regenerate",
-        "Replace the CA with a new one (distrusts the old root)",
+        "Replace the CA with a new one (does not revoke the old root)",
         "regenerated",
     )
     .about(
-        "Creates a new root key and certificate and replaces the old ones. EVERY browser \
-         profile, device and tool that trusted the old root stops trusting teapot's \
-         certificates until it trusts the new one (`teapot ca install`), and the old \
-         key is gone. Use it when the key may have leaked or the root has expired. A \
-         running engine switches to the new root at once; certificates it minted \
-         before no longer match it. Needs `--yes` when not interactive; `--dry-run` \
-         shows what would be replaced.",
+        "Creates a new root key and certificate and replaces the old ones. Every browser \
+         profile, device and tool that trusted the old root does not trust teapot's new \
+         certificates until it trusts the new root (`teapot ca install`). This is NOT \
+         revocation: the old root stays trusted wherever it was installed, and a copy of \
+         the old key can still forge certificates there, until you remove the old root \
+         from every store. Before replacing, teapot saves the old public certificate \
+         under the CA directory in retired/ and prints the removal steps for exactly \
+         that fingerprint (`teapot ca removal --certificate` prints them again later). It refuses \
+         when the current certificate cannot be read, because the old root could then not be \
+         identified; `--force` replaces it anyway. Use it when the key may have leaked or the root \
+         has expired. \
+         A running engine switches to the new root at once. Needs `--yes` when not \
+         interactive; `--dry-run` shows what would be replaced.",
     )
     .mutating()
     .offline()

@@ -22,7 +22,8 @@ Commands:
   teapot browser approve            Approve the project's browser.path by its exact path and digest
   teapot ca export                  Export the CA certificate (and, level 3, its key)
   teapot ca install                 Print the steps that make browsers and the system trust the CA
-  teapot ca regenerate              Replace the CA with a new one (distrusts the old root)
+  teapot ca regenerate              Replace the CA with a new one (does not revoke the old root)
+  teapot ca removal                 Print the steps that remove a CA root from trust stores
   teapot ca show                    Show the CA: subject, fingerprints, validity and files
   teapot checks list                List the passive and active checks, where each comes from, and which one runs
   teapot checks show                Show one check: what it reports, where it is registered, and what it replaced

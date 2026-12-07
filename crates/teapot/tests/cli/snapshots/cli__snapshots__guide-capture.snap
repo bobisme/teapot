@@ -7,38 +7,41 @@ Capture traffic through the proxy
 1. The CA that signs intercepted certificates
    teapot ca show
 
-2. How to trust it on this machine
-   teapot ca install
-
-3. Write the certificate to a file for another tool
-   teapot ca export ./teapot-ca.pem
-
-4. Start the engine in the background
-   teapot proxy start --detach --listen 127.0.0.1:8080
-
-5. A browser already set up to use it
+2. A browser already set up to use it. It trusts the CA by key pin in a throwaway profile, with no system install, so start here
    teapot browser https://app.example.test/
 
-6. A browser.path in config.toml runs only once approved. `teapot doctor` shows it as not approved with this exact command (its path and digest), which works with no terminal; at a terminal, `teapot browser --approve-config` does the same
+3. For an external client only, how to trust the CA on this machine. Anyone holding the CA private key can forge TLS certificates for every site wherever the root is trusted: install it only where needed, keep the teapot data directory private, and remove the root when done (the output lists the removal commands)
+   teapot ca install
+
+4. Remove a root from the trust stores when done, or an old root after a regenerate (`--certificate` takes a saved old certificate; every command acts only on that exact certificate (Linux and NSS stores by full SHA-256, macOS by exact SHA-1 hash; Windows is manual) and prints one of removed, not present, skipped (holds another certificate), STILL TRUSTED, FAILED or UNKNOWN; anything but removed or not present means the root may still be trusted)
+   teapot ca removal
+
+5. Write the certificate to a file for another tool
+   teapot ca export ./teapot-ca.pem
+
+6. Start the engine in the background
+   teapot proxy start --detach --listen 127.0.0.1:8080
+
+7. A browser.path in config.toml runs only once approved. `teapot doctor` shows it as not approved with this exact command (its path and digest), which works with no terminal; at a terminal, `teapot browser --approve-config` does the same
    teapot browser approve /opt/chrome/chrome --digest 3f1c... --yes
 
-7. Or run one command through it. A flow that a script hook or a rule edited is a request teapot changed, so it is sent only to a destination in scope (the refusal you meet first): `teapot scope suggest` lists what to add
+8. Or run one command through it. A flow that a script hook or a rule edited is a request teapot changed, so it is sent only to a destination in scope (the refusal you meet first): `teapot scope suggest` lists what to add
    teapot run -- curl -s https://app.example.test/
 
-8. The listener mode is regular unless you choose one (`--mode`, or `teapot config set proxy.mode`); a mode change needs a restart, and `proxy status` shows the mode it runs in
+9. The listener mode is regular unless you choose one (`--mode`, or `teapot config set proxy.mode`); a mode change needs a restart, and `proxy status` shows the mode it runs in
    teapot proxy start --detach --mode regular
 
-9. Or put teapot in front of one target: every request on the listener (TLS or plain) goes there with the target's Host (`--keep-host` sends the client's); CONNECT and absolute-form requests get 400, redirects are not rewritten, and a target the pass does not permit stops the start
+10. Or put teapot in front of one target: every request on the listener (TLS or plain) goes there with the target's Host (`--keep-host` sends the client's); CONNECT and absolute-form requests get 400, redirects are not rewritten, and a target the pass does not permit stops the start
    teapot proxy start --detach --mode reverse:https://app.example.test
 
-10. Behind a corporate proxy, send everything through it (credentials only from TEAPOT_UPSTREAM_PROXY_AUTH=user:password, never in the URL); with a pass attached the proxy's own address must be on it, and `pass show` says what playpen can still see
+11. Behind a corporate proxy, send everything through it (credentials only from TEAPOT_UPSTREAM_PROXY_AUTH=user:password, never in the URL); with a pass attached the proxy's own address must be on it, and `pass show` says what playpen can still see
    teapot proxy start --detach --mode upstream:http://corp-proxy.example.test:3128
 
-11. Is it healthy
+12. Is it healthy
    teapot proxy status --json
 
-12. After a disk or writer failure, restart capture
+13. After a disk or writer failure, restart capture
    teapot proxy capture resume
 
-13. Stop it
+14. Stop it
    teapot proxy stop
