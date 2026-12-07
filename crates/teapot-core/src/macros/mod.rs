@@ -93,6 +93,7 @@
 //!
 //! Owner: bn-3k9g (M4, notes/m4-layout.md).
 
+mod shape;
 pub mod template;
 
 use std::collections::BTreeSet;
@@ -1099,12 +1100,103 @@ pub enum StepRenderKind {
     /// The base64 body does not decode.
     #[error(transparent)]
     Body(ProblemKind),
+    /// The resolved values, together with the text around them, give the
+    /// part another structure than inert placeholders do (review
+    /// th-zea803): a delimiter made across pieces. The references are
+    /// named; no value is ever shown.
+    #[error(
+        "the resolved values of {refs} change its structure (a delimiter or field the macro does not \
+         have, made with the text around them); it was not sent",
+        refs = names(.0)
+    )]
+    Shape(Vec<Reference>),
+}
+
+/// The references, for people.
+fn names(references: &[Reference]) -> String {
+    references
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Refuses `template` rendered as `real` when an inert rendering of it has
+/// another structure ([`shape`], review th-zea803), or when either cannot
+/// be read whole (reviews th-2ktg6t, th-3tu89g: fails closed). `lenient`:
+/// two renderings that are both unread are the same (a body with no type
+/// that is not JSON either way, which the redactor masks whole).
+fn same_shape<T: PartialEq>(
+    template: &Template,
+    resolver: &dyn Resolve,
+    real: &[u8],
+    structure: impl Fn(&[u8]) -> Option<T>,
+    lenient: bool,
+) -> Result<(), StepRenderKind> {
+    if !template.has_references() {
+        return Ok(());
+    }
+    // Review th-2318ys: two inert renderings, each compared. Review
+    // th-196jzg: read in order, the first, the second, then the real one,
+    // stopping at the first that differs or is unread (unless all three
+    // are unread and `lenient`).
+    let first = template
+        .render_placeholder(resolver, false)
+        .map_err(StepRenderKind::Render)?;
+    let first = structure(&first);
+    let second = template
+        .render_placeholder(resolver, true)
+        .map_err(StepRenderKind::Render)?;
+    if structure(&second) == first && (first.is_some() || lenient) && structure(real) == first {
+        return Ok(());
+    }
+    let mut refs: Vec<Reference> = Vec::new();
+    for r in template.references() {
+        if !refs.contains(r) {
+            refs.push(r.clone());
+        }
+    }
+    Err(StepRenderKind::Shape(refs))
+}
+
+/// The references a substitution of a step writes again, encoded, as its
+/// whole value (bn-2k90, review th-1s4upd).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rewritten {
+    /// By a `form:` or `json:` substitution: written encoded in the body.
+    pub body: Vec<Reference>,
+    /// By a `query:` substitution: written percent-encoded in a query value.
+    pub query: Vec<Reference>,
+}
+
+impl Step {
+    /// The references a substitution of this step writes again
+    /// ([`Rewritten`]).
+    #[must_use]
+    pub fn rewritten_references(&self) -> Rewritten {
+        let at = |locations: &[Location]| -> Vec<Reference> {
+            self.substitute
+                .iter()
+                .filter(|s| locations.contains(&s.at.location()))
+                .filter_map(|s| match s.value.pieces() {
+                    [Piece::Ref(r)] => Some(r.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        Rewritten {
+            body: at(&[Location::Form, Location::Json, Location::JsonAdd]),
+            query: at(&[Location::Query]),
+        }
+    }
 }
 
 impl StepRequest {
     /// Renders the URL, the header values and the body with `resolver`.
     /// A resolved value may not add a control byte to a header value or a
-    /// control byte or space to the URL (no header or request splitting).
+    /// control byte or space to the URL (no header or request splitting),
+    /// a `;` or `,` to a `Cookie` header, or a byte of the body's grammar
+    /// to the body ([`template::Guard`], review th-1s4upd).
     ///
     /// # Errors
     ///
@@ -1114,18 +1206,47 @@ impl StepRequest {
         index: usize,
         resolver: &dyn Resolve,
     ) -> Result<RenderedRequest, StepRenderError> {
+        self.render_rewritten(index, resolver, &Rewritten::default())
+    }
+
+    /// [`StepRequest::render`], with the references that a substitution of
+    /// the step writes again ([`Step::rewritten_references`],
+    /// [`template::Template::render_guarded`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`StepRequest::render`].
+    pub fn render_rewritten(
+        &self,
+        index: usize,
+        resolver: &dyn Resolve,
+        rewritten: &Rewritten,
+    ) -> Result<RenderedRequest, StepRenderError> {
         let fail = |site: Site, kind| StepRenderError { site, kind };
         let url = self
             .url
-            .render(resolver)
+            .render_url(resolver, &rewritten.query)
             .map_err(|e| fail(Site::new(index, "url"), e.into()))?;
         if let Some(&b) = url.iter().find(|&&b| b <= b' ' || b == 0x7f) {
             return Err(fail(Site::new(index, "url"), StepRenderKind::BadByte(b)));
         }
+        // A variable that is the entire URL (a followed Location) is the
+        // one reference whose value is a structure (review th-169bmk).
+        if !matches!(self.url.pieces(), [Piece::Ref(Reference::Var(_))]) {
+            same_shape(&self.url, resolver, &url, shape::url, false)
+                .map_err(|k| fail(Site::new(index, "url"), k))?;
+        }
         let mut headers = Vec::with_capacity(self.headers.len());
         for HeaderLine(name, value) in &self.headers {
+            // bn-2k90 (review th-1s4upd): a reference in a Cookie header
+            // may not add a cookie.
+            let guard = if name.eq_ignore_ascii_case("cookie") {
+                template::Guard::Cookie
+            } else {
+                template::Guard::None
+            };
             let v = value
-                .render(resolver)
+                .render_guarded(resolver, &guard, &[])
                 .map_err(|e| fail(Site::header(index, name), e.into()))?;
             if let Some(&b) = v.iter().find(|&&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
                 return Err(fail(Site::header(index, name), StepRenderKind::BadByte(b)));
@@ -1134,9 +1255,37 @@ impl StepRequest {
         }
         let body = match &self.body {
             None => Vec::new(),
-            Some(Body::Text(t)) => t
-                .render(resolver)
-                .map_err(|e| fail(Site::new(index, "body"), e.into()))?,
+            Some(Body::Text(t)) => {
+                // bn-2k90 (review th-1s4upd): a reference may not hold a byte
+                // of the body's grammar, chosen by the redactor's own gate.
+                let types: Vec<&[u8]> = headers
+                    .iter()
+                    .filter(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.as_slice())
+                    .collect();
+                let guard = template::Guard::for_body(&types, t.literal_text().as_bytes());
+                let body = t
+                    .render_guarded(resolver, &guard, &rewritten.body)
+                    .map_err(|e| fail(Site::new(index, "body"), e.into()))?;
+                // A body the redactor masks whole is not compared; one
+                // with no type is JSON only when it is JSON.
+                if guard != template::Guard::None {
+                    // The headers the redactor routes the body by.
+                    let routed: crate::flow::Headers = headers
+                        .iter()
+                        .map(|(n, v)| (n.as_bytes(), v.as_slice()))
+                        .collect();
+                    same_shape(
+                        t,
+                        resolver,
+                        &body,
+                        |b| shape::body(&routed, b),
+                        types.is_empty(),
+                    )
+                    .map_err(|k| fail(Site::new(index, "body"), k))?;
+                }
+                body
+            }
             Some(Body::Base64(b)) => decode_base64(b)
                 .map_err(|k| fail(Site::new(index, "body"), StepRenderKind::Body(k)))?,
         };

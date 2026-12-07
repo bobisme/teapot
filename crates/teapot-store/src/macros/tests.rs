@@ -1128,8 +1128,10 @@ fn disclosure_safe_reads_every_form_and_piece_both_ways() {
 }
 
 /// bn-26rd (reviews th-2t3jee, th-1w24fk): the literal check reads a body as
-/// the redactor does, so an XML body (masked whole) and a body in another
-/// encoding are literals, not "nothing to hide".
+/// the redactor does, so a secret in an XML element (masked with the
+/// element's content since bn-2k90) and a body in another encoding are
+/// literals, not "nothing to hide". The XML and HTML cases in full are in
+/// `export/tests/redaction.rs` (`markup`).
 #[test]
 fn xml_and_wide_text_bodies_are_literals_to_the_macro_check() {
     use base64::Engine as _;

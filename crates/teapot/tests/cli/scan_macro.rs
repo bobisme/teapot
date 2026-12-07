@@ -505,6 +505,10 @@ fn status_only_retry_bounds_a_legitimate_different_200_body() {
     );
 }
 
+/// bn-2k90 (review th-zea803): a query name made of a reference changes
+/// the request's structure, so the step is refused when it is rendered,
+/// before reproduction could see a changed item: the scan stops with the
+/// item request never sent.
 #[test]
 fn reproduction_refuses_changed_item_identity() {
     let world = token_world();
@@ -517,19 +521,12 @@ fn reproduction_refuses_changed_item_identity() {
         &world,
         &["--checks", "lab.nine", "--macro-each", "request", "--wait"],
     );
-    assert_eq!(exit, 0, "{value:#}");
-    let scan = &value["scan"];
-    assert!(
-        scan["reproductions"]["full_by_reason"]
-            .to_string()
-            .contains("macro-shape"),
-        "{scan:#}"
-    );
-    assert_eq!(
-        count(scan, "sent"),
-        seen(&origin).seen.len() as u64,
-        "{scan:#}"
-    );
+    assert_ne!(exit, 0, "{value:#}");
+    // bn-2k90 (review th-2318ys): a reference that names a query field
+    // is refused before the scan starts, whatever its value.
+    let message = value["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("change its structure"), "{value:#}");
+    assert_eq!(seen(&origin).items, 0, "{value:#}");
 }
 
 #[test]

@@ -395,7 +395,7 @@ fn headers(out: &mut Out, headers: &Headers, options: &Options) {
 }
 
 /// Whether a body is read as XML. A declared XML type (`application/xml`,
-/// `text/xml`, `+xml` but not XHTML) is believed, as the inventory believes
+/// `text/xml`, `+xml` but not XHTML: the gate's [`Readable::Xml`]) is believed, as the inventory believes
 /// a declared form, multipart or JSON type, so what the values look like
 /// never changes how the body is read (content sniffing alone would take
 /// `<a><b>..` for HTML); a declared form, multipart or JSON type is never
@@ -403,17 +403,9 @@ fn headers(out: &mut Out, headers: &Headers, options: &Options) {
 pub(super) fn xml_body(content_types: &[&[u8]], body: &[u8]) -> bool {
     // bn-26rd (review th-cvsov5): the one gate; a doubted type is no XML.
     match readable_body(content_types, body) {
-        Ok(Readable::Other(essence)) => {
-            if essence == "application/xhtml+xml" {
-                return false;
-            }
-            if matches!(essence.as_str(), "application/xml" | "text/xml")
-                || essence.ends_with("+xml")
-            {
-                return true;
-            }
-        }
-        Ok(Readable::Absent | Readable::Html) => {}
+        Ok(Readable::Xml) => return true,
+        Ok(Readable::Other(essence)) if essence == "application/xhtml+xml" => return false,
+        Ok(Readable::Absent | Readable::Html | Readable::Other(_)) => {}
         Ok(Readable::Form | Readable::Json | Readable::Multipart(_)) | Err(_) => return false,
     }
     sniff(content_types.first().copied(), body).kind == Kind::Xml
@@ -429,13 +421,17 @@ fn body(out: &mut Out, params: &[Param], input: &Input<'_>) {
     // header, a cap, a missing close, a Content-Type that does not parse, a
     // charset it cannot read) lists no point: the writer would splice at
     // a place another reader may not share.
-    let is_xml = xml_body(&input.content_types(), body);
+    let types = input.content_types();
+    let is_xml = xml_body(&types, body);
+    // bn-2k90: the content is sniffed only under the one type the gate
+    // proved (never the first of two).
     let readable = is_xml
         || !params.is_empty()
-        || matches!(
-            sniff(input.content_type, body).kind,
-            Kind::Json | Kind::Form | Kind::Multipart { .. } | Kind::GraphQl { .. }
-        );
+        || (readable_body(&types, body).is_ok()
+            && matches!(
+                sniff(types.first().copied(), body).kind,
+                Kind::Json | Kind::Form | Kind::Multipart { .. } | Kind::GraphQl { .. }
+            ));
     if body.len() > MAX_BODY && readable {
         out.notes.insert(Note::BodyTooLarge);
     }

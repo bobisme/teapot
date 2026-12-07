@@ -3,10 +3,12 @@
 //!
 //! What counts as sensitive is what the export redaction counts
 //! ([`Redactor`], plan 13): cookies, `Authorization` and
-//! `Proxy-Authorization`, header, query, form, multipart, JSON and XML
-//! fields with a sensitive name (built in, plus the names the caller adds
-//! with [`Redactor::with_names`]), and the secret formats (JWTs, cloud and
-//! service keys, PEM keys, `Bearer`/`Basic` credentials, passwords in URLs).
+//! `Proxy-Authorization`, header, query, form, multipart and JSON fields,
+//! XML elements and attributes, and HTML form controls and `meta` tags
+//! (bn-2k90) with a sensitive name (built in, plus the names the caller adds
+//! with [`Redactor::with_names`]), the secret formats (JWTs, cloud and
+//! service keys, PEM keys, `Bearer`/`Basic` credentials, passwords in URLs),
+//! and every body the redactor masks whole.
 //!
 //! The check replaces every reference by the mask (`[REDACTED]`) and asks
 //! the redactor whether anything else would be masked. What would be is a

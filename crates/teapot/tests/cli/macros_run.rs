@@ -1336,6 +1336,159 @@ body = { text = "password={{secret:bob.password}}" }
     );
 }
 
+/// bn-2k90 (review th-1s4upd): a secret whose value would change the shape
+/// of the body it is put in (an HTML attribute quote, an end tag, an XML
+/// element split, a form pair) refuses the step before anything is sent; the
+/// error names the reference, never the value.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_secret_that_would_change_the_body_shape_is_refused_before_anything_is_sent() {
+    const LEAK: &str = "LEAK-1s4upd-77c1";
+    let world = World::new(&["http://ORIGIN_A"]);
+    let values = [
+        ("quote", format!("x\" data-note=\"{LEAK}")),
+        ("tag", format!("x</textarea><p>{LEAK}</p><textarea>")),
+        ("xml", format!("x</password><note>{LEAK}</note><password>")),
+        ("attr", format!("x' note='{LEAK}")),
+        ("pair", format!("x&note={LEAK}")),
+        ("json", format!("x\",\"note\":\"{LEAK}")),
+        // Review th-zea803: no byte of it is structural alone.
+        ("dash", "-Bnd".to_owned()),
+    ];
+    let mut create = vec![
+        "sessions".to_owned(),
+        "create".to_owned(),
+        "carol".to_owned(),
+        "--origin".to_owned(),
+        world.expand("http://ORIGIN_A"),
+    ];
+    for (name, value) in &values {
+        world.secret_file(&format!("carol-{name}"), value);
+        create.push("--secret".to_owned());
+        create.push(format!(
+            "{name}=@{}",
+            world.root().join(format!("carol-{name}")).display()
+        ));
+    }
+    let args: Vec<&str> = create.iter().map(String::as_str).collect();
+    let out = world.run(&args);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let cases = [
+        (
+            "quote",
+            "text/html",
+            "<form><input type=password name=password value=\\\"{{secret:carol.quote}}\\\"></form>",
+        ),
+        (
+            "tag",
+            "text/html",
+            "<form><textarea name=password>{{secret:carol.tag}}</textarea></form>",
+        ),
+        (
+            "xml",
+            "application/xml",
+            "<a><password>{{secret:carol.xml}}</password></a>",
+        ),
+        (
+            "attr",
+            "application/atom+xml",
+            "<a password='{{secret:carol.attr}}'/>",
+        ),
+        (
+            "pair",
+            "application/x-www-form-urlencoded",
+            "password={{secret:carol.pair}}",
+        ),
+        (
+            "json",
+            "application/json",
+            "{\\\"password\\\": \\\"{{secret:carol.json}}\\\"}",
+        ),
+        // Review th-zea803: `\r\n-` + `-Bnd` opens a part across pieces.
+        (
+            "dash",
+            "multipart/form-data; boundary=Bnd",
+            "--Bnd\\r\\nContent-Disposition: form-data; name=\\\"a\\\"\\r\\n\\r\\nv\\r\\n-{{secret:carol.dash}}\\r\\nContent-Disposition: form-data; name=\\\"note\\\"\\r\\n\\r\\nLEAK\\r\\n--Bnd--\\r\\n",
+        ),
+    ];
+    for (name, content_type, body) in cases {
+        world.macro_file(
+            &format!("shape-{name}"),
+            &format!(
+                r#"format = 1
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://ORIGIN_A/login"
+headers = [["Content-Type", "{content_type}"]]
+body = {{ text = "{body}" }}
+"#
+            ),
+        );
+        let (exit, value) = world.run_macro(&format!("shape-{name}"), "carol", &[]);
+        assert_ne!(exit, 0, "{name}: {value:#}");
+        assert_eq!(
+            value["error"]["reason"], "render-failed",
+            "{name}: {value:#}"
+        );
+        let error = value["error"].to_string();
+        assert!(
+            error.contains(&format!("{{{{secret:carol.{name}}}}}")),
+            "{error}"
+        );
+        assert!(error.contains("it was not sent"), "{error}");
+        if name == "dash" {
+            assert!(error.contains("change its structure"), "{error}");
+        }
+        assert!(!value.to_string().contains(LEAK), "{name}: {value:#}");
+        assert_eq!(requests_sent(&value), "0", "{name}: {value:#}");
+    }
+    // The same secret anywhere in the URL (reviews th-1s4upd, th-169bmk):
+    // a whole query, a pair start, a query name, a whole path, a value, and
+    // after another reference.
+    for (n, url) in [
+        "http://ORIGIN_A/login?password={{secret:carol.pair}}&n=1",
+        "http://ORIGIN_A/login?{{secret:carol.pair}}",
+        "http://ORIGIN_A/login?a=1&{{secret:carol.pair}}",
+        "http://ORIGIN_A/login?{{secret:carol.pair}}=fixed",
+        "http://ORIGIN_A/{{secret:carol.pair}}",
+        "http://ORIGIN_A/login?{{secret:carol.quote}}{{secret:carol.pair}}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        world.macro_file(
+            &format!("shape-url-{n}"),
+            &format!(
+                r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "{url}"
+"#
+            ),
+        );
+        let (exit, value) = world.run_macro(&format!("shape-url-{n}"), "carol", &[]);
+        assert_ne!(exit, 0, "{url}: {value:#}");
+        assert_eq!(
+            value["error"]["reason"], "render-failed",
+            "{url}: {value:#}"
+        );
+        let error = value["error"].to_string();
+        assert!(error.contains("{{secret:carol."), "{error}");
+        assert!(error.contains("a request URL"), "{error}");
+        assert!(!value.to_string().contains(LEAK), "{url}: {value:#}");
+        assert_eq!(requests_sent(&value), "0", "{url}: {value:#}");
+    }
+    assert!(nothing_connected(&world.a), "a refused step sent a request");
+}
+
 /// bn-2vhz: every Fix line of a failing `macros run` is the call as given
 /// plus every requirement known at that point (`--yes`, `--session`), so
 /// running each one as printed gets further and the last one succeeds.

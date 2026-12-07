@@ -75,6 +75,107 @@ Everything else stays strict at every length: a password, a hidden field,
 a token, an `Authorization` value. A password of three bytes still refuses
 the capture.
 
+## Reference values that change a request's shape
+
+A macro reference (`{{secret:s.password}}`, `{{session.cookie.sid}}`,
+`{{session.header.x}}` or a variable) is sent as its value, with no
+escaping. A value that holds bytes of the body's own grammar could move a
+secret out of the field that redaction masks. For example, `x" data-note="y`
+closes an HTML attribute, and `</textarea>` closes a sensitive element. So
+before a step is sent, every resolved value in its body is checked against
+the body's type. A value that fails the check refuses the step: nothing is
+sent, and the error names the reference, never the value or the byte. The
+type comes from the step's `Content-Type` and the same gate the redactor
+uses.
+
+| Body type | A reference value may not hold |
+|---|---|
+| HTML, XML or `+xml` | `<`, `>`, `&`, `"`, `'`, a control byte, or text that is not UTF-8 |
+| `application/x-www-form-urlencoded` | `&`, `=`, `;`, `#`, a control byte, or a `%` that does not start a `%XX` escape |
+| `multipart/form-data` | a control byte (CR and LF are control bytes), or `--` followed by the boundary |
+| JSON, or no `Content-Type` | `"`, `\`, or a control byte |
+| anything else | no check (the redactor masks the whole body) |
+
+A form value may hold `%XX` escapes and `+`, because those are the form's
+own encoding: a value recorded from a form body is stored that way. They
+decode inside the value and cannot end its field.
+
+In headers, a reference value may not hold a control byte other than TAB,
+so it cannot add a line. In a `Cookie` header it also may not hold `;` or
+`,`, so it cannot add a cookie. In the URL it may not hold a space or a
+control byte, and every reference in the URL is atomic: its value also
+may not hold `/`, `?`, `#`, `&`, `;`, `=`, `+`, `:`, `@`, or a `%` that does
+not start a `%XX` escape. So no value can add a path segment, a query field
+or a fragment, or make a place for a later reference. If a `query:`
+substitute of the step rewrites a reference, the reference is written
+percent-encoded instead. A macro file's URL always starts with a literal
+scheme and host, so a reference is never the base or the whole URL there.
+(The renderer exempts only a variable that is the entire URL, which keeps
+just the space and control-byte rule; a secret or session reference is
+atomic even then.)
+
+Each value is checked alone, so the step is also checked whole. It is
+rendered twice more, with every reference replaced by one of two inert
+placeholders that differ but keep the value's JSON kind: `x` and `y` for
+a string or anything else, `0` and `1` for a JSON number, `true` and
+`false` for a boolean, `null` and `0` for `null`. The resolved value is
+never copied. All three renderings must have the same structure, or the
+step is refused, and the error names every reference in that part:
+
+- URL: the scheme and host, the number of path segments, the query field
+  names (a field with no `=` marked as one) and whether there is a fragment
+  (a variable that is the entire URL is not compared);
+- body: what the redactor's own readers read in it, with each redaction
+  decision. The body is not parsed a second time: the same readers that
+  redact exports run over each rendering with a recording on, and note
+  what they read, decoded as they decode it. A recording keeps only a
+  running SHA-256 of its notes and their count, so it takes constant
+  memory; each note is charged to the redactor's work limit, and a body
+  past that limit counts as unreadable. The renderings are read in order,
+  the two inert ones first, and the check stops at the first difference:
+  - form body: each field name, percent-decoded, and whether its value is
+    masked; a field with no `=` (a flag) by its decoded name, marked;
+  - multipart body: the number of parts and each `Content-Disposition`
+    field, decoded, and whether the part is masked;
+  - JSON body: every container, every key as the key reader decodes it
+    (so `\u0077` is `w`), and the kind of every value, with whether it is
+    masked;
+  - HTML or XML body: every tag, attribute name, comment and declaration,
+    and for each element the decisions the reader makes on the decoded
+    attribute values: a sensitive control (from `type`, `autocomplete`,
+    the name and the rest), a sensitive `meta`, a sensitive element, and
+    whether each attribute's value is masked. So a reference in `type` or
+    `autocomplete`, even beside a character reference such as
+    `&#116;{{kind}}`, that makes a control safe at send time refuses the
+    step.
+
+The check fails closed. If either rendering of a part that holds a
+reference cannot be read whole by the redactor's readers, the step is
+refused: a multipart body cut at the 10,000-part limit, or one that does
+not frame whole; JSON that does not parse (it is read with no depth
+limit); markup the strict HTML or XML reader does not accept. Only a body
+with no `Content-Type` that is not JSON in either rendering is let
+through, because the redactor masks it whole. A body without references
+is not compared.
+
+So a delimiter made from a value and the text around it (`\r\n-` then a
+value `-B`, which together open a multipart part), or from two adjacent
+values, refuses the step. A reference that supplies a name (a query or
+form field, a flag, a JSON key, a tag or attribute name) refuses the step
+too, whatever its value, because its two placeholders give two names. A
+JSON number or boolean as a whole bare value keeps its kind and renders
+(`{"n": {{num}}}`). A bare `null` value does not, because its
+placeholders are two kinds: quote it, or write `null` in the macro.
+
+A `substitute` puts its value through the typed edit for its
+location: a form or query value is percent-encoded, a JSON value is written
+as a JSON string or number, and a cookie value with `;` is refused. So a
+substituted value cannot change the body's shape.
+
+To send a value that the check refuses, put it in a `substitute` at a
+`form:`, `query:` or `json:` location, which encodes it. Or encode the
+value before it is stored.
+
 ## Redirect fields
 
 A login often sends back where to go after it (`next=/dashboard`). That

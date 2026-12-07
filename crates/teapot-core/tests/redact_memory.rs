@@ -16,6 +16,7 @@
 use std::time::Instant;
 
 use teapot_core::flow::Headers;
+use teapot_core::redact::markup::HOLD_SLACK;
 use teapot_core::redact::{Redactor, scan};
 
 #[global_allocator]
@@ -151,6 +152,225 @@ fn cases() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     ]
 }
 
+/// Declared XML and HTML bodies built to make the markup readers' scrub
+/// and URL grammar build large temporaries (bn-2k90, reviews th-3gewrw and
+/// th-2dm4fr): a one-token query of `pin=&` pairs, the same under a
+/// one-byte custom name (`z`), a run of `? `, a node of quotes with a secret,
+/// and a name of dots; each in text and in an attribute. Whether the
+/// redactor takes the custom name `p`.
+fn markup_cases() -> Vec<(&'static str, &'static str, Vec<u8>, bool)> {
+    let n = len() - 1024;
+    let pins = format!("https://h.test/x?{}token={CANARY}", "pin=&".repeat(n / 5));
+    // `&`-free, so neither a reference cap nor XML's `&` rule masks it
+    // first: path parameters under the one-byte custom name `z`.
+    let zs = format!("https://h.test/x{}?token={CANARY}", ";z=".repeat(n / 3));
+    let marks = format!("{}token={CANARY}", "? ".repeat(n / 2));
+    let quotes = format!("{} password={CANARY}", "\"".repeat(n));
+    let small = format!(
+        "https://h.test/x?{}token={CANARY}",
+        "pin=&".repeat(16 << 10)
+    );
+    // Kept bodies, read through: URL tokens up to the call cap, and a node
+    // of quotes with a secret, under the hold slack.
+    let tokens =
+        format!("https://u:{CANARY}@h.test/x;z=1;jsessionid={CANARY}?token={CANARY} ").repeat(1000);
+    let some_quotes = format!("{} password={CANARY}", "\"".repeat(96 << 10));
+    let mut cases = Vec::new();
+    for (name, value, custom) in [
+        ("kept: 1000 URL tokens", &tokens, true),
+        ("kept: 96 KiB of quotes", &some_quotes, false),
+        ("pin=& query", &pins, false),
+        ("a ;z= path, custom name z", &zs, true),
+        ("? run", &marks, false),
+        ("quotes", &quotes, false),
+        ("a 80 KiB pin=& query", &small, false),
+    ] {
+        let html_text = format!("<p>{value}</p>").into_bytes();
+        let html_attr = format!("<p title='{value}'>x</p>").into_bytes();
+        let xml_text = format!("<a>{value}</a>").into_bytes();
+        let xml_attr = format!("<a v='{value}'/>").into_bytes();
+        cases.push((name, "text/html", html_text, custom));
+        cases.push((name, "text/html", html_attr, custom));
+        cases.push((name, "text/xml", xml_text, custom));
+        cases.push((name, "text/xml", xml_attr, custom));
+    }
+    let dots = "a.".repeat(n / 2 - 64);
+    cases.push((
+        "a name of dots",
+        "text/html",
+        format!("<input name=\"{dots}\" value=\"{CANARY}\">").into_bytes(),
+        false,
+    ));
+    cases
+}
+
+/// The markup bound: the first read's writer and what it holds (twice the
+/// body and 64 bytes, and [`HOLD_SLACK`]); its output (at most that) kept
+/// during the second read, whose writer and holds are bounded by twice
+/// the output; and the scrub's own memory ([`scan::memory_budget`] and
+/// its copies) for the node it reads. The temporaries the scrub and the
+/// URL grammar return are inside the holds.
+fn markup_bound(body: usize, out: usize) -> usize {
+    let first = 2 * body + 64 + HOLD_SLACK;
+    let second = out + 2 * out + 64 + HOLD_SLACK;
+    first.max(second) + scan::memory_budget(body) + COPIES_PER_BYTE * body
+}
+
+/// bn-2k90 (review th-chj60z): a declared markup body one byte past the
+/// readers' cap is masked with no body-sized allocation: the heap grows by
+/// less than 1 MiB past the body, which the caller owns.
+#[test]
+fn markup_past_the_cap_allocates_nothing_for_the_body() {
+    let body = format!(
+        "<a>{}</a>",
+        "x".repeat(teapot_core::redact::markup::MAX_MARKUP - 6)
+    )
+    .into_bytes();
+    let mut failures = Vec::new();
+    for content_type in ["text/html", "text/xml", "application/atom+xml"] {
+        let headers: Headers =
+            std::iter::once((b"content-type".as_slice(), content_type.as_bytes())).collect();
+        let profiler = dhat::Profiler::builder()
+            .testing()
+            .trim_backtraces(Some(1))
+            .build();
+        let before = dhat::HeapStats::get().curr_bytes;
+        let out = Redactor::standard().body_bytes(&headers, &body);
+        let peak = dhat::HeapStats::get().max_bytes.saturating_sub(before);
+        drop(profiler);
+        println!("MEMORY over the cap ({content_type}): peak {peak} bytes");
+        if out != b"[REDACTED]" || peak > MIB {
+            failures.push(format!(
+                "{content_type}: {} bytes out, peak {peak}",
+                out.len()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// bn-2k90 (review th-3d7k5e): a form, or an XML root, holding about a
+/// million open elements is masked at the depth cap: the heap grows by less
+/// than 1 MiB past the body and only a few thousand blocks are allocated.
+#[test]
+fn deep_markup_is_masked_at_the_depth_cap_with_bounded_state() {
+    let many = "<a>".repeat(1_000_000);
+    let mut failures = Vec::new();
+    for (content_type, body) in [
+        ("text/html", format!("<!DOCTYPE html><form>{many}</form>")),
+        ("text/xml", format!("<r>{many}</r>")),
+    ] {
+        let body = body.into_bytes();
+        let headers: Headers =
+            std::iter::once((b"content-type".as_slice(), content_type.as_bytes())).collect();
+        let profiler = dhat::Profiler::builder()
+            .testing()
+            .trim_backtraces(Some(1))
+            .build();
+        let before = dhat::HeapStats::get();
+        let out = Redactor::standard().body_bytes(&headers, &body);
+        let after = dhat::HeapStats::get();
+        drop(profiler);
+        let peak = after.max_bytes.saturating_sub(before.curr_bytes);
+        let blocks = after.total_blocks - before.total_blocks;
+        println!("MEMORY deep ({content_type}): peak {peak} bytes, {blocks} blocks");
+        if out != b"[REDACTED]" || peak > MIB || blocks > 20_000 {
+            failures.push(format!(
+                "{content_type}: {} bytes out, peak {peak}, {blocks} blocks",
+                out.len()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// bn-2k90 (review th-1ogd94): XML namespace state is held before it is
+/// copied, and expanded names copy no URI. One 64 KiB URI used by 255
+/// prefixed attributes stays under 1 MiB of heap; declarations repeated at
+/// every depth stay within the body's bound.
+#[test]
+fn xml_namespaces_hold_before_they_copy() {
+    let uri = format!("urn:{}", "u".repeat(64 * 1024));
+    let attrs: Vec<String> = (0..255).map(|n| format!(" p:a{n}=\"v\"")).collect();
+    let attrs = attrs.concat();
+    let wide = format!("<r xmlns:p=\"{uri}\"{attrs}/>");
+    let deep = format!(
+        "{}{}",
+        format!("<a xmlns:p=\"{uri}\">").repeat(64),
+        "</a>".repeat(64)
+    );
+    let mut failures = Vec::new();
+    for (case, body, bound) in [
+        ("wide", wide.into_bytes(), MIB),
+        ("deep", deep.into_bytes(), 0),
+    ] {
+        let headers: Headers =
+            std::iter::once((b"content-type".as_slice(), b"text/xml".as_slice())).collect();
+        let profiler = dhat::Profiler::builder()
+            .testing()
+            .trim_backtraces(Some(1))
+            .build();
+        let before = dhat::HeapStats::get().curr_bytes;
+        let out = Redactor::standard().body_bytes(&headers, &body);
+        let peak = dhat::HeapStats::get().max_bytes.saturating_sub(before);
+        drop(profiler);
+        let bound = if bound == 0 {
+            markup_bound(body.len(), out.len())
+        } else {
+            bound
+        };
+        println!("MEMORY namespaces ({case}): peak {peak} bytes, bound {bound}");
+        if peak > bound {
+            failures.push(format!("{case}: peak {peak} over {bound}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// bn-2k90 (reviews th-3gewrw, th-2dm4fr): the heap of the markup readers,
+/// every temporary of the scrub and the URL grammar included.
+#[test]
+fn redacting_hostile_markup_holds_the_budget() {
+    let mut failures = Vec::new();
+    for (name, content_type, body, custom) in markup_cases() {
+        let redactor = if custom {
+            Redactor::standard().with_names(["z"])
+        } else {
+            Redactor::standard()
+        };
+        let headers: Headers =
+            std::iter::once((b"content-type".as_slice(), content_type.as_bytes())).collect();
+        let profiler = dhat::Profiler::builder()
+            .testing()
+            .trim_backtraces(Some(1))
+            .build();
+        let before = dhat::HeapStats::get().curr_bytes;
+        let started = Instant::now();
+        let out = redactor.body_bytes(&headers, &body);
+        let took = started.elapsed();
+        let peak = dhat::HeapStats::get().max_bytes.saturating_sub(before);
+        drop(profiler);
+        let bound = markup_bound(body.len(), out.len());
+        println!(
+            "MEMORY markup {name} ({content_type}): {} bytes in, {} out, peak {peak} bytes ({}.{:02} per byte), bound {bound}, {took:?}",
+            body.len(),
+            out.len(),
+            peak / body.len(),
+            peak * 100 / body.len() % 100,
+        );
+        if peak > bound {
+            failures.push(format!("{name} {content_type}: peak {peak} > {bound}"));
+        }
+        if out.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()) {
+            failures.push(format!("{name} {content_type}: a canary is in the output"));
+        }
+        if name.starts_with("kept") == (out == b"[REDACTED]") {
+            failures.push(format!("{name} {content_type}: kept {}", out.len()));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 #[test]
 fn redacting_hostile_bodies_holds_the_budget_and_withholds_the_canaries() {
     let redactor = Redactor::standard();
@@ -192,4 +412,117 @@ fn redacting_hostile_bodies_holds_the_budget_and_withholds_the_canaries() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// bn-2k90 (review th-196jzg): the structure check of a macro step keeps
+/// no list of what it reads. A resolved value of about 4 MiB of `[],`
+/// (two million containers) is refused with the heap bounded by what
+/// redacting the rendered body once takes (its export), the rendered
+/// body's own copies and 1 MiB, in a bounded number of blocks:
+///
+/// - as a whole JSON body (`{{x}}`): the inert renderings are no JSON, so
+///   the real one is never read;
+/// - inside a JSON string (`["{{x}}"]`): the inert renderings are read,
+///   then the real one, whose string the redactor reads as a JSON
+///   document of its own, so every container is noted.
+#[test]
+fn the_structure_check_of_a_huge_json_value_is_bounded() {
+    use teapot_core::macros::{Body, Reference, Resolve, StepRequest, Template};
+    struct One(Vec<u8>);
+    impl Resolve for One {
+        fn resolve(&self, _: &Reference) -> Option<Vec<u8>> {
+            Some(self.0.clone())
+        }
+    }
+    let n = (4 * MIB - 64) / 3;
+    let value = format!("[{}[]]", "[],".repeat(n - 1)).into_bytes();
+    let resolver = One(value);
+    let mut failures = Vec::new();
+    for body in ["{{x}}", r#"["{{x}}"]"#] {
+        let request = StepRequest {
+            http_version: None,
+            method: "POST".into(),
+            url: Template::parse("https://a.test/x").unwrap(),
+            headers: vec![teapot_core::macros::HeaderLine(
+                "Content-Type".into(),
+                Template::parse("application/json").unwrap(),
+            )],
+            body: Some(Body::Text(Template::parse(body).unwrap())),
+        };
+        let profiler = dhat::Profiler::builder()
+            .testing()
+            .trim_backtraces(Some(1))
+            .build();
+        let before = dhat::HeapStats::get();
+        let started = Instant::now();
+        let result = request.render(0, &resolver);
+        let elapsed = started.elapsed();
+        let after = dhat::HeapStats::get();
+        drop(profiler);
+        let peak = after.max_bytes.saturating_sub(before.curr_bytes);
+        let blocks = after.total_blocks - before.total_blocks;
+        // What one export of the real body takes, past the body.
+        let real = body
+            .replace("{{x}}", &String::from_utf8_lossy(&resolver.0))
+            .into_bytes();
+        let headers: Headers =
+            std::iter::once((b"content-type".as_slice(), b"application/json".as_slice())).collect();
+        let profiler = dhat::Profiler::builder()
+            .testing()
+            .trim_backtraces(Some(1))
+            .build();
+        let base = dhat::HeapStats::get().curr_bytes;
+        drop(Redactor::standard().body_bytes(&headers, &real));
+        let export = dhat::HeapStats::get().max_bytes.saturating_sub(base);
+        drop(profiler);
+        // That, the rendered body (grown by doubling, so up to twice its
+        // length), the resolver's copy of the value, and 1 MiB.
+        let bound = export + 3 * real.len() + MIB;
+        println!(
+            "MEMORY shape {body}: peak {peak} bytes (export {export}, bound {bound}), {blocks} blocks, {elapsed:?}"
+        );
+        match result {
+            Err(e) if format!("{e}").contains("change its structure") => {}
+            other => failures.push(format!("{body}: not refused: {:?}", other.map(|_| ()))),
+        }
+        if peak > bound {
+            failures.push(format!("{body}: peak {peak} over {bound}"));
+        }
+        if blocks > 20_000 {
+            failures.push(format!("{body}: {blocks} blocks"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// bn-2k90 (review th-196jzg): a dense JSON body at the 512 KiB template
+/// limit with one plain value reference still renders under the work
+/// meter (each token noted and charged).
+#[test]
+fn a_dense_json_step_with_one_reference_still_renders() {
+    use teapot_core::macros::{Body, Reference, Resolve, StepRequest, Template};
+    struct One;
+    impl Resolve for One {
+        fn resolve(&self, _: &Reference) -> Option<Vec<u8>> {
+            Some(b"bob".to_vec())
+        }
+    }
+    let tail = r#"], "user": "{{x}}"}"#;
+    let n = (512 * 1024 - 32 - tail.len()) / 3;
+    let body = format!(r#"{{"a": [{}[]{tail}"#, "[],".repeat(n - 1));
+    assert!(body.len() <= 512 * 1024);
+    let request = StepRequest {
+        http_version: None,
+        method: "POST".into(),
+        url: Template::parse("https://a.test/x").unwrap(),
+        headers: vec![teapot_core::macros::HeaderLine(
+            "Content-Type".into(),
+            Template::parse("application/json").unwrap(),
+        )],
+        body: Some(Body::Text(Template::parse(&body).unwrap())),
+    };
+    let started = Instant::now();
+    let rendered = request.render(0, &One).expect("renders");
+    println!("dense JSON step rendered in {:?}", started.elapsed());
+    assert!(rendered.body.ends_with(br#""user": "bob"}"#));
 }

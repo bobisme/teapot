@@ -244,6 +244,14 @@ const fn name_byte(b: u8) -> bool {
 /// an emoji or a space is no name character.
 fn name_char(text: &[u8], i: usize) -> usize {
     let b = text[i];
+    // bn-2k90 (review th-2hos8s): a percent escape is part of a name
+    // (`to%6ben`), judged decoded ([`crate::redact::Redactor::is_sensitive_encoded_name`]).
+    if b == b'%'
+        && text.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+        && text.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+    {
+        return 3;
+    }
     if b.is_ascii() {
         return usize::from(name_byte(b));
     }
@@ -264,7 +272,7 @@ fn name_char(text: &[u8], i: usize) -> usize {
 fn name_char_before(text: &[u8], i: usize) -> bool {
     (1..=4.min(i)).any(|back| {
         let at = i - back;
-        (back == 1 || !text[at].is_ascii()) && name_char(text, at) == back
+        (back == 1 || !text[at].is_ascii() || text[at] == b'%') && name_char(text, at) == back
     })
 }
 

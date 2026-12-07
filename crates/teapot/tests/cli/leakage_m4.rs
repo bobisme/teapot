@@ -36,10 +36,10 @@
 //! directory 0700 (the CA's public certificate is 0644 by design).
 //!
 //! Two boundaries are written down here, not hidden:
-//! - an HTML body is masked whole in the default HAR (bn-26rd, review
-//!   th-19tiyf; structure-aware HTML redaction is bn-2k90), so the CSRF
-//!   token the login page prints is searched for in the default HAR with
-//!   its bodies as they are, and shown present in the `--no-redact` HAR;
+//! - an HTML body is read by the strict HTML reader in the default HAR
+//!   (bn-2k90): the login page is kept and only the CSRF token in its
+//!   hidden input is masked, so the default HAR is searched with its bodies
+//!   as they are, and the token is shown present in the `--no-redact` HAR;
 //! - a trusted Lua script that asked for values holds them as plain strings
 //!   (`a_script_that_asked_for_values_holds_them_and_the_engine_does_not_mask_them`).
 
@@ -900,30 +900,29 @@ impl Lab {
             }
         }
 
-        // `doctor`, and the default HAR with response bodies taken out.
+        // `doctor`, and the default HAR, bodies and all.
         let (_, doctor) = self.read(&["doctor"]);
         assert!(doctor.is_object(), "{doctor:#}");
         let har = self.w.run(&["flows", "export", "--all", "--as", "har"]);
         assert_eq!(code(&har), 0, "{}", stderr(&har));
-        let mut har_json: Value = serde_json::from_str(&stdout(&har)).expect("a HAR");
+        let har_json: Value = serde_json::from_str(&stdout(&har)).expect("a HAR");
         let entries = har_json["log"]["entries"].as_array().map_or(0, Vec::len);
         assert!(entries > 0, "the HAR has no entries");
         let with_bodies = har_json.to_string();
-        // Before bn-26rd round 7 the default HAR kept the login page body, so
-        // the token was shown present here. An HTML body is masked whole now.
+        // bn-2k90: the login page is kept, its hidden CSRF input's value
+        // masked (bn-26rd masked the whole page; before it the token was
+        // kept).
         assert!(
             !with_bodies.contains(CSRF),
-            "the default HAR carries the login page's CSRF token: an HTML body is masked whole"
+            "the default HAR carries the login page's CSRF token"
         );
-        if let Some(entries) = har_json["log"]["entries"].as_array_mut() {
-            for entry in entries {
-                entry["response"]["content"]["text"] = Value::Null;
-            }
-        }
-        self.record(
-            "the default HAR without response bodies",
-            &har_json.to_string(),
+        assert!(
+            self.app.count("GET /app/login") == 0
+                || (with_bodies.contains(r#"name=\"csrf_token\" value=\"[REDACTED]\""#)
+                    && with_bodies.contains(r#"<input name=\"username\">"#)),
+            "the default HAR does not keep the login page with its token masked"
         );
+        self.record("the default HAR", &with_bodies);
         // Not redacting shows the HAR export can carry them (the export
         // is the one place a person asks for credentials).
         let raw = self
@@ -2073,4 +2072,10 @@ headers = [
     ["Content-Type", "application/x-www-form-urlencoded"],
 ]
 body = { text = "username=mark&password={{secret:pz.password}}&csrf_token={{login_csrf}}&next=/app/account" }
+
+# bn-2k90 (review th-1s4upd): the password holds `&`, which may not be
+# sent raw in a form body; the substitution writes it encoded.
+[[steps.substitute]]
+at = "form:password"
+value = "{{secret:pz.password}}"
 "#;

@@ -35,7 +35,7 @@
 
 use std::ops::Range;
 
-use super::{MASK, Redactor, percent_decode, scan};
+use super::{MASK, Redactor, scan, work};
 
 /// The parts of a URL: byte ranges into it.
 struct Parts {
@@ -129,6 +129,11 @@ impl Redactor {
     /// URL by [`Redactor::text_url_at`]. `depth` is the layers of encoding
     /// already read ([`Redactor::nested`]).
     pub(super) fn url_at(&self, url: &[u8], depth: u8) -> Vec<u8> {
+        // bn-2k90 (review th-1qvux3): every pipeline, nested ones too, is
+        // charged to the meter first.
+        if !work::charge(work::PIPELINE + url.len()) {
+            return MASK.to_vec();
+        }
         // The secret formats first, over the whole URL: a match is bounded
         // by its own format, and one that crosses a delimiter (a PEM's
         // base64 holds `/`) is masked whole. A mask holds no delimiter, so
@@ -150,6 +155,10 @@ impl Redactor {
             for (i, segment) in path.split(|&b| b == b'/').enumerate() {
                 if i > 0 {
                     out.push(b'/');
+                }
+                if !work::charge(work::PART + segment.len()) {
+                    out.extend_from_slice(MASK);
+                    break;
                 }
                 out.extend_from_slice(&self.segment(segment));
             }
@@ -208,6 +217,10 @@ impl Redactor {
             if i > 0 {
                 out.push(b';');
             }
+            if !work::charge(work::PART + piece.len()) {
+                out.extend_from_slice(MASK);
+                break;
+            }
             out.extend_from_slice(&self.param(piece));
         }
         out
@@ -226,8 +239,9 @@ impl Redactor {
     /// The `=` of `piece` when the name before it is sensitive.
     fn sensitive_pair(&self, piece: &[u8]) -> Option<usize> {
         let eq = piece.iter().position(|&b| b == b'=')?;
-        self.is_sensitive_name(&percent_decode(&piece[..eq], false))
-            .then_some(eq)
+        // bn-2k90: every layer of encoding, the one reading of an encoded
+        // name ([`Redactor::is_sensitive_encoded_name`]).
+        self.is_sensitive_encoded_name(&piece[..eq]).then_some(eq)
     }
 
     /// A query or a fragment of pairs: each pair ends at `&`. A value under
@@ -239,6 +253,10 @@ impl Redactor {
         for (i, pair) in text.split(|&b| b == b'&').enumerate() {
             if i > 0 {
                 out.push(b'&');
+            }
+            if !work::charge(work::PART + pair.len()) {
+                out.extend_from_slice(MASK);
+                break;
             }
             if let Some(eq) = self.sensitive_pair(pair) {
                 out.extend_from_slice(&pair[..=eq]);
@@ -254,6 +272,10 @@ impl Redactor {
             for (j, piece) in read.split(|&b| b == b';').enumerate() {
                 if j > 0 {
                     pieces.push(b';');
+                }
+                if !work::charge(work::PART) {
+                    pieces.extend_from_slice(MASK);
+                    break;
                 }
                 match self.sensitive_pair(piece) {
                     Some(eq) if j > 0 => {

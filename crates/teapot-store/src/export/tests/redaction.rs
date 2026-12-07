@@ -481,14 +481,21 @@ fn form_multipart_and_xml_bodies_are_redacted_by_field_name() {
     assert!(out.contains("bob") && out.contains("hello") && out.contains("filename=\"a.txt\""));
     assert!(out.contains("name=\"password\"\r\n\r\n[REDACTED]\r\n--XyZ"));
     assert!(out.ends_with("--XyZ--\r\n"));
-    // No element-aware XML redactor yet (review th-2t3jee): every XML body
-    // is masked whole.
+    // bn-2k90: an XML body is read by element name again (before it, every
+    // XML body was masked whole, review th-2t3jee); a sensitive element's
+    // whole content is masked. Its prefix is bound (an unbound one masks
+    // the body whole, review th-36l9on).
     let xml = redactor.body_bytes(
         &headers("text/xml"),
-        format!("<a><user>bob</user><wsse:Password>{M}</wsse:Password><token> {M} </token></a>")
+        format!(
+            "<a xmlns:wsse=\"urn:w\"><user>bob</user><wsse:Password>{M}</wsse:Password><token> {M} </token></a>"
+        )
             .as_bytes(),
     );
-    assert_eq!(xml, b"[REDACTED]");
+    assert_eq!(
+        String::from_utf8(xml).expect("utf8"),
+        "<a xmlns:wsse=\"urn:w\"><user>bob</user><wsse:Password>[REDACTED]</wsse:Password><token>[REDACTED]</token></a>"
+    );
 }
 
 #[test]
@@ -1553,7 +1560,8 @@ fn parameter_text_never_selects_the_body_parser() {
             assert!(!text.contains(CANARY), "{ct}: {text:?}");
             // A backslash in a quoted value is ambiguous: masked whole.
             // (Round 14: a multipart type allows only a boundary and a charset.)
-            if essence.contains("xml") || ct.contains('\\') || essence.starts_with(multi) {
+            // bn-2k90: an XML body is read by its element names again.
+            if ct.contains('\\') || essence.starts_with(multi) {
                 assert_eq!(text, "[REDACTED]", "{ct}");
             } else {
                 assert!(text.contains(kept), "{ct}: {text:?}");
@@ -1644,21 +1652,40 @@ fn an_extended_or_look_alike_boundary_masks_the_body() {
     }
 }
 
-// ---- review th-2t3jee: XML bodies are masked whole -------------------------
+// ---- bn-2k90 (review th-2t3jee): XML bodies by element ---------------------
 
 #[test]
-fn every_xml_body_is_masked_whole_in_every_render() {
+fn every_xml_body_is_redacted_by_element_in_every_render() {
     let r = Redactor::standard();
+    // (body, what must be kept)
     let bodies = [
-        format!("<password>{CANARY}</password>"),
-        format!("<password><v>{CANARY}</v></password>"),
-        format!("<password><![CDATA[{CANARY}]]></password>"),
-        format!("<password value=\"{CANARY}\"></password>"),
-        format!("<password value=\"{CANARY}\"/>"),
-        format!("<a><b><password>{CANARY}</password></b></a>"),
-        format!("<?xml version=\"1.0\"?><a x=\"{CANARY}\"/>"),
+        (format!("<password>{CANARY}</password>"), "<password>"),
+        (
+            format!("<password><v>{CANARY}</v></password>"),
+            "</password>",
+        ),
+        (
+            format!("<password><![CDATA[{CANARY}]]></password>"),
+            "<password>",
+        ),
+        (
+            format!("<password value=\"{CANARY}\"></password>"),
+            "value=",
+        ),
+        (
+            format!("<password value=\"{CANARY}\"/>"),
+            "<password value=",
+        ),
+        (
+            format!("<a><b><password>{CANARY}</password></b></a>"),
+            "<a><b>",
+        ),
+        (
+            format!("<?xml version=\"1.0\"?><a token=\"{CANARY}\"/>"),
+            "<a token=",
+        ),
     ];
-    for xml in &bodies {
+    for (xml, kept) in &bodies {
         for ct in [
             "text/xml",
             "application/xml",
@@ -1667,31 +1694,48 @@ fn every_xml_body_is_masked_whole_in_every_render() {
         ] {
             let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
             let out = r.body_bytes(&headers, xml.as_bytes());
-            assert_eq!(out, b"[REDACTED]", "{ct}: {xml}");
+            assert!(
+                !contains(&out, CANARY) && contains(&out, kept),
+                "{ct}: {xml}"
+            );
             assert_eq!(r.body_bytes(&headers, &out), out);
         }
-        let req = request(
-            "POST",
-            b"/u",
-            "HTTP/1.1",
-            &[(b"Host", b"h.test"), (b"Content-Type", b"text/xml")],
-            Some(xml.as_bytes()),
-        );
-        let f = mk(15, Scheme::Http, "h.test", 80, req, None);
-        let bodies = Bodies::default();
-        let item = [ExportItem {
-            flow: &f,
-            bodies: &bodies,
-        }];
-        for format in [Format::Har, Format::Raw, Format::Curl, Format::Httpie] {
-            let mut options = ExportOptions::for_format(format).redact(Redactor::standard());
-            options.raw_part = RawPart::Request;
-            let Ok(out) = render(format, &item, &options) else {
-                continue;
-            };
-            assert!(!contains(&out.bytes, CANARY), "{xml} {format:?}");
+        assert_no_canary_in_any_render("text/xml", xml, Some(kept));
+    }
+}
+
+/// `body` under `ct` in a request, through the four redacted renders: no
+/// [`CANARY`] in any, and `kept` (when given) in the raw one.
+fn assert_no_canary_in_any_render(ct: &str, body: &str, kept: Option<&str>) {
+    let req = request(
+        "POST",
+        b"/u",
+        "HTTP/1.1",
+        &[(b"Host", b"h.test"), (b"Content-Type", ct.as_bytes())],
+        Some(body.as_bytes()),
+    );
+    let f = mk(15, Scheme::Http, "h.test", 80, req, None);
+    let bodies = Bodies::default();
+    let item = [ExportItem {
+        flow: &f,
+        bodies: &bodies,
+    }];
+    for format in [Format::Har, Format::Raw, Format::Curl, Format::Httpie] {
+        let mut options = ExportOptions::for_format(format).redact(Redactor::standard());
+        options.raw_part = RawPart::Request;
+        let out = render(format, &item, &options).expect("render");
+        assert!(!contains(&out.bytes, CANARY), "{ct} {body} {format:?}");
+        if format == Format::Raw
+            && let Some(kept) = kept
+        {
+            assert!(contains(&out.bytes, kept), "{ct} {body}: {kept} kept");
         }
     }
+    // Redacting the redacted body again changes nothing.
+    let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+    let r = Redactor::standard();
+    let once = r.body_bytes(&headers, body.as_bytes());
+    assert_eq!(r.body_bytes(&headers, &once), once, "{ct} {body}");
 }
 
 // ---- review th-1w24fk: other encodings are masked whole --------------------
@@ -1920,22 +1964,29 @@ fn a_structured_body_under_another_or_no_type_is_masked_whole() {
 // ---- review th-19tiyf (round 6): HTML, preambles and wide text ---------------
 
 #[test]
-fn every_html_body_is_masked_whole() {
+fn html_bodies_are_read_by_the_strict_reader_or_masked_whole() {
     let r = Redactor::standard();
     let page = format!(
         "<!DOCTYPE html><html><head><title>Login</title></head><body><form>\
-         <input type=\"hidden\" name=\"csrf\" value=\"abc123\"><input name=\"password\"></form>\
+         <input type=\"hidden\" name=\"csrf\" value=\"{CANARY}\"><input name=\"password\"></form>\
          <p>password={CANARY}</p></body></html>"
     );
-    for ct in [
-        "text/html",
-        "text/html; charset=utf-8",
-        "TEXT/HTML",
-        "application/xhtml+xml",
-    ] {
+    for ct in ["text/html", "text/html; charset=utf-8", "TEXT/HTML"] {
         let headers = super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+        // bn-2k90: the page is kept, its secrets masked.
+        let out = String::from_utf8(r.body_bytes(&headers, page.as_bytes())).expect("utf8");
+        assert_eq!(
+            out,
+            "<!DOCTYPE html><html><head><title>Login</title></head><body><form>\
+             <input type=\"hidden\" name=\"csrf\" value=\"[REDACTED]\"><input name=\"password\"></form>\
+             <p>password=[REDACTED]</p></body></html>",
+            "{ct}"
+        );
+        assert_eq!(r.body_bytes(&headers, out.as_bytes()), out.as_bytes());
+        // What the strict reader does not take is masked whole: an element
+        // with a sensitive name, CDATA, an XML declaration, and text with no
+        // markup at all.
         for body in [
-            page.clone(),
             format!("<a><password>{CANARY}</password></a>"),
             format!("<html><body><password><![CDATA[{CANARY}]]></password></body></html>"),
             format!("<html><body><Token value=\"{CANARY}\"/></body></html>"),
@@ -1947,6 +1998,9 @@ fn every_html_body_is_masked_whole() {
             assert_eq!(r.body_bytes(&headers, &out), out);
         }
     }
+    // XHTML is not read: masked whole.
+    let headers = super::fixtures::headers(&[(b"Content-Type", b"application/xhtml+xml")]);
+    assert_eq!(r.body_bytes(&headers, page.as_bytes()), b"[REDACTED]");
 }
 
 #[test]
@@ -2447,6 +2501,452 @@ mod php_cases {
             let out = r.body_bytes(&h, disposition_body(spec).as_bytes());
             let out = String::from_utf8_lossy(&out).into_owned();
             assert_ne!(out, "[REDACTED]", "{spec}");
+        }
+    }
+}
+
+// ---- bn-2k90: the XML and HTML readers through every render and the macro
+// literal check ---------------------------------------------------------------
+
+mod markup {
+    use super::{CANARY, Redactor, assert_no_canary_in_any_render, contains};
+
+    /// `(content type, body with the canary, what the redacted body keeps)`.
+    #[allow(clippy::too_many_lines)] // One table of cases.
+    fn redacted_cases() -> Vec<(&'static str, String, &'static str)> {
+        let mut cases = vec![
+            // XML: nested sensitive elements, CDATA, attributes, self-closing
+            // tags, namespaces and prefixes, comments and PIs, predefined
+            // entities.
+            (
+                "text/xml",
+                format!("<a><user>bob</user><password><v>{CANARY}</v><w/></password></a>"),
+                "<user>bob</user><password>[REDACTED]</password>",
+            ),
+            (
+                "application/xml",
+                format!("<a><token><![CDATA[{CANARY}]]></token><n><![CDATA[keep]]></n></a>"),
+                "<n><![CDATA[keep]]></n>",
+            ),
+            (
+                "application/xml",
+                format!("<a id=\"1\" api_key=\"{CANARY}\"><b secret='{CANARY}'/></a>"),
+                "<a id=\"1\" api_key=\"[REDACTED]\">",
+            ),
+            (
+                "text/xml",
+                format!("<password xmlns=\"{CANARY}\"/>"),
+                "<password xmlns=\"[REDACTED]\"/>",
+            ),
+            (
+                "text/xml",
+                format!("<a><pin value=\"{CANARY}\"/><otp/></a>"),
+                "<pin value=\"[REDACTED]\"/><otp/>",
+            ),
+            (
+                "application/soap+xml",
+                format!(
+                    "<s:Envelope xmlns:s=\"urn:s\" xmlns:wsse=\"urn:w\"><wsse:Username>bob</wsse:Username>\
+                     <wsse:Password>{CANARY}</wsse:Password><x wsse:token=\"{CANARY}\"/></s:Envelope>"
+                ),
+                "<wsse:Username>bob</wsse:Username><wsse:Password>[REDACTED]</wsse:Password>",
+            ),
+            (
+                "text/xml",
+                format!(
+                    "<a><!-- password={CANARY} --><?app token={CANARY}?><secret><!-- c --><?p {CANARY}?></secret></a>"
+                ),
+                "<!-- password=[REDACTED] --><?app token=[REDACTED]?><secret>[REDACTED]</secret>",
+            ),
+            (
+                "application/xml",
+                format!(
+                    "<a><field name=\"password\">{CANARY}</field><prop name=\"token\" value=\"{CANARY}\"/></a>"
+                ),
+                "<field name=\"password\">[REDACTED]</field><prop name=\"token\" value=\"[REDACTED]\"/>",
+            ),
+            (
+                "text/xml",
+                format!("<a><n>a &amp; b &#65;</n><pin>&lt;{CANARY}&gt;</pin></a>"),
+                "<n>a &amp; b &#65;</n><pin>[REDACTED]</pin>",
+            ),
+            // HTML: textarea, select, a meta csrf-token, uppercase tags,
+            // unquoted values, leading text.
+            (
+                "text/html",
+                format!("<p>x</p><textarea name=\"private_key\">{CANARY}</textarea>"),
+                "<textarea name=\"private_key\">[REDACTED]</textarea>",
+            ),
+            (
+                "text/html",
+                format!("<p>x</p><select name=pin><option value=\"{CANARY}\">{CANARY}</select>"),
+                "<select name=pin>[REDACTED]</select>",
+            ),
+            (
+                "text/html",
+                format!("<head><meta name=\"csrf-token\" content=\"{CANARY}\"></head>"),
+                "<meta name=\"csrf-token\" content=\"[REDACTED]\">",
+            ),
+            (
+                "text/html",
+                format!("<FORM><INPUT TYPE=PASSWORD NAME=PW VALUE={CANARY}></FORM>"),
+                "<FORM><INPUT TYPE=PASSWORD NAME=PW VALUE=\"[REDACTED]\"></FORM>",
+            ),
+            (
+                "text/html; charset=utf-8",
+                format!(
+                    "leading text <form><input type=hidden name=s value={CANARY}><input name=q value=keep></form>"
+                ),
+                "[REDACTED]<form><input type=hidden name=s value=\"[REDACTED]\"><input name=q value=keep></form>",
+            ),
+        ];
+        // Review th-2h6dem: the simple login page, read by field.
+        cases.push((
+            "text/html",
+            format!(
+                "<form action=\"/login\" method=\"post\"><label>User <input name=\"username\"></label>\
+                 <input type=\"password\" name=\"password\" value=\"{CANARY}\">\
+                 <input type=\"hidden\" name=\"csrf_token\" value=\"{CANARY}\">\
+                 <select name=\"role\"><option>a</option><option>b</option></select>\
+                 <button>Go</button></form><script>var x = 1;</script>"
+            ),
+            "<label>User <input name=\"username\"></label>",
+        ));
+        // Review th-13b31a: a nested pair inside parentheses or quotes is
+        // not cut from its URL, and an attribute's URL is read without its
+        // tab, CR and LF (written as references; raw ones are in the core
+        // tests, a macro file holds no raw line break in a string).
+        for nested in [
+            format!("(token%3D{CANARY})"),
+            format!("&#39;token%3D{CANARY}&#39;"),
+            format!("to&#9;ken%3D{CANARY}"),
+            format!("to&#13;&#10;ken%3D{CANARY}"),
+        ] {
+            let url = format!("https://h.test/?next={nested}");
+            let attribute_only = nested.contains("ken%3D") && !nested.starts_with('(');
+            let mut shapes = vec![
+                ("text/html", format!("<a href=\"{url}\">x</a>"), "<a href="),
+                (
+                    "text/html",
+                    format!("<img srcset=\"{url} 1x\">"),
+                    "<img srcset=",
+                ),
+                (
+                    "text/html",
+                    format!("<meta http-equiv=\"refresh\" content=\"0; url={url}\">"),
+                    "http-equiv=\"refresh\"",
+                ),
+                (
+                    "application/xml",
+                    format!("<a href=\"{url}\"/>"),
+                    "<a href=",
+                ),
+            ];
+            if !attribute_only {
+                let text = url.replace("&#39;", "'");
+                shapes.extend([
+                    ("text/html", format!("<p>see {text} now</p>"), "<p>see "),
+                    ("text/html", format!("<p>x</p><!-- {text} -->"), "<!-- "),
+                    (
+                        "application/xml",
+                        format!("<a>{url}</a>"),
+                        "<a>https://h.test/",
+                    ),
+                    (
+                        "application/xml",
+                        format!("<a><![CDATA[{text}]]></a>"),
+                        "<![CDATA[",
+                    ),
+                ]);
+            }
+            cases.extend(shapes);
+        }
+        // Review th-2hos8s: a credential parameter in a URL context, its
+        // name plain, percent-encoded or encoded twice.
+        for key in ["token", "to%6ben", "to%256ben"] {
+            let url = format!("https://h.test/x?a=1&amp;{key}={CANARY}");
+            let raw = format!("https://h.test/x?a=1&{key}={CANARY}");
+            for (ct, body, kept) in [
+                (
+                    "text/html",
+                    format!("<img srcset=\"{url} 1x\">"),
+                    "<img srcset=",
+                ),
+                (
+                    "text/html",
+                    format!("<link imagesrcset=\"{url} 1x\">"),
+                    "<link imagesrcset=",
+                ),
+                ("text/html", format!("<a ping=\"{url}\">x</a>"), "<a ping="),
+                (
+                    "text/html",
+                    format!("<meta http-equiv=\"refresh\" content=\"0;url={url}\">"),
+                    "http-equiv=\"refresh\"",
+                ),
+                ("text/html", format!("<p>see {url} now</p>"), "<p>see "),
+                ("text/html", format!("<p>x</p><!-- {raw} -->"), "<!-- "),
+                (
+                    "application/xml",
+                    format!("<a href=\"{url}\"/>"),
+                    "<a href=",
+                ),
+                (
+                    "application/xml",
+                    format!("<a>{url}</a>"),
+                    "<a>https://h.test/x",
+                ),
+                (
+                    "application/xml",
+                    format!("<a><![CDATA[{raw}]]></a>"),
+                    "<![CDATA[",
+                ),
+                (
+                    "application/xml",
+                    format!("<a><?link {raw}?></a>"),
+                    "<?link ",
+                ),
+            ] {
+                cases.push((ct, body, kept));
+            }
+        }
+        // HTML: password, hidden, one-time-code and csrf inputs, with their
+        // attributes in every order.
+        let controls: [&[&str]; 4] = [
+            &["type=\"password\"", "name=\"pw\""],
+            &["type=hidden", "name=\"state\""],
+            &["autocomplete=\"one-time-code\"", "name=code"],
+            &["name=\"csrf_token\"", "class=c"],
+        ];
+        for attrs in controls {
+            let value = format!("value=\"{CANARY}\"");
+            let mut all: Vec<&str> = attrs.to_vec();
+            all.push(&value);
+            for order in permutations(&all) {
+                cases.push((
+                    "text/html",
+                    format!("<form action=\"/login\"><input {order}></form>"),
+                    "value=\"[REDACTED]\"",
+                ));
+            }
+        }
+        cases
+    }
+
+    fn permutations(items: &[&str]) -> Vec<String> {
+        if items.len() <= 1 {
+            return vec![items.join(" ")];
+        }
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let first = rest.remove(i);
+            for tail in permutations(&rest) {
+                out.push(format!("{first} {tail}"));
+            }
+        }
+        out
+    }
+
+    /// `(content type, body)` the readers cannot prove: masked whole.
+    #[allow(clippy::too_many_lines)]
+    fn whole_cases() -> Vec<(&'static str, String)> {
+        let c = CANARY;
+        vec![
+            // Review th-2h6dem: form and select scope a browser's tree
+            // builder would give otherwise. The canary is in raw text or
+            // text the reader would keep outside a form or select.
+            (
+                "text/html",
+                format!("<form><select name=q></form></select><script>{c}</script></form>"),
+            ),
+            (
+                "text/html",
+                format!("<template><form></form></template><script>{c}</script>"),
+            ),
+            (
+                "text/html",
+                format!("<form><template></form></template><script>{c}</script></form>"),
+            ),
+            (
+                "text/html",
+                format!(
+                    "<select name=password><template></select></template><option>{c}</option></select>"
+                ),
+            ),
+            (
+                "text/html",
+                format!("<form><form></form><script>{c}</script></form>"),
+            ),
+            (
+                "text/html",
+                format!("<select><form></form></select><script>{c}</script>"),
+            ),
+            ("text/html", format!("<p>x</p></form><script>{c}</script>")),
+            (
+                "text/html",
+                format!("<select></form></select><script>{c}</script>"),
+            ),
+            (
+                "text/html",
+                format!("<select><select></select><script>{c}</script>"),
+            ),
+            (
+                "text/html",
+                format!("<p>x</p></select><script>{c}</script>"),
+            ),
+            (
+                "text/html",
+                format!("<form><table><tr><td><script>{c}</script></td></tr></table></form>"),
+            ),
+            (
+                "text/html",
+                format!("<form><div></form><script>{c}</script></div>"),
+            ),
+            (
+                "text/html",
+                format!("<form><b><i></b></i></form><script>{c}</script>"),
+            ),
+            ("text/html", format!("<form><p>{c}</p>")),
+            ("text/html", format!("<select name=password><option>{c}")),
+            (
+                "text/html",
+                format!("<select><input name=a></select><script>{c}</script>"),
+            ),
+            (
+                "text/html",
+                format!("<form id=f></form><textarea form=f name=password>{c}</textarea>"),
+            ),
+            (
+                "text/html",
+                format!("<form id=f></form><input form=f name=token value={c}>"),
+            ),
+            (
+                "text/html",
+                format!("<form><button formaction=\"/x?q={c}\">Go</button></form>"),
+            ),
+            ("text/xml", format!("<a>&custom;{CANARY}</a>")),
+            // Review th-36l9on: namespaces.
+            ("text/xml", format!("<p:a>{CANARY}</p:a>")),
+            ("text/xml", format!("<a xmlns:token=\"{CANARY}\"/>")),
+            (
+                "text/xml",
+                format!("<a xmlns:x=\"u\" xmlns:y=\"u\" x:k=\"1\" y:k=\"{CANARY}\"/>"),
+            ),
+            ("text/xml", format!("<a xmlns:xml=\"urn:o\">{CANARY}</a>")),
+            ("text/xml", format!("<!DOCTYPE a><a><n>{CANARY}</n></a>")),
+            (
+                "text/xml",
+                format!("<!DOCTYPE a [<!ENTITY e \"x\">]><a>&e;{CANARY}</a>"),
+            ),
+            (
+                "text/xml",
+                format!("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>{CANARY}</a>"),
+            ),
+            ("text/xml", format!("<a><n>{CANARY}</n>")),
+            ("text/xml", format!("<a><password>{CANARY}</pass")),
+            (
+                "text/xml",
+                format!("{}{CANARY}{}", "<a>".repeat(300), "</a>".repeat(300)),
+            ),
+            (
+                "text/html",
+                format!("<input name=a name=password value={CANARY}>"),
+            ),
+            (
+                "text/html",
+                format!("<input type=password value={CANARY}/>"),
+            ),
+            (
+                "text/html",
+                format!("<input type=password value=a&b{CANARY}>"),
+            ),
+            ("text/html", format!("<p>&unknown; {CANARY}</p>")),
+            ("text/html", format!("<p>{CANARY}<!-- open")),
+            (
+                "text/plain",
+                format!("leading text <form><input type=password name=p value={CANARY}></form>"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_case_keeps_its_structure_and_no_canary_in_every_render() {
+        let r = Redactor::standard();
+        for (ct, body, kept) in redacted_cases() {
+            let headers = super::super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+            let out = r.body_bytes(&headers, body.as_bytes());
+            assert!(
+                contains(&out, kept) && !contains(&out, CANARY),
+                "{ct}: {body}: {}",
+                String::from_utf8_lossy(&out)
+            );
+            assert_eq!(r.body_bytes(&headers, &out), out, "idempotent: {body}");
+            assert_no_canary_in_any_render(ct, &body, Some(kept));
+        }
+        for (ct, body) in whole_cases() {
+            let headers = super::super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+            let out = r.body_bytes(&headers, body.as_bytes());
+            assert_eq!(out, b"[REDACTED]", "{ct}: {body}");
+            assert_no_canary_in_any_render(ct, &body, None);
+        }
+    }
+
+    fn macro_text(ct: &str, body: &str) -> String {
+        let body = body.replace('\\', "\\\\").replace('"', "\\\"");
+        format!(
+            "format = 1\n\n[[steps]]\nstate_changing = true\n\n[steps.request]\nmethod = \"POST\"\n\
+             url = \"https://shop.test/x\"\nheaders = [[\"Content-Type\", \"{ct}\"]]\nbody = {{ text = \"{body}\" }}\n"
+        )
+    }
+
+    fn load(ct: &str, body: &str) -> Result<crate::macros::Loaded, crate::macros::MacroError> {
+        crate::macros::parse(
+            "m",
+            std::path::Path::new("m.toml"),
+            &macro_text(ct, body),
+            &Redactor::standard(),
+        )
+    }
+
+    /// The macro literal check reads these bodies as the redactor does: a
+    /// span the redactor masks (or a body it masks whole) is a literal
+    /// secret; the same body with the secret given by reference loads.
+    #[test]
+    fn the_macro_literal_check_reads_markup_as_the_redactor_does() {
+        for (ct, body, _) in redacted_cases() {
+            let err = load(ct, &body).expect_err(&body);
+            assert!(
+                matches!(err, crate::macros::MacroError::LiteralSecret { .. }),
+                "{ct}: {body}: {err:?}"
+            );
+            // The canary given by reference: it loads exactly when the
+            // reference is all the redactor masks (a sensitive element that
+            // also holds markup, or leading text, is still literal), and
+            // every form control case is such a one.
+            let referenced = body.replace(CANARY, "{{secret:alice.password}}");
+            let masked = body.replace(CANARY, "[REDACTED]");
+            let headers = super::super::fixtures::headers(&[(b"Content-Type", ct.as_bytes())]);
+            let stable =
+                Redactor::standard().body_bytes(&headers, masked.as_bytes()) == masked.as_bytes();
+            assert!(
+                stable || !body.contains("<input") || body.starts_with("leading"),
+                "{ct}: {body}"
+            );
+            let loaded = load(ct, &referenced);
+            assert_eq!(
+                loaded.is_ok(),
+                stable,
+                "{ct}: {referenced}: {:?}",
+                loaded.err()
+            );
+        }
+        for (ct, body) in whole_cases() {
+            let referenced = body.replace(CANARY, "{{secret:alice.password}}");
+            let err = load(ct, &referenced).expect_err(&body);
+            assert!(
+                matches!(err, crate::macros::MacroError::LiteralSecret { .. }),
+                "{ct}: {referenced}: {err:?}"
+            );
         }
     }
 }

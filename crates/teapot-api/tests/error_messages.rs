@@ -676,6 +676,27 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/redact.rs", "strip_userinfo", RECORDED),
     ("teapot-core/src/redact.rs", "text_url_at", RECORDED),
     ("teapot-core/src/redact.rs", "request_target", RECORDED),
+    // bn-2k90: the markup readers slice at offsets they found (a BOM, a
+    // name's end, a reference's `;`, a `data-` prefix); no message.
+    ("teapot-core/src/redact/html.rs", "run", SLICE),
+    ("teapot-core/src/redact/html.rs", "decode", SLICE),
+    ("teapot-core/src/redact/html.rs", "legacy_prefix", SLICE),
+    (
+        "teapot-core/src/redact/markup.rs",
+        "autocomplete_sensitive",
+        SLICE,
+    ),
+    ("teapot-core/src/redact/xml.rs", "run", SLICE),
+    // bn-2k90 (review th-zea803): the structure readers of a rendered
+    // macro step slice at delimiters they found; no message.
+    ("teapot-core/src/macros/shape.rs", "url", SLICE),
+    ("teapot-core/src/redact/xml.rs", "name", SLICE),
+    ("teapot-core/src/redact/xml.rs", "decode", SLICE),
+    (
+        "teapot-core/src/redact/markup.rs",
+        "attribute_sensitive",
+        SLICE,
+    ),
     ("teapot-core/src/redact/url.rs", "authority", RECORDED),
     ("teapot-core/src/redact/url.rs", "param", RECORDED),
     ("teapot-core/src/redact/url.rs", "sensitive_pair", RECORDED),

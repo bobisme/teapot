@@ -175,6 +175,127 @@ pub enum RenderError {
     /// The result would be larger than [`MAX_RENDERED_BYTES`].
     #[error("the rendered value would be larger than {MAX_RENDERED_BYTES} bytes")]
     TooLarge,
+    /// A resolved value holds a byte that is structural where the template
+    /// puts it ([`Guard`]). The reference is named; no value or byte of it is
+    /// ever shown.
+    #[error(
+        "{0} resolves to a value holding a byte that is structural in {context}, so it could \
+         change the shape the redactor reads; it was not sent",
+        context = .1.context()
+    )]
+    Structural(Reference, Guard),
+}
+
+/// What a resolved value may not hold, by where its template is put
+/// (bn-2k90, review th-1s4upd).
+///
+/// A reference renders raw. In a body the redactor reads by field, a value
+/// holding a byte of that body's grammar could move a secret out of its
+/// sensitive field: a quote out of an HTML attribute, an end tag out of a
+/// `textarea`, an `&` into a new form pair. Such a value is refused at
+/// render time and nothing is sent. The body's guard is chosen by the same
+/// gate the redactor uses ([`crate::sniff::readable_body`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Guard {
+    /// No byte is structural here (a body the redactor masks whole, or a
+    /// part checked elsewhere).
+    None,
+    /// HTML or XML: `<`, `>`, `&`, `"`, `'`, a control byte, or text that is
+    /// not UTF-8.
+    Markup,
+    /// `application/x-www-form-urlencoded`: `&`, `=`, `;`, `#`, a control
+    /// byte, or a `%` that does not start a `%XX` escape. A `%XX` escape
+    /// and `+` are the form's own encoding (a value recorded from a form
+    /// body is stored so): they decode inside the value and cannot end its
+    /// pair.
+    Form,
+    /// `multipart/form-data`: a control byte (CR and LF among them), or the
+    /// delimiter `--` followed by this boundary.
+    Multipart(String),
+    /// JSON, or a body with no type (read as JSON when it is JSON): `"`,
+    /// `\`, or a control byte.
+    Json,
+    /// A `Cookie` header value: `;` or `,`.
+    Cookie,
+    /// A reference in a request URL (review th-169bmk): atomic, so it
+    /// cannot add a delimiter of its own. `/ ? # & ; = + : @`, a space, a
+    /// control byte, or a `%` that does not start a `%XX` escape.
+    UrlAtom,
+}
+
+impl Guard {
+    /// The guard of a request body whose `Content-Type` values are
+    /// `content_types`; `literal` is its text without the references.
+    #[must_use]
+    pub fn for_body(content_types: &[&[u8]], literal: &[u8]) -> Self {
+        use crate::sniff::Readable;
+        match crate::sniff::readable_body(content_types, literal) {
+            Ok(Readable::Html | Readable::Xml) => Self::Markup,
+            Ok(Readable::Form) => Self::Form,
+            Ok(Readable::Multipart(boundary)) => Self::Multipart(boundary),
+            Ok(Readable::Json | Readable::Absent) => Self::Json,
+            Ok(Readable::Other(_)) | Err(_) => Self::None,
+        }
+    }
+
+    /// `value` holds a byte this guard refuses.
+    #[must_use]
+    pub fn refuses(&self, value: &[u8]) -> bool {
+        let control = |b: u8| b < 0x20 || b == 0x7f;
+        match self {
+            Self::None => false,
+            Self::Markup => {
+                std::str::from_utf8(value).is_err()
+                    || value
+                        .iter()
+                        .any(|&b| control(b) || matches!(b, b'<' | b'>' | b'&' | b'"' | b'\''))
+            }
+            Self::Form => value.iter().enumerate().any(|(i, &b)| {
+                control(b)
+                    || matches!(b, b'&' | b'=' | b';' | b'#')
+                    || (b == b'%'
+                        && !value
+                            .get(i + 1..i + 3)
+                            .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)))
+            }),
+            Self::Multipart(boundary) => {
+                let delimiter = format!("--{boundary}");
+                value.iter().any(|&b| control(b))
+                    || memchr::memmem::find(value, delimiter.as_bytes()).is_some()
+            }
+            Self::Json => value
+                .iter()
+                .any(|&b| control(b) || matches!(b, b'"' | b'\\')),
+            Self::Cookie => value.iter().any(|&b| matches!(b, b';' | b',')),
+            Self::UrlAtom => value.iter().enumerate().any(|(i, &b)| {
+                b <= b' '
+                    || b == 0x7f
+                    || matches!(
+                        b,
+                        b'/' | b'?' | b'#' | b'&' | b';' | b'=' | b'+' | b':' | b'@'
+                    )
+                    || (b == b'%'
+                        && !value
+                            .get(i + 1..i + 3)
+                            .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)))
+            }),
+        }
+    }
+
+    /// Where, for people.
+    #[must_use]
+    pub const fn context(&self) -> &'static str {
+        match self {
+            Self::None => "this place",
+            Self::Markup => "an HTML or XML body",
+            Self::Form => "a form body",
+            Self::Multipart(_) => "a multipart body",
+            Self::Json => "a JSON body",
+            Self::Cookie => "a Cookie header",
+            Self::UrlAtom => "a request URL",
+        }
+    }
 }
 
 const fn missing_hint(reference: &Reference) -> &'static str {
@@ -374,6 +495,79 @@ impl Template {
     /// [`RenderError::Missing`] for the first reference with no value;
     /// [`RenderError::TooLarge`] past [`MAX_RENDERED_BYTES`].
     pub fn render(&self, resolver: &dyn Resolve) -> Result<Vec<u8>, RenderError> {
+        self.render_guarded(resolver, &Guard::None, &[])
+    }
+
+    /// Renders with `resolver`, refusing a resolved value that `guard`
+    /// refuses (bn-2k90, review th-1s4upd).
+    ///
+    /// A reference in `rewritten` is one a substitution of the step writes
+    /// again, encoded, at its field (what `macros record` and
+    /// `sessions capture` make for a form or JSON secret): in a form or JSON
+    /// body its value is written here in that encoding, so it cannot change
+    /// the body's shape before the substitution runs. Anywhere else it is
+    /// refused like any other.
+    ///
+    /// # Errors
+    ///
+    /// As [`Template::render`], and [`RenderError::Structural`] naming the
+    /// first reference whose value `guard` refuses.
+    pub fn render_guarded(
+        &self,
+        resolver: &dyn Resolve,
+        guard: &Guard,
+        rewritten: &[Reference],
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_by(resolver, &|_| guard.clone(), rewritten)
+    }
+
+    /// Renders a request URL with `resolver` (bn-2k90, reviews th-1s4upd
+    /// and th-169bmk).
+    ///
+    /// Every reference is atomic ([`Guard::UrlAtom`]): its value cannot add
+    /// a delimiter, so no reference makes a context for another. The one
+    /// exception is a variable that is the entire URL (`{{next}}`, how an
+    /// extracted `Location` is followed): it has no guard here, and the
+    /// caller still refuses a space or control byte in the whole URL. A
+    /// secret or session reference as the entire URL is atomic like any
+    /// other. A reference in `rewritten` (a `query:` substitution of the
+    /// step writes it again) is written percent-encoded instead of being
+    /// refused.
+    ///
+    /// # Errors
+    ///
+    /// As [`Template::render_guarded`].
+    pub fn render_url(
+        &self,
+        resolver: &dyn Resolve,
+        rewritten: &[Reference],
+    ) -> Result<Vec<u8>, RenderError> {
+        let guard = if matches!(self.pieces.as_slice(), [Piece::Ref(Reference::Var(_))]) {
+            Guard::None
+        } else {
+            Guard::UrlAtom
+        };
+        self.render_by(resolver, &|_| guard.clone(), rewritten)
+    }
+
+    /// Renders with every reference replaced by inert placeholder
+    /// `second` (`false` for the first, `true` for the second) of its
+    /// value's kind: a JSON number `0` / `1`, `true` or `false` as
+    /// `true` / `false`, `null` as `null` / `0`, anything else `x` / `y`.
+    /// What [`super::shape`] compares a rendering with (reviews th-zea803,
+    /// th-2318ys): the two differ, so a reference that supplies a name
+    /// gives two names and is refused, whatever its value; a JSON number
+    /// or boolean keeps its kind in a bare JSON value. The resolved bytes
+    /// are never copied.
+    ///
+    /// # Errors
+    ///
+    /// [`RenderError::Missing`] as [`Template::render`].
+    pub fn render_placeholder(
+        &self,
+        resolver: &dyn Resolve,
+        second: bool,
+    ) -> Result<Vec<u8>, RenderError> {
         let mut out = Vec::with_capacity(self.text.len());
         for piece in &self.pieces {
             match piece {
@@ -382,7 +576,47 @@ impl Template {
                     let value = resolver
                         .resolve(r)
                         .ok_or_else(|| RenderError::Missing(r.clone()))?;
-                    out.extend_from_slice(&value);
+                    let pair: [&[u8]; 2] = match value.as_slice() {
+                        b"true" | b"false" => [b"true", b"false"],
+                        b"null" => [b"null", b"0"],
+                        v if scalar(v) => [b"0", b"1"],
+                        _ => [b"x", b"y"],
+                    };
+                    out.extend_from_slice(pair[usize::from(second)]);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn render_by(
+        &self,
+        resolver: &dyn Resolve,
+        guard_at: &dyn Fn(usize) -> Guard,
+        rewritten: &[Reference],
+    ) -> Result<Vec<u8>, RenderError> {
+        let mut out = Vec::with_capacity(self.text.len());
+        for (index, piece) in self.pieces.iter().enumerate() {
+            match piece {
+                Piece::Literal(s) => out.extend_from_slice(s.as_bytes()),
+                Piece::Ref(r) => {
+                    let value = resolver
+                        .resolve(r)
+                        .ok_or_else(|| RenderError::Missing(r.clone()))?;
+                    let guard = guard_at(index);
+                    if guard.refuses(&value) {
+                        match guard {
+                            Guard::Form | Guard::UrlAtom if rewritten.contains(r) => {
+                                out.extend_from_slice(&form_encoded(&value));
+                            }
+                            Guard::Json if rewritten.contains(r) => {
+                                out.extend_from_slice(&json_escaped(&value));
+                            }
+                            _ => return Err(RenderError::Structural(r.clone(), guard)),
+                        }
+                    } else {
+                        out.extend_from_slice(&value);
+                    }
                 }
             }
             if out.len() > MAX_RENDERED_BYTES {
@@ -434,6 +668,45 @@ impl JsonSchema for Template {
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         String::json_schema(generator)
     }
+}
+
+/// `value` is a JSON number, `true`, `false` or `null`.
+fn scalar(value: &[u8]) -> bool {
+    matches!(value, b"true" | b"false" | b"null")
+        || (!value.is_empty()
+            && value.len() <= 32
+            && value
+                .iter()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'))
+            && serde_json::from_slice::<serde_json::Number>(value).is_ok())
+}
+
+/// `value` percent-encoded: every byte but `A-Z a-z 0-9 - . _ ~`.
+fn form_encoded(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len() * 3);
+    for &b in value {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b);
+        } else {
+            out.extend_from_slice(format!("%{b:02X}").as_bytes());
+        }
+    }
+    out
+}
+
+/// `value` as the inside of a JSON string: `"`, `\` and control bytes
+/// escaped.
+fn json_escaped(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len() + 8);
+    for &b in value {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b if b < 0x20 || b == 0x7f => out.extend_from_slice(format!("\\u{b:04x}").as_bytes()),
+            b => out.push(b),
+        }
+    }
+    out
 }
 
 /// `text` written as a template that renders to exactly `text`.

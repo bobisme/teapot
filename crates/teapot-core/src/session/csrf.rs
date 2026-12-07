@@ -280,7 +280,7 @@ pub fn body_media(headers: &Headers, body: &[u8]) -> BodyMedia {
         Ok(Readable::Form) => BodyMedia::Form,
         Ok(Readable::Json) => BodyMedia::Json,
         Ok(Readable::Html) => BodyMedia::Html,
-        Ok(Readable::Multipart(_) | Readable::Other(_)) => BodyMedia::Other,
+        Ok(Readable::Multipart(_) | Readable::Xml | Readable::Other(_)) => BodyMedia::Other,
     }
 }
 

@@ -902,7 +902,7 @@ fn build(
     let words = || step_words(index, step);
     let rendered = step
         .request
-        .render(index, resolver)
+        .render_rewritten(index, resolver, &step.rewritten_references())
         .map_err(|e| CommandError::system("render-failed", format!("{}: {e}", words())))?;
     let unsendable = |why: &str| {
         CommandError::system(

@@ -22,7 +22,12 @@
 //!   a URL keeps the free-text rules.
 //! - **Bodies.** Form bodies and the fields of `multipart/form-data` by field
 //!   name; JSON by key, at any depth (a sensitive key's whole value is
-//!   masked); an XML body is masked whole (no element-aware redactor yet). A body that is a JSON document is read
+//!   masked); a declared XML or HTML body by its own strict reader
+//!   ([`markup`], bn-2k90): a sensitive element's whole content, a
+//!   sensitive attribute, a sensitive form control's value and a sensitive
+//!   `meta` content are masked, the rest scanned for the secret formats;
+//!   anything the reader cannot prove masks the body whole, as every other
+//!   body that is not proven is. A body that is a JSON document is read
 //!   as one: the secret formats and `password=...` pairs below are looked
 //!   for in each of its strings, decoded (and a string that is itself a JSON
 //!   document is redacted as one), never across its quotes. A coded body (gzip and the like) is
@@ -55,7 +60,6 @@
 //! The log mask in the engine (`obs/mask.rs`) is separate: a log
 //! line never carries values at all.
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
@@ -63,10 +67,15 @@ use regex::bytes::{Captures, Regex};
 
 use crate::flow::Headers;
 
+mod html;
+pub mod markup;
 pub mod message;
+pub(crate) mod record;
 pub mod recorded;
 pub mod scan;
 mod url;
+pub mod work;
+mod xml;
 
 pub use message::message_for_record;
 pub use recorded::{
@@ -488,15 +497,31 @@ const NOT_SENSITIVE: &[&str] = &["www_authenticate", "proxy_authenticate"];
 const URL_HEADERS: &[&str] = &["referer", "location", "content_location", "origin"];
 
 struct Patterns {
-    jwt: Regex,
-    aws: Regex,
-    github: Regex,
-    slack: Regex,
-    stripe: Regex,
-    google: Regex,
-    pem: Regex,
     scheme_credential: Regex,
     path_param: Regex,
+    /// The built-in secret formats ([`FORMATS`]) as one alternation, read
+    /// in one pass.
+    formats: Regex,
+}
+
+/// The built-in secret formats, one alternative each.
+const FORMATS: &[&str] = &[
+    r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*",
+    r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[A-Z0-9]{16}\b",
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,})",
+    r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
+    r"\b(?:[sr]k|whsec)_(?:live_|test_)?[A-Za-z0-9]{16,}",
+    r"\bAIza[0-9A-Za-z_-]{35,}",
+    r#"-----BEGIN [A-Z ]*PRIVATE KEY-----[^"]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
+];
+
+/// `sources` as one alternation.
+fn alternation<'a>(sources: impl IntoIterator<Item = &'a str>) -> String {
+    sources
+        .into_iter()
+        .map(|s| format!("(?:{s})"))
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
@@ -504,19 +529,11 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
     // tests, so the fallback never runs. It matches nothing.
     let re = |p: &str| Regex::new(p).unwrap_or_else(|_| never());
     Patterns {
-        jwt: re(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),
-        aws: re(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[A-Z0-9]{16}\b"),
-        github: re(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,})"),
-        slack: re(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
-        stripe: re(r"\b(?:[sr]k|whsec)_(?:live_|test_)?[A-Za-z0-9]{16,}"),
-        google: re(r"\bAIza[0-9A-Za-z_-]{35,}"),
-        pem: re(
-            r#"-----BEGIN [A-Z ]*PRIVATE KEY-----[^"]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
-        ),
         scheme_credential: re(r"(?i)\b(bearer|basic)([ \t]+)[A-Za-z0-9._~+/=-]{8,}"),
         // bn-13yf round 12: any `;name=value` path parameter; the name is
         // judged by `is_sensitive_name`, the one list.
         path_param: re(r";([A-Za-z0-9_.-]+)=([^;/?#\s]*)"),
+        formats: re(&alternation(FORMATS.iter().copied())),
     }
 });
 
@@ -530,7 +547,11 @@ fn never() -> Regex {
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
     names: BTreeSet<String>,
-    patterns: Vec<Regex>,
+    /// The added patterns, as written.
+    patterns: Vec<String>,
+    /// The built-in formats and the added patterns, one alternation; `None`
+    /// with no added pattern ([`Patterns::formats`]).
+    formats: Option<Regex>,
     clearance_identity: bool,
     ambiguous_request: bool,
 }
@@ -620,11 +641,31 @@ impl Redactor {
 
     /// Adds a pattern whose matches are replaced by the mask.
     ///
+    /// bn-2k90 (review th-1scs3c): every pattern is one alternative of one
+    /// regex with the built-in formats, read in one pass, so a byte is
+    /// masked once and no pattern reads another's mask.
+    ///
     /// # Errors
     ///
-    /// [`regex::Error`] for a pattern that does not compile.
+    /// [`regex::Error`] for a pattern that does not compile, or one that
+    /// can match the empty string (it would mask between every byte).
     pub fn with_pattern(mut self, pattern: &str) -> Result<Self, regex::Error> {
-        self.patterns.push(Regex::new(pattern)?);
+        let re = Regex::new(pattern)?;
+        // An empty match at any place a probe of word and non-word bytes,
+        // line ends and both ends offers (`a*`, `\b`, `^`, `$`).
+        if re.find_iter(b"a\n -.A0_\xC3\xA9\n").any(|m| m.is_empty()) || re.is_match(b"") {
+            return Err(regex::Error::Syntax(format!(
+                "the pattern {pattern:?} can match the empty string"
+            )));
+        }
+        self.patterns.push(pattern.to_owned());
+        let all = alternation(
+            FORMATS
+                .iter()
+                .copied()
+                .chain(self.patterns.iter().map(String::as_str)),
+        );
+        self.formats = Some(Regex::new(&all)?);
         Ok(self)
     }
 
@@ -661,6 +702,46 @@ impl Redactor {
         kind
     }
 
+    /// Whether `name` is sensitive as written or after any layer of
+    /// percent-decoding (bn-2k90, review th-2hos8s): `to%6ben` is `token`,
+    /// and so is `to%256ben`. A name still changing after [`MAX_NESTING`]
+    /// layers is taken for a secret (fail closed). The one reading of an
+    /// encoded name: URL pairs ([`Redactor::url`]), form pairs and every
+    /// `name=value` or `name: value` the free-text scanner finds.
+    #[must_use]
+    pub fn is_sensitive_encoded_name(&self, name: &[u8]) -> bool {
+        self.header_kind_encoded(name) != HeaderKind::NotSensitive
+    }
+
+    /// [`Redactor::header_kind`] over `name` as written and each layer of
+    /// its percent-decoding: the strongest kind; [`HeaderKind::Word`] past
+    /// [`MAX_NESTING`] layers.
+    fn header_kind_encoded(&self, name: &[u8]) -> HeaderKind {
+        let mut kind = self.header_kind(name);
+        if !name.contains(&b'%') {
+            return kind;
+        }
+        let mut current = name.to_vec();
+        for _ in 0..MAX_NESTING {
+            let next = percent_decode(&current, false);
+            if next == current {
+                return kind;
+            }
+            let k = self.header_kind(&next);
+            if k.rank() > kind.rank() {
+                kind = k;
+            }
+            current = next;
+        }
+        if percent_decode(&current, false) == current {
+            kind
+        } else if kind == HeaderKind::NotSensitive {
+            HeaderKind::Word
+        } else {
+            kind
+        }
+    }
+
     fn kind_normalised(&self, n: &str) -> HeaderKind {
         if !self.is_sensitive_normalised(n) {
             HeaderKind::NotSensitive
@@ -692,25 +773,36 @@ impl Redactor {
     /// Masks every secret format in `text`, and any added pattern, the
     /// value of every sensitive name, and the secret of every
     /// `user:secret@host` token (bn-3jfd, [`mask_userinfo`]'s rule).
+    ///
+    /// Metered ([`work`], review th-1qvux3): past its work the text is
+    /// masked whole.
     #[must_use]
     pub fn scrub(&self, text: &[u8]) -> Vec<u8> {
-        self.named_values(&self.formats(text))
+        work::metered(text.len(), || self.named_values(&self.formats(text)))
+            .unwrap_or_else(|| MASK.to_vec())
     }
 
     /// The secret formats of [`Redactor::scrub`] (and the added patterns)
     /// masked in `text`, without the name rule: each match is bounded by
     /// its own format, not by the text around it.
+    ///
+    /// bn-2k90 (review th-1scs3c): the built-in formats and every added
+    /// pattern are one alternation ([`Redactor::with_pattern`]), read in one
+    /// pass over the text, so each byte is masked at most once and no
+    /// pattern reads another's mask; an empty match is never replaced.
     fn formats(&self, text: &[u8]) -> Vec<u8> {
-        let p = &*PATTERNS;
-        let mut cur: Cow<'_, [u8]> = Cow::Borrowed(text);
-        let simple = [
-            &p.jwt, &p.aws, &p.github, &p.slack, &p.stripe, &p.google, &p.pem,
-        ];
-        for re in simple.into_iter().chain(self.patterns.iter()) {
-            if let Cow::Owned(next) = re.replace_all(&cur, MASK) {
-                cur = Cow::Owned(next);
-            }
+        if !work::charge(work::SCAN + text.len()) {
+            return MASK.to_vec();
         }
+        let p = &*PATTERNS;
+        let formats = self.formats.as_ref().unwrap_or(&p.formats);
+        let cur = formats.replace_all(text, |c: &Captures<'_>| {
+            if c[0].is_empty() {
+                Vec::new()
+            } else {
+                MASK.to_vec()
+            }
+        });
         p.scheme_credential
             .replace_all(&cur, |c: &Captures<'_>| {
                 let mut out = c[1].to_vec();
@@ -731,6 +823,7 @@ impl Redactor {
     /// th-27rme1: every key is read on its own and the values of the
     /// sensitive ones are masked as their union ([`scan::union`]): a key
     /// inside another key or inside a value hides nothing.
+    #[allow(clippy::too_many_lines)] // One pass: keys, spans, the union.
     fn named_values(&self, text: &[u8]) -> Vec<u8> {
         type Span = (
             std::ops::Range<usize>,
@@ -738,6 +831,9 @@ impl Redactor {
             Vec<u8>,
             Option<bool>,
         );
+        if !work::charge(work::SCAN + text.len()) {
+            return MASK.to_vec();
+        }
         // The mask of a bare value that ends at `end`, under a `"` key
         // (`Some(escaped)`) or not: under a `"` key a string (an escaped
         // key's an escaped string, `\"k\": \"[REDACTED]\"`: the string that
@@ -761,8 +857,19 @@ impl Redactor {
             + std::mem::size_of::<(std::ops::Range<usize>, std::ops::Range<usize>)>()
             + scan::UNION_PER_SPAN;
         let mut spans: Vec<Span> = Vec::new();
+        // bn-2k90 (review th-1qvux3): the end of the last field value. A
+        // field value runs to the end of its lines, so a key inside it is
+        // masked with it, as one region (the bare mask): its own field
+        // mask is never built, and each byte is masked by a field once.
+        let mut field_end = 0;
         for key in reader.keys() {
-            if !key.is_sensitive(|n| self.is_sensitive_name(n.as_bytes())) {
+            if !work::charge(work::PART) {
+                spans.push((0..text.len(), 0..text.len(), MASK.to_vec(), None));
+                break;
+            }
+            // bn-2k90 (review th-2hos8s): a percent-encoded name is judged
+            // decoded, as a URL pair's is.
+            if !key.is_sensitive(|n| self.is_sensitive_encoded_name(n.as_bytes())) {
                 continue;
             }
             // bn-13yf round 16: the one header-kind decision. A field
@@ -772,12 +879,23 @@ impl Redactor {
             let kind = key
                 .name
                 .as_deref()
-                .map_or(HeaderKind::Word, |n| self.header_kind(n.as_bytes()));
+                .map_or(HeaderKind::Word, |n| self.header_kind_encoded(n.as_bytes()));
             if kind.is_field() {
                 let Some(found) = reader.value(&key, End::Field) else {
                     continue;
                 };
                 let v = &text[found.range.clone()];
+                if found.range.start < field_end {
+                    // Inside the last field value: one region with it.
+                    field_end = field_end.max(found.range.end);
+                    spans.push((found.range, found.extent, MASK.to_vec(), None));
+                    continue;
+                }
+                field_end = found.range.end;
+                if !work::charge(v.len()) {
+                    spans.push((0..text.len(), 0..text.len(), MASK.to_vec(), None));
+                    break;
+                }
                 let masked = mask_field(kind, v, MASK);
                 if masked != v {
                     // th-29jt70: past the budget, the rest of the text from
@@ -868,9 +986,12 @@ impl Redactor {
     /// segments with their `;name=value` parameters, query pairs and
     /// fragment, and each value ends at its URL delimiter. Text that is not
     /// a URL keeps the free-text rules (fail closed).
+    ///
+    /// Metered ([`work`], review th-1qvux3): past its work the URL is
+    /// masked whole.
     #[must_use]
     pub fn url(&self, url: &[u8]) -> Vec<u8> {
-        self.url_at(url, 0)
+        work::metered(url.len(), || self.url_at(url, 0)).unwrap_or_else(|| MASK.to_vec())
     }
 
     /// Text given as a URL that the URL grammar cannot read as one (white space, a
@@ -963,17 +1084,33 @@ impl Redactor {
             if i > 0 {
                 out.push(b'&');
             }
-            match piece.iter().position(|&b| b == b'=') {
-                Some(eq) => {
-                    let name = percent_decode(&piece[..eq], plus);
-                    out.extend_from_slice(&piece[..=eq]);
-                    if self.is_sensitive_name(&name) {
-                        out.extend_from_slice(MASK);
-                    } else {
-                        out.extend_from_slice(&self.nested(&piece[eq + 1..], plus, depth));
-                    }
+            if !work::charge(work::PART + piece.len()) {
+                record::fail();
+                out.extend_from_slice(MASK);
+                break;
+            }
+            if let Some(eq) = piece.iter().position(|&b| b == b'=') {
+                let name = percent_decode(&piece[..eq], plus);
+                out.extend_from_slice(&piece[..=eq]);
+                let sensitive =
+                    self.is_sensitive_name(&name) || self.is_sensitive_encoded_name(&name);
+                // Review th-3tvs3p: the pair's decoded name and the
+                // decision, for the structure check of a macro step.
+                if depth == 0 {
+                    record::decisions(&[b"F:", &name], &[sensitive]);
                 }
-                None => out.extend_from_slice(&self.nested(piece, plus, depth)),
+                if sensitive {
+                    out.extend_from_slice(MASK);
+                } else {
+                    out.extend_from_slice(&self.nested(&piece[eq + 1..], plus, depth));
+                }
+            } else {
+                // Review th-2318ys: a pair with no `=` is named by itself,
+                // decoded, and marked as having no value.
+                if depth == 0 && record::active() {
+                    record::note(&[b"F:", &percent_decode(piece, plus), b"!no-value"]);
+                }
+                out.extend_from_slice(&self.nested(piece, plus, depth));
             }
         }
         out
@@ -989,6 +1126,9 @@ impl Redactor {
     /// was. Decoding goes [`MAX_NESTING`] layers deep and [`MAX_NESTED`]
     /// bytes long; past either bound the value is masked.
     fn nested(&self, value: &[u8], plus: bool, depth: u8) -> Vec<u8> {
+        if !work::charge(work::PIPELINE + value.len()) {
+            return MASK.to_vec();
+        }
         let mut decoded = percent_decode(value, plus);
         let raw = decoded == value;
         // Zero layers is a layer: a raw `next=//bob:pw@h/` is read too. The
@@ -999,7 +1139,7 @@ impl Redactor {
         // Every layer of encoding is read as the text it holds.
         let mut layers = u8::from(!raw);
         loop {
-            if decoded.len() > MAX_NESTED {
+            if decoded.len() > MAX_NESTED || !work::charge(decoded.len()) {
                 return MASK.to_vec();
             }
             let next = percent_decode(&decoded, plus);
@@ -1039,8 +1179,16 @@ impl Redactor {
     }
 
     /// The redacted value of header `name`, or `None` when it is unchanged.
+    ///
+    /// Metered ([`work`], review th-1qvux3): past its work the value is
+    /// masked whole.
     #[must_use]
     pub fn header_value(&self, name: &[u8], value: &[u8]) -> Option<Vec<u8>> {
+        work::metered(value.len(), || self.header_value_read(name, value))
+            .unwrap_or_else(|| Some(MASK.to_vec()))
+    }
+
+    fn header_value_read(&self, name: &[u8], value: &[u8]) -> Option<Vec<u8>> {
         let n = normalise(name);
         let new = match n.as_str() {
             "user_agent" if self.clearance_identity => MASK.to_vec(),
@@ -1081,8 +1229,51 @@ impl Redactor {
     }
 
     /// Redacts body bytes by their content type, then by secret format.
+    ///
+    /// Metered ([`work`], review th-1qvux3), both reads of a markup body
+    /// under one meter: past its work the body is masked whole.
     #[must_use]
     pub fn body_bytes(&self, headers: &Headers, bytes: &[u8]) -> Vec<u8> {
+        work::metered(bytes.len(), || self.body_bytes_read(headers, bytes)).unwrap_or_else(|| {
+            if bytes.is_empty() {
+                Vec::new()
+            } else {
+                MASK.to_vec()
+            }
+        })
+    }
+
+    /// What the redactor's own readers read in `bytes` as a body under
+    /// `headers` ([`record`], review th-3tvs3p): its route, each token and
+    /// each decision, in order; `None` when the body is not read whole
+    /// (masked whole, or from a doubt on, or past the work meter).
+    #[must_use]
+    pub fn body_record(&self, headers: &Headers, bytes: &[u8]) -> Option<record::Record> {
+        work::metered(bytes.len(), || {
+            record::recorded(|| match route_body(headers, bytes) {
+                BodyRoute::Form => {
+                    record::note(&[b"form"]);
+                    self.pairs_at(bytes, true, 0);
+                    true
+                }
+                BodyRoute::Multipart(boundary) => {
+                    record::note(&[b"multipart"]);
+                    self.multipart(bytes, &boundary);
+                    true
+                }
+                BodyRoute::Json => {
+                    record::note(&[b"json"]);
+                    self.json(bytes, 0).1
+                }
+                BodyRoute::Xml => self.markup_read(bytes, markup::Markup::Xml),
+                BodyRoute::Html => self.markup_read(bytes, markup::Markup::Html),
+                BodyRoute::Mask => false,
+            })
+        })
+        .flatten()
+    }
+
+    fn body_bytes_read(&self, headers: &Headers, bytes: &[u8]) -> Vec<u8> {
         // bn-1iab: a raw payload request's body that does not read whole
         // and unambiguous is masked whole.
         if self.ambiguous_request && !bytes.is_empty() && bytes != MASK {
@@ -1103,6 +1294,10 @@ impl Redactor {
             // the whole-text scanner never runs over it, where it cannot
             // tell a structural quote from an escaped one.
             BodyRoute::Json => return self.json(bytes, 0).0,
+            // bn-2k90: a declared XML or HTML body, by its strict reader
+            // (each node scanned there); any doubt masks it whole.
+            BodyRoute::Xml => return self.markup(bytes, markup::Markup::Xml),
+            BodyRoute::Html => return self.markup(bytes, markup::Markup::Html),
             // A sole `Content-Type` that does not parse (or was cut, or
             // has a malformed parameter, or a multipart with no usable
             // boundary): no parser is proven, so none is guessed.
@@ -1202,6 +1397,14 @@ impl Redactor {
     fn multipart(&self, body: &[u8], boundary: &str) -> Vec<u8> {
         use crate::multipart::frame;
         let framed = frame(body, boundary, crate::multipart::MAX_PARTS);
+        if record::active() {
+            record::note(&[b"N:", &framed.parts.len().to_le_bytes()]);
+            // Review th-3tvs3p: a body the reader does not frame whole is
+            // not read whole (cut at the part cap, unterminated).
+            if framed.first.is_none() || framed.close.is_none() || framed.cut || framed.ambiguous {
+                record::fail();
+            }
+        }
         if framed.first.is_none() {
             return if body.is_empty() {
                 Vec::new()
@@ -1222,6 +1425,7 @@ impl Redactor {
                 self.multipart_part(&body[part.start..part.end])
             };
             let Some(one) = one else {
+                record::fail();
                 out.extend_from_slice(MASK);
                 return out;
             };
@@ -1241,6 +1445,7 @@ impl Redactor {
         use crate::multipart::{disposition, disposition_fields, split_head};
         let (head, _) = split_head(part).ok()?;
         let Some((_, value)) = disposition(head).ok()? else {
+            record::note(&[b"|"]);
             return Some(part.to_vec());
         };
         let fields = disposition_fields(value, 4096);
@@ -1250,6 +1455,14 @@ impl Redactor {
         let sensitive = fields
             .get("name")
             .is_some_and(|name| self.is_sensitive_name(&name.value));
+        // Review th-3tvs3p: every field of the disposition, decoded, and
+        // the decision.
+        if record::active() {
+            record::decisions(&[b"|"], &[sensitive]);
+            for f in &fields.fields {
+                record::note(&[b"D:", f.key.as_bytes(), b"=", &f.value]);
+            }
+        }
         if !sensitive {
             return Some(part.to_vec());
         }
@@ -1291,9 +1504,14 @@ pub enum BodyRoute {
     /// `application/json` or a `+json` type, or no type, with a body that is
     /// one whole valid UTF-8 JSON value.
     Json,
-    /// Everything else that is not empty: text, HTML, XML, binary, unknown
-    /// and absent types that are not JSON, and anything not proven. The body
-    /// is masked whole (bn-2k90 is the structure-aware redactor).
+    /// `application/xml`, `text/xml` or a `+xml` type other than XHTML, in
+    /// UTF-8 ([`markup`], bn-2k90).
+    Xml,
+    /// `text/html`, in UTF-8 ([`markup`], bn-2k90).
+    Html,
+    /// Everything else that is not empty: plain text, XHTML, binary,
+    /// unknown and absent types that are not JSON, and anything not proven.
+    /// The body is masked whole.
     Mask,
 }
 
@@ -1307,8 +1525,12 @@ pub enum BodyRoute {
 /// - [`BodyRoute::Json`]: `application/json` or a `+json` type with one
 ///   whole valid UTF-8 JSON value, or no `Content-Type` and a body that is
 ///   one.
+/// - [`BodyRoute::Xml`] and [`BodyRoute::Html`] (bn-2k90): the gate's
+///   [`crate::sniff::Readable::Xml`] or [`crate::sniff::Readable::Html`],
+///   with no charset, UTF-8, or an ASCII charset over an ASCII body. Never
+///   from the content: a body with no type, or text, is not read as markup.
 ///
-/// Every other non-empty body is [`BodyRoute::Mask`]: text, HTML, XML,
+/// Every other non-empty body is [`BodyRoute::Mask`]: text, XHTML,
 /// binary, unknown and absent types that are not JSON, a type that does not
 /// parse, a cut value, a malformed parameter list, a charset or encoding the
 /// reader cannot read. Parameter text never selects a parser. The generic
@@ -1333,8 +1555,27 @@ pub fn route_body(headers: &Headers, bytes: &[u8]) -> BodyRoute {
         // A raw `;` (not `%3B`) makes the body ambiguous: masked whole.
         Ok(crate::sniff::Readable::Form) if !bytes.contains(&b';') => BodyRoute::Form,
         Ok(crate::sniff::Readable::Multipart(boundary)) => BodyRoute::Multipart(boundary),
+        // bn-2k90 (review th-chj60z): a declared markup body past the
+        // readers' cap is masked before any reader is chosen.
+        Ok(crate::sniff::Readable::Xml | crate::sniff::Readable::Html)
+            if bytes.len() > markup::MAX_MARKUP =>
+        {
+            BodyRoute::Mask
+        }
+        Ok(crate::sniff::Readable::Xml) if markup_charset(&types, bytes) => BodyRoute::Xml,
+        Ok(crate::sniff::Readable::Html) if markup_charset(&types, bytes) => BodyRoute::Html,
         _ => BodyRoute::Mask,
     }
+}
+
+/// The one `Content-Type` of a markup body declares a charset its reader
+/// reads ([`markup::charset_readable`]).
+fn markup_charset(types: &[&[u8]], bytes: &[u8]) -> bool {
+    let [one] = types else {
+        return false;
+    };
+    crate::sniff::parse_content_type(one)
+        .is_some_and(|ct| markup::charset_readable(ct.charset.as_deref(), bytes))
 }
 
 /// `bytes` is UTF-8 and, after optional white space, one whole JSON value
@@ -1409,11 +1650,17 @@ impl JsonWalk {
     /// writes it; the index past it, or `None` when it is out of place or
     /// no JSON token.
     fn step(&mut self, r: &Redactor, input: &[u8], i: usize, b: u8, depth: u8) -> Option<usize> {
+        // Review th-196jzg: every token step is charged to the work meter.
+        if !work::charge(work::PART) {
+            return None;
+        }
         let value_here = matches!(self.expect, Expect::Value | Expect::ValueOrClose);
         match b {
             b' ' | b'\t' | b'\n' | b'\r' => self.emit(&[b]),
             b'{' | b'[' if value_here => {
-                if std::mem::take(&mut self.sensitive) && self.masking.is_none() {
+                let sensitive = std::mem::take(&mut self.sensitive);
+                record::decisions(&[&[b]], &[sensitive]);
+                if sensitive && self.masking.is_none() {
                     self.masking = Some(self.open.len());
                 }
                 self.emit(&[b]);
@@ -1443,6 +1690,7 @@ impl JsonWalk {
                     return None;
                 }
                 self.emit(&[b]);
+                record::note(&[&[b]]);
                 self.open.pop();
                 if self.masking == Some(self.open.len()) {
                     self.masking = None;
@@ -1470,6 +1718,13 @@ impl JsonWalk {
             }
             _ if value_here => {
                 let (end, literal) = json_scalar_end(input, i)?;
+                // The kind: a number, `true` or `false`, or `null`.
+                let kind: &[u8] = match input.get(i..end)? {
+                    b"null" => b"z",
+                    _ if literal => b"b",
+                    _ => b"n",
+                };
+                record::decisions(&[kind], &[self.sensitive]);
                 if std::mem::take(&mut self.sensitive) && !literal {
                     self.emit(QUOTED_MASK);
                 } else {
@@ -1486,6 +1741,9 @@ impl JsonWalk {
     /// Writes the string `token`, a value when `value` (else a key);
     /// `None` when it is no JSON string.
     fn string(&mut self, r: &Redactor, token: &[u8], value: bool, depth: u8) -> Option<()> {
+        if value {
+            record::decisions(&[b"s"], &[self.sensitive]);
+        }
         if self.masking.is_some() || (value && self.sensitive) {
             serde_json::from_slice::<String>(token).ok()?;
             if std::mem::take(&mut self.sensitive) {
@@ -1499,6 +1757,18 @@ impl JsonWalk {
             self.after_value();
         } else {
             self.sensitive = self.masking.is_none() && r.json_key_is_sensitive(token);
+            // Review th-3tvs3p: the key as the key reader decodes it, and
+            // the decision.
+            if record::active() {
+                let inner = token
+                    .get(1..token.len().saturating_sub(1))
+                    .unwrap_or_default();
+                let key = scan::decode_key(inner, false);
+                record::decisions(
+                    &[b"k:", key.as_deref().unwrap_or("\u{fffd}?").as_bytes()],
+                    &[self.sensitive],
+                );
+            }
             self.expect = Expect::Colon;
         }
         Some(())

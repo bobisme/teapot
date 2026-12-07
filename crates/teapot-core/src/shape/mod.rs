@@ -933,7 +933,7 @@ fn body_kind(content_types: &[&[u8]], body: &[u8]) -> BodyKind {
                 graphql: graphql_operation(content_type, body),
             };
         }
-        Ok(Readable::Absent | Readable::Html | Readable::Other(_)) => {}
+        Ok(Readable::Absent | Readable::Html | Readable::Xml | Readable::Other(_)) => {}
     }
     match sniff(content_type, body).kind {
         Kind::Form => BodyKind::Form,

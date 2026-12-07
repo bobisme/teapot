@@ -156,6 +156,9 @@ pub enum Readable {
     Json,
     /// Exactly `text/html`.
     Html,
+    /// Exactly `application/xml`, `text/xml`, or a `+xml` type other than
+    /// `application/xhtml+xml` (bn-2k90).
+    Xml,
     /// Exactly `multipart/form-data`: its `boundary` parameter, `None` when
     /// it has no usable one.
     Multipart(String),
@@ -209,6 +212,9 @@ pub fn readable_body(content_types: &[&[u8]], body: &[u8]) -> Result<Readable, D
         "application/json" => Readable::Json,
         e if e.strip_suffix("+json").is_some_and(|p| !p.ends_with('/')) => Readable::Json,
         "text/html" => Readable::Html,
+        "application/xml" | "text/xml" => Readable::Xml,
+        "application/xhtml+xml" => Readable::Other(ct.essence),
+        e if e.strip_suffix("+xml").is_some_and(|p| !p.ends_with('/')) => Readable::Xml,
         _ => Readable::Other(ct.essence),
     })
 }
