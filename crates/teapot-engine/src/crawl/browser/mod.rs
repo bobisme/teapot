@@ -38,7 +38,14 @@
 //!    again (`need_one`): a renderer the page started without its filter
 //!    closes the gate and ends the crawl the same way. The gate is also
 //!    closed whenever a browser ends, so a relaunched browser passes it
-//!    anew.
+//!    anew. A page during which the gate closed, even if it opened again
+//!    before the page ended (its epoch changed, `SandboxGate::epoch`), may
+//!    have had its requests refused, some after others reached the
+//!    target. It is not loaded again (a reload would repeat them), and it
+//!    is not counted as explored but as failed (`cut.sandbox_pages`,
+//!    listed in `browser.sandbox_cut`; bn-3v94). A page whose navigation failed for another reason is
+//!    counted as failed too, not listed there. A crawl the gate cut never
+//!    reads as a complete crawl of a small site.
 //!
 //! A browser lost mid-page (crashed, closed its pipe, stopped answering
 //! the driver) is ended and a new one launched the same way for the next
@@ -107,6 +114,7 @@ use asupersync::time::sleep;
 use serde_json::json;
 use teapot_api::commands::crawl::{
     AvoidedAction, BrowserCrawl, CrawlReport, LISTED, LoggedOutSeen, ReasonCount, RefusedSeen,
+    SandboxCutPage,
 };
 use teapot_core::cookie::CookieRequest;
 use teapot_core::crawl::{Expect, Frontier, Item, Method, Options, Summary};
@@ -375,6 +383,9 @@ struct Progress {
     skipped: BTreeMap<&'static str, u64>,
     caps: BTreeMap<String, u64>,
     never_quiet: Vec<RecordedUrl>,
+    /// bn-3v94: pages the sandbox gate cut, in all and the first listed.
+    sandbox_pages: u64,
+    sandbox_cut: Vec<SandboxCutPage>,
 }
 
 struct Shared {
@@ -388,6 +399,8 @@ struct Shared {
     clean: AtomicBool,
     /// The job listener's sandbox gate ([`BrowserEnv::gate`]).
     gate: SandboxGate,
+    /// bn-3v94: the job's requests sent so far (`JobCounters::sent`).
+    sent: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl Shared {
@@ -702,18 +715,36 @@ const fn skip_word(reason: SkipReason) -> &'static str {
     }
 }
 
-/// One explored page into the progress.
-fn record(progress: &mut Progress, page: &PageReport) {
+/// One page into the progress. `cut`: the sandbox gate closed while the
+/// page ran (bn-3v94), so its requests may have been refused.
+///
+/// A page counts as explored only when it loaded and the gate held for it
+/// all along; otherwise it counts as failed, as a page whose browser was
+/// lost does, and a gate cut is listed. Whatever it did record (states,
+/// actions, avoided actions) is kept either way.
+fn record(progress: &mut Progress, page: &PageReport, cut: Option<SandboxCutPage>) {
+    let gate_cut = cut.is_some();
     let b = &mut progress.browser;
-    b.pages_explored = b.pages_explored.saturating_add(1);
+    let explored = !gate_cut && !page.not_loaded();
+    if explored {
+        b.pages_explored = b.pages_explored.saturating_add(1);
+    }
     b.states = b.states.saturating_add(page.states.len() as u64);
     b.actions = b.actions.saturating_add(page.actions.len() as u64);
     b.routes_dropped = b.routes_dropped.saturating_add(page.routes_dropped);
     b.dialogs = b
         .dialogs
         .saturating_add(page.actions.iter().map(|a| a.dialogs).sum::<u64>());
-    if page.failure.is_some() {
+    if page.failure.is_some() || !explored {
         progress.pages_failed = progress.pages_failed.saturating_add(1);
+    }
+    if let Some(cut) = cut {
+        progress.sandbox_pages = progress.sandbox_pages.saturating_add(1);
+        if progress.sandbox_cut.len() < LISTED {
+            progress.sandbox_cut.push(cut);
+        } else {
+            b.sandbox_cut_omitted = b.sandbox_cut_omitted.saturating_add(1);
+        }
     }
     let counts = &page.skipped_counts;
     b.avoided_actions_count = b
@@ -779,6 +810,48 @@ fn queue_routes<S: Fn(&Url) -> bool>(frontier: &mut Frontier<S>, item: &Item, pa
     }
 }
 
+/// Explores the page of `item` (bn-3v94): the page, and the record of the
+/// sandbox gate's cut when the gate's epoch changed while it ran (or it
+/// began closed).
+///
+/// A close of the gate while the page ran (the census saw a renderer it
+/// had not verified, or its watcher fell behind) refused whatever the page
+/// sent then, even when the gate opened again before the page ended. The
+/// page is not loaded again (review cr-1vush6): a navigation can have made
+/// requests that acted on the target (a redirect's earlier hop), and a
+/// reload would repeat them. The cut is reported instead.
+fn explore_gated(
+    explorer: &mut Explorer,
+    run: &mut Running,
+    shared: &Shared,
+    item: &Item,
+    scope: &dyn explore::Scope,
+    budget: &mut Budget,
+) -> (PageReport, Option<SandboxCutPage>) {
+    let sent = (shared.sent)();
+    let epoch = shared.gate.epoch();
+    let page = {
+        let mut watched = Watched {
+            driver: &mut run.driver,
+            shared,
+        };
+        explorer.explore(&mut watched, item.url.as_str(), scope, budget)
+    };
+    if SandboxGate::epoch_open(epoch) && shared.gate.epoch() == epoch {
+        return (page, None);
+    }
+    tracing::warn!(
+        url = %item.shown_url(),
+        "the browser sandbox gate closed while the page ran; it is not counted as explored"
+    );
+    let cut = SandboxCutPage {
+        page: page.url.clone().cut(SHOWN),
+        generation: epoch >> 1,
+        may_have_sent: (shared.sent)() > sent,
+    };
+    (page, Some(cut))
+}
+
 fn crawl(
     plan: &BrowserPlan,
     launcher: &mut dyn Launcher,
@@ -827,17 +900,18 @@ fn crawl(
                 Err(failure) => break Some(failure),
             },
         };
-        let page = {
-            let mut watched = Watched {
-                driver: &mut run.driver,
-                shared,
-            };
-            explorer.explore(&mut watched, item.url.as_str(), &explore_scope, &mut budget)
-        };
+        let (page, cut_record) = explore_gated(
+            &mut explorer,
+            run,
+            shared,
+            &item,
+            &explore_scope,
+            &mut budget,
+        );
         queue_routes(&mut frontier, &item, &page);
         {
             let mut progress = locked(&shared.progress);
-            record(&mut progress, &page);
+            record(&mut progress, &page, cut_record);
             progress.summary = Some(frontier.summary());
         }
         if page.link_evidence_incomplete {
@@ -1002,6 +1076,8 @@ fn fill(report: &mut CrawlReport, shared: &Shared, job: &JobRef, env: &BrowserEn
         })
         .collect();
     browser.never_quiet.clone_from(&progress.never_quiet);
+    browser.sandbox_cut.clone_from(&progress.sandbox_cut);
+    report.cut.sandbox_pages = progress.sandbox_pages;
     browser.session_headers = (env.headers)().as_ref().map(auth::headers_used);
     report.pages = browser
         .pages_explored
@@ -1122,6 +1198,10 @@ pub async fn run_in_job(
         failure: Mutex::new(None),
         clean: AtomicBool::new(true),
         gate: env.gate.clone(),
+        sent: {
+            let job = job.clone();
+            Box::new(move || job.counters().sent)
+        },
     });
     // Closed until the first browser passes it.
     env.gate.close();

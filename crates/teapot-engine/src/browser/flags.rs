@@ -56,7 +56,14 @@ pub const BACKGROUND: &[&str] = &[
 /// http://clients2.google.com/time/1/current` at every launch), and
 /// (bn-1cnz, seen in bn-11yf's crawl of the testbed SPA with Playwright's
 /// Chromium 1217: 26 `CONNECT content-autofill.googleapis.com:443`) the
-/// autofill server's form-filling hints.
+/// autofill server's form-filling hints, and (bn-3v94) the spare renderer:
+/// Chromium starts a new one each time a navigation takes the spare, so a
+/// renderer without its filter yet appeared while the page's bytes flowed,
+/// and the sandbox census closed the gate on it (`super::census`). Measured
+/// with Playwright's Chromium 1217 on the real-Chromium crawl tests under
+/// load: crawls whose gate closed fell from 11 of 30 to 1 of 34, and pages
+/// cut from 8 to 0. The spare only saves a process start on a navigation;
+/// the sandbox and site isolation are unchanged.
 pub const DISABLED_FEATURES: &[&str] = &[
     "DnsOverHttps",
     "OptimizationHints",
@@ -66,6 +73,7 @@ pub const DISABLED_FEATURES: &[&str] = &[
     "PreconnectToSearch",
     "NetworkTimeServiceQuerying",
     "AutofillServerCommunication",
+    "SpareRendererForSitePerProcess",
 ];
 
 /// The WebRTC policy that keeps UDP off the network unless proxied.
@@ -224,7 +232,7 @@ mod tests {
                 "--metrics-recording-only",
                 "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
                 "--disable-quic",
-                "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying,AutofillServerCommunication",
+                "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying,AutofillServerCommunication,SpareRendererForSitePerProcess",
                 "https://example.com/",
             ]
         );
@@ -248,7 +256,7 @@ mod tests {
         assert_eq!(
             switches,
             [
-                "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying,AutofillServerCommunication,InterestFeedContentSuggestions"
+                "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying,AutofillServerCommunication,SpareRendererForSitePerProcess,InterestFeedContentSuggestions"
             ]
         );
         assert!(args.contains(&"--lang=de".to_owned()));

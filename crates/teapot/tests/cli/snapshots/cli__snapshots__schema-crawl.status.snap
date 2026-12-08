@@ -362,7 +362,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "pages_explored": {
-            "description": "Pages (URLs) explored.",
+            "description": "Pages (URLs) explored: the page loaded, and the sandbox gate stayed\nopen while it ran. A page whose navigation failed, or that the gate\ncut (`sandbox_cut`), is counted in the report's `failed` instead.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -411,6 +411,19 @@ expression: pretty(schema)
               }
             ],
             "description": "The last sandbox reading (renderers and their seccomp modes)."
+          },
+          "sandbox_cut": {
+            "description": "Pages during which the browser sandbox gate closed (a renderer it\nhad not verified yet, or its watcher fell behind), so some of the\npage's requests were refused, maybe after others reached the target.\nSuch a page is not loaded again and not counted as explored: it is in\nthe report's `failed`, and `cut.sandbox_pages` is the total. The\nfirst [`LISTED`] are listed here. Absent when none was.",
+            "items": {
+              "$ref": "#/$defs/SandboxCutPage"
+            },
+            "type": "array"
+          },
+          "sandbox_cut_omitted": {
+            "description": "Cut pages past the [`LISTED`] in `sandbox_cut` (the list is\ntruncated). Absent when none was.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "session_headers": {
             "anyOf": [
@@ -567,6 +580,12 @@ expression: pretty(schema)
           },
           "routes_dropped": {
             "description": "Route patterns found past the 1,000 kept.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sandbox_pages": {
+            "description": "Browser mode (bn-3v94): pages during which the browser sandbox gate\nclosed, so the page's requests may have been refused. They are not\ncounted as explored, each is in `failed`, and the first are listed in\n`browser.sandbox_cut`. Absent when none was.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -1184,6 +1203,31 @@ expression: pretty(schema)
         "required": [
           "pid",
           "seccomp"
+        ],
+        "type": "object"
+      },
+      "SandboxCutPage": {
+        "description": "bn-3v94: a browser crawl page during which the sandbox gate closed.\nIt is not loaded again: its navigation's requests may have reached the\ntarget before the cut, and a reload would send them again.",
+        "properties": {
+          "generation": {
+            "description": "The gate's generation the page began in (each reopening is a new\none).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "may_have_sent": {
+            "description": "The job sent a request while the page ran, so the page's requests\nmay have reached the target (and acted on it) before the cut.",
+            "type": "boolean"
+          },
+          "page": {
+            "description": "The page, recorded whole, then cut as every recorded URL is.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "page",
+          "generation",
+          "may_have_sent"
         ],
         "type": "object"
       },

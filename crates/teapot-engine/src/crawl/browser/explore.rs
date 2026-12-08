@@ -779,6 +779,15 @@ pub struct PageReport {
 }
 
 impl PageReport {
+    /// The page itself did not load (bn-3v94): its first state's
+    /// navigation failed, so nothing of it was explored.
+    #[must_use]
+    pub fn not_loaded(&self) -> bool {
+        self.states
+            .first()
+            .is_some_and(|s| s.status == StateStatus::NotLoaded)
+    }
+
     fn new(url: &str) -> Self {
         Self {
             url: RecordedUrl::record_cut(url, MAX_REPORT_TEXT),

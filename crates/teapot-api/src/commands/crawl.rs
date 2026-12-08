@@ -319,6 +319,12 @@ pub struct CrawlCut {
     /// crawl's boundary refuses every later safe request.
     #[serde(default)]
     pub link_evidence_incomplete: bool,
+    /// Browser mode (bn-3v94): pages during which the browser sandbox gate
+    /// closed, so the page's requests may have been refused. They are not
+    /// counted as explored, each is in `failed`, and the first are listed in
+    /// `browser.sandbox_cut`. Absent when none was.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sandbox_pages: u64,
     /// Pages with more forms than are read.
     pub forms_truncated: u64,
     /// Scripts, JSON, source maps, `robots.txt` or sitemaps with more URLs
@@ -654,6 +660,21 @@ pub struct AvoidedAction {
     pub source: Option<String>,
 }
 
+/// bn-3v94: a browser crawl page during which the sandbox gate closed.
+/// It is not loaded again: its navigation's requests may have reached the
+/// target before the cut, and a reload would send them again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SandboxCutPage {
+    /// The page, recorded whole, then cut as every recorded URL is.
+    pub page: RecordedUrl,
+    /// The gate's generation the page began in (each reopening is a new
+    /// one).
+    pub generation: u64,
+    /// The job sent a request while the page ran, so the page's requests
+    /// may have reached the target (and acted on it) before the cut.
+    pub may_have_sent: bool,
+}
+
 /// A request the job refused, as listed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RefusedSeen {
@@ -680,7 +701,9 @@ pub struct BrowserCrawl {
     pub pid: Option<u32>,
     /// `--max-actions`.
     pub max_actions: u64,
-    /// Pages (URLs) explored.
+    /// Pages (URLs) explored: the page loaded, and the sandbox gate stayed
+    /// open while it ran. A page whose navigation failed, or that the gate
+    /// cut (`sandbox_cut`), is counted in the report's `failed` instead.
     pub pages_explored: u64,
     /// States (routes and DOM states) recorded.
     pub states: u64,
@@ -706,6 +729,19 @@ pub struct BrowserCrawl {
     pub never_quiet: Vec<RecordedUrl>,
     /// Never-quiet pages in all.
     pub never_quiet_count: u64,
+    // bn-3v94: pages the sandbox gate cut.
+    /// Pages during which the browser sandbox gate closed (a renderer it
+    /// had not verified yet, or its watcher fell behind), so some of the
+    /// page's requests were refused, maybe after others reached the target.
+    /// Such a page is not loaded again and not counted as explored: it is in
+    /// the report's `failed`, and `cut.sandbox_pages` is the total. The
+    /// first [`LISTED`] are listed here. Absent when none was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_cut: Vec<SandboxCutPage>,
+    /// Cut pages past the [`LISTED`] in `sandbox_cut` (the list is
+    /// truncated). Absent when none was.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sandbox_cut_omitted: u64,
     /// Explorer caps hit, by cap (`states`, `actions`, `time`,
     /// `crawl-actions`, ...), counted in pages.
     pub caps: Vec<ReasonCount>,
@@ -1163,6 +1199,7 @@ mod record_tests {
         "browser.avoided_actions[].page",
         "browser.avoided_actions[].selector",
         "browser.never_quiet[]",
+        "browser.sandbox_cut[].page",
         "browser.refused[].what",
         "browser.session_headers.rejected_at",
         "logged_out.url",

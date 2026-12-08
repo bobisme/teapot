@@ -164,7 +164,19 @@ first challenge prints the command that does. See
   listener as soon as one shows without its sandbox filter (`bn-3a3c`). Content
   Chromium already holds (buffered or cached) can still reach a renderer
   started after the last reading without crossing the proxy, within the
-  25 ms watch interval.
+  25 ms watch interval. Chromium's spare renderer is switched off: its
+  replacement started during most navigations and closed the listener while
+  the page loaded (`bn-3v94`). While the listener is closed, the browser's
+  requests are refused. A crawl page that ran while it closed (a new
+  renderer not yet verified, or a watcher slowed by load) is not retried:
+  its navigation's requests, a redirect's earlier hops included, may have
+  reached the target before the cut, and a reload would send them again.
+  It is reported instead: counted in `failed` and `cut.sandbox_pages` (the
+  total), and listed in `browser.sandbox_cut` with the gate generation and
+  whether the job sent a request while it ran (`may_have_sent`). The list
+  holds the first 50; `browser.sandbox_cut_omitted` counts the rest. Its
+  URLs are recorded whole and then cut, as every recorded URL in the
+  report is. Run the crawl again to cover such a page.
   Browser profiles and crash reports are redirected to a private temporary
   profile (`bn-1a5`), and stale profiles are swept on startup
   (`bn-19s7`, `f4bdffae`).

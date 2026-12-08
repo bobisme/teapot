@@ -56,6 +56,17 @@ enum Mode {
     Hang,
     /// Its process dies at the first `Page.navigate`.
     Crash,
+    /// bn-3v94: the job listener's sandbox gate closes during the first
+    /// `Page.navigate` and opens again in a new generation (what the
+    /// census does when it trips on a renderer it has not verified yet and
+    /// then settles), and that navigation fails as Chromium reports a
+    /// proxy connection the gate dropped. Later pages load.
+    GateTrip,
+    /// As [`Mode::GateTrip`], at every `Page.navigate`.
+    GateTripAlways,
+    /// Every `Page.navigate` fails (the target did not answer); the gate
+    /// stays open.
+    NavError,
 }
 
 /// The renderers the fake procfs shows.
@@ -103,6 +114,11 @@ fn signal(pid: u32, signal: rustix::process::Signal) {
     }
 }
 
+/// What `Page.navigate` answers when the navigation failed.
+fn failed_navigation(error: &str) -> Value {
+    json!({"frameId": "F1", "loaderId": "L1", "errorText": error})
+}
+
 /// The fake `DevTools` peer of one stub.
 fn peer(
     mode: Mode,
@@ -110,7 +126,9 @@ fn peer(
     child_commands: std::io::PipeReader,
     child_messages: PipeWriter,
     seen: &Mutex<Vec<String>>,
+    gate: &SandboxGate,
 ) {
+    let mut navigations = 0_usize;
     let writer = Arc::new(Mutex::new(Some(child_messages)));
     let watched = Arc::clone(&writer);
     std::thread::spawn(move || {
@@ -171,7 +189,16 @@ fn peer(
                     signal(pid, rustix::process::Signal::KILL);
                     return;
                 }
-                Mode::Normal | Mode::Busy => {
+                Mode::GateTrip | Mode::GateTripAlways
+                    if mode == Mode::GateTripAlways || navigations == 0 =>
+                {
+                    navigations += 1;
+                    gate.close();
+                    gate.open();
+                    failed_navigation("net::ERR_EMPTY_RESPONSE")
+                }
+                Mode::NavError => failed_navigation("net::ERR_CONNECTION_REFUSED"),
+                Mode::Normal | Mode::Busy | Mode::GateTrip | Mode::GateTripAlways => {
                     after.push(ev(
                         "Page.frameNavigated",
                         &json!({"frame": {"id": "F1", "url": msg["params"]["url"]}}),
@@ -215,6 +242,8 @@ struct Record {
 
 struct Fake {
     mode: Mode,
+    /// The job listener's gate, as the crawl's [`BrowserEnv::gate`].
+    gate: SandboxGate,
     renderers: Renderers,
     dir: PathBuf,
     record: Arc<Record>,
@@ -272,7 +301,8 @@ impl Launcher for Fake {
         }
         let seen = Arc::clone(&self.record.seen);
         let mode = self.mode;
-        std::thread::spawn(move || peer(mode, pid, child_commands, child_messages, &seen));
+        let gate = self.gate.clone();
+        std::thread::spawn(move || peer(mode, pid, child_commands, child_messages, &seen, &gate));
         let clock = SystemClock::shared();
         Ok(LiveBrowser::from_parts(
             child,
@@ -348,8 +378,10 @@ fn crawl(mode: Mode, renderers: Renderers, end: End, spec: JobSpec, plan: Browse
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tmp");
     let path = dir.path().to_owned();
     let record = Arc::new(Record::default());
+    let gate = SandboxGate::new();
     let launcher = Fake {
         mode,
+        gate: gate.clone(),
         renderers,
         dir: path.clone(),
         record: Arc::clone(&record),
@@ -378,7 +410,7 @@ fn crawl(mode: Mode, renderers: Renderers, end: End, spec: JobSpec, plan: Browse
             clock: SystemClock::shared(),
             logged_out: Box::new(|| None),
             headers: Box::new(|| None),
-            gate: SandboxGate::new(),
+            gate,
         };
         let jobs = w.jobs.clone();
         let stopper = watched;
@@ -680,4 +712,104 @@ fn the_action_budget_holds_across_pages() {
     assert_eq!(browser.pages_explored, 1, "{browser:?}");
     assert_eq!(browser.actions, 0);
     nothing_left(&ran);
+}
+
+fn navigations(ran: &Ran) -> usize {
+    methods(ran)
+        .iter()
+        .filter(|m| *m == "Page.navigate")
+        .count()
+}
+
+/// The listed cut pages' addresses.
+fn cut_pages(browser: &BrowserCrawl) -> Vec<String> {
+    browser
+        .sandbox_cut
+        .iter()
+        .map(|c| c.page.as_str().to_owned())
+        .collect()
+}
+
+/// bn-3v94, review cr-1vush6: the sandbox gate closed while the first
+/// page's navigation ran (the census tripped, then settled and opened the
+/// gate again), so the navigation's bytes were refused. The page is not
+/// loaded again (one navigation a page): it is not counted as explored, it
+/// is failed, counted in `cut.sandbox_pages` and listed. The next page,
+/// under a gate that held, is explored.
+#[test]
+fn a_page_the_sandbox_gate_cut_is_not_retried_and_is_reported() {
+    let ran = crawl(
+        Mode::GateTrip,
+        Renderers::Sandboxed,
+        End::Itself,
+        JobSpec::new("crawl", json!({})),
+        plan(
+            &["http://app.test/a", "http://app.test/b"],
+            HANG_GUARD,
+            quick(),
+        ),
+    );
+    assert_eq!(ran.failure, None);
+    nothing_left(&ran);
+    let browser = ran.report.browser.as_ref().expect("browser");
+    assert_eq!(navigations(&ran), 2, "no page is loaded again");
+    assert_eq!(browser.pages_explored, 1, "{browser:?}");
+    assert_eq!(ran.report.pages, 1);
+    assert_eq!(ran.report.failed, 1);
+    assert_eq!(ran.report.cut.sandbox_pages, 1);
+    assert_eq!(cut_pages(browser), ["http://app.test/a"]);
+    assert_eq!(browser.sandbox_cut_omitted, 0);
+    // The fake sends nothing through the job.
+    assert!(!browser.sandbox_cut[0].may_have_sent);
+}
+
+/// bn-3v94: more cut pages than the list holds: the list keeps the first
+/// [`LISTED`], `sandbox_cut_omitted` counts the rest, and
+/// `cut.sandbox_pages` is the total, so no cut is dropped silently.
+#[test]
+fn more_cut_pages_than_the_list_holds_are_counted_in_the_total() {
+    use teapot_api::commands::crawl::LISTED;
+    let seeds: Vec<String> = (0..LISTED + 2)
+        .map(|i| format!("http://app.test/p{i}"))
+        .collect();
+    let seeds: Vec<&str> = seeds.iter().map(String::as_str).collect();
+    let ran = crawl(
+        Mode::GateTripAlways,
+        Renderers::Sandboxed,
+        End::Itself,
+        JobSpec::new("crawl", json!({})),
+        plan(&seeds, HANG_GUARD, quick()),
+    );
+    assert_eq!(ran.failure, None);
+    nothing_left(&ran);
+    let browser = ran.report.browser.as_ref().expect("browser");
+    let total = LISTED + 2;
+    assert_eq!(navigations(&ran), total, "no page is loaded again");
+    assert_eq!(browser.pages_explored, 0);
+    assert_eq!(ran.report.failed, total as u64);
+    assert_eq!(ran.report.cut.sandbox_pages, total as u64);
+    assert_eq!(browser.sandbox_cut.len(), LISTED);
+    assert_eq!(browser.sandbox_cut_omitted, 2);
+}
+
+/// bn-3v94: a page whose navigation failed with the gate open all along
+/// (the target did not answer) is failed, not explored, and not listed as
+/// a gate cut.
+#[test]
+fn a_page_whose_navigation_failed_is_failed_not_explored() {
+    let ran = crawl(
+        Mode::NavError,
+        Renderers::Sandboxed,
+        End::Itself,
+        JobSpec::new("crawl", json!({})),
+        plan(&["http://app.test/a"], HANG_GUARD, quick()),
+    );
+    assert_eq!(ran.failure, None);
+    nothing_left(&ran);
+    let browser = ran.report.browser.as_ref().expect("browser");
+    assert_eq!(browser.pages_explored, 0, "{browser:?}");
+    assert_eq!(ran.report.pages, 0);
+    assert_eq!(ran.report.failed, 1);
+    assert_eq!(ran.report.cut.sandbox_pages, 0);
+    assert!(browser.sandbox_cut.is_empty(), "{browser:?}");
 }

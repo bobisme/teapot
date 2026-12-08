@@ -240,6 +240,22 @@ impl SandboxGate {
         self.0.state.load(Ordering::SeqCst) & 1 == 1
     }
 
+    /// The gate's generation and open bit now. Every open starts a new
+    /// generation, so an open gate whose epoch is the same at two times
+    /// stayed open, in one generation, between them: no close came in
+    /// between (bn-3v94: a browser crawl page that ends under the epoch it
+    /// began in had none of its traffic cut by the gate).
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.0.state.load(Ordering::SeqCst)
+    }
+
+    /// Whether `epoch` ([`Self::epoch`]) is of an open gate.
+    #[must_use]
+    pub const fn epoch_open(epoch: u64) -> bool {
+        epoch & 1 == 1
+    }
+
     /// Opens the gate in a new generation. The product opens it only in
     /// `LiveBrowser::pass_sandbox_gate`, after the check passed.
     /// Its listeners start listening only after the new generation is the
