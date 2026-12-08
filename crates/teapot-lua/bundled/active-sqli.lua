@@ -1,30 +1,56 @@
--- Active SQL-injection checks (bn-3v0p, plan 3.3/9.2/12).
+-- Active SQL-injection checks (bn-3v0p, plan 3.3/9.2/12; bn-a86r widens
+-- them to the variants a first-line tester expects: G1-G4 of
+-- docs/validation/third-party-2026-12.md).
 --
 -- Three independent checks share only bounded helpers:
 --   * error: a balanced-quote control has no database signature, while two
 --     different malformed values return the same database-family signature;
---   * boolean: true, false, true, false are each judged against a three-sample
---     baseline, so a rotating token is masked but a repeated row-set change is
---     not;
+--   * boolean: a ladder of injection shapes (G2), each a true and a false
+--     condition judged against a three-sample baseline, so a rotating token
+--     is masked but a repeated row-set change is not. The payloads ceiling
+--     ends the ladder per profile: quick reaches the first shape, standard
+--     the shapes a string or a LIKE context needs, thorough the whole
+--     ladder;
 --   * time: only ctx:timing may confirm, with a control and two delays,
 --     after its own screen of the shorter delay on the lane (bn-36jp).
+--     G3 widens the delay shapes (numeric, quoted string, postgres,
+--     mssql); each shape screens itself, and the payloads ceiling is one
+--     screen per shape per profile, so quick stays at the one shape it
+--     had.
 --
 -- In quick and standard, error and boolean run only where the scan's probe
 -- stage saw the point reflect, error or change the answer (needs_reaction);
 -- thorough runs them everywhere.
 --
 -- Captured values are accepted only from a small positive grammar before a
--- probe is constructed. Existing SQL metacharacters are never replayed.
--- Findings record only point ids, techniques, signature categories, change
--- region names and timing numbers--never payloads or response bytes.
+-- probe is constructed (bn-a86r G4: the grammar carries the `@`, `:` and
+-- space of an email or a spaced name; a URL or path value carries a slash
+-- or a plus, which the point writes do not preserve across locations, so
+-- it stays skipped -- unresolved in bn-10kc -- until the write layer
+-- preserves captured values per location). Existing SQL metacharacters
+-- are never replayed. Findings record only point ids, techniques,
+-- signature categories, variant and shape names, change region names and
+-- timing numbers--never payloads or response bytes.
 
 local t = require("teapot")
 
 local SEARCH_MAX = 262144
 
+-- bn-a86r (G4): the grammar of before, `[A-Za-z0-9_.-]`, plus `@`, `:`
+-- and a space -- what an email or a name with a space carries. The engine
+-- escapes these for the point's location (a space is %20 in a query, form
+-- or path), so they replay safely. A slash, a plus and a percent stay
+-- out: point writes do not preserve a slash or a plus across locations --
+-- a path segment's `/` is written raw and would split the route, a query
+-- or form `+` is written raw and a form decoder reads it as a space -- so
+-- a base carrying one would send the probe to a different route or value
+-- than the captured request (cr-yp1k2w); the URL/path slice stays
+-- unresolved in bn-10kc). A quote, a backslash, `;`, `#`,
+-- `(`, `)`, `=`, `%` or any other SQL metacharacter still stops a base:
+-- it could pair with the payload's own syntax.
 local function safe_base(value)
   if type(value) ~= "string" or #value == 0 or #value > 128 then return nil end
-  if value:find("[^A-Za-z0-9_.%-]") then return nil end
+  if value:find("[^A-Za-z0-9_.@:%- ]") then return nil end
   return value
 end
 
@@ -46,8 +72,17 @@ local SIGNATURES = {
   },
   {
     kind = "sqlite-syntax",
-    needles = { "sqlite error", "sqlite3::", "sql logic error" },
-    verify = [[res.body~/(?i)(sqlite error|sqlite3::|sql logic error)/]],
+    -- bn-a86r (G1): the space forms above, plus how the Node sqlite3 and
+    -- Sequelize and the Python sqlite3 module report it: `SQLITE_ERROR:
+    -- near "%'": syntax error` and `sqlite3.OperationalError:
+    -- unrecognized token: "'"`. The Python spelling matches on its
+    -- `sqlite3.operationalerror` context, not on the bare `unrecognized
+    -- token` phrase: an unrelated template or language parser can emit
+    -- that phrase, and matching it alone would turn a non-SQL error into
+    -- a firm SQL-injection finding (cr-yp1k2w).
+    needles = { "sqlite error", "sqlite3::", "sql logic error",
+      "sqlite_error", "sqlite3.operationalerror" },
+    verify = [[res.body~/(?i)(sqlite error|sqlite_error|sqlite3::|sqlite3\.operationalerror|sql logic error)/]],
   },
   {
     kind = "sql-server-syntax",
@@ -168,7 +203,11 @@ t.check.active{
   remediation = "Use parameterised queries and never concatenate request values into SQL. Keep query structure fixed and bind every data value.",
   profile = "standard",
   points = { "query", "body", "path", "cookie" },
-  payloads = { quick = 4, standard = 4, thorough = 4 },
+  -- bn-a86r (G2): the variant ladder. One failed variant costs two sends
+  -- (its round one), a confirmed one four; quick ends after the first
+  -- variant, standard after the shapes a plain string or a LIKE context
+  -- needs, thorough after the whole ladder.
+  payloads = { quick = 4, standard = 8, thorough = 20 },
   baselines = 3,
   -- bn-36jp: a false condition changes the rows, and so does the probe
   -- stage's marker in place of the value (no row matches it), or its quote
@@ -181,43 +220,74 @@ t.check.active{
     local base = ctx:baseline()
     if base.blocked then return end
 
-    local true_value = base_value .. "' AND '1'='1"
-    local false_value = base_value .. "' AND '1'='2"
-    local true1 = ctx:send(ctx.point:with(true_value))
-    if true1.refused or true1.blocked or not usable(true1) then return end
-    local false1 = ctx:send(ctx.point:with(false_value))
-    if false1.refused or false1.blocked or not usable(false1) then return end
-    local true2 = ctx:send(ctx.point:with(true_value))
-    if true2.refused or true2.blocked or not usable(true2) then return end
-    local false2 = ctx:send(ctx.point:with(false_value))
-    if false2.refused or false2.blocked or not usable(false2) then return end
+    -- bn-a86r (G2): the shapes a tester tries, most common first. A
+    -- numeric base is tried in the numeric form first: the pair of quotes
+    -- of every other form is a syntax error in a numeric WHERE, hidden or
+    -- an error page, so it can never confirm.
+    local numeric = base_value:match("^%d+$") ~= nil
+    local variants = {}
+    local function add(name, tail)
+      variants[#variants + 1] = {
+        name = name,
+        true_value = base_value .. tail[1],
+        false_value = base_value .. tail[2],
+      }
+    end
+    if numeric then
+      add("numeric", { " AND 1=1", " AND 1=2" })
+    end
+    add("string", { "' AND '1'='1", "' AND '1'='2" })
+    -- The LIKE form closes the context's own trailing `%'`: in
+    -- `LIKE '%q%'` it reads `LIKE '%base%' AND 1=n AND '%'='%'`.
+    add("like", { "%' AND 1=1 AND '%'='", "%' AND 1=2 AND '%'='" })
+    add("comment", { "' AND 1=1-- -", "' AND 1=2-- -" })
+    add("paren", { "')) OR (('1'='1", "')) OR (('1'='2" })
 
-    local true1_diff = ctx:differs(base, true1)
-    local false1_diff, first_verdict = ctx:differs(base, false1)
-    local true2_diff = ctx:differs(base, true2)
-    local false2_diff, second_verdict = ctx:differs(base, false2)
-    if true1_diff or not false1_diff or true2_diff or not false2_diff then return end
+    for _, variant in ipairs(variants) do
+      local true1 = ctx:send(ctx.point:with(variant.true_value))
+      if true1.refused or true1.blocked or not usable(true1) then return end
+      local false1 = ctx:send(ctx.point:with(variant.false_value))
+      if false1.refused or false1.blocked or not usable(false1) then return end
 
-    ctx:report{
-      confidence = "firm",
-      evidence = {
-        base,
-        { true1, role = "control" },
-        false1,
-        { true2, role = "control" },
-        false2,
-      },
-      detail = {
-        point = ctx.point.id,
-        technique = "boolean-differential",
-        repeated = true,
-        first_changes = first_verdict.changes,
-        second_changes = second_verdict.changes,
-        -- A response-only verify rule cannot truthfully express "same as
-        -- baseline for true, different for false". A status/body proxy would
-        -- keep reproducing after parameterisation, so this finding has none.
-      },
-    }
+      local true1_diff = ctx:differs(base, true1)
+      local false1_diff, first_verdict = ctx:differs(base, false1)
+      if not true1_diff and false1_diff then
+        -- A variant that passes round one repeats once: a one-off page
+        -- change never confirms it.
+        local true2 = ctx:send(ctx.point:with(variant.true_value))
+        if true2.refused or true2.blocked or not usable(true2) then return end
+        local false2 = ctx:send(ctx.point:with(variant.false_value))
+        if false2.refused or false2.blocked or not usable(false2) then return end
+
+        local true2_diff = ctx:differs(base, true2)
+        local false2_diff, second_verdict = ctx:differs(base, false2)
+        if not true2_diff and false2_diff then
+          ctx:report{
+            confidence = "firm",
+            evidence = {
+              base,
+              { true1, role = "control" },
+              false1,
+              { true2, role = "control" },
+              false2,
+            },
+            detail = {
+              point = ctx.point.id,
+              technique = "boolean-differential",
+              variant = variant.name,
+              repeated = true,
+              first_changes = first_verdict.changes,
+              second_changes = second_verdict.changes,
+              -- A response-only verify rule cannot truthfully express
+              -- "same as baseline for true, different for false". A
+              -- status/body proxy would keep reproducing after
+              -- parameterisation, so this finding has none.
+            },
+          }
+          return
+        end
+      end
+    end
   end,
 }
 
@@ -231,33 +301,65 @@ t.check.active{
   profile = "standard",
   points = { "query", "body", "path", "cookie" },
   -- bn-36jp: the screen, sent by ctx:timing on the lane, is one payload.
-  payloads = { quick = 1, standard = 1, thorough = 1 },
+  -- bn-a86r (G3): one screen per delay shape; the ceiling is the number
+  -- of shapes a profile tries (quick keeps the one shape it had). A
+  -- measurement spends the run's timing allowance and the ceiling with
+  -- it, so no second shape is screened once one is measured.
+  payloads = { quick = 1, standard = 3, thorough = 4 },
   baselines = 0,
   timing = true,
 
   run = function(ctx)
     local base_value = safe_base(ctx.point.value)
     if base_value == nil then return end
-    local result = ctx:timing{
-      control = ctx.point:with(base_value),
-      delays = {
-        { ctx.point:with(base_value .. " AND SLEEP(2)"), 2 },
-        { ctx.point:with(base_value .. " AND SLEEP(4)"), 4 },
-      },
-      screen = true,
+    -- bn-a86r (G3): the delay shapes, most common first. Each screens
+    -- itself on the lane (screen = true): an answer the shorter delay
+    -- lets go at once (not-suspected), the next shape is tried; a slower
+    -- one goes on into the measurement. The sqlite randomblob form is
+    -- not here: a 300 MB allocation is a denial of service at the target,
+    -- not a probe.
+    local shapes = {
+      { name = "mysql-numeric",
+        payload = function(v, n) return v .. " AND SLEEP(" .. n .. ")" end },
+      { name = "mysql-string",
+        payload = function(v, n) return v .. "' AND SLEEP(" .. n .. ")-- -" end },
+      { name = "postgres",
+        payload = function(v, n) return v .. "'; SELECT pg_sleep(" .. n .. ")-- -" end },
+      { name = "mssql",
+        payload = function(v, n)
+          return v .. "'; WAITFOR DELAY '0:0:" .. n .. "'-- -"
+        end },
     }
-    if not result.confirmed then return end
-    ctx:report{
-      confidence = result.confidence,
-      evidence = result.evidence,
-      detail = {
-        point = ctx.point.id,
-        technique = "time",
-        signature = "sql-sleep-ordering",
-        timing = result.detail,
-        -- The response-rule grammar has no elapsed-time term; inventing a
-        -- body/status verify condition would survive after the delay is fixed.
-      },
-    }
+    for _, shape in ipairs(shapes) do
+      local result = ctx:timing{
+        control = ctx.point:with(base_value),
+        delays = {
+          { ctx.point:with(shape.payload(base_value, 2)), 2 },
+          { ctx.point:with(shape.payload(base_value, 4)), 4 },
+        },
+        screen = true,
+      }
+      if result.confirmed then
+        ctx:report{
+          confidence = result.confidence,
+          evidence = result.evidence,
+          detail = {
+            point = ctx.point.id,
+            technique = "time",
+            signature = "sql-sleep-ordering",
+            shape = shape.name,
+            timing = result.detail,
+            -- The response-rule grammar has no elapsed-time term;
+            -- inventing a body/status verify condition would survive
+            -- after the delay is fixed.
+          },
+        }
+        return
+      end
+      -- Only a fast screen (not-suspected) moves on: a measurement that
+      -- did not confirm, or a refusal (the ceiling once one is measured),
+      -- ends the run.
+      if result.verdict ~= "not-suspected" then return end
+    end
   end,
 }

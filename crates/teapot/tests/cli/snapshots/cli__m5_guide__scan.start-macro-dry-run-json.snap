@@ -11,17 +11,17 @@ expression: body
     },
     {
       "level": "info",
-      "message": "nothing was sent; the scan sends at most 9768 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 520 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
+      "message": "nothing was sent; the scan sends at most 9912 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 568 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
       "type": "dry-run"
     },
     {
       "level": "warn",
-      "message": "with --methods all, 130 request(s) go to endpoints that are not GET or HEAD if nothing reacts, at most 2442: each repeats a state-changing request",
+      "message": "with --methods all, 142 request(s) go to endpoints that are not GET or HEAD if nothing reacts, at most 2478: each repeats a state-changing request",
       "type": "state-changing"
     },
     {
       "level": "info",
-      "message": "at 1000 request(s) a second per host the plan takes about 3 s if nothing reacts and at most 13 s (the busiest host's requests divided by the rate, and one round trip for each timing screen of the host, which run one at a time, counted as one for each payload of a timing check; timing delays and slow answers add to it)",
+      "message": "at 1000 request(s) a second per host the plan takes about 6 s if nothing reacts and at most 15 s (the busiest host's requests divided by the rate, and one round trip for each timing screen of the host, which run one at a time, counted as one for each payload of a timing check; timing delays and slow answers add to it)",
       "type": "wall-time"
     },
     {
@@ -31,7 +31,7 @@ expression: body
     },
     {
       "level": "info",
-      "message": "macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 390 request(s) of them if nothing reacts, at most 7326",
+      "message": "macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 426 request(s) of them if nothing reacts, at most 7434",
       "type": "macro-steps"
     }
   ],
@@ -95,8 +95,8 @@ expression: body
       "notes": [],
       "points": 9,
       "requests": {
-        "at_most": 9768,
-        "exact_if_silent": 520
+        "at_most": 9912,
+        "exact_if_silent": 568
       },
       "skipped": [
         {
@@ -114,12 +114,12 @@ expression: body
           "exact_if_silent": 3
         },
         "macro_steps": {
-          "at_most": 7326,
-          "exact_if_silent": 390
+          "at_most": 7434,
+          "exact_if_silent": 426
         },
         "payloads": {
-          "at_most": 310,
-          "exact_if_silent": 100
+          "at_most": 346,
+          "exact_if_silent": 112
         },
         "probes": {
           "at_most": 27,
@@ -135,15 +135,15 @@ expression: body
         }
       },
       "state_changing": {
-        "at_most": 2442,
-        "exact_if_silent": 130
+        "at_most": 2478,
+        "exact_if_silent": 142
       },
-      "units": 9768,
+      "units": 9912,
       "units_left": null,
       "wall": {
         "rate": 1000,
-        "secs_at_most": 13,
-        "secs_if_silent": 3
+        "secs_at_most": 15,
+        "secs_if_silent": 6
       },
       "work": 58
     },

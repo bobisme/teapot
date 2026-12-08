@@ -35,8 +35,12 @@ type Site = Box<dyn Fn(&str) -> CheckResponse + Send + Sync>;
 struct Fake {
     original: String,
     site: Site,
-    timing_result: Mutex<Option<TimingResult>>,
-    timing_request: Mutex<Option<TimingRequest>>,
+    /// bn-a86r: one result per `ctx:timing` call, in order; the shape
+    /// ladder asks again after a not-suspected screen, so a run may ask
+    /// several times. An empty queue panics: the check asked for more
+    /// measurements than the test prepared.
+    timing_results: Mutex<std::collections::VecDeque<TimingResult>>,
+    timing_requests: Mutex<Vec<TimingRequest>>,
     sent: Mutex<Vec<String>>,
     reports: Mutex<Vec<ReportRequest>>,
 }
@@ -114,14 +118,14 @@ impl OpRunner for Fake {
                 CheckValue::Baseline(samples)
             }
             CheckOp::Timing(request) => {
-                *self.timing_request.lock().expect("lock") = Some(*request);
-                CheckValue::Timing(Box::new(
-                    self.timing_result
-                        .lock()
-                        .expect("lock")
-                        .take()
-                        .expect("timing result"),
-                ))
+                let result = self
+                    .timing_results
+                    .lock()
+                    .expect("lock")
+                    .pop_front()
+                    .expect("a timing result the test prepared");
+                self.timing_requests.lock().expect("lock").push(*request);
+                CheckValue::Timing(Box::new(result))
             }
             CheckOp::Report(report) => {
                 self.reports.lock().expect("lock").push(*report);
@@ -241,7 +245,8 @@ fn snapshot(original: &str, captured_body: &str) -> FlowSnapshot {
 
 struct Outcome {
     sent: Vec<String>,
-    timing: Option<TimingRequest>,
+    /// bn-a86r: every `ctx:timing` request, in order (the shape ladder).
+    timing: Vec<TimingRequest>,
     reports: Vec<ReportRequest>,
 }
 
@@ -250,13 +255,13 @@ fn run_with_captured(
     original: &str,
     captured_body: &str,
     site: Site,
-    result: Option<TimingResult>,
+    results: Vec<TimingResult>,
 ) -> Outcome {
     let fake = Arc::new(Fake {
         original: original.to_owned(),
         site,
-        timing_result: Mutex::new(result),
-        timing_request: Mutex::new(None),
+        timing_results: Mutex::new(results.into()),
+        timing_requests: Mutex::new(Vec::new()),
         sent: Mutex::new(Vec::new()),
         reports: Mutex::new(Vec::new()),
     });
@@ -290,7 +295,7 @@ fn run_with_captured(
     result.unwrap_or_else(|error| panic!("the run failed: {error:?}"));
     host.stop();
     let sent = fake.sent.lock().expect("lock").clone();
-    let timing = fake.timing_request.lock().expect("lock").clone();
+    let timing = fake.timing_requests.lock().expect("lock").clone();
     let reports = fake.reports.lock().expect("lock").clone();
     Outcome {
         sent,
@@ -299,8 +304,16 @@ fn run_with_captured(
     }
 }
 
-fn run(check: &str, original: &str, site: Site, result: Option<TimingResult>) -> Outcome {
-    run_with_captured(check, original, r#"{"count":1}"#, site, result)
+fn run(check: &str, original: &str, site: Site, results: Vec<TimingResult>) -> Outcome {
+    run_with_captured(check, original, r#"{"count":1}"#, site, results)
+}
+
+/// The delay payloads of one `ctx:timing` request, the two shapes as text.
+fn delay_texts(request: &TimingRequest) -> (String, String) {
+    (
+        String::from_utf8_lossy(&request.delays[0].0.payload).into_owned(),
+        String::from_utf8_lossy(&request.delays[1].0.payload).into_owned(),
+    )
 }
 
 fn json_count(count: u64, token: Option<u64>) -> CheckResponse {
@@ -364,7 +377,7 @@ fn error_signatures_need_a_clean_control_and_two_matching_observations() {
         "1'" | "1')" => answer(500, MYSQL_ERROR, 1),
         _ => json_count(1, None),
     });
-    let outcome = run("sqli.error", "1", site, None);
+    let outcome = run("sqli.error", "1", site, vec![]);
     assert_eq!(outcome.sent, ["1", "1''", "1'", "1')"]);
     assert_eq!(outcome.reports.len(), 1);
     let report = &outcome.reports[0];
@@ -407,7 +420,7 @@ fn database_signatures_present_before_probing_are_silent() {
         "1",
         MYSQL_ERROR,
         would_look_vulnerable(),
-        None,
+        vec![],
     );
     assert_eq!(captured.sent.len(), 0, "captured signature: no probe");
     assert_eq!(captured.reports.len(), 0);
@@ -416,7 +429,7 @@ fn database_signatures_present_before_probing_are_silent() {
         "1" | "1'" | "1')" => answer(500, MYSQL_ERROR, 1),
         _ => json_count(1, None),
     });
-    let repeated = run("sqli.error", "1", repeated_original, None);
+    let repeated = run("sqli.error", "1", repeated_original, vec![]);
     assert_eq!(
         repeated.sent,
         ["1"],
@@ -428,11 +441,13 @@ fn database_signatures_present_before_probing_are_silent() {
 #[test]
 fn generic_errors_static_signatures_and_one_off_signatures_are_silent() {
     let generic: Site = Box::new(|_| answer(500, "Something went wrong", 1));
-    assert_eq!(run("sqli.error", "1", generic, None).reports.len(), 0);
+    assert_eq!(run("sqli.error", "1", generic, vec![]).reports.len(), 0);
 
     let static_signature: Site = Box::new(|_| answer(500, MYSQL_ERROR, 1));
     assert_eq!(
-        run("sqli.error", "1", static_signature, None).reports.len(),
+        run("sqli.error", "1", static_signature, vec![])
+            .reports
+            .len(),
         0
     );
 
@@ -443,7 +458,7 @@ fn generic_errors_static_signatures_and_one_off_signatures_are_silent() {
             json_count(1, None)
         }
     });
-    assert_eq!(run("sqli.error", "1", one_off, None).reports.len(), 0);
+    assert_eq!(run("sqli.error", "1", one_off, vec![]).reports.len(), 0);
 }
 
 #[test]
@@ -468,7 +483,7 @@ fn every_database_signature_category_has_a_parsing_reproduction_rule() {
                 json_count(1, None)
             }
         });
-        let outcome = run("sqli.error", "1", site, None);
+        let outcome = run("sqli.error", "1", site, vec![]);
         assert_eq!(outcome.reports.len(), 1, "{kind}");
         let report = &outcome.reports[0];
         assert_eq!(report.detail["signature"], kind);
@@ -488,17 +503,17 @@ fn refusals_stop_error_and_boolean_checks_without_retry() {
             }
         }) as Site
     };
-    let error = run("sqli.error", "1", refused("1"), None);
+    let error = run("sqli.error", "1", refused("1"), vec![]);
     assert_eq!(error.sent, ["1", "1''"]);
     assert_eq!(error.reports.len(), 0);
-    let boolean = run("sqli.boolean", "tea", refused("tea"), None);
+    let boolean = run("sqli.boolean", "tea", refused("tea"), vec![]);
     assert_eq!(boolean.sent.len(), 1);
     assert_eq!(boolean.reports.len(), 0);
 }
 
 #[test]
 fn boolean_differential_repeats_true_and_false_against_the_baseline() {
-    let outcome = run("sqli.boolean", "tea", boolean_site("planted"), None);
+    let outcome = run("sqli.boolean", "tea", boolean_site("planted"), vec![]);
     assert_eq!(
         outcome.sent,
         [
@@ -511,6 +526,10 @@ fn boolean_differential_repeats_true_and_false_against_the_baseline() {
     assert_eq!(outcome.reports.len(), 1);
     let report = &outcome.reports[0];
     assert_eq!(report.detail["technique"], "boolean-differential");
+    assert_eq!(
+        report.detail["variant"], "string",
+        "the planted form is the string shape"
+    );
     assert_eq!(report.detail["repeated"], true);
     assert_eq!(
         report.evidence.len(),
@@ -539,18 +558,19 @@ fn boolean_differential_repeats_true_and_false_against_the_baseline() {
 #[test]
 fn parameterised_varying_and_one_off_boolean_pages_are_silent() {
     for mode in ["parameter", "varying-only", "one-off"] {
-        let outcome = run("sqli.boolean", "tea", boolean_site(mode), None);
+        let outcome = run("sqli.boolean", "tea", boolean_site(mode), vec![]);
         assert_eq!(outcome.reports.len(), 0, "{mode}");
     }
 }
 
 #[test]
 fn time_based_detection_uses_only_timing_with_a_control_and_two_delays() {
-    let outcome = run("sqli.time", "1", sleeping_site(), Some(timing("confirmed")));
+    let outcome = run("sqli.time", "1", sleeping_site(), vec![timing("confirmed")]);
     // bn-36jp: no ordinary send: the screen (the shorter delay) is sent by
     // ctx:timing on the lane.
     assert!(outcome.sent.is_empty(), "{:?}", outcome.sent);
-    let request = outcome.timing.expect("timing request");
+    assert_eq!(outcome.timing.len(), 1, "a confirmed shape ends the ladder");
+    let request = &outcome.timing[0];
     assert!(request.screen);
     assert_eq!(String::from_utf8_lossy(&request.control.payload), "1");
     assert_eq!(
@@ -565,21 +585,110 @@ fn time_based_detection_uses_only_timing_with_a_control_and_two_delays() {
     assert_eq!(request.delays[1].1, Duration::from_secs(4));
     assert_eq!(outcome.reports.len(), 1);
     assert_eq!(outcome.reports[0].detail["technique"], "time");
+    assert_eq!(outcome.reports[0].detail["shape"], "mysql-numeric");
     assert!(outcome.reports[0].detail.get("verify").is_none());
 }
 
+/// bn-a86r (G3): a shape the site answers fast is not-suspected and the
+/// ladder moves to the next shape; the quoted form (DVWA's string context,
+/// where `1 AND SLEEP(2)` is a syntax error) is what confirms.
+#[test]
+fn the_quoted_shape_is_tried_after_a_fast_screen() {
+    let outcome = run(
+        "sqli.time",
+        "1",
+        sleeping_site(),
+        vec![timing(TimingResult::NOT_SUSPECTED), timing("confirmed")],
+    );
+    assert!(outcome.sent.is_empty(), "{:?}", outcome.sent);
+    assert_eq!(
+        outcome.timing.len(),
+        2,
+        "the ladder moved to the next shape"
+    );
+    assert_eq!(outcome.reports.len(), 1);
+    assert_eq!(outcome.reports[0].detail["shape"], "mysql-string");
+    let (first, second) = delay_texts(&outcome.timing[1]);
+    assert_eq!(first, "1' AND SLEEP(2)-- -");
+    assert_eq!(second, "1' AND SLEEP(4)-- -");
+    // The first shape asked the numeric form and only screened it.
+    let (numeric, _) = delay_texts(&outcome.timing[0]);
+    assert_eq!(numeric, "1 AND SLEEP(2)");
+}
+
+/// bn-a86r (G3): every screen fast: all four shapes ask, nothing reports.
+#[test]
+fn every_shape_is_tried_until_the_ladder_ends() {
+    let outcome = run(
+        "sqli.time",
+        "1",
+        sleeping_site(),
+        vec![timing(TimingResult::NOT_SUSPECTED); 4],
+    );
+    assert!(outcome.sent.is_empty(), "{:?}", outcome.sent);
+    assert_eq!(outcome.reports.len(), 0);
+    let shapes: Vec<&str> = outcome
+        .timing
+        .iter()
+        .map(|request| delay_texts(request).0)
+        .map(|payload| {
+            if payload.contains("WAITFOR") {
+                "mssql"
+            } else if payload.contains("pg_sleep") {
+                "postgres"
+            } else if payload.ends_with("-- -") {
+                "mysql-string"
+            } else {
+                "mysql-numeric"
+            }
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        vec!["mysql-numeric", "mysql-string", "postgres", "mssql"]
+    );
+    // The mssql shape carries the WAITFOR window.
+    let (_, last) = delay_texts(&outcome.timing[3]);
+    assert_eq!(last, "1'; WAITFOR DELAY '0:0:4'-- -");
+}
+
+/// bn-a86r (G3): a measurement that does not confirm ends the run: the
+/// ladder does not ask for a second shape (a real run's ceiling refuses
+/// the second screen once one measurement spent the allowance).
+#[test]
+fn a_measured_shape_ends_the_ladder() {
+    let outcome = run(
+        "sqli.time",
+        "1",
+        sleeping_site(),
+        vec![timing("not-confirmed")],
+    );
+    assert_eq!(outcome.reports.len(), 0);
+    assert_eq!(
+        outcome.timing.len(),
+        1,
+        "the ladder stopped at the measured shape"
+    );
+}
+
 /// bn-36jp: a screen the engine judged no suspect reports nothing, and
-/// the check sends nothing else.
+/// the check sends nothing else. bn-a86r (G3): the ladder tries every
+/// shape, each screened on the lane.
 #[test]
 fn a_not_suspected_screen_reports_nothing() {
     let outcome = run(
         "sqli.time",
         "1",
         sleeping_site(),
-        Some(timing(TimingResult::NOT_SUSPECTED)),
+        vec![timing(TimingResult::NOT_SUSPECTED); 4],
     );
     assert!(outcome.sent.is_empty(), "{:?}", outcome.sent);
-    assert!(outcome.timing.is_some_and(|r| r.screen));
+    assert_eq!(outcome.timing.len(), 4);
+    for request in &outcome.timing {
+        assert!(request.screen);
+        assert_eq!(request.delays[0].1, Duration::from_secs(2));
+        assert_eq!(request.delays[1].1, Duration::from_secs(4));
+    }
     assert_eq!(outcome.reports.len(), 0);
 }
 
@@ -587,7 +696,7 @@ fn a_not_suspected_screen_reports_nothing() {
 fn unconfirmed_refused_and_preexisting_sql_text_never_report() {
     let site = sleeping_site;
     assert_eq!(
-        run("sqli.time", "1", site(), Some(timing("not-confirmed")))
+        run("sqli.time", "1", site(), vec![timing("not-confirmed")])
             .reports
             .len(),
         0
@@ -597,13 +706,165 @@ fn unconfirmed_refused_and_preexisting_sql_text_never_report() {
             "sqli.time",
             "1",
             site(),
-            Some(TimingResult::refused("payload-ceiling", "refused")),
+            vec![TimingResult::refused("payload-ceiling", "refused")],
         )
         .reports
         .len(),
         0
     );
-    let unsafe_original = run("sqli.time", "1;DROP", site(), Some(timing("confirmed")));
-    assert!(unsafe_original.timing.is_none());
+    let unsafe_original = run("sqli.time", "1;DROP", site(), vec![timing("confirmed")]);
+    assert!(
+        unsafe_original.timing.is_empty(),
+        "the unsafe base sends nothing"
+    );
     assert_eq!(unsafe_original.reports.len(), 0);
+}
+
+/// bn-a86r (G1): the SQLite error text Node (sqlite3, Sequelize) and
+/// Python (sqlite3 module) report -- `SQLITE_ERROR: near ...` and
+/// `sqlite3.OperationalError: unrecognized token` -- is a category the
+/// check recognises, with a verify rule that parses.
+#[test]
+fn node_and_python_sqlite_error_spellings_are_recognised() {
+    for body in [
+        r#"SQLITE_ERROR: near "%'": syntax error"#,
+        "sqlite3.OperationalError: unrecognized token: \"'\"",
+    ] {
+        let site: Site = Box::new(move |payload| {
+            if matches!(payload, "1'" | "1')") {
+                answer(500, body, 1)
+            } else {
+                json_count(1, None)
+            }
+        });
+        let outcome = run("sqli.error", "1", site, vec![]);
+        assert_eq!(outcome.reports.len(), 1, "{body}");
+        let report = &outcome.reports[0];
+        assert_eq!(report.detail["signature"], "sqlite-syntax", "{body}");
+        CompiledRule::parse(report.detail["verify"].as_str().expect("verify"))
+            .unwrap_or_else(|error| panic!("{body}: {error}"));
+    }
+}
+
+/// bn-a86r (cr-yp1k2w): a generic `unrecognized token` from a non-SQL
+/// parser is not a SQLite signature on its own. The needle requires the
+/// `sqlite3.operationalerror` context, so an unrelated parser error stays
+/// silent instead of becoming a firm SQL-injection finding.
+#[test]
+fn a_bare_unrecognized_token_is_not_a_sqlite_signature() {
+    let site: Site = Box::new(|payload| {
+        if matches!(payload, "1'" | "1')") {
+            answer(500, "TemplateError: unrecognized token at line 1", 1)
+        } else {
+            json_count(1, None)
+        }
+    });
+    let outcome = run("sqli.error", "1", site, vec![]);
+    assert!(
+        outcome.reports.is_empty(),
+        "a bare `unrecognized token` is not a SQL-injection finding"
+    );
+}
+
+/// bn-a86r (G2 / Juice Shop search): the value sits in `LIKE '%q%'`. The
+/// string pair is a syntax error there -- hidden, no rows -- so its round
+/// one fails and the like variant decides.
+#[test]
+fn a_like_context_is_found_by_the_like_variant() {
+    let site: Site = Box::new(|payload| match payload {
+        "juice" | "juice%' AND 1=1 AND '%'='" => json_count(2, None),
+        _ => json_count(0, None),
+    });
+    let outcome = run("sqli.boolean", "juice", site, vec![]);
+    assert_eq!(outcome.reports.len(), 1);
+    assert_eq!(outcome.reports[0].detail["variant"], "like");
+    // The string variant ran first and failed silently: six sends before
+    // the like variant confirmed.
+    assert_eq!(
+        &outcome.sent[..2],
+        ["juice' AND '1'='1", "juice' AND '1'='2",],
+        "the string variant was tried first"
+    );
+    assert!(
+        outcome
+            .sent
+            .contains(&"juice%' AND 1=1 AND '%'='".to_owned())
+    );
+}
+
+/// bn-a86r (G2): a numeric context (`WHERE id=<q>`) -- the quoted forms
+/// are syntax errors there, so a numeric base is tried in the numeric
+/// form first.
+#[test]
+fn a_numeric_context_is_found_by_the_numeric_variant() {
+    let site: Site = Box::new(|payload| match payload {
+        "5" | "5 AND 1=1" => json_count(1, None),
+        _ => json_count(0, None),
+    });
+    let outcome = run("sqli.boolean", "5", site, vec![]);
+    assert_eq!(outcome.reports.len(), 1);
+    assert_eq!(outcome.reports[0].detail["variant"], "numeric");
+    assert_eq!(
+        outcome.sent,
+        ["5 AND 1=1", "5 AND 1=2", "5 AND 1=1", "5 AND 1=2",]
+    );
+}
+
+/// bn-a86r (G2): a doubly-parenthesised context (`WHERE ((x='<q>'))`):
+/// the paren variant balances the context's parens.
+#[test]
+fn a_parenthesised_context_is_found_by_the_paren_variant() {
+    let site: Site = Box::new(|payload| match payload {
+        "tea" | "tea')) OR (('1'='1" => json_count(3, None),
+        _ => json_count(0, None),
+    });
+    let outcome = run("sqli.boolean", "tea", site, vec![]);
+    assert_eq!(outcome.reports.len(), 1);
+    assert_eq!(outcome.reports[0].detail["variant"], "paren");
+}
+
+/// bn-a86r (G4 / Juice Shop login): an email value is tested, not
+/// skipped: the grammar of before rejected every value carrying `@`.
+/// A value carrying a metacharacter is still skipped.
+#[test]
+fn an_email_base_is_tested_and_a_metacharacter_base_is_still_skipped() {
+    let site: Site = Box::new(|payload| match payload {
+        "nobody@juice-sh.op" | "nobody@juice-sh.op' AND '1'='1" => json_count(3, None),
+        _ => json_count(0, None),
+    });
+    let outcome = run("sqli.boolean", "nobody@juice-sh.op", site, vec![]);
+    assert_eq!(outcome.reports.len(), 1, "the email point is tested");
+    assert!(
+        outcome
+            .sent
+            .contains(&"nobody@juice-sh.op' AND '1'='1".to_owned())
+    );
+
+    let skipped = run("sqli.boolean", "a;b", json_site(), vec![]);
+    assert!(skipped.sent.is_empty(), "`;` still stops a base");
+    assert!(skipped.reports.is_empty(), "and reports nothing");
+}
+
+/// bn-a86r (cr-yp1k2w): a base carrying a decoded slash (%2F) or plus
+/// (%2B) is skipped, not probed. Point writes do not preserve those
+/// characters across locations -- a path segment's `/` is written raw and
+/// would split the route, a query or form `+` is written raw and a form
+/// decoder reads it as a space -- so probing them could send the check to
+/// a different route or value than the captured request.
+#[test]
+fn a_slash_or_plus_base_is_skipped() {
+    let slash = run("sqli.boolean", "a/b", json_site(), vec![]);
+    assert!(slash.sent.is_empty(), "`/` stops a base (path route split)");
+    assert!(slash.reports.is_empty(), "and reports nothing");
+
+    let plus = run("sqli.boolean", "a+b", json_site(), vec![]);
+    assert!(
+        plus.sent.is_empty(),
+        "`+` stops a base (plus-to-space drift)"
+    );
+    assert!(plus.reports.is_empty(), "and reports nothing");
+}
+
+fn json_site() -> Site {
+    Box::new(|_| json_count(1, None))
 }

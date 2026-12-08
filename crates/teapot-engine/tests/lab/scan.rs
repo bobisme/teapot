@@ -407,12 +407,14 @@ fn a_silent_endpoint_gets_exactly_the_estimate_and_skips_the_gated_check() {
 const BUNDLED: &str = "xss,sqli,cmdi,traversal,ssti,xxe,redirect,crlf,exposed,host,cors";
 
 /// bn-36jp: the bundled checks at one silent query point. In `standard`
-/// the checks that wait for a reaction send nothing there, the two timing
-/// checks send their one screen each and never take the timing lane (a
-/// measurement is at least 6 requests), and `redirect.open`, which does not
-/// wait, sends its three shapes. `thorough` sends every check's set: more
-/// than twice as much. Before bn-36jp `standard` sent what `thorough`
-/// sends here, every point's timing measurement included.
+/// the checks that wait for a reaction send nothing there, the timing
+/// checks screen on the lane and never take a measurement (one is at
+/// least 6 requests): bn-a86r gave sqli.time a ladder of delay shapes, so
+/// in `standard` it screens three of them (the payloads ceiling), while
+/// cmdi.time still screens its one. `redirect.open`, which does not wait,
+/// sends its three shapes. `thorough` sends every check's set: more than
+/// twice as much. Before bn-36jp `standard` sent what `thorough` sends
+/// here, every point's timing measurement included.
 #[test]
 fn a_silent_point_at_standard_gets_the_probes_the_timing_screens_and_the_ungated_checks() {
     let lab = Lab::start_with(&[], "\n[jobs]\nrate = 1000\n");
@@ -436,14 +438,16 @@ fn a_silent_point_at_standard_gets_the_probes_the_timing_screens_and_the_ungated
     assert_eq!(report["findings"]["reported"], 0, "{report}");
     assert_eq!(report["probe"]["silent"], 1, "{report}");
     assert_eq!(report["probe"]["skipped_silent"], 1, "{report}");
-    // Baselines, probes, two timing screens, redirect's three shapes.
-    assert_eq!(sent, 3 + 3 + 1 + 1 + 3, "{report}");
-    // The estimate counts redirect's declared ceiling (8), not the three a
-    // value that is not a URL takes.
+    // Baselines, probes, sqli.time's three standard screens, cmdi.time's
+    // one screen, redirect's three shapes.
+    assert_eq!(sent, 3 + 3 + 3 + 1 + 3, "{report}");
+    // The estimate counts redirect's declared ceiling (8) and sqli.time's
+    // declared standard ceiling (3 screens), not the three a value that is
+    // not a URL takes.
     let exact = plan.value["plan"]["requests"]["exact_if_silent"]
         .as_u64()
         .expect("exact");
-    assert_eq!(exact, 3 + 3 + 1 + 1 + 8, "{}", plan.value);
+    assert_eq!(exact, 3 + 3 + 3 + 1 + 8, "{}", plan.value);
     // The dry run says how long the plan takes at the rate, and what waits.
     assert_eq!(plan.value["plan"]["wall"]["rate"], 1000, "{}", plan.value);
     let kinds =
@@ -2990,11 +2994,13 @@ fn the_report_lists_finding_ids_in_plan_order_when_the_later_endpoint_finishes_f
     lab.stop();
 }
 
-/// bn-36jp: a request that asks for a delay: a SQL `SLEEP(` or a shell
-/// `sleep ` (the bundled timing checks' screens and probes).
+/// bn-36jp: a request that asks for a delay: a SQL `SLEEP(` (which `pg_sleep(`
+/// carries), a SQL Server `WAITFOR DELAY`, or a shell `sleep ` (the bundled
+/// timing checks' screens and probes). bn-a86r: sqli.time screens a ladder
+/// of delay shapes, so all of these forms reach the lane.
 fn asks_for_delay(v: &crate::scan_timing::Visit) -> bool {
     let q = v.q.to_ascii_lowercase();
-    q.contains("sleep(") || q.contains("sleep ")
+    q.contains("sleep(") || q.contains("sleep ") || q.contains("waitfor")
 }
 
 /// bn-36jp: every bundled check over six endpoints of one host, `[jobs]
@@ -3002,8 +3008,9 @@ fn asks_for_delay(v: &crate::scan_timing::Visit) -> bool {
 /// requests overlap, but every request that asks for a delay (the timing
 /// checks' screens) is alone at the peer. The screens go through the
 /// host's exclusive timing lane, never as ordinary sends. The peer sleeps a
-/// tenth of what `SLEEP(n)` asks, so each screen is fast and nothing is
-/// measured: two screens per endpoint, one per timing check.
+/// tenth of what a delay asks, so each screen is fast and nothing is
+/// measured. bn-a86r: sqli.time screens each of its four delay shapes and
+/// cmdi.time its one, so five screens per endpoint.
 #[test]
 fn with_concurrency_8_no_two_delay_requests_are_ever_in_flight_at_one_host() {
     let lab = Lab::start_with(&[], "\n[jobs]\nrate = 1000\nconcurrency = 8\n");
@@ -3022,7 +3029,7 @@ fn with_concurrency_8_no_two_delay_requests_are_ever_in_flight_at_one_host() {
     assert_eq!(report["plan"]["endpoints"], names.len(), "{report}");
     let visits = since(&peer, mark);
     let delays: Vec<_> = visits.iter().filter(|v| asks_for_delay(v)).collect();
-    assert_eq!(delays.len(), 2 * names.len(), "{delays:?}");
+    assert_eq!(delays.len(), 5 * names.len(), "{delays:?}");
     // At most one request that asks for a delay in flight at the host, and
     // nothing else with it. Checked first: the property under test.
     crate::scan_timing::assert_alone(&visits, asks_for_delay);

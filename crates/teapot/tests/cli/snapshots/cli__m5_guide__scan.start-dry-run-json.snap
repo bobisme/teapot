@@ -11,12 +11,12 @@ expression: body
     },
     {
       "level": "info",
-      "message": "nothing was sent; the scan sends at most 3734 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 360 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
+      "message": "nothing was sent; the scan sends at most 3794 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 400 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
       "type": "dry-run"
     },
     {
       "level": "info",
-      "message": "at 1000 request(s) a second per host the plan takes about 5 s if nothing reacts and at most 8 s (the busiest host's requests divided by the rate, and one round trip for each timing screen of the host, which run one at a time, counted as one for each payload of a timing check; timing delays and slow answers add to it)",
+      "message": "at 1000 request(s) a second per host the plan takes about 9 s if nothing reacts and at most 12 s (the busiest host's requests divided by the rate, and one round trip for each timing screen of the host, which run one at a time, counted as one for each payload of a timing check; timing delays and slow answers add to it)",
       "type": "wall-time"
     },
     {
@@ -83,8 +83,8 @@ expression: body
       "notes": [],
       "points": 16,
       "requests": {
-        "at_most": 3734,
-        "exact_if_silent": 360
+        "at_most": 3794,
+        "exact_if_silent": 400
       },
       "skipped": [
         {
@@ -102,8 +102,8 @@ expression: body
           "exact_if_silent": 6
         },
         "payloads": {
-          "at_most": 472,
-          "exact_if_silent": 306
+          "at_most": 532,
+          "exact_if_silent": 346
         },
         "probes": {
           "at_most": 48,
@@ -122,12 +122,12 @@ expression: body
         "at_most": 0,
         "exact_if_silent": 0
       },
-      "units": 3734,
+      "units": 3794,
       "units_left": null,
       "wall": {
         "rate": 1000,
-        "secs_at_most": 8,
-        "secs_if_silent": 5
+        "secs_at_most": 12,
+        "secs_if_silent": 9
       },
       "work": 88
     },
