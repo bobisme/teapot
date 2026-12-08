@@ -4,6 +4,11 @@ Project type: cli, tui
 Tools: `bones`, `maw`, `seal`, `rite`, `vessel`
 Reviewer roles: security
 
+## Primary directives
+
+1. **Iterate quickly.** If any step in the development cycle is too slow, whether it be build time, test time, review time, etc, then fix it or call it out.
+2. **Avoid ceremony.** We're trying to build a kick-ass product, not formally prove it's the best. They can be critical, but too many trials, goldens, sign-offs, evals, etc will kill the project.
+
 <!-- Add project-specific context below: architecture, conventions, key files, etc. -->
 
 ### Project rules
@@ -13,7 +18,9 @@ Reviewer roles: security
 - **Start a new workspace from the build seed** (bn-2024): right after `maw ws create <bone> --from main`, run `maw exec <bone> -- just seed-into`. It copies a built target (`~/.cache/teapot-seed/current`) into the empty `target/`, so the first build reuses every dependency instead of building them all; it does nothing when `target/` is not empty or no seed exists. `just seed-status` says how stale the seed is; the lead refreshes it (`just seed-refresh`).
 - **Run `just check` last, on the tree you hand over** (bn-2024): a passing `just check` writes `target/.check-ok`, the hash of the working tree it passed on, and the land skips its own check when the workspace's committed tree is that tree. Commit exactly what you checked and change nothing after it; any later edit, or an untracked file left in the tree, makes the land run the whole check again.
 
-<!-- edict:managed-start -->## Edict Workflow
+<!-- edict:managed-start -->
+
+## Edict Workflow
 
 Tools teach their own commands: bones `bn tldr` · maw `maw tldr` (`maw --help`) · seal `seal --help` · rite `rite tldr` · edict `edict protocol --help`. Some tool docs are out of date: where a tool's quick start differs from the Rules below, the Rules win. Identity: `$AGENT`, set by the launcher; manual sessions use `<project>-dev`.
 
@@ -64,4 +71,5 @@ Install locally after releasing: `just install`
 - [mission.md](.agents/edict/mission.md): Missions: split a parent bone across parallel workers
 - [coordination.md](.agents/edict/coordination.md): Coordinate with sibling workers inside a mission
 - [preflight.md](.agents/edict/preflight.md): Validate toolchain health before multi-agent work
+
 <!-- edict:managed-end -->
