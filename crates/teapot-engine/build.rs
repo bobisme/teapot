@@ -4,7 +4,7 @@
 //! nextest archive on runners with no cargo and no registry).
 //!
 //! The value is read from `.cargo_vcs_info.json` beside the resolved crate's
-//! manifest, found with `cargo metadata`. It reaches the crate as the env var
+//! manifest, found with `cargo metadata` filtered to the build's target. It reaches the crate as the env var
 //! `TEAPOT_BUILT_HALLPASS_REVISION`; when it cannot be read the var holds an
 //! empty string and the test fails, so the check is never skipped quietly.
 
@@ -15,8 +15,13 @@ fn built_revision() -> Result<String, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let manifest_dir =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").ok_or("no manifest dir")?);
+    // Only the target's packages: a build downloads no other platform's
+    // crates, and without the filter an offline `cargo metadata` fails on a
+    // registry that holds only these (bn-3abn: a fresh CI cache).
+    let target = std::env::var("TARGET").map_err(|error| format!("TARGET: {error}"))?;
     let out = Command::new(cargo)
         .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+        .args(["--filter-platform", &target])
         .current_dir(&manifest_dir)
         .output()
         .map_err(|error| format!("cargo metadata: {error}"))?;
