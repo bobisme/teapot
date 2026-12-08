@@ -8,9 +8,9 @@ reason      -
 stage       done
 complete    true
 incomplete  -
-progress    check_errors=0, endpoints_blocked=0, endpoints_done=2, work_ran=88, work_skipped=-
-sent        485
-units       485
+progress    check_errors=0, endpoints_blocked=0, endpoints_done=2, work_ran=98, work_skipped=-
+sent        515
+units       515
 findings    by_severity=(critical=0, high=1, info=0, low=0, medium=1), ids=(<traversal.file>; <xss.reflected>), new=2, reported=2
 ended       <time>
 Note: scan <job-1> already ended: completed; nothing to stop

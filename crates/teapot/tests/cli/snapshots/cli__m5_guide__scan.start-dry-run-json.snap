@@ -11,17 +11,17 @@ expression: body
     },
     {
       "level": "info",
-      "message": "nothing was sent; the scan sends at most 3794 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 400 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
+      "message": "nothing was sent; the scan sends at most 4154 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 420 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
       "type": "dry-run"
     },
     {
       "level": "info",
-      "message": "at 1000 request(s) a second per host the plan takes about 9 s if nothing reacts and at most 12 s (the busiest host's requests divided by the rate, and one round trip for each timing screen of the host, which run one at a time, counted as one for each payload of a timing check; timing delays and slow answers add to it)",
+      "message": "at 1000 request(s) a second per host the plan takes about 9 s if nothing reacts and at most 13 s (the busiest host's requests divided by the rate, and one round trip for each timing screen of the host, which run one at a time, counted as one for each payload of a timing check; timing delays and slow answers add to it)",
       "type": "wall-time"
     },
     {
       "level": "info",
-      "message": "26 work item(s) wait for a reaction: their payloads go only to points where the probe stage sees the point reflect, error or change the answer, so they count in the upper bound only; `teapot scan start http://TESTBED/ --profile thorough --yes --project <root>/p` sends them to every point",
+      "message": "31 work item(s) wait for a reaction: their payloads go only to points where the probe stage sees the point reflect, error or change the answer, so they count in the upper bound only; `teapot scan start http://TESTBED/ --profile thorough --yes --project <root>/p` sends them to every point",
       "type": "reaction-gated"
     }
   ],
@@ -39,7 +39,7 @@ expression: body
         "ran": 0,
         "state": "planned",
         "template": "/app/vuln/files/read",
-        "work": 44
+        "work": 49
       },
       {
         "flow": "<flow-2>",
@@ -49,7 +49,7 @@ expression: body
         "ran": 0,
         "state": "planned",
         "template": "/app/vuln/xss/html",
-        "work": 44
+        "work": 49
       }
     ],
     "errors": 0,
@@ -83,8 +83,8 @@ expression: body
       "notes": [],
       "points": 16,
       "requests": {
-        "at_most": 3794,
-        "exact_if_silent": 400
+        "at_most": 4154,
+        "exact_if_silent": 420
       },
       "skipped": [
         {
@@ -102,15 +102,15 @@ expression: body
           "exact_if_silent": 6
         },
         "payloads": {
-          "at_most": 532,
-          "exact_if_silent": 346
+          "at_most": 572,
+          "exact_if_silent": 366
         },
         "probes": {
           "at_most": 48,
           "exact_if_silent": 48
         },
         "reproductions": {
-          "at_most": 2816,
+          "at_most": 3136,
           "exact_if_silent": 0
         },
         "timing": {
@@ -122,14 +122,14 @@ expression: body
         "at_most": 0,
         "exact_if_silent": 0
       },
-      "units": 3794,
+      "units": 4154,
       "units_left": null,
       "wall": {
         "rate": 1000,
-        "secs_at_most": 12,
+        "secs_at_most": 13,
         "secs_if_silent": 9
       },
-      "work": 88
+      "work": 98
     },
     "probe": {
       "blocked": 0,
@@ -184,6 +184,7 @@ expression: body
         "host.header",
         "redirect.open",
         "sqli.boolean",
+        "sqli.driver-error",
         "sqli.error",
         "sqli.time",
         "ssti.arith",

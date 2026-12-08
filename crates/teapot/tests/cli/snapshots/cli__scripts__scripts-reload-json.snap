@@ -698,21 +698,28 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "sqli.error",
             "kind": "active",
-            "line": 132,
+            "line": 145,
             "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "sqli.driver-error",
+            "kind": "active",
+            "line": 213,
+            "severity": "medium",
             "state": "enabled"
           },
           {
             "id": "sqli.boolean",
             "kind": "active",
-            "line": 197,
+            "line": 269,
             "severity": "high",
             "state": "enabled"
           },
           {
             "id": "sqli.time",
             "kind": "active",
-            "line": 294,
+            "line": 366,
             "severity": "high",
             "state": "enabled"
           }

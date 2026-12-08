@@ -123,6 +123,19 @@ end
 -- tolerance is inconclusive), so a point it could confirm is never
 -- screened out.
 
+-- bn-20f3: a production error page can drop the message and keep only the
+-- stack (Juice Shop answers 500 with Sequelize SQLite frames and no
+-- `SQLITE_ERROR` text). The frame names the driver, not a syntax error: a
+-- bound write that a constraint rejects, SQLITE_BUSY or an I/O error shows
+-- it too. So it is never a SQL signature. It only backs a separate,
+-- tentative report when the odd-quote values show it and the balanced one
+-- does not (driver_error below).
+local DRIVER_FRAME = "sequelize/lib/dialects/sqlite/"
+
+local function driver_error(r)
+  return usable(r) and r.body:sub(1, SEARCH_MAX):lower():find(DRIVER_FRAME, 1, true) ~= nil
+end
+
 local function captured_signature(ctx)
   local response = ctx.flow and ctx.flow.response
   if response == nil then return nil end
@@ -189,6 +202,65 @@ t.check.active{
         signature = kind.kind,
         confirmed = true,
         verify = kind.verify,
+      },
+    }
+  end,
+}
+
+-- bn-20f3: the weaker lead for a page that shows only the driver. It has
+-- its own registration so the stored finding carries its own description
+-- and remediation, not sqli.error's claim of a syntax-error signature.
+t.check.active{
+  id = "sqli.driver-error",
+  title = "Possible SQL injection (SQLite driver error, class unknown)",
+  severity = "medium",
+  confidence = "tentative",
+  description = "Two values with an odd number of quotes made the Sequelize SQLite driver fail, while a balanced pair did not. The response shows only the driver's stack frames and no SQL error message, so the failure may be a SQL syntax error, but it may also be a constraint, busy or I/O error and may not be SQL injection.",
+  remediation = "Review the error by hand: read the server log for the failing statement and check that every request value is bound as a parameter and never concatenated into SQL. Return generic errors to clients.",
+  profile = "standard",
+  points = { "query", "body", "path", "cookie" },
+  payloads = { quick = 4, standard = 4, thorough = 4 },
+  needs_reaction = true,
+
+  run = function(ctx)
+    local base_value = safe_base(ctx.point.value)
+    if base_value == nil then return end
+    if captured_signature(ctx) ~= nil then return end
+    local capture = ctx.flow and ctx.flow.response
+    if capture ~= nil and type(capture.body) == "string"
+      and capture.body:sub(1, SEARCH_MAX):lower():find(DRIVER_FRAME, 1, true) then return end
+
+    local original = ctx:send(ctx.point:with(base_value))
+    if original.refused or original.blocked then return end
+    if not usable(original) or signature(original) ~= nil or driver_error(original) then return end
+
+    local control = ctx:send(ctx.point:with(base_value .. "''"))
+    if control.refused or control.blocked then return end
+    if not usable(control) or signature(control) ~= nil or driver_error(control) then return end
+
+    local first = ctx:send(ctx.point:with(base_value .. "'"))
+    if first.refused or first.blocked then return end
+    -- A message the sqli.error signatures know is that check's finding.
+    if signature(first) ~= nil or not driver_error(first) then return end
+
+    local second = ctx:send(ctx.point:with(base_value .. "')"))
+    if second.refused or second.blocked then return end
+    if signature(second) ~= nil or not driver_error(second) then return end
+
+    ctx:report{
+      confidence = "tentative",
+      evidence = {
+        { original, role = "control" },
+        { control, role = "control" },
+        first,
+        second,
+      },
+      detail = {
+        point = ctx.point.id,
+        technique = "error",
+        signature = "sqlite-driver-error",
+        confirmed = false,
+        note = "The page shows only the Sequelize SQLite driver's frames: the error class is unknown and may be any driver failure. Review by hand.",
       },
     }
   end,

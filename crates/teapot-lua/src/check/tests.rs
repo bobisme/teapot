@@ -681,6 +681,7 @@ fn the_bundled_active_checks_declare_their_probe_gating() {
         ("host.header", false, false, false, 2),
         ("redirect.open", false, false, false, 8),
         ("sqli.boolean", true, false, false, 8),
+        ("sqli.driver-error", true, false, false, 4),
         ("sqli.error", true, false, false, 4),
         ("sqli.time", false, true, false, 3),
         ("ssti.arith", true, false, false, 8),

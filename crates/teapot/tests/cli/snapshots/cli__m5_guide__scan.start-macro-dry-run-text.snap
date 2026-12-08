@@ -5,8 +5,8 @@ expression: body
 errors                   0
 findings.reported        0
 plan.endpoints           1
-plan.requests.at_most    9912
-plan.units               9912
+plan.requests.at_most    10776
+plan.units               10000
 probe.requests           0
 progress.endpoints_done  0
 progress.work_ran        0
@@ -15,8 +15,8 @@ sent                     0
 stage                    planned
 state                    planned
 Warn: authz.idor did not run: it compares the answers of two stored sessions and --sessions named none; give --sessions with two or more sessions to run it; nothing was sent for it
-Note: nothing was sent; the scan sends at most 9912 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 568 if no probe reacts and nothing is found); unmetered (no pass ceiling)
-Warn: with --methods all, 142 request(s) go to endpoints that are not GET or HEAD if nothing reacts, at most 2478: each repeats a state-changing request
+Note: nothing was sent; the scan sends at most 10776 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 568 if no probe reacts and nothing is found); unmetered (no pass ceiling)
+Warn: with --methods all, 142 request(s) go to endpoints that are not GET or HEAD if nothing reacts, at most 2694: each repeats a state-changing request
 Note: at 1000 request(s) a second per host the plan takes about 6 s if nothing reacts and at most 15 s (the busiest host's requests divided by the rate, and one round trip for each timing screen of the host, which run one at a time, counted as one for each payload of a timing check; timing delays and slow answers add to it)
-Note: 33 work item(s) wait for a reaction: their payloads go only to points where the probe stage sees the point reflect, error or change the answer, so they count in the upper bound only; `teapot scan start --macro checkout --macro-each request --methods all --profile thorough --session alice --step 4 --yes --project <root>/p` sends them to every point
-Note: macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 426 request(s) of them if nothing reacts, at most 7434
+Note: 39 work item(s) wait for a reaction: their payloads go only to points where the probe stage sees the point reflect, error or change the answer, so they count in the upper bound only; `teapot scan start --macro checkout --macro-each request --methods all --profile thorough --session alice --step 4 --yes --project <root>/p` sends them to every point
+Note: macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 426 request(s) of them if nothing reacts, at most 8082

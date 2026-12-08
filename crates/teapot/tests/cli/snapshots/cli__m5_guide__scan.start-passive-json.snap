@@ -177,6 +177,7 @@ expression: body
         "host.header",
         "redirect.open",
         "sqli.boolean",
+        "sqli.driver-error",
         "sqli.error",
         "sqli.time",
         "ssti.arith",

@@ -746,6 +746,90 @@ fn node_and_python_sqlite_error_spellings_are_recognised() {
     }
 }
 
+const DRIVER_PAGE: &str = "<h2><em>500</em> Error</h2><ul id=\"stacktrace\"><li>at Database.&lt;anonymous&gt; \
+    (/juice-shop/node_modules/sequelize/lib/dialects/sqlite/query.js:185:27)</li></ul>";
+
+/// bn-20f3 (Juice Shop POST /rest/user/login, JSON `email`): the 500 page of
+/// a production build keeps the Sequelize SQLite stack frames and drops the
+/// message. The frame names the driver, not a syntax error: `sqli.error`
+/// stays silent, and the separate `sqli.driver-error` reports one tentative
+/// lead with no single-response verify rule.
+#[test]
+fn a_driver_frame_only_page_is_a_tentative_unknown_class_lead() {
+    let site = || -> Site {
+        Box::new(|payload| {
+            if matches!(payload, "1'" | "1')") {
+                answer(500, DRIVER_PAGE, 1)
+            } else {
+                answer(401, "Invalid email or password.", 1)
+            }
+        })
+    };
+    assert!(
+        run("sqli.error", "1", site(), vec![]).reports.is_empty(),
+        "a driver frame is no firm SQL signature"
+    );
+    let outcome = run("sqli.driver-error", "1", site(), vec![]);
+    assert_eq!(outcome.reports.len(), 1);
+    let report = &outcome.reports[0];
+    assert_eq!(report.confidence, Confidence::Tentative);
+    assert_eq!(report.detail["signature"], "sqlite-driver-error");
+    assert_eq!(report.detail["confirmed"], false);
+    assert!(report.detail.get("verify").is_none(), "no honest rule");
+    assert!(
+        report.detail["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("any driver failure"))
+    );
+}
+
+/// The reviewer's case (cr-2f9jas): a bound write whose constraint rejects
+/// odd quote counts, with only the driver path on the page. It never makes a
+/// firm finding or a `sqlite-syntax` one: `sqli.error` is silent.
+#[test]
+fn a_driver_failure_is_never_a_firm_sql_signature() {
+    let site: Site = Box::new(|payload| {
+        if payload.matches('\'').count() % 2 == 1 {
+            answer(500, DRIVER_PAGE, 1)
+        } else {
+            answer(200, "saved", 1)
+        }
+    });
+    let outcome = run("sqli.error", "1", site, vec![]);
+    assert!(outcome.reports.is_empty(), "{:?}", outcome.reports);
+}
+
+/// The same page for the balanced pair too is not evidence for either check.
+#[test]
+fn a_stack_page_that_the_control_also_shows_is_silent() {
+    for check in ["sqli.error", "sqli.driver-error"] {
+        let site: Site = Box::new(move |_| answer(500, DRIVER_PAGE, 1));
+        let outcome = run(check, "1", site, vec![]);
+        assert!(
+            outcome.reports.is_empty(),
+            "{check}: a page the balanced control shows too is no evidence"
+        );
+    }
+}
+
+/// A real SQL message beside the frame is `sqli.error`'s firm finding, not
+/// the weaker lead's.
+#[test]
+fn a_page_with_a_sql_message_is_left_to_the_error_check() {
+    let site = || -> Site {
+        Box::new(|payload| {
+            if matches!(payload, "1'" | "1')") {
+                answer(500, format!("SQLITE_ERROR: near \"'\" {DRIVER_PAGE}"), 1)
+            } else {
+                json_count(1, None)
+            }
+        })
+    };
+    let weaker = run("sqli.driver-error", "1", site(), vec![]);
+    assert!(weaker.reports.is_empty(), "{:?}", weaker.reports);
+    assert_eq!(run("sqli.error", "1", site(), vec![]).reports.len(), 1);
+}
+
 /// bn-a86r (cr-yp1k2w): a generic `unrecognized token` from a non-SQL
 /// parser is not a SQLite signature on its own. The needle requires the
 /// `sqlite3.operationalerror` context, so an unrelated parser error stays

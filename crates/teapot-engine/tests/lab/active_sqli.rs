@@ -264,3 +264,129 @@ fn generic_parameterised_rotating_token_and_jitter_controls_are_silent() {
     assert_eq!(lab.query("SELECT count(*) FROM findings"), 0);
     lab.stop();
 }
+
+/// A tiny origin that answers like a production Sequelize SQLite app with
+/// the message hidden: an odd number of quotes in `q` answers 500 with only
+/// the driver's stack frame, anything else 200. Returns its `host:port`.
+fn driver_only_origin() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let target = head.split_whitespace().nth(1).unwrap_or("");
+            let q = target.split("q=").nth(1).unwrap_or("");
+            let odd = (q.matches("%27").count() + q.matches('\'').count()) % 2 == 1;
+            let (status, body) = if odd {
+                (
+                    "500 Internal Server Error",
+                    "<h2>500 Error</h2><ul><li>at Database.&lt;anonymous&gt; \
+                     (/app/node_modules/sequelize/lib/dialects/sqlite/query.js:185:27)</li></ul>",
+                )
+            } else {
+                ("200 OK", "<p>ok</p>")
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    addr
+}
+
+/// bn-20f3 (review cr-2f9jas): a scan of a page that shows only the driver's
+/// frame stores one tentative lead with its own title, description and
+/// remediation, and never `sqli.error`'s syntax-error claim.
+#[test]
+fn a_driver_only_error_page_is_stored_as_its_own_tentative_lead() {
+    let lab = Lab::start();
+    let origin = driver_only_origin();
+    // The capture the scan plans from: a proxied request to the origin.
+    let flow = {
+        let mut stream = TcpStream::connect(lab.started.listener).expect("connect");
+        stream.set_read_timeout(Some(GUARD)).expect("guard");
+        write!(
+            stream,
+            "GET http://{origin}/find?q=1 HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
+        )
+        .expect("write");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).expect("read");
+        assert!(reply.starts_with(b"HTTP/1.1 200"));
+        let deadline = Instant::now() + GUARD;
+        loop {
+            let id = lab.query("SELECT coalesce(max(flow_id), 0) FROM messages");
+            let flow = FlowId(u64::try_from(id).expect("flow id"));
+            if id > 0
+                && matches!(
+                    flows::get(&*lab.started.engine, flow),
+                    Ok(OpValue::Flow(snapshot)) if snapshot.flow.response.is_some()
+                )
+            {
+                break flow;
+            }
+            assert!(Instant::now() < deadline, "flow was never stored");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let report = lab
+        .call(
+            "scan.start",
+            &json!({"target": flow.0.to_string(),
+                    "checks": "sqli.error,sqli.driver-error",
+                    "profile": "thorough", "points": "query", "wait": true}),
+        )
+        .expect("scan")
+        .value;
+    assert_eq!(report["state"], "completed", "{report}");
+    assert_eq!(report["findings"]["reported"], 1, "{report}");
+    // Passive checks may add findings about the capture; only the scan's own count.
+    let active = "FROM findings WHERE source = 'active'";
+    assert_eq!(lab.query(&format!("SELECT count(*) {active}")), 1);
+    let row = |column: &str| lab.text(&format!("SELECT {column} {active}"));
+    assert_eq!(row("check_id"), "sqli.driver-error");
+    assert_eq!(row("confidence"), "tentative");
+    assert_eq!(row("severity"), "medium");
+    assert_eq!(
+        row("title"),
+        "Possible SQL injection (SQLite driver error, class unknown)"
+    );
+    let description = row("description");
+    assert!(
+        description.contains("may not be SQL injection")
+            && !description.contains("syntax-error signature"),
+        "{description}"
+    );
+    let remediation = row("remediation");
+    assert!(
+        remediation.contains("Review the error by hand"),
+        "{remediation}"
+    );
+    assert_eq!(row("coalesce(point_id, '')"), "p1:query:q");
+    assert_eq!(
+        lab.query(&format!(
+            "SELECT json_extract(detail, '$.confirmed') {active}"
+        )),
+        0
+    );
+    assert_eq!(
+        lab.query(
+            "SELECT json_extract(detail, '$.verify') IS NULL FROM findings WHERE source = 'active'"
+        ),
+        1,
+        "no response rule can say `reproduces` for an unrelated failure"
+    );
+    lab.stop();
+}

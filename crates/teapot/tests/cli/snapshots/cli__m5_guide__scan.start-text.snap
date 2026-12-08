@@ -6,13 +6,13 @@ errors                   0
 findings.reported        2
 job                      <job-1>
 plan.endpoints           2
-plan.requests.at_most    3794
+plan.requests.at_most    4154
 plan.units               1500
 probe.requests           54
 progress.endpoints_done  2
-progress.work_ran        88
+progress.work_ran        98
 refused_total            0
-sent                     485
+sent                     515
 stage                    done
 state                    completed
 Warn: authz.idor did not run: it compares the answers of two stored sessions and --sessions named none; give --sessions with two or more sessions to run it; nothing was sent for it

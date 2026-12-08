@@ -62,9 +62,21 @@ traces only; [docs/limits.md](../docs/limits.md) says so.
 - **Juice Shop**: `sqli.error` now finds the product search
   (`GET /rest/products/search`, `q`) from the SQLite error (G1). Before
   bn-a86r it found no SQL injection. Requests: 6,401 and 7,237.
-- **Juice Shop login is still missed.** `POST /rest/user/login` is not in
-  the scan plan any more, so the email payloads (G4) never reach it. The
-  2026-12-02 run did scan it. This is tracked in bn-20f3.
+- **Juice Shop login: planned, but the SQL error had no signature.**
+  `POST /rest/user/login` was in the plan: the plan holds 61 endpoints and
+  `scan.endpoints` lists the first 50, which hid it. The scan sent the
+  email payloads (G4); the `'` value answered 500 and the balanced `''`
+  answered 401, but the 500 page of this Juice Shop build carries only
+  Sequelize SQLite stack frames, not an `SQLITE_ERROR` text, so no
+  signature matched. A frame names the driver, not a syntax error (a
+  rejected bound write or SQLITE_BUSY shows it too), so it is not a firm
+  signature (review cr-2f9jas). The separate check `sqli.driver-error` reports it as a tentative
+  lead, "Possible SQL injection (SQLite driver error, class unknown)",
+  with no verify rule: a tester confirms it by hand. A re-run that found
+  the login as a firm finding used the frame as a signature and no longer
+  applies; the tentative lead has not been re-run.
+  The same run reported 2,319 `disclosure.stack-trace` findings, one per
+  payload-mangled path: bn-35as.
 
 The output of the re-run is in `target/tpv-8457b` of the workspace that ran
 it; it is not committed.

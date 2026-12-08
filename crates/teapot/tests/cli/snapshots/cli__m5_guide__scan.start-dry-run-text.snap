@@ -5,8 +5,8 @@ expression: body
 errors                   0
 findings.reported        0
 plan.endpoints           2
-plan.requests.at_most    3794
-plan.units               3794
+plan.requests.at_most    4154
+plan.units               4154
 probe.requests           0
 progress.endpoints_done  0
 progress.work_ran        0
@@ -15,6 +15,6 @@ sent                     0
 stage                    planned
 state                    planned
 Warn: authz.idor did not run: it compares the answers of two stored sessions and --sessions named none; give --sessions with two or more sessions to run it; nothing was sent for it
-Note: nothing was sent; the scan sends at most 3794 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 400 if no probe reacts and nothing is found); unmetered (no pass ceiling)
-Note: at 1000 request(s) a second per host the plan takes about 9 s if nothing reacts and at most 12 s (the busiest host's requests divided by the rate, and one round trip for each timing screen of the host, which run one at a time, counted as one for each payload of a timing check; timing delays and slow answers add to it)
-Note: 26 work item(s) wait for a reaction: their payloads go only to points where the probe stage sees the point reflect, error or change the answer, so they count in the upper bound only; `teapot scan start http://TESTBED/ --profile thorough --yes --project <root>/p` sends them to every point
+Note: nothing was sent; the scan sends at most 4154 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 420 if no probe reacts and nothing is found); unmetered (no pass ceiling)
+Note: at 1000 request(s) a second per host the plan takes about 9 s if nothing reacts and at most 13 s (the busiest host's requests divided by the rate, and one round trip for each timing screen of the host, which run one at a time, counted as one for each payload of a timing check; timing delays and slow answers add to it)
+Note: 31 work item(s) wait for a reaction: their payloads go only to points where the probe stage sees the point reflect, error or change the answer, so they count in the upper bound only; `teapot scan start http://TESTBED/ --profile thorough --yes --project <root>/p` sends them to every point

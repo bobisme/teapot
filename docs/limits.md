@@ -438,8 +438,9 @@ first challenge prints the command that does. See
   [notes/third-party-validation.md](../notes/third-party-validation.md)
   says which were fixed. Still missed: second-order answers (a payload
   whose reflection shows on another page), SQL injection in a URL or path
-  value, Juice Shop's login SQL injection (its endpoint is not scanned),
-  and disclosure checks other than stack traces on scan answers.
+  value, a SQL error whose page shows only a driver stack frame and no message
+  (`sqli.driver-error` reports a tentative lead of unknown class, not a firm finding), and
+  disclosure checks other than stack traces on scan answers.
   A lead is a review candidate. The cross-session lead table holds 2,000
   endpoints. Once every slot has at least two sessions, it drops subsequent
   new endpoints and counts them in `teapot leads status`. See `bn-ya5k`
