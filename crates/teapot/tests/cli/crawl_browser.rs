@@ -1465,11 +1465,21 @@ fn real_chromium_teapot_stop_during_clearance_solve_reaps_browser_and_closes_pri
             w.engine_logs()
         )
     });
-    TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_secs(1),
-    )
-    .expect("private solve listener is live before stop");
+    // bn-uto7: the browser's argv names the port as soon as it starts, but
+    // the listener listens only once the browser passed its sandbox gate
+    // (bn-3a3c: bound, not listening, before that), so wait for it.
+    let mut live = Err(std::io::Error::other("not tried"));
+    for _ in 0..100 {
+        live = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_secs(1),
+        );
+        if live.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    live.expect("private solve listener is live before stop");
 
     let (exit, stopped) = w.json(&["stop"]);
     assert_eq!(exit, 0, "{stopped:#}");

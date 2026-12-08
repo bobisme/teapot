@@ -88,7 +88,8 @@ pub const WATCH_POLL: Duration = Duration::from_millis(25);
 /// of CPU for longer closes the gate at the next byte.
 pub const HEARTBEAT_STALE: Duration = Duration::from_millis(100);
 
-/// How long [`Sentinel::start`] waits for the watcher's first reading.
+/// How long [`Sentinel::start`] waits for the watcher's first reading,
+/// beyond the settling that reading may take.
 pub const FIRST_READING_WAIT: Duration = Duration::from_secs(2);
 
 /// What one process under the browser is.
@@ -398,8 +399,16 @@ impl Shared {
 
     /// Reads the renderers; one that is not verified (or, with `need_one`,
     /// none at all, or a census that tripped) closes the gate first, then
-    /// settles with it closed (module docs).
+    /// settles with it closed (module docs), and opens it again in a new
+    /// generation when every renderer is verified.
     fn recheck(&self, need_one: bool) -> Result<SandboxReport, Failed> {
+        self.settle_closed(need_one, true)
+    }
+
+    /// [`Self::recheck`]; with `reopen` false a settling that verifies
+    /// every renderer leaves the gate closed (the watcher's first reading:
+    /// the gate has not opened yet, and only the launch opens it).
+    fn settle_closed(&self, need_one: bool, reopen: bool) -> Result<SandboxReport, Failed> {
         let _one = self
             .recovering
             .lock()
@@ -451,8 +460,10 @@ impl Shared {
             // The census reads everything once more before the gate opens.
             if self.census.holds(true) {
                 self.census.tripped.store(false, Ordering::SeqCst);
-                self.gate.open();
-                tracing::info!(pid = root, renderers = ?self.census.verified(), "browser sandbox verified again; the gate opens in a new generation");
+                if reopen {
+                    self.gate.open();
+                    tracing::info!(pid = root, renderers = ?self.census.verified(), "browser sandbox verified again; the gate opens in a new generation");
+                }
                 return Ok(settled.report);
             }
             if waited >= self.settle {
@@ -467,11 +478,19 @@ impl Shared {
         }
     }
 
-    /// The watcher's loop (module docs): its first full reading goes to
-    /// `first`; it ends only when stopped.
+    /// The watcher's loop (module docs): whether its first full reading
+    /// held goes to `first`; it ends only when stopped.
+    ///
+    /// bn-uto7: a first reading that does not hold settles with the gate
+    /// closed, as every later one does, and the gate stays closed: a
+    /// renderer Chromium forks between the launch's census and this
+    /// reading may not have installed its filter yet, and refusing it at
+    /// once failed browser launches on the nightly runner
+    /// (`browser-watcher-failed`).
     fn watch(&self, poll: Duration, first: &mpsc::Sender<bool>) {
         let _alive = WatcherAlive(self);
-        let _ = first.send(self.census.holds(true));
+        let held = self.census.holds(true) || self.settle_closed(true, false).is_ok();
+        let _ = first.send(held);
         while !self.stop.load(Ordering::SeqCst) {
             #[cfg(test)]
             tests::watcher_seam(self.census.root);
@@ -533,7 +552,8 @@ pub struct Sentinel {
 impl Sentinel {
     /// Sets `census` on `gate`, starts the watcher reading every `poll`,
     /// and returns once its first full reading held. A reading that does
-    /// not hold closes the gate, then settles for up to `settle`. From now
+    /// not hold closes the gate, then settles for up to `settle` (the first
+    /// one too, with the gate left closed: only the caller opens it). From now
     /// on a gated byte is refused when the watcher's last full reading is
     /// older than four `poll`s ([`HEARTBEAT_STALE`] in the product). The
     /// caller opens the gate only on `Ok`. `fail_spawn` makes the thread
@@ -542,8 +562,9 @@ impl Sentinel {
     /// # Errors
     ///
     /// Why the watcher is not running: its thread could not start, or its
-    /// first reading did not hold or did not come within
-    /// [`FIRST_READING_WAIT`]. The gate is closed and carries no census.
+    /// first reading did not hold, even after settling, or did not come
+    /// within `settle` plus [`FIRST_READING_WAIT`]. The gate is closed and
+    /// carries no census.
     pub fn start(
         census: Arc<RendererCensus>,
         gate: SandboxGate,
@@ -586,19 +607,19 @@ impl Sentinel {
             Ok(thread) => thread,
             Err(e) => return refuse(format!("its thread could not start: {e}")),
         };
-        match first_rx.recv_timeout(FIRST_READING_WAIT) {
+        match first_rx.recv_timeout(settle.saturating_add(FIRST_READING_WAIT)) {
             Ok(true) => Ok(Self {
                 shared,
                 thread: Some(thread),
             }),
             // The thread is not waited for: it may hang. Stopped, it ends
             // at its next turn; the gate is closed either way.
-            Ok(false) => {
-                refuse("its first reading showed a renderer without its filter".to_owned())
-            }
+            Ok(false) => refuse(
+                "its first reading showed a renderer that stayed without its filter".to_owned(),
+            ),
             Err(_) => refuse(format!(
-                "its first reading did not come within {} s",
-                FIRST_READING_WAIT.as_secs()
+                "its first reading did not come within {} ms",
+                settle.saturating_add(FIRST_READING_WAIT).as_millis()
             )),
         }
     }
@@ -799,6 +820,67 @@ mod tests {
         );
         let why = started.expect_err("no thread, no watcher");
         assert!(why.contains("could not start"), "{why}");
+        assert!(!gate.is_open());
+    }
+
+    /// bn-uto7: a renderer forked between the launch's census and the
+    /// watcher's first reading has not installed its filter yet. The first
+    /// reading settles with the gate closed, as every later one does: the
+    /// watcher starts once the renderer has its filter, and the gate is
+    /// still closed (only the launch opens it).
+    #[test]
+    fn a_first_reading_settles_a_renderer_that_installs_its_filter_late() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let census = Arc::new(RendererCensus::new(
+            RendererReader::new(move |_| {
+                // Two readings without the filter, then with it.
+                let seccomp = if counted.fetch_add(1, Ordering::SeqCst) < 2 {
+                    0
+                } else {
+                    2
+                };
+                vec![Renderer { pid: 9, seccomp }]
+            }),
+            1,
+        ));
+        let gate = SandboxGate::new();
+        let mut sentinel = Sentinel::start(
+            Arc::clone(&census),
+            gate.clone(),
+            Duration::from_secs(2),
+            SystemClock::shared(),
+            WATCH_POLL,
+            false,
+        )
+        .expect("the renderer installed its filter within the settling");
+        assert!(reads.load(Ordering::SeqCst) > 2, "it settled");
+        assert!(!gate.is_open(), "the watcher's start opened the gate");
+        assert!(!census.tripped());
+        assert!(sentinel.failed().is_none());
+        sentinel.stop();
+    }
+
+    /// bn-uto7: not vacuous: a renderer that stays without its filter
+    /// through the settling still refuses the watcher, and the gate stays
+    /// closed.
+    #[test]
+    fn a_first_reading_refuses_a_renderer_that_stays_without_its_filter() {
+        let census = Arc::new(RendererCensus::new(
+            RendererReader::new(|_| vec![Renderer { pid: 9, seccomp: 0 }]),
+            1,
+        ));
+        let gate = SandboxGate::new();
+        let started = Sentinel::start(
+            census,
+            gate.clone(),
+            Duration::from_millis(200),
+            SystemClock::shared(),
+            WATCH_POLL,
+            false,
+        );
+        let why = started.expect_err("a renderer without its filter");
+        assert!(why.contains("stayed without its filter"), "{why}");
         assert!(!gate.is_open());
     }
 
