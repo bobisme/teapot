@@ -432,11 +432,14 @@ first challenge prints the command that does. See
 - Automated checks cover a bounded set of captured or explicitly selected
   inputs. Light and standard scan profiles can skip silent insertion points.
   Read the reported skips and treat missing findings as limited evidence.
-  A run against Juice Shop, DVWA and VAmPI found 14 of 23 issues in the
-  claimed classes; the misses (SQLite error text, LIKE and parenthesised
-  SQL contexts, values with `@`, allowlisted redirects, second-order
-  answers, Express stack traces) are listed in
-  [third-party validation](validation/third-party-2026-12.md).
+  A first run against Juice Shop, DVWA and VAmPI found 14 of 23 issues in
+  the claimed classes; the misses are listed in
+  [third-party validation](validation/third-party-2026-12.md), and
+  [notes/third-party-validation.md](../notes/third-party-validation.md)
+  says which were fixed. Still missed: second-order answers (a payload
+  whose reflection shows on another page), SQL injection in a URL or path
+  value, Juice Shop's login SQL injection (its endpoint is not scanned),
+  and disclosure checks other than stack traces on scan answers.
   A lead is a review candidate. The cross-session lead table holds 2,000
   endpoints. Once every slot has at least two sessions, it drops subsequent
   new endpoints and counts them in `teapot leads status`. See `bn-ya5k`
