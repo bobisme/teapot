@@ -1092,3 +1092,13 @@
 1796786477330382	teapot-dev	itc:AQ		item.comment	bn-9zj7	{"body":"Review requested: cr-6fnnhd, workspace: bn-9zj7. Rite anchor 01M9CD3P1DQ951W1CR20HDW6VE."}	blake3:xQJJTUWPXSWZ_axC1XRBuCwYcdsFpdRKsBYzCw2_iTw
 1796786670219358	teapot-dev	itc:AQ		item.comment	bn-9zj7	{"body":"Completed by dispatched worker; reviewed by teapot-lead; security LGTM cr-6fnnhd."}	blake3:mne_VCB7Z59jEm8B26a4bY5MZqRvJzwvZ-Pw5oZLIzQ
 1796786670271331	teapot-dev	itc:AQ		item.move	bn-9zj7	{"reason":"test: the interop private-network check lets a flow that wrote no request byte not arrive, and still fails on any unrecorded arrival (bn-9zj7)","state":"done"}	blake3:sV5vLttGJWz8eINlLVB32XHqhTK4DLtuu0bJd83JZJg
+1796789271106481	teapot-lead	itc:AQ		item.move	bn-35as	{"state":"doing"}	blake3:bpjf1mMldfoXK1JbceIbjAEe4Rxv7xQdeAusSnwC1F4
+1796789271130623	teapot-lead	itc:AQ		item.assign	bn-35as	{"action":"assign","agent":"teapot-lead"}	blake3:rr38_R78cEapZD_AC5BkwAPDlfZZ3Qyomk3jt6t5PAE
+1796789271255669	teapot-lead	itc:AQ		item.move	bn-2thy	{"state":"doing"}	blake3:wazMMAC7RrO7wnHVSPkpkvbXCHD61bwfyQQvu6ZH1I0
+1796789271268940	teapot-lead	itc:AQ		item.assign	bn-2thy	{"action":"assign","agent":"teapot-lead"}	blake3:0DyJfKL_4Mf-U3igpXQKHxgorS4ApckA7pSr-PBkGQY
+1796789271503246	teapot-lead	itc:AQ		item.move	bn-gwd3	{"state":"doing"}	blake3:gYbIL4ZYO2hFO756f7Twh6fVNYZmjE8C0ZNVReMB7s8
+1796789271525026	teapot-lead	itc:AQ		item.assign	bn-gwd3	{"action":"assign","agent":"teapot-lead"}	blake3:t4UCkl5fnUCfKYihrFWbnZwdnHLlssUDh-lyvOxj5NU
+1796789271724640	teapot-lead	itc:AQ		item.move	bn-23vf	{"state":"doing"}	blake3:tO8diSXtVONAwGAXadmyA2rOZn2jnI4k8SeOz3adX4Y
+1796789271743430	teapot-lead	itc:AQ		item.assign	bn-23vf	{"action":"assign","agent":"teapot-lead"}	blake3:AwTHbs3_X0buT4jheZksxXm8VNrixYLGZKfgAO5nMZY
+1796789271905181	teapot-lead	itc:AQ		item.move	bn-10kc	{"state":"doing"}	blake3:2bxr5WW1HR6A69q1K5Ot6pzl88QRwihtiLN-BlyliHw
+1796789271922240	teapot-lead	itc:AQ		item.assign	bn-10kc	{"action":"assign","agent":"teapot-lead"}	blake3:Uc1egyvfGqujFQqqb9suk0okjWuD1R5ETY621HtRmF4
