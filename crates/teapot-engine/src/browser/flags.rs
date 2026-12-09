@@ -33,7 +33,21 @@ use std::path::Path;
 
 use teapot_store::config::browser::{RESERVED, SANDBOX_OFF, switch_name};
 
-/// Background requests Chromium makes on its own, switched off.
+/// Background requests and processes Chromium starts on its own, switched
+/// off.
+///
+/// `--disable-component-extensions-with-background-pages` (bn-32r3): Chrome
+/// for Testing 159 (Playwright's Chromium 1255) loads two built-in
+/// extensions with a service worker (`admccjkmockfdflocgggjfgdacdodkdf`,
+/// `glbjnfimcajjenihimblfaponejbkoph`; 147 has neither) a few hundred
+/// milliseconds after launch. Each runs in a new renderer
+/// (`--extension-process`), and while it starts it has no seccomp filter
+/// yet, so the sandbox census (`super::census`) closed the gate during the
+/// crawl's first page: 12 real-Chromium crawl tests failed on the nightly
+/// runner, and on 4 CPUs here the census caught that renderer in 2 of 18
+/// crawls. The switch only stops Chromium's own extensions that have a
+/// background page or worker from loading; the sandbox, site isolation
+/// and the pages' renderers are unchanged, and teapot loads no extension.
 pub const BACKGROUND: &[&str] = &[
     "--disable-background-networking",
     "--disable-component-update",
@@ -44,6 +58,7 @@ pub const BACKGROUND: &[&str] = &[
     "--disable-domain-reliability",
     "--disable-client-side-phishing-detection",
     "--metrics-recording-only",
+    "--disable-component-extensions-with-background-pages",
 ];
 
 /// Features switched off.
@@ -230,6 +245,7 @@ mod tests {
                 "--disable-domain-reliability",
                 "--disable-client-side-phishing-detection",
                 "--metrics-recording-only",
+                "--disable-component-extensions-with-background-pages",
                 "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
                 "--disable-quic",
                 "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying,AutofillServerCommunication,SpareRendererForSitePerProcess",

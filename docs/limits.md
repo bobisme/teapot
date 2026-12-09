@@ -166,7 +166,10 @@ first challenge prints the command that does. See
   started after the last reading without crossing the proxy, within the
   25 ms watch interval. Chromium's spare renderer is switched off: its
   replacement started during most navigations and closed the listener while
-  the page loaded (`bn-3v94`). While the listener is closed, the browser's
+  the page loaded (`bn-3v94`). Chromium's built-in extensions with a
+  background worker are switched off too: from Chromium 159 two of them
+  start their own renderers just after launch, during the crawl's first
+  page (`bn-32r3`). While the listener is closed, the browser's
   requests are refused. A crawl page that ran while it closed (a new
   renderer not yet verified, or a watcher slowed by load) is not retried:
   its navigation's requests, a redirect's earlier hops included, may have

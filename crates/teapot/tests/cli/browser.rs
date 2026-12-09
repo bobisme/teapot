@@ -296,6 +296,7 @@ fn headless_browser_starts_an_engine_loads_through_it_and_leaves_nothing() {
         "--disable-domain-reliability".to_owned(),
         "--disable-client-side-phishing-detection".to_owned(),
         "--metrics-recording-only".to_owned(),
+        "--disable-component-extensions-with-background-pages".to_owned(),
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_owned(),
         "--disable-quic".to_owned(),
         "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying,AutofillServerCommunication,SpareRendererForSitePerProcess".to_owned(),
