@@ -72,6 +72,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use teapot_engine::browser::gate::SANDBOX_UNVERIFIED;
+
+/// The tag of a flow whose request as sent is a lower bound: more than the
+/// record may have crossed (`relay::http1::sent::LOWER_BOUND_TAG`).
+const SENT_LOWER_BOUND: &str = "request-sent-lower-bound";
 use teapot_testbed::server::{Options, Testbed};
 
 use crate::exit_codes::{code, stderr, stdout};
@@ -373,11 +377,18 @@ fn targets_by_port(testbed: &Testbed) -> Value {
 /// with duplicates), that what reached the testbed is what teapot recorded.
 /// `recorded` are the request lines of the flows that may have reached it;
 /// `cut` the lines of those among them the sandbox gate cut, whose bytes may
-/// or may not have arrived. For every line the testbed saw it between the
-/// recorded count less the cut count and the recorded count: a cut that did
-/// not arrive never hides an arrival teapot did not record, as it could if
-/// only the totals were compared.
-fn check_request_lines(seen: &[String], recorded: &[String], cut: &[String]) -> Result<(), String> {
+/// or may not have arrived; `unwritten` (bn-9zj7) the lines of those among
+/// them that record no request byte written, which need not have arrived.
+/// For every line the testbed saw it between the recorded count less the
+/// cut and unwritten counts and the recorded count: a request that did not
+/// arrive never hides an arrival teapot did not record, as it could if only
+/// the totals were compared.
+fn check_request_lines(
+    seen: &[String],
+    recorded: &[String],
+    cut: &[String],
+    unwritten: &[String],
+) -> Result<(), String> {
     use std::collections::BTreeMap;
     let count = |lines: &[String]| {
         let mut m: BTreeMap<String, u64> = BTreeMap::new();
@@ -386,7 +397,8 @@ fn check_request_lines(seen: &[String], recorded: &[String], cut: &[String]) -> 
         }
         m
     };
-    let (seen, recorded, cut) = (count(seen), count(recorded), count(cut));
+    let (seen, recorded, cut, unwritten) =
+        (count(seen), count(recorded), count(cut), count(unwritten));
     let mut wrong = Vec::new();
     let mut lines: std::collections::BTreeSet<&String> = seen.keys().collect();
     lines.extend(recorded.keys());
@@ -394,9 +406,11 @@ fn check_request_lines(seen: &[String], recorded: &[String], cut: &[String]) -> 
         let s = seen.get(line).copied().unwrap_or(0);
         let r = recorded.get(line).copied().unwrap_or(0);
         let c = cut.get(line).copied().unwrap_or(0).min(r);
-        if !(r - c..=r).contains(&s) {
+        let u = unwritten.get(line).copied().unwrap_or(0).min(r - c);
+        if !(r - c - u..=r).contains(&s) {
             wrong.push(format!(
-                "{line}: the testbed saw {s}, teapot recorded {r} ({c} of them cut by the sandbox gate)"
+                "{line}: the testbed saw {s}, teapot recorded {r} ({c} of them cut by the sandbox gate, \
+                 {u} with no request byte written)"
             ));
         }
     }
@@ -413,22 +427,85 @@ fn a_cut_that_did_not_arrive_never_hides_an_unrecorded_arrival() {
     let recorded = lines(&["GET /page", "GET /favicon.ico", "GET /page"]);
     let cut = lines(&["GET /favicon.ico"]);
     // Everything arrived, or all but the cut one: both hold.
-    check_request_lines(&recorded, &recorded, &cut).expect("all arrived");
-    check_request_lines(&lines(&["GET /page", "GET /page"]), &recorded, &cut)
+    check_request_lines(&recorded, &recorded, &cut, &[]).expect("all arrived");
+    check_request_lines(&lines(&["GET /page", "GET /page"]), &recorded, &cut, &[])
         .expect("the cut one did not arrive");
     // The cut request did not arrive, and a request teapot did not record
     // did: the totals agree (3 of 3), the lines do not.
     let seen = lines(&["GET /page", "GET /page", "GET /secret"]);
-    let err = check_request_lines(&seen, &recorded, &cut).expect_err("an unrecorded arrival");
+    let err = check_request_lines(&seen, &recorded, &cut, &[]).expect_err("an unrecorded arrival");
     assert!(
         err.contains("GET /secret: the testbed saw 1, teapot recorded 0"),
         "{err}"
     );
     // A duplicate the testbed saw once more than teapot recorded fails too.
     let seen = lines(&["GET /page", "GET /page", "GET /page"]);
-    assert!(check_request_lines(&seen, &recorded, &cut).is_err());
+    assert!(check_request_lines(&seen, &recorded, &cut, &[]).is_err());
     // An uncut flow whose request did not arrive fails.
-    assert!(check_request_lines(&lines(&["GET /favicon.ico"]), &recorded, &cut).is_err());
+    assert!(check_request_lines(&lines(&["GET /favicon.ico"]), &recorded, &cut, &[]).is_err());
+}
+
+#[test]
+fn a_flow_with_no_request_byte_written_need_not_arrive_and_hides_no_arrival() {
+    let lines = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    // bn-9zj7 (CI run 48204859170): five /favicon.ico flows, three cut by
+    // the sandbox gate, one that wrote no request byte (the browser ended
+    // while it waited for its upstream connection), and the testbed saw one.
+    let recorded = lines(&[
+        "GET /page",
+        "GET /favicon.ico",
+        "GET /favicon.ico",
+        "GET /favicon.ico",
+        "GET /favicon.ico",
+        "GET /favicon.ico",
+    ]);
+    let cut = lines(&["GET /favicon.ico", "GET /favicon.ico", "GET /favicon.ico"]);
+    let unwritten = lines(&["GET /favicon.ico"]);
+    let seen = lines(&["GET /page", "GET /favicon.ico"]);
+    // Without the unwritten flow the bound fails, as it did on CI.
+    let err = check_request_lines(&seen, &recorded, &cut, &[]).expect_err("one short");
+    assert!(
+        err.contains("GET /favicon.ico: the testbed saw 1, teapot recorded 5"),
+        "{err}"
+    );
+    check_request_lines(&seen, &recorded, &cut, &unwritten).expect("the unwritten one");
+    // It may still have arrived (its record held back at a cancel): all
+    // five arriving holds too.
+    let all = lines(&[
+        "GET /page",
+        "GET /favicon.ico",
+        "GET /favicon.ico",
+        "GET /favicon.ico",
+        "GET /favicon.ico",
+        "GET /favicon.ico",
+    ]);
+    check_request_lines(&all, &recorded, &cut, &unwritten).expect("all arrived");
+    // A written, uncut flow must still arrive: with none of the five seen,
+    // the one written and uncut favicon is missing.
+    let err = check_request_lines(&lines(&["GET /page"]), &recorded, &cut, &unwritten)
+        .expect_err("the written one is missing");
+    assert!(err.contains("GET /favicon.ico: the testbed saw 0"), "{err}");
+    // Never more than recorded: an unwritten flow hides no other arrival,
+    // and no sixth favicon.
+    let mut more = all.clone();
+    more.push("GET /secret".to_owned());
+    let err = check_request_lines(&more, &recorded, &cut, &unwritten).expect_err("unrecorded");
+    assert!(
+        err.contains("GET /secret: the testbed saw 1, teapot recorded 0"),
+        "{err}"
+    );
+    let mut sixth = all;
+    sixth.push("GET /favicon.ico".to_owned());
+    assert!(check_request_lines(&sixth, &recorded, &cut, &unwritten).is_err());
+    // An unwritten count larger than what is left after the cut never
+    // lowers the bound below zero or past another line.
+    check_request_lines(
+        &lines(&["GET /page"]),
+        &lines(&["GET /page"]),
+        &[],
+        &lines(&["GET /page", "GET /page"]),
+    )
+    .expect("clamped");
 }
 
 /// The request lines (`METHOD target`) the testbed parsed in `after` that it
@@ -652,6 +729,8 @@ fn lab_body(dir: &Path) -> Value {
     world.stop_engine();
 
     let project = world.dir();
+    // The last column (bn-9zj7) is the length of the request head as sent
+    // (`request_sent`): 0 when no request byte was recorded written.
     let flows = query_rows(
         &project,
         "SELECT json_array(f.id, f.state, coalesce(f.scheme,''), coalesce(f.host,''), coalesce(f.port,0), coalesce(f.path,''), coalesce(f.query,''), coalesce(f.status,0), \
@@ -660,7 +739,8 @@ fn lab_body(dir: &Path) -> Value {
          (SELECT count(*) FROM ws_messages w WHERE w.flow_id = f.id), \
          (SELECT group_concat(tag) FROM flow_tags t WHERE t.flow_id = f.id), \
          coalesce(f.error,''), json_extract(f.connection, '$.server_addr'), \
-         json_extract(f.connection, '$.listener_addr'), coalesce(f.method,'')) FROM flows f ORDER BY f.id",
+         json_extract(f.connection, '$.listener_addr'), coalesce(f.method,''), \
+         coalesce((SELECT length(m.raw_head) FROM messages m WHERE m.flow_id = f.id AND m.kind = 'request_sent'), 0)) FROM flows f ORDER BY f.id",
     );
     let ws_payloads = query_rows(
         &project,
@@ -1051,7 +1131,28 @@ fn real_chromium_in_a_private_network() {
         .into_iter()
         .map(|r| line(r))
         .collect();
-        if let Err(wrong) = check_request_lines(&seen_lines, &recorded, &cut) {
+        // bn-9zj7: a flow that records no request byte written (no request
+        // as sent, and no tag saying more than the record may have crossed)
+        // need not have reached the testbed: on CI (run 48204859170) a tab's
+        // late `/favicon.ico` was still waiting for its upstream connection
+        // (no server address) when the browser ended, and its flow was left
+        // `live` with nothing written. It still counts toward the upper
+        // bound, so it never hides an arrival teapot did not record.
+        let unwritten: Vec<String> = flows_where(&result, |r| {
+            r[4].as_u64() == Some(port)
+                && r[1] != "error"
+                && r[16].as_u64() == Some(0)
+                && !r[11]
+                    .as_str()
+                    .is_some_and(|t| t.split(',').any(|t| t == SENT_LOWER_BOUND))
+        })
+        .into_iter()
+        .map(|r| line(r))
+        .collect();
+        if !unwritten.is_empty() {
+            eprintln!("{key}: flows with no request byte written: {unwritten:?}");
+        }
+        if let Err(wrong) = check_request_lines(&seen_lines, &recorded, &cut, &unwritten) {
             panic!(
                 "{key} (port {port}): what reached the testbed is not what teapot recorded: \
                  {wrong}; testbed connections: {:#}",
