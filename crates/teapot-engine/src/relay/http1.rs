@@ -1993,6 +1993,10 @@ where
                 wake_on_data: both,
                 ended: self.client_ended,
             };
+            // bn-4ouw: only a refusal during this read counts below. A
+            // plain read is never refused, but a TLS read may flush pending
+            // TLS output (a KeyUpdate answer) through the gated stream.
+            let _ = crate::browser::gate::take_refusal();
             let read = leg
                 .lease
                 .cut(self.cx, read_some(&mut leg.conn.stream, &mut chunk));
@@ -2004,6 +2008,10 @@ where
                     leg.pending.extend_from_slice(&chunk[..n]);
                 }
                 Watched::Done(Ok(Err(e))) if is_cancelled(&e) => return Got::Cancelled,
+                // bn-4ouw: the gate refused the write this read needed.
+                Watched::Done(Ok(Err(_))) if crate::browser::gate::take_refusal() => {
+                    return Got::Input(self.sandbox_gate_cut(fl).await);
+                }
                 Watched::Done(Ok(Err(_))) => {
                     leg.eof = true;
                     leg.broken = true;
@@ -2267,8 +2275,17 @@ where
         fl.clearance_lease = None;
         fl.leg = None;
         tracing::debug!(connection = ?self.facts.id, "pooled connection closed unanswered; retrying on a fresh one");
+        // bn-4ouw: only a refusal of this connect counts below.
+        let _ = crate::browser::gate::take_refusal();
         match self.open(fl, &target, &permit, false).await {
             Got::Input(Input::Connected(_)) => {}
+            // bn-4ouw: the browser's sandbox gate refused the fresh
+            // connection: teapot's own cut, not the server's.
+            Got::Input(Input::ConnectFailed(_) | Input::Abort { .. })
+                if crate::browser::gate::take_refusal() =>
+            {
+                return Some(Got::Input(self.sandbox_gate_cut(fl).await));
+            }
             // The first connect already told the exchange it is connected:
             // a failed retry is the upstream closing without an answer.
             Got::Input(Input::ConnectFailed(_) | Input::Abort { .. }) => {
@@ -2680,6 +2697,9 @@ where
         if let Some(refused) = Self::clearance_guard(fl) {
             return Ok(Some(refused));
         }
+        // bn-4ouw: only a refusal of this write (or of its binding to the
+        // gate, below) counts as the gate's cut.
+        let _ = crate::browser::gate::take_refusal();
         #[cfg(feature = "impersonate")]
         let clearance_expires = fl
             .clearance_lease
@@ -2797,6 +2817,17 @@ where
             {
                 Err(())
             }
+            // bn-4ouw: teapot's own browser sandbox gate refused a write,
+            // a flush or (over TLS) a write a read needed (the browser is
+            // ending, or a renderer is not verified): not the server
+            // closing, and never retried. The refusing site says so
+            // (`gate::take_refusal`); an ordinary failure stays one even
+            // when a close came at the same time.
+            Watched::Done(Ok(upload::Sent::Written(Err(_)) | upload::Sent::Answer(Err(_))))
+                if crate::browser::gate::take_refusal() =>
+            {
+                Ok(Some(self.sandbox_gate_cut(fl).await))
+            }
             Watched::Done(Ok(upload::Sent::Written(Err(_)))) => {
                 leg.eof = true;
                 leg.broken = true;
@@ -2835,6 +2866,43 @@ where
                 let text = format!("the server took no request byte for {} s", secs(limit));
                 Ok(Some(abort(&text, 504, "Gateway Timeout")))
             }
+        }
+    }
+
+    /// bn-4ouw: the browser's sandbox gate refused a write or a connect of
+    /// this exchange (`browser::gate::take_refusal`; the browser is ending,
+    /// or a renderer is not verified). The flow says so,
+    /// tagged [`SANDBOX_UNVERIFIED`](crate::browser::gate::SANDBOX_UNVERIFIED),
+    /// and is not retried. When the upstream stream took request bytes,
+    /// they may have reached the server: the flow ends `interrupted`, not
+    /// `error`, and its reason says how many. Nothing goes to the client:
+    /// its writes are gated too.
+    #[allow(
+        clippy::needless_pass_by_ref_mut,
+        reason = "`&self` held across the await would need the client stream to be `Sync`"
+    )]
+    async fn sandbox_gate_cut(&mut self, fl: &mut Flight<D::Stream>) -> Input {
+        use crate::browser::gate::SANDBOX_UNVERIFIED;
+        tracing::info!(connection = ?self.facts.id, "exchange cut by the browser sandbox gate");
+        if let Some(leg) = fl.leg.as_mut() {
+            leg.broken = true;
+            leg.eof = true;
+        }
+        fl.retried = true;
+        let tag = CaptureEvent::Tag(SANDBOX_UNVERIFIED.to_owned());
+        Self::capture(self.cx, self.ctx.relay.capture_give_up, fl, tag).await;
+        let (may_have_reached, reason) = gate_cut_reason(
+            fl.sent.taken(),
+            fl.sent.taken_before_retry(),
+            fl.wire_unknown,
+        );
+        if may_have_reached {
+            fl.ex.note_originated_written();
+        }
+        fl.cause = Cause::Upstream(reason.clone());
+        Input::Abort {
+            reason,
+            reply: None,
         }
     }
 
@@ -3517,9 +3585,78 @@ const fn outcome(cause: &Cause, state: FlowState, had_upstream: bool) -> FlowOut
     }
 }
 
+/// bn-4ouw: whether a request the browser sandbox gate cut may have reached
+/// the server, and the flow's reason. `taken`: request bytes the current
+/// attempt's stream took; `before_retry`: what an earlier attempt took,
+/// before a retry on a fresh connection; `wire_unknown`: an alternate
+/// transport may have emitted it.
+fn gate_cut_reason(taken: u64, before_retry: u64, wire_unknown: bool) -> (bool, String) {
+    use crate::browser::gate::SANDBOX_UNVERIFIED;
+    let why = format!(
+        "the browser's sandbox gate closed ({SANDBOX_UNVERIFIED}: the browser is ending, or a renderer is not verified)"
+    );
+    let earlier = if before_retry > 0 {
+        format!(
+            "; an earlier attempt, before a retry on a fresh connection, took {before_retry} bytes of the request, and they may have reached the server"
+        )
+    } else {
+        String::new()
+    };
+    if taken > 0 {
+        (
+            true,
+            format!(
+                "{why} after the upstream connection took {taken} bytes of the request; they may have reached the server{earlier}"
+            ),
+        )
+    } else if before_retry > 0 {
+        (
+            true,
+            format!("{why} before the retry wrote a byte of the request{earlier}"),
+        )
+    } else if wire_unknown {
+        (
+            true,
+            format!("{why}; the alternate transport may have emitted the request"),
+        )
+    } else {
+        (
+            false,
+            format!("{why} before any byte of the request was written"),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bn-4ouw (review cr-1ydzxk): a gate cut after a retry counts what the
+    /// earlier attempt took, with or without bytes of the retry.
+    #[test]
+    fn a_gate_cut_counts_what_an_earlier_attempt_took() {
+        let (reached, reason) = gate_cut_reason(0, 0, false);
+        assert!(!reached, "{reason}");
+        assert!(reason.contains("before any byte of the request was written"));
+        // A zero-byte cut after a successful retry connect.
+        let (reached, reason) = gate_cut_reason(0, 41, false);
+        assert!(reached, "{reason}");
+        assert!(reason.contains("before the retry wrote a byte"), "{reason}");
+        assert!(reason.contains("earlier attempt"), "{reason}");
+        assert!(reason.contains("41 bytes"), "{reason}");
+        // A partial retry cut.
+        let (reached, reason) = gate_cut_reason(7, 41, false);
+        assert!(reached, "{reason}");
+        assert!(reason.contains("took 7 bytes"), "{reason}");
+        assert!(reason.contains("earlier attempt"), "{reason}");
+        assert!(reason.contains("41 bytes"), "{reason}");
+        // No retry: no earlier attempt named.
+        let (reached, reason) = gate_cut_reason(7, 0, false);
+        assert!(reached, "{reason}");
+        assert!(!reason.contains("earlier attempt"), "{reason}");
+        let (reached, reason) = gate_cut_reason(0, 0, true);
+        assert!(reached, "{reason}");
+    }
 
     #[test]
     fn relay_reports_demo_backend_refusal_ahead_of_earlier_candidate_refusal() {

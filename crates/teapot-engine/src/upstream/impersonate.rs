@@ -547,10 +547,7 @@ impl ImpersonateStream {
                     let _ = cancellation.cancel();
                 }));
                 let Some(registered) = registered else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        crate::browser::gate::SANDBOX_UNVERIFIED,
-                    ));
+                    return Err(crate::browser::gate::refusal());
                 };
                 GateBinding::Bound(registered)
             }

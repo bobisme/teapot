@@ -71,6 +71,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use teapot_engine::browser::gate::SANDBOX_UNVERIFIED;
 use teapot_testbed::server::{Options, Testbed};
 
 use crate::exit_codes::{code, stderr, stdout};
@@ -347,6 +348,89 @@ fn requests_by_port(testbed: &Testbed) -> Value {
     Value::Object(out)
 }
 
+/// The request lines (`METHOD target`) per listener port, as the testbed
+/// saw them; a connection whose lines were not all kept adds a line that no
+/// flow can match, so the check below fails rather than guesses.
+fn targets_by_port(testbed: &Testbed) -> Value {
+    let mut out = serde_json::Map::new();
+    for c in testbed.recorder().connections() {
+        let e = out.entry(c.local.port().to_string()).or_insert(json!([]));
+        let list = e.as_array_mut().expect("targets");
+        list.extend(c.targets.iter().map(|t| json!(t)));
+        let kept = c.targets.len() as u64;
+        if c.requests > kept {
+            list.push(json!(format!(
+                "({} request lines on connection {} not kept)",
+                c.requests - kept,
+                c.id
+            )));
+        }
+    }
+    Value::Object(out)
+}
+
+/// bn-4ouw: checks, request line by request line (`METHOD target`, counted
+/// with duplicates), that what reached the testbed is what teapot recorded.
+/// `recorded` are the request lines of the flows that may have reached it;
+/// `cut` the lines of those among them the sandbox gate cut, whose bytes may
+/// or may not have arrived. For every line the testbed saw it between the
+/// recorded count less the cut count and the recorded count: a cut that did
+/// not arrive never hides an arrival teapot did not record, as it could if
+/// only the totals were compared.
+fn check_request_lines(seen: &[String], recorded: &[String], cut: &[String]) -> Result<(), String> {
+    use std::collections::BTreeMap;
+    let count = |lines: &[String]| {
+        let mut m: BTreeMap<String, u64> = BTreeMap::new();
+        for l in lines {
+            *m.entry(l.clone()).or_default() += 1;
+        }
+        m
+    };
+    let (seen, recorded, cut) = (count(seen), count(recorded), count(cut));
+    let mut wrong = Vec::new();
+    let mut lines: std::collections::BTreeSet<&String> = seen.keys().collect();
+    lines.extend(recorded.keys());
+    for line in lines {
+        let s = seen.get(line).copied().unwrap_or(0);
+        let r = recorded.get(line).copied().unwrap_or(0);
+        let c = cut.get(line).copied().unwrap_or(0).min(r);
+        if !(r - c..=r).contains(&s) {
+            wrong.push(format!(
+                "{line}: the testbed saw {s}, teapot recorded {r} ({c} of them cut by the sandbox gate)"
+            ));
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("; "))
+    }
+}
+
+#[test]
+fn a_cut_that_did_not_arrive_never_hides_an_unrecorded_arrival() {
+    let lines = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let recorded = lines(&["GET /page", "GET /favicon.ico", "GET /page"]);
+    let cut = lines(&["GET /favicon.ico"]);
+    // Everything arrived, or all but the cut one: both hold.
+    check_request_lines(&recorded, &recorded, &cut).expect("all arrived");
+    check_request_lines(&lines(&["GET /page", "GET /page"]), &recorded, &cut)
+        .expect("the cut one did not arrive");
+    // The cut request did not arrive, and a request teapot did not record
+    // did: the totals agree (3 of 3), the lines do not.
+    let seen = lines(&["GET /page", "GET /page", "GET /secret"]);
+    let err = check_request_lines(&seen, &recorded, &cut).expect_err("an unrecorded arrival");
+    assert!(
+        err.contains("GET /secret: the testbed saw 1, teapot recorded 0"),
+        "{err}"
+    );
+    // A duplicate the testbed saw once more than teapot recorded fails too.
+    let seen = lines(&["GET /page", "GET /page", "GET /page"]);
+    assert!(check_request_lines(&seen, &recorded, &cut).is_err());
+    // An uncut flow whose request did not arrive fails.
+    assert!(check_request_lines(&lines(&["GET /favicon.ico"]), &recorded, &cut).is_err());
+}
+
 /// The request lines (`METHOD target`) the testbed parsed in `after` that it
 /// had not parsed in `before` (two snapshots of one recorder).
 fn targets_since(
@@ -576,7 +660,7 @@ fn lab_body(dir: &Path) -> Value {
          (SELECT count(*) FROM ws_messages w WHERE w.flow_id = f.id), \
          (SELECT group_concat(tag) FROM flow_tags t WHERE t.flow_id = f.id), \
          coalesce(f.error,''), json_extract(f.connection, '$.server_addr'), \
-         json_extract(f.connection, '$.listener_addr')) FROM flows f ORDER BY f.id",
+         json_extract(f.connection, '$.listener_addr'), coalesce(f.method,'')) FROM flows f ORDER BY f.id",
     );
     let ws_payloads = query_rows(
         &project,
@@ -586,11 +670,30 @@ fn lab_body(dir: &Path) -> Value {
         .recorder()
         .connections()
         .iter()
-        .filter(|c| c.tls)
+        // bn-4ouw: a TLS connection that carried no request is left out.
+        // When a session ends, teapot closes the browser's sandbox gate
+        // before it ends the browser, and a dial for a late request (the
+        // tab's `/favicon.ico`) can be cut mid-handshake: the testbed then
+        // records a TLS connection with no ALPN and no request. Every
+        // connection a request went over must have settled on HTTP/1.1.
+        .filter(|c| c.tls && c.requests > 0)
         .map(|c| json!(c.alpn))
         .collect();
     let seen = requests_by_port(&testbed);
     let decoy_seen = requests_by_port(&decoy);
+    let seen_lines = targets_by_port(&testbed);
+    let decoy_seen_lines = targets_by_port(&decoy);
+    let testbed_connections: Vec<Value> = testbed
+        .recorder()
+        .connections()
+        .iter()
+        .map(|c| {
+            json!({"id": c.id, "peer": c.peer.to_string(), "local": c.local.port(), "tls": c.tls,
+                "alpn": c.alpn, "requests": c.requests, "targets": c.targets,
+                "bytes_in": c.bytes_in, "bytes_out": c.bytes_out,
+                "peer_closed": c.peer_closed, "ended": c.ended})
+        })
+        .collect();
 
     // ---- bn-2bfz: a table host a person browses to (accounts.google.com,
     // pinned to the testbed; `--insecure` because the testbed's certificate
@@ -743,6 +846,9 @@ fn lab_body(dir: &Path) -> Value {
         "ws_payloads": ws_payloads,
         "alpn": alpn,
         "testbed_requests": seen,
+        "testbed_request_lines": seen_lines,
+        "decoy_request_lines": decoy_seen_lines,
+        "testbed_connections": testbed_connections,
         "decoy_requests": decoy_seen,
         "stun_datagrams": stun_count,
         "quic_datagrams": quic_count,
@@ -897,22 +1003,61 @@ fn real_chromium_in_a_private_network() {
     // Loopback is proxied; nothing reached the testbed or the decoy that
     // teapot did not record.
     let ports = &result["ports"];
-    for (key, seen_key) in [
-        ("http", "testbed_requests"),
-        ("https", "testbed_requests"),
-        ("decoy", "decoy_requests"),
+    for (key, seen_key, lines_key) in [
+        ("http", "testbed_requests", "testbed_request_lines"),
+        ("https", "testbed_requests", "testbed_request_lines"),
+        ("decoy", "decoy_requests", "decoy_request_lines"),
     ] {
         let port = ports[key].as_u64().expect("port");
         let seen = result[seen_key][port.to_string()].as_u64().unwrap_or(0);
-        // A flow in state `error` never reached the origin (the browser
-        // dropped its tunnel before the TLS handshake ended).
-        let recorded =
-            flows_where(&result, |r| r[4].as_u64() == Some(port) && r[1] != "error").len() as u64;
         assert!(seen > 0, "{key}: nothing reached it");
-        assert_eq!(
-            seen, recorded,
-            "{key} (port {port}): the testbed saw {seen} requests, teapot recorded {recorded}"
-        );
+        let seen_lines: Vec<String> = result[lines_key][port.to_string()]
+            .as_array()
+            .map_or_default(|l| {
+                l.iter()
+                    .filter_map(|t| t.as_str().map(str::to_owned))
+                    .collect()
+            });
+        let line = |r: &[Value]| {
+            let (path, query) = (r[5].as_str().unwrap_or(""), r[6].as_str().unwrap_or(""));
+            let method = r[15].as_str().unwrap_or("");
+            if query.is_empty() {
+                format!("{method} {path}")
+            } else {
+                format!("{method} {path}?{query}")
+            }
+        };
+        // A flow in state `error` never reached the origin (the browser
+        // dropped its tunnel before the TLS handshake ended, or the sandbox
+        // gate closed before a request byte was written).
+        let recorded: Vec<String> =
+            flows_where(&result, |r| r[4].as_u64() == Some(port) && r[1] != "error")
+                .into_iter()
+                .map(|r| line(r))
+                .collect();
+        // bn-4ouw: a flow the sandbox gate cut after the upstream connection
+        // took request bytes (the gate closes as each session ends, and the
+        // tab may still be fetching its `/favicon.ico`) ends `interrupted`,
+        // tagged so: over TLS the bytes may or may not have reached the
+        // testbed. Each such flow may leave out its own request line, no
+        // other.
+        let cut: Vec<String> = flows_where(&result, |r| {
+            r[4].as_u64() == Some(port)
+                && r[1] == "interrupted"
+                && r[11]
+                    .as_str()
+                    .is_some_and(|t| t.split(',').any(|t| t == SANDBOX_UNVERIFIED))
+        })
+        .into_iter()
+        .map(|r| line(r))
+        .collect();
+        if let Err(wrong) = check_request_lines(&seen_lines, &recorded, &cut) {
+            panic!(
+                "{key} (port {port}): what reached the testbed is not what teapot recorded: \
+                 {wrong}; testbed connections: {:#}",
+                result["testbed_connections"]
+            );
+        }
     }
     let decoy_froms: Vec<&str> = flows_where(&result, |r| r[4] == ports["decoy"])
         .iter()

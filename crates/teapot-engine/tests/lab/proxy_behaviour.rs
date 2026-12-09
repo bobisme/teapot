@@ -75,16 +75,21 @@
 )]
 
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use asupersync::Cx;
-use asupersync::io::{AsyncReadExt, AsyncWriteExt};
+use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
 use teapot_core::flow::FlowId;
 use teapot_core::scope::{Scope, ScopeEntry};
+use teapot_engine::browser::gate::{Census, GateChecked, Permitted};
+use teapot_engine::browser::sandbox::SandboxGate;
 use teapot_engine::connect::ESTABLISHED;
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
 use teapot_engine::engine::NoResolver;
@@ -98,6 +103,7 @@ use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::streaming::StreamSettings;
 use teapot_engine::relay::timeouts::RelayTimeouts;
 use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
+use teapot_engine::upstream::dial::{Dial, DialError};
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, Run as LabRun, name_task};
 use teapot_lab::fault::{DirPlan, FaultPlan};
@@ -389,6 +395,100 @@ struct Body {
 
 // ---- the proxy ---------------------------------------------------------------------
 
+/// The virtual network as the engine's dialer gives streams: every one
+/// [`GateChecked`], as `upstream::dial::TcpDialer` does (bn-4ouw). Outside a
+/// browser listener's gated task the check lets every byte through.
+struct GatedNet {
+    net: VirtualNet,
+    /// Each upstream read flushes the stream first ([`Upstream`]).
+    flush_on_read: bool,
+}
+
+/// An upstream stream of the lab: gate-checked, as the engine dialer's.
+/// With `flush_on_read` each read first flushes through the gate, as a TLS
+/// stream's read does when it has TLS output to send (a `KeyUpdate`
+/// answer): a read the gate can refuse.
+struct Upstream {
+    inner: GateChecked<NetStream>,
+    flush_on_read: bool,
+}
+
+impl AsyncRead for Upstream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.flush_on_read {
+            match Pin::new(&mut this.inner).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Upstream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl Dial for GatedNet {
+    type Stream = Upstream;
+
+    async fn dial(
+        &self,
+        cx: &Cx,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<Self::Stream, DialError> {
+        // The connect is a permitted effect too, as `TcpDialer`'s is.
+        let net = &self.net;
+        let connect =
+            Permitted::new(
+                async move { net.dial(cx, addr, timeout).await.map_err(io::Error::other) },
+            );
+        match connect.await {
+            Ok(stream) => Ok(Upstream {
+                inner: GateChecked(stream),
+                flush_on_read: self.flush_on_read,
+            }),
+            Err(e) => Err(match e.downcast::<DialError>() {
+                Ok(dial) => dial,
+                Err(e) => DialError::from_io(addr, e),
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Opts {
     gate: GateSettings,
@@ -397,6 +497,11 @@ struct Opts {
     /// Pipeline stages; with [`wants_bodies`] request bodies are buffered.
     stages: Option<Stages>,
     scope_origin: bool,
+    /// bn-4ouw: the browser sandbox gate the listener holds.
+    sandbox: Option<SandboxGate>,
+    /// bn-4ouw: each upstream read flushes through the gate first
+    /// ([`Upstream`]).
+    flush_on_read: bool,
 }
 
 /// A stage that wants both bodies whole, so they are buffered.
@@ -571,6 +676,7 @@ where
             }));
             let ctx = ConnContext {
                 capture: opts.capture,
+                sandbox_gate: opts.sandbox,
                 minter,
                 relay: RelayTimeouts {
                     upstream_response: RESPONSE_TIMEOUT,
@@ -584,7 +690,10 @@ where
                 ..ConnContext::new(
                     clock,
                     Arc::new(NoResolver),
-                    Arc::new(net.clone()),
+                    Arc::new(GatedNet {
+                        net: net.clone(),
+                        flush_on_read: opts.flush_on_read,
+                    }),
                     ConnSettings {
                         upstream_timeout: CONNECT_TIMEOUT,
                         ..ConnSettings::new(HEADER_TIMEOUT, IDLE_TIMEOUT)
@@ -2053,7 +2162,17 @@ fn an_upstream_connection_that_failed_is_never_reused() {
 /// request whole, unanswered; later connections answer normally. The
 /// second request is `second`.
 fn pooled_close(seed: u64, second: &'static [u8]) -> LabRun<Trace<Vec<u8>>> {
+    pooled_close_with(seed, second, |_| Opts::default())
+}
+
+/// [`pooled_close`] with the options `opts` makes for the network.
+fn pooled_close_with(
+    seed: u64,
+    second: &'static [u8],
+    opts: impl FnOnce(&VirtualNet) -> Opts,
+) -> LabRun<Trace<Vec<u8>>> {
     let net = VirtualNet::new();
+    let opts = opts(&net);
     let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     net.peer(
         addr(ORIGIN),
@@ -2092,25 +2211,19 @@ fn pooled_close(seed: u64, second: &'static [u8]) -> LabRun<Trace<Vec<u8>>> {
             }
         }),
     );
-    go(
-        seed,
-        &net,
-        Opts::default(),
-        true,
-        move |_cx, net| async move {
-            let mut c = client(&net);
-            c.write_all(GET).await.expect("write");
-            let first = read_until(&mut c, b"ok").await;
-            c.write_all(second).await.expect("write");
-            let mut got = read_until(&mut c, b"\r\n\r\n").await;
-            if got.starts_with(b"HTTP/1.1 200") {
-                got.extend(read_until(&mut c, b"ok").await);
-            } else {
-                got.extend(read_all(&mut c).await);
-            }
-            [first, got].concat()
-        },
-    )
+    go(seed, &net, opts, true, move |_cx, net| async move {
+        let mut c = client(&net);
+        c.write_all(GET).await.expect("write");
+        let first = read_until(&mut c, b"ok").await;
+        c.write_all(second).await.expect("write");
+        let mut got = read_until(&mut c, b"\r\n\r\n").await;
+        if got.starts_with(b"HTTP/1.1 200") {
+            got.extend(read_until(&mut c, b"ok").await);
+        } else {
+            got.extend(read_all(&mut c).await);
+        }
+        [first, got].concat()
+    })
 }
 
 /// The `Content-Length` of a head, 0 without one.
@@ -3694,5 +3807,255 @@ fn a_head_cut_mid_write_is_recorded_as_the_bytes_that_went_and_tagged_cut() {
         // The head as received is whole.
         assert!(!flow.msg("request").raw_head.is_empty(), "{name}");
         seeds_sequential(case);
+    }
+}
+
+// ---- bn-4ouw: the browser sandbox gate closing mid-request ----------------------------
+
+/// A census that holds until the origin has request bytes: the gate closes
+/// as the relay writes the next piece, as it does when a browser session
+/// ends while the tab still fetches (its `/favicon.ico`).
+struct UntilOriginHasBytes(VirtualNet);
+
+impl Census for UntilOriginHasBytes {
+    fn holds(&self, _full: bool) -> bool {
+        self.0
+            .connections()
+            .iter()
+            .all(|c| c.initiator != Initiator::Engine || c.far.received.is_empty())
+    }
+}
+
+/// A streamed `POST`: its head goes upstream, then the gate closes before
+/// the body is written.
+fn gate_closes_mid_request(seed: u64) -> LabRun<Trace<Vec<u8>>> {
+    let net = VirtualNet::new();
+    origin_script(&net, vec![Step::Sleep(Duration::from_secs(5))]);
+    let gate = SandboxGate::new();
+    gate.set_census(Some(Arc::new(UntilOriginHasBytes(net.clone()))));
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate),
+        ..Opts::default()
+    };
+    go(seed, &net, opts, true, |cx, net| async move {
+        let mut c = client(&net);
+        c.write_all(b"POST /up HTTP/1.1\r\nhost: 192.0.2.10\r\ncontent-length: 10\r\n\r\n")
+            .await
+            .expect("head");
+        sleep(cx.now(), Duration::from_millis(200)).await;
+        let _ = c.write_all(b"0123456789").await;
+        read_all(&mut c).await
+    })
+}
+
+/// bn-4ouw: the gate's refusal of an upstream write is teapot's own cut, not
+/// the server closing: the flow ends `interrupted` (its head reached the
+/// server), tagged `browser-sandbox-unverified`, with a reason that says
+/// so; nothing is retried and nothing reaches the browser.
+#[test]
+fn a_sandbox_gate_close_mid_request_is_recorded_as_the_gate_s_cut() {
+    let ran = gate_closes_mid_request(41).output;
+    assert_eq!(
+        ran.out,
+        b"",
+        "bytes reached the browser: {}",
+        text(&ran.out)
+    );
+    let flow = ran.flow();
+    assert_eq!(flow.state, "interrupted", "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(flow.error().contains("sandbox gate closed"), "{flow:?}");
+    assert!(
+        flow.error().contains("may have reached the server"),
+        "{flow:?}"
+    );
+    assert!(!flow.error().contains("server closed"), "{flow:?}");
+    let dials = ran.dials.len();
+    assert_eq!(dials, 1, "retried: {:?}", ran.dials);
+    assert!(
+        ran.origins[0].received.starts_with(b"POST /up HTTP/1.1"),
+        "{:?}",
+        ran.origins
+    );
+}
+
+/// A census that holds until the engine has opened a second upstream
+/// connection: the gate closes as the retry on a fresh connection writes.
+struct UntilASecondConnection(VirtualNet);
+
+impl Census for UntilASecondConnection {
+    fn holds(&self, _full: bool) -> bool {
+        self.0
+            .connections()
+            .iter()
+            .filter(|c| c.initiator == Initiator::Engine)
+            .count()
+            < 2
+    }
+}
+
+/// bn-4ouw (review cr-1ydzxk): a `GET` written whole on a pooled connection
+/// the server closes unanswered is retried on a fresh one; the gate closes
+/// before the retry writes a byte. The first attempt may have reached the
+/// server, so the flow ends `interrupted` and its reason says so.
+#[test]
+fn a_gate_cut_before_a_retry_writes_counts_the_earlier_attempt() {
+    let ran = pooled_close_with(54, GET, |net| {
+        let gate = SandboxGate::new();
+        gate.set_census(Some(Arc::new(UntilASecondConnection(net.clone()))));
+        gate.open();
+        Opts {
+            sandbox: Some(gate),
+            ..Opts::default()
+        }
+    })
+    .output;
+    assert_eq!(ran.dials.len(), 2, "the retry connected: {:?}", ran.dials);
+    assert_eq!(ran.origin(0).received, [GET, GET].concat());
+    assert_eq!(ran.origin(1).received, b"", "the retry wrote bytes");
+    assert_eq!(ran.flows.len(), 2, "{:?}", ran.flows);
+    let cut = &ran.flows[1];
+    assert_eq!(cut.state, "interrupted", "{cut:?}");
+    assert!(
+        cut.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{cut:?}"
+    );
+    assert!(
+        cut.error().contains("before the retry wrote a byte"),
+        "{cut:?}"
+    );
+    assert!(cut.error().contains("earlier attempt"), "{cut:?}");
+    assert!(!cut.error().contains("server closed"), "{cut:?}");
+}
+
+/// A census that holds until the engine has read the end of a pooled
+/// connection the server closed: the gate closes at the retry's connect.
+struct UntilAnUpstreamEnds(VirtualNet);
+
+impl Census for UntilAnUpstreamEnds {
+    fn holds(&self, _full: bool) -> bool {
+        self.0
+            .connections()
+            .iter()
+            .all(|c| c.initiator != Initiator::Engine || c.near.eof_at.is_none())
+    }
+}
+
+/// bn-4ouw (review cr-1ydzxk): the gate refuses the retry's connect after
+/// the server closed the pooled connection unanswered. The refusal is the
+/// gate's cut, told by the refusing connect itself: the flow ends
+/// `interrupted` (the first attempt may have reached the server) and no
+/// second connection is made.
+#[test]
+fn a_gate_refusing_the_retry_s_connect_is_the_gate_s_cut() {
+    let ran = pooled_close_with(55, GET, |net| {
+        let gate = SandboxGate::new();
+        gate.set_census(Some(Arc::new(UntilAnUpstreamEnds(net.clone()))));
+        gate.open();
+        Opts {
+            sandbox: Some(gate),
+            ..Opts::default()
+        }
+    })
+    .output;
+    assert_eq!(ran.dials.len(), 1, "the retry connected: {:?}", ran.dials);
+    assert_eq!(ran.flows.len(), 2, "{:?}", ran.flows);
+    let cut = &ran.flows[1];
+    assert_eq!(cut.state, "interrupted", "{cut:?}");
+    assert!(
+        cut.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{cut:?}"
+    );
+    assert!(cut.error().contains("sandbox gate closed"), "{cut:?}");
+    assert!(!cut.error().contains("server closed"), "{cut:?}");
+}
+
+/// bn-4ouw (review cr-1ydzxk): the server closes a pooled connection
+/// unanswered while the gate stays open: an ordinary close, retried, never
+/// tagged as the gate's cut.
+#[test]
+fn an_ordinary_close_is_never_tagged_as_the_gate_s_cut() {
+    let ran = pooled_close_with(56, GET, |_| {
+        let gate = SandboxGate::new();
+        gate.open();
+        Opts {
+            sandbox: Some(gate),
+            ..Opts::default()
+        }
+    })
+    .output;
+    assert_eq!(ran.out, [OK, OK].concat());
+    assert!(
+        ran.flows
+            .iter()
+            .all(|f| f.state == "complete"
+                && !f.tags.iter().any(|t| t == "browser-sandbox-unverified")),
+        "{:?}",
+        ran.flows
+    );
+}
+
+/// A `GET` whose answer the origin holds back; every upstream read flushes
+/// through the gate first. With `cut` the gate closes once the request
+/// reached the origin, so the read's flush is refused; without it the
+/// engine's upstream reads fail with an ordinary reset instead.
+fn gate_and_a_flushing_read(seed: u64, cut: bool) -> LabRun<Trace<Vec<u8>>> {
+    let net = VirtualNet::new();
+    origin_script(&net, vec![Step::Sleep(Duration::from_secs(5))]);
+    let gate = SandboxGate::new();
+    if cut {
+        gate.set_census(Some(Arc::new(UntilOriginHasBytes(net.clone()))));
+    } else {
+        net.fault_dialer(
+            addr(ORIGIN),
+            FaultPlan::new().read(DirPlan::new().reset_after(0)),
+        );
+    }
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate),
+        flush_on_read: true,
+        ..Opts::default()
+    };
+    go(seed, &net, opts, true, |_cx, net| async move {
+        let mut c = client(&net);
+        c.write_all(GET).await.expect("request");
+        read_all(&mut c).await
+    })
+}
+
+/// bn-4ouw (review cr-1ydzxk): a response read that must flush (TLS output
+/// such as a `KeyUpdate` answer) and is refused by the gate is the gate's
+/// cut, not the server's failure: tagged, `interrupted` (the request
+/// reached the origin), never retried.
+#[test]
+fn a_read_whose_flush_the_gate_refuses_is_the_gate_s_cut() {
+    let ran = gate_and_a_flushing_read(57, true).output;
+    assert_eq!(ran.dials.len(), 1, "{:?}", ran.dials);
+    let flow = ran.flow();
+    assert_eq!(flow.state, "interrupted", "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(flow.error().contains("sandbox gate closed"), "{flow:?}");
+}
+
+/// bn-4ouw (review cr-1ydzxk): an ordinary upstream read error under an
+/// open gate is never tagged as the gate's cut.
+#[test]
+fn an_ordinary_read_error_is_never_tagged_as_the_gate_s_cut() {
+    let ran = gate_and_a_flushing_read(58, false).output;
+    assert!(!ran.flows.is_empty(), "no flow");
+    for flow in &ran.flows {
+        assert!(
+            !flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+            "{flow:?}"
+        );
+        assert!(!flow.error().contains("sandbox gate"), "{flow:?}");
     }
 }

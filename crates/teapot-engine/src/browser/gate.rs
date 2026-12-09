@@ -73,7 +73,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
@@ -600,7 +600,7 @@ pub fn gated_effect<T>(effect: impl FnOnce() -> Poll<io::Result<T>>) -> Poll<io:
         None => effect(),
         Some(ticket) => ticket
             .permitted(effect)
-            .unwrap_or_else(|| Poll::Ready(Err(refused()))),
+            .unwrap_or_else(|| Poll::Ready(Err(refusal()))),
     }
 }
 
@@ -643,6 +643,9 @@ thread_local! {
     static PERMITS: Cell<u32> = const { Cell::new(0) };
     /// The ticket of the gated task this thread is polling, if any.
     static CURRENT: RefCell<Option<Ticket>> = const { RefCell::new(None) };
+    /// The refusal witness of the gated task this thread is polling
+    /// ([`take_refusal`]).
+    static REFUSED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
 /// Whether a gated write (upstream, or back to the browser) may happen now:
@@ -652,6 +655,51 @@ thread_local! {
 pub fn write_allowed() -> bool {
     let ticket = CURRENT.with(|c| c.borrow().clone());
     ticket.as_ref().is_none_or(Ticket::allowed)
+}
+
+/// Whether the gate refused an effect (a write, a flush, a connect step)
+/// of the gated task this thread is polling since the last call, and forgets
+/// it (bn-4ouw).
+///
+/// The refusing site itself sets this ([`refusal`]): a failure the task
+/// sees after a `true` here is the gate's cut, not the peer's. A failure of
+/// an effect that ran under its permit leaves it `false` even when a close
+/// came while it ran, and a read never sets it. False outside a gated task.
+#[must_use]
+pub fn take_refusal() -> bool {
+    REFUSED.with(|r| {
+        r.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::SeqCst))
+    })
+}
+
+/// The error of a gated effect the gate refused (`BrokenPipe`,
+/// [`SANDBOX_UNVERIFIED`]), noted for the polling gated task's
+/// [`take_refusal`]. Every site that refuses on the gate's behalf makes its
+/// error here.
+#[must_use]
+pub fn refusal() -> io::Error {
+    REFUSED.with(|r| {
+        if let Some(flag) = r.borrow().as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+    io::Error::new(io::ErrorKind::BrokenPipe, SANDBOX_UNVERIFIED)
+}
+
+/// Polls `f` with `refused` as the polling gated task's refusal witness.
+fn with_witness<T>(refused: &Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            REFUSED.with(|r| *r.borrow_mut() = previous);
+        }
+    }
+    let previous = REFUSED.with(|r| r.replace(Some(Arc::clone(refused))));
+    let _restore = Restore(previous);
+    f()
 }
 
 /// The ticket of the gated task this thread is polling, if any: a task it
@@ -682,6 +730,9 @@ pub struct Gated<F> {
     /// This task's own key in the gate's waker list (tasks may share a
     /// ticket).
     id: u64,
+    /// Set when the gate refused one of this task's effects
+    /// ([`take_refusal`]).
+    refused: Arc<AtomicBool>,
     inner: Option<Pin<Box<F>>>,
 }
 
@@ -690,6 +741,7 @@ impl<F> std::fmt::Debug for Gated<F> {
         f.debug_struct("Gated")
             .field("ticket", &self.ticket)
             .field("id", &self.id)
+            .field("refused", &self.refused)
             .field("running", &self.inner.is_some())
             .finish()
     }
@@ -704,6 +756,7 @@ pub fn gated<F: Future>(ticket: Option<Ticket>, inner: F) -> Gated<F> {
     Gated {
         ticket,
         id,
+        refused: Arc::default(),
         inner: Some(Box::pin(inner)),
     }
 }
@@ -726,7 +779,8 @@ impl<F: Future> Future for Gated<F> {
             ticket.forget(this.id);
             return Poll::Ready(None);
         }
-        let polled = with_current(ticket, || inner.as_mut().poll(cx));
+        let refused = &this.refused;
+        let polled = with_current(ticket, || with_witness(refused, || inner.as_mut().poll(cx)));
         if polled.is_ready() {
             this.inner = None;
             ticket.forget(this.id);
@@ -748,10 +802,6 @@ impl<F> Drop for Gated<F> {
 /// and a gated connection's client stream.
 #[derive(Debug)]
 pub struct GateChecked<S>(pub S);
-
-fn refused() -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, SANDBOX_UNVERIFIED)
-}
 
 impl<S: AsyncRead + Unpin> AsyncRead for GateChecked<S> {
     fn poll_read(
@@ -1127,5 +1177,170 @@ mod tests {
         gate.open();
         let ticket = gate.ticket().expect("open");
         let _ = ticket.permitted(|| gate.close());
+    }
+
+    // ---- bn-4ouw: the refusal witness, set only where the gate refuses ----
+
+    /// A census whose renderers never hold: the first gated effect closes
+    /// the gate and is refused.
+    struct NeverHolds;
+
+    impl Census for NeverHolds {
+        fn holds(&self, _full: bool) -> bool {
+            false
+        }
+    }
+
+    /// A stream whose every write and read fails with an ordinary error
+    /// (a reset); `during` runs inside the effect first.
+    struct Failing {
+        during: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl Failing {
+        fn fail<T>(&mut self) -> Poll<io::Result<T>> {
+            if let Some(during) = self.during.take() {
+                during();
+            }
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "the peer reset the connection",
+            )))
+        }
+    }
+
+    impl AsyncWrite for Failing {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.get_mut().fail()
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.get_mut().fail()
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncRead for Failing {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.get_mut().fail()
+        }
+    }
+
+    /// Runs `effect` once inside a gated task of `gate`'s current ticket;
+    /// its result and the task's [`take_refusal`] right after it.
+    fn in_task<T>(
+        gate: &SandboxGate,
+        mut effect: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> (io::Result<T>, bool) {
+        let mut task = std::pin::pin!(gated(
+            gate.ticket(),
+            std::future::poll_fn(move |cx| effect(cx).map(|r| (r, take_refusal())))
+        ));
+        let waker = Waker::from(Arc::new(Count(Arc::default())));
+        let mut cx = Context::from_waker(&waker);
+        match block(task.as_mut(), &mut cx) {
+            Poll::Ready(Some(out)) => out,
+            other => panic!("the task did not run once: {:?}", other.is_ready()),
+        }
+    }
+
+    /// Where [`close_during`] keeps its closing thread.
+    type Closer = Arc<Mutex<Option<std::thread::JoinHandle<()>>>>;
+
+    /// A close from another thread while `gate`'s effect holds its permit:
+    /// it flips the state at once and waits for the permit to return.
+    fn close_during(gate: &SandboxGate) -> (Box<dyn FnOnce() + Send>, Closer) {
+        let handle = Closer::default();
+        let (g, h) = (gate.clone(), Arc::clone(&handle));
+        let during = Box::new(move || {
+            let closer = g.clone();
+            *h.lock().expect("handle") = Some(std::thread::spawn(move || closer.close()));
+            while g.is_open() {
+                std::thread::yield_now();
+            }
+        });
+        (during, handle)
+    }
+
+    /// Waits for [`close_during`]'s close to return.
+    fn join(closer: &Closer) {
+        let thread = closer.lock().expect("handle").take();
+        if let Some(thread) = thread {
+            thread.join().expect("close");
+        }
+    }
+
+    #[test]
+    fn a_refused_write_and_a_refused_connect_are_the_gate_s_cut() {
+        let gate = SandboxGate::new();
+        gate.set_census(Some(Arc::new(NeverHolds)));
+        gate.open();
+        let mut stream = GateChecked(Peer::default());
+        let (wrote, refused) = in_task(&gate, |cx| Pin::new(&mut stream).poll_write(cx, b"x"));
+        assert!(refused, "the write's refusal was not noted");
+        assert_refused(&wrote);
+        assert_eq!(stream.0.received(), b"");
+        assert!(!take_refusal(), "noted outside the task");
+
+        let gate = SandboxGate::new();
+        gate.set_census(Some(Arc::new(NeverHolds)));
+        gate.open();
+        let mut connect = Permitted::new(async { Ok(()) });
+        let (connected, refused) = in_task(&gate, |cx| Pin::new(&mut connect).poll(cx));
+        assert!(refused, "the connect's refusal was not noted");
+        assert!(
+            matches!(&connected, Err(e) if e.to_string() == SANDBOX_UNVERIFIED),
+            "{connected:?}"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_error_racing_a_close_stays_ordinary() {
+        let gate = SandboxGate::new();
+        gate.open();
+        let ticket = gate.ticket().expect("open");
+        let (during, closer) = close_during(&gate);
+        let mut stream = GateChecked(Failing {
+            during: Some(during),
+        });
+        let (wrote, refused) = in_task(&gate, |cx| Pin::new(&mut stream).poll_write(cx, b"x"));
+        join(&closer);
+        assert!(!ticket.valid(), "the close did not come during the write");
+        assert!(!refused, "an ordinary error was taken for the gate's cut");
+        assert!(
+            matches!(&wrote, Err(e) if e.kind() == io::ErrorKind::ConnectionReset),
+            "{wrote:?}"
+        );
+    }
+
+    #[test]
+    fn a_read_error_is_never_the_gate_s_cut() {
+        let gate = SandboxGate::new();
+        gate.open();
+        let ticket = gate.ticket().expect("open");
+        let (during, closer) = close_during(&gate);
+        let mut stream = GateChecked(Failing {
+            during: Some(during),
+        });
+        let mut buf = [0_u8; 4];
+        let (read, refused) = in_task(&gate, |cx| {
+            let mut buf = ReadBuf::new(&mut buf);
+            Pin::new(&mut stream).poll_read(cx, &mut buf)
+        });
+        join(&closer);
+        assert!(!ticket.valid());
+        assert!(!refused, "a read error was taken for the gate's cut");
+        assert!(read.is_err());
     }
 }

@@ -95,6 +95,11 @@ pub struct SentBody {
     offered: u64,
     /// A piece was cut: no later piece is recorded.
     cut: bool,
+    /// Request bytes the stream took on earlier connections of this
+    /// request, before a [`resend`](Self::resend) (bn-4ouw): the most any
+    /// one attempt took. A retry starts the marks over, but what an earlier
+    /// attempt took may still have reached the server.
+    earlier: u64,
     /// Events waiting for the write in progress to settle.
     held: Vec<CaptureEvent>,
     /// Tags to record, each once.
@@ -136,6 +141,9 @@ impl SentBody {
     /// The request goes out again from its first byte on a fresh connection
     /// (a retry; never with a body: `upstream::pool::may_retry_on_fresh`).
     pub const fn resend(&mut self) {
+        if self.wire > self.earlier {
+            self.earlier = self.wire;
+        }
         self.wire = 0;
         self.socket = 0;
     }
@@ -193,6 +201,20 @@ impl SentBody {
             self.head = head.raw_head.0.len() as u64;
         }
         self.held.push(event);
+    }
+
+    /// Request bytes the upstream stream took on the current connection:
+    /// at most this many crossed, and over TLS some may have (module docs).
+    #[must_use]
+    pub const fn taken(&self) -> u64 {
+        self.wire
+    }
+
+    /// Request bytes an earlier attempt of this request took before a
+    /// retry (the most of any one): they may have reached the server too.
+    #[must_use]
+    pub const fn taken_before_retry(&self) -> u64 {
+        self.earlier
     }
 
     /// True while events are held.
@@ -325,6 +347,21 @@ mod tests {
 
     use super::*;
     use crate::pipeline::capture::BodyRecord;
+
+    /// bn-4ouw: a retry starts the marks over but keeps what the earlier
+    /// attempt took.
+    #[test]
+    fn a_resend_keeps_what_the_earlier_attempt_took() {
+        let mut sent = SentBody::default();
+        sent.queued(40, &(0..0));
+        sent.wrote(40, Some(40));
+        assert_eq!((sent.taken(), sent.taken_before_retry()), (40, 0));
+        sent.resend();
+        assert_eq!((sent.taken(), sent.taken_before_retry()), (0, 40));
+        sent.wrote(10, None);
+        sent.resend();
+        assert_eq!((sent.taken(), sent.taken_before_retry()), (0, 40));
+    }
 
     fn end(content: BodyContent, observed: u64) -> CaptureEvent {
         CaptureEvent::Body(Box::new(BodyRecord {

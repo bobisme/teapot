@@ -177,6 +177,10 @@ first challenge prints the command that does. See
   holds the first 50; `browser.sandbox_cut_omitted` counts the rest. Its
   URLs are recorded whole and then cut, as every recorded URL in the
   report is. Run the crawl again to cover such a page.
+  The listener also closes as each browser session ends. A request it cuts
+  is tagged `browser-sandbox-unverified`. When the upstream connection had
+  taken some of its bytes, the flow ends `interrupted`: they may have reached
+  the target (`bn-4ouw`).
   Browser profiles and crash reports are redirected to a private temporary
   profile (`bn-1a5`), and stale profiles are swept on startup
   (`bn-19s7`, `f4bdffae`).
