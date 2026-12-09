@@ -129,6 +129,7 @@ use self::driver::{
 use self::explore::{AvoidList, Budget, ExploreConfig, Explorer, PageReport, SkipReason};
 use crate::browser::cdp::{self, Cdp, CdpError};
 use crate::browser::discover::FoundBy;
+use crate::browser::gate::CloseCause;
 use crate::browser::launch::{Killer, LaunchError, LaunchSpec, LiveBrowser, Purpose};
 use crate::browser::profile::Profile;
 use crate::browser::sandbox::{SANDBOX_FIX, SandboxGate, sandbox_off_fix};
@@ -558,7 +559,7 @@ fn launch_failure(error: &LaunchError, removed: bool) -> CrawlFailure {
 /// Ends `browser` and records whether it left nothing behind.
 fn end_browser(mut browser: LiveBrowser, shared: &Shared) {
     // No verified browser runs from here until the next one passes.
-    shared.gate.close();
+    shared.gate.close_for(&CloseCause::Ended);
     let ended = browser.finish();
     let reaped = browser.killer().reaped();
     if !(ended.profile_removed && reaped) {
@@ -1204,7 +1205,7 @@ pub async fn run_in_job(
         },
     });
     // Closed until the first browser passes it.
-    env.gate.close();
+    env.gate.close_for(&CloseCause::Ended);
     let thread_env = ThreadEnv {
         proxy: env.proxy,
         scope: Arc::clone(&env.scope),

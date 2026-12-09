@@ -87,7 +87,7 @@ use super::cdp::{self, Cdp, CdpError};
 use super::census::{self, RendererCensus, Sentinel};
 use super::discover::FoundBy;
 use super::flags::{self, FlagError, FlagInput};
-use super::gate::Census;
+use super::gate::{Census, CloseCause};
 use super::profile::Profile;
 use super::sandbox::{self, RendererReader, SandboxGate};
 use crate::clock::SharedClock;
@@ -670,7 +670,7 @@ impl LiveBrowser {
         if let Some(mut old) = old {
             old.stop();
         }
-        gate.close();
+        gate.close_for(&CloseCause::Recheck);
         let verified = self.settle(true, self.gate_wait).and_then(|report| {
             // The census reads every process once before the gate opens;
             // a renderer started since the reading above settles first.
@@ -750,7 +750,7 @@ impl LiveBrowser {
                 if sandbox::any_unsandboxed(&first.renderers)
                     || (need_one && first.renderers.is_empty())
                 {
-                    gate.close();
+                    gate.close_for(&CloseCause::Unverified(first.detail));
                     self.sandbox_must_hold(need_one)
                 } else {
                     Ok(first)
@@ -767,7 +767,7 @@ impl LiveBrowser {
         );
         drop(sentinel);
         checked.inspect_err(|error| {
-            gate.close();
+            gate.close_for(&CloseCause::Unverified(error.to_string()));
             tracing::warn!(pid = self.pid(), %error, "a browser renderer runs without the sandbox; the gate is closed and the browser is ended");
         })
     }
@@ -1181,7 +1181,7 @@ fn watch_until_end(
             return Ok(watched);
         }
         if let Some(error) = browser.sandbox_failure() {
-            gate.close();
+            gate.close_for(&CloseCause::Unverified(error.to_string()));
             return Err(error);
         }
         // Auto-attached pages start paused: servicing `DevTools` gives each
@@ -1239,7 +1239,7 @@ fn run(
         watch,
     } = spec;
     // Closed until this session's browser passes it.
-    gate.close();
+    gate.close_for(&CloseCause::Ended);
     let headless_run = launch.headless;
     let proxy = flags::proxy_url(launch.proxy);
     let spki_pin = launch.spki_pin.clone();
@@ -1295,7 +1295,7 @@ fn run(
             cancel,
         )
     };
-    gate.close();
+    gate.close_for(&CloseCause::Ended);
     let ended = browser.finish();
     drop(browser);
     let removed = ended.profile_removed;

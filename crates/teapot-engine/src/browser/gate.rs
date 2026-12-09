@@ -82,6 +82,76 @@ use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// Why a gated connection or write was stopped.
 pub const SANDBOX_UNVERIFIED: &str = "browser-sandbox-unverified";
 
+/// Why a close ended the gate's open generation (bn-gwd3).
+///
+/// Every close of an open gate logs its cause and the generation it ends
+/// ([`SandboxGate::close_for`]): a browser's end at `info`, every other
+/// cause at `warn`, so the engine log shows it at its default level. A
+/// connection of the generation reads it back with [`Ticket::closed_by`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseCause {
+    /// The browser is ending (the session is over, or a crawl ends its
+    /// browser): not a sandbox failure.
+    Ended,
+    /// The gate closes while the browser's sandbox is checked again before
+    /// it opens (`LiveBrowser::pass_sandbox_gate`).
+    Recheck,
+    /// A census reading did not hold: what it read (the process it could not
+    /// verify).
+    Census(String),
+    /// The sandbox watcher's last full reading is older than `limit`:
+    /// `gap` is its age, `None` when it never read in full.
+    HeartbeatStale {
+        /// How old the last full reading was.
+        gap: Option<std::time::Duration>,
+        /// The age at which a reading is stale.
+        limit: std::time::Duration,
+    },
+    /// A check of the renderers found one not verified: the reading's
+    /// detail.
+    Unverified(String),
+    /// The sandbox watcher is not running: why.
+    WatcherFailed(String),
+    /// A caller that names no cause ([`SandboxGate::close`]).
+    Unstated,
+}
+
+impl CloseCause {
+    /// Whether the close is a sandbox failure (or may be one), not the
+    /// browser's planned end or a planned check.
+    #[must_use]
+    pub const fn is_failure(&self) -> bool {
+        !matches!(self, Self::Ended | Self::Recheck)
+    }
+}
+
+impl std::fmt::Display for CloseCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ended => f.write_str("the browser is ending"),
+            Self::Recheck => f.write_str("the sandbox is checked again before the gate opens"),
+            Self::Census(what) => write!(f, "a census reading did not hold: {what}"),
+            Self::HeartbeatStale {
+                gap: Some(gap),
+                limit,
+            } => write!(
+                f,
+                "the sandbox watcher's heartbeat is stale: its last full reading is {} ms old (limit {} ms)",
+                gap.as_millis(),
+                limit.as_millis()
+            ),
+            Self::HeartbeatStale { gap: None, limit } => write!(
+                f,
+                "the sandbox watcher's heartbeat is stale: it has not read in full yet (limit {} ms)",
+                limit.as_millis()
+            ),
+            Self::Unverified(detail) => write!(f, "a renderer is not verified: {detail}"),
+            Self::WatcherFailed(why) => write!(f, "the sandbox watcher failed: {why}"),
+            Self::Unstated => f.write_str("no cause stated"),
+        }
+    }
+}
+
 /// A cancellation a close runs ([`Ticket::on_close`]).
 #[derive(Clone)]
 struct Cancel(Arc<dyn Fn() + Send + Sync>);
@@ -117,6 +187,9 @@ struct Inner {
     /// Gated side effects in progress, each under a permit
     /// ([`Ticket::permitted`]); a close waits for none to be left.
     in_flight: AtomicU64,
+    /// The last close of an open gate: the state it ended (generation and
+    /// open bit) and its cause ([`Ticket::closed_by`]).
+    closed_by: Mutex<Option<(u64, CloseCause)>>,
     /// Tests: where the next permitted effect pauses.
     #[cfg(any(test, feature = "test-hooks"))]
     pause: Mutex<Option<(WritePhase, WritePause)>>,
@@ -147,6 +220,20 @@ pub trait Census: Send + Sync {
     /// reads every process again; otherwise the census may answer from what
     /// it verified, as long as it sees every process started since.
     fn holds(&self, full: bool) -> bool;
+
+    /// [`Self::holds`], with why not: the cause the gate's close logs
+    /// (bn-gwd3).
+    ///
+    /// # Errors
+    ///
+    /// The cause, when the census does not hold.
+    fn verdict(&self, full: bool) -> Result<(), CloseCause> {
+        if self.holds(full) {
+            Ok(())
+        } else {
+            Err(CloseCause::Census("the census did not hold".to_owned()))
+        }
+    }
 }
 
 /// A listener the gate switches, held weakly (it lives with its serve loop).
@@ -183,6 +270,7 @@ impl Default for Inner {
             census: Mutex::default(),
             next_task: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
+            closed_by: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             pause: Mutex::new(None),
         }
@@ -345,12 +433,22 @@ impl SandboxGate {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// [`Self::close_for`] with no cause stated (tests, and callers whose
+    /// gate is already closed).
+    pub fn close(&self) {
+        self.close_for(&CloseCause::Unstated);
+    }
+
     /// Closes the gate: every ticket of the generation is invalid from now
     /// on, every cancellation registered under it ([`Ticket::on_close`]) has
     /// run when this returns, its listeners have stopped listening (the
     /// kernel resets every connection still in their backlogs), and every
     /// gated task is woken to drop its connection.
-    pub fn close(&self) {
+    ///
+    /// A close that ends an open generation logs `cause` and the generation
+    /// (bn-gwd3), and records it for the generation's tickets
+    /// ([`Ticket::closed_by`]); a close of a closed gate logs nothing.
+    pub fn close_for(&self, cause: &CloseCause) {
         // A close under a permit would wait for itself (th-2lzhfc).
         debug_assert_eq!(
             PERMITS.with(Cell::get),
@@ -358,6 +456,18 @@ impl SandboxGate {
             "SandboxGate::close called while this thread holds a write permit"
         );
         let listeners = self.lock_listeners();
+        // Opens and closes are serialized by the listeners' lock: the state
+        // read here is the one the flip below ends. The cause is recorded
+        // before the flip, so a ticket that sees itself revoked finds it.
+        let ended = self.0.state.load(Ordering::SeqCst);
+        let was_open = ended & 1 == 1;
+        if was_open {
+            *self
+                .0
+                .closed_by
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some((ended, cause.clone()));
+        }
         self.0.state.fetch_and(!1, Ordering::SeqCst);
         // Every effect that took its permit before the flip has finished
         // once this returns; one after it sees the flip and does nothing.
@@ -383,6 +493,9 @@ impl SandboxGate {
         for waker in wakers.into_values() {
             waker.wake();
         }
+        if was_open {
+            log_close(self.0.id, ended >> 1, cause);
+        }
     }
 
     /// Sets (or, with `None`, removes) the [`Census`] every gated byte
@@ -406,11 +519,13 @@ impl SandboxGate {
         let Some(census) = census.0 else {
             return true;
         };
-        if census.holds(full) {
-            return true;
+        match census.verdict(full) {
+            Ok(()) => true,
+            Err(cause) => {
+                self.close_for(&cause);
+                false
+            }
         }
-        self.close();
-        false
     }
 
     /// A ticket for a connection accepted now; `None` while the gate is
@@ -434,6 +549,23 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    /// Why the gate closed this ticket's generation; `None` while it is
+    /// open, or when a later generation closed since (only the last close
+    /// is kept).
+    #[must_use]
+    pub fn closed_by(&self) -> Option<CloseCause> {
+        let closed = self
+            .gate
+            .0
+            .closed_by
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        closed
+            .as_ref()
+            .filter(|(state, _)| *state == self.state)
+            .map(|(_, cause)| cause.clone())
+    }
+
     /// Whether the gate is still open in this ticket's generation.
     #[must_use]
     pub fn valid(&self) -> bool {
@@ -523,6 +655,17 @@ impl Ticket {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
+    }
+}
+
+/// Logs a close that ended generation `generation` of gate `gate`
+/// (bn-gwd3): the browser's planned end at `info`, every other cause at
+/// `warn`. Both show in the engine log at its default level (`info`).
+fn log_close(gate: u64, generation: u64, cause: &CloseCause) {
+    if cause.is_failure() {
+        tracing::warn!(gate, generation, %cause, "the browser sandbox gate closed");
+    } else {
+        tracing::info!(gate, generation, %cause, "the browser sandbox gate closed");
     }
 }
 
@@ -846,9 +989,109 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GateChecked<S> {
     }
 }
 
+/// Tests: the engine log lines (JSON) `f` writes on this thread, at the
+/// engine's default configuration (`[log]` absent: `info`).
+#[cfg(test)]
+pub(crate) fn engine_log_lines(f: impl FnOnce()) -> Vec<serde_json::Value> {
+    use crate::obs::log::{LogOptions, build};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("engine.log");
+    let clock = crate::clock::SystemClock::shared();
+    let (subscriber, _handle) = build(
+        path.clone(),
+        &teapot_store::config::log::LogConfig::default(),
+        LogOptions::default(),
+        &clock,
+    )
+    .expect("the engine log");
+    tracing::subscriber::with_default(subscriber, f);
+    std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON line"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bn-gwd3: every close of an open gate logs its cause and the
+    /// generation it ends in the engine log at its default level (the
+    /// browser's end at `info`, a failure at `warn`), and the generation's
+    /// tickets read the cause back. A close of a closed gate logs nothing.
+    #[test]
+    fn every_close_of_an_open_gate_logs_its_cause_and_generation() {
+        let gate = SandboxGate::new();
+        let (mut first, mut second) = (None, None);
+        let lines = engine_log_lines(|| {
+            gate.close_for(&CloseCause::Unverified("never open".to_owned()));
+            gate.open();
+            first = gate.ticket();
+            gate.close_for(&CloseCause::Ended);
+            gate.close_for(&CloseCause::WatcherFailed("already closed".to_owned()));
+            gate.open();
+            second = gate.ticket();
+            assert_eq!(second.as_ref().and_then(Ticket::closed_by), None, "open");
+            gate.close_for(&CloseCause::Census(
+                "pid 9: a renderer in seccomp mode 0, not 2 (no filter yet)".to_owned(),
+            ));
+        });
+        let closes: Vec<_> = lines
+            .iter()
+            .filter(|l| l["message"] == "the browser sandbox gate closed")
+            .collect();
+        assert_eq!(closes.len(), 2, "{lines:#?}");
+        assert_eq!(closes[0]["level"], "INFO");
+        assert_eq!(closes[0]["generation"], 1);
+        assert_eq!(closes[0]["cause"], "the browser is ending");
+        assert_eq!(closes[1]["level"], "WARN");
+        assert_eq!(closes[1]["generation"], 2);
+        assert_eq!(
+            closes[1]["cause"],
+            "a census reading did not hold: pid 9: a renderer in seccomp mode 0, not 2 (no filter yet)"
+        );
+        // Only the last close is kept: the first generation's is gone.
+        assert_eq!(first.expect("open").closed_by(), None);
+        let cause = second.expect("open").closed_by().expect("closed");
+        assert!(cause.is_failure());
+        assert!(!CloseCause::Ended.is_failure());
+        assert!(!CloseCause::Recheck.is_failure());
+    }
+
+    /// bn-gwd3: a census that does not hold closes the gate with its
+    /// verdict as the cause.
+    #[test]
+    fn a_census_close_logs_the_census_verdict() {
+        struct Stale;
+        impl Census for Stale {
+            fn holds(&self, _full: bool) -> bool {
+                false
+            }
+            fn verdict(&self, _full: bool) -> Result<(), CloseCause> {
+                Err(CloseCause::HeartbeatStale {
+                    gap: Some(std::time::Duration::from_millis(250)),
+                    limit: std::time::Duration::from_millis(100),
+                })
+            }
+        }
+        let gate = SandboxGate::new();
+        gate.set_census(Some(Arc::new(Stale)));
+        gate.open();
+        let ticket = gate.ticket().expect("open");
+        let lines = engine_log_lines(|| assert!(!ticket.allowed()));
+        assert!(!gate.is_open());
+        assert!(matches!(
+            ticket.closed_by(),
+            Some(CloseCause::HeartbeatStale { .. })
+        ));
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(lines[0]["level"], "WARN");
+        assert_eq!(
+            lines[0]["cause"],
+            "the sandbox watcher's heartbeat is stale: its last full reading is 250 ms old (limit 100 ms)"
+        );
+    }
 
     struct Count(Arc<AtomicU64>);
 

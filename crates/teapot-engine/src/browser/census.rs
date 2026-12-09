@@ -71,7 +71,7 @@ use std::time::Duration;
 
 use teapot_api::commands::browser::SandboxReport;
 
-use super::gate::{Census, SandboxGate};
+use super::gate::{Census, CloseCause, SandboxGate};
 use super::sandbox::{self, RendererReader};
 use crate::clock::SharedClock;
 
@@ -103,7 +103,34 @@ enum Kind {
     /// child renames itself).
     Other,
     /// A renderer without its filter, or a process that could not be read.
-    Unverified,
+    Unverified(Unread),
+}
+
+/// Why a process is [`Kind::Unverified`], for the close's log (bn-gwd3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unread {
+    /// Its `status` could not be read.
+    Status,
+    /// Its `status` has no `Seccomp:` line.
+    NoSeccomp,
+    /// Its `cmdline` could not be read (seccomp mode then).
+    Cmdline(u8),
+    /// A renderer in this seccomp mode (not 2).
+    Renderer(u8),
+}
+
+/// What a census reading that does not hold names: the process and why.
+fn unverified(pid: u32, why: Unread) -> CloseCause {
+    CloseCause::Census(match why {
+        Unread::Status => format!("pid {pid}: its status could not be read"),
+        Unread::NoSeccomp => format!("pid {pid}: its status shows no seccomp mode"),
+        Unread::Cmdline(mode) => {
+            format!("pid {pid}: its command line could not be read; seccomp mode {mode}")
+        }
+        Unread::Renderer(mode) => {
+            format!("pid {pid}: a renderer in seccomp mode {mode}, not 2 (no filter yet)")
+        }
+    })
 }
 
 /// What the census verified at its last full reading.
@@ -180,12 +207,25 @@ impl RendererCensus {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether the heartbeat is fresh (true while not armed).
-    fn fresh(&self) -> bool {
-        self.lock_heartbeat().as_ref().is_none_or(|beat| {
-            beat.last
-                .is_some_and(|last| beat.clock.monotonic().saturating_sub(last) <= beat.stale_after)
-        })
+    /// Whether the heartbeat is fresh (always while not armed).
+    ///
+    /// # Errors
+    ///
+    /// [`CloseCause::HeartbeatStale`] with the last full reading's age.
+    fn fresh(&self) -> Result<(), CloseCause> {
+        let Some((gap, limit)) = self.lock_heartbeat().as_ref().map(|beat| {
+            let gap = beat
+                .last
+                .map(|last| beat.clock.monotonic().saturating_sub(last));
+            (gap, beat.stale_after)
+        }) else {
+            return Ok(());
+        };
+        if gap.is_some_and(|gap| gap <= limit) {
+            Ok(())
+        } else {
+            Err(CloseCause::HeartbeatStale { gap, limit })
+        }
     }
 
     fn beat(&self) {
@@ -211,10 +251,17 @@ impl RendererCensus {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn reading_holds(&self, full: bool) -> bool {
+    fn reading_holds(&self, full: bool) -> Result<(), CloseCause> {
         let Some(procfs) = self.reader.procfs_root() else {
             // A reader without a procfs (tests): its renderers, read now.
-            return !sandbox::any_unsandboxed(&self.reader.read(self.root));
+            return self
+                .reader
+                .read(self.root)
+                .iter()
+                .find(|r| r.seccomp != 2)
+                .map_or(Ok(()), |r| {
+                    Err(unverified(r.pid, Unread::Renderer(r.seccomp)))
+                });
         };
         let mut known = self.lock();
         if !full
@@ -234,13 +281,13 @@ impl RendererCensus {
                         known.others.remove(&pid);
                         known.filtered.insert(pid);
                     }
-                    Kind::Unverified => {
+                    Kind::Unverified(why) => {
                         known.last_pid = None;
-                        return false;
+                        return Err(unverified(pid, why));
                     }
                 }
             }
-            return true;
+            return Ok(());
         }
         // Read before the listing: a process created after it changes it.
         let last = last_pid(procfs);
@@ -248,7 +295,7 @@ impl RendererCensus {
             last_pid: last,
             ..Known::default()
         };
-        let mut holds = true;
+        let mut holds = Ok(());
         for (pid, kind) in classify_tree(procfs, self.root) {
             match kind {
                 Kind::Gone => {}
@@ -258,10 +305,14 @@ impl RendererCensus {
                 Kind::Other => {
                     fresh.others.insert(pid);
                 }
-                Kind::Unverified => holds = false,
+                Kind::Unverified(why) => {
+                    if holds.is_ok() {
+                        holds = Err(unverified(pid, why));
+                    }
+                }
             }
         }
-        if !holds {
+        if holds.is_err() {
             fresh.last_pid = None;
         }
         *known = fresh;
@@ -271,16 +322,20 @@ impl RendererCensus {
 
 impl Census for RendererCensus {
     fn holds(&self, full: bool) -> bool {
+        self.verdict(full).is_ok()
+    }
+
+    fn verdict(&self, full: bool) -> Result<(), CloseCause> {
         // A cheap check trusts the last full reading only while the
         // watcher keeps reading: a dead or starved watcher fails it.
-        let holds = (full || self.fresh()) && self.reading_holds(full);
-        if holds && full {
-            self.beat();
+        let checked =
+            if full { Ok(()) } else { self.fresh() }.and_then(|()| self.reading_holds(full));
+        match checked {
+            Ok(()) if full => self.beat(),
+            Ok(()) => {}
+            Err(_) => self.tripped.store(true, Ordering::SeqCst),
         }
-        if !holds {
-            self.tripped.store(true, Ordering::SeqCst);
-        }
-        holds
+        checked
     }
 }
 
@@ -329,7 +384,7 @@ fn classify_tree(procfs: &Path, root: u32) -> Vec<(u32, Kind)> {
             {
                 if seen.insert(child) {
                     let kind = kind(procfs, child);
-                    if matches!(kind, Kind::Other | Kind::Unverified) {
+                    if matches!(kind, Kind::Other | Kind::Unverified(_)) {
                         stack.push(child);
                     }
                     out.push((child, kind));
@@ -343,26 +398,26 @@ fn classify_tree(procfs: &Path, root: u32) -> Vec<(u32, Kind)> {
 /// What the process `pid` is now.
 fn kind(procfs: &Path, pid: u32) -> Kind {
     let dir = procfs.join(pid.to_string());
-    let gone_or_unverified = || {
+    let gone_or_unverified = |why| {
         if dir.exists() {
-            Kind::Unverified
+            Kind::Unverified(why)
         } else {
             Kind::Gone
         }
     };
     let Ok(status) = fs::read_to_string(dir.join("status")) else {
-        return gone_or_unverified();
+        return gone_or_unverified(Unread::Status);
     };
-    match sandbox::seccomp_mode(&status) {
+    let mode = match sandbox::seccomp_mode(&status) {
         Some(2) => return Kind::Filtered,
-        Some(_) => {}
-        None => return Kind::Unverified,
-    }
+        Some(mode) => mode,
+        None => return Kind::Unverified(Unread::NoSeccomp),
+    };
     let Ok(cmdline) = fs::read(dir.join("cmdline")) else {
-        return gone_or_unverified();
+        return gone_or_unverified(Unread::Cmdline(mode));
     };
     if sandbox::is_renderer(&cmdline) {
-        Kind::Unverified
+        Kind::Unverified(Unread::Renderer(mode))
     } else {
         Kind::Other
     }
@@ -414,7 +469,8 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(failed) = self.failed() {
-            self.gate.close();
+            self.gate
+                .close_for(&CloseCause::Unverified(failed.report.detail.clone()));
             return Err(failed);
         }
         let reader = &self.census.reader;
@@ -426,10 +482,12 @@ impl Shared {
         if !unverified {
             return Ok(first);
         }
-        // Close first.
+        // Close first. A census that tripped closed the gate already, and
+        // its close logged why (bn-gwd3).
         self.census.tripped.store(true, Ordering::SeqCst);
-        self.gate.close();
-        tracing::warn!(pid = root, detail = %first.detail, "a browser renderer is not verified; the gate is closed while it is read again");
+        self.gate
+            .close_for(&CloseCause::Unverified(first.detail.clone()));
+        tracing::warn!(pid = root, detail = %first.detail, "the browser sandbox gate is closed while the renderers are read again");
         let began = self.clock.monotonic();
         loop {
             let waited = self.clock.monotonic().saturating_sub(began);
@@ -521,7 +579,9 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
             .get_or_insert(failed);
         self.census.tripped.store(true, Ordering::SeqCst);
-        self.gate.close();
+        self.gate.close_for(&CloseCause::WatcherFailed(
+            "its thread ended while the browser runs".to_owned(),
+        ));
         tracing::error!(
             pid = self.census.root,
             "the browser's sandbox watcher stopped; the gate is closed and the browser is ended"
@@ -587,7 +647,9 @@ impl Sentinel {
         });
         let refuse = |why: String| {
             shared.stop.store(true, Ordering::SeqCst);
-            shared.gate.close();
+            shared
+                .gate
+                .close_for(&CloseCause::WatcherFailed(why.clone()));
             shared.gate.set_census(None);
             tracing::error!(%why, "the browser's sandbox watcher is not running; the gate stays closed");
             Err(why)
@@ -656,7 +718,7 @@ impl Sentinel {
             thread.thread().unpark();
             let _ = thread.join();
         }
-        self.shared.gate.close();
+        self.shared.gate.close_for(&CloseCause::Ended);
         self.shared.gate.set_census(None);
     }
 }
@@ -760,6 +822,12 @@ mod tests {
                 .is_some_and(JoinHandle::is_finished)
         });
         assert!(!gate.is_open(), "a dead watcher left the gate open");
+        // bn-gwd3: the close names the watcher.
+        assert!(
+            matches!(ticket.closed_by(), Some(CloseCause::WatcherFailed(_))),
+            "{:?}",
+            ticket.closed_by()
+        );
         assert!(!ticket.allowed(), "a write passed after the watcher died");
         assert!(sentinel.failed().is_some(), "the failure is not sticky");
         assert!(sentinel.recheck(false).is_err());
@@ -802,6 +870,89 @@ mod tests {
         eventually("reopened", || gate.is_open());
         assert!(!ticket.valid());
         drop(sentinel);
+    }
+
+    /// bn-gwd3: the browser's end (the sentinel stopped) closes the gate as
+    /// an end, not as a sandbox failure.
+    #[test]
+    fn a_stopped_sentinel_closes_the_gate_as_the_browser_s_end() {
+        let (gate, mut sentinel) = watched(4_200_003);
+        let ticket = gate.ticket().expect("open");
+        let lines = crate::browser::gate::engine_log_lines(|| sentinel.stop());
+        assert!(!gate.is_open());
+        assert_eq!(ticket.closed_by(), Some(CloseCause::Ended));
+        let close = lines
+            .iter()
+            .find(|l| l["message"] == "the browser sandbox gate closed")
+            .expect("the close is logged");
+        assert_eq!(close["level"], "INFO");
+        assert_eq!(close["cause"], "the browser is ending");
+    }
+
+    /// A clock tests move by hand.
+    #[derive(Debug, Default)]
+    struct HandClock(Mutex<Duration>);
+
+    impl HandClock {
+        fn advance(&self, by: Duration) {
+            *self.0.lock().expect("lock") += by;
+        }
+    }
+
+    impl crate::clock::Clock for HandClock {
+        fn now_utc(&self) -> time::OffsetDateTime {
+            time::macros::datetime!(2026-12-08 12:00:00 UTC)
+        }
+        fn monotonic(&self) -> Duration {
+            *self.0.lock().expect("lock")
+        }
+    }
+
+    /// bn-gwd3: a cheap check after the heartbeat went stale fails with the
+    /// measured age of the last full reading (or none, before the first),
+    /// and the close it causes logs it.
+    #[test]
+    fn a_stale_heartbeat_names_the_age_of_the_last_full_reading() {
+        let census = Arc::new(RendererCensus::new(
+            RendererReader::new(|_| vec![Renderer { pid: 9, seccomp: 2 }]),
+            1,
+        ));
+        let clock = Arc::new(HandClock::default());
+        let shared: SharedClock = clock.clone();
+        census.arm(shared, HEARTBEAT_STALE);
+        assert_eq!(
+            census.verdict(false),
+            Err(CloseCause::HeartbeatStale {
+                gap: None,
+                limit: HEARTBEAT_STALE
+            }),
+            "no full reading yet"
+        );
+        assert_eq!(census.verdict(true), Ok(()), "a full reading beats");
+        clock.advance(HEARTBEAT_STALE);
+        assert_eq!(census.verdict(false), Ok(()), "at the limit: fresh");
+        clock.advance(Duration::from_millis(37));
+        let stale = CloseCause::HeartbeatStale {
+            gap: Some(HEARTBEAT_STALE + Duration::from_millis(37)),
+            limit: HEARTBEAT_STALE,
+        };
+        assert_eq!(census.verdict(false), Err(stale.clone()));
+        assert!(census.tripped());
+
+        let gate = SandboxGate::new();
+        let as_census: Arc<dyn Census> = census;
+        gate.set_census(Some(as_census));
+        gate.open();
+        let ticket = gate.ticket().expect("open");
+        let lines = crate::browser::gate::engine_log_lines(|| assert!(!ticket.allowed()));
+        assert_eq!(ticket.closed_by(), Some(stale));
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(lines[0]["level"], "WARN");
+        assert_eq!(lines[0]["generation"], 1);
+        assert_eq!(
+            lines[0]["cause"],
+            "the sandbox watcher's heartbeat is stale: its last full reading is 137 ms old (limit 100 ms)"
+        );
     }
 
     /// th-c9r3rj: a watcher whose thread cannot start leaves the gate
@@ -974,7 +1125,15 @@ done"#;
         assert!(!census.tripped());
         tree.start("r");
         tree.wait_for_renderer();
-        assert!(!census.holds(false), "the new renderer was not seen");
+        // bn-gwd3: the reading names the renderer it could not verify.
+        let renderer = sandbox::renderers_in(Path::new("/proc"), tree.pid())[0].pid;
+        assert_eq!(
+            census.verdict(false),
+            Err(CloseCause::Census(format!(
+                "pid {renderer}: a renderer in seccomp mode 0, not 2 (no filter yet)"
+            ))),
+            "the new renderer was not seen"
+        );
         assert!(census.tripped());
         assert!(!census.holds(true));
     }
@@ -1012,7 +1171,12 @@ done"#;
             .lock()
             .expect("lock")
             .push(Renderer { pid: 8, seccomp: 0 });
-        assert!(!census.holds(false));
+        assert_eq!(
+            census.verdict(false),
+            Err(CloseCause::Census(
+                "pid 8: a renderer in seccomp mode 0, not 2 (no filter yet)".to_owned()
+            ))
+        );
         assert!(census.tripped());
         shown.lock().expect("lock").clear();
         assert!(census.holds(false));
