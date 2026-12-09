@@ -273,11 +273,19 @@ pub struct ScanPlanned {
     /// What `--methods all` would add (zero with it).
     pub methods_all_adds: Bound,
     /// What was not planned, by reason (`method`, `class`,
-    /// `ambient-covered`, `no-check`, ...).
+    /// `ambient-covered`, `no-check`, ...). The first [`LISTED`] reasons.
     pub skipped: Vec<ReasonCount>,
+    /// Reasons past the [`LISTED`] in `skipped` (the list is truncated).
+    /// Absent when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_omitted: u64,
     /// Extraction notes (`body-too-large`, ...) by note, counted in
-    /// endpoints.
+    /// endpoints. The first [`LISTED`] notes.
     pub notes: Vec<ReasonCount>,
+    /// Notes past the [`LISTED`] in `notes` (the list is truncated).
+    /// Absent when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub notes_omitted: u64,
     /// How long the plan takes at the rate in force; absent from
     /// a report stored before it was counted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -694,8 +702,15 @@ pub struct ScanReport {
     pub settings: ScanSettings,
     /// The plan and its estimate.
     pub plan: ScanPlanned,
-    /// The planned endpoints (the first [`LISTED`]).
+    /// The planned endpoints: the first [`LISTED`] of the `plan.endpoints`
+    /// there are. The scan runs them all; only the list is cut.
     pub endpoints: Vec<ScanEndpoint>,
+    /// Planned endpoints past the [`LISTED`] in `endpoints` (the list is
+    /// truncated), so `plan.endpoints` is `endpoints.len()` plus this. They
+    /// are scanned like the rest; to see one, scan a narrower target with
+    /// `scan start <target> --dry-run`. Absent when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub endpoints_omitted: u64,
     /// Progress through the work.
     pub progress: ScanProgress,
     /// Uncaught active check errors, grouped by check id and reason. First 20
@@ -857,6 +872,7 @@ impl Command for ScanStart {
         "settings",
         "plan",
         "endpoints",
+        "endpoints_omitted",
         "progress",
         "check_error_details",
         "check_errors_omitted",
@@ -993,6 +1009,7 @@ impl Command for ScanStatus {
         "session",
         "plan",
         "endpoints",
+        "endpoints_omitted",
         "progress",
         "check_error_details",
         "check_errors_omitted",

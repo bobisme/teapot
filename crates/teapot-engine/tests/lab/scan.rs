@@ -3042,3 +3042,36 @@ fn with_concurrency_8_no_two_delay_requests_are_ever_in_flight_at_one_host() {
     );
     lab.stop();
 }
+
+/// bn-2thy: a plan with more endpoints than the list holds says so: the
+/// report lists `LISTED`, `plan.endpoints` is the whole count, and
+/// `endpoints_omitted` is the difference. A plan that fits has no field.
+#[test]
+fn a_plan_with_more_endpoints_than_the_list_holds_counts_the_rest() {
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::ZERO);
+    let listed = teapot_api::commands::scan::LISTED;
+    let total = listed + 11;
+    let names: Vec<String> = (0..total).map(|n| format!("e{n}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    peer_flows(&lab, &peer, &names);
+    let dry = lab.ok(
+        "scan.start",
+        &json!({"target": peer_target(&peer), "checks": "lab.report", "dry_run": true}),
+    );
+    assert_eq!(dry["plan"]["endpoints"], total, "{dry}");
+    assert_eq!(
+        dry["endpoints"].as_array().expect("list").len(),
+        listed,
+        "{dry}"
+    );
+    assert_eq!(dry["endpoints_omitted"], total - listed, "{dry}");
+
+    let small = lab.ok(
+        "scan.start",
+        &json!({"target": format!("{}e0", peer_target(&peer)),
+                "checks": "lab.report", "dry_run": true}),
+    );
+    assert!(small.get("endpoints_omitted").is_none(), "{small}");
+    assert!(small["plan"].get("skipped_omitted").is_none(), "{small}");
+}

@@ -257,13 +257,15 @@ impl Skipped {
 /// endpoint (each would have run it once).
 #[must_use]
 pub fn with_skip(mut planned: ScanPlanned, skipped: Option<&Skipped>) -> ScanPlanned {
-    if let Some(s) = skipped
-        && planned.skipped.len() < LISTED
-    {
-        planned.skipped.push(ReasonCount {
-            reason: s.reason.to_owned(),
-            count: planned.endpoints,
-        });
+    if let Some(s) = skipped {
+        if planned.skipped.len() < LISTED {
+            planned.skipped.push(ReasonCount {
+                reason: s.reason.to_owned(),
+                count: planned.endpoints,
+            });
+        } else {
+            planned.skipped_omitted = planned.skipped_omitted.saturating_add(1);
+        }
     }
     planned
 }

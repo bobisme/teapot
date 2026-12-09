@@ -251,6 +251,7 @@ fn scan_report(job: Option<u64>, methods_all: bool) -> ScanReport {
             ..ScanPlanned::default()
         },
         endpoints: Vec::new(),
+        endpoints_omitted: 0,
         progress: ScanProgress::default(),
         check_error_details: Vec::new(),
         check_errors_omitted: 0,

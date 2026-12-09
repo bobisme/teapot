@@ -882,6 +882,7 @@ fn planned_of(plan: &ScanPlan, max_requests: u64, left: Option<u64>) -> ScanPlan
             count: *count,
         })
         .collect();
+    let skipped_omitted = skipped.len().saturating_sub(LISTED) as u64;
     skipped.truncate(LISTED);
     let mut notes: Vec<ReasonCount> = e
         .notes
@@ -894,6 +895,7 @@ fn planned_of(plan: &ScanPlan, max_requests: u64, left: Option<u64>) -> ScanPlan
             count: n.endpoints,
         })
         .collect();
+    let notes_omitted = notes.len().saturating_sub(LISTED) as u64;
     notes.truncate(LISTED);
     ScanPlanned {
         endpoints: e.endpoints,
@@ -907,7 +909,9 @@ fn planned_of(plan: &ScanPlan, max_requests: u64, left: Option<u64>) -> ScanPlan
         state_changing: e.state_changing,
         methods_all_adds: e.methods_all_adds,
         skipped,
+        skipped_omitted,
         notes,
+        notes_omitted,
         wall: None,
     }
 }
@@ -1186,6 +1190,7 @@ fn finish(
                 row
             })
             .collect(),
+        endpoints_omitted: plan.endpoints.len().saturating_sub(LISTED) as u64,
         progress: ScanProgress::default(),
         check_error_details: Vec::new(),
         check_errors_omitted: 0,
@@ -1991,6 +1996,7 @@ fn empty(row: &JobRow) -> ScanReport {
         },
         plan: ScanPlanned::default(),
         endpoints: Vec::new(),
+        endpoints_omitted: 0,
         progress: ScanProgress::default(),
         check_error_details: Vec::new(),
         check_errors_omitted: 0,

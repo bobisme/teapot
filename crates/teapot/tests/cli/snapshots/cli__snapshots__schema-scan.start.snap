@@ -751,11 +751,17 @@ expression: pretty(schema)
             "description": "What `--methods all` would add (zero with it)."
           },
           "notes": {
-            "description": "Extraction notes (`body-too-large`, ...) by note, counted in\nendpoints.",
+            "description": "Extraction notes (`body-too-large`, ...) by note, counted in\nendpoints. The first [`LISTED`] notes.",
             "items": {
               "$ref": "#/$defs/ReasonCount"
             },
             "type": "array"
+          },
+          "notes_omitted": {
+            "description": "Notes past the [`LISTED`] in `notes` (the list is truncated).\nAbsent when none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "points": {
             "description": "Insertion points planned.",
@@ -768,11 +774,17 @@ expression: pretty(schema)
             "description": "Every stage added up: `exact_if_silent` is what the scan sends when\nno probe reacts and nothing is found, `at_most` the upper bound."
           },
           "skipped": {
-            "description": "What was not planned, by reason (`method`, `class`,\n`ambient-covered`, `no-check`, ...).",
+            "description": "What was not planned, by reason (`method`, `class`,\n`ambient-covered`, `no-check`, ...). The first [`LISTED`] reasons.",
             "items": {
               "$ref": "#/$defs/ReasonCount"
             },
             "type": "array"
+          },
+          "skipped_omitted": {
+            "description": "Reasons past the [`LISTED`] in `skipped` (the list is truncated).\nAbsent when none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "stages": {
             "$ref": "#/$defs/Stages",
@@ -998,11 +1010,17 @@ expression: pretty(schema)
             ]
           },
           "endpoints": {
-            "description": "The planned endpoints (the first [`LISTED`]).",
+            "description": "The planned endpoints: the first [`LISTED`] of the `plan.endpoints`\nthere are. The scan runs them all; only the list is cut.",
             "items": {
               "$ref": "#/$defs/ScanEndpoint"
             },
             "type": "array"
+          },
+          "endpoints_omitted": {
+            "description": "Planned endpoints past the [`LISTED`] in `endpoints` (the list is\ntruncated), so `plan.endpoints` is `endpoints.len()` plus this. They\nare scanned like the rest; to see one, scan a narrower target with\n`scan start <target> --dry-run`. Absent when none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "errors": {
             "description": "Requests written with no whole answer, or that failed.",

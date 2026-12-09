@@ -510,6 +510,7 @@ fn scan_report(job: u64) -> ScanReport {
                 state: "running".to_owned(),
             },
         ],
+        endpoints_omitted: 0,
         progress: ScanProgress {
             endpoints_done: 2,
             endpoints_blocked: 1,
