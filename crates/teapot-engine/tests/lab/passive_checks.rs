@@ -27,7 +27,7 @@ use teapot_api::registry::{ClientKind, CollectItems, Confirmation};
 use teapot_api::socket::client::{ClientConfig, Connection};
 use teapot_api::socket::protocol::Hello;
 use teapot_core::dirs::Env;
-use teapot_core::flow::{Destination, Origin, Scheme};
+use teapot_core::flow::{Destination, FlowId, Origin, Scheme};
 
 use teapot_engine::checks::passive::{
     CheckCounters, PassiveStatus, ReplayReport, ReplayRequest, replay,
@@ -176,6 +176,27 @@ fn get(listener: SocketAddr, host: &str, path: &str) -> u16 {
 /// One request sent by teapot itself as origin `scan` (what a scan job's
 /// sends record), through the engine's replay client.
 fn send_as_scan(started: &Started, origin: SocketAddr, path: &str) {
+    send_as_scan_from(started, origin, path, None);
+}
+
+/// [`send_as_scan`] with `parent` as the send's parent flow: what a scan
+/// job's sends record (the base flow the payload was written into).
+fn send_as_scan_from(started: &Started, origin: SocketAddr, path: &str, parent: Option<FlowId>) {
+    send_as_scan_tagged(started, origin, path, parent, &[]);
+}
+
+/// [`send_as_scan_from`] with `tags` on the recorded flow: a job retry as
+/// `sessions::sender` records it (`retry:challenge-backend`,
+/// `retry:clearance`, `retry:outcome-unknown`), parented to the attempt it
+/// repeats.
+fn send_as_scan_tagged(
+    started: &Started,
+    origin: SocketAddr,
+    path: &str,
+    parent: Option<FlowId>,
+    tags: &[&str],
+) {
+    let tags: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
     let engine = std::sync::Arc::clone(&started.engine);
     let path = path.to_owned();
     let (tx, rx) = mpsc::channel();
@@ -192,13 +213,26 @@ fn send_as_scan(started: &Started, origin: SocketAddr, path: &str) {
                     host: origin.ip().to_string(),
                     port: origin.port(),
                 },
-                None,
+                parent,
             );
             send.origin = Origin::Scan;
+            send.tags = tags;
             let _ = tx.send(engine.replay.send(&cx, &send).await.is_ok());
         })
         .expect("spawn");
     assert!(rx.recv_timeout(GUARD).expect("sent"), "the scan send");
+}
+
+/// The ids of the flows in the store, oldest first.
+fn flow_ids(project: &Path) -> Vec<u64> {
+    let conn = open_read(&ProjectDir::new(project)).expect("reader");
+    let mut stmt = conn
+        .prepare("SELECT id FROM flows ORDER BY id")
+        .expect("prepare");
+    stmt.query_map([], |r| r.get::<_, i64>(0))
+        .expect("query")
+        .map(|r| u64::try_from(r.expect("row")).expect("id"))
+        .collect()
 }
 
 /// Flows in the store, with their origins.
@@ -422,6 +456,333 @@ fn an_error_page_that_only_a_scan_payload_causes_is_reported_once_per_endpoint()
     }
     // The evidence is a scan flow, and the checks sent nothing.
     assert_eq!(testbed.recorder().request_count(), 6);
+    engine.stop();
+}
+
+/// A Java stack trace, as an application's error page prints it.
+const JAVA_TRACE: &str = "java.lang.NullPointerException: Cannot invoke \"Order.getTotal()\" because \"order\" is null\n\
+\tat com.example.shop.OrderService.total(OrderService.java:88)\n\
+\tat com.example.shop.OrderController.show(OrderController.java:41)\n\
+\tat org.springframework.web.servlet.FrameworkServlet.service(FrameworkServlet.java:897)\n";
+
+/// An origin on loopback that answers every path with a quote, a percent
+/// sign or a dot-dot in it with a `500` and [`JAVA_TRACE`], and every other
+/// path with a plain `200`: what an application does when a payload breaks
+/// a route, whatever segment the payload went into.
+fn trace_origin() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = stream.set_read_timeout(Some(GUARD));
+            let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            loop {
+                let mut header = String::new();
+                match reader.read_line(&mut header) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if header == "\r\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            let path = line.split(' ').nth(1).unwrap_or("/");
+            let broken = path.contains('\'') || path.contains('%') || path.contains("..");
+            let (status, body) = if broken {
+                (
+                    "500 Internal Server Error",
+                    format!("<pre>{JAVA_TRACE}</pre>"),
+                )
+            } else {
+                ("200 OK", "ok".to_owned())
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    addr
+}
+
+#[test]
+fn scan_answers_with_a_trace_on_payload_mangled_paths_are_one_finding_per_base_endpoint() {
+    // bn-35as: a scan that writes payloads into path segments sends each to a
+    // path of its own shape. Keyed by the answered flow's own path, every
+    // mangled path was an endpoint and a finding of its own (2,319 on Juice
+    // Shop). A scan answer is keyed by its base flow's endpoint (the send's
+    // parent); the mutated flows stay the evidence.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let origin = trace_origin();
+    let host = origin.to_string();
+    let project = layout(tmp.path(), "", &[]);
+    let engine = Running::start(tmp.path(), &project);
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+    // The base flows, as a browser or a crawl captured them: no trace.
+    assert_eq!(get(engine.started.listener, &host, "/api/Challenges"), 200);
+    assert_eq!(get(engine.started.listener, &host, "/rest/products"), 200);
+    wait_for_flows(&project, 2);
+    let ids = flow_ids(&project);
+    let (challenges, products) = (FlowId(ids[0]), FlowId(ids[1]));
+    // Six payloads into the segments of the first, each answered with a trace.
+    let mangled = [
+        "/api%27))%20OR%20((%271%27=%271/Challenges",
+        "/api/..%2F..%2F..%2Fetc%2Fpasswd",
+        "/api/Challenges%27",
+        "/api/Challenges%22%3E%3Cscript%3E",
+        "/api%27--/Challenges",
+        "/api/..%2F..%2Fwin.ini/Challenges",
+    ];
+    for path in mangled {
+        send_as_scan_from(&engine.started, origin, path, Some(challenges));
+    }
+    // Two into a genuinely different endpoint: a finding of its own.
+    for path in ["/rest/products%27", "/rest/..%2Fproducts"] {
+        send_as_scan_from(&engine.started, origin, path, Some(products));
+    }
+    // A scan send with no base flow keeps its own path.
+    send_as_scan(&engine.started, origin, "/other%27");
+    wait_for_flows(&project, 11);
+    engine.settle(11);
+    let conn = open_read(&ProjectDir::new(&project)).expect("reader");
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.check_id, f.template, f.seen_count, \
+             (SELECT group_concat(e.origin || ':' || e.base, ',') FROM \
+              (SELECT fl.origin, coalesce(json_extract(ev.note, '$.base_flow'), '-') AS base \
+               FROM finding_evidence AS ev JOIN flows AS fl ON fl.id = ev.flow \
+               WHERE ev.finding = f.id ORDER BY ev.flow) AS e) \
+             FROM findings AS f WHERE f.check_id = 'disclosure.stack-trace' ORDER BY f.template",
+        )
+        .expect("prepare");
+    // The base flows' plain answers have findings of their own (headers):
+    // only the trace is counted here.
+    let rows: Vec<(String, String, i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    let templates: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+    assert_eq!(rows.len(), 3, "one finding per base endpoint: {rows:#?}");
+    assert!(templates.contains(&"/api/Challenges"), "{templates:?}");
+    assert!(templates.contains(&"/rest/products"), "{templates:?}");
+    let of = |t: &str| rows.iter().find(|r| r.1 == t).expect("row");
+    // Every mangled answer is evidence of the base endpoint's finding, and
+    // says which base flow it was a payload of.
+    let api = of("/api/Challenges");
+    assert_eq!(api.2, 6, "{api:?}");
+    assert_eq!(api.3, vec![format!("scan:{}", challenges.0); 6].join(","));
+    let rest = of("/rest/products");
+    assert_eq!(rest.2, 2, "{rest:?}");
+    assert_eq!(rest.3, vec![format!("scan:{}", products.0); 2].join(","));
+    // The send with no base flow: its own endpoint, no base named.
+    let other = rows
+        .iter()
+        .find(|r| r.1 != "/api/Challenges" && r.1 != "/rest/products")
+        .expect("the unparented send");
+    assert_eq!((other.2, other.3.as_str()), (1, "scan:-"), "{other:?}");
+    engine.stop();
+}
+
+/// The newest flow's id once `n` flows are stored.
+fn newest_flow(project: &Path, n: usize) -> FlowId {
+    wait_for_flows(project, n);
+    FlowId(*flow_ids(project).last().expect("a flow"))
+}
+
+/// The `disclosure.stack-trace` findings: (host port, template, seen count,
+/// each evidence row's base flow or `-`, oldest evidence first).
+fn trace_findings(project: &Path) -> Vec<(u16, String, i64, Vec<String>)> {
+    let conn = open_read(&ProjectDir::new(project)).expect("reader");
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.port, f.template, f.seen_count, \
+             (SELECT group_concat(e.base, ',') FROM \
+              (SELECT coalesce(json_extract(ev.note, '$.base_flow'), '-') AS base \
+               FROM finding_evidence AS ev WHERE ev.finding = f.id ORDER BY ev.flow) AS e) \
+             FROM findings AS f WHERE f.check_id = 'disclosure.stack-trace' ORDER BY f.id",
+        )
+        .expect("prepare");
+    stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, u16>(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get::<_, String>(3)?
+                .split(',')
+                .map(str::to_owned)
+                .collect(),
+        ))
+    })
+    .expect("query")
+    .collect::<Result<_, _>>()
+    .expect("rows")
+}
+
+#[test]
+fn a_job_retry_of_a_mangled_send_keys_by_the_original_base_and_an_unproven_base_keys_by_itself() {
+    // bn-35as review cr-22l1v5: a job retry (backend switch, clearance,
+    // unknown outcome) is parented to the first attempt, which already
+    // carries the payload. The finding must still key by the original base,
+    // not the first attempt's mangled path. A base that cannot be proven (a
+    // missing or deleted link, another destination) leaves the flow keyed by
+    // its own endpoint.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let origin = trace_origin();
+    let elsewhere = trace_origin();
+    let host = origin.to_string();
+    let project = layout(tmp.path(), "", &[]);
+    let engine = Running::start(tmp.path(), &project);
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+    let mut n = 0;
+    let sent = |n: &mut usize| {
+        *n += 1;
+        newest_flow(&project, *n)
+    };
+    // Retries: each first attempt and its retry go to distinct mangled paths.
+    assert_eq!(get(engine.started.listener, &host, "/api/Challenges"), 200);
+    let base = sent(&mut n);
+    let retries = [
+        (
+            "/api%27/Challenges",
+            "/api%27%27/Challenges",
+            "retry:challenge-backend",
+        ),
+        (
+            "/api/Challenges%27",
+            "/api/Challenges%27--",
+            "retry:clearance",
+        ),
+        (
+            "/api/..%2Fetc/Challenges",
+            "/api/..%2F..%2Fetc/Challenges",
+            "retry:outcome-unknown",
+        ),
+    ];
+    let mut last = base;
+    for (first, retry, tag) in retries {
+        send_as_scan_from(&engine.started, origin, first, Some(base));
+        let attempt = sent(&mut n);
+        send_as_scan_tagged(&engine.started, origin, retry, Some(attempt), &[tag]);
+        last = sent(&mut n);
+    }
+    // A retry of a retry: two active links above the base.
+    send_as_scan_tagged(
+        &engine.started,
+        origin,
+        "/api/Challenges%22",
+        Some(last),
+        &["retry:outcome-unknown"],
+    );
+    sent(&mut n);
+    // A parent that was never stored.
+    send_as_scan_from(&engine.started, origin, "/gone%27/x", Some(FlowId(999_999)));
+    sent(&mut n);
+    // A base deleted before the scan answer is checked.
+    assert_eq!(get(engine.started.listener, &host, "/deleted/base"), 200);
+    let deleted = sent(&mut n);
+    engine.ok("flows.delete", &json!({"target": deleted.0.to_string()}));
+    n -= 1;
+    send_as_scan_from(&engine.started, origin, "/deleted%27/base", Some(deleted));
+    sent(&mut n);
+    // A retry that went to another destination than its first attempt.
+    assert_eq!(get(engine.started.listener, &host, "/rest/products"), 200);
+    let products = sent(&mut n);
+    send_as_scan_from(&engine.started, origin, "/rest%27/products", Some(products));
+    let attempt = sent(&mut n);
+    send_as_scan_tagged(
+        &engine.started,
+        elsewhere,
+        "/rest/products%27",
+        Some(attempt),
+        &["retry:clearance"],
+    );
+    let moved = sent(&mut n);
+    engine.settle(moved.0);
+    let rows = trace_findings(&project);
+    let keyed = |base: FlowId| {
+        rows.iter()
+            .filter(|r| r.3.iter().any(|b| *b == base.0.to_string()))
+            .collect::<Vec<_>>()
+    };
+    // Seven traces under the original base: one finding, every evidence
+    // row naming the original base, never a first attempt.
+    let api = keyed(base);
+    assert_eq!(api.len(), 1, "{rows:#?}");
+    assert_eq!(api[0].1, "/api/Challenges", "{rows:#?}");
+    assert_eq!(api[0].2, 7, "{rows:#?}");
+    assert_eq!(api[0].3, vec![base.0.to_string(); 7], "{rows:#?}");
+    // The first attempt to /rest/products keys by its base; the retry to
+    // another destination keys by itself, on that destination.
+    let rest = keyed(products);
+    assert_eq!(rest.len(), 1, "{rows:#?}");
+    assert_eq!(
+        (rest[0].0, rest[0].1.as_str(), rest[0].2),
+        (origin.port(), "/rest/products", 1)
+    );
+    let unbased: Vec<_> = rows.iter().filter(|r| r.3 == ["-"]).collect();
+    assert_eq!(unbased.len(), 3, "missing, deleted, moved: {rows:#?}");
+    assert!(
+        unbased.iter().any(|r| r.0 == elsewhere.port()),
+        "the moved retry is on its own destination: {rows:#?}"
+    );
+    assert!(
+        unbased
+            .iter()
+            .all(|r| r.1 != "/api/Challenges" && r.1 != "/rest/products"),
+        "{rows:#?}"
+    );
+    assert_eq!(rows.len(), 5, "{rows:#?}");
+    engine.stop();
+}
+
+#[test]
+fn a_base_out_of_the_current_scope_is_not_used_as_the_key() {
+    // bn-35as review cr-22l1v5: the base names the finding's endpoint, so it
+    // must be in scope now, like the evidence flow. A child in scope whose
+    // base the scope no longer covers keys by its own endpoint.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let origin = trace_origin();
+    let host = origin.to_string();
+    let project = layout(tmp.path(), "", &[]);
+    let engine = Running::start(tmp.path(), &project);
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+    assert_eq!(get(engine.started.listener, &host, "/api/Users"), 200);
+    let outside = newest_flow(&project, 1);
+    // Narrow the scope: /api/Users itself is out, paths under it are in.
+    engine.ok("scope.remove", &json!({"target": "127.0.0.1"}));
+    engine.ok(
+        "scope.add",
+        &json!({"target": "127.0.0.1", "path": "/api/Users/*"}),
+    );
+    assert_eq!(get(engine.started.listener, &host, "/api/Users/me"), 200);
+    let inside = newest_flow(&project, 2);
+    send_as_scan_from(
+        &engine.started,
+        origin,
+        "/api/Users/%27%20OR%201=1--",
+        Some(outside),
+    );
+    send_as_scan_from(&engine.started, origin, "/api/Users/me%27", Some(inside));
+    wait_for_flows(&project, 4);
+    engine.settle(4);
+    let rows = trace_findings(&project);
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    // The base out of scope: the child's own endpoint, no base named.
+    let own: Vec<_> = rows.iter().filter(|r| r.3 == ["-"]).collect();
+    assert_eq!(own.len(), 1, "{rows:#?}");
+    assert_ne!(own[0].1, "/api/Users", "{rows:#?}");
+    // The base in scope: keyed by it.
+    let based: Vec<_> = rows
+        .iter()
+        .filter(|r| r.3 == [inside.0.to_string()])
+        .collect();
+    assert_eq!(based.len(), 1, "{rows:#?}");
+    assert_eq!(based[0].1, "/api/Users/me", "{rows:#?}");
     engine.stop();
 }
 

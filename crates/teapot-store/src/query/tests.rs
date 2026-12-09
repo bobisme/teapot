@@ -1650,6 +1650,95 @@ fn reading_a_flow_back_gives_what_was_stored() {
 }
 
 #[test]
+fn lineage_reads_one_row_and_never_the_websocket_transcript_or_the_response() {
+    // bn-35as review cr-22l1v5: the passive runner walks a scan answer's
+    // parent chain once per answer. A base with a big WebSocket transcript
+    // must not be read whole for each of its many active children.
+    const MESSAGES: u64 = 3_000;
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let mut flow = random_flow(&mut Rng(0x35a5_0001));
+    flow.request.line = Some(RequestLine {
+        method: WireBytes(b"GET".to_vec()),
+        target: WireBytes(b"/socket?room=1".to_vec()),
+        version: HttpVersion::Http11,
+    });
+    flow.websocket = Some(
+        (0..MESSAGES)
+            .map(|seq| WsMessage {
+                seq,
+                direction: WsDirection::ServerToClient,
+                opcode: WsOpcode::Text,
+                payload: Body::complete_bytes(vec![b'x'; 512]),
+                provenance: WsProvenance::Relayed,
+                received_payload: None,
+                at: T0,
+            })
+            .collect(),
+    );
+    let tx = writer.sender();
+    let id = store(&tx, &flow);
+    committed(&writer);
+    let reader = FlowReader::open(&dir).expect("reader");
+    let full = reader.get(id).expect("get").expect("flow");
+    assert_eq!(
+        full.websocket.as_ref().map(Vec::len),
+        usize::try_from(MESSAGES).ok()
+    );
+    let lineage = reader.lineage(id).expect("lineage").expect("flow");
+    assert_eq!(
+        (
+            lineage.origin,
+            lineage.parent,
+            &lineage.destination,
+            &lineage.request.line,
+            &lineage.request.headers,
+            &lineage.connection.connect_authority,
+        ),
+        (
+            full.origin,
+            full.parent,
+            &full.destination,
+            &full.request.line,
+            &full.request.headers,
+            &full.connection.connect_authority,
+        )
+    );
+    assert!(lineage.websocket.is_none() && lineage.response.is_none());
+    assert!(lineage.request.body.is_none());
+    // Make every row lineage must not read unreadable: the WebSocket
+    // messages and the response. The full read now fails; lineage does not,
+    // so it never touched them.
+    {
+        let conn = rusqlite::Connection::open(dir.db_path()).expect("writable");
+        conn.busy_timeout(Duration::from_secs(10)).expect("busy");
+        let rowid = id.to_rowid().expect("rowid");
+        let broken = conn
+            .execute(
+                "UPDATE ws_messages SET opcode = 'not-an-opcode' WHERE flow_id = ?1",
+                [rowid],
+            )
+            .expect("break ws");
+        assert_eq!(u64::try_from(broken).ok(), Some(MESSAGES));
+        conn.execute(
+            "UPDATE messages SET anomalies = 'not json' WHERE flow_id = ?1 AND kind <> 'request'",
+            [rowid],
+        )
+        .expect("break response");
+    }
+    assert!(
+        reader.get(id).is_err(),
+        "the full read sees the broken rows"
+    );
+    let again = reader
+        .lineage(id)
+        .expect("lineage reads none of them")
+        .expect("flow");
+    assert_eq!(again.request.line, full.request.line);
+    assert!(reader.lineage(FlowId(999_999)).expect("lineage").is_none());
+}
+
+#[test]
 fn websocket_history_is_paged_and_high_sequences_are_looked_up_directly() {
     const INITIAL: u64 = 2_049;
     const APPENDED: u64 = 17;

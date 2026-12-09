@@ -500,6 +500,109 @@ pub(super) fn flow(
     }))
 }
 
+/// The columns [`lineage`] reads: the flow row's identity and destination,
+/// and the request's line and headers. One row, no other table.
+const LINEAGE_SQL: &str = "SELECT f.state, f.origin, f.provenance, f.parent, f.started_at, \
+     f.scheme, f.host, f.port, f.connection, m.method, m.target, m.version, m.headers, m.started_at \
+     FROM flows AS f LEFT JOIN messages AS m ON m.flow_id = f.id AND m.kind = 'request' \
+     WHERE f.id = ?1 LIMIT 1";
+
+/// Flow `id` with only what a parent-chain walk needs: state, origin,
+/// provenance, parent, destination, connection facts (a damaged value reads
+/// as none, as for [`Depth::Filter`]), and the request line and headers.
+/// It reads one joined row and nothing else: no response, no sent copies,
+/// no body (bytes or live pieces), no trailers, raw head or anomalies, no
+/// tags, no certificate chain and no WebSocket message (`websocket` is
+/// `None` even for a WebSocket flow), so its cost does not grow with what
+/// the flow carries. `None` when there is no such flow.
+pub(super) fn lineage(conn: &Connection, id: FlowId) -> Result<Option<Flow>, QueryError> {
+    type LineageRow = (
+        (String, String, String, Option<i64>, i64),
+        (Option<String>, Option<String>, Option<i64>, String),
+        (
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<i64>,
+        ),
+    );
+    let rowid = id.to_rowid().ok_or_else(|| bad(id, "id out of range"))?;
+    let row: Option<LineageRow> = conn
+        .prepare_cached(LINEAGE_SQL)?
+        .query_row([rowid], |r| {
+            Ok((
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?),
+                (r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?),
+            ))
+        })
+        .optional()?;
+    let Some((
+        (state, origin, provenance, parent, started_at),
+        (scheme, host, port, connection),
+        (method, target, version, headers, request_started),
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let state: FlowState = state
+        .parse()
+        .map_err(|_| bad(id, format!("unknown state {state:?}")))?;
+    let origin: Origin = origin
+        .parse()
+        .map_err(|_| bad(id, format!("unknown origin {origin:?}")))?;
+    let provenance: Provenance = provenance
+        .parse()
+        .map_err(|_| bad(id, format!("unknown provenance {provenance:?}")))?;
+    let destination = match (scheme, host, port) {
+        (Some(scheme), Some(host), Some(port)) => Some(Destination {
+            scheme: scheme
+                .parse::<Scheme>()
+                .map_err(|_| bad(id, format!("unknown scheme {scheme:?}")))?,
+            host,
+            port: u16::try_from(port).map_err(|_| bad(id, "port out of range"))?,
+        }),
+        _ => None,
+    };
+    let connection: ConnectionFacts = serde_json::from_str(&connection).unwrap_or_default();
+    let request = match headers {
+        None => empty_request(time_of(started_at)),
+        Some(headers) => {
+            let mut request = empty_request(time_of(request_started.unwrap_or(started_at)));
+            request.headers =
+                Headers::from_blob(&headers).map_err(|e| bad(id, format!("header blob: {e}")))?;
+            if let (Some(method), Some(target), Some(version)) = (method, target, version) {
+                request.line = Some(RequestLine {
+                    method: WireBytes(method),
+                    target: WireBytes(target),
+                    version: HttpVersion::from_bytes(&version),
+                });
+            }
+            request
+        }
+    };
+    Ok(Some(Flow {
+        id,
+        state,
+        origin,
+        parent: parent.and_then(FlowId::from_rowid),
+        provenance,
+        destination,
+        connection,
+        http_version: None,
+        h2_stream: None,
+        request,
+        request_sent: None,
+        response: None,
+        response_sent: None,
+        tunnel: None,
+        websocket: None,
+        error: None,
+        annotations: Annotations::default(),
+    }))
+}
+
 /// The largest live body read back whole ([`live_pieces`]): the default
 /// capture limit, which bounds what the writer keeps of one body. A hostile
 /// database must not make a read allocate without a bound.

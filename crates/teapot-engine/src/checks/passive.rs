@@ -566,6 +566,9 @@ fn ready(state: &str, has_status: bool, request_done: bool) -> bool {
 /// that only a payload causes (a traceback, a debugger) is the application's
 /// own disclosure, whoever sent the request; the finding is one per endpoint
 /// and point, as for any flow (the store merges repeats and caps evidence).
+/// The endpoint is the scan's base request's (its nearest ancestor that is
+/// not active traffic, see [`Checked::base`]), not the payload-mangled path: a scan that mutates path
+/// segments would otherwise make each answer an endpoint of its own (bn-35as).
 /// Every other check stays off scan flows: headers, cookies and banners
 /// would be judged again for each of thousands of payloads. `[checks]
 /// passive-origins = true` runs every check on them, as before.
@@ -606,9 +609,83 @@ pub fn skipped_origin(origin: &str) -> bool {
 
 /// A flow as the checks see it, or why it is not checked.
 enum Loaded {
-    Check(Arc<FlowSnapshot>),
+    Check(Checked),
     OutOfScope,
     Gone,
+}
+
+/// A flow to check, and the flow its findings are keyed by.
+struct Checked {
+    snapshot: Arc<FlowSnapshot>,
+    /// For teapot's own active traffic (scan, fuzz, race, minimise): the
+    /// canonical base, the nearest ancestor on the parent chain that is not
+    /// itself active traffic (the unmutated request the payload was written
+    /// into). A finding on such a flow is recorded against the base's
+    /// endpoint, with the flow itself as evidence (bn-35as): a payload in a
+    /// path segment changes the shape, and each mangled path would otherwise
+    /// be an endpoint of its own. See [`base_of`] for when there is none.
+    base: Option<Arc<Flow>>,
+}
+
+/// Parent links [`base_of`] follows at most. A scan send is one link from
+/// its base; each job retry (challenge backend switch, clearance, unknown
+/// outcome) adds one more, parented to the attempt it repeats.
+const MAX_BASE_HOPS: usize = 8;
+
+/// The canonical base of an active-origin `flow` ([`Checked::base`]).
+///
+/// It walks the parent chain past every active-origin ancestor: a job retry
+/// is parented to the first attempt, which already carries the payload, so
+/// the direct parent is not enough. `None` (the flow keeps its own
+/// endpoint, as before bn-35as) for a flow that is not active traffic, and
+/// when no base is proven: a link is missing or deleted, a hop goes to
+/// another destination, the chain loops or is longer than
+/// [`MAX_BASE_HOPS`], it ends at an active flow (a `--macro` scan's base is
+/// its own baseline sample, itself a scan flow), the base is out of the
+/// current scope, or a link cannot be read. Each link is read with
+/// [`FlowReader::lineage`], one row and never the link's response, bodies or
+/// WebSocket messages. A fallback is logged at debug level with its reason.
+/// The reader's scope must be set.
+fn base_of(reader: &FlowReader, flow: &Flow) -> Option<Arc<Flow>> {
+    if !flow.origin.is_active() {
+        return None;
+    }
+    let destination = flow.destination.as_ref()?;
+    let fallback = |reason: &str| {
+        tracing::debug!(flow = %flow.id, reason, "passive: no base flow, keyed by the flow itself");
+        None
+    };
+    let mut seen = vec![flow.id];
+    let mut next = flow.parent;
+    for _ in 0..MAX_BASE_HOPS {
+        let Some(id) = next else {
+            return fallback(if seen.len() == 1 {
+                "no-parent"
+            } else {
+                "active-root"
+            });
+        };
+        if seen.contains(&id) {
+            return fallback("cycle");
+        }
+        seen.push(id);
+        let hop = match reader.lineage(id) {
+            Ok(Some(hop)) => hop,
+            Ok(None) => return fallback("missing"),
+            Err(_) => return fallback("unreadable"),
+        };
+        if hop.destination.as_ref() != Some(destination) {
+            return fallback("other-destination");
+        }
+        if !hop.origin.is_active() {
+            if reader.flow_in_scope(&hop) != Some(true) {
+                return fallback("out-of-scope");
+            }
+            return Some(Arc::new(hop));
+        }
+        next = hop.parent;
+    }
+    fallback("too-deep")
 }
 
 /// Loads flow `id` with bodies cut to `body` bytes: a cut body is marked
@@ -630,14 +707,18 @@ fn load(
         return Ok(Loaded::OutOfScope);
     }
     flow.websocket = None;
+    let base = base_of(reader, &flow);
     let request_body = body_of(reader, &mut flow, MessageKind::Request, body)?;
     let response_body = body_of(reader, &mut flow, MessageKind::Response, body)?;
-    Ok(Loaded::Check(Arc::new(FlowSnapshot {
-        flow,
-        request_body,
-        response_body,
-        in_scope: true,
-    })))
+    Ok(Loaded::Check(Checked {
+        snapshot: Arc::new(FlowSnapshot {
+            flow,
+            request_body,
+            response_body,
+            in_scope: true,
+        }),
+        base,
+    }))
 }
 
 /// One message's decoded body, at most `max` bytes (and the store's read
@@ -883,8 +964,8 @@ async fn decide(
     match loaded {
         Loaded::Gone => shared.status().skipped_other += 1,
         Loaded::OutOfScope => shared.status().skipped_out_of_scope += 1,
-        Loaded::Check(snapshot) => {
-            let coverage = run_flow(cx, ctx, shared, limits, &snapshot, None, only).await?;
+        Loaded::Check(checked) => {
+            let coverage = run_flow(cx, ctx, shared, limits, &checked, None, only).await?;
             if only.is_none() {
                 shared.status().flows_checked += u64::from(coverage.queue_skips == 0);
             }
@@ -1013,11 +1094,13 @@ async fn run_flow(
     ctx: &Arc<EngineCtx>,
     shared: &Shared,
     limits: &PassiveLimits,
-    snapshot: &Arc<FlowSnapshot>,
+    checked: &Checked,
     job: Option<u64>,
     only: Option<&[&str]>,
 ) -> Result<FlowCheckCoverage, Retry> {
-    let coverage = run_checks(cx, ctx, shared, limits, snapshot, job, only).await?;
+    let snapshot = &checked.snapshot;
+    let base = checked.base.as_deref();
+    let coverage = run_checks(cx, ctx, shared, limits, snapshot, base, job, only).await?;
     if job.is_none() && only.is_none() {
         run_leads(cx, ctx, shared, limits, snapshot).await?;
     }
@@ -1193,13 +1276,16 @@ async fn run_leads(
     Ok(())
 }
 
-/// Runs every check on one flow and records what they report.
+/// Runs every check on one flow and records what they report, keyed by
+/// `base` when there is one ([`Checked::base`]).
+#[allow(clippy::too_many_arguments)]
 async fn run_checks(
     cx: &Cx,
     ctx: &Arc<EngineCtx>,
     shared: &Shared,
     limits: &PassiveLimits,
     snapshot: &Arc<FlowSnapshot>,
+    base: Option<&Flow>,
     job: Option<u64>,
     only: Option<&[&str]>,
 ) -> Result<FlowCheckCoverage, Retry> {
@@ -1217,7 +1303,7 @@ async fn run_checks(
         snapshot.flow.id,
         &checks,
         |script, check| call(cx, ctx, limits, script, check, snapshot, &commands),
-        |check, reports| record_check_reports(cx, ctx, &snapshot.flow, job, check, reports),
+        |check, reports| record_check_reports(cx, ctx, &snapshot.flow, base, job, check, reports),
     )
     .await
 }
@@ -1302,6 +1388,7 @@ async fn record_check_reports(
     cx: &Cx,
     ctx: &EngineCtx,
     flow: &Flow,
+    base: Option<&Flow>,
     job: Option<u64>,
     check: &CheckReg,
     reports: Vec<PassiveReport>,
@@ -1310,7 +1397,7 @@ async fn record_check_reports(
     let mut recorded = 0;
     let mut dropped = 0;
     for report in reports {
-        let Some(built) = build_report(&report, flow, job) else {
+        let Some(built) = build_report(&report, flow, base, job) else {
             dropped += 1;
             continue;
         };
@@ -1676,13 +1763,27 @@ fn endpoint_of(flow: &Flow, reach: Reach) -> Option<Endpoint> {
     })
 }
 
-fn build_report(report: &PassiveReport, flow: &Flow, job: Option<u64>) -> Option<CheckReport> {
+/// The finding `report` makes of `flow`, recorded against `base`'s endpoint
+/// when there is a base ([`Checked::base`]) and against `flow`'s otherwise.
+/// The evidence is `flow` either way; with a base, its note names the base
+/// flow (`base_flow`), so the finding shows the answer came to a mutated
+/// request.
+fn build_report(
+    report: &PassiveReport,
+    flow: &Flow,
+    base: Option<&Flow>,
+    job: Option<u64>,
+) -> Option<CheckReport> {
     let reach = match report.scope.as_deref() {
         Some("host") => Reach::Host,
         Some("path") => Reach::Path,
         _ => Reach::Endpoint,
     };
-    let endpoint = endpoint_of(flow, reach)?;
+    let keyed = base.and_then(|b| endpoint_of(b, reach).map(|e| (b.id, e)));
+    let (base_flow, endpoint) = match keyed {
+        Some((id, endpoint)) => (Some(id), endpoint),
+        None => (None, endpoint_of(flow, reach)?),
+    };
     let point = report.point.as_ref().map(|p| match p {
         Value::String(id) => PointRef {
             id: id.clone(),
@@ -1707,10 +1808,16 @@ fn build_report(report: &PassiveReport, flow: &Flow, job: Option<u64>) -> Option
     out.evidence = vec![Evidence {
         flow: Some(flow.id),
         role: EvidenceRole::Evidence,
-        note: match &report.note {
-            None => serde_json::json!({}),
-            Some(v @ Value::Object(_)) => v.clone(),
-            Some(v) => serde_json::json!({ "note": v }),
+        note: {
+            let mut note = match &report.note {
+                None => serde_json::json!({}),
+                Some(v @ Value::Object(_)) => v.clone(),
+                Some(v) => serde_json::json!({ "note": v }),
+            };
+            if let (Some(id), Value::Object(map)) = (base_flow, &mut note) {
+                map.insert("base_flow".to_owned(), Value::from(id.0));
+            }
+            note
         },
     }];
     out.job = job;
@@ -1872,10 +1979,11 @@ pub async fn replay(
                 .await
                 .ok_or(ReplayError::Unavailable)?
                 .map_err(ReplayError::Store)?;
-            let Loaded::Check(snapshot) = loaded else {
+            let Loaded::Check(checked) = loaded else {
                 report.skipped += 1;
                 continue;
             };
+            let snapshot = &checked.snapshot;
             if snapshot.flow.request.line.is_none() {
                 report.skipped += 1;
                 continue;
@@ -1893,7 +2001,7 @@ pub async fn replay(
                     continue;
                 }
             };
-            let coverage = run_flow(cx, ctx, &shared, &limits, &snapshot, request.job, only)
+            let coverage = run_flow(cx, ctx, &shared, &limits, &checked, request.job, only)
                 .await
                 .map_err(|Retry| ReplayError::Unavailable)?;
             report.record_flow(coverage);

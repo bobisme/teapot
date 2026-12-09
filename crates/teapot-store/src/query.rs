@@ -968,6 +968,21 @@ impl FlowReader {
         Ok(flow)
     }
 
+    /// Flow `id` as a parent-chain walk needs it, at a cost that does not
+    /// grow with the flow: origin, parent, destination, connection facts and
+    /// the request line and headers, read from one row. No response, body,
+    /// tag, certificate or WebSocket message is read (`websocket` is `None`
+    /// for every flow). For a flow's lineage and scope only; use
+    /// [`Self::get`] for anything else. `None` when there is no such flow.
+    ///
+    /// # Errors
+    ///
+    /// [`QueryError::Unreadable`] for a row this build cannot read back,
+    /// SQLite errors.
+    pub fn lineage(&self, id: FlowId) -> Result<Option<Flow>, QueryError> {
+        load::lineage(&self.conn, id)
+    }
+
     /// Reads one bounded page of WebSocket message metadata in relay order.
     /// `after` is the sequence returned by the preceding page. `None` means
     /// the flow does not exist; a non-WebSocket flow is represented by a page

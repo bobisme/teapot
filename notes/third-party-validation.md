@@ -76,7 +76,9 @@ traces only; [docs/limits.md](../docs/limits.md) says so.
   the login as a firm finding used the frame as a signature and no longer
   applies; the tentative lead has not been re-run.
   The same run reported 2,319 `disclosure.stack-trace` findings, one per
-  payload-mangled path: bn-35as.
+  payload-mangled path. Fixed by bn-35as: a finding on a scan answer is
+  now keyed by the endpoint of the scan's base flow, and each mangled
+  answer is an evidence row of it.
 
 The output of the re-run is in `target/tpv-8457b` of the workspace that ran
 it; it is not committed.
