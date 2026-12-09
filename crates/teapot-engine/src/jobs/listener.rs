@@ -586,6 +586,8 @@ impl JobSend {
 enum ConnectDenied {
     Refused(JobRefusal),
     Unresolved(String),
+    /// bn-23vf: the browser's sandbox gate cut the resolve.
+    SandboxGate,
 }
 
 impl JobTraffic {
@@ -970,6 +972,16 @@ impl JobTraffic {
             Err(denied) => denied,
         };
         let destination = target.destination(Scheme::Https);
+        if matches!(denied, ConnectDenied::SandboxGate) {
+            // bn-23vf: the gate's cut, recorded within the cut's budget; no
+            // reply: the client's connection's writes are the gate's too.
+            let error = connect::cut_before_tunnel(&target);
+            crate::browser::gate::finalizing();
+            let tag = Some(crate::browser::gate::SANDBOX_UNVERIFIED);
+            self.record_connect(cx, ctx, req, Some(destination), tag, error)
+                .await;
+            return Err(connect::cut_outcome());
+        }
         let (reply, route, tag, error) = match denied {
             ConnectDenied::Refused(refusal) => (
                 local_reply::to_bytes(&refusal.reply()),
@@ -983,14 +995,19 @@ impl JobTraffic {
                 None,
                 message,
             ),
+            ConnectDenied::SandboxGate => unreachable!("recorded above"),
         };
         let ended = match write_all(stream, &reply).await {
             Ok(()) => Ended::Clean,
             Err(e) if crate::stream::is_cancelled(&e) => Ended::Cancelled,
             Err(_) => Ended::ClientGone,
         };
-        self.record_connect(cx, ctx, req, Some(destination), tag, error)
-            .await;
+        if self
+            .record_connect(cx, ctx, req, Some(destination), tag, error)
+            .await
+        {
+            return Err(connect::cut_outcome());
+        }
         Err(ConnectOutcome { route, ended })
     }
 
@@ -1063,6 +1080,7 @@ impl JobTraffic {
                 &what,
             ))),
             Err(Denied::Unresolved(message)) => Err(ConnectDenied::Unresolved(message)),
+            Err(Denied::SandboxGate) => Err(ConnectDenied::SandboxGate),
         }
     }
 
@@ -1084,8 +1102,12 @@ impl JobTraffic {
             "refused ({JOB_RAW_TUNNEL}); the tunnel to {target} would not be intercepted, and a job's listener judges every request; closed"
         );
         let refusal = self.refuse(JOB_RAW_TUNNEL, line, &format!("https://{target}"));
-        self.record_connect(cx, ctx, req, Some(https), None, refusal.line())
-            .await;
+        if self
+            .record_connect(cx, ctx, req, Some(https), None, refusal.line())
+            .await
+        {
+            return connect::cut_outcome();
+        }
         ConnectOutcome {
             route: Route::Refused(JOB_RAW_TUNNEL),
             ended: Ended::Clean,
@@ -1095,6 +1117,12 @@ impl JobTraffic {
     /// Records a refused `CONNECT` with the job's origin: start, head, tag,
     /// end (state `error`). Gives up (unrecorded) when the store does not
     /// take it within [`RECORD_GIVE_UP`].
+    ///
+    /// bn-23vf: all of them go in one batch, or none: a flow is never left
+    /// started alone (a close of the browser's sandbox gate near the
+    /// deadline included). When the gate cut the task before a refusal is
+    /// recorded, its cut is recorded instead (tagged, the refusal named in
+    /// the reason), and `true` comes back.
     async fn record_connect<R, D>(
         &self,
         cx: &Cx,
@@ -1103,61 +1131,115 @@ impl JobTraffic {
         destination: Option<Destination>,
         tag: Option<&'static str>,
         error: String,
-    ) where
+    ) -> bool
+    where
         R: Resolve + 'static,
         D: Dial,
     {
-        let Some(sink) = ctx.capture_sender() else {
-            return;
+        use crate::pipeline::capture::{GiveUp, RecordSink as _, race, race_cut_first};
+        let cut = tag != Some(crate::browser::gate::SANDBOX_UNVERIFIED) && connect::gate_cut_seen();
+        let (tag, error) = if cut {
+            crate::browser::gate::finalizing();
+            (
+                Some(crate::browser::gate::SANDBOX_UNVERIFIED),
+                connect::cut_while_ending(&error),
+            )
+        } else {
+            (tag, error)
         };
-        let record = async {
-            let provenance = self.provenance();
-            let start = FlowStart {
-                http_version: None,
-                h2_stream: None,
-                origin: provenance.origin(),
-                provenance: provenance.policy(),
-                parent: provenance.parent(),
-                started_at: req.request.timing.start,
-                destination,
-                connection: Box::new(req.facts.clone()),
-            };
-            let flow = sink.start_flow(start).await.ok()?;
-            let head = MessageHead::from_request(flow, MessageKind::Request, &req.request);
-            sink.send(Record::Head(Box::new(head))).await.ok()?;
-            let change = AnnotationChange::Job(self.job.id().0);
-            sink.send(Record::Annotate(Annotation { flow, change }))
-                .await
-                .ok()?;
-            for solve_tag in self.solve_tags() {
-                let change = AnnotationChange::AddTag(solve_tag);
-                sink.send(Record::Annotate(Annotation { flow, change }))
-                    .await
-                    .ok()?;
+        let Some(sink) = ctx.capture_sender() else {
+            return cut;
+        };
+        let provenance = self.provenance();
+        let start = FlowStart {
+            http_version: None,
+            h2_stream: None,
+            origin: provenance.origin(),
+            provenance: provenance.policy(),
+            parent: provenance.parent(),
+            started_at: req.request.timing.start,
+            destination,
+            connection: Box::new(req.facts.clone()),
+        };
+        let solve_tags = self.solve_tags();
+        let job = self.job.id().0;
+        let ended_at = ctx.clock.now_utc();
+        // bn-23vf: a revocation seen while the group waits for room makes
+        // it the gate's cut (its reason, read at the revocation): built
+        // anew at each try, so a stale refusal is never admitted.
+        let already_cut = tag == Some(crate::browser::gate::SANDBOX_UNVERIFIED);
+        let cut_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let current = || {
+            let converted = cut_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            converted.map_or_else(
+                || (tag, error.clone()),
+                |cut| (Some(crate::browser::gate::SANDBOX_UNVERIFIED), cut),
+            )
+        };
+        // `with_head` false: the request head left out, for a store bound
+        // it could never fit within.
+        let whole = |flow, with_head: bool| {
+            let mut records = Vec::new();
+            if with_head {
+                let head = MessageHead::from_request(flow, MessageKind::Request, &req.request);
+                records.push(Record::Head(Box::new(head)));
             }
-            if let Some(tag) = tag {
-                let change = AnnotationChange::AddTag(tag.to_owned());
-                sink.send(Record::Annotate(Annotation { flow, change }))
-                    .await
-                    .ok()?;
-            }
-            let end = FlowEnd {
+            let (tag, error) = current();
+            let tags = solve_tags.iter().cloned().chain(tag.map(str::to_owned));
+            let changes = std::iter::once(AnnotationChange::Job(job))
+                .chain(tags.map(AnnotationChange::AddTag));
+            records.extend(changes.map(|change| Record::Annotate(Annotation { flow, change })));
+            records.push(Record::FlowEnd(FlowEnd {
                 flow,
                 state: FlowState::Error,
-                ended_at: ctx.clock.now_utc(),
+                ended_at,
                 error: Some(error),
                 tunnel: None,
-            };
-            sink.send(Record::FlowEnd(end)).await.ok()
+            }));
+            records
         };
-        if asupersync::time::timeout(cx.now(), RECORD_GIVE_UP, record)
-            .await
-            .ok()
-            .flatten()
-            .is_none()
-        {
+        let record =
+            std::future::poll_fn(|task| match sink.poll_start_with(&start, &whole, task) {
+                std::task::Poll::Ready(Some(Ok(_))) => std::task::Poll::Ready(Some(())),
+                std::task::Poll::Ready(_) => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            });
+        // bn-23vf: the one revocation-aware capture wait
+        // (`pipeline::capture::race_cut_first`, `relay::streaming::cut_give_up`). A
+        // close of the browser's sandbox gate while the group waits makes
+        // it the cut's (built anew at each try) and gives it the cut's own
+        // budget (`browser::gate::finalizing`), so the gated task's drain
+        // does not end the wait for room early; the wait's own bound is
+        // within that budget.
+        let mut record = std::pin::pin!(record);
+        let mut deadline = std::pin::pin!(asupersync::time::sleep(cx.now(), RECORD_GIVE_UP));
+        let gate = crate::relay::streaming::cut_give_up(cx, RECORD_GIVE_UP);
+        let recorded = match race_cut_first(record.as_mut(), gate).await {
+            Ok(recorded) => recorded,
+            Err(GiveUp::Cut) => {
+                crate::browser::gate::finalizing();
+                if !already_cut {
+                    *cut_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(connect::cut_while_ending(&error));
+                }
+                // The rest of the same bound: the group is the cut's now.
+                let rest = crate::relay::streaming::deadline_give_up(deadline.as_mut());
+                race(record.as_mut(), rest).await.ok().flatten()
+            }
+            Err(GiveUp::Lose | GiveUp::Skip) => None,
+        };
+        if recorded.is_none() {
             tracing::debug!(job = self.job.id().0, "a refused CONNECT was not recorded");
         }
+        cut || cut_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 }
 

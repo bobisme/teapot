@@ -648,7 +648,8 @@ where
 }
 
 /// Runs `handler` on `conn`; with a sandbox-gate `ticket`, only while it is
-/// valid: a close drops the connection, both sides, at once, and every
+/// valid: a close ends the connection, both sides, at once (its flows end
+/// as the gate's cut first, bn-23vf), and every
 /// write back to the client asks the gate first (`browser::gate`).
 async fn handle_gated<H, S, R, D>(
     handler: &H,

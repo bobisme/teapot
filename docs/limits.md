@@ -187,6 +187,11 @@ first challenge prints the command that does. See
   log names the cause of each close and the gate generation it ends: the
   session's end at `info`; a renderer not verified (its PID), a stale watcher
   heartbeat (its measured age) or a failed watcher at `warn` (`bn-gwd3`).
+  The flow's error names the cause too: a session's end reads "the browser is
+  ending", not a sandbox failure. This holds for a request that waits for
+  its answer, or for more of its body, when the listener closes, over HTTP/1
+  or HTTP/2: its connection ends at once with nothing more sent, and the flow
+  ends then. It is not left `live` until the next engine start (`bn-23vf`).
   Browser profiles and crash reports are redirected to a private temporary
   profile (`bn-1a5`), and stale profiles are swept on startup
   (`bn-19s7`, `f4bdffae`).

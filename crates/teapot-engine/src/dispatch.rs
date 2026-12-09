@@ -116,6 +116,18 @@ impl MinterSlot {
     }
 }
 
+impl MinterSlot {
+    /// Tests (bn-23vf): takes the minter out; the engine runs without a CA
+    /// from then on.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn take(&self) -> Option<Arc<Minter>> {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
 impl std::fmt::Debug for MinterSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("MinterSlot")

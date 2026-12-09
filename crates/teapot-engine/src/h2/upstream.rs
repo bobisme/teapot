@@ -77,6 +77,13 @@ pub(crate) enum Failure {
     Withheld(String),
     #[error("{0}")]
     Invalid(&'static str),
+    /// bn-23vf: the browser's sandbox gate refused the connection's I/O
+    /// (`crate::browser::gate`; the driver's [`Driver::gate_cut`]).
+    #[error(
+        "the browser's sandbox gate closed the HTTP/2 connection ({})",
+        crate::browser::gate::SANDBOX_UNVERIFIED
+    )]
+    SandboxGate,
 }
 
 fn invalid_output(error: &DriverError) -> Failure {
@@ -737,11 +744,97 @@ pub(crate) struct RaceRelease {
     pub released_at: Option<Duration>,
 }
 
+/// Tests (bn-23vf): the next [`Connection::open`] pauses at a phase, so a
+/// test can close the sandbox gate in a window no I/O marks.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod open_pause {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use asupersync::Cx;
+
+    /// Where an open pauses.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Phase {
+        /// Before the connection's admission check.
+        Admission,
+        /// After the admission check, before the open is sent to the owner.
+        Send,
+    }
+
+    /// A test's handle on the paused open.
+    #[derive(Debug, Clone, Default)]
+    pub struct Pause {
+        reached: Arc<AtomicBool>,
+        released: Arc<AtomicBool>,
+    }
+
+    impl Pause {
+        /// Whether the open has reached the pause.
+        #[must_use]
+        pub fn reached(&self) -> bool {
+            self.reached.load(Ordering::SeqCst)
+        }
+
+        /// Lets the open go on.
+        pub fn release(&self) {
+            self.released.store(true, Ordering::SeqCst);
+        }
+    }
+
+    static NEXT: Mutex<Option<(Phase, Pause)>> = Mutex::new(None);
+
+    /// The next open in this process pauses at `phase`.
+    #[must_use]
+    pub fn next(phase: Phase) -> Pause {
+        let pause = Pause::default();
+        *NEXT.lock().unwrap_or_else(PoisonError::into_inner) = Some((phase, pause.clone()));
+        pause
+    }
+
+    fn take(phase: Phase) -> Option<Pause> {
+        let mut slot = NEXT.lock().unwrap_or_else(PoisonError::into_inner);
+        match slot.take() {
+            Some((at, pause)) if at == phase => Some(pause),
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    }
+
+    pub(super) async fn at(cx: &Cx, phase: Phase) {
+        let Some(pause) = take(phase) else {
+            return;
+        };
+        pause.reached.store(true, Ordering::SeqCst);
+        while !pause.released.load(Ordering::SeqCst) {
+            asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+        }
+    }
+}
+
 /// A cloneable handle only. The connection driver runs in its own task.
 #[derive(Clone)]
 pub(crate) struct Connection {
     commands: mpsc::Sender<Command>,
-    draining: Arc<AtomicBool>,
+    retired: Arc<Retired>,
+}
+
+/// Shared by a [`Connection`] and its owner: whether the owner stopped
+/// admitting streams, and why.
+struct Retired {
+    draining: AtomicBool,
+    /// The sandbox-gate ticket the owner runs under (bn-3a3c): an owner
+    /// that ended without retiring was dropped, and with its ticket revoked
+    /// that was the gate's drain (bn-23vf).
+    ticket: Option<crate::browser::gate::Ticket>,
+    /// bn-23vf: the browser's sandbox gate cut the connection (set by the
+    /// owner before it stops admitting streams): an open it no longer takes
+    /// fails as the gate's cut ([`Failure::SandboxGate`]), not
+    /// [`Failure::Unopened`].
+    gate_cut: AtomicBool,
 }
 
 impl std::fmt::Debug for Connection {
@@ -764,11 +857,15 @@ impl Connection {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (commands, receiver) = mpsc::channel(QUEUE_CAPACITY);
-        let draining = Arc::new(AtomicBool::new(false));
-        let owner_draining = draining.clone();
         // bn-3a3c: a connection started by a browser listener's gated task
         // stops with that task's sandbox-gate ticket.
         let ticket = crate::browser::gate::current_ticket();
+        let retired = Arc::new(Retired {
+            draining: AtomicBool::new(false),
+            ticket: ticket.clone(),
+            gate_cut: AtomicBool::new(false),
+        });
+        let owner_retired = retired.clone();
         cx.spawn(move |cx| {
             crate::browser::gate::gated(ticket, async move {
                 let mut driver =
@@ -783,7 +880,7 @@ impl Connection {
                         waiting: VecDeque::new(),
                         streams: BTreeMap::new(),
                         uploads: VecDeque::new(),
-                        draining: owner_draining,
+                        retired: owner_retired,
                         idle,
                     }
                     .run(&cx),
@@ -791,11 +888,26 @@ impl Connection {
                 .await;
             })
         })?;
-        Ok(Self { commands, draining })
+        Ok(Self { commands, retired })
     }
 
     pub fn accepts_streams(&self) -> bool {
-        !self.draining.load(Ordering::Acquire) && !self.commands.is_closed()
+        !self.retired.draining.load(Ordering::Acquire) && !self.commands.is_closed()
+    }
+
+    /// Why an open this connection did not take failed (bn-23vf): the
+    /// gate's cut when the owner saw one, or when the owner was dropped
+    /// without retiring under a revoked ticket (the gate's drain ran out);
+    /// else [`Failure::Unopened`] (GOAWAY, draining, an ordinary end).
+    fn unopened(&self) -> Failure {
+        let retired = &self.retired;
+        let dropped_by_the_gate = !retired.draining.load(Ordering::Acquire)
+            && retired.ticket.as_ref().is_some_and(|t| !t.valid());
+        if retired.gate_cut.load(Ordering::Acquire) || dropped_by_the_gate {
+            Failure::SandboxGate
+        } else {
+            Failure::Unopened
+        }
     }
 
     pub async fn open(
@@ -806,9 +918,13 @@ impl Connection {
         timeout: Duration,
         relay: Option<RelayOpen>,
     ) -> Result<ResponseStream, Failure> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        open_pause::at(cx, open_pause::Phase::Admission).await;
         if !self.accepts_streams() {
-            return Err(Failure::Unopened);
+            return Err(self.unopened());
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        open_pause::at(cx, open_pause::Phase::Send).await;
         let inbox = Arc::new(Inbox::default());
         let sent = SentState::default();
         let (ready, mut stream_id) = oneshot::channel();
@@ -843,7 +959,7 @@ impl Connection {
             self.commands.send(cx, open),
         )
         .await?
-        .map_err(|_| Failure::Unopened)?;
+        .map_err(|_| self.unopened())?;
         let cancelled = match within_open(
             cx,
             ticket.as_deref(),
@@ -860,7 +976,7 @@ impl Connection {
                 return Ok(stream);
             }
             Ok(Err(oneshot::RecvError::Cancelled)) => Failure::OpenCancelled,
-            Ok(Err(_)) => Failure::Unopened,
+            Ok(Err(_)) => self.unopened(),
             Err(cancelled) => cancelled,
         };
         if !claim.held.swap(true, Ordering::AcqRel) {
@@ -905,7 +1021,7 @@ impl Connection {
         timeout: Duration,
     ) -> Result<RaceRelease, Failure> {
         if !self.accepts_streams() {
-            return Err(Failure::Unopened);
+            return Err(self.unopened());
         }
         let mut streams = Vec::with_capacity(requests.len());
         let mut pending = Vec::with_capacity(requests.len());
@@ -941,7 +1057,7 @@ impl Connection {
                 })),
             )
             .await
-            .map_err(|_| Failure::Unopened)?;
+            .map_err(|_| self.unopened())?;
         let ready = recv_race_ready(cx, &mut result).await?;
         for (stream, id) in streams.iter_mut().zip(ready.ids) {
             stream.id = id;
@@ -1087,7 +1203,8 @@ struct Owner<S> {
     waiting: VecDeque<Box<Opening>>,
     streams: BTreeMap<u32, Active>,
     uploads: VecDeque<u32>,
-    draining: Arc<AtomicBool>,
+    /// Shared with [`Connection`].
+    retired: Arc<Retired>,
     idle: Duration,
 }
 
@@ -1097,24 +1214,48 @@ enum Input {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
+    /// Stops admitting streams; first notes for every open still to be
+    /// answered whether the driver's end was the gate's cut (bn-23vf).
+    fn retire(&self) {
+        if self.driver.gate_cut() {
+            self.retired.gate_cut.store(true, Ordering::Release);
+        }
+        self.retired.draining.store(true, Ordering::Release);
+    }
+
+    /// [`Connection::unopened`], for the owner's own answers.
+    fn unopened(&self) -> Failure {
+        if self.retired.gate_cut.load(Ordering::Acquire) || self.driver.gate_cut() {
+            Failure::SandboxGate
+        } else {
+            Failure::Unopened
+        }
+    }
+
     async fn run(mut self, cx: &Cx) {
         let result = self.serve(cx).await;
-        self.draining.store(true, Ordering::Release);
+        self.retire();
+        // bn-23vf: what the gate cut says so.
+        let gate_cut = self.retired.gate_cut.load(Ordering::Acquire);
         if let Err(error) = result {
             for stream in self.streams.values() {
-                stream.push(ResponseEvent::End(Err(Failure::Unknown(error.to_string()))));
+                stream.push(ResponseEvent::End(Err(if gate_cut {
+                    Failure::SandboxGate
+                } else {
+                    Failure::Unknown(error.to_string())
+                })));
             }
         }
-        for open in self.waiting {
-            let _ = open.ready.send(cx, Err(Failure::Unopened));
+        for open in std::mem::take(&mut self.waiting) {
+            let _ = open.ready.send(cx, Err(self.unopened()));
         }
         while let Ok(cmd) = self.receiver.try_recv() {
             match cmd {
                 Command::Open(open) => {
-                    let _ = open.ready.send(cx, Err(Failure::Unopened));
+                    let _ = open.ready.send(cx, Err(self.unopened()));
                 }
                 Command::Race(race) => {
-                    let _ = race.ready.send(cx, Err(Failure::Unopened));
+                    let _ = race.ready.send(cx, Err(self.unopened()));
                 }
                 Command::Upload { .. } | Command::Wake => {}
             }
@@ -1133,15 +1274,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             self.release_consumed().await?;
             let opened = self.open_pending(cx).await?;
             let upload_progress = self.upload_one(cx).await?;
-            if self.draining.load(Ordering::Acquire) && self.streams.is_empty() {
+            if self.retired.draining.load(Ordering::Acquire) && self.streams.is_empty() {
                 return Ok(());
             }
             let input = self.input(cx, opened || upload_progress).await?;
             match input {
                 Some(Input::Command(Some(Command::Open(open)))) => {
-                    if self.waiting.len() == QUEUE_CAPACITY || self.draining.load(Ordering::Acquire)
+                    if self.waiting.len() == QUEUE_CAPACITY
+                        || self.retired.draining.load(Ordering::Acquire)
                     {
-                        let _ = open.ready.send(cx, Err(Failure::Unopened));
+                        let _ = open.ready.send(cx, Err(self.unopened()));
                     } else {
                         self.waiting.push_back(open);
                     }
@@ -1221,7 +1363,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
         reason = "one wire owner validates and opens one exact admitted HTTP/2 stream"
     )]
     async fn open_pending(&mut self, cx: &Cx) -> Result<bool, DriverError> {
-        if self.draining.load(Ordering::Acquire) || !self.driver.has_request_capacity() {
+        if self.retired.draining.load(Ordering::Acquire) || !self.driver.has_request_capacity() {
             return Ok(false);
         }
         let Some(open) = self.waiting.pop_front() else {
@@ -1372,15 +1514,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                         let _ = open.ready.send(cx, Err(invalid_output(&error)));
                         return Ok(true);
                     }
-                    let _ = open
-                        .ready
-                        .send(cx, Err(Failure::Unknown(error.to_string())));
+                    let _ = open.ready.send(cx, Err(self.write_failure(&error)));
                 } else {
                     let _ = open.ready.send(
                         cx,
                         Ok(OpenReady {
                             id,
-                            interrupted: Some(Failure::Unknown(error.to_string())),
+                            interrupted: Some(self.write_failure(&error)),
                         }),
                     );
                 }
@@ -1468,11 +1608,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
         settlement: &mut RaceSettlement,
     ) -> Result<(), DriverError> {
         let n = streams.len();
-        if self.draining.load(Ordering::Acquire)
+        if self.retired.draining.load(Ordering::Acquire)
             || !self.streams.is_empty()
             || !self.waiting.is_empty()
         {
-            settlement.send(cx, Err(Failure::Unopened));
+            settlement.send(cx, Err(self.unopened()));
             return Ok(());
         }
         let most = usize::try_from(self.driver.max_request_streams()).unwrap_or(usize::MAX);
@@ -1676,7 +1816,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             }
             self.on_peer(event).await?;
             if ids.iter().any(|id| !self.streams.contains_key(id))
-                || self.draining.load(Ordering::Acquire)
+                || self.retired.draining.load(Ordering::Acquire)
             {
                 break Some("the peer refused or ended the HTTP/2 race before release".to_owned());
             }
@@ -1699,7 +1839,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                     self.remove(id);
                 }
             }
-            self.draining.store(true, Ordering::Release);
+            self.retire();
             settlement.send(cx, Err(Failure::Withheld(reason)));
             return Ok(());
         }
@@ -1721,7 +1861,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                 self.driver.reset_stream(id, ErrorCode::Cancel).await?;
                 self.remove(id);
             }
-            self.draining.store(true, Ordering::Release);
+            self.retire();
             settlement.send(
                 cx,
                 Ok(RaceReady {
@@ -1754,7 +1894,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                     self.remove(id);
                 }
             }
-            self.draining.store(true, Ordering::Release);
+            self.retire();
             settlement.send(
                 cx,
                 Ok(RaceReady {
@@ -1820,7 +1960,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                 record_race_trailers(&stream.sent, trailers, *disposition);
             }
         }
-        self.draining.store(true, Ordering::Release);
+        self.retire();
         settlement.send(
             cx,
             Ok(RaceReady {
@@ -1984,7 +2124,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                 return self.finish_response(stream_id, outcome).await;
             }
             Event::GoAway { .. } | Event::ConnectionEnd(_) => {
-                self.draining.store(true, Ordering::Release);
+                self.retire();
                 return Ok(());
             }
             _ => return Ok(()),
@@ -2031,12 +2171,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                 last_stream_id,
                 code,
             }),
+            // bn-23vf: the gate's cut of the connection.
+            StreamEnd::Interrupted { .. } if self.driver.gate_cut() => Err(Failure::SandboxGate),
             StreamEnd::Interrupted { reason, .. } | StreamEnd::Refused { reason } => {
                 Err(Failure::Unknown(reason))
             }
         };
         stream.push(ResponseEvent::End(result));
         Ok(())
+    }
+
+    /// A stream's failure from the driver's `error`: the gate's cut when the
+    /// gate refused the I/O that ended the connection (bn-23vf).
+    fn write_failure(&self, error: &DriverError) -> Failure {
+        if self.driver.gate_cut() {
+            Failure::SandboxGate
+        } else {
+            Failure::Unknown(error.to_string())
+        }
     }
 
     async fn invalid_response(&mut self, id: u32, reason: &'static str) -> Result<(), DriverError> {

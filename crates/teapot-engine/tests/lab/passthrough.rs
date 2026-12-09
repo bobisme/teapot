@@ -25,6 +25,8 @@ use teapot_core::codec::head::{Feed, HeadParser, MessageKind as HeadKind};
 use teapot_core::codec::limits::Limits;
 use teapot_core::flow::{ConnectionFacts, FlowId, FlowState, Provenance, Timing, TunnelSummary};
 use teapot_core::scope::{Scope, ScopeEntry};
+use teapot_engine::browser::gate::{Census, gated};
+use teapot_engine::browser::sandbox::SandboxGate;
 use teapot_engine::ca::authority::{CaSubject, CertificateAuthority};
 use teapot_engine::ca::mint::{LeafName, RingKeys};
 use teapot_engine::ca::resolver::{Minter, MinterParts};
@@ -2144,4 +2146,145 @@ fn scope_add_ends_a_switch_and_says_so_in_the_engine() {
         .join()
         .expect("engine thread")
         .expect("engine stopped cleanly");
+}
+
+// ---- bn-23vf (review cr-1btk0z): a close between the ClientHello and the recheck --------
+
+/// A census that holds until `broken` is set.
+struct HoldsUntil(Arc<std::sync::atomic::AtomicBool>);
+
+impl Census for HoldsUntil {
+    fn holds(&self, _full: bool) -> bool {
+        !self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// What a gated tunnel whose hello the gate cut shows.
+struct HelloCut {
+    outcome: Option<ConnectOutcome>,
+    flow: Flow,
+    dials: usize,
+}
+
+/// `CONNECT app.example.test:443` (with `Host`) on a connection the browser's
+/// sandbox gate gates; after the `200` a census stops holding, then the
+/// client's `ClientHello` names `api.example.test`, which the hello's lane
+/// refuses: with `pinned`, a host switched for a pinning client and no CA
+/// left (bn-zir9, `pinned-client-sni-not-passed`); else a name-restricted
+/// destination under `ignore-hosts` (bn-1v0, `host-disagrees`).
+fn gate_closes_between_hello_and_recheck(seed: u64, pinned: bool) -> HelloCut {
+    let run = lab("hello cut").run(seed, move |cx| async move {
+        let w = if pinned {
+            World::with_auto(&[], false, true)
+        } else {
+            World::new(&[APP], true)
+        };
+        let peers = w.net.start(&cx).expect("peers");
+        if pinned {
+            let visits = AUTO_SWITCH_AFTER as usize;
+            let listener = w.net.listen(proxy_addr());
+            let mut proxy = spawn_proxy(&cx, &w, listener, visits + 1);
+            let trusting = tls_visit(
+                &cx,
+                &w,
+                "open-alias.example.test:443",
+                "open-alias.example.test",
+                w.client(Trusts::Teapot),
+                Duration::ZERO,
+            )
+            .await;
+            assert!(trusting.is_some(), "a trusting client");
+            for _ in 0..visits {
+                let got = tls_visit(
+                    &cx,
+                    &w,
+                    "app.example.test:443",
+                    APP,
+                    w.client(Trusts::Nothing),
+                    Duration::ZERO,
+                )
+                .await;
+                assert!(got.is_none(), "the client rejects teapot's leaf");
+            }
+            proxy.join(&cx).await.expect("proxy");
+            assert_eq!(w.interception.passthrough().status().switched, [APP]);
+            assert!(w.ctx.minter.take().is_some(), "no CA from now on");
+        }
+        let dials_before = w.net.dials().len();
+        let gate = SandboxGate::new();
+        gate.open();
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        gate.set_census(Some(Arc::new(HoldsUntil(Arc::clone(&broken)))));
+        let gated_addr = sock("127.0.0.1", 8081);
+        let listener = w.net.listen(gated_addr);
+        let served = Arc::clone(&w);
+        let ticket = gate.ticket();
+        let mut proxy = cx
+            .spawn(move |scx| async move {
+                name_task(&scx, "gated proxy");
+                let (stream, remote) = listener.accept().await.expect("accept");
+                gated(ticket, Box::pin(front(&scx, &served, stream, remote))).await
+            })
+            .expect("spawn gated proxy");
+        let mut stream = w.net.client(gated_addr).expect("client");
+        let reply = send_connect(&mut stream, &connect_head("app.example.test:443")).await;
+        assert_eq!(reply, connect::ESTABLISHED);
+        broken.store(true, Ordering::SeqCst);
+        let hello = client_hello(&w.client(Trusts::Origin), "api.example.test");
+        write_all(&mut stream, &hello).await.expect("hello");
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest).await;
+        assert_eq!(rest, b"", "bytes reached the browser");
+        let outcome = proxy.join(&cx).await.expect("gated proxy");
+        peers.stop(&cx).await;
+        HelloCut {
+            outcome,
+            flow: w.capture.flows().pop().expect("a flow"),
+            dials: w.net.dials().len() - dials_before,
+        }
+    });
+    run.output
+}
+
+/// The gate's cut recorded with the hello's facts, not the lane's refusal.
+fn assert_hello_cut(cut: &HelloCut) {
+    if let Some(outcome) = &cut.outcome {
+        assert_eq!(
+            outcome.route,
+            Route::Refused("browser-sandbox-unverified"),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(cut.dials, 0, "dialled");
+    let flow = &cut.flow;
+    assert_eq!(route_tags(flow), ["browser-sandbox-unverified"], "{flow:?}");
+    assert_eq!(flow.state, Some(FlowState::Error), "{flow:?}");
+    let error = flow.error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("before the tunnel to app.example.test:443 was opened"),
+        "{error}"
+    );
+    assert!(error.contains("a census reading did not hold"), "{error}");
+    assert_eq!(
+        flow.client_sni.as_deref(),
+        Some("api.example.test"),
+        "{flow:?}"
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): on a name-restricted pass-through
+/// destination, the gate stops allowing the task between the `ClientHello`
+/// and the names' recheck: the gate's cut, not `host-disagrees`.
+#[test]
+fn a_close_before_a_screened_hello_s_recheck_records_the_gate_s_cut() {
+    assert_hello_cut(&gate_closes_between_hello_and_recheck(40, false));
+}
+
+/// bn-23vf (review cr-1btk0z): on a host switched for a pinning client with
+/// no CA left, the gate stops allowing the task between the `ClientHello`
+/// (another server's name) and its judgement: the gate's cut, not
+/// `pinned-client-sni-not-passed`.
+#[test]
+fn a_close_before_a_pinned_hello_s_judgement_records_the_gate_s_cut() {
+    assert_hello_cut(&gate_closes_between_hello_and_recheck(41, true));
 }

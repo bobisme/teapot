@@ -779,6 +779,29 @@ impl Shared {
     }
 }
 
+/// bn-23vf: the most records, the flow's start included, one
+/// [`Sender::try_start_flow_with`] group may hold: a gate cut's flow (start,
+/// request, up to five tags, end).
+pub const MAX_START_GROUP: usize = 8;
+
+/// Why [`Sender::try_start_flow_with`] queued nothing.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum StartWithError {
+    /// No room now; retry when woken.
+    #[error("the store writer's queue is full")]
+    Full,
+    /// The group could never fit the queue's bounds, even without what its
+    /// caller can spare.
+    #[error("the records are too large for the store writer's queue")]
+    TooLarge,
+    /// The writer is stopping or stopped.
+    #[error("the store writer is stopped")]
+    Stopped,
+    /// The writer failed and capture has stopped.
+    #[error("capture failed: {0}")]
+    Failed(Arc<WriteError>),
+}
+
 /// The sending side of the writer's queue. Cheap to clone; one per
 /// connection task is fine.
 #[derive(Debug, Clone)]
@@ -873,6 +896,94 @@ impl Sender {
         self.shared.push(start, cost, None, |start, id| {
             Item::Start(id, Box::new(start))
         })
+    }
+
+    /// bn-23vf: queues a new flow and the records `records(id, whole)`
+    /// builds for its ID right after it, all or nothing, without blocking:
+    /// a flow whose start and end are queued together is never left started
+    /// alone. When they do not fit, nothing is queued and `waker` (if any)
+    /// is woken when room frees.
+    ///
+    /// The bounds hold as for [`Sender::try_send_batch`]:
+    ///
+    /// - bytes: the group fits within `queue-bytes` with what is queued; it
+    ///   is never let in over the bound, an empty queue included (only a
+    ///   single record may be, [`Sender::try_send`]). A group that could
+    ///   never fit is built again with `whole` false (its caller leaves out
+    ///   what it can spare, a request head); if that could never fit
+    ///   either, [`StartWithError::TooLarge`] at once.
+    /// - records: the group fits within `queue-records` with what is
+    ///   queued, or the queue is empty: a group of at most
+    ///   [`MAX_START_GROUP`] records then goes in as one unit, as an
+    ///   oversize record does, so a small `queue-records` never refuses it
+    ///   for good. A larger group is [`StartWithError::TooLarge`].
+    ///
+    /// # Errors
+    ///
+    /// [`StartWithError`]; a refused group takes no ID.
+    pub fn try_start_flow_with(
+        &self,
+        start: FlowStart,
+        build: impl Fn(FlowId, bool) -> Vec<Record>,
+        waker: Option<&Waker>,
+    ) -> Result<FlowId, StartWithError> {
+        let shared = &self.shared;
+        let mut state = lock(&shared.state);
+        match &state.intake {
+            Intake::Open => {}
+            Intake::Stopping => return Err(StartWithError::Stopped),
+            Intake::Failed(err) => return Err(StartWithError::Failed(Arc::clone(err))),
+        }
+        let id = FlowId(state.next_flow);
+        let start_cost = start.cost();
+        let cost_of = |records: &[Record]| {
+            records
+                .iter()
+                .map(Record::cost)
+                .fold(start_cost, usize::saturating_add)
+        };
+        let mut records = build(id, true);
+        let mut cost = cost_of(&records);
+        if cost > shared.max_bytes {
+            records = build(id, false);
+            cost = cost_of(&records);
+        }
+        let count = records.len().saturating_add(1);
+        if cost > shared.max_bytes || count > MAX_START_GROUP {
+            return Err(StartWithError::TooLarge);
+        }
+        let fits = (state.items.is_empty()
+            || state.items.len().saturating_add(count) <= shared.max_records)
+            && state.bytes.saturating_add(cost) <= shared.max_bytes;
+        if !fits {
+            shared.counters.full.fetch_add(1, Ordering::Relaxed);
+            if let Some(waker) = waker
+                && !state.room_waiters.iter().any(|w| w.will_wake(waker))
+            {
+                state.room_waiters.push(waker.clone());
+            }
+            return Err(StartWithError::Full);
+        }
+        state.next_flow = state.next_flow.saturating_add(1);
+        let at = Instant::now();
+        state.items.push_back(Queued {
+            item: Item::Start(id, Box::new(start)),
+            cost: start_cost,
+            at,
+        });
+        state.items.extend(records.into_iter().map(|record| Queued {
+            cost: record.cost(),
+            item: Item::Record(record),
+            at,
+        }));
+        state.bytes = state.bytes.saturating_add(cost);
+        shared.accepted.fetch_add(count as u64, Ordering::Release);
+        let first = state.items.len() == count;
+        drop(state);
+        if first {
+            shared.work.notify_one();
+        }
+        Ok(id)
     }
 
     /// Queues `record`, waiting for room when the queue is full. A `std`
@@ -1157,6 +1268,111 @@ mod tests {
                 assert_eq!(queued.cost, cost);
             }
         }
+    }
+
+    /// bn-23vf: a flow started with its records goes in whole, after its
+    /// ID is allocated, or not at all (no ID taken, the waker kept).
+    #[test]
+    fn a_start_with_its_records_is_admitted_whole_or_not_at_all() {
+        let tx = sender(4, usize::MAX);
+        tx.try_send(note(9, 4)).expect("one record fits");
+        tx.try_send(note(9, 4)).expect("two records fit");
+        let built = std::cell::Cell::new(None);
+        let records = |flow: FlowId, _whole: bool| {
+            built.set(Some(flow));
+            vec![note(flow.0, 4), note(flow.0, 8)]
+        };
+        let next = FlowId(lock(&tx.shared.state).next_flow);
+        let waker = Waker::noop();
+        let refused = tx.try_start_flow_with(start(), records, Some(waker));
+        assert!(matches!(refused, Err(StartWithError::Full)), "{refused:?}");
+        assert_eq!(tx.mark().seq, 2);
+        assert_eq!(lock(&tx.shared.state).room_waiters.len(), 1);
+        let mut queued = Vec::new();
+        assert_eq!(tx.shared.take(1, &mut queued), 1);
+        let id = tx
+            .try_start_flow_with(start(), records, None)
+            .expect("the whole batch fits");
+        assert_eq!(built.get(), Some(id));
+        assert_eq!(id, next, "a refused start took no ID");
+        assert_eq!(tx.mark().seq, 5);
+        queued.clear();
+        assert_eq!(tx.shared.take(4, &mut queued), 4);
+        assert!(matches!(&queued[1].item, Item::Start(flow, _) if *flow == id));
+        assert!(matches!(&queued[2].item, Item::Record(r) if *r == note(id.0, 4)));
+        assert!(matches!(&queued[3].item, Item::Record(r) if *r == note(id.0, 8)));
+    }
+
+    /// bn-23vf (review cr-1btk0z): an empty queue takes a group of up to
+    /// [`MAX_START_GROUP`] records as one unit whatever `queue-records`
+    /// is, as a gate cut's flow must get in; a queue holding anything takes
+    /// it only within the bound; a larger group is refused at once.
+    #[test]
+    fn an_empty_queue_takes_a_start_group_as_one_unit_at_any_record_bound() {
+        let group = |n: usize| move |flow: FlowId, _: bool| vec![note(flow.0, 4); n - 1];
+        for bound in 1..=MAX_START_GROUP {
+            for size in 2..=MAX_START_GROUP {
+                let tx = sender(bound, usize::MAX);
+                tx.try_start_flow_with(start(), group(size), None)
+                    .unwrap_or_else(|e| panic!("bound {bound}, group {size}: {e}"));
+                assert_eq!(tx.mark().seq, size as u64, "bound {bound}, group {size}");
+                let again = tx.try_start_flow_with(start(), group(size), None);
+                assert!(
+                    matches!(again, Err(StartWithError::Full)) == (bound < 2 * size),
+                    "bound {bound}, group {size}: {again:?}"
+                );
+            }
+        }
+        let tx = sender(64, usize::MAX);
+        let too_many = tx.try_start_flow_with(start(), group(MAX_START_GROUP + 1), None);
+        assert!(
+            matches!(too_many, Err(StartWithError::TooLarge)),
+            "{too_many:?}"
+        );
+        assert_eq!(tx.mark().seq, 0);
+    }
+
+    /// bn-23vf (review cr-1btk0z): a group is never let over `queue-bytes`,
+    /// an empty queue included. One that could never fit is built without
+    /// what its caller can spare (a large request head) and admitted when
+    /// that fits; refused at once when even that could never fit.
+    #[test]
+    fn a_start_group_never_passes_the_byte_bound_and_sheds_its_head_first() {
+        let small = note(1, 16).cost();
+        let bound = start().cost() + 3 * small;
+        let head = |flow: FlowId, whole: bool| {
+            let mut records = vec![note(flow.0, 16), note(flow.0, 16)];
+            if whole {
+                records.insert(0, note(flow.0, 4 * bound));
+            }
+            records
+        };
+        let tx = sender(64, bound);
+        let id = tx
+            .try_start_flow_with(start(), head, None)
+            .expect("fits without the head");
+        assert_eq!(tx.mark().seq, 3, "the start and the two small records");
+        assert!(lock(&tx.shared.state).bytes <= bound);
+        let mut queued = Vec::new();
+        assert_eq!(tx.shared.take(3, &mut queued), 3);
+        assert!(matches!(&queued[0].item, Item::Start(flow, _) if *flow == id));
+        assert!(matches!(&queued[1].item, Item::Record(r) if *r == note(id.0, 16)));
+
+        let huge = |flow: FlowId, _: bool| vec![note(flow.0, 4 * bound)];
+        let refused = tx.try_start_flow_with(start(), huge, None);
+        assert!(
+            matches!(refused, Err(StartWithError::TooLarge)),
+            "{refused:?}"
+        );
+        assert_eq!(tx.mark().seq, 3);
+        assert_eq!(lock(&tx.shared.state).bytes, 0);
+
+        // Room for the group only once the queue drains.
+        tx.try_send(note(9, 16)).expect("one record");
+        tx.try_send(note(9, 16)).expect("two records");
+        let full = tx.try_start_flow_with(start(), head, None);
+        assert!(matches!(full, Err(StartWithError::Full)), "{full:?}");
+        assert!(lock(&tx.shared.state).bytes <= bound);
     }
 
     #[test]

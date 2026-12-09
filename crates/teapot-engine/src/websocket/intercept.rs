@@ -711,7 +711,7 @@ mod tests {
         }
 
         #[test]
-        fn a_rule_miss_is_captured_before_a_partial_write_is_cancelled() {
+        fn a_rule_miss_cut_part_way_by_a_cancelled_write_is_captured_as_interrupted() {
             for accept_batch in [false, true] {
                 check_cancelled_write(accept_batch);
             }
@@ -771,13 +771,15 @@ mod tests {
                 assert_eq!(intercept.queue().websocket_len(), 0);
                 let records = std::mem::take(&mut *sink.records.lock().expect("sink"));
                 let [Record::FlowUpdate(_), Record::WebSocket(record)] = records.as_slice() else {
-                    panic!("expected one complete WebSocket record, got {records:?}");
+                    panic!("expected one WebSocket record, got {records:?}");
                 };
                 assert_eq!(
                     record.payload,
                     teapot_store::record::BodyContent::Bytes(payload.to_vec())
                 );
-                assert_eq!(record.completeness, Completeness::Complete);
+                // bn-23vf: one byte of its frame was written: as far as it
+                // went, not relayed whole.
+                assert_eq!(record.completeness, Completeness::Interrupted);
             });
         }
     }

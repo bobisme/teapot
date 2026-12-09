@@ -198,6 +198,8 @@ fn synthetic_request(
     }
 }
 
+/// Records a refusal; `Err` (nothing to reply) when the browser's sandbox
+/// gate cut the task first and its cut was recorded instead (bn-23vf).
 async fn record_refusal<C: CaptureSource>(
     cx: &Cx,
     clock: &crate::clock::SharedClock,
@@ -205,8 +207,8 @@ async fn record_refusal<C: CaptureSource>(
     req: &ConnectRequest,
     code: &str,
     message: &str,
-) {
-    connect::record_target_refusal(
+) -> Result<(), Ended> {
+    let cut = connect::record_target_refusal(
         cx,
         clock,
         capture,
@@ -214,6 +216,12 @@ async fn record_refusal<C: CaptureSource>(
         format!("refused ({code}); {message}"),
     )
     .await;
+    if cut {
+        return Err(Ended::Failed(Failure::Unusable(
+            crate::browser::gate::SANDBOX_UNVERIFIED,
+        )));
+    }
+    Ok(())
 }
 
 async fn reply_ended<S: ConnStream>(
@@ -311,7 +319,7 @@ where
     C: CaptureSource,
 {
     if let Some((code, message)) = connect::own_listener_refusal(ctx, target) {
-        record_refusal(cx, &ctx.clock, capture, req, code, &message).await;
+        record_refusal(cx, &ctx.clock, capture, req, code, &message).await?;
         return Err(reply_ended(
             cx,
             stream,
@@ -336,7 +344,7 @@ where
         Ok(admitted) => Ok(admitted),
         Err(connect::Denied::Refused(refusal)) => {
             let line = refusal.line();
-            record_refusal(cx, &ctx.clock, capture, req, refusal.code(), &line).await;
+            record_refusal(cx, &ctx.clock, capture, req, refusal.code(), &line).await?;
             Err(reply_ended(
                 cx,
                 stream,
@@ -345,6 +353,16 @@ where
                 Ended::Clean,
             )
             .await)
+        }
+        Err(connect::Denied::SandboxGate) => {
+            // bn-23vf: the browser's sandbox gate cut the resolve. Recorded
+            // as the gate's cut; no reply: the client's connection's writes
+            // are the gate's too.
+            let error = connect::cut_before_tunnel(target);
+            connect::record_cut(cx, &ctx.clock, capture, req, None, error).await;
+            Err(Ended::Failed(Failure::Unusable(
+                crate::browser::gate::SANDBOX_UNVERIFIED,
+            )))
         }
         Err(connect::Denied::Unresolved(message)) => {
             record_refusal(
@@ -355,7 +373,7 @@ where
                 "socks-host-unreachable",
                 &message,
             )
-            .await;
+            .await?;
             Err(reply_ended(
                 cx,
                 stream,
@@ -432,7 +450,7 @@ where
     if !matches!(request.command, Command::Connect) {
         let name = command_name(request.command);
         let message = format!("SOCKS5 {name} is not supported; use CONNECT");
-        record_refusal(
+        if let Err(cut) = record_refusal(
             cx,
             &ctx.clock,
             env.capture,
@@ -440,7 +458,10 @@ where
             "socks-command-not-supported",
             &message,
         )
-        .await;
+        .await
+        {
+            return cut;
+        }
         return reply_ended(
             cx,
             &mut stream,
@@ -495,7 +516,9 @@ where
     )
     .await
     {
-        return ended;
+        // bn-23vf: a write the browser's sandbox gate refused is its cut.
+        let cut = connect::cut_if_refused(cx, &ctx.clock, env.capture, &connect_req, &target).await;
+        return cut.map_or(ended, |cut| cut.ended);
     }
     connect::serve_target(
         cx,

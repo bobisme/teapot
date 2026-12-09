@@ -15,6 +15,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -25,6 +26,8 @@ use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
 use asupersync::tls::TlsConnector;
 use teapot_core::scope::{Scope, ScopeEntry};
+use teapot_engine::browser::gate::CloseCause;
+use teapot_engine::browser::sandbox::SandboxGate;
 use teapot_engine::connect::ESTABLISHED;
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
 use teapot_engine::engine::NoResolver;
@@ -304,6 +307,19 @@ impl Store {
             .expect("rows")
     }
 
+    /// Every flow's state and error, in order.
+    fn endings(&mut self) -> Vec<(String, Option<String>)> {
+        self.stop();
+        let conn = open_read(&self.dir).expect("reader");
+        let mut stmt = conn
+            .prepare("SELECT state, error FROM flows ORDER BY id")
+            .expect("prepare");
+        stmt.query_map((), |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("flows")
+    }
+
     /// Every flow's tags, sorted.
     fn tags(&mut self) -> Vec<String> {
         self.stop();
@@ -324,6 +340,8 @@ struct Opts {
     capture: CaptureHandle,
     lua: LuaEvents,
     tls: Option<(LabPki, LabPki)>,
+    /// bn-23vf: the browser sandbox gate the listener holds.
+    sandbox: Option<SandboxGate>,
 }
 
 /// Runs the engine on `net`, then `client`, then shuts down quiescent.
@@ -357,6 +375,7 @@ where
             );
             let ctx = ConnContext {
                 capture: Some(opts.capture),
+                sandbox_gate: opts.sandbox,
                 minter,
                 lua: opts.lua,
                 relay: RelayTimeouts {
@@ -515,6 +534,7 @@ fn a_websocket_hook_uppercases_and_drops_and_the_peer_sees_it_in_order() {
         capture: store.handle(),
         lua: events(&host, scope(&["192.0.2.10"])),
         tls: None,
+        sandbox: None,
     };
     run(21, &net, opts, |_cx, net| {
         ws_conversation(client(&net), false)
@@ -569,6 +589,7 @@ fn a_websocket_edit_out_of_scope_is_refused_and_the_original_goes_on() {
         capture: store.handle(),
         lua: events(&host, scope(&["elsewhere.example.test"])),
         tls: None,
+        sandbox: None,
     };
     run(22, &net, opts, |_cx, net| async move {
         let mut c = client(&net);
@@ -621,6 +642,7 @@ fn a_failing_websocket_hook_changes_nothing_and_is_counted() {
         capture: store.handle(),
         lua: events(&host, scope(&["192.0.2.10"])),
         tls: None,
+        sandbox: None,
     };
     run(23, &net, opts, |_cx, net| async move {
         let mut c = client(&net);
@@ -686,6 +708,7 @@ fn a_websocket_hook_that_always_errors_is_disabled_frames_pass_and_stop_runs_onc
         capture: store.handle(),
         lua: events(&host, scope(&["192.0.2.10"])),
         tls: None,
+        sandbox: None,
     };
     run(29, &net, opts, |_cx, net| async move {
         let mut c = client(&net);
@@ -781,6 +804,7 @@ fn tls_connect_sees_the_connect_and_its_tags_mark_the_connections_flows() {
         capture: store.handle(),
         lua: events(&host, scope(&["192.0.2.10"])),
         tls: Some((teapot, origin_pki)),
+        sandbox: None,
     };
     let established = run(24, &net, opts, move |_cx, net| async move {
         let mut c = client(&net);
@@ -813,6 +837,86 @@ fn tls_connect_sees_the_connect_and_its_tags_mark_the_connections_flows() {
     assert_eq!(stats.tls_connect.failed, 0);
 }
 
+/// bn-23vf (review cr-1btk0z): a hook service whose calls never answer;
+/// `entered` is set once one waits.
+struct NeverAnswers(Arc<AtomicBool>);
+
+impl HookService for NeverAnswers {
+    fn call<'a>(&'a self, _cx: &'a Cx, _request: HookRequest) -> HookFuture<'a> {
+        self.0.store(true, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+
+/// bn-23vf (review cr-1btk0z): the browser's sandbox gate closes while the
+/// intercepted `CONNECT`'s `tls_connect` hook is awaited. The wait ends at
+/// once, and the `CONNECT` is recorded as the gate's cut after the client's
+/// handshake, tagged; nothing is dialled and nothing reaches the browser.
+#[test]
+fn a_close_while_tls_connect_waits_records_the_gate_s_cut() {
+    let host = ScriptHost::load(&[(
+        "tls",
+        "local t = require('teapot')\nt.on('tls_connect', function(flow)\n  flow:tag('tls-seen')\nend)\n",
+    )]);
+    let teapot = LabPki::new(82, LabClock::default().shared()).expect("teapot pki");
+    let origin_pki = LabPki::new(83, LabClock::default().shared()).expect("origin pki");
+    let client_config = teapot.client_config().expect("client config");
+    let net = VirtualNet::new();
+    let entered = Arc::new(AtomicBool::new(false));
+    let gate = SandboxGate::new();
+    gate.open();
+    let mut store = Store::start();
+    let opts = Opts {
+        capture: store.handle(),
+        lua: host
+            .lua
+            .events(scope(&["192.0.2.10"]))
+            .with_service(Arc::new(NeverAnswers(Arc::clone(&entered)))),
+        tls: Some((teapot, origin_pki)),
+        sandbox: Some(gate.clone()),
+    };
+    let (established, got, took) = run(25, &net, opts, move |cx, net| async move {
+        let mut c = client(&net);
+        c.write_all(b"CONNECT 192.0.2.10:443 HTTP/1.1\r\nhost: 192.0.2.10:443\r\n\r\n")
+            .await
+            .expect("write connect");
+        let established = read_exact(&mut c, ESTABLISHED.len()).await;
+        let mut tls = TlsConnector::new(client_config)
+            .connect("192.0.2.10", c)
+            .await
+            .expect("handshake with teapot's leaf");
+        for _ in 0..1000 {
+            if entered.load(Ordering::SeqCst) {
+                break;
+            }
+            sleep(cx.now(), Duration::from_millis(1)).await;
+        }
+        assert!(entered.load(Ordering::SeqCst), "tls_connect never ran");
+        let t0 = cx.now();
+        gate.close_for(&CloseCause::Ended);
+        let mut got = Vec::new();
+        let _ = tls.read_to_end(&mut got).await;
+        let took = Duration::from_nanos(cx.now().duration_since(t0));
+        (established, got, took)
+    });
+    assert_eq!(established, ESTABLISHED);
+    assert_eq!(got, b"", "bytes reached the browser: {}", text(&got));
+    assert!(took < Duration::from_secs(1), "the cut waited {took:?}");
+    assert!(net.dials().is_empty(), "dialled: {:?}", net.dials());
+    let endings = store.endings();
+    assert_eq!(endings.len(), 1, "{endings:?}");
+    let (state, error) = &endings[0];
+    let error = error.as_deref().unwrap_or_default();
+    assert_eq!(state, "error", "{error}");
+    assert!(
+        error.contains("after the client's TLS handshake for 192.0.2.10:443"),
+        "{error}"
+    );
+    assert!(error.contains("the browser is ending"), "{error}");
+    let tags = store.tags();
+    assert_eq!(tags, ["browser-sandbox-unverified"], "{tags:?}");
+}
+
 // ---- flow_error ------------------------------------------------------------------------
 
 #[test]
@@ -828,6 +932,7 @@ fn flow_error_fires_read_only_for_an_exchange_that_ended_in_error() {
         capture: store.handle(),
         lua: events(&host, scope(&["192.0.2.10"])),
         tls: None,
+        sandbox: None,
     };
     let head = run(25, &net, opts, |_cx, net| async move {
         let mut c = client(&net);

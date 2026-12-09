@@ -20,6 +20,7 @@ use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
 use teapot_core::flow::{WsDirection, WsOpcode};
 use teapot_core::scope::{Scope, ScopeEntry};
+use teapot_engine::browser::gate::{CloseCause, SandboxGate};
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher};
 use teapot_engine::engine::NoResolver;
 use teapot_engine::gate::scope::ScopeSnapshot;
@@ -30,7 +31,9 @@ use teapot_engine::lua::Lua;
 use teapot_engine::lua::call::HookRequest;
 use teapot_engine::lua::events::LuaEvents;
 use teapot_engine::lua::stage::{HookFuture, HookService};
+use teapot_engine::pipeline::stage::{Stage, StageSlot, Stages};
 use teapot_engine::relay::http1::RelayParts;
+use teapot_engine::relay::streaming::StreamSettings;
 use teapot_engine::relay::timeouts::RelayTimeouts;
 use teapot_engine::websocket::WsLimits;
 use teapot_engine::websocket::intercept::{
@@ -333,6 +336,10 @@ struct Opts {
     intercept: Intercept,
     gate: Option<Arc<Gate>>,
     lua: LuaEvents,
+    /// bn-23vf: the browser sandbox gate the listener holds.
+    sandbox: Option<SandboxGate>,
+    /// bn-23vf: the pipeline's stages (a Lua stage).
+    stages: Option<Stages>,
 }
 
 fn run_lab<T, F, Fut>(seed: u64, net: &VirtualNet, opts: Opts, client: F) -> LabRun<T>
@@ -362,6 +369,11 @@ where
                 .unwrap_or_else(|| Arc::new(Gate::unbound(GateSettings::default(), clock.clone())));
             let ctx = ConnContext {
                 capture: opts.capture,
+                sandbox_gate: opts.sandbox,
+                streaming: StreamSettings {
+                    stages: opts.stages.unwrap_or_default(),
+                    ..StreamSettings::default()
+                },
                 intercept: opts.intercept,
                 lua: opts.lua,
                 relay: RelayTimeouts {
@@ -625,6 +637,20 @@ impl Store {
             .expect("WebSocket rows")
     }
 
+    /// bn-23vf: every flow's state and error, in order.
+    fn flows(&mut self) -> Vec<(String, Option<String>)> {
+        self.stop();
+        let connection = open_read(&self.dir).expect("reader");
+        let mut query = connection
+            .prepare("SELECT state, error FROM flows ORDER BY id")
+            .expect("query");
+        query
+            .query_map((), |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("flows")
+    }
+
     fn tags(&mut self) -> Vec<String> {
         self.stop();
         let connection = open_read(&self.dir).expect("reader");
@@ -650,6 +676,8 @@ fn fragmented_edit_releases_control_first_and_store_keeps_both_payloads() {
     let mut store = Store::start();
     let intercept = intercept(&section(WebSocketDirection::ClientToServer, 8, 10));
     let opts = Opts {
+        sandbox: None,
+        stages: None,
         capture: Some(store.handle()),
         intercept: intercept.clone(),
         gate: None,
@@ -867,6 +895,8 @@ fn server_to_client_edit_uses_the_right_direction_and_is_never_masked() {
     echo_origin(&net, false, Some(encode_frame(true, 1, b"server pause")));
     let intercept = intercept(&section(WebSocketDirection::ServerToClient, 4, 10));
     let opts = Opts {
+        sandbox: None,
+        stages: None,
         capture: None,
         intercept: intercept.clone(),
         gate: None,
@@ -894,6 +924,8 @@ fn saturation_fails_open_without_blocking_the_existing_pause() {
     echo_origin(&net, false, None);
     let intercept = intercept(&section(WebSocketDirection::ClientToServer, 1, 10));
     let opts = Opts {
+        sandbox: None,
+        stages: None,
         capture: None,
         intercept: intercept.clone(),
         gate: None,
@@ -939,6 +971,8 @@ fn one_read_keeps_later_messages_and_controls_behind_the_first_pause() {
         212,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1042,6 +1076,8 @@ fn enabling_rules_after_upgrade_registers_the_existing_connection_safely() {
         213,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1094,6 +1130,8 @@ fn aggregate_byte_saturation_fails_open_and_releases_accounting() {
         214,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: Some(store.handle()),
             intercept: intercept.clone(),
             gate: None,
@@ -1146,6 +1184,8 @@ fn a_client_pause_does_not_block_a_server_push() {
         208,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1191,6 +1231,8 @@ fn stop_after_edit_admission_prevents_the_queued_replacement() {
         210,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: Some(store.handle()),
             intercept: intercept.clone(),
             gate: None,
@@ -1251,6 +1293,8 @@ fn partial_operator_edit_write_failure_records_only_the_interrupted_sent_prefix(
         211,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: Some(store.handle()),
             intercept: intercept.clone(),
             gate: None,
@@ -1314,6 +1358,8 @@ fn listener_cancellation_settles_a_partial_edit_as_interrupted() {
         212,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: Some(store.handle()),
             intercept: intercept.clone(),
             gate: None,
@@ -1386,6 +1432,8 @@ fn lease_revocation_settles_a_partial_edit_as_interrupted() {
         213,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: Some(store.handle()),
             intercept: intercept.clone(),
             gate: Some(gate),
@@ -1456,6 +1504,8 @@ fn latched_stop_refuses_edit_and_keeps_the_message_held() {
         211,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1508,6 +1558,8 @@ fn scope_refusal_keeps_the_original_held_until_explicit_forward() {
         209,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1555,6 +1607,8 @@ fn shutdown_release_forwards_held_and_future_messages_unchanged() {
         210,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1605,6 +1659,8 @@ fn lua_edits_before_the_operator_rule_matches() {
         211,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1652,6 +1708,8 @@ fn timeout_compression_disconnect_and_revocation_leave_no_orphaned_holds() {
         204,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: Some(timeout_store.handle()),
             intercept: timed.clone(),
             gate: None,
@@ -1683,6 +1741,8 @@ fn timeout_compression_disconnect_and_revocation_leave_no_orphaned_holds() {
         205,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: None,
             intercept: compressed.clone(),
             gate: None,
@@ -1712,6 +1772,8 @@ fn timeout_compression_disconnect_and_revocation_leave_no_orphaned_holds() {
         206,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: None,
             intercept: disconnected.clone(),
             gate: None,
@@ -1749,6 +1811,8 @@ fn timeout_compression_disconnect_and_revocation_leave_no_orphaned_holds() {
         207,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: None,
             intercept: revoked.clone(),
             gate: Some(gate),
@@ -1844,6 +1908,8 @@ fn edit_withdrawal_before_first_write(withdrawal: EditWithdrawal) {
         216,
         &net,
         Opts {
+            sandbox: None,
+            stages: None,
             capture: None,
             intercept: intercept.clone(),
             gate: Some(gate),
@@ -1899,4 +1965,365 @@ fn scope_removed_after_edit_admission_prevents_first_wire_byte() {
 #[test]
 fn pass_narrowed_after_edit_admission_prevents_first_wire_byte() {
     edit_withdrawal_before_first_write(EditWithdrawal::Pass);
+}
+
+// ---- bn-23vf: waits no I/O ends, cut by the browser's sandbox gate -------------------
+
+/// A hook call that never answers (a script still running, up to
+/// `lua.hook-deadline-ms`); `called` once it is waited on.
+struct Hangs(Arc<AtomicBool>);
+
+impl HookService for Hangs {
+    fn call<'a>(&'a self, _cx: &'a Cx, _request: HookRequest) -> HookFuture<'a> {
+        self.0.store(true, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+
+/// `script`'s hooks, each call hanging ([`Hangs`]).
+fn hanging(script: &str, called: &Arc<AtomicBool>) -> (ScriptHost, LuaEvents) {
+    let host = ScriptHost::load(&[("hangs", script)]);
+    let events = host
+        .lua
+        .events(scope(&["192.0.2.10"]))
+        .with_service(Arc::new(Hangs(Arc::clone(called))));
+    (host, events)
+}
+
+async fn until(cx: &Cx, what: &str, done: impl Fn() -> bool) {
+    for _ in 0..20_000 {
+        if done() {
+            return;
+        }
+        sleep(cx.now(), Duration::from_millis(1)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// Closes `gate`, then reads the client to its end: how long that took.
+async fn close_and_read_to_end(cx: &Cx, gate: &SandboxGate, stream: &mut NetStream) -> Duration {
+    let t0 = cx.now().as_nanos();
+    gate.close();
+    let _ = stream.read_to_end(&mut Vec::new()).await;
+    Duration::from_nanos(cx.now().as_nanos() - t0)
+}
+
+/// The flow ended as the gate's cut: tagged `browser-sandbox-unverified`,
+/// not left `live`.
+fn assert_gate_s_cut(store: &mut Store) -> (String, Option<String>) {
+    let tags = store.tags();
+    assert!(
+        tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{tags:?}"
+    );
+    let flows = store.flows();
+    assert_eq!(flows.len(), 1, "{flows:?}");
+    assert_ne!(flows[0].0, "live", "{flows:?}");
+    flows[0].clone()
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes while a WebSocket message
+/// waits on its Lua hook (up to `lua.hook-deadline-ms`), with no other I/O
+/// going on. The relay ends at once as the gate's cut, tagged, not dropped
+/// at the end of the drain.
+#[test]
+fn a_close_during_a_websocket_hook_ends_the_relay_as_the_gate_s_cut() {
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let mut store = Store::start();
+    let called = Arc::new(AtomicBool::new(false));
+    let (_host, lua) = hanging(
+        "local t = require('teapot')\nt.on('websocket_message', function(flow) end)\n",
+        &called,
+    );
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        stages: None,
+        capture: Some(store.handle()),
+        intercept: intercept(&Section::default()),
+        gate: None,
+        lua,
+    };
+    let took = run(213, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream, false).await;
+        stream
+            .write_all(&masked(true, 1, b"held for the hook"))
+            .await
+            .expect("frame");
+        until(&cx, "the hook is waited on", || {
+            called.load(Ordering::SeqCst)
+        })
+        .await;
+        close_and_read_to_end(&cx, &gate, &mut stream).await
+    });
+    assert!(took < Duration::from_secs(1), "the cut waited {took:?}");
+    assert_gate_s_cut(&mut store);
+    // bn-23vf (review cr-1btk0z): held, never sent, and stored so.
+    assert_never_sent(&net, &mut store, b"held for the hook");
+}
+
+/// The message with payload `payload` never reached the origin, and its
+/// record says it was not sent (not `relayed`).
+fn assert_never_sent(net: &VirtualNet, store: &mut Store, payload: &[u8]) {
+    let received = net.handle(addr(ORIGIN)).connections()[0]
+        .far
+        .received
+        .clone();
+    let frames = frames_after_head(&received);
+    assert!(
+        frames.iter().all(|(_, _, p)| p != payload),
+        "the origin got it: {frames:?}"
+    );
+    let rows = store.websocket();
+    let row = rows
+        .iter()
+        .find(|row| row.direction == "client_to_server" && row.sent == payload)
+        .unwrap_or_else(|| panic!("no record of it: {rows:#?}"));
+    assert_eq!(row.provenance, "dropped", "{rows:#?}");
+}
+
+/// The length of the upgrade request the relay sends the origin for
+/// [`handshake`] (no frame yet), so a fault can stop the origin's side of
+/// the wire right after it.
+fn upgrade_request_len(seed: u64) -> u64 {
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let opts = Opts {
+        sandbox: None,
+        stages: None,
+        capture: None,
+        intercept: intercept(&Section::default()),
+        gate: None,
+        lua: LuaEvents::off(),
+    };
+    run(seed, &net, opts, move |_cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream, false).await;
+        close(&mut stream).await;
+    });
+    let received = net.handle(addr(ORIGIN)).connections()[0]
+        .far
+        .received
+        .clone();
+    let end = received
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("upgrade request");
+    (end + 4) as u64
+}
+
+/// bn-23vf (review cr-1btk0z): the operator forwards a paused message, the
+/// relay puts it on the wire to the origin, which takes no byte of it yet;
+/// then the gate closes. The relay ends as the gate's cut, and the message
+/// is stored as not sent (`dropped`), not as relayed.
+#[test]
+fn a_close_before_a_forwarded_message_is_written_stores_it_as_not_sent() {
+    let head = upgrade_request_len(216);
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    net.fault_dialer(
+        addr(ORIGIN),
+        FaultPlan::new().write(DirPlan::new().stall_at(head, Duration::from_secs(60))),
+    );
+    let mut store = Store::start();
+    let intercept = intercept(&section(WebSocketDirection::ClientToServer, 8, 300));
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        stages: None,
+        capture: Some(store.handle()),
+        intercept: intercept.clone(),
+        gate: None,
+        lua: LuaEvents::off(),
+    };
+    let took = run(216, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream, false).await;
+        stream
+            .write_all(&masked(true, 1, b"pause then forward"))
+            .await
+            .expect("frame");
+        let paused = wait_paused(&cx, &intercept).await;
+        intercept
+            .websocket_forward(paused.id)
+            .expect("forward unchanged");
+        // The relay takes the decision and writes: the origin's side
+        // takes nothing.
+        sleep(cx.now(), Duration::from_millis(100)).await;
+        close_and_read_to_end(&cx, &gate, &mut stream).await
+    });
+    assert!(took < Duration::from_secs(1), "the cut waited {took:?}");
+    assert_gate_s_cut(&mut store);
+    assert_never_sent(&net, &mut store, b"pause then forward");
+}
+
+/// bn-23vf (review cr-1btk0z): the store takes no record from before the
+/// gate closes until 20 s after; a message's record has waited for room
+/// 15 s by the close. The relay ends as the gate's cut, its tag first with
+/// a budget of its own, and the tag is stored once the store frees: past
+/// the message's own wait, which would have turned capture off.
+#[test]
+fn a_saturated_capture_still_records_a_websocket_s_cut() {
+    use teapot_engine::pipeline::capture::stall;
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let mut store = Store::start();
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        stages: None,
+        capture: Some(store.handle()),
+        intercept: intercept(&Section::default()),
+        gate: None,
+        lua: LuaEvents::off(),
+    };
+    run(217, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream, false).await;
+        sleep(cx.now(), Duration::from_millis(100)).await;
+        stall::hold();
+        stream
+            .write_all(&masked(true, 1, b"evidence"))
+            .await
+            .expect("frame");
+        sleep(cx.now(), Duration::from_secs(15)).await;
+        gate.close();
+        sleep(cx.now(), Duration::from_secs(20)).await;
+        stall::release();
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+    });
+    assert_gate_s_cut(&mut store);
+}
+
+/// An operator pause in each direction of a WebSocket, so neither reads:
+/// the close ends the relay at once as the gate's cut, tagged.
+#[test]
+fn a_close_during_operator_pauses_both_ways_ends_the_relay_as_the_gate_s_cut() {
+    let net = VirtualNet::new();
+    echo_origin(
+        &net,
+        false,
+        Some(encode_frame(true, 1, b"pause from the server")),
+    );
+    let mut store = Store::start();
+    let intercept = intercept(&section(WebSocketDirection::Both, 8, 300));
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        stages: None,
+        capture: Some(store.handle()),
+        intercept: intercept.clone(),
+        gate: None,
+        lua: LuaEvents::off(),
+    };
+    let took = run(215, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream, false).await;
+        stream
+            .write_all(&masked(true, 1, b"pause from the client"))
+            .await
+            .expect("frame");
+        wait_paused_count(&cx, &intercept, 2).await;
+        close_and_read_to_end(&cx, &gate, &mut stream).await
+    });
+    assert!(took < Duration::from_secs(1), "the cut waited {took:?}");
+    assert_gate_s_cut(&mut store);
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes while an exchange waits on
+/// a long Lua `request` hook, with no other I/O going on. The wait ends at
+/// once, and the flow is the gate's cut (`error`: nothing was sent), not
+/// dropped at the end of the drain and left `live`.
+#[test]
+fn a_close_during_a_long_http_lua_hook_ends_the_flow_as_the_gate_s_cut() {
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let mut store = Store::start();
+    let called = Arc::new(AtomicBool::new(false));
+    let host = ScriptHost::load(&[(
+        "hangs",
+        "local t = require('teapot')\nt.on('request', function(flow) end)\n",
+    )]);
+    let stage = host
+        .lua
+        .stage(scope(&["192.0.2.10"]))
+        .with_service(Arc::new(Hangs(Arc::clone(&called))));
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        stages: Some(Stages::new(vec![(
+            StageSlot::Lua,
+            Arc::new(stage) as Arc<dyn Stage>,
+        )])),
+        capture: Some(store.handle()),
+        intercept: intercept(&Section::default()),
+        gate: None,
+        lua: LuaEvents::off(),
+    };
+    let took = run(211, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        stream
+            .write_all(b"GET http://192.0.2.10/a HTTP/1.1\r\nhost: 192.0.2.10\r\n\r\n")
+            .await
+            .expect("request");
+        until(&cx, "the hook is waited on", || {
+            called.load(Ordering::SeqCst)
+        })
+        .await;
+        close_and_read_to_end(&cx, &gate, &mut stream).await
+    });
+    assert!(took < Duration::from_secs(1), "the cut waited {took:?}");
+    let (flow_state, error) = assert_gate_s_cut(&mut store);
+    assert_eq!(flow_state, "error");
+    let error = error.unwrap_or_default();
+    assert!(error.contains("sandbox gate closed"), "{error}");
+}
+
+/// bn-23vf (review cr-1btk0z): a WebSocket's handshake is relayed; the
+/// store has room for every record of its flow but the end the switch
+/// records, which waits (the relay with it); the gate closes as the
+/// browser ends, and the store frees 5 s later. The upgraded flow ends as
+/// the gate's cut, naming the ending it interrupted, never `live` and
+/// never the ordinary end committed after the close.
+#[test]
+fn a_websocket_whose_end_alone_waits_as_the_gate_closes_ends_as_the_cut() {
+    use teapot_engine::pipeline::capture::stall;
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let mut store = Store::start();
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        stages: None,
+        capture: Some(store.handle()),
+        intercept: intercept(&Section::default()),
+        gate: None,
+        lua: LuaEvents::off(),
+    };
+    run(218, &net, opts, move |cx, net| async move {
+        stall::hold_ends();
+        let mut stream = client(&net);
+        handshake(&mut stream, false).await;
+        sleep(cx.now(), Duration::from_secs(1)).await;
+        gate.close_for(&CloseCause::Ended);
+        sleep(cx.now(), Duration::from_secs(5)).await;
+        stall::release();
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+    });
+    let (state, error) = assert_gate_s_cut(&mut store);
+    let error = error.unwrap_or_default();
+    assert_eq!(state, "interrupted", "{error}");
+    assert!(error.contains("the browser is ending"), "{error}");
+    assert!(
+        error.contains("as the exchange was ending (complete)"),
+        "{error}"
+    );
 }

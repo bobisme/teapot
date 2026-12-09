@@ -15,6 +15,8 @@ use asupersync::tls::TlsConnector;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 use teapot_core::flow::{ConnectionFacts, FlowId, FlowState, Provenance, Scheme};
+use teapot_engine::browser::gate::{Census, CloseCause, GateChecked, gated};
+use teapot_engine::browser::sandbox::SandboxGate;
 use teapot_engine::ca::authority::{CaSubject, CertificateAuthority};
 use teapot_engine::ca::mint::RingKeys;
 use teapot_engine::ca::resolver::{Minter, MinterParts};
@@ -36,7 +38,7 @@ use teapot_lab::driver::{Lab, name_task};
 use teapot_lab::peer::{Peer, Peers};
 use teapot_lab::resolver::{ScriptedResolver, Step};
 use teapot_lab::vnet::VirtualNet;
-use teapot_store::record::{FlowStart, Record};
+use teapot_store::record::{Annotation, AnnotationChange, FlowStart, Record};
 
 const PROXY: &str = "127.0.0.1:8080";
 const V4: &str = "192.0.2.11:2222";
@@ -79,9 +81,15 @@ impl RecordSink for MemCapture {
         std::future::ready(Ok(id))
     }
 
-    fn send(&self, record: Record) -> impl Future<Output = Result<(), SinkClosed>> + Send + '_ {
+    /// Queued when polled, as a store's queue does: a send dropped
+    /// unpolled (a wait the gate's cut ended) queues nothing.
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "queued when polled, not when the future is made"
+    )]
+    async fn send(&self, record: Record) -> Result<(), SinkClosed> {
         lock(&self.records).push(record);
-        std::future::ready(Ok(()))
+        Ok(())
     }
 }
 
@@ -96,6 +104,20 @@ impl CaptureSource for MemCapture {
 impl MemCapture {
     fn starts(&self) -> Vec<FlowStart> {
         lock(&self.starts).clone()
+    }
+
+    /// bn-23vf: the tags the records added, in order.
+    fn tags(&self) -> Vec<String> {
+        lock(&self.records)
+            .iter()
+            .filter_map(|record| match record {
+                Record::Annotate(Annotation {
+                    change: AnnotationChange::AddTag(tag),
+                    ..
+                }) => Some(tag.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn endings(&self) -> Vec<(FlowState, Option<String>)> {
@@ -225,12 +247,17 @@ struct World {
 
 impl World {
     fn new() -> Arc<Self> {
+        Self::answering(Step::answer([ip("192.0.2.10")]))
+    }
+
+    /// bn-23vf: `app` is how `app.example.test` resolves.
+    fn answering(app: Step) -> Arc<Self> {
         let net = VirtualNet::new();
         for peer in [addr(V4), addr(NAMED), addr(REBIND_FIRST), addr(V6)] {
             net.peer(peer, echo_peer());
         }
         let resolver = ScriptedResolver::new()
-            .script("app.example.test", [Step::answer([ip("192.0.2.10")])])
+            .script("app.example.test", [app])
             .script(
                 "rebind.test",
                 [
@@ -885,4 +912,311 @@ fn an_incomplete_request_times_out_on_virtual_time_without_a_dial() {
     assert_eq!(run.output, Ended::Timeout(TimeoutKind::Header));
     assert_eq!(Duration::from_nanos(run.report.now_nanos), HEADER_TIMEOUT);
     world.net.assert_no_dials();
+}
+
+// ---- bn-23vf (review cr-1btk0z): the browser's sandbox gate ------------------------
+
+/// Far longer than a gated task's drain (30 s).
+const LONG_WAIT: Duration = Duration::from_secs(60);
+
+/// Serves one SOCKS5 connection as a browser session's listener does: in a
+/// task the sandbox gate's ticket gates. `None` when the gate cut it.
+fn spawn_gated_socks(
+    cx: &Cx,
+    world: &Arc<World>,
+    gate: &SandboxGate,
+    server: VirtualTcpStream,
+) -> asupersync::runtime::TaskHandle<Option<Ended>> {
+    let world = Arc::clone(world);
+    let ticket = gate.ticket();
+    cx.spawn(move |scx| async move {
+        name_task(&scx, "gated socks server");
+        let env = world.env();
+        gated(
+            ticket,
+            socks::serve_with(&scx, &world.ctx, &env, server, facts()),
+        )
+        .await
+    })
+    .expect("spawn socks")
+}
+
+/// The flow's one ending, tagged as the gate's cut.
+fn gate_cut_ending(world: &World) -> (FlowState, String) {
+    assert!(
+        world
+            .capture
+            .tags()
+            .iter()
+            .any(|t| t == "browser-sandbox-unverified"),
+        "{:?}",
+        world.capture.tags()
+    );
+    let endings = world.capture.endings();
+    assert_eq!(endings.len(), 1, "{endings:?}");
+    let (state, error) = endings[0].clone();
+    (state, error.unwrap_or_default())
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes while the SOCKS admission
+/// waits on a resolve far longer than the drain's grace. The wait ends at
+/// once as the gate's cut: recorded `error`, tagged, with the gate's cause,
+/// and nothing dialled.
+#[test]
+fn a_close_during_a_long_socks_resolve_ends_it_as_the_gate_s_cut() {
+    let world = World::answering(Step::answer([ip("192.0.2.10")]).after(LONG_WAIT));
+    let lab_world = Arc::clone(&world);
+    let run = Lab::new("socks gate resolve").run(31, move |cx| async move {
+        let peers: Peers = lab_world.net.start(&cx).expect("peers");
+        let gate = SandboxGate::new();
+        gate.open();
+        let (mut client, server) = pair();
+        let mut task = spawn_gated_socks(&cx, &lab_world, &gate, server);
+        client.write_all(&greeting(&[0])).await.expect("greeting");
+        assert_eq!(read_array::<2>(&mut client).await, [5, 0]);
+        client
+            .write_all(&request_domain(1, APP, 2222))
+            .await
+            .expect("request");
+        asupersync::time::sleep(cx.now(), Duration::from_secs(1)).await;
+        let t0 = cx.now().as_nanos();
+        gate.close_for(&CloseCause::Ended);
+        let ended = task.join(&cx).await.expect("server task");
+        let took = Duration::from_nanos(cx.now().as_nanos() - t0);
+        peers.stop(&cx).await;
+        (ended, took)
+    });
+    let (ended, took) = run.output;
+    assert_eq!(ended, None, "the gate's cut");
+    assert!(took < Duration::from_secs(1), "the cut waited {took:?}");
+    world.net.assert_no_dials();
+    let (state, error) = gate_cut_ending(&world);
+    assert_eq!(state, FlowState::Error, "{error}");
+    assert!(error.contains("before the tunnel to"), "{error}");
+    assert!(error.contains("the browser is ending"), "{error}");
+}
+
+/// A SOCKS5 raw tunnel to the echo peer, open and echoing; then the gate
+/// closes for `cause`. The flow's ending.
+fn gate_closes_a_socks_tunnel(seed: u64, cause: CloseCause) -> (FlowState, String) {
+    let world = World::new();
+    let lab_world = Arc::clone(&world);
+    let run = Lab::new("socks gate tunnel").run(seed, move |cx| async move {
+        let peers: Peers = lab_world.net.start(&cx).expect("peers");
+        let gate = SandboxGate::new();
+        gate.open();
+        let (mut client, server) = pair();
+        let mut task = spawn_gated_socks(&cx, &lab_world, &gate, server);
+        client.write_all(&greeting(&[0])).await.expect("greeting");
+        assert_eq!(read_array::<2>(&mut client).await, [5, 0]);
+        client
+            .write_all(&request_v4(1, addr(V4)))
+            .await
+            .expect("request");
+        assert_eq!(read_array::<10>(&mut client).await[1], 0);
+        client.write_all(b"hello").await.expect("payload");
+        assert_eq!(read_array::<5>(&mut client).await, *b"hello");
+        gate.close_for(&cause);
+        let ended = task.join(&cx).await.expect("server task");
+        peers.stop(&cx).await;
+        ended
+    });
+    assert_eq!(run.output, None, "the gate's cut");
+    gate_cut_ending(&world)
+}
+
+/// bn-23vf (review cr-1btk0z): an open SOCKS5 tunnel the gate cuts as the
+/// browser ends: `interrupted`, and the reason names the end, not a
+/// sandbox failure.
+#[test]
+fn a_socks_tunnel_cut_as_the_browser_ends_names_the_end() {
+    let (state, error) = gate_closes_a_socks_tunnel(32, CloseCause::Ended);
+    assert_eq!(state, FlowState::Interrupted, "{error}");
+    assert!(error.contains("the browser is ending"), "{error}");
+    assert!(!error.contains("renderer"), "{error}");
+    assert!(error.contains("took 5 bytes"), "{error}");
+}
+
+/// bn-23vf (review cr-1btk0z): as above, closed by a census reading that
+/// did not hold: a sandbox failure, saying what the census read.
+#[test]
+fn a_socks_tunnel_cut_by_a_census_names_what_it_read() {
+    let cause = CloseCause::Census("pid 7 not verified".to_owned());
+    let (state, error) = gate_closes_a_socks_tunnel(33, cause);
+    assert_eq!(state, FlowState::Interrupted, "{error}");
+    assert!(
+        error.contains(
+            "browser-sandbox-unverified: a census reading did not hold: pid 7 not verified"
+        ),
+        "{error}"
+    );
+}
+
+/// A census that holds until `broken` is set.
+struct HoldsUntil(Arc<std::sync::atomic::AtomicBool>);
+
+impl Census for HoldsUntil {
+    fn holds(&self, _full: bool) -> bool {
+        !self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes as the admitted request's
+/// success reply is written (a census that stops holding after the
+/// greeting): the refused write is the gate's cut, recorded `error` and
+/// tagged with the census's cause, not dropped as a client that went away.
+#[test]
+fn a_close_at_the_socks_success_reply_records_the_gate_s_cut() {
+    let world = World::new();
+    let lab_world = Arc::clone(&world);
+    let run = Lab::new("socks gate reply").run(34, move |cx| async move {
+        let peers: Peers = lab_world.net.start(&cx).expect("peers");
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = SandboxGate::new();
+        gate.open();
+        gate.set_census(Some(Arc::new(HoldsUntil(Arc::clone(&broken)))));
+        let (mut client, server) = pair();
+        let world = Arc::clone(&lab_world);
+        let ticket = gate.ticket();
+        let mut task = cx
+            .spawn(move |scx| async move {
+                name_task(&scx, "gated socks server");
+                let env = world.env();
+                let server = GateChecked(server);
+                gated(
+                    ticket,
+                    socks::serve_with(&scx, &world.ctx, &env, server, facts()),
+                )
+                .await
+            })
+            .expect("spawn socks");
+        client.write_all(&greeting(&[0])).await.expect("greeting");
+        assert_eq!(read_array::<2>(&mut client).await, [5, 0]);
+        broken.store(true, Ordering::SeqCst);
+        client
+            .write_all(&request_v4(1, addr(V4)))
+            .await
+            .expect("request");
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest).await;
+        let ended = task.join(&cx).await.expect("server task");
+        peers.stop(&cx).await;
+        (ended, rest)
+    });
+    let (ended, rest) = run.output;
+    // The census closes the gate inside the task's own poll, which then
+    // ends: its own outcome, the gate's cut, or the drain's `None`.
+    assert!(
+        matches!(
+            ended,
+            None | Some(Ended::Failed(Failure::Unusable(
+                "browser-sandbox-unverified"
+            )))
+        ),
+        "{ended:?}"
+    );
+    assert_eq!(rest, b"", "the reply reached the client");
+    world.net.assert_no_dials();
+    let (state, error) = gate_cut_ending(&world);
+    assert_eq!(state, FlowState::Error, "{error}");
+    assert!(error.contains("before the tunnel to"), "{error}");
+    assert!(
+        error.contains("browser-sandbox-unverified: a census reading did not hold"),
+        "{error}"
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): a SOCKS5 `BIND` is refused while the
+/// capture queue has room for every record of its flow but the end, which
+/// waits; the gate closes as the browser ends, and the queue frees 5 s
+/// later. The refusal's flow ends as the gate's cut, naming the refusal it
+/// interrupted, never the refusal committed after the close.
+#[test]
+fn a_socks_refusal_whose_end_alone_waits_as_the_gate_closes_ends_as_the_cut() {
+    use teapot_engine::pipeline::capture::stall;
+    let world = World::new();
+    let lab_world = Arc::clone(&world);
+    let run = Lab::new("socks end waits").run(33, move |cx| async move {
+        let peers: Peers = lab_world.net.start(&cx).expect("peers");
+        let gate = SandboxGate::new();
+        gate.open();
+        let (mut client, server) = pair();
+        let mut task = spawn_gated_socks(&cx, &lab_world, &gate, server);
+        client.write_all(&greeting(&[0])).await.expect("greeting");
+        assert_eq!(read_array::<2>(&mut client).await, [5, 0]);
+        stall::hold_ends();
+        client
+            .write_all(&request_domain(2, APP, 2222))
+            .await
+            .expect("request");
+        asupersync::time::sleep(cx.now(), Duration::from_secs(1)).await;
+        gate.close_for(&CloseCause::Ended);
+        asupersync::time::sleep(cx.now(), Duration::from_secs(5)).await;
+        stall::release();
+        let ended = task.join(&cx).await.expect("server task");
+        peers.stop(&cx).await;
+        ended
+    });
+    if let Some(ended) = run.output {
+        assert_eq!(
+            ended,
+            Ended::Failed(Failure::Unusable("browser-sandbox-unverified")),
+            "the gate's cut"
+        );
+    }
+    world.net.assert_no_dials();
+    let (state, error) = gate_cut_ending(&world);
+    assert_eq!(state, FlowState::Error, "{error}");
+    assert!(error.contains("the browser is ending"), "{error}");
+    assert!(
+        error.contains("as the CONNECT was ending (refused (socks-command-not-supported)"),
+        "{error}"
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): a SOCKS5 `BIND` is refused while the
+/// capture queue has no room; the gate closes and the queue frees together,
+/// with no poll between. The refusal's flow is the gate's cut, naming the
+/// refusal it interrupted, never the refusal committed after the close.
+#[test]
+fn a_close_and_room_seen_in_the_same_poll_record_a_socks_refusal_as_the_cut() {
+    use teapot_engine::pipeline::capture::stall;
+    let world = World::new();
+    let lab_world = Arc::clone(&world);
+    let run = Lab::new("socks same poll").run(32, move |cx| async move {
+        let peers: Peers = lab_world.net.start(&cx).expect("peers");
+        let gate = SandboxGate::new();
+        gate.open();
+        let (mut client, server) = pair();
+        let mut task = spawn_gated_socks(&cx, &lab_world, &gate, server);
+        client.write_all(&greeting(&[0])).await.expect("greeting");
+        assert_eq!(read_array::<2>(&mut client).await, [5, 0]);
+        stall::hold();
+        client
+            .write_all(&request_domain(2, APP, 2222))
+            .await
+            .expect("request");
+        asupersync::time::sleep(cx.now(), Duration::from_secs(1)).await;
+        gate.close_for(&CloseCause::Ended);
+        stall::release();
+        let ended = task.join(&cx).await.expect("server task");
+        peers.stop(&cx).await;
+        ended
+    });
+    let ended = run.output;
+    if let Some(ended) = ended {
+        assert_eq!(
+            ended,
+            Ended::Failed(Failure::Unusable("browser-sandbox-unverified")),
+            "the gate's cut"
+        );
+    }
+    world.net.assert_no_dials();
+    let (state, error) = gate_cut_ending(&world);
+    assert_eq!(state, FlowState::Error, "{error}");
+    assert!(error.contains("the browser is ending"), "{error}");
+    assert!(
+        error.contains("as the CONNECT was ending (refused (socks-command-not-supported)"),
+        "{error}"
+    );
 }

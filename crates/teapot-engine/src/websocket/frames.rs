@@ -298,12 +298,6 @@ impl Observer {
         self.spans.as_ref().map_or(0, Vec::len)
     }
 
-    pub(crate) fn clear_spans(&mut self) {
-        if let Some(spans) = self.spans.as_mut() {
-            spans.clear();
-        }
-    }
-
     /// Starts frame-span tracking at a verified protocol boundary. Existing
     /// tracked spans, if any, are preserved.
     pub(crate) fn start_tracking(&mut self) {

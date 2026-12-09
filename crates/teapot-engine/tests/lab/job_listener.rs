@@ -33,6 +33,7 @@ use teapot_core::flow::connection::{Destination, Scheme};
 use teapot_core::flow::{FlowId, Origin};
 use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_engine::allocator::{Allocator, SpendOn, StateDirSpender};
+use teapot_engine::browser::gate::CloseCause;
 use teapot_engine::browser::sandbox::SandboxGate;
 use teapot_engine::clearance::Clearances;
 use teapot_engine::clearance::jobs::{CLEARANCE_SOLVE_TAG, JobCapture};
@@ -94,6 +95,8 @@ const GOOGLE_IP: &str = "198.51.100.20";
 const BIG: &str = "big.example.test";
 const BIG_IP: &str = "192.0.2.40";
 const BIG_BODY: usize = 256 * 1024;
+/// A host whose lookup takes far longer than any case waits (bn-23vf).
+const SLOW: &str = "slow.example.test";
 
 /// Every case is small; this is a hang guard, not a measure.
 const MAX_STEPS: u64 = 3_000_000;
@@ -161,7 +164,11 @@ fn world() -> (VirtualNet, ScriptedResolver) {
         .script(ACCOUNTS, [Step::answer([ip(GOOGLE_IP)])])
         .script(ANDROID, [Step::answer([ip(GOOGLE_IP)])])
         .script(AUTOFILL, [Step::answer([ip(GOOGLE_IP)])])
-        .script(BIG, [Step::answer([ip(BIG_IP)])]);
+        .script(BIG, [Step::answer([ip(BIG_IP)])])
+        .script(
+            SLOW,
+            [Step::answer([ip(APP_IP)]).after(Duration::from_secs(3600))],
+        );
     (net, resolver)
 }
 
@@ -865,6 +872,124 @@ fn a_closed_sandbox_gate_lets_no_connection_reach_a_target_until_it_opens() {
     assert_eq!(ran.net.dials_to(sock(APP_IP, 443)).len(), 0);
     assert_eq!(outcome.counters.sent, 1);
     assert_eq!(ran.flows.len(), 1, "{:#?}", ran.flows);
+}
+
+/// bn-23vf (review cr-1btk0z): a job listener's `CONNECT` the browser's
+/// sandbox gate cuts while its name is looked up; the store's queue has
+/// room for only `room` records from before the `CONNECT` until `release`
+/// after the close.
+fn a_cut_job_connect_with_room(seed: u64, room: usize, release: Duration) -> Ran<Vec<u8>> {
+    run(
+        seed,
+        scope(&[APP, SLOW]),
+        JobLimits::default(),
+        move |cx, ctl| async move {
+            use teapot_engine::pipeline::capture::stall;
+            let gate = SandboxGate::new();
+            gate.open();
+            let (job, listener) = ctl.start_gated(&cx, gate.clone()).await;
+            stall::hold_with_room(room);
+            let mut c = ctl.job_client();
+            c.write_all(connect(&format!("{SLOW}:443")).as_bytes())
+                .await
+                .expect("connect");
+            sleep(cx.now(), Duration::from_secs(1)).await;
+            gate.close_for(&CloseCause::Ended);
+            sleep(cx.now(), release).await;
+            stall::release();
+            let mut got = Vec::new();
+            let _ = c.read_to_end(&mut got).await;
+            let _ = job.finish(json!({}));
+            listener.closed(&cx).await;
+            got
+        },
+    )
+}
+
+/// bn-23vf (review cr-1btk0z): the store has no room from before the cut
+/// `CONNECT`'s flow starts until 10 s after the close: within the cut's
+/// budget, so the flow is recorded whole (the job's, tagged, ended).
+#[test]
+fn a_cut_job_connect_whose_store_frees_within_the_budget_is_recorded_whole() {
+    let ran = a_cut_job_connect_with_room(42, 0, Duration::from_secs(10));
+    assert_eq!(ran.out, b"", "bytes reached the browser");
+    assert!(ran.net.dials().is_empty(), "{:?}", ran.net.dials());
+    assert_eq!(ran.flows.len(), 1, "{:#?}", ran.flows);
+    let flow = &ran.flows[0];
+    assert_eq!(flow.state, "error", "{flow:?}");
+    assert!(flow.job.is_some(), "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(
+        flow.error
+            .as_deref()
+            .is_some_and(|e| e.contains("the browser is ending")),
+        "{flow:?}"
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): the store has room for one record only
+/// from before the cut `CONNECT`'s flow starts until past the cut's
+/// budget. Nothing is recorded: never a flow started alone and left
+/// `live`.
+#[test]
+fn a_cut_job_connect_with_room_for_only_its_start_records_nothing() {
+    let ran = a_cut_job_connect_with_room(43, 1, Duration::from_secs(60));
+    assert_eq!(ran.out, b"", "bytes reached the browser");
+    assert!(ran.net.dials().is_empty(), "{:?}", ran.net.dials());
+    assert!(ran.flows.is_empty(), "{:#?}", ran.flows);
+}
+
+/// bn-23vf (review cr-1btk0z): a job listener's `CONNECT` off scope is
+/// refused and answered while the store has no room; the gate closes as the
+/// browser ends while the refusal's group waits, and the queue frees 5 s
+/// later. The group is recorded as the gate's cut, not the stale refusal.
+#[test]
+fn a_job_refusal_waiting_on_capture_as_the_gate_closes_is_recorded_as_the_cut() {
+    let ran = run(
+        44,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            use teapot_engine::pipeline::capture::stall;
+            let gate = SandboxGate::new();
+            gate.open();
+            let (job, listener) = ctl.start_gated(&cx, gate.clone()).await;
+            stall::hold();
+            let mut c = ctl.job_client();
+            c.write_all(connect("third.example.net:443").as_bytes())
+                .await
+                .expect("connect");
+            let reply = read_response(&mut c).await;
+            sleep(cx.now(), Duration::from_secs(1)).await;
+            gate.close_for(&CloseCause::Ended);
+            sleep(cx.now(), Duration::from_secs(5)).await;
+            stall::release();
+            let mut rest = Vec::new();
+            let _ = c.read_to_end(&mut rest).await;
+            let _ = job.finish(json!({}));
+            listener.closed(&cx).await;
+            reply
+        },
+    );
+    assert_eq!(refused_code(&ran.out).as_deref(), Some("out-of-scope"));
+    assert!(ran.net.dials().is_empty(), "{:?}", ran.net.dials());
+    assert_eq!(ran.flows.len(), 1, "{:#?}", ran.flows);
+    let flow = &ran.flows[0];
+    assert_eq!(flow.state, "error", "{flow:?}");
+    assert!(flow.job.is_some(), "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    let error = flow.error.as_deref().unwrap_or_default();
+    assert!(error.contains("the browser is ending"), "{error}");
+    assert!(
+        error.contains("as the CONNECT was ending (refused (out-of-scope)"),
+        "{error}"
+    );
 }
 
 // ---- in scope, off scope, a redirect off scope, off the pass ----------------------

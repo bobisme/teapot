@@ -14,6 +14,7 @@ use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
 use teapot_core::flow::{FlowId, WsDirection, WsOpcode};
 use teapot_core::scope::{Scope, ScopeEntry};
+use teapot_engine::browser::gate::SandboxGate;
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher};
 use teapot_engine::engine::NoResolver;
 use teapot_engine::gate::{Gate, GateSettings};
@@ -25,6 +26,7 @@ use teapot_engine::websocket::WsLimits;
 use teapot_engine::websocket::inject::{InjectError, Registry};
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, Run as LabRun, name_task};
+use teapot_lab::fault::{DirPlan, FaultPlan};
 use teapot_lab::peer::Peer;
 use teapot_lab::vnet::{NetStream, VirtualNet};
 use teapot_store::backup::GcGate;
@@ -316,6 +318,22 @@ impl Store {
     }
 }
 
+impl Store {
+    /// bn-23vf: the reasons the injection intents were settled with, in
+    /// order. After [`Self::rows`] (the writer is shut down).
+    fn intents(&self) -> Vec<String> {
+        let connection = open_read(&self.dir).expect("reader");
+        let mut query = connection
+            .prepare("SELECT reason FROM events WHERE command = 'flows.ws.send.intent' ORDER BY id")
+            .expect("query");
+        query
+            .query_map((), |row| row.get::<_, Option<String>>(0))
+            .expect("intents")
+            .map(|reason| reason.expect("intent row").unwrap_or_default())
+            .collect()
+    }
+}
+
 #[derive(Clone)]
 struct Opts {
     capture: CaptureHandle,
@@ -327,6 +345,8 @@ struct Opts {
         teapot_engine::jobs::JobSpec,
         Arc<std::sync::atomic::AtomicU64>,
     )>,
+    /// bn-23vf: the browser sandbox gate the listener holds.
+    sandbox: Option<SandboxGate>,
 }
 
 fn run_lab<T, F, Fut>(seed: u64, net: &VirtualNet, opts: Opts, client: F) -> LabRun<T>
@@ -351,6 +371,7 @@ where
             };
             let ctx = ConnContext {
                 capture: Some(opts.capture),
+                sandbox_gate: opts.sandbox,
                 simulated_evidence_scheduler: true,
                 websocket_inject: opts.registry,
                 stop: Some(opts.stop),
@@ -448,6 +469,7 @@ fn setup(store: &Store, in_scope: bool) -> (Opts, Registry, StopController) {
             gate,
             stop: stop.clone(),
             job: None,
+            sandbox: None,
         },
         registry,
         stop,
@@ -1039,4 +1061,232 @@ fn scope_refusal_and_stop_both_fail_before_server_enqueue() {
         rows.iter().all(|row| row.payload != b"after stop"),
         "zero-byte stopped injection was recorded as sent: {rows:#?}"
     );
+}
+
+// ---- bn-23vf (review cr-1btk0z): the gate's cut settles an injection --------------
+
+/// The length of the upgrade request the relay sends the origin, so a fault
+/// can stop the origin's side of the wire right after it.
+fn upgrade_request_len(seed: u64) -> u64 {
+    let net = VirtualNet::new();
+    echo_origin(&net);
+    let mut store = Store::start();
+    let (opts, _registry, _stop) = setup(&store, true);
+    run(seed, &net, opts, move |_cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream).await;
+        close(&mut stream).await;
+    });
+    let _ = store.rows();
+    let received = net.handle(addr(ORIGIN)).connections()[0]
+        .far
+        .received
+        .clone();
+    let end = received
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("upgrade request");
+    (end + 4) as u64
+}
+
+/// What a gate's cut left of an injection: its answer was the gate's
+/// cut, the bytes the origin got after the upgrade, the stored rows and the
+/// intents' settled reasons.
+struct InjectionCut {
+    cut: bool,
+    after: Vec<u8>,
+    rows: Vec<StoredWs>,
+    intents: Vec<String>,
+}
+
+/// An operator injection (`opcode`) toward the origin, which takes `taken`
+/// bytes of its frame and then nothing; the gate closes.
+fn gate_closes_mid_injection(seed: u64, opcode: WsOpcode, taken: u64) -> InjectionCut {
+    let head = upgrade_request_len(seed);
+    let net = VirtualNet::new();
+    echo_origin(&net);
+    net.fault_dialer(
+        addr(ORIGIN),
+        FaultPlan::new().write(DirPlan::new().stall_at(head + taken, Duration::from_secs(60))),
+    );
+    let mut store = Store::start();
+    let (mut opts, registry, _stop) = setup(&store, true);
+    let gate = SandboxGate::new();
+    gate.open();
+    opts.sandbox = Some(gate.clone());
+    let cut = run(seed, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream).await;
+        let flow = wait_flow(&cx, &registry).await;
+        let inject = registry.clone();
+        let mut pending = cx
+            .spawn(move |icx| async move {
+                inject
+                    .inject(
+                        &icx,
+                        flow,
+                        WsDirection::ClientToServer,
+                        opcode,
+                        b"injected words".to_vec(),
+                    )
+                    .await
+            })
+            .expect("spawn injection");
+        sleep(cx.now(), Duration::from_millis(100)).await;
+        gate.close();
+        let answer = pending.join(&cx).await.expect("injection task");
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+        matches!(answer, Err(InjectError::SandboxGate))
+    });
+    let received = net.handle(addr(ORIGIN)).connections()[0]
+        .far
+        .received
+        .clone();
+    let after = received[usize::try_from(head).expect("head")..].to_vec();
+    let rows = store.rows();
+    InjectionCut {
+        cut,
+        after,
+        rows,
+        intents: store.intents(),
+    }
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes while an admitted injection
+/// waits to write its first byte. The operator is told it was the gate's
+/// cut, and nothing is stored as sent.
+#[test]
+fn a_close_before_an_injection_s_first_byte_settles_it_as_the_gate_s_cut() {
+    let ran = gate_closes_mid_injection(311, WsOpcode::Text, 0);
+    assert!(ran.cut, "the injection was not answered as the gate's cut");
+    assert!(ran.after.is_empty(), "the origin got {:?}", ran.after);
+    assert!(
+        ran.rows.iter().all(|row| row.provenance != "injected"),
+        "{:#?}",
+        ran.rows
+    );
+    assert_eq!(
+        ran.intents,
+        ["interrupted:browser-sandbox-unverified"],
+        "the intent"
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes after an injection wrote
+/// part of its frame (its 6-byte masked header and 2 payload bytes). The
+/// operator is told it was the gate's cut, and the prefix that went out is
+/// stored as the injected message, interrupted.
+#[test]
+fn a_close_after_part_of_an_injection_settles_it_with_its_prefix() {
+    let ran = gate_closes_mid_injection(312, WsOpcode::Text, 8);
+    assert!(ran.cut, "the injection was not answered as the gate's cut");
+    assert_eq!(ran.after.len(), 8, "the origin got {:?}", ran.after);
+    let injected: Vec<_> = ran
+        .rows
+        .iter()
+        .filter(|row| row.provenance == "injected")
+        .collect();
+    assert_eq!(injected.len(), 1, "{:#?}", ran.rows);
+    assert_eq!(injected[0].payload, b"in", "{:#?}", ran.rows);
+    assert_eq!(
+        ran.intents,
+        ["interrupted:browser-sandbox-unverified:wire-bytes=8/20"],
+        "the intent"
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes with the write of an
+/// injection's frame cut inside its 6-byte masked header (no payload byte
+/// went): the operator is told it was the gate's cut, the message is stored
+/// as injected and interrupted with no payload, and its intent keeps the
+/// exact count of the frame's bytes that went. Text and binary frames, at
+/// the start, middle and end of the header.
+#[test]
+fn a_close_inside_an_injection_s_frame_header_keeps_the_bytes_that_went() {
+    for (seed, opcode, taken) in [
+        (313, WsOpcode::Text, 1),
+        (314, WsOpcode::Binary, 3),
+        (315, WsOpcode::Text, 5),
+        (316, WsOpcode::Binary, 6),
+    ] {
+        let ran = gate_closes_mid_injection(seed, opcode, taken);
+        assert!(ran.cut, "{opcode:?} at {taken}: not the gate's cut");
+        assert_eq!(
+            ran.after.len() as u64,
+            taken,
+            "{opcode:?} at {taken}: the origin got {:?}",
+            ran.after
+        );
+        let injected: Vec<_> = ran
+            .rows
+            .iter()
+            .filter(|row| row.provenance == "injected")
+            .collect();
+        assert_eq!(injected.len(), 1, "{opcode:?} at {taken}: {:#?}", ran.rows);
+        assert_eq!(injected[0].payload, b"", "{opcode:?} at {taken}");
+        assert_eq!(
+            ran.intents,
+            [format!(
+                "interrupted:browser-sandbox-unverified:wire-bytes={taken}/20"
+            )],
+            "{opcode:?} at {taken}"
+        );
+    }
+}
+
+/// bn-23vf (review cr-1btk0z): an injection queued behind a message the
+/// browser has not finished (its first fragment went, its last did not),
+/// so not started, when the gate closes: the operator is told it was the
+/// gate's cut (not that the connection ended without an answer), its
+/// intent is settled so, and nothing of it reaches the origin or is stored.
+#[test]
+fn a_close_with_an_injection_queued_behind_an_open_message_settles_it_as_the_gate_s_cut() {
+    let net = VirtualNet::new();
+    echo_origin(&net);
+    let mut store = Store::start();
+    let (mut opts, registry, _stop) = setup(&store, true);
+    let gate = SandboxGate::new();
+    gate.open();
+    opts.sandbox = Some(gate.clone());
+    let answer = run(317, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream).await;
+        let flow = wait_flow(&cx, &registry).await;
+        stream
+            .write_all(&masked(false, 1, b"frag "))
+            .await
+            .expect("first fragment");
+        let first_echo = encode_frame(false, 1, b"frag ");
+        assert_eq!(read_exact(&mut stream, first_echo.len()).await, first_echo);
+        let inject = registry.clone();
+        let mut pending = cx
+            .spawn(move |icx| async move {
+                inject
+                    .inject(
+                        &icx,
+                        flow,
+                        WsDirection::ClientToServer,
+                        WsOpcode::Binary,
+                        b"queued words".to_vec(),
+                    )
+                    .await
+            })
+            .expect("spawn injection");
+        sleep(cx.now(), Duration::from_millis(100)).await;
+        gate.close();
+        let answer = pending.join(&cx).await.expect("injection task");
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+        answer
+            .map(|receipt| receipt.seq)
+            .map_err(|e| e.reason().to_owned())
+    });
+    assert_eq!(answer, Err("browser-sandbox-unverified".to_owned()));
+    let frames = received_frames(&net.handle(addr(ORIGIN)).connections()[0].far.received);
+    assert_eq!(frames, vec![(true, false, 1, b"frag ".to_vec())]);
+    let rows = store.rows();
+    assert!(
+        rows.iter().all(|row| row.provenance != "injected"),
+        "{rows:#?}"
+    );
+    assert_eq!(store.intents(), ["interrupted:browser-sandbox-unverified"]);
 }

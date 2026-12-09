@@ -15,7 +15,11 @@
 //!
 //! - The connection's task ([`Gated`]): every poll checks the ticket first,
 //!   and a close wakes every gated task, so a live connection (a keep-alive
-//!   client, a `CONNECT` tunnel) is dropped, both sides, at its next poll.
+//!   client, a `CONNECT` tunnel) ends at its next poll. It is not dropped
+//!   there (bn-23vf): it runs on under the revoked ticket, every gated effect
+//!   and every read through [`GateChecked`] refused ([`refusal`]), so it ends
+//!   what it was doing and records its flows' ends; it is dropped once it
+//!   returns, or after [`DRAIN_GRACE`].
 //! - Every upstream byte written while a gated task is polled
 //!   ([`GateChecked`], the engine's dialer's streams): while a task polls,
 //!   its ticket is the thread's current ticket ([`write_allowed`]), and a
@@ -76,8 +80,11 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
+use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
+use asupersync::time::Sleep;
 
 /// Why a gated connection or write was stopped.
 pub const SANDBOX_UNVERIFIED: &str = "browser-sandbox-unverified";
@@ -187,9 +194,11 @@ struct Inner {
     /// Gated side effects in progress, each under a permit
     /// ([`Ticket::permitted`]); a close waits for none to be left.
     in_flight: AtomicU64,
-    /// The last close of an open gate: the state it ended (generation and
-    /// open bit) and its cause ([`Ticket::closed_by`]).
-    closed_by: Mutex<Option<(u64, CloseCause)>>,
+    /// The current generation's close record, shared with its tickets
+    /// ([`Ticket::closed_by`]): the state the close ended (generation and
+    /// open bit) and its cause. bn-23vf: a new record per open, so a ticket
+    /// keeps its own generation's cause after later generations close.
+    closed_by: Mutex<CloseRecord>,
     /// Tests: where the next permitted effect pauses.
     #[cfg(any(test, feature = "test-hooks"))]
     pause: Mutex<Option<(WritePhase, WritePause)>>,
@@ -270,7 +279,7 @@ impl Default for Inner {
             census: Mutex::default(),
             next_task: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
-            closed_by: Mutex::new(None),
+            closed_by: Mutex::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             pause: Mutex::new(None),
         }
@@ -350,6 +359,15 @@ impl SandboxGate {
     /// gate's: every connection they accept is of that generation.
     pub fn open(&self) {
         let listeners = self.lock_listeners();
+        // bn-23vf: the new generation's own close record, swapped in with
+        // the flip under the record's lock, which [`Self::ticket`] takes
+        // too: a ticket's generation and record always match.
+        let mut record = self
+            .0
+            .closed_by
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *record = CloseRecord::default();
         let mut state = self.0.state.load(Ordering::SeqCst);
         loop {
             let next = (((state >> 1) + 1) << 1) | 1;
@@ -363,6 +381,7 @@ impl SandboxGate {
                 Err(now) => state = now,
             }
         }
+        drop(record);
         for listener in listeners.iter().filter_map(|l| l.0.upgrade()) {
             listener.activate();
         }
@@ -443,7 +462,7 @@ impl SandboxGate {
     /// on, every cancellation registered under it ([`Ticket::on_close`]) has
     /// run when this returns, its listeners have stopped listening (the
     /// kernel resets every connection still in their backlogs), and every
-    /// gated task is woken to drop its connection.
+    /// gated task is woken to end its connection (bn-23vf: [`Gated`] drains it).
     ///
     /// A close that ends an open generation logs `cause` and the generation
     /// (bn-gwd3), and records it for the generation's tickets
@@ -462,11 +481,13 @@ impl SandboxGate {
         let ended = self.0.state.load(Ordering::SeqCst);
         let was_open = ended & 1 == 1;
         if was_open {
-            *self
+            let record = self
                 .0
                 .closed_by
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some((ended, cause.clone()));
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            *record.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((ended, cause.clone()));
         }
         self.0.state.fetch_and(!1, Ordering::SeqCst);
         // Every effect that took its permit before the flip has finished
@@ -532,13 +553,30 @@ impl SandboxGate {
     /// closed.
     #[must_use]
     pub fn ticket(&self) -> Option<Ticket> {
+        // bn-23vf: the generation and its close record read under the
+        // record's lock, which [`Self::open`] holds across its swap and
+        // flip.
+        let record = self
+            .0
+            .closed_by
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let state = self.0.state.load(Ordering::SeqCst);
-        (state & 1 == 1).then(|| Ticket {
+        self.pause_at(WritePhase::InTicket);
+        let ticket = (state & 1 == 1).then(|| Ticket {
             gate: self.clone(),
             state,
-        })
+            closed_by: record.clone(),
+        });
+        drop(record);
+        ticket
     }
 }
+
+/// One generation's close: the state it ended and its cause (bn-gwd3,
+/// bn-23vf). Shared by the gate and the generation's tickets.
+#[derive(Debug, Clone, Default)]
+struct CloseRecord(Arc<Mutex<Option<(u64, CloseCause)>>>);
 
 /// A connection's right to reach a target: the gate's generation when the
 /// connection was accepted.
@@ -546,18 +584,19 @@ impl SandboxGate {
 pub struct Ticket {
     gate: SandboxGate,
     state: u64,
+    /// Its generation's close record ([`Self::closed_by`]).
+    closed_by: CloseRecord,
 }
 
 impl Ticket {
     /// Why the gate closed this ticket's generation; `None` while it is
-    /// open, or when a later generation closed since (only the last close
-    /// is kept).
+    /// open. bn-23vf: each generation keeps its own cause, so a later
+    /// generation's close never replaces it.
     #[must_use]
     pub fn closed_by(&self) -> Option<CloseCause> {
         let closed = self
-            .gate
-            .0
             .closed_by
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         closed
@@ -695,6 +734,9 @@ pub enum WritePhase {
     /// Under the permit, after the ticket was checked again, before the
     /// effect.
     InPermit,
+    /// bn-23vf: in [`SandboxGate::ticket`], between reading the generation
+    /// and taking its close record (not a write).
+    InTicket,
 }
 
 /// A test's handle on a paused effect.
@@ -788,7 +830,16 @@ thread_local! {
     static CURRENT: RefCell<Option<Ticket>> = const { RefCell::new(None) };
     /// The refusal witness of the gated task this thread is polling
     /// ([`take_refusal`]).
-    static REFUSED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static REFUSED: RefCell<Option<Arc<Witness>>> = const { RefCell::new(None) };
+}
+
+/// What a gated task's polls tell [`Gated`] (bn-4ouw, bn-23vf).
+#[derive(Debug, Default)]
+struct Witness {
+    /// The gate refused one of its effects ([`take_refusal`]).
+    refused: AtomicBool,
+    /// It is recording how the gate cut it ([`finalizing`]).
+    finalizing: AtomicBool,
 }
 
 /// Whether a gated write (upstream, or back to the browser) may happen now:
@@ -813,7 +864,7 @@ pub fn take_refusal() -> bool {
     REFUSED.with(|r| {
         r.borrow()
             .as_ref()
-            .is_some_and(|flag| flag.swap(false, Ordering::SeqCst))
+            .is_some_and(|witness| witness.refused.swap(false, Ordering::SeqCst))
     })
 }
 
@@ -824,16 +875,170 @@ pub fn take_refusal() -> bool {
 #[must_use]
 pub fn refusal() -> io::Error {
     REFUSED.with(|r| {
-        if let Some(flag) = r.borrow().as_ref() {
-            flag.store(true, Ordering::SeqCst);
+        if let Some(witness) = r.borrow().as_ref() {
+            witness.refused.store(true, Ordering::SeqCst);
         }
     });
     io::Error::new(io::ErrorKind::BrokenPipe, SANDBOX_UNVERIFIED)
 }
 
+/// A refusal ([`refusal`]) when the polling gated task's ticket was revoked.
+///
+/// bn-23vf: the task is draining ([`Gated`]). `None` outside a gated task
+/// and while its ticket is valid. For reads (and the
+/// `impersonate` stream's polls): they move nothing to a target, but a
+/// connection the gate cut must end, and say why.
+#[must_use]
+pub fn refusal_if_revoked() -> Option<io::Error> {
+    let revoked = CURRENT.with(|c| c.borrow().as_ref().is_some_and(|t| !t.valid()));
+    revoked.then(refusal)
+}
+
+/// Ready with the gate's refusal ([`refusal`]: the polling gated task's
+/// refusal mark is set) once the ticket of the gated task that made it is
+/// revoked; never ready outside a gated task.
+///
+/// bn-23vf: for a wait no I/O ends (a Lua hook's reply, an operator's
+/// decision): [`Gated`] keeps a revoked task running to finish what it was
+/// doing, and such a wait would last past its drain. Select the wait
+/// against this, or use [`unless_revoked`].
+#[must_use]
+pub fn revoked() -> Revoked {
+    let ticket = current_ticket();
+    let id = ticket
+        .as_ref()
+        .map_or(0, |t| t.gate.0.next_task.fetch_add(1, Ordering::Relaxed));
+    Revoked { ticket, id }
+}
+
+/// [`revoked`].
+pub struct Revoked {
+    ticket: Option<Ticket>,
+    id: u64,
+}
+
+impl Future for Revoked {
+    type Output = io::Error;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Error> {
+        let this = self.get_mut();
+        match &this.ticket {
+            Some(ticket) => ticket.poll_revoked(this.id, cx).map(|()| refusal()),
+            None => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for Revoked {
+    fn drop(&mut self) {
+        if let Some(ticket) = &self.ticket {
+            ticket.forget(self.id);
+        }
+    }
+}
+
+/// `wait`, unless the polling gated task's ticket is revoked while
+/// `committed` is still false (bn-23vf): then the gate's refusal, with the
+/// task's refusal mark set ([`revoked`]).
+///
+/// For an operation that may wait on anything (admission, a resolver, the
+/// connector) until it sets `committed`, from where on it reports a cut
+/// itself (an HTTP/2 open, whose frames may already be on the wire).
+///
+/// # Errors
+///
+/// The gate's refusal ([`refusal`]) once the ticket is revoked before
+/// `committed`.
+pub async fn unless_revoked_until<F: Future>(
+    committed: &AtomicBool,
+    wait: F,
+) -> io::Result<F::Output> {
+    let mut revoked = std::pin::pin!(revoked());
+    let mut wait = std::pin::pin!(wait);
+    std::future::poll_fn(|cx| {
+        if !committed.load(Ordering::SeqCst)
+            && let Poll::Ready(refused) = revoked.as_mut().poll(cx)
+        {
+            return Poll::Ready(Err(refused));
+        }
+        wait.as_mut().poll(cx).map(Ok)
+    })
+    .await
+}
+
+/// `wait`, unless the polling gated task's ticket is revoked first.
+///
+/// Then the gate's refusal, with the task's refusal mark set
+/// ([`revoked`]). A revoked ticket wins over a ready `wait`, and `wait` is
+/// not polled once the ticket is revoked.
+///
+/// # Errors
+///
+/// The gate's refusal ([`refusal`]) once the ticket is revoked.
+pub async fn unless_revoked<F: Future>(wait: F) -> io::Result<F::Output> {
+    let mut revoked = std::pin::pin!(revoked());
+    let mut wait = std::pin::pin!(wait);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(refused) = revoked.as_mut().poll(cx) {
+            return Poll::Ready(Err(refused));
+        }
+        wait.as_mut().poll(cx).map(Ok)
+    })
+    .await
+}
+
+/// The polling gated task records how the gate cut it (bn-23vf).
+///
+/// Its flow's tag and end, or a tunnel's: [`Gated`] gives that a budget of
+/// its own, [`FINALIZE_GRACE`] from now, once, so the waits that came
+/// before (the drain's [`DRAIN_GRACE`]) cannot use it up. Nothing outside a
+/// gated task.
+pub fn finalizing() {
+    REFUSED.with(|r| {
+        if let Some(witness) = r.borrow().as_ref() {
+            witness.finalizing.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
+/// The budget a gated task has to record how the gate cut it
+/// ([`finalizing`]): the capture's wait for one record
+/// (`relay::timeouts::DEFAULT_CAPTURE_GIVE_UP`, 30 s) and a margin.
+pub const FINALIZE_GRACE: Duration = Duration::from_secs(35);
+
+/// The longest a cut's records may wait for the store in all
+/// ([`FINALIZE_GRACE`] less its margin).
+pub const FINALIZE_BUDGET: Duration = Duration::from_secs(30);
+
+/// Why the polling gated task's ticket was closed: its own generation's
+/// cause ([`Ticket::closed_by`]). Read it when the cut is seen, before any
+/// await. `None` outside a gated task and while the ticket is open.
+#[must_use]
+pub fn closed_cause() -> Option<CloseCause> {
+    current_ticket().and_then(|t| t.closed_by())
+}
+
+/// The opening words of a cut flow's reason (bn-23vf): the gate's cause,
+/// where the close named one. A planned close (the browser ending) is not
+/// called a sandbox failure.
+#[must_use]
+pub fn cut_reason(cause: Option<&CloseCause>) -> String {
+    match cause {
+        Some(cause) if !cause.is_failure() => {
+            format!("the browser's sandbox gate closed ({cause})")
+        }
+        Some(cause) if *cause != CloseCause::Unstated => {
+            format!("the browser's sandbox gate closed ({SANDBOX_UNVERIFIED}: {cause})")
+        }
+        _ => format!(
+            "the browser's sandbox gate closed ({SANDBOX_UNVERIFIED}: the browser is ending, or a renderer is not verified)"
+        ),
+    }
+}
+
 /// Polls `f` with `refused` as the polling gated task's refusal witness.
-fn with_witness<T>(refused: &Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Arc<AtomicBool>>);
+fn with_witness<T>(refused: &Arc<Witness>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<Witness>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let previous = self.0.take();
@@ -867,7 +1072,22 @@ fn with_current<T>(ticket: &Ticket, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// How long a gated task whose ticket was revoked may run on ([`Gated`]).
+///
+/// As long as the relay waits for the store to take a capture record
+/// (`relay::timeouts::DEFAULT_CAPTURE_GIVE_UP`), so a flow's end waiting
+/// on the store is still recorded (bn-23vf).
+pub const DRAIN_GRACE: Duration = Duration::from_secs(30);
+
 /// A task that runs only while its ticket is valid (module docs).
+///
+/// bn-23vf: once the ticket is revoked the task is not dropped at once. It
+/// is polled on under the revoked ticket, so every gated effect and every
+/// gated read fails at its own site ([`refusal`], noted for
+/// [`take_refusal`]): the task ends its exchange as the gate's cut and
+/// records it. It is dropped when it returns, or after [`DRAIN_GRACE`]
+/// (outside a runtime, after one such poll). Either way the output is
+/// `None`.
 pub struct Gated<F> {
     ticket: Option<Ticket>,
     /// This task's own key in the gate's waker list (tasks may share a
@@ -875,8 +1095,23 @@ pub struct Gated<F> {
     id: u64,
     /// Set when the gate refused one of this task's effects
     /// ([`take_refusal`]).
-    refused: Arc<AtomicBool>,
+    refused: Arc<Witness>,
     inner: Option<Pin<Box<F>>>,
+    /// What the task does now: runs, or drains after its ticket was revoked.
+    phase: Phase,
+}
+
+/// A [`Gated`] task's phase.
+enum Phase {
+    /// The ticket is valid.
+    Running,
+    /// The ticket was revoked: polled on until it returns or the deadline
+    /// (none outside a runtime: one last poll).
+    Draining(Option<Sleep>),
+    /// bn-23vf: draining, and recording how the gate cut it
+    /// ([`finalizing`]): its own deadline, [`FINALIZE_GRACE`] from when it
+    /// began.
+    Finalizing(Option<Sleep>),
 }
 
 impl<F> std::fmt::Debug for Gated<F> {
@@ -886,6 +1121,7 @@ impl<F> std::fmt::Debug for Gated<F> {
             .field("id", &self.id)
             .field("refused", &self.refused)
             .field("running", &self.inner.is_some())
+            .field("draining", &!matches!(self.phase, Phase::Running))
             .finish()
     }
 }
@@ -901,6 +1137,7 @@ pub fn gated<F: Future>(ticket: Option<Ticket>, inner: F) -> Gated<F> {
         id,
         refused: Arc::default(),
         inner: Some(Box::pin(inner)),
+        phase: Phase::Running,
     }
 }
 
@@ -916,19 +1153,37 @@ impl<F: Future> Future for Gated<F> {
         let Some(ticket) = this.ticket.as_ref() else {
             return inner.as_mut().poll(cx).map(Some);
         };
-        if ticket.poll_revoked(this.id, cx).is_ready() {
-            // Drops the connection: its client and upstream streams.
-            this.inner = None;
+        if matches!(this.phase, Phase::Running) && ticket.poll_revoked(this.id, cx).is_ready() {
             ticket.forget(this.id);
-            return Poll::Ready(None);
+            let deadline = Cx::current().map(|rt| asupersync::time::sleep(rt.now(), DRAIN_GRACE));
+            this.phase = Phase::Draining(deadline);
         }
         let refused = &this.refused;
         let polled = with_current(ticket, || with_witness(refused, || inner.as_mut().poll(cx)));
-        if polled.is_ready() {
-            this.inner = None;
-            ticket.forget(this.id);
+        if matches!(this.phase, Phase::Draining(_))
+            && this.refused.finalizing.load(Ordering::SeqCst)
+        {
+            let deadline =
+                Cx::current().map(|rt| asupersync::time::sleep(rt.now(), FINALIZE_GRACE));
+            this.phase = Phase::Finalizing(deadline);
         }
-        polled.map(Some)
+        let (Phase::Draining(deadline) | Phase::Finalizing(deadline)) = &mut this.phase else {
+            if polled.is_ready() {
+                this.inner = None;
+                ticket.forget(this.id);
+            }
+            return polled.map(Some);
+        };
+        let grace = deadline
+            .as_mut()
+            .is_some_and(|sleep| Pin::new(sleep).poll(cx).is_pending());
+        if polled.is_pending() && grace {
+            return Poll::Pending;
+        }
+        // Drops what is left of the connection: its client and upstream
+        // streams.
+        this.inner = None;
+        Poll::Ready(None)
     }
 }
 
@@ -952,6 +1207,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for GateChecked<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if let Some(refused) = refusal_if_revoked() {
+            return Poll::Ready(Err(refused));
+        }
         Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
     }
 }
@@ -1051,8 +1309,8 @@ mod tests {
             closes[1]["cause"],
             "a census reading did not hold: pid 9: a renderer in seccomp mode 0, not 2 (no filter yet)"
         );
-        // Only the last close is kept: the first generation's is gone.
-        assert_eq!(first.expect("open").closed_by(), None);
+        // bn-23vf: each generation keeps its own cause.
+        assert_eq!(first.expect("open").closed_by(), Some(CloseCause::Ended));
         let cause = second.expect("open").closed_by().expect("closed");
         assert!(cause.is_failure());
         assert!(!CloseCause::Ended.is_failure());
@@ -1190,11 +1448,12 @@ mod tests {
         gate.close();
         assert_eq!(woken.load(Ordering::SeqCst), 1, "the close woke it");
         assert_eq!(block(task.as_mut(), &mut cx), Poll::Ready(None));
-        assert_eq!(
-            polls.load(Ordering::SeqCst),
-            1,
-            "not polled after the close"
-        );
+        // bn-23vf: polled once more, to end what it was doing, with every
+        // write refused; outside a runtime nothing waits for it after that.
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(*allowed.lock().expect("lock"), [true, false]);
+        assert_eq!(block(task.as_mut(), &mut cx), Poll::Ready(None));
+        assert_eq!(polls.load(Ordering::SeqCst), 2, "dropped after its drain");
         // A write under a revoked ticket never reaches the stream.
         let revoked = {
             gate.open();
@@ -1272,6 +1531,42 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("the writer never reached its pause");
+    }
+
+    /// bn-23vf (review cr-1btk0z): a ticket taken while a close and the
+    /// next open race it keeps its own generation's close record. The
+    /// close and the reopen come between the ticket's read of the
+    /// generation and its take of the record: they wait for the ticket, and
+    /// the ticket still reads the cause its generation closed for.
+    #[test]
+    fn a_ticket_racing_a_close_and_a_reopen_keeps_its_generation_s_cause() {
+        let gate = SandboxGate::new();
+        gate.open();
+        let pause = gate.pause_next_write(WritePhase::InTicket);
+        let taker = {
+            let gate = gate.clone();
+            std::thread::spawn(move || gate.ticket())
+        };
+        wait_reached(&pause);
+        let flipper = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                gate.close_for(&CloseCause::Census("pid 9: no filter".to_owned()));
+                gate.open();
+            })
+        };
+        // Long enough for the close and the reopen to finish, did nothing
+        // hold them.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        pause.release();
+        let ticket = taker.join().expect("taker").expect("the gate was open");
+        flipper.join().expect("flipper");
+        assert_eq!(ticket.state >> 1, 1, "the first generation's ticket");
+        assert_eq!(
+            ticket.closed_by(),
+            Some(CloseCause::Census("pid 9: no filter".to_owned()))
+        );
+        assert_eq!(gate.ticket().expect("reopened").closed_by(), None);
     }
 
     /// A writer started on its own thread under an open gate's ticket.
@@ -1585,5 +1880,45 @@ mod tests {
         assert!(!ticket.valid());
         assert!(!refused, "a read error was taken for the gate's cut");
         assert!(read.is_err());
+    }
+
+    /// bn-23vf: a task polled on after the close (draining) has its reads
+    /// refused at the stream, noted as the gate's cut; the stream itself is
+    /// never read.
+    #[test]
+    fn a_read_after_a_close_is_the_gate_s_refusal() {
+        let gate = SandboxGate::new();
+        gate.open();
+        let got = Arc::new(Mutex::new(None));
+        let out = Arc::clone(&got);
+        let mut stream = GateChecked(Failing { during: None });
+        let mut first = true;
+        let mut task = std::pin::pin!(gated(
+            gate.ticket(),
+            std::future::poll_fn(move |cx| {
+                if std::mem::take(&mut first) {
+                    return Poll::Pending;
+                }
+                let mut buf = [0_u8; 4];
+                let mut buf = ReadBuf::new(&mut buf);
+                let read = Pin::new(&mut stream)
+                    .poll_read(cx, &mut buf)
+                    .map(|r| r.map_err(|e| e.to_string()));
+                *out.lock().expect("lock") = Some((read, take_refusal()));
+                Poll::Ready(())
+            })
+        ));
+        let waker = Waker::from(Arc::new(Count(Arc::default())));
+        let mut cx = Context::from_waker(&waker);
+        assert!(block(task.as_mut(), &mut cx).is_pending());
+        gate.close();
+        assert_eq!(block(task.as_mut(), &mut cx), Poll::Ready(None));
+        let (read, refused) = got
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("polled after the close");
+        assert!(refused, "the read's refusal was not noted");
+        assert_eq!(read, Poll::Ready(Err(SANDBOX_UNVERIFIED.to_owned())));
     }
 }

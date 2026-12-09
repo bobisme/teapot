@@ -79,6 +79,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -88,7 +89,9 @@ use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
 use teapot_core::flow::FlowId;
 use teapot_core::scope::{Scope, ScopeEntry};
-use teapot_engine::browser::gate::{Census, GateChecked, Permitted};
+use teapot_engine::browser::gate::{
+    Census, CloseCause, DRAIN_GRACE, GateChecked, Permitted, gated,
+};
 use teapot_engine::browser::sandbox::SandboxGate;
 use teapot_engine::connect::ESTABLISHED;
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
@@ -402,6 +405,8 @@ struct GatedNet {
     net: VirtualNet,
     /// Each upstream read flushes the stream first ([`Upstream`]).
     flush_on_read: bool,
+    /// bn-23vf: each dial first waits this long, no I/O (a slow connector).
+    hold: Duration,
 }
 
 /// An upstream stream of the lab: gate-checked, as the engine dialer's.
@@ -470,6 +475,9 @@ impl Dial for GatedNet {
         addr: SocketAddr,
         timeout: Duration,
     ) -> Result<Self::Stream, DialError> {
+        if !self.hold.is_zero() {
+            sleep(cx.now(), self.hold).await;
+        }
         // The connect is a permitted effect too, as `TcpDialer`'s is.
         let net = &self.net;
         let connect =
@@ -502,6 +510,11 @@ struct Opts {
     /// bn-4ouw: each upstream read flushes through the gate first
     /// ([`Upstream`]).
     flush_on_read: bool,
+    /// bn-23vf: each dial waits this long first ([`GatedNet`]), and the
+    /// connect timeout is long enough for it.
+    dial_hold: Option<Duration>,
+    /// bn-23vf: interception offers HTTP/2 to the client.
+    http2: bool,
 }
 
 /// A stage that wants both bodies whole, so they are buffered.
@@ -677,6 +690,10 @@ where
             let ctx = ConnContext {
                 capture: opts.capture,
                 sandbox_gate: opts.sandbox,
+                interception: Arc::new(
+                    teapot_engine::tls::intercept::Interception::default()
+                        .with_http2(opts.http2.then(teapot_engine::h2::driver::Limits::default)),
+                ),
                 minter,
                 relay: RelayTimeouts {
                     upstream_response: RESPONSE_TIMEOUT,
@@ -693,9 +710,10 @@ where
                     Arc::new(GatedNet {
                         net: net.clone(),
                         flush_on_read: opts.flush_on_read,
+                        hold: opts.dial_hold.unwrap_or_default(),
                     }),
                     ConnSettings {
-                        upstream_timeout: CONNECT_TIMEOUT,
+                        upstream_timeout: opts.dial_hold.map_or(CONNECT_TIMEOUT, |hold| hold * 2),
                         ..ConnSettings::new(HEADER_TIMEOUT, IDLE_TIMEOUT)
                     },
                 )
@@ -2849,8 +2867,18 @@ async fn connect_tls(
     config: rustls::ClientConfig,
     early: bool,
 ) -> (Vec<u8>, std::io::Result<Tls>) {
+    connect_tls_as(net, config, early, "192.0.2.10").await
+}
+
+/// [`connect_tls`] with `server_name` (an SNI when it is a name).
+async fn connect_tls_as(
+    net: &VirtualNet,
+    config: rustls::ClientConfig,
+    early: bool,
+    server_name: &str,
+) -> (Vec<u8>, std::io::Result<Tls>) {
     const HEAD: &[u8] = b"CONNECT 192.0.2.10:443 HTTP/1.1\r\nhost: 192.0.2.10:443\r\n\r\n";
-    let name = rustls::pki_types::ServerName::try_from("192.0.2.10")
+    let name = rustls::pki_types::ServerName::try_from(server_name)
         .expect("name")
         .to_owned();
     let conn = rustls::ClientConnection::new(Arc::new(config), name).expect("client");
@@ -4058,4 +4086,966 @@ fn an_ordinary_read_error_is_never_tagged_as_the_gate_s_cut() {
         );
         assert!(!flow.error().contains("sandbox gate"), "{flow:?}");
     }
+}
+
+// ---- bn-23vf: the gate drops a connection with a flow in flight -----------------------
+
+/// A `GET` the origin holds the answer to; the gate closes (the browser
+/// session ends) once the request reached the origin.
+fn gate_closes_awaiting_the_answer(seed: u64) -> LabRun<Trace<Vec<u8>>> {
+    let net = VirtualNet::new();
+    origin_script(&net, vec![Step::Sleep(Duration::from_secs(5))]);
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        ..Opts::default()
+    };
+    go(seed, &net, opts, true, move |cx, net| async move {
+        let mut c = client(&net);
+        c.write_all(GET).await.expect("request");
+        sleep(cx.now(), Duration::from_millis(200)).await;
+        gate.close_for(&CloseCause::Ended);
+        read_all(&mut c).await
+    })
+}
+
+/// bn-23vf: the gate closing while the relay waits for the answer drops the
+/// connection, and the flow ends then: `interrupted` (the request reached
+/// the origin), tagged `browser-sandbox-unverified`, with the gate's reason;
+/// never left `live` for the next engine start.
+#[test]
+fn a_gate_close_awaiting_the_answer_ends_the_flow_as_the_gate_s_cut() {
+    let ran = gate_closes_awaiting_the_answer(61).output;
+    assert_eq!(
+        ran.out,
+        b"",
+        "bytes reached the browser: {}",
+        text(&ran.out)
+    );
+    assert_eq!(ran.origin(0).received, GET);
+    let flow = ran.flow();
+    assert_eq!(flow.state, "interrupted", "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(flow.error().contains("sandbox gate closed"), "{flow:?}");
+    assert!(
+        flow.error().contains("may have reached the server"),
+        "{flow:?}"
+    );
+    // The session's end is named, not called a sandbox failure (bn-gwd3).
+    assert!(flow.error().contains("the browser is ending"), "{flow:?}");
+    assert!(!flow.error().contains("renderer"), "{flow:?}");
+}
+
+/// bn-23vf: the gate closing while the relay buffers the request body (a
+/// stage wants it whole, so nothing has gone upstream): the read of the
+/// browser's connection is refused, and the flow ends then as the gate's
+/// cut, `error` (no request byte was written), not `live` and not as the
+/// browser going away.
+#[test]
+fn a_gate_close_while_the_body_is_buffered_ends_the_flow_as_the_gate_s_cut() {
+    let net = VirtualNet::new();
+    origin_ok(&net);
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        stages: Some(wants_bodies()),
+        ..Opts::default()
+    };
+    let ran = go(63, &net, opts, true, move |cx, net| async move {
+        let mut c = client(&net);
+        c.write_all(b"POST /up HTTP/1.1\r\nhost: 192.0.2.10\r\ncontent-length: 10\r\n\r\n01234")
+            .await
+            .expect("head");
+        sleep(cx.now(), Duration::from_millis(200)).await;
+        gate.close();
+        read_all(&mut c).await
+    })
+    .output;
+    assert_eq!(
+        ran.out,
+        b"",
+        "bytes reached the browser: {}",
+        text(&ran.out)
+    );
+    assert!(ran.dials.is_empty(), "dialled: {:?}", ran.dials);
+    let flow = ran.flow();
+    assert_eq!(flow.state, "error", "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(
+        flow.error()
+            .contains("before any byte of the request was written"),
+        "{flow:?}"
+    );
+}
+
+/// bn-23vf: a gated task the close catches mid-wait (a flow's end waiting
+/// on the store) runs on and finishes it; one still waiting after
+/// [`DRAIN_GRACE`] is dropped then. Both end as the gate's (`None`).
+#[test]
+fn a_gated_task_runs_on_after_a_close_to_finish_what_it_was_doing() {
+    let run = Lab::new("gate-drain").workers(2).run(64, |cx| async move {
+        let gate = SandboxGate::new();
+        gate.open();
+        let waiter = |wait: Duration| {
+            let done = Arc::new(AtomicBool::new(false));
+            let (flag, ticket) = (Arc::clone(&done), gate.ticket());
+            let task = cx
+                .spawn(move |tcx| async move {
+                    let now = tcx.now();
+                    let ended = gated(ticket, async move {
+                        sleep(now, wait).await;
+                        flag.store(true, Ordering::SeqCst);
+                    })
+                    .await;
+                    (ended, tcx.now().as_nanos())
+                })
+                .expect("spawn");
+            (task, done)
+        };
+        let (mut short, short_done) = waiter(Duration::from_secs(1));
+        let (mut long, long_done) = waiter(DRAIN_GRACE * 2);
+        let t0 = cx.now().as_nanos();
+        sleep(cx.now(), Duration::from_millis(100)).await;
+        gate.close();
+        let (short_ended, short_at) = short.join(&cx).await.expect("short");
+        let (long_ended, long_at) = long.join(&cx).await.expect("long");
+        (
+            short_ended.is_none(),
+            short_done.load(Ordering::SeqCst),
+            Duration::from_nanos(short_at - t0),
+            long_ended.is_none(),
+            long_done.load(Ordering::SeqCst),
+            Duration::from_nanos(long_at - t0),
+        )
+    });
+    let (short_revoked, short_done, short_at, long_revoked, long_done, long_at) = run.output;
+    assert!(
+        short_revoked && long_revoked,
+        "a revoked task returned its output"
+    );
+    assert!(
+        short_done,
+        "the close dropped a task that would have finished"
+    );
+    assert!(about(short_at, Duration::from_secs(1)), "{short_at:?}");
+    assert!(!long_done, "a task ran past the drain's grace");
+    let grace = Duration::from_millis(100) + DRAIN_GRACE;
+    assert!(about(long_at, grace), "{long_at:?}");
+}
+
+// ---- bn-23vf (review cr-1btk0z): waits nothing reads, records the store holds -------
+
+/// How the browser's connection stands while the relay connects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhileConnecting {
+    /// The browser sent its request and waits; the relay's watch reads
+    /// its connection, and nothing comes.
+    Idle,
+    /// More pipelined requests than the relay holds (`max_pipelined`,
+    /// 64 KiB): the relay's watch on the browser stops reading.
+    FullPending,
+}
+
+/// Far longer than the drain's grace (30 s).
+const LONG_DIAL: Duration = Duration::from_secs(60);
+
+/// A `GET` whose connect waits [`LONG_DIAL`] with no I/O (a slow
+/// connector), the browser's connection as `client_side` says; the gate
+/// closes a second in. The client's view and how long after the close the
+/// relay ended it.
+fn gate_closes_during_a_long_connect(
+    seed: u64,
+    client_side: WhileConnecting,
+) -> LabRun<Trace<(Vec<u8>, Duration)>> {
+    let net = VirtualNet::new();
+    origin_ok(&net);
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        dial_hold: Some(LONG_DIAL),
+        ..Opts::default()
+    };
+    go(seed, &net, opts, true, move |cx, net| async move {
+        let mut c = client(&net);
+        let mut request = GET.to_vec();
+        if client_side == WhileConnecting::FullPending {
+            let body = 80 * 1024;
+            request.extend(
+                format!("POST /p HTTP/1.1\r\nhost: 192.0.2.10\r\ncontent-length: {body}\r\n\r\n")
+                    .into_bytes(),
+            );
+            request.resize(request.len() + body, b'x');
+        }
+        let mut browser = cx
+            .spawn(move |bcx| async move {
+                let _ = c.write_all(&request).await;
+                let got = read_all(&mut c).await;
+                (got, bcx.now().as_nanos())
+            })
+            .expect("spawn browser");
+        sleep(cx.now(), Duration::from_secs(1)).await;
+        let t0 = cx.now().as_nanos();
+        gate.close();
+        let (got, at) = browser.join(&cx).await.expect("browser");
+        (got, Duration::from_nanos(at.saturating_sub(t0)))
+    })
+}
+
+/// The flow ended as the gate's cut, at once, with nothing dialled and
+/// nothing sent to the browser.
+fn assert_cut_while_connecting(ran: &Trace<(Vec<u8>, Duration)>) {
+    let (got, took) = &ran.out;
+    assert_eq!(got, b"", "bytes reached the browser: {}", text(got));
+    assert!(*took < Duration::from_secs(1), "the cut waited {took:?}");
+    assert!(ran.dials.is_empty(), "dialled: {:?}", ran.dials);
+    let flow = &ran.flows[0];
+    assert_eq!(flow.state, "error", "{:?}", ran.flows);
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(flow.error().contains("sandbox gate closed"), "{flow:?}");
+    assert!(
+        flow.error()
+            .contains("before any byte of the request was written"),
+        "{flow:?}"
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes while the connect waits on
+/// the connector longer than the drain's grace, and the browser sends
+/// nothing more. The wait ends at once
+/// as the gate's cut: `error`, tagged, not dropped at the drain's end and
+/// left `live`.
+#[test]
+fn a_close_during_a_long_connect_ends_it_while_the_browser_waits() {
+    let ran = gate_closes_during_a_long_connect(71, WhileConnecting::Idle).output;
+    assert_cut_while_connecting(&ran);
+}
+
+/// bn-23vf (review cr-1btk0z): as above, with the relay's buffer of the
+/// browser's pipelined requests full, so its watch reads nothing.
+#[test]
+fn a_close_during_a_long_connect_ends_it_when_the_pipelined_buffer_is_full() {
+    let ran = gate_closes_during_a_long_connect(72, WhileConnecting::FullPending).output;
+    assert_cut_while_connecting(&ran);
+}
+
+/// bn-23vf (review cr-1btk0z): the store takes no record (its queue is
+/// full) from before the gate closes until well after: the response head
+/// waits for room 15 s before the close. The cut skips that evidence, and
+/// the tag and the flow's end, which go together with a budget of their
+/// own, are recorded once the store frees, 20 s after the close: past the
+/// head's own wait, which would have turned capture off for the flow.
+#[test]
+fn a_saturated_capture_still_records_the_gate_s_cut_and_the_flow_s_end() {
+    use teapot_engine::pipeline::capture::stall;
+    let net = VirtualNet::new();
+    origin_script(
+        &net,
+        vec![
+            Step::Sleep(Duration::from_secs(1)),
+            Step::write(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n01234"),
+            Step::Sleep(Duration::from_secs(100)),
+        ],
+    );
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        ..Opts::default()
+    };
+    let ran = go(73, &net, opts, true, move |cx, net| async move {
+        let mut c = client(&net);
+        c.write_all(GET).await.expect("request");
+        // The flow's start and request are in the store's queue.
+        sleep(cx.now(), Duration::from_millis(500)).await;
+        stall::hold();
+        // The response head waits for room from 1 s.
+        sleep(cx.now(), Duration::from_millis(15_500)).await;
+        gate.close();
+        sleep(cx.now(), Duration::from_secs(20)).await;
+        stall::release();
+        read_all(&mut c).await
+    })
+    .output;
+    let flow = ran.flow();
+    assert_ne!(flow.state, "live", "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(flow.error().contains("sandbox gate closed"), "{flow:?}");
+}
+
+// ---- bn-23vf (review cr-1btk0z): a CONNECT's raw tunnel and the gate --------------------
+
+/// The first bytes of a raw tunnel: neither TLS nor HTTP.
+const RAW: &[u8] = b"hello";
+
+/// A `CONNECT` whose raw tunnel opens after `dial_hold` (none: at once);
+/// the gate closes for `cause` a second after the client's first tunnel
+/// bytes. The client's view after the `200`, and how long after the close
+/// its connection ended.
+fn gate_closes_a_raw_tunnel(
+    seed: u64,
+    dial_hold: Option<Duration>,
+    cause: CloseCause,
+) -> LabRun<Trace<(Vec<u8>, Duration)>> {
+    let net = VirtualNet::new();
+    net.peer(addr(ORIGIN), Peer::script(vec![Step::ReadToEnd]));
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        dial_hold,
+        ..Opts::default()
+    };
+    go(seed, &net, opts, true, move |cx, net| async move {
+        let mut c = client(&net);
+        c.write_all(CONNECT_PLAIN).await.expect("connect");
+        let established = read_until(&mut c, b"\r\n\r\n").await;
+        assert_eq!(established, ESTABLISHED, "{}", text(&established));
+        c.write_all(RAW).await.expect("tunnel bytes");
+        sleep(cx.now(), Duration::from_secs(1)).await;
+        let t0 = cx.now().as_nanos();
+        gate.close_for(&cause);
+        let got = read_all(&mut c).await;
+        (got, since(&cx, t0))
+    })
+}
+
+/// The `CONNECT`'s flow (the only one).
+fn tunnel_flow(ran: &Trace<(Vec<u8>, Duration)>) -> &Flow {
+    let (got, took) = &ran.out;
+    assert_eq!(got, b"", "bytes reached the browser: {}", text(got));
+    assert!(*took < Duration::from_secs(1), "the cut waited {took:?}");
+    let flow = ran.flow();
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    flow
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes while the raw tunnel's
+/// open waits on the connector far longer than the drain's grace. The
+/// wait ends at once as the gate's cut: the flow `error`, tagged, saying
+/// no byte of the client's went, with the gate's cause; nothing dialled.
+#[test]
+fn a_close_during_a_long_tunnel_open_ends_the_connect_as_the_gate_s_cut() {
+    let ran = gate_closes_a_raw_tunnel(81, Some(LONG_DIAL), CloseCause::Ended).output;
+    let flow = tunnel_flow(&ran);
+    assert!(ran.dials.is_empty(), "dialled: {:?}", ran.dials);
+    assert_eq!(flow.state, "error", "{flow:?}");
+    assert!(
+        flow.error()
+            .contains("before the tunnel to 192.0.2.10:80 was opened"),
+        "{flow:?}"
+    );
+    assert!(flow.error().contains("the browser is ending"), "{flow:?}");
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes on an open raw tunnel as
+/// the browser ends. The flow is the gate's cut, `interrupted` (the client's
+/// bytes went through), and its reason names the session's end, not a
+/// sandbox failure.
+#[test]
+fn a_raw_tunnel_cut_as_the_browser_ends_names_the_end() {
+    let ran = gate_closes_a_raw_tunnel(82, None, CloseCause::Ended).output;
+    assert_eq!(ran.origin(0).received, RAW);
+    let flow = tunnel_flow(&ran);
+    assert_eq!(flow.state, "interrupted", "{flow:?}");
+    assert!(flow.error().contains("the browser is ending"), "{flow:?}");
+    assert!(!flow.error().contains("renderer"), "{flow:?}");
+    assert!(flow.error().contains("took 5 bytes"), "{flow:?}");
+}
+
+/// bn-23vf (review cr-1btk0z): as above, the gate closed by a census
+/// reading that did not hold: the reason is a sandbox failure, and says
+/// what the census read.
+#[test]
+fn a_raw_tunnel_cut_by_a_census_names_what_it_read() {
+    let cause = CloseCause::Census("pid 7 not verified".to_owned());
+    let ran = gate_closes_a_raw_tunnel(83, None, cause).output;
+    let flow = tunnel_flow(&ran);
+    assert_eq!(flow.state, "interrupted", "{flow:?}");
+    assert!(
+        flow.error().contains(
+            "browser-sandbox-unverified: a census reading did not hold: pid 7 not verified"
+        ),
+        "{flow:?}"
+    );
+}
+
+// ---- bn-23vf (review cr-1btk0z): a close after a CONNECT's admission ------------------
+
+/// A census that never holds: the gated task's next write closes the gate.
+struct NeverHolds;
+
+impl Census for NeverHolds {
+    fn holds(&self, _full: bool) -> bool {
+        false
+    }
+}
+
+/// The `CONNECT`'s only flow, the gate's cut before any tunnel opened.
+fn assert_connect_cut(ran: &Trace<Vec<u8>>) -> &Flow {
+    assert!(ran.dials.is_empty(), "dialled: {:?}", ran.dials);
+    let flow = ran.flow();
+    assert_eq!(flow.state, "error", "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(
+        flow.error()
+            .contains("before the tunnel to 192.0.2.10:80 was opened"),
+        "{flow:?}"
+    );
+    flow
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes as the admitted `CONNECT`'s
+/// `200` is written (a census that does not hold at the write): the write
+/// is refused, and the `CONNECT` is recorded as the gate's cut, with the
+/// census's cause, not dropped as a client that went away.
+#[test]
+fn a_close_at_the_connect_s_200_records_the_gate_s_cut() {
+    let net = VirtualNet::new();
+    origin_ok(&net);
+    let gate = SandboxGate::new();
+    gate.open();
+    gate.set_census(Some(Arc::new(NeverHolds)));
+    let opts = Opts {
+        sandbox: Some(gate),
+        ..Opts::default()
+    };
+    let ran = go(84, &net, opts, true, |_cx, net| async move {
+        let mut c = client(&net);
+        c.write_all(CONNECT_PLAIN).await.expect("connect");
+        read_all(&mut c).await
+    })
+    .output;
+    assert_eq!(
+        ran.out,
+        b"",
+        "bytes reached the browser: {}",
+        text(&ran.out)
+    );
+    let flow = assert_connect_cut(&ran);
+    assert!(
+        flow.error()
+            .contains("browser-sandbox-unverified: a census reading did not hold"),
+        "{flow:?}"
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes after the `200` while the
+/// relay waits for the tunnel's first bytes: the refused read is the
+/// gate's cut, recorded so, not an empty tunnel.
+#[test]
+fn a_close_while_a_tunnel_s_first_bytes_are_awaited_records_the_gate_s_cut() {
+    let net = VirtualNet::new();
+    origin_ok(&net);
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        ..Opts::default()
+    };
+    let ran = go(85, &net, opts, true, move |cx, net| async move {
+        let mut c = client(&net);
+        c.write_all(CONNECT_PLAIN).await.expect("connect");
+        let established = read_until(&mut c, b"\r\n\r\n").await;
+        assert_eq!(established, ESTABLISHED, "{}", text(&established));
+        sleep(cx.now(), Duration::from_millis(200)).await;
+        gate.close_for(&CloseCause::Ended);
+        read_all(&mut c).await
+    })
+    .output;
+    assert_eq!(
+        ran.out,
+        b"",
+        "bytes reached the browser: {}",
+        text(&ran.out)
+    );
+    let flow = assert_connect_cut(&ran);
+    assert!(flow.error().contains("the browser is ending"), "{flow:?}");
+}
+
+/// A census that holds until `broken` is set.
+struct HoldsUntil(Arc<AtomicBool>);
+
+impl Census for HoldsUntil {
+    fn holds(&self, _full: bool) -> bool {
+        !self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// bn-23vf (review cr-1btk0z): the gate closes at a raw tunnel's write (a
+/// census that stops holding once the tunnel carried its first bytes): the
+/// refused write is the gate's cut, recorded so with the census's cause,
+/// not a failed side of the tunnel; nothing more reaches the server.
+#[test]
+fn a_close_at_a_raw_tunnel_s_write_records_the_gate_s_cut() {
+    let net = VirtualNet::new();
+    net.peer(addr(ORIGIN), Peer::script(vec![Step::ReadToEnd]));
+    let broken = Arc::new(AtomicBool::new(false));
+    let gate = SandboxGate::new();
+    gate.open();
+    gate.set_census(Some(Arc::new(HoldsUntil(Arc::clone(&broken)))));
+    let opts = Opts {
+        sandbox: Some(gate),
+        ..Opts::default()
+    };
+    let ran = go(86, &net, opts, true, move |cx, net| async move {
+        let mut c = client(&net);
+        c.write_all(CONNECT_PLAIN).await.expect("connect");
+        let established = read_until(&mut c, b"\r\n\r\n").await;
+        assert_eq!(established, ESTABLISHED, "{}", text(&established));
+        c.write_all(RAW).await.expect("tunnel bytes");
+        // The tunnel is open and its first bytes reached the server.
+        for _ in 0..200 {
+            let reached = net
+                .handle(addr(ORIGIN))
+                .connections()
+                .first()
+                .is_some_and(|conn| conn.far.received == RAW);
+            if reached {
+                break;
+            }
+            sleep(cx.now(), Duration::from_millis(5)).await;
+        }
+        broken.store(true, Ordering::SeqCst);
+        c.write_all(b" more").await.expect("more tunnel bytes");
+        read_all(&mut c).await
+    })
+    .output;
+    assert_eq!(
+        ran.out,
+        b"",
+        "bytes reached the browser: {}",
+        text(&ran.out)
+    );
+    assert_eq!(ran.origin(0).received, RAW, "more bytes reached the server");
+    let flow = ran.flow();
+    assert_eq!(flow.state, "interrupted", "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(
+        flow.error()
+            .contains("browser-sandbox-unverified: a census reading did not hold"),
+        "{flow:?}"
+    );
+}
+
+// ---- bn-23vf (review cr-1btk0z): a cut's flow, all or nothing ---------------------------
+
+/// A `CONNECT` the gate cuts at its `200` (a census that does not hold),
+/// the store's queue with room for only `room` records from before the
+/// `CONNECT` until `release` after it.
+fn a_cut_connect_with_room(seed: u64, room: usize, release: Duration) -> Trace<Vec<u8>> {
+    use teapot_engine::pipeline::capture::stall;
+    let net = VirtualNet::new();
+    origin_ok(&net);
+    let gate = SandboxGate::new();
+    gate.open();
+    gate.set_census(Some(Arc::new(NeverHolds)));
+    let opts = Opts {
+        sandbox: Some(gate),
+        ..Opts::default()
+    };
+    go(seed, &net, opts, true, move |cx, net| async move {
+        stall::hold_with_room(room);
+        let mut c = client(&net);
+        c.write_all(CONNECT_PLAIN).await.expect("connect");
+        sleep(cx.now(), release).await;
+        stall::release();
+        read_all(&mut c).await
+    })
+    .output
+}
+
+/// bn-23vf (review cr-1btk0z): the store has no room from before the cut
+/// `CONNECT`'s flow starts until 10 s after: within the cut's budget, so
+/// the flow is recorded whole (its request, the tag and its end).
+#[test]
+fn a_cut_connect_whose_store_frees_within_the_cut_s_budget_is_recorded_whole() {
+    let ran = a_cut_connect_with_room(91, 0, Duration::from_secs(10));
+    assert_eq!(ran.out, b"", "bytes reached the browser");
+    let flow = assert_connect_cut(&ran);
+    assert_eq!(flow.method.as_deref(), Some("CONNECT"), "{flow:?}");
+}
+
+/// bn-23vf (review cr-1btk0z): the store has room for one record only
+/// (the flow's start, were it sent alone) from before the cut `CONNECT`'s
+/// flow starts until past the cut's budget. Nothing is recorded: never a
+/// flow started alone and left `live`.
+#[test]
+fn a_cut_connect_with_room_for_only_its_start_records_nothing_rather_than_a_live_flow() {
+    let ran = a_cut_connect_with_room(92, 1, Duration::from_secs(60));
+    assert_eq!(ran.out, b"", "bytes reached the browser");
+    assert!(ran.dials.is_empty(), "dialled: {:?}", ran.dials);
+    assert!(ran.flows.is_empty(), "{:?}", ran.flows);
+}
+
+// ---- bn-23vf (review cr-1btk0z): a cut at the names' recheck ----------------------------
+
+/// An intercepted `CONNECT 192.0.2.10:443` whose SNI names another host, so
+/// the names' recheck refuses it; a census stops holding right after the
+/// server's session tickets after the client's handshake (with HTTP/1,
+/// before its request goes). The client's view of the tunnel.
+fn gate_closes_at_the_recheck(seed: u64, http2: bool) -> Trace<Vec<u8>> {
+    let pki = Pki::new(100);
+    let net = VirtualNet::new();
+    tls_origin(&net, &pki, Variant::Valid);
+    let mut config = pki.teapot.client_config().expect("client config");
+    if http2 {
+        config.alpn_protocols = vec![b"h2".to_vec()];
+    }
+    let gate = SandboxGate::new();
+    gate.open();
+    let census = Arc::new(HoldsFor::default());
+    gate.set_census(Some(Arc::clone(&census) as Arc<dyn Census>));
+    let opts = Opts {
+        sandbox: Some(gate),
+        http2,
+        ..tls_opts(&pki)
+    };
+    go(seed, &net, opts, true, move |_cx, net| async move {
+        let (established, tls) = connect_tls_as(&net, config, false, "other.example.test").await;
+        assert_eq!(established, ESTABLISHED, "{}", text(&established));
+        let mut tls = tls.expect("handshake with teapot's leaf");
+        // The server's session tickets, written once it reads the
+        // client's last handshake message, take these readings; the next
+        // is the recheck's (a change in them shows as the accept's cut).
+        census.arm(TICKET_READINGS);
+        if !http2 {
+            let _ = tls.send(INNER_GET).await;
+        }
+        tls.read_until(b"\r\n\r\n").await
+    })
+    .output
+}
+
+/// The census readings the intercepting server's TLS 1.3 session tickets
+/// take after the client's handshake ends.
+const TICKET_READINGS: usize = 3;
+
+/// A census that, once armed, holds for `n` more readings only.
+#[derive(Default)]
+struct HoldsFor {
+    armed: AtomicBool,
+    left: std::sync::atomic::AtomicUsize,
+}
+
+impl HoldsFor {
+    fn arm(&self, n: usize) {
+        self.left.store(n, Ordering::SeqCst);
+        self.armed.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Census for HoldsFor {
+    fn holds(&self, _full: bool) -> bool {
+        if !self.armed.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
+}
+
+/// The intercepted `CONNECT`'s only flow: the gate's cut after the client's
+/// handshake, not the names' refusal; nothing reached the origin.
+fn assert_recheck_cut(ran: &Trace<Vec<u8>>) {
+    assert_eq!(
+        ran.out,
+        b"",
+        "bytes reached the browser: {}",
+        text(&ran.out)
+    );
+    assert!(ran.dials.is_empty(), "dialled: {:?}", ran.dials);
+    let flow = ran.flow();
+    assert_eq!(flow.state, "error", "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(
+        flow.error()
+            .contains("after the client's TLS handshake for 192.0.2.10:443"),
+        "{flow:?}"
+    );
+    assert!(
+        flow.error()
+            .contains("browser-sandbox-unverified: a census reading did not hold"),
+        "{flow:?}"
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): over HTTP/1, the names' recheck refuses the
+/// intercepted `CONNECT` and its `403` is refused by the gate: the
+/// `CONNECT` is the gate's cut, not the names' refusal.
+#[test]
+fn a_close_at_the_recheck_s_403_records_the_gate_s_cut() {
+    assert_recheck_cut(&gate_closes_at_the_recheck(93, false));
+}
+
+/// bn-23vf (review cr-1btk0z): over HTTP/2 (no `403` is written), the
+/// names' recheck refuses the intercepted `CONNECT` once the gate has
+/// stopped allowing the task: the gate's cut, not the names' refusal.
+#[test]
+fn a_close_before_an_http2_recheck_refusal_records_the_gate_s_cut() {
+    assert_recheck_cut(&gate_closes_at_the_recheck(94, true));
+}
+
+// ---- bn-23vf (review cr-1btk0z): a refusal waiting on capture when the gate closes --------
+
+/// A `CONNECT` to teapot's own listener, refused (a loop) and answered; the
+/// store's queue has room for `room` records from before the `CONNECT`; the
+/// gate closes as the browser ends while the refusal's records wait, and
+/// the queue frees 5 s later. What reached the client.
+fn a_refusal_waiting_on_capture_as_the_gate_closes(seed: u64, room: usize) -> Trace<Vec<u8>> {
+    use teapot_engine::pipeline::capture::stall;
+    let net = VirtualNet::new();
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        ..Opts::default()
+    };
+    go(seed, &net, opts, true, move |cx, net| async move {
+        stall::hold_with_room(room);
+        let mut c = client(&net);
+        c.write_all(b"CONNECT 127.0.0.1:8080 HTTP/1.1\r\nhost: 127.0.0.1:8080\r\n\r\n")
+            .await
+            .expect("connect");
+        sleep(cx.now(), Duration::from_secs(1)).await;
+        gate.close_for(&CloseCause::Ended);
+        sleep(cx.now(), Duration::from_secs(5)).await;
+        stall::release();
+        read_all(&mut c).await
+    })
+    .output
+}
+
+/// bn-23vf (review cr-1btk0z): a refused `CONNECT`'s start waits for room;
+/// the gate closes and the queue frees together, with no poll between.
+/// The next poll sees both: the cut wins, never a record committed after
+/// the close.
+#[test]
+fn a_close_and_room_seen_in_the_same_poll_record_the_cut() {
+    use teapot_engine::pipeline::capture::stall;
+    let net = VirtualNet::new();
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        ..Opts::default()
+    };
+    let ran = go(97, &net, opts, true, move |cx, net| async move {
+        stall::hold();
+        let mut c = client(&net);
+        c.write_all(b"CONNECT 127.0.0.1:8080 HTTP/1.1\r\nhost: 127.0.0.1:8080\r\n\r\n")
+            .await
+            .expect("connect");
+        sleep(cx.now(), Duration::from_secs(1)).await;
+        gate.close_for(&CloseCause::Ended);
+        stall::release();
+        read_all(&mut c).await
+    })
+    .output;
+    assert_refusal_cut(&ran);
+}
+
+/// The refusal's flow: the gate's cut with its cause, naming the refusal
+/// it interrupted; not the refusal alone.
+fn assert_refusal_cut(ran: &Trace<Vec<u8>>) {
+    assert!(ran.dials.is_empty(), "dialled: {:?}", ran.dials);
+    let flow = ran.flow();
+    assert_eq!(flow.state, "error", "{flow:?}");
+    assert_eq!(flow.tags, ["browser-sandbox-unverified"], "{flow:?}");
+    assert!(flow.error().contains("the browser is ending"), "{flow:?}");
+    assert!(
+        flow.error()
+            .contains("as the CONNECT was ending (refused ("),
+        "{flow:?}"
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): the store has no room from before the
+/// refused `CONNECT`'s flow starts; the gate closes while its start waits.
+/// The flow is recorded as the gate's cut.
+#[test]
+fn a_refusal_whose_start_waits_as_the_gate_closes_is_recorded_as_the_cut() {
+    assert_refusal_cut(&a_refusal_waiting_on_capture_as_the_gate_closes(95, 0));
+}
+
+/// bn-23vf (review cr-1btk0z): the store has room for the refused
+/// `CONNECT`'s start only; the gate closes while its request, tag and end
+/// wait. The flow ends as the gate's cut.
+#[test]
+fn a_refusal_whose_end_waits_as_the_gate_closes_is_recorded_as_the_cut() {
+    assert_refusal_cut(&a_refusal_waiting_on_capture_as_the_gate_closes(96, 1));
+}
+
+// ---- bn-23vf (review cr-1btk0z): a flow's end alone waiting on capture as the gate closes --
+
+/// bn-23vf (review cr-1btk0z): a plain `GET` is answered whole; the store
+/// has room for every record of its flow but its end, which waits; the
+/// gate closes as the browser ends, and the store frees 5 s later. The
+/// flow ends as the gate's cut, naming the ending it interrupted, never
+/// `live` and never the ordinary end committed after the close.
+#[test]
+fn an_exchange_whose_end_alone_waits_as_the_gate_closes_ends_as_the_cut() {
+    use teapot_engine::pipeline::capture::stall;
+    let net = VirtualNet::new();
+    origin_ok(&net);
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        ..Opts::default()
+    };
+    let ran = go(98, &net, opts, true, move |cx, net| async move {
+        stall::hold_ends();
+        let mut c = client(&net);
+        c.write_all(GET).await.expect("request");
+        sleep(cx.now(), Duration::from_secs(1)).await;
+        gate.close_for(&CloseCause::Ended);
+        sleep(cx.now(), Duration::from_secs(5)).await;
+        stall::release();
+        read_all(&mut c).await
+    })
+    .output;
+    assert_eq!(ran.origin(0).received, GET);
+    let flow = ran.flow();
+    assert_eq!(flow.state, "interrupted", "{flow:?}");
+    assert_eq!(flow.status, Some(200), "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(flow.error().contains("the browser is ending"), "{flow:?}");
+    assert!(
+        flow.error().contains("may have reached the server"),
+        "{flow:?}"
+    );
+    assert!(
+        flow.error()
+            .contains("as the exchange was ending (complete)"),
+        "{flow:?}"
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): a `CONNECT` refused (a loop to teapot's own
+/// listener); the store has room for its start, request and tags but not
+/// its end, which waits; the gate closes as the browser ends. The
+/// `CONNECT` ends as the gate's cut, naming the refusal it interrupted.
+#[test]
+fn a_connect_whose_end_alone_waits_as_the_gate_closes_ends_as_the_cut() {
+    use teapot_engine::pipeline::capture::stall;
+    let net = VirtualNet::new();
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        ..Opts::default()
+    };
+    let ran = go(99, &net, opts, true, move |cx, net| async move {
+        stall::hold_ends();
+        let mut c = client(&net);
+        c.write_all(b"CONNECT 127.0.0.1:8080 HTTP/1.1\r\nhost: 127.0.0.1:8080\r\n\r\n")
+            .await
+            .expect("connect");
+        sleep(cx.now(), Duration::from_secs(1)).await;
+        gate.close_for(&CloseCause::Ended);
+        sleep(cx.now(), Duration::from_secs(5)).await;
+        stall::release();
+        read_all(&mut c).await
+    })
+    .output;
+    assert!(ran.dials.is_empty(), "dialled: {:?}", ran.dials);
+    let flow = ran.flow();
+    assert_eq!(flow.state, "error", "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(flow.error().contains("the browser is ending"), "{flow:?}");
+    assert!(
+        flow.error()
+            .contains("as the CONNECT was ending (refused ("),
+        "{flow:?}"
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): a raw tunnel ends by itself (the origin
+/// answers and closes); the store has room for every record of the
+/// `CONNECT`'s flow but its end, which waits; the gate closes as the
+/// browser ends, and the store frees 5 s later. The tunnel's flow ends as
+/// the gate's cut, `interrupted` (the client's bytes went), never `live`
+/// and never the ordinary end committed after the close.
+#[test]
+fn a_raw_tunnel_whose_end_alone_waits_as_the_gate_closes_ends_as_the_cut() {
+    use teapot_engine::pipeline::capture::stall;
+    let net = VirtualNet::new();
+    net.peer(
+        addr(ORIGIN),
+        Peer::script(vec![
+            Step::read_until("hello"),
+            Step::write(b"bye"),
+            Step::Shutdown,
+        ]),
+    );
+    let gate = SandboxGate::new();
+    gate.open();
+    let opts = Opts {
+        sandbox: Some(gate.clone()),
+        ..Opts::default()
+    };
+    let ran = go(100, &net, opts, true, move |cx, net| async move {
+        stall::hold_ends();
+        let mut c = client(&net);
+        c.write_all(CONNECT_PLAIN).await.expect("connect");
+        let established = read_until(&mut c, b"\r\n\r\n").await;
+        assert_eq!(established, ESTABLISHED, "{}", text(&established));
+        c.write_all(RAW).await.expect("tunnel bytes");
+        let answer = read_all(&mut c).await;
+        assert_eq!(answer, b"bye", "{}", text(&answer));
+        // The client's side ends too: the tunnel is over.
+        drop(c);
+        sleep(cx.now(), Duration::from_secs(1)).await;
+        gate.close_for(&CloseCause::Ended);
+        sleep(cx.now(), Duration::from_secs(5)).await;
+        stall::release();
+    })
+    .output;
+    assert_eq!(ran.origin(0).received, RAW);
+    let flow = ran.flow();
+    assert_eq!(flow.state, "interrupted", "{flow:?}");
+    assert!(
+        flow.tags.iter().any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    assert!(flow.error().contains("the browser is ending"), "{flow:?}");
+    assert!(
+        flow.error()
+            .contains("after the tunnel took 5 bytes from the client"),
+        "{flow:?}"
+    );
 }

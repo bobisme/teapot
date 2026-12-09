@@ -528,6 +528,10 @@ impl BoundedStreaming {
 }
 
 /// One deterministic owner of an HTTP/2 connection and supplied stream.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent connection facts, each read on its own (bn-23vf added gate_cut)"
+)]
 pub struct Driver<S, R = NoopRecorder, G = AllowAll> {
     stream: S,
     role: Role,
@@ -554,6 +558,9 @@ pub struct Driver<S, R = NoopRecorder, G = AllowAll> {
     started: bool,
     terminated: bool,
     terminal: Option<ConnectionEnd>,
+    /// bn-23vf: the browser's sandbox gate refused the I/O that ended the
+    /// connection ([`Self::gate_cut`]).
+    gate_cut: bool,
 }
 
 impl<S: fmt::Debug, R: fmt::Debug, G: fmt::Debug> fmt::Debug for Driver<S, R, G> {
@@ -641,7 +648,18 @@ where
             started: false,
             terminated: false,
             terminal: None,
+            gate_cut: false,
         }
+    }
+
+    /// bn-23vf: whether the browser's sandbox gate cut this connection: the
+    /// read, write or flush that ended it was refused by the gate, as the
+    /// refusing site noted for the polling task
+    /// (`crate::browser::gate::take_refusal`). An ordinary failure, even
+    /// one racing a close, is not.
+    #[must_use]
+    pub const fn gate_cut(&self) -> bool {
+        self.gate_cut
     }
 
     /// Local role.
@@ -2112,6 +2130,9 @@ where
             return Ok(());
         }
         self.terminated = true;
+        // bn-23vf: every refused effect ends the connection here, at once
+        // (synchronously after it failed), and only the first end counts.
+        self.gate_cut = crate::browser::gate::take_refusal();
         self.terminal = Some(outcome.clone());
         let reason = connection_reason(outcome);
         let code = connection_code(outcome);
@@ -2475,14 +2496,10 @@ const fn connection_code(outcome: &ConnectionEnd) -> Option<ErrorCode> {
 
 /// bn-3a3c: the error a frame write takes when the polling task's
 /// sandbox-gate ticket was revoked (`crate::browser::gate`); `None` when the
-/// write may go.
+/// write may go. bn-23vf: a refusal, noted for the task
+/// (`crate::browser::gate::refusal`).
 fn gate_refused() -> Option<io::Error> {
-    (!crate::browser::gate::write_allowed()).then(|| {
-        io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            crate::browser::gate::SANDBOX_UNVERIFIED,
-        )
-    })
+    (!crate::browser::gate::write_allowed()).then(crate::browser::gate::refusal)
 }
 
 #[cfg(test)]

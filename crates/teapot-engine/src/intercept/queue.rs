@@ -531,6 +531,8 @@ pub enum Release {
     ClientGone,
     /// The connection ended another way (shutdown).
     Ended,
+    /// bn-23vf: the browser's sandbox gate closed the connection.
+    SandboxGate,
 }
 
 impl Release {
@@ -545,6 +547,7 @@ impl Release {
             Self::TimedOut => "timed-out",
             Self::ClientGone => "client-gone",
             Self::Ended => "ended",
+            Self::SandboxGate => crate::browser::gate::SANDBOX_UNVERIFIED,
         }
     }
 }

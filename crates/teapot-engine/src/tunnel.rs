@@ -50,6 +50,9 @@ pub enum TunnelEnd {
     Cancelled,
     /// The pass gate revoked the tunnel's lease (bn-2iq).
     Revoked(RevokeReason),
+    /// bn-23vf: the browser's sandbox gate closed: nothing moves, even
+    /// while neither side sends.
+    SandboxGate,
 }
 
 /// What a tunnel relayed and how it ended.
@@ -183,10 +186,14 @@ where
     let mut down = Pump::new();
     let mut timer = pin!(asupersync::time::sleep(cx.now(), idle));
     let mut revoked = pin!(lease.revoked(cx));
+    let mut gate_revoked = pin!(crate::browser::gate::revoked());
     let end = poll_fn(|task| {
         // First, so that nothing moves once the lease is revoked.
         if let Poll::Ready(r) = revoked.as_mut().poll(task) {
             return Poll::Ready(TunnelEnd::Revoked(r.reason));
+        }
+        if gate_revoked.as_mut().poll(task).is_ready() {
+            return Poll::Ready(TunnelEnd::SandboxGate);
         }
         let mut progressed = false;
         let up_state = up.poll(task, client, server, &mut progressed);
@@ -224,6 +231,11 @@ where
 fn failed(side: Side, error: &io::Error, upward: bool) -> TunnelEnd {
     if is_cancelled(error) {
         return TunnelEnd::Cancelled;
+    }
+    // bn-23vf: a write the browser's sandbox gate refused (a census that
+    // closed it at the write) is the gate's cut, not a side failing.
+    if crate::browser::gate::take_refusal() {
+        return TunnelEnd::SandboxGate;
     }
     let client_side = matches!((side, upward), (Side::From, true) | (Side::To, false));
     if client_side {

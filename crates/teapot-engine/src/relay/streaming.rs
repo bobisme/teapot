@@ -68,6 +68,8 @@
 use std::future::Future;
 use std::time::Duration;
 
+use asupersync::Cx;
+
 use teapot_core::codec::body::Interrupted;
 use teapot_core::codec::event::Event;
 use teapot_core::codec::head::Head;
@@ -76,7 +78,7 @@ use teapot_store::config::proxy::ProxySettings;
 use teapot_store::record::MessageKind;
 
 use crate::capture::flow::{FlowCapture, Marks};
-use crate::pipeline::capture::{CaptureEvent, RecordSink, Recorded};
+use crate::pipeline::capture::{CaptureEvent, GiveUp, RecordSink, Recorded};
 use crate::pipeline::headers_phase::{BodyLimits, DEFAULT_CAPTURE_CAP};
 use crate::pipeline::stage::Stages;
 
@@ -163,6 +165,96 @@ pub fn upstream_closed(event: Event, read_failed: bool) -> Event {
     }
 }
 
+/// bn-23vf: the capture budget of a flow the browser's sandbox gate cut.
+///
+/// Its records of the cut (the tag and the end) get the whole budget,
+/// whatever the records before them waited; those wait at most a third of
+/// it, and only skip a record when they give up, so capture stays on for
+/// the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Finalize {
+    evidence_by: u64,
+    by: u64,
+}
+
+impl Finalize {
+    /// From now: `give_up`, at most [`gate::FINALIZE_BUDGET`]. Tells the
+    /// gated task's drain ([`gate::finalizing`]).
+    ///
+    /// [`gate::FINALIZE_BUDGET`]: crate::browser::gate::FINALIZE_BUDGET
+    /// [`gate::finalizing`]: crate::browser::gate::finalizing
+    #[must_use]
+    pub fn start(cx: &Cx, give_up: Duration) -> Self {
+        crate::browser::gate::finalizing();
+        let budget = give_up.min(crate::browser::gate::FINALIZE_BUDGET);
+        let now = cx.now().as_nanos();
+        let nanos = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        Self {
+            evidence_by: now.saturating_add(nanos(budget / 3)),
+            by: now.saturating_add(nanos(budget)),
+        }
+    }
+
+    /// How long a record before the cut's own may still wait.
+    #[must_use]
+    pub fn evidence_wait(&self, cx: &Cx, give_up: Duration) -> Duration {
+        Duration::from_nanos(self.evidence_by.saturating_sub(cx.now().as_nanos())).min(give_up)
+    }
+
+    /// How long the cut's own records may still wait.
+    #[must_use]
+    pub fn final_wait(&self, cx: &Cx) -> Duration {
+        Duration::from_nanos(self.by.saturating_sub(cx.now().as_nanos()))
+    }
+}
+
+/// bn-23vf: the give-up of one capture record of a gated flow, `wait` from
+/// now.
+///
+/// Before the gate's cut (`finalize` none) it gives up as a deadline
+/// does ([`GiveUp::Lose`]), or at once when the browser's sandbox gate
+/// closes: then it skips this record and sets the task's refusal mark, so
+/// the flow is cut and its end still recorded. After the cut it skips.
+pub async fn capture_give_up(cx: &Cx, wait: Duration, finalize: Option<&Finalize>) -> GiveUp {
+    if finalize.is_some() {
+        asupersync::time::sleep(cx.now(), wait).await;
+        return GiveUp::Skip;
+    }
+    match cut_give_up(cx, wait).await {
+        GiveUp::Cut => GiveUp::Skip,
+        other => other,
+    }
+}
+
+/// bn-23vf: the give-up of a revocation-aware capture wait, `wait` from
+/// now.
+///
+/// [`GiveUp::Lose`] at the deadline, or [`GiveUp::Cut`] first when the
+/// browser's sandbox gate cuts the gated task (its refusal mark set), for
+/// `pipeline::capture::race`. The revocation is polled before
+/// the deadline, and `race` polls it before the work: a close and room
+/// seen in the same poll are the cut. The caller records the gate's cut,
+/// under its own budget ([`Finalize`]), in place of the record the wait
+/// was for.
+pub async fn cut_give_up(cx: &Cx, wait: Duration) -> GiveUp {
+    let mut deadline = std::pin::pin!(asupersync::time::sleep(cx.now(), wait));
+    let mut revoked = std::pin::pin!(crate::browser::gate::revoked());
+    std::future::poll_fn(|task| {
+        if revoked.as_mut().poll(task).is_ready() {
+            return std::task::Poll::Ready(GiveUp::Cut);
+        }
+        deadline.as_mut().poll(task).map(|()| GiveUp::Lose)
+    })
+    .await
+}
+
+/// bn-23vf: the give-up of a capture wait that is already the gate's cut
+/// (or needs no watch of it): [`GiveUp::Lose`] once `deadline` passes.
+pub async fn deadline_give_up<G: Future<Output = ()>>(deadline: G) -> GiveUp {
+    deadline.await;
+    GiveUp::Lose
+}
+
 /// One flow's capture beside the relay (module docs). It remembers which
 /// bodies lost a piece, so that no later piece of the same body is sent and
 /// the body's end is recorded as truncated.
@@ -181,7 +273,8 @@ impl BodyCapture {
     ) -> Recorded
     where
         S: RecordSink + Marks + Clone,
-        G: Future<Output = ()>,
+        G: Future,
+        G::Output: Into<crate::pipeline::capture::GiveUp>,
     {
         match event {
             CaptureEvent::Chunk(kind, bytes) => {
@@ -189,6 +282,9 @@ impl BodyCapture {
                 if self.skipped[i] {
                     return Recorded::Skipped;
                 }
+                let give_up = async {
+                    give_up.await;
+                };
                 let sent = recorder
                     .record_chunk(CaptureEvent::Chunk(kind, bytes), give_up)
                     .await;
@@ -201,9 +297,15 @@ impl BodyCapture {
                 if self.skipped[slot(body.kind)] && body.completeness == Completeness::Complete {
                     body.completeness = Completeness::Truncated;
                 }
-                recorder.record(CaptureEvent::Body(body), give_up).await
+                let give_up = async { give_up.await.into() };
+                recorder
+                    .record_with(CaptureEvent::Body(body), give_up)
+                    .await
             }
-            other => recorder.record(other, give_up).await,
+            other => {
+                let give_up = async { give_up.await.into() };
+                recorder.record_with(other, give_up).await
+            }
         }
     }
 }

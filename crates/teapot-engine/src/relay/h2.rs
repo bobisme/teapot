@@ -178,6 +178,8 @@ struct StreamState {
     output_trailers: Option<Headers>,
     output_bytes: u64,
     trailers: Option<Trailers>,
+    /// bn-23vf: the browser's sandbox gate cut the connection.
+    gate_cut: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -205,6 +207,17 @@ impl StreamState {
         self.inbound.clear();
         self.outbound = None;
         self.wake();
+    }
+
+    /// The error of a read or write of a failed stream. bn-23vf: when the
+    /// gate cut the connection, the exchange sees the gate's refusal
+    /// (`crate::browser::gate::refusal`, noted for the connection's task).
+    fn closed_error(&self) -> io::Error {
+        if self.gate_cut {
+            crate::browser::gate::refusal()
+        } else {
+            reset_error()
+        }
     }
 }
 
@@ -243,7 +256,7 @@ impl AsyncRead for StreamClient {
     ) -> Poll<io::Result<()>> {
         let mut state = state(&self.shared);
         if state.input == InputState::Reset {
-            return Poll::Ready(Err(reset_error()));
+            return Poll::Ready(Err(state.closed_error()));
         }
         if dst.remaining() == 0 {
             return Poll::Ready(Ok(()));
@@ -355,7 +368,7 @@ impl StreamExchange {
         {
             let mut state = state(&self.shared);
             if state.input == InputState::Reset {
-                return Err(reset_error());
+                return Err(state.closed_error());
             }
             debug_assert!(state.outbound.is_none());
             state.outbound = Some(output);
@@ -363,7 +376,7 @@ impl StreamExchange {
         poll_fn(|cx| {
             let mut state = state(&self.shared);
             if state.input == InputState::Reset {
-                Poll::Ready(Err(reset_error()))
+                Poll::Ready(Err(state.closed_error()))
             } else if state.outbound.is_none() {
                 Poll::Ready(Ok(()))
             } else {
@@ -745,6 +758,12 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
                 .and_then(|f| f.end().err())
                 .map(|code| (stream_id, code)),
             Event::End { stream_id, .. } => {
+                // bn-23vf: a stream the gate's cut of the connection ended.
+                if driver.gate_cut()
+                    && let Some(flight) = self.flights.get(&stream_id)
+                {
+                    state(&flight.input.shared).gate_cut = true;
+                }
                 self.fail_stream(stream_id);
                 None
             }
@@ -929,8 +948,13 @@ where
     };
     let outcome = relay.run(&mut driver).await;
     relay.pending.clear();
+    // bn-23vf: a connection the gate cut ends its exchanges as the gate's
+    // cut, not as streams the browser reset.
+    let gate_cut = driver.gate_cut();
     for flight in relay.flights.values() {
-        state(&flight.input.shared).fail();
+        let mut state = state(&flight.input.shared);
+        state.gate_cut = gate_cut;
+        state.fail();
     }
     // Give interrupted exchanges the capture queue's usual deadline to
     // settle their flows and drop intercept holds.

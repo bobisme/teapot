@@ -126,6 +126,20 @@ impl<S: RecordSink + Marks + Clone> FlowCapture<S> {
         event: CaptureEvent,
         give_up: G,
     ) -> Recorded {
+        self.record_with(event, async move {
+            give_up.await;
+            crate::pipeline::capture::GiveUp::Lose
+        })
+        .await
+    }
+
+    /// [`record`](Self::record), where `give_up` says how it gave up
+    /// (`FlowRecorder::record_with`).
+    pub async fn record_with<G: Future<Output = crate::pipeline::capture::GiveUp>>(
+        &mut self,
+        event: CaptureEvent,
+        give_up: G,
+    ) -> Recorded {
         // Built only when someone listens: the fast path allocates nothing.
         let transition = if self.bus.is_active() {
             transition(&event)
@@ -133,7 +147,7 @@ impl<S: RecordSink + Marks + Clone> FlowCapture<S> {
             None
         };
         let start = matches!(event, CaptureEvent::Start(_));
-        let recorded = self.recorder.record(event, give_up).await;
+        let recorded = self.recorder.record_with(event, give_up).await;
         if start && self.flow.is_none() {
             self.flow = Some(self.recorder.flow().map_or_else(
                 || FlowRef::Uncaptured(self.bus.next_uncaptured()),
@@ -143,7 +157,31 @@ impl<S: RecordSink + Marks + Clone> FlowCapture<S> {
         if let (Some(transition), Some(flow)) = (transition, self.flow) {
             let mark = match recorded {
                 Recorded::Captured => self.marks.as_ref().and_then(Marks::mark),
-                Recorded::Uncaptured | Recorded::Skipped => None,
+                Recorded::Uncaptured | Recorded::Skipped | Recorded::Cut => None,
+            };
+            self.bus.publish_flow(flow, transition, mark);
+        }
+        recorded
+    }
+
+    /// bn-23vf: records `events`, then `last`, together
+    /// (`FlowRecorder::record_final`), then publishes `last`'s transition.
+    pub async fn record_final<G: Future<Output = ()>>(
+        &mut self,
+        events: Vec<CaptureEvent>,
+        last: CaptureEvent,
+        give_up: G,
+    ) -> Recorded {
+        let transition = if self.bus.is_active() {
+            transition(&last)
+        } else {
+            None
+        };
+        let recorded = self.recorder.record_final(events, last, give_up).await;
+        if let (Some(transition), Some(flow)) = (transition, self.flow) {
+            let mark = match recorded {
+                Recorded::Captured => self.marks.as_ref().and_then(Marks::mark),
+                Recorded::Uncaptured | Recorded::Skipped | Recorded::Cut => None,
             };
             self.bus.publish_flow(flow, transition, mark);
         }
@@ -224,11 +262,14 @@ impl CommitWatch for DurableWatch {
 
 impl<S: RecordSink> FlowCapture<S> {
     /// Captures a read of WebSocket messages, which carry no bus transition.
-    pub(crate) async fn record_websocket_batch<G: Future<Output = ()>>(
+    pub(crate) async fn record_websocket_batch<G>(
         &mut self,
         messages: impl ExactSizeIterator<Item = teapot_core::flow::WsMessage>,
         give_up: impl Fn() -> G,
-    ) {
+    ) where
+        G: Future,
+        G::Output: Into<crate::pipeline::capture::GiveUp>,
+    {
         self.recorder
             .record_websocket_batch(messages, give_up)
             .await;

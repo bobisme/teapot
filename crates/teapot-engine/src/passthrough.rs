@@ -285,6 +285,7 @@ pub const fn end_tag(end: TunnelEnd) -> &'static str {
         TunnelEnd::Cancelled => "tunnel-cancelled",
         // bn-2iq: the gate's reason (`pass-window-ended`, ...).
         TunnelEnd::Revoked(reason) => reason.tag(),
+        TunnelEnd::SandboxGate => crate::browser::gate::SANDBOX_UNVERIFIED,
     }
 }
 

@@ -1302,6 +1302,81 @@ fn a_full_queue_waits_only_until_give_up() {
     assert!(!recorder.is_capturing());
 }
 
+/// Ready on its second poll: a deadline that runs out while a record waits.
+struct AfterOnePoll(bool);
+
+impl Future for AfterOnePoll {
+    type Output = ();
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            return Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+/// bn-23vf (review cr-1btk0z): a gate cut's tag and the flow's end, when the
+/// queue has no room for both at once and frees one slot before the cut's
+/// budget runs out: the slot goes to the flow's end, never to the tag, so
+/// the flow is not left live.
+#[test]
+fn a_cut_s_end_takes_the_one_free_slot_before_its_tag() {
+    let counters = Arc::new(CaptureCounters::default());
+    let sink = Arc::new(FakeSink {
+        full_after: Some(1),
+        ..FakeSink::default()
+    });
+    let mut recorder = FlowRecorder::new(Some(Arc::clone(&sink)), Arc::clone(&counters));
+    let start = CaptureEvent::Start(Box::new(FlowStart {
+        http_version: None,
+        h2_stream: None,
+        origin: Origin::Proxy,
+        provenance: Provenance::Relayed,
+        parent: None,
+        started_at: datetime!(2026-11-19 12:00 UTC),
+        destination: None,
+        connection: Box::default(),
+    }));
+    let _ = block_on(recorder.record(start, std::future::pending::<()>()));
+    let end = CaptureEvent::End(super::capture::FlowFinal {
+        state: FlowState::Interrupted,
+        ended_at: datetime!(2026-11-19 12:01 UTC),
+        error: Some("cut".to_owned()),
+    });
+    let tag = CaptureEvent::Tag("browser-sandbox-unverified".to_owned());
+    let _ = block_on(recorder.record_final(vec![tag], end, AfterOnePoll(false)));
+    let got = std::mem::take(&mut *sink.got.lock().unwrap_or_else(PoisonError::into_inner));
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(matches!(got[0], Record::FlowEnd(_)), "{got:?}");
+}
+
+/// bn-23vf (review cr-1btk0z): a capture wait that waited, whose queue
+/// frees as the gate's cut is seen, in the same poll: the cut wins and the
+/// record is not queued. A deadline in the same poll loses to the room.
+#[test]
+fn a_cut_seen_with_room_in_the_same_poll_wins_once_the_wait_waited() {
+    use super::capture::{GiveUp, race, race_cut_first};
+    let cut = std::future::ready(GiveUp::Cut);
+    assert_eq!(block_on(race(AfterOnePoll(false), cut)), Err(GiveUp::Cut));
+    let deadline = async {
+        AfterOnePoll(false).await;
+        GiveUp::Lose
+    };
+    assert_eq!(block_on(race(AfterOnePoll(false), deadline)), Ok(()));
+    // The first poll tries the room alone, unless the wait watches the
+    // gate from its start.
+    let cut = std::future::ready(GiveUp::Cut);
+    assert_eq!(block_on(race(std::future::ready(()), cut)), Ok(()));
+    let cut = std::future::ready(GiveUp::Cut);
+    assert_eq!(
+        block_on(race_cut_first(std::future::ready(()), cut)),
+        Err(GiveUp::Cut)
+    );
+}
+
 #[test]
 fn websocket_batch_fallback_keeps_order_and_gives_up_at_the_full_record() {
     use teapot_core::flow::{Body, WsDirection, WsMessage, WsOpcode, WsProvenance};

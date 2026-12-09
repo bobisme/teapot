@@ -551,7 +551,7 @@ expression: pretty(schema)
             ]
           },
           "release": {
-            "description": "For `released`: why (`forwarded`, `edited`, `dropped`, `timed-out`,\n`client-gone`, `ended`).",
+            "description": "For `released`: why (`forwarded`, `edited`, `dropped`, `timed-out`,\n`client-gone`, `ended`, `browser-sandbox-unverified`).",
             "type": [
               "string",
               "null"

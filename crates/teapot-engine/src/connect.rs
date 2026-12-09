@@ -123,10 +123,12 @@ use crate::gate::{Gate, Permit, Refusal};
 use crate::obs::counters::TlsSide;
 use crate::obs::mask;
 use crate::passthrough::Hold;
+use crate::pipeline::capture::stall;
 use crate::pipeline::capture::{CaptureSource, RecordSink};
 use crate::prefixed::Prefixed;
 use crate::relay::local_reply as relay_reply;
 use crate::relay::loop_guard;
+use crate::relay::streaming::{self, Finalize};
 use crate::stream::{ConnStream, Position, ReadVerdict, classify_read_error, read_some, write_all};
 use crate::tls::intercept::{FailureKind, HandshakeFailure, Interception};
 use crate::tunnel::{self, TunnelEnd, TunnelReport};
@@ -474,27 +476,73 @@ const fn outcome(route: Route, ended: Ended) -> ConnectOutcome {
 
 // ---- the flow of a CONNECT --------------------------------------------------
 
-/// Polls `work` first, then `give_up`: `None` when giving up came first.
+/// A capture wait of the gate's cut's own records (`pipeline::capture::
+/// race`, the one capture wait): `None` when `give_up` came first.
 async fn race<F: Future, G: Future<Output = ()>>(work: F, give_up: G) -> Option<F::Output> {
-    let mut work = pin!(work);
-    let mut give_up = pin!(give_up);
-    poll_fn(|task| {
-        if let Poll::Ready(out) = work.as_mut().poll(task) {
-            return Poll::Ready(Some(out));
-        }
-        if give_up.as_mut().poll(task).is_ready() {
-            return Poll::Ready(None);
-        }
-        Poll::Pending
-    })
-    .await
+    crate::pipeline::capture::race(work, give_up).await.ok()
+}
+
+/// How a capture wait of a `CONNECT`'s flow ended (bn-23vf).
+enum Waited<T> {
+    Done(T),
+    /// The wait's deadline.
+    GaveUp,
+    /// The browser's sandbox gate cut the gated task first.
+    Cut,
+}
+
+/// bn-23vf: polls `work` for at most `wait`; with `watch_gate`, ends at
+/// once when the browser's sandbox gate cuts the gated task (its refusal
+/// mark set), as no I/O of this wait would. The one revocation-aware
+/// capture wait (`pipeline::capture::race_cut_first` with
+/// [`streaming::cut_give_up`]): the revocation is polled first, so a close
+/// and room in the queue seen in the same poll are the cut, never a record
+/// committed after the close.
+async fn capture_wait<F: Future>(
+    cx: &Cx,
+    work: std::pin::Pin<&mut F>,
+    wait: Duration,
+    watch_gate: bool,
+) -> Waited<F::Output> {
+    use crate::pipeline::capture::{GiveUp, race, race_cut_first};
+    let got = if watch_gate {
+        race_cut_first(work, streaming::cut_give_up(cx, wait)).await
+    } else {
+        let deadline = asupersync::time::sleep(cx.now(), wait);
+        race(work, streaming::deadline_give_up(deadline)).await
+    };
+    match got {
+        Ok(out) => Waited::Done(out),
+        Err(GiveUp::Cut) => Waited::Cut,
+        Err(GiveUp::Lose | GiveUp::Skip) => Waited::GaveUp,
+    }
 }
 
 /// The flow recorded for a `CONNECT` that did not become intercepted or
 /// plain HTTP traffic: a refusal, a failed handshake, a raw tunnel.
+///
+/// bn-23vf: a wait for the store ends at once when the browser's sandbox
+/// gate cuts the task; from then on the records before the flow's end skip
+/// when they wait long, and the end gets the cut's own budget
+/// ([`Finalize`]). A flow the cut finds not yet started is started with
+/// its end, all or nothing ([`Deferred`]): never a start alone.
 struct ConnectFlow<K> {
     sink: Option<K>,
     flow: Option<FlowId>,
+    finalize: Option<Finalize>,
+    deferred: Option<Box<Deferred>>,
+    /// bn-23vf: the gate's cut was seen during a capture wait: its reason,
+    /// with the cause of the generation that closed, read then. The flow's
+    /// end is then the cut's ([`Self::end`]).
+    cut_why: Option<String>,
+}
+
+/// bn-23vf: a flow the gate's cut found not yet started: its start, its
+/// request and the tags given it since, queued with its end in one batch.
+struct Deferred {
+    start: FlowStart,
+    request: Request,
+    tags: Vec<String>,
 }
 
 impl<K: RecordSink> ConnectFlow<K> {
@@ -506,11 +554,29 @@ impl<K: RecordSink> ConnectFlow<K> {
         destination: Option<Destination>,
         provenance: Provenance,
     ) -> Self {
+        Self::start_with(cx, sink, request, facts, destination, provenance, None).await
+    }
+
+    /// [`Self::start`], `finalize` the gate's cut that came first: then the
+    /// flow starts with its end ([`Deferred`]).
+    async fn start_with(
+        cx: &Cx,
+        sink: Option<K>,
+        request: &Request,
+        facts: &ConnectionFacts,
+        destination: Option<Destination>,
+        provenance: Provenance,
+        finalize: Option<Finalize>,
+    ) -> Self {
+        let mut this = Self {
+            sink: None,
+            flow: None,
+            finalize,
+            deferred: None,
+            cut_why: None,
+        };
         let Some(sink) = sink else {
-            return Self {
-                sink: None,
-                flow: None,
-            };
+            return this;
         };
         let start = FlowStart {
             http_version: None,
@@ -522,40 +588,181 @@ impl<K: RecordSink> ConnectFlow<K> {
             destination,
             connection: Box::new(facts.clone()),
         };
-        let give_up = asupersync::time::sleep(cx.now(), CAPTURE_STALL_LIMIT);
-        let Some(Ok(flow)) = race(sink.start_flow(start), give_up).await else {
-            return Self {
-                sink: None,
-                flow: None,
-            };
+        let started = if this.finalize.is_some() {
+            Waited::Cut
+        } else {
+            let mut started = pin!(sink.start_flow(start.clone()));
+            capture_wait(cx, started.as_mut(), CAPTURE_STALL_LIMIT, true).await
         };
-        let mut this = Self {
-            sink: Some(sink),
-            flow: Some(flow),
-        };
-        this.send(
-            cx,
-            Record::Head(Box::new(MessageHead::from_request(
-                flow,
-                MessageKind::Request,
-                request,
-            ))),
-        )
-        .await;
+        match started {
+            Waited::Done(Ok(flow)) => {
+                this.sink = Some(sink);
+                this.flow = Some(flow);
+                this.send(
+                    cx,
+                    Record::Head(Box::new(MessageHead::from_request(
+                        flow,
+                        MessageKind::Request,
+                        request,
+                    ))),
+                )
+                .await;
+            }
+            // The start was not queued: it goes with the flow's end.
+            Waited::Cut => {
+                this.cut(cx);
+                this.sink = Some(sink);
+                this.deferred = Some(Box::new(Deferred {
+                    start,
+                    request: request.clone(),
+                    tags: Vec::new(),
+                }));
+            }
+            Waited::Done(Err(_)) | Waited::GaveUp => {}
+        }
         this
     }
 
+    /// bn-23vf: the gate cut the task: the cut's budget, from the first
+    /// time it is seen.
+    fn cut(&mut self, cx: &Cx) -> Finalize {
+        if self.cut_why.is_none() {
+            let cause = crate::browser::gate::closed_cause();
+            self.cut_why = Some(crate::browser::gate::cut_reason(cause.as_ref()));
+        }
+        *self
+            .finalize
+            .get_or_insert_with(|| Finalize::start(cx, CAPTURE_STALL_LIMIT))
+    }
+
+    /// A record before the flow's end.
     async fn send(&mut self, cx: &Cx, record: Record) {
         let Some(sink) = &self.sink else { return };
-        let give_up = asupersync::time::sleep(cx.now(), CAPTURE_STALL_LIMIT);
-        if !matches!(race(sink.send(record), give_up).await, Some(Ok(()))) {
+        let end = matches!(record, Record::FlowEnd(_));
+        let got = {
+            let mut send = pin!(stall::end_room(end, sink.send(record)));
+            match self.finalize {
+                Some(finalize) => {
+                    let wait = finalize.evidence_wait(cx, CAPTURE_STALL_LIMIT);
+                    capture_wait(cx, send.as_mut(), wait, false).await
+                }
+                None => capture_wait(cx, send.as_mut(), CAPTURE_STALL_LIMIT, true).await,
+            }
+        };
+        match got {
+            Waited::Done(Ok(())) => {}
+            // bn-23vf: this record is skipped; capture stays on for the
+            // flow's end.
+            Waited::Cut => {
+                self.cut(cx);
+            }
+            Waited::GaveUp if self.finalize.is_some() => {}
             // Capture stopped for this flow; the store's recovery marks it.
-            self.sink = None;
+            Waited::Done(Err(_)) | Waited::GaveUp => self.sink = None,
+        }
+    }
+
+    /// The gate's cut's last records (`last`, for the flow's ID), in one
+    /// batch when the queue has room, else one after the other within the
+    /// cut's budget, the flow's end first. A flow not yet started is
+    /// started with them, all or nothing.
+    async fn send_last(mut self, cx: &Cx, last: impl Fn(FlowId) -> Vec<Record> + Sync) {
+        let finalize = self.cut(cx);
+        if let Some(deferred) = self.deferred.take() {
+            self.send_whole(cx, *deferred, &last).await;
+            return;
+        }
+        let Some(flow) = self.flow else {
+            return;
+        };
+        let mut records = last(flow);
+        let Some(sink) = self.sink.take() else {
+            return;
+        };
+        if !stall::held(records.len()) && sink.try_send_batch(&mut records) {
+            return;
+        }
+        // The flow's end first: a tag that took the last room cannot leave
+        // it unrecorded (a tag after the end is stored as any other).
+        records.rotate_right(1);
+        let mut give_up = pin!(asupersync::time::sleep(cx.now(), finalize.final_wait(cx)));
+        for record in records {
+            if !matches!(
+                race(sink.send(record), give_up.as_mut()).await,
+                Some(Ok(()))
+            ) {
+                return;
+            }
+        }
+    }
+
+    /// bn-23vf: a flow the cut found not yet started: its start, request,
+    /// tags and `last` in one batch within the cut's budget; nothing when
+    /// the batch does not get in. A sink that cannot batch a start gets
+    /// them one after another, the flow's end right after its start.
+    async fn send_whole(
+        &mut self,
+        cx: &Cx,
+        deferred: Deferred,
+        last: &(dyn Fn(FlowId) -> Vec<Record> + Sync),
+    ) {
+        let finalize = self.cut(cx);
+        let Some(sink) = self.sink.take() else {
+            return;
+        };
+        let Deferred {
+            start,
+            request,
+            tags,
+        } = deferred;
+        // `head` false: the request head left out, for a store bound it
+        // could never fit within (the flow's start names the target).
+        let whole = |flow: FlowId, head: bool| {
+            let mut records = Vec::new();
+            if head {
+                records.push(Record::Head(Box::new(MessageHead::from_request(
+                    flow,
+                    MessageKind::Request,
+                    &request,
+                ))));
+            }
+            records.extend(tags.iter().map(|tag| {
+                Record::Annotate(Annotation {
+                    flow,
+                    change: AnnotationChange::AddTag(tag.clone()),
+                })
+            }));
+            records.extend(last(flow));
+            records
+        };
+        let mut give_up = pin!(asupersync::time::sleep(cx.now(), finalize.final_wait(cx)));
+        let queued = poll_fn(|task| match sink.poll_start_with(&start, &whole, task) {
+            Poll::Ready(queued) => Poll::Ready(Some(queued)),
+            Poll::Pending => give_up.as_mut().poll(task).map(|()| None),
+        })
+        .await;
+        if !matches!(queued, Some(None)) {
+            return;
+        }
+        let Some(Ok(flow)) = race(sink.start_flow(start), give_up.as_mut()).await else {
+            return;
+        };
+        let mut records = whole(flow, true);
+        records.rotate_right(1);
+        for record in records {
+            if !matches!(
+                race(sink.send(record), give_up.as_mut()).await,
+                Some(Ok(()))
+            ) {
+                return;
+            }
         }
     }
 
     async fn tag(&mut self, cx: &Cx, tag: &str) {
-        if let Some(flow) = self.flow {
+        if let Some(deferred) = &mut self.deferred {
+            deferred.tags.push(tag.to_owned());
+        } else if let Some(flow) = self.flow {
             let change = AnnotationChange::AddTag(tag.to_owned());
             self.send(cx, Record::Annotate(Annotation { flow, change }))
                 .await;
@@ -572,6 +779,40 @@ impl<K: RecordSink> ConnectFlow<K> {
         }
     }
 
+    /// bn-23vf: the browser's sandbox gate cut the `CONNECT`: its tag and
+    /// the flow's end go together, with the cut's own budget (the gated
+    /// task's drain gives it time, `browser::gate::finalizing`). `error`
+    /// names the gate's cause, read when the cut was seen.
+    async fn end_cut(
+        mut self,
+        cx: &Cx,
+        clock: &SharedClock,
+        state: FlowState,
+        error: String,
+        tunnel: Option<TunnelSummary>,
+    ) {
+        self.cut(cx);
+        let ended_at = clock.now_utc();
+        let last = |flow| {
+            let tag = AnnotationChange::AddTag(crate::browser::gate::SANDBOX_UNVERIFIED.to_owned());
+            vec![
+                Record::Annotate(Annotation { flow, change: tag }),
+                Record::FlowEnd(FlowEnd {
+                    flow,
+                    state,
+                    ended_at,
+                    error: Some(error.clone()),
+                    tunnel,
+                }),
+            ]
+        };
+        self.send_last(cx, last).await;
+    }
+
+    /// The flow's end. bn-23vf: when the gate's cut was seen during one of
+    /// its capture waits, the wait for the end's own room included, the end
+    /// is the cut's instead ([`Self::end_cut`]), naming the ending it
+    /// interrupted, and `true` comes back.
     async fn end(
         mut self,
         cx: &Cx,
@@ -579,18 +820,162 @@ impl<K: RecordSink> ConnectFlow<K> {
         state: FlowState,
         error: Option<String>,
         tunnel: Option<TunnelSummary>,
-    ) {
-        if let Some(flow) = self.flow {
-            let end = FlowEnd {
-                flow,
-                state,
-                ended_at: clock.now_utc(),
-                error,
-                tunnel,
-            };
-            self.send(cx, Record::FlowEnd(end)).await;
+    ) -> bool {
+        // bn-23vf: a close since the last capture wait, checked again right
+        // before the end commits: nothing ordinary is recorded after it.
+        if self.cut_why.is_none()
+            && (self.flow.is_some() || self.deferred.is_some())
+            && gate_cut_seen()
+        {
+            self.cut(cx);
         }
+        if self.cut_why.is_none() {
+            if let Some(flow) = self.flow {
+                let end = Record::FlowEnd(FlowEnd {
+                    flow,
+                    state,
+                    ended_at: clock.now_utc(),
+                    error: error.clone(),
+                    tunnel,
+                });
+                // A cut while the end waits for room leaves it unqueued
+                // (`send`): the cut's end below takes its place.
+                self.send(cx, end).await;
+            }
+            if self.cut_why.is_none() {
+                return false;
+            }
+        }
+        if let Some(why) = self.cut_why.clone() {
+            if let Some(deferred) = &mut self.deferred {
+                deferred.tags.clear();
+            }
+            let up = tunnel.map_or(0, |t| t.client_to_server);
+            let (state, error) = if up > 0 {
+                (
+                    FlowState::Interrupted,
+                    format!(
+                        "{why} after the tunnel took {up} bytes from the client; they may have reached the server"
+                    ),
+                )
+            } else {
+                let was = error.unwrap_or_else(|| state.to_string());
+                (
+                    FlowState::Error,
+                    format!(
+                        "{why} as the CONNECT was ending ({was}); no byte of the client's was sent"
+                    ),
+                )
+            };
+            self.end_cut(cx, clock, state, error, tunnel).await;
+        }
+        true
     }
+}
+
+/// bn-23vf: records a `CONNECT` the browser's sandbox gate cut before any
+/// tunnel opened (admission, a resolve, an own-traffic check): its start,
+/// request, tag and end (`error`: nothing reached a server) in one batch
+/// within the cut's budget, or nothing. The client is not answered: its
+/// connection's writes are the gate's too.
+pub(crate) async fn record_cut<C: CaptureSource>(
+    cx: &Cx,
+    clock: &SharedClock,
+    capture: &C,
+    req: &ConnectRequest,
+    destination: Option<Destination>,
+    error: String,
+) {
+    record_cut_with(cx, clock, capture, req, &req.facts, destination, error).await;
+}
+
+/// [`record_cut`] with the connection's `facts` as they are now (the
+/// client's TLS handshake done, say).
+async fn record_cut_with<C: CaptureSource>(
+    cx: &Cx,
+    clock: &SharedClock,
+    capture: &C,
+    req: &ConnectRequest,
+    facts: &ConnectionFacts,
+    destination: Option<Destination>,
+    error: String,
+) {
+    let finalize = Finalize::start(cx, CAPTURE_STALL_LIMIT);
+    let flow = ConnectFlow::start_with(
+        cx,
+        capture.flow_sink(),
+        &req.request,
+        facts,
+        destination,
+        req.provenance,
+        Some(finalize),
+    )
+    .await;
+    flow.end_cut(cx, clock, FlowState::Error, error, None).await;
+}
+
+/// bn-23vf: the reason of a `CONNECT` the gate cut before its tunnel to
+/// `target` opened. Reads the gate's cause: call it when the cut is seen,
+/// before any await.
+pub(crate) fn cut_before_tunnel(target: &ConnectTarget) -> String {
+    let cause = crate::browser::gate::closed_cause();
+    format!(
+        "{} before the tunnel to {target} was opened; no byte of the client's was sent",
+        crate::browser::gate::cut_reason(cause.as_ref())
+    )
+}
+
+/// bn-23vf: a step after admission failed (the success reply's write, the
+/// peek of the tunnel's first bytes, a `ClientHello` read, the client's TLS
+/// handshake) while the browser's sandbox gate refused one of the task's
+/// effects (`gate::take_refusal`, consumed here): the `CONNECT` is the
+/// gate's cut, recorded as [`record_cut`] does, with the cause read now.
+/// `None` for any other failure, which stays as it was.
+pub(crate) async fn cut_if_refused<C: CaptureSource>(
+    cx: &Cx,
+    clock: &SharedClock,
+    capture: &C,
+    req: &ConnectRequest,
+    target: &ConnectTarget,
+) -> Option<ConnectOutcome> {
+    if !gate_cut_seen() {
+        return None;
+    }
+    let error = cut_before_tunnel(target);
+    record_cut(cx, clock, capture, req, None, error).await;
+    Some(cut_outcome())
+}
+
+/// bn-23vf: the reason of an intercepted `CONNECT` to `target` the gate cut
+/// after the client's TLS handshake, before any request went on. Reads the
+/// gate's cause: call it when the cut is seen, before any await.
+fn cut_inside(target: &ConnectTarget) -> String {
+    let cause = crate::browser::gate::closed_cause();
+    format!(
+        "{} after the client's TLS handshake for {target}; no byte of the client's was sent",
+        crate::browser::gate::cut_reason(cause.as_ref())
+    )
+}
+
+/// bn-23vf: the reason of a raw tunnel the gate cut. Reads the gate's
+/// cause: call it when the cut is seen, before any await.
+fn cut_tunnel(summary: &TunnelSummary) -> String {
+    let cause = crate::browser::gate::closed_cause();
+    let why = crate::browser::gate::cut_reason(cause.as_ref());
+    match summary.client_to_server {
+        0 => format!("{why} before the client sent a byte through the tunnel"),
+        up => format!(
+            "{why} after the tunnel took {up} bytes from the client; they may have reached the server"
+        ),
+    }
+}
+
+/// bn-23vf: how a `CONNECT` the gate cut before its tunnel opened ends.
+pub(crate) const fn cut_outcome() -> ConnectOutcome {
+    outcome(
+        Route::Refused(crate::browser::gate::SANDBOX_UNVERIFIED),
+        Ended::Failed(Failure::Unusable(crate::browser::gate::SANDBOX_UNVERIFIED)),
+    )
 }
 
 /// How a `CONNECT` that ended before any tunnel traffic is recorded.
@@ -605,13 +990,32 @@ struct Ending<'a> {
 
 /// Records a `CONNECT` that ended before any tunnel traffic: start, tag,
 /// end.
+///
+/// bn-23vf: when the browser's sandbox gate cut the task first
+/// ([`gate_cut_seen`]), the gate's cut is recorded instead, naming the
+/// ending it interrupted, and `true` comes back: the connection's outcome
+/// is then [`cut_outcome`].
 async fn record_once<C: CaptureSource>(
     cx: &Cx,
     clock: &SharedClock,
     capture: &C,
     req: &ConnectRequest,
     ending: Ending<'_>,
-) {
+) -> bool {
+    if gate_cut_seen() {
+        let error = cut_while_ending(&ending.error);
+        record_cut_with(
+            cx,
+            clock,
+            capture,
+            req,
+            &req.facts,
+            ending.destination,
+            error,
+        )
+        .await;
+        return true;
+    }
     let mut flow = ConnectFlow::start(
         cx,
         capture.flow_sink(),
@@ -625,7 +1029,28 @@ async fn record_once<C: CaptureSource>(
         flow.tag(cx, tag).await;
     }
     flow.end(cx, clock, ending.state, Some(ending.error), None)
-        .await;
+        .await
+}
+
+/// bn-23vf: whether the browser's sandbox gate cut the polling task: it
+/// refused one of the task's effects (the mark is consumed), or its ticket
+/// no longer allows a write (revoked, or a census that does not hold).
+/// Checked before a refusal is recorded, so the gate's cut is recorded
+/// instead. False outside a gated task.
+pub(crate) fn gate_cut_seen() -> bool {
+    let refused = crate::browser::gate::take_refusal();
+    refused || !crate::browser::gate::write_allowed()
+}
+
+/// bn-23vf: the reason of a `CONNECT` the gate cut as it was ending for
+/// `error` (a refusal, a failed handshake). Reads the gate's cause: call it
+/// when the cut is seen, before any await.
+pub(crate) fn cut_while_ending(error: &str) -> String {
+    let cause = crate::browser::gate::closed_cause();
+    format!(
+        "{} as the CONNECT was ending ({error}); no byte of the client's was sent",
+        crate::browser::gate::cut_reason(cause.as_ref())
+    )
 }
 
 /// Records a target refusal before any outbound connection is attempted.
@@ -639,8 +1064,8 @@ pub(crate) async fn record_target_refusal<C: CaptureSource>(
     capture: &C,
     req: &ConnectRequest,
     error: String,
-) {
-    record_once(cx, clock, capture, req, ending(FlowState::Error, error)).await;
+) -> bool {
+    record_once(cx, clock, capture, req, ending(FlowState::Error, error)).await
 }
 
 const fn ending<'a>(state: FlowState, error: String) -> Ending<'a> {
@@ -706,6 +1131,9 @@ pub(crate) struct Admitted {
 pub(crate) enum Denied {
     Refused(Refusal),
     Unresolved(String),
+    /// bn-23vf: the browser's sandbox gate cut the gated task while the
+    /// target resolved (its refusal mark set).
+    SandboxGate,
 }
 
 /// The request-level check, then (with a pass) the address check. Also
@@ -734,7 +1162,13 @@ pub(crate) async fn admit<R: Resolve, D: Dial>(
         WireHost::Address(ip) => vec![*ip],
         WireHost::Name(name) => {
             let lookup = ctx.resolver.resolve(cx, name.as_str());
-            match asupersync::time::timeout(cx.now(), ctx.settings.upstream_timeout, lookup).await {
+            let lookup = asupersync::time::timeout(cx.now(), ctx.settings.upstream_timeout, lookup);
+            // bn-23vf: no I/O of the gated task's ends the wait at a close
+            // of the browser's sandbox gate.
+            let Ok(looked_up) = crate::browser::gate::unless_revoked(lookup).await else {
+                return Err(Denied::SandboxGate);
+            };
+            match looked_up {
                 Ok(Ok(resolved)) => resolved.addrs,
                 Ok(Err(e)) => return Err(Denied::Unresolved(resolve_message(&e))),
                 Err(_) => {
@@ -819,7 +1253,7 @@ fn recheck_names(
     let ips: Vec<IpAddr> = admitted.addrs.iter().map(SocketAddr::ip).collect();
     match check_addresses(gate, &permit, target, &ips) {
         Err(Denied::Refused(refusal)) => Err(refusal),
-        Ok(_) | Err(Denied::Unresolved(_)) => Ok(permit),
+        Ok(_) | Err(Denied::Unresolved(_) | Denied::SandboxGate) => Ok(permit),
     }
 }
 
@@ -854,6 +1288,10 @@ fn check_connect(request: &Request) -> Result<ConnectTarget, &'static str> {
 
 /// Steps 1 and 2 (module docs): the request and the gate, answered before
 /// the `200`. `Err` is the connection's outcome after a refusal reply.
+#[allow(
+    clippy::too_many_lines,
+    reason = "each refusal before the 200 is answered, recorded and checked for the gate's cut in order"
+)]
 async fn admit_connect<S, R, D, T, H, C>(
     cx: &Cx,
     ctx: &ConnContext<R, D>,
@@ -876,14 +1314,17 @@ where
             let reply = local_reply(400, "Bad Request", &format!("teapot: {why}"));
             let ended = reply_and_end(stream, &reply, Ended::Failed(Failure::Unusable(why))).await;
             let error = format!("unusable CONNECT request: {why}");
-            record_once(
+            if record_once(
                 cx,
                 &ctx.clock,
                 env.capture,
                 req,
                 ending(FlowState::Malformed, error),
             )
-            .await;
+            .await
+            {
+                return Err(cut_outcome());
+            }
             return Err(outcome(Route::BadRequest(why), ended));
         }
     };
@@ -904,14 +1345,17 @@ where
         let line = format!("refused ({code}); {message}");
         let reply = relay_reply::to_bytes(&relay_reply::refused(code, &message));
         let ended = reply_and_end(stream, &reply, Ended::Clean).await;
-        record_once(
+        if record_once(
             cx,
             &ctx.clock,
             env.capture,
             req,
             ending(FlowState::Error, line),
         )
-        .await;
+        .await
+        {
+            return Err(cut_outcome());
+        }
         return Err(outcome(Route::Refused(code), ended));
     }
 
@@ -939,28 +1383,39 @@ where
             tracing::info!(connection = ?req.facts.id, code = refusal.code(), "CONNECT refused by the gate");
             let reply = local_reply(403, "Forbidden", &format!("teapot: {line}"));
             let ended = reply_and_end(stream, &reply, Ended::Clean).await;
-            record_once(
+            if record_once(
                 cx,
                 &ctx.clock,
                 env.capture,
                 req,
                 ending(FlowState::Error, line),
             )
-            .await;
+            .await
+            {
+                return Err(cut_outcome());
+            }
             return Err(outcome(Route::Refused(refusal.code()), ended));
         }
         Err(Denied::Unresolved(message)) => {
             let reply = local_reply(502, "Bad Gateway", &format!("teapot: {message}"));
             let ended = reply_and_end(stream, &reply, Ended::Clean).await;
-            record_once(
+            if record_once(
                 cx,
                 &ctx.clock,
                 env.capture,
                 req,
                 ending(FlowState::Error, message),
             )
-            .await;
+            .await
+            {
+                return Err(cut_outcome());
+            }
             return Err(outcome(Route::Unresolved, ended));
+        }
+        Err(Denied::SandboxGate) => {
+            let error = cut_before_tunnel(&target);
+            record_cut(cx, &ctx.clock, env.capture, req, None, error).await;
+            return Err(cut_outcome());
         }
     };
 
@@ -990,7 +1445,15 @@ where
     let own = ctx.own_traffic.as_ref()?;
     let name = target.name()?;
     let entry = own_traffic::host_entry(name.as_str())?;
-    let message = own_traffic::refuse(cx, ctx, own, entry, name).await?;
+    // bn-23vf: its resolve ends at a close of the browser's sandbox gate.
+    let Ok(refused) =
+        crate::browser::gate::unless_revoked(own_traffic::refuse(cx, ctx, own, entry, name)).await
+    else {
+        let error = cut_before_tunnel(target);
+        record_cut(cx, &ctx.clock, env.capture, req, None, error).await;
+        return Some(cut_outcome());
+    };
+    let message = refused?;
     let code = own_traffic::BROWSER_OWN_TRAFFIC;
     let reply = relay_reply::to_bytes(&relay_reply::refused(code, &message));
     let scheme = if target.port == 443 {
@@ -1005,8 +1468,10 @@ where
         state: FlowState::Error,
         error: format!("refused ({code}); {message}"),
     };
-    record_once(cx, &ctx.clock, env.capture, req, ending).await;
     let ended = reply_and_end(stream, &reply, Ended::Clean).await;
+    if record_once(cx, &ctx.clock, env.capture, req, ending).await {
+        return Some(cut_outcome());
+    }
     Some(outcome(Route::Refused(code), ended))
 }
 
@@ -1040,7 +1505,21 @@ where
         return Some(job.refuse_raw_tunnel(cx, ctx, req, target).await);
     }
     let own = ctx.own_traffic.as_ref()?;
-    let message = own_traffic::judge_blind_tunnel(cx, ctx, own, &target.host).await?;
+    // bn-23vf: its resolve ends at a close of the browser's sandbox gate.
+    let Ok(judged) = crate::browser::gate::unless_revoked(own_traffic::judge_blind_tunnel(
+        cx,
+        ctx,
+        own,
+        &target.host,
+    ))
+    .await
+    else {
+        let error = cut_before_tunnel(target);
+        let destination = Some(target.destination(Scheme::Https));
+        record_cut(cx, &ctx.clock, env.capture, req, destination, error).await;
+        return Some(cut_outcome());
+    };
+    let message = judged?;
     let code = own_traffic::BROWSER_OWN_TRAFFIC;
     let ending = Ending {
         destination: Some(target.destination(Scheme::Https)),
@@ -1049,7 +1528,9 @@ where
         state: FlowState::Error,
         error: format!("refused ({code}); {message}"),
     };
-    record_once(cx, &ctx.clock, env.capture, req, ending).await;
+    if record_once(cx, &ctx.clock, env.capture, req, ending).await {
+        return Some(cut_outcome());
+    }
     let _ = poll_fn(|task| std::pin::Pin::new(&mut *client).poll_shutdown(task)).await;
     Some(outcome(Route::Refused(code), Ended::Clean))
 }
@@ -1082,6 +1563,9 @@ where
     };
 
     if let Err(e) = write_all(&mut stream, ESTABLISHED).await {
+        if let Some(cut) = cut_if_refused(cx, &ctx.clock, env.capture, &req, &target).await {
+            return cut;
+        }
         return outcome(Route::Empty, write_ended(&e));
     }
     serve_target(cx, ctx, env, stream, req, target, admitted, admission).await
@@ -1098,6 +1582,10 @@ where
 #[allow(
     clippy::too_many_arguments,
     reason = "the shared HTTP/SOCKS handoff carries the already-checked target and its shutdown admission guard"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the pass-through choice, the peek and the handoff of one checked tunnel are one ordered step"
 )]
 pub(crate) async fn serve_target<S, R, D, T, H, C>(
     cx: &Cx,
@@ -1191,7 +1679,10 @@ where
     .await
     {
         Ok(peeked) => peeked,
-        Err(ended) => return outcome(Route::Empty, ended),
+        Err(ended) => {
+            let cut = cut_if_refused(cx, &ctx.clock, env.capture, &req, &target).await;
+            return cut.unwrap_or_else(|| outcome(Route::Empty, ended));
+        }
     };
     let stream = Prefixed::new(first, stream);
     let parts = Parts {
@@ -1305,7 +1796,9 @@ async fn refuse_tunnel<R: Resolve, D: Dial, T: Sync, H: Sync, C: CaptureSource>(
         state: FlowState::Error,
         error,
     };
-    record_once(cx, &ctx.clock, env.capture, &req, ending).await;
+    if record_once(cx, &ctx.clock, env.capture, &req, ending).await {
+        return cut_outcome();
+    }
     outcome(Route::RefusedInside(code), ended)
 }
 
@@ -1364,6 +1857,9 @@ where
     {
         Ok(hello) => hello,
         Err(e) => {
+            if let Some(cut) = cut_if_refused(cx, &ctx.clock, env.capture, req, target).await {
+                return PinnedHello::Refused(cut);
+            }
             let ended = if e == crate::passthrough::HelloError::Cancelled {
                 Ended::Cancelled
             } else {
@@ -1396,6 +1892,14 @@ where
     } else {
         None
     };
+    // bn-23vf: the browser's sandbox gate cut the task between the hello's
+    // read and here: its cut, with the hello's facts, not a pass-through
+    // or a refusal of the hello (`intercept_unswitched`).
+    if permit.is_none() && gate_cut_seen() {
+        let error = cut_before_tunnel(target);
+        record_cut_with(cx, &ctx.clock, env.capture, req, &checked, None, error).await;
+        return PinnedHello::Refused(cut_outcome());
+    }
     let relayed = permit.is_some();
     env.interception.passthrough().note_hello(
         &target.host,
@@ -1461,6 +1965,9 @@ where
     {
         Ok(hello) => hello,
         Err(e) => {
+            if let Some(cut) = cut_if_refused(cx, &ctx.clock, env.capture, req, target).await {
+                return Err(cut);
+            }
             let ended = if e == crate::passthrough::HelloError::Cancelled {
                 Ended::Cancelled
             } else {
@@ -1475,7 +1982,22 @@ where
     };
     match recheck_names(env.gate, req, &checked, target, admitted) {
         Ok(permit) => Ok((hello.bytes, permit)),
-        Err(refusal) => Err(refused(refusal.code(), refusal.line(), Ended::Clean).await),
+        // bn-23vf: the browser's sandbox gate cut the task between the
+        // hello's read and here: its cut, with the hello's facts, not the
+        // names' refusal.
+        Err(_) if gate_cut_seen() => {
+            let error = cut_before_tunnel(target);
+            record_cut_with(cx, &ctx.clock, env.capture, req, &checked, None, error).await;
+            Err(cut_outcome())
+        }
+        Err(refusal) => {
+            let req = ConnectRequest {
+                facts: checked,
+                ..req.clone()
+            };
+            let (code, line) = (refusal.code(), refusal.line());
+            Err(refuse_tunnel(cx, ctx, env, &req, target, code, line, Ended::Clean).await)
+        }
     }
 }
 
@@ -1561,6 +2083,9 @@ where
     let done = match accepted {
         Ok(done) => done,
         Err(failure) => {
+            if let Some(cut) = cut_if_refused(cx, &ctx.clock, env.capture, req, &target).await {
+                return cut;
+            }
             let hold = hold(env.gate, &admitted, &target.host);
             return handshake_failed(cx, ctx, env, req, &target, &failure, hold).await;
         }
@@ -1582,6 +2107,15 @@ where
         } else {
             refuse_first_request(cx, ctx.settings.header_timeout, &mut tls, &line).await
         };
+        // bn-23vf: the gate cut the task (the 403's write or the request's
+        // read refused, or the ticket revoked before any I/O): the
+        // `CONNECT` is the gate's cut, not the names' refusal.
+        if gate_cut_seen() {
+            let error = cut_inside(&target);
+            let destination = Some(target.destination(Scheme::Https));
+            record_cut_with(cx, &ctx.clock, env.capture, req, &facts, destination, error).await;
+            return cut_outcome();
+        }
         let flow = ConnectFlow::start(
             cx,
             env.capture.flow_sink(),
@@ -1591,15 +2125,30 @@ where
             req.provenance,
         )
         .await;
-        flow.end(cx, &ctx.clock, FlowState::Error, Some(line), None)
-            .await;
+        if flow
+            .end(cx, &ctx.clock, FlowState::Error, Some(line), None)
+            .await
+        {
+            return cut_outcome();
+        }
         return outcome(Route::RefusedInside(refusal.code()), ended);
     }
     // bn-2nel: `tls_connect` (tags only; the connection is already decided).
-    let tags = ctx
-        .lua
-        .tls_connect(cx, &req.request, target.destination(Scheme::Https), &facts)
-        .await;
+    // bn-23vf: the hook's wait ends at a close of the browser's sandbox
+    // gate: the `CONNECT` is recorded as the gate's cut, and ends.
+    let Ok(tags) = crate::browser::gate::unless_revoked(ctx.lua.tls_connect(
+        cx,
+        &req.request,
+        target.destination(Scheme::Https),
+        &facts,
+    ))
+    .await
+    else {
+        let error = cut_inside(&target);
+        let destination = Some(target.destination(Scheme::Https));
+        record_cut_with(cx, &ctx.clock, env.capture, req, &facts, destination, error).await;
+        return cut_outcome();
+    };
     let conn = InnerConn {
         facts,
         scheme: Scheme::Https,
@@ -1673,7 +2222,9 @@ async fn handshake_failed<R: Resolve, D: Dial, T: Sync, H: Sync, C: CaptureSourc
         state: FlowState::Error,
         error,
     };
-    record_once(cx, &ctx.clock, env.capture, &req, ending).await;
+    if record_once(cx, &ctx.clock, env.capture, &req, ending).await {
+        return cut_outcome();
+    }
     let ended = match kind {
         FailureKind::TimedOut => Ended::Timeout(TimeoutKind::Header),
         FailureKind::Closed => Ended::ClientGone,
@@ -1766,7 +2317,9 @@ where
             state: FlowState::Error,
             error: format!("refused ({CAPTURE_TUNNEL_REFUSED}); {message}"),
         };
-        record_once(cx, &ctx.clock, env.capture, req, ending).await;
+        if record_once(cx, &ctx.clock, env.capture, req, ending).await {
+            return cut_outcome();
+        }
         let _ = poll_fn(|task| std::pin::Pin::new(&mut client).poll_shutdown(task)).await;
         return outcome(Route::Refused(CAPTURE_TUNNEL_REFUSED), Ended::Clean);
     }
@@ -1781,12 +2334,26 @@ where
     .await;
     flow.tag(cx, tag.unwrap_or(RAW_TUNNEL_TAG)).await;
     let upstream = target.tunnel_target();
-    let opened = asupersync::time::timeout(
+    let open = asupersync::time::timeout(
         cx.now(),
         ctx.settings.upstream_timeout,
         env.tunnels.open(cx, &upstream, &admitted.permit),
-    )
-    .await;
+    );
+    // bn-23vf: the open (a resolve, the connector's admission and dial)
+    // ends at a close of the browser's sandbox gate, as no I/O of the gated
+    // task's would; so does an open the gate refused.
+    let opened = crate::browser::gate::unless_revoked(open).await;
+    let opened = match opened {
+        Ok(Ok(Err(_))) | Err(_) if crate::browser::gate::take_refusal() => None,
+        Ok(opened) => Some(opened),
+        Err(_) => None,
+    };
+    let Some(opened) = opened else {
+        let error = cut_before_tunnel(&target);
+        flow.end_cut(cx, &ctx.clock, FlowState::Error, error, None)
+            .await;
+        return cut_outcome();
+    };
     let (mut server, addr) = match opened {
         Ok(Ok(opened)) => opened,
         Ok(Err(e)) => {
@@ -1824,6 +2391,21 @@ where
     flow.update(cx, &facts).await;
     let idle = ctx.settings.idle_timeout;
     let report = tunnel::relay(cx, &mut client, &mut server, idle, &lease).await;
+    if report.end == TunnelEnd::SandboxGate {
+        // bn-23vf: the gate's cut: its tag and the flow's end together,
+        // with a budget of their own; the reason names the gate's cause,
+        // read now.
+        let error = cut_tunnel(&report.summary);
+        flow.end_cut(
+            cx,
+            &ctx.clock,
+            FlowState::Interrupted,
+            error,
+            Some(report.summary),
+        )
+        .await;
+        return outcome(Route::Tunnel(report), Ended::Clean);
+    }
     if let TunnelEnd::Revoked(reason) = report.end {
         flow.tag(cx, reason.tag()).await;
     } else if end_tag {
@@ -1857,6 +2439,7 @@ where
             lease.revocation().map(|r| r.message()),
             Ended::Clean,
         ),
+        TunnelEnd::SandboxGate => unreachable!("ended above"),
     };
     flow.end(cx, &ctx.clock, state, error, Some(report.summary))
         .await;

@@ -157,6 +157,65 @@ impl Dial for TcpDialer {
 
 #[cfg(test)]
 mod tests {
+    /// bn-23vf: a gated task whose ticket was revoked runs on for up to
+    /// `browser::gate::DRAIN_GRACE` to record its flows' ends. That is safe
+    /// only because every byte it could move crosses a gate check: the
+    /// client stream (`listener::handle_gated` wraps it in `GateChecked`,
+    /// unconditionally, before the handler sees it), every upstream stream
+    /// (this dialer's, typed `GateChecked`), and the `impersonate` worker
+    /// (bound by `Ticket::on_close`, its stream's polls refused). This test
+    /// keeps it so: the dialer's stream type is `GateChecked`, and no other
+    /// engine source opens a socket. A new transport must dial through
+    /// `Dial` (and so through this check) or be added here with its own
+    /// gate check.
+    #[test]
+    fn every_engine_transport_is_gate_checked() {
+        fn gate_checked<S>(_: std::marker::PhantomData<crate::browser::gate::GateChecked<S>>) {}
+        // Sites that may open a socket: the dialer (upstream) and the
+        // listener (it binds and accepts; `handle_gated` gates its streams).
+        const ALLOWED: [&str; 2] = ["upstream/dial.rs", "listener.rs"];
+        const OPENERS: [&str; 5] = [
+            "TcpSocket::new",
+            "TcpStream::connect",
+            "std::net::TcpStream",
+            "UdpSocket::bind",
+            "impl Dial for",
+        ];
+        gate_checked(std::marker::PhantomData::<<super::TcpDialer as super::Dial>::Stream>);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![root.clone()];
+        let mut found = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&root)
+                    .expect("under src")
+                    .to_string_lossy()
+                    .into_owned();
+                if path.extension().is_none_or(|e| e != "rs") || ALLOWED.contains(&rel.as_str()) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).expect("read source");
+                // Test modules may open sockets of their own.
+                let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+                for opener in OPENERS {
+                    if code.contains(opener) {
+                        found.push(format!("{rel}: {opener}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a socket opened outside the gate-checked dialer: {found:?}"
+        );
+    }
+
     use super::*;
 
     fn addr() -> SocketAddr {

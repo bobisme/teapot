@@ -92,6 +92,7 @@ use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -129,6 +130,7 @@ use crate::obs::counters::{FlowOutcome, OpenGuard};
 use crate::obs::mask;
 use crate::pipeline::capture::CaptureEvent;
 use crate::pipeline::capture::CaptureSource;
+use crate::pipeline::capture::Recorded;
 use crate::pipeline::driver::{
     Action, After, ConnectFailure, DialRequest, Exchange, ExchangeParts, Finish, Input, Upstream,
     Want,
@@ -662,6 +664,12 @@ struct Flight<St> {
     authenticated_dispatch: bool,
     /// [`crate::replay::WIRE_UNKNOWN_TAG`] was already recorded for this flow.
     wire_unknown_tagged: bool,
+    /// bn-23vf: tags recorded with the flow's end, in one batch: the
+    /// sandbox gate's cut.
+    final_tags: Vec<String>,
+    /// bn-23vf: after the sandbox gate's cut, the one budget of the cut's
+    /// records ([`streaming::Finalize`]).
+    finalize: Option<streaming::Finalize>,
     body_consumed: u64,
     retried: bool,
     client_failed: bool,
@@ -825,6 +833,8 @@ where
             wire_unknown: false,
             authenticated_dispatch: false,
             wire_unknown_tagged: false,
+            final_tags: Vec::new(),
+            finalize: None,
             body_consumed: 0,
             retried: false,
             client_failed: false,
@@ -839,10 +849,23 @@ where
             job: None,
         };
         loop {
+            // bn-23vf: only a refusal during this step counts below.
+            let _ = crate::browser::gate::take_refusal();
             let got = match fl.ex.wants() {
                 Want::Nothing => break,
                 Want::Request => self.request_input(&mut fl).await,
-                Want::Connection => self.connect_input(&mut fl).await,
+                Want::Connection => {
+                    // bn-23vf: admission, resolving and the dial may wait on
+                    // anything (a job's admission, the allocator, a
+                    // resolver, the connector) and read nothing: a close of
+                    // the browser's sandbox gate ends the whole wait, up to
+                    // an HTTP/2 open, which reports its own cut.
+                    let committed = AtomicBool::new(false);
+                    let connect = self.connect_input(&mut fl, &committed);
+                    crate::browser::gate::unless_revoked_until(&committed, connect)
+                        .await
+                        .unwrap_or_else(|_| gate_closed_before_connecting())
+                }
                 Want::Response if fl.ticket.is_none() => self.response_input(&mut fl, false).await,
                 Want::RequestOrResponse if fl.ticket.is_none() => {
                     self.response_input(&mut fl, true).await
@@ -856,7 +879,7 @@ where
                 Want::HookReply => Box::pin(Self::hook_input(self.cx, &mut fl)).await,
             };
             let input = match got {
-                Got::Input(input) => input,
+                Got::Input(input) => self.gate_cut_if_refused(&mut fl, input),
                 Got::Cancelled => return self.cancelled(&mut fl).await,
                 Got::HeadTimeout => return self.head_timeout().await,
                 Got::Setup(answer) => return self.setup_reply(&answer).await,
@@ -878,6 +901,7 @@ where
                 match self.perform(&mut fl, actions).await {
                     Err(()) => return self.cancelled(&mut fl).await,
                     Ok(Some(follow)) if fl.ex.wants() != Want::Nothing => {
+                        let follow = self.gate_cut_if_refused(&mut fl, follow);
                         actions = fl.ex.handle(follow);
                     }
                     Ok(_) => break,
@@ -1102,7 +1126,7 @@ where
         clippy::too_many_lines,
         reason = "connection admission, clearance injection and dial outcomes are one state-machine step"
     )]
-    async fn connect_input(&mut self, fl: &mut Flight<D::Stream>) -> Got {
+    async fn connect_input(&mut self, fl: &mut Flight<D::Stream>, committed: &AtomicBool) -> Got {
         let ctx = self.ctx;
         let Some(dial) = fl.dial.take() else {
             return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
@@ -1113,7 +1137,7 @@ where
         // bn-241n: on a job's listener the job decides first
         // (`jobs::listener`): own traffic, scope and pass, budgets, the unit.
         if let Some(job) = ctx.job.clone() {
-            return Box::pin(self.connect_job(fl, dial, &job)).await;
+            return Box::pin(self.connect_job(fl, dial, &job, committed)).await;
         }
         // bn-2bfz, bn-1hox: on a `teapot browser` session's listener a
         // request is relayed as browsing only with evidence that a page the
@@ -1190,7 +1214,7 @@ where
         if let Some(lanes) = &ctx.lanes {
             lanes.relayed(&dial.destination.host);
         }
-        let got = self.open(fl, &target, &permit, true).await;
+        let got = self.open(fl, &target, &permit, true, committed).await;
         fl.target = Some(target);
         fl.permit = Some(permit);
         got
@@ -1297,6 +1321,7 @@ where
         fl: &mut Flight<D::Stream>,
         dial: DialRequest,
         job: &crate::jobs::listener::JobTraffic,
+        committed: &AtomicBool,
     ) -> Got {
         let ctx = self.ctx;
         // bn-wef0: every flow of the job's listener carries the job id
@@ -1373,7 +1398,7 @@ where
             )));
         };
         fl.method.clone_from(&dial.method);
-        let got = self.open(fl, &target, &permit, true).await;
+        let got = self.open(fl, &target, &permit, true, committed).await;
         // bn-1u4m: the unit is used once there is a connection; a refusal
         // at the dial (the connector's address check) is the job's
         // refusal: listed, its unit given back.
@@ -1493,6 +1518,7 @@ where
         target: &Target,
         permit: &Permit,
         pooled: bool,
+        committed: &AtomicBool,
     ) -> Got {
         let ctx = self.ctx;
         // bn-inr9: the plan is consumed by the first dial. A request that
@@ -1576,6 +1602,8 @@ where
         match outcome {
             Watched::Done(Ok(Negotiated::Http2(conn))) => {
                 let plan = plan.expect("only a planned connection offers HTTP/2");
+                // bn-23vf: from here a cut is the HTTP/2 open's own.
+                committed.store(true, Ordering::SeqCst);
                 Box::pin(self.attach_h2(fl, target, permit, conn, plan)).await
             }
             Watched::Done(Ok(Negotiated::Http1(conn))) => {
@@ -1764,6 +1792,11 @@ where
                 return self.stopped(fl, &stop).await;
             }
             Err(h2_wire::Failure::Revoked(revoked)) => return self.revoked(fl, &revoked).await,
+            // bn-23vf: the gate cut the HTTP/2 connection before the stream
+            // opened.
+            Err(h2_wire::Failure::SandboxGate) => {
+                return Got::Input(self.sandbox_gate_cut(fl));
+            }
             Err(h2_wire::Failure::ClientGone(ClientGone::Cancelled)) => return Got::Cancelled,
             Err(h2_wire::Failure::ClientGone(_)) => {
                 fl.cause = Cause::ClientGone;
@@ -1810,6 +1843,10 @@ where
             _open: ctx.counters.upstream_opened(),
         });
         Self::capture(self.cx, ctx.relay.capture_give_up, fl, tag).await;
+        // bn-23vf: the gate cut the HTTP/2 connection as the stream opened.
+        if matches!(interrupted, Some(h2_wire::Failure::SandboxGate)) {
+            return Got::Input(self.sandbox_gate_cut(fl));
+        }
         if let Some(failure) = interrupted {
             let tag = match &failure {
                 h2_wire::Failure::Revoked(revoked) => Some(revoked.reason.tag()),
@@ -2010,7 +2047,7 @@ where
                 Watched::Done(Ok(Err(e))) if is_cancelled(&e) => return Got::Cancelled,
                 // bn-4ouw: the gate refused the write this read needed.
                 Watched::Done(Ok(Err(_))) if crate::browser::gate::take_refusal() => {
-                    return Got::Input(self.sandbox_gate_cut(fl).await);
+                    return Got::Input(self.sandbox_gate_cut(fl));
                 }
                 Watched::Done(Ok(Err(_))) => {
                     leg.eof = true;
@@ -2132,6 +2169,8 @@ where
 
     async fn h2_failure(&mut self, fl: &mut Flight<D::Stream>, failure: h2_wire::Failure) -> Input {
         let (reason, tag) = match failure {
+            // bn-23vf: the gate refused the connection's I/O.
+            h2_wire::Failure::SandboxGate => return self.sandbox_gate_cut(fl),
             error @ h2_wire::Failure::Unprocessed { .. } => {
                 (error.to_string(), Some("h2-unprocessed"))
             }
@@ -2277,14 +2316,20 @@ where
         tracing::debug!(connection = ?self.facts.id, "pooled connection closed unanswered; retrying on a fresh one");
         // bn-4ouw: only a refusal of this connect counts below.
         let _ = crate::browser::gate::take_refusal();
-        match self.open(fl, &target, &permit, false).await {
+        let committed = AtomicBool::new(false);
+        let open = self.open(fl, &target, &permit, false, &committed);
+        // A cut sets the refusal mark: the gate's cut, below.
+        let opened = crate::browser::gate::unless_revoked_until(&committed, open)
+            .await
+            .unwrap_or_else(|_| gate_closed_before_connecting());
+        match opened {
             Got::Input(Input::Connected(_)) => {}
             // bn-4ouw: the browser's sandbox gate refused the fresh
             // connection: teapot's own cut, not the server's.
             Got::Input(Input::ConnectFailed(_) | Input::Abort { .. })
                 if crate::browser::gate::take_refusal() =>
             {
-                return Some(Got::Input(self.sandbox_gate_cut(fl).await));
+                return Some(Got::Input(self.sandbox_gate_cut(fl)));
             }
             // The first connect already told the exchange it is connected:
             // a failed retry is the upstream closing without an answer.
@@ -2399,6 +2444,12 @@ where
                     match asupersync::time::timeout(now, limit, write).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) if is_cancelled(&e) => cancelled_write(fl, &mut cut)?,
+                        // bn-23vf: the gate refused the write to the
+                        // browser (its task drains after a close).
+                        Ok(Err(_)) if crate::browser::gate::take_refusal() => {
+                            fl.client_failed = true;
+                            follow = Some(self.sandbox_gate_cut(fl));
+                        }
                         Ok(Err(_)) => {
                             fl.client_failed = true;
                             fl.cause = Cause::ClientGone;
@@ -2566,7 +2617,14 @@ where
                 reply: None,
             });
         };
-        let reply = send.call(cx).await;
+        // bn-23vf: a close of the browser's sandbox gate ends the wait (no
+        // I/O would): the gate's cut, its refusal marked here.
+        let Ok(reply) = crate::browser::gate::unless_revoked(send.call(cx)).await else {
+            return Got::Input(Input::Abort {
+                reason: "the browser's sandbox gate closed during a Lua hook".to_owned(),
+                reply: None,
+            });
+        };
         if cx.is_cancel_requested() {
             return Got::Cancelled;
         }
@@ -2593,7 +2651,24 @@ where
             wake_on_data: false,
             ended: self.client_ended,
         };
-        let got = watched(self.cx, watch, hold.timeout, waiter.wait()).await;
+        // bn-23vf: a close of the browser's sandbox gate ends the wait even
+        // when the watch reads nothing (its buffer full, or the client's
+        // side ended): the gate's cut, its refusal marked here.
+        let wait = crate::browser::gate::unless_revoked(waiter.wait());
+        let got = match watched(self.cx, watch, hold.timeout, wait).await {
+            Watched::Done(Ok(decision)) => Watched::Done(decision),
+            Watched::Done(Err(_)) => {
+                drop(waiter.give_up(Release::SandboxGate));
+                return Got::Input(Input::Abort {
+                    reason: "the browser's sandbox gate closed during an intercept pause"
+                        .to_owned(),
+                    reply: None,
+                });
+            }
+            Watched::TimedOut => Watched::TimedOut,
+            Watched::Gone(gone) => Watched::Gone(gone),
+            Watched::ClientData => Watched::ClientData,
+        };
         let decided = |decision, timed_out| {
             Got::Input(Input::Decision(Box::new(Decided {
                 decision,
@@ -2617,7 +2692,14 @@ where
                 Got::Cancelled
             }
             Watched::Gone(_) => {
-                drop(waiter.give_up(Release::ClientGone));
+                // bn-23vf: a read the gate refused is its cut, not the
+                // browser leaving.
+                let why = if crate::browser::gate::write_allowed() {
+                    Release::ClientGone
+                } else {
+                    Release::SandboxGate
+                };
+                drop(waiter.give_up(why));
                 self.client_ended = true;
                 fl.cause = Cause::ClientGone;
                 Got::Input(Input::ClientGone)
@@ -2826,7 +2908,7 @@ where
             Watched::Done(Ok(upload::Sent::Written(Err(_)) | upload::Sent::Answer(Err(_))))
                 if crate::browser::gate::take_refusal() =>
             {
-                Ok(Some(self.sandbox_gate_cut(fl).await))
+                Ok(Some(self.sandbox_gate_cut(fl)))
             }
             Watched::Done(Ok(upload::Sent::Written(Err(_)))) => {
                 leg.eof = true;
@@ -2857,6 +2939,11 @@ where
                 Ok(None)
             }
             Watched::Gone(ClientGone::Cancelled) => Err(()),
+            // bn-23vf: the gate refused the read of the browser (its task
+            // drains after a close).
+            Watched::Gone(_) if crate::browser::gate::take_refusal() => {
+                Ok(Some(self.sandbox_gate_cut(fl)))
+            }
             Watched::Gone(_) => {
                 fl.cause = Cause::ClientGone;
                 Ok(Some(Input::ClientGone))
@@ -2877,32 +2964,75 @@ where
     /// they may have reached the server: the flow ends `interrupted`, not
     /// `error`, and its reason says how many. Nothing goes to the client:
     /// its writes are gated too.
-    #[allow(
-        clippy::needless_pass_by_ref_mut,
-        reason = "`&self` held across the await would need the client stream to be `Sync`"
-    )]
-    async fn sandbox_gate_cut(&mut self, fl: &mut Flight<D::Stream>) -> Input {
-        use crate::browser::gate::SANDBOX_UNVERIFIED;
+    fn sandbox_gate_cut(&self, fl: &mut Flight<D::Stream>) -> Input {
         tracing::info!(connection = ?self.facts.id, "exchange cut by the browser sandbox gate");
+        let (_, reason) = Self::gate_cut_flight(self.cx, self.ctx.relay.capture_give_up, fl);
+        Input::Abort {
+            reason,
+            reply: None,
+        }
+    }
+
+    /// bn-23vf: the gate's cut of the flight ([`Self::sandbox_gate_cut`]),
+    /// whenever it is seen, the wait for the flow's end's room included
+    /// ([`Self::record_one`]): no retry, the tag for the flow's end, the
+    /// cut's budget, and its reason (`true`: request bytes may have
+    /// reached the server).
+    fn gate_cut_flight(cx: &Cx, give_up: Duration, fl: &mut Flight<D::Stream>) -> (bool, String) {
+        use crate::browser::gate::SANDBOX_UNVERIFIED;
+        // bn-23vf: why the gate closed (bn-gwd3), read before any await:
+        // the ticket's own generation's cause.
+        let cause = crate::browser::gate::closed_cause();
         if let Some(leg) = fl.leg.as_mut() {
             leg.broken = true;
             leg.eof = true;
         }
         fl.retried = true;
-        let tag = CaptureEvent::Tag(SANDBOX_UNVERIFIED.to_owned());
-        Self::capture(self.cx, self.ctx.relay.capture_give_up, fl, tag).await;
+        // bn-23vf: the tag goes with the flow's end, in one batch, and the
+        // cut's records share one budget the drain cannot use up.
+        if !fl.final_tags.iter().any(|t| t == SANDBOX_UNVERIFIED) {
+            fl.final_tags.push(SANDBOX_UNVERIFIED.to_owned());
+        }
+        if fl.finalize.is_none() {
+            fl.finalize = Some(streaming::Finalize::start(cx, give_up));
+        }
+        // bn-23vf: over an upstream HTTP/2 stream, what its frames carried.
+        let taken = fl
+            .h2_leg
+            .as_ref()
+            .map_or_else(|| fl.sent.taken(), |leg| leg.stream.sent().wire_bytes);
         let (may_have_reached, reason) = gate_cut_reason(
-            fl.sent.taken(),
+            taken,
             fl.sent.taken_before_retry(),
             fl.wire_unknown,
+            cause.as_ref(),
         );
         if may_have_reached {
             fl.ex.note_originated_written();
         }
         fl.cause = Cause::Upstream(reason.clone());
-        Input::Abort {
-            reason,
-            reply: None,
+        (may_have_reached, reason)
+    }
+
+    /// bn-23vf: a step of the exchange that failed (the client counted
+    /// gone, a connect failed, an abort) while the browser's sandbox gate
+    /// refused one of this task's effects in it (`gate::take_refusal`: a
+    /// read or write of the browser's connection, a connect; the task
+    /// drains after a close, `browser::gate::Gated`) is the gate's cut.
+    /// Anything else, and a failure no refusal came with, is kept.
+    fn gate_cut_if_refused(&self, fl: &mut Flight<D::Stream>, input: Input) -> Input {
+        let failed = fl.cause == Cause::ClientGone
+            || matches!(
+                input,
+                Input::ClientGone
+                    | Input::ConnectFailed(_)
+                    | Input::UpstreamClosed
+                    | Input::Abort { .. }
+            );
+        if failed && crate::browser::gate::take_refusal() {
+            self.sandbox_gate_cut(fl)
+        } else {
+            input
         }
     }
 
@@ -3101,14 +3231,72 @@ where
                 }
                 _ => {}
             }
-            let give_up = asupersync::time::sleep(cx.now(), give_up);
-            let _ = fl.bodies.record(&mut fl.recorder, event, give_up).await;
+            Self::record_one(cx, give_up, fl, event).await;
             return;
         }
         let event = fl.sent.settle(event);
         for event in fl.sent.take_tags().into_iter().chain(event) {
-            let give_up = asupersync::time::sleep(cx.now(), give_up);
-            let _ = fl.bodies.record(&mut fl.recorder, event, give_up).await;
+            Self::record_one(cx, give_up, fl, event).await;
+        }
+    }
+
+    /// Records one settled event, waiting at most `give_up` for room
+    /// (bn-23vf: [`streaming::capture_give_up`]). After the sandbox gate's
+    /// cut, the flow's end goes with its final tags under the cut's budget
+    /// ([`Flight::finalize`]). bn-23vf: an ordinary end the gate's cut finds
+    /// before it is queued (the gate closed, or it cut the wait for the
+    /// end's room: [`streaming::cut_give_up`]) is not recorded: the cut's
+    /// end takes its place ([`Self::gate_cut_flight`]), naming the ending.
+    async fn record_one(
+        cx: &Cx,
+        give_up: Duration,
+        fl: &mut Flight<D::Stream>,
+        mut event: CaptureEvent,
+    ) {
+        let end = matches!(event, CaptureEvent::End(_));
+        if end && fl.finalize.is_none() {
+            let cut = !crate::browser::gate::write_allowed() || {
+                let wait = streaming::cut_give_up(cx, give_up);
+                fl.bodies
+                    .record(&mut fl.recorder, event.clone(), wait)
+                    .await
+                    == Recorded::Cut
+            };
+            if !cut {
+                return;
+            }
+            let (reached, reason) = Self::gate_cut_flight(cx, give_up, fl);
+            if let CaptureEvent::End(end) = &mut event {
+                let was = end
+                    .error
+                    .take()
+                    .map_or_else(|| end.state.to_string(), |e| format!("{}: {e}", end.state));
+                end.state = if reached {
+                    FlowState::Interrupted
+                } else {
+                    FlowState::Error
+                };
+                end.error = Some(format!("{reason}, as the exchange was ending ({was})"));
+            }
+        }
+        match fl.finalize {
+            Some(finalize) if end => {
+                let tags = std::mem::take(&mut fl.final_tags)
+                    .into_iter()
+                    .map(CaptureEvent::Tag)
+                    .collect();
+                let give_up = asupersync::time::sleep(cx.now(), finalize.final_wait(cx));
+                let _ = fl.recorder.record_final(tags, event, give_up).await;
+            }
+            Some(finalize) => {
+                let wait = finalize.evidence_wait(cx, give_up);
+                let give_up = streaming::capture_give_up(cx, wait, Some(&finalize));
+                let _ = fl.bodies.record(&mut fl.recorder, event, give_up).await;
+            }
+            None => {
+                let give_up = streaming::capture_give_up(cx, give_up, None);
+                let _ = fl.bodies.record(&mut fl.recorder, event, give_up).await;
+            }
         }
     }
 
@@ -3446,17 +3634,32 @@ where
             down = report.summary.server_to_client,
             "upgraded connection ended"
         );
-        match report.end {
-            // bn-2iq: a revoked lease closes on purpose; the flow carries the
-            // reason tag.
-            WsEnd::Closed | WsEnd::Revoked(_) | WsEnd::OriginatedStopped(_) => Ended::Clean,
-            WsEnd::ClientFailed(_) => Ended::ClientGone,
-            WsEnd::ServerFailed(kind) => Ended::Failed(Failure::Upstream(format!(
-                "the upgraded connection to the server failed: {kind}"
-            ))),
-            WsEnd::IdleTimeout => Ended::Timeout(TimeoutKind::Idle),
-            WsEnd::Cancelled => Ended::Cancelled,
+        ended_for_upgrade(report.end)
+    }
+}
+
+/// bn-23vf: a connect the browser's sandbox gate cut before it committed
+/// (its refusal mark is set: the exchange makes it the gate's cut).
+fn gate_closed_before_connecting() -> Got {
+    Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
+        "the browser's sandbox gate closed before the connection was made".to_owned(),
+    )))
+}
+
+/// How the connection ends after its upgraded relay ended with `end`.
+fn ended_for_upgrade(end: WsEnd) -> Ended {
+    match end {
+        // bn-2iq: a revoked lease closes on purpose; the flow carries the
+        // reason tag. bn-23vf: so does the browser's sandbox gate (tagged).
+        WsEnd::Closed | WsEnd::Revoked(_) | WsEnd::OriginatedStopped(_) | WsEnd::SandboxGate => {
+            Ended::Clean
         }
+        WsEnd::ClientFailed(_) => Ended::ClientGone,
+        WsEnd::ServerFailed(kind) => Ended::Failed(Failure::Upstream(format!(
+            "the upgraded connection to the server failed: {kind}"
+        ))),
+        WsEnd::IdleTimeout => Ended::Timeout(TimeoutKind::Idle),
+        WsEnd::Cancelled => Ended::Cancelled,
     }
 }
 
@@ -3590,11 +3793,15 @@ const fn outcome(cause: &Cause, state: FlowState, had_upstream: bool) -> FlowOut
 /// attempt's stream took; `before_retry`: what an earlier attempt took,
 /// before a retry on a fresh connection; `wire_unknown`: an alternate
 /// transport may have emitted it.
-fn gate_cut_reason(taken: u64, before_retry: u64, wire_unknown: bool) -> (bool, String) {
-    use crate::browser::gate::SANDBOX_UNVERIFIED;
-    let why = format!(
-        "the browser's sandbox gate closed ({SANDBOX_UNVERIFIED}: the browser is ending, or a renderer is not verified)"
-    );
+/// `cause`: why the gate closed (bn-23vf); a planned close (the browser
+/// ending) is not called a sandbox failure.
+fn gate_cut_reason(
+    taken: u64,
+    before_retry: u64,
+    wire_unknown: bool,
+    cause: Option<&crate::browser::gate::CloseCause>,
+) -> (bool, String) {
+    let why = crate::browser::gate::cut_reason(cause);
     let earlier = if before_retry > 0 {
         format!(
             "; an earlier attempt, before a retry on a fresh connection, took {before_retry} bytes of the request, and they may have reached the server"
@@ -3635,27 +3842,42 @@ mod tests {
     /// earlier attempt took, with or without bytes of the retry.
     #[test]
     fn a_gate_cut_counts_what_an_earlier_attempt_took() {
-        let (reached, reason) = gate_cut_reason(0, 0, false);
+        let (reached, reason) = gate_cut_reason(0, 0, false, None);
         assert!(!reached, "{reason}");
         assert!(reason.contains("before any byte of the request was written"));
         // A zero-byte cut after a successful retry connect.
-        let (reached, reason) = gate_cut_reason(0, 41, false);
+        let (reached, reason) = gate_cut_reason(0, 41, false, None);
         assert!(reached, "{reason}");
         assert!(reason.contains("before the retry wrote a byte"), "{reason}");
         assert!(reason.contains("earlier attempt"), "{reason}");
         assert!(reason.contains("41 bytes"), "{reason}");
         // A partial retry cut.
-        let (reached, reason) = gate_cut_reason(7, 41, false);
+        let (reached, reason) = gate_cut_reason(7, 41, false, None);
         assert!(reached, "{reason}");
         assert!(reason.contains("took 7 bytes"), "{reason}");
         assert!(reason.contains("earlier attempt"), "{reason}");
         assert!(reason.contains("41 bytes"), "{reason}");
         // No retry: no earlier attempt named.
-        let (reached, reason) = gate_cut_reason(7, 0, false);
+        let (reached, reason) = gate_cut_reason(7, 0, false, None);
         assert!(reached, "{reason}");
         assert!(!reason.contains("earlier attempt"), "{reason}");
-        let (reached, reason) = gate_cut_reason(0, 0, true);
+        let (reached, reason) = gate_cut_reason(0, 0, true, None);
         assert!(reached, "{reason}");
+        // bn-23vf: the cause, when the close named one.
+        let (_, reason) =
+            gate_cut_reason(0, 0, false, Some(&crate::browser::gate::CloseCause::Ended));
+        assert!(reason.contains("the browser is ending"), "{reason}");
+        assert!(
+            !reason.contains(crate::browser::gate::SANDBOX_UNVERIFIED),
+            "{reason}"
+        );
+        let census = crate::browser::gate::CloseCause::Census("pid 7 not verified".to_owned());
+        let (_, reason) = gate_cut_reason(0, 0, false, Some(&census));
+        assert!(
+            reason.contains("browser-sandbox-unverified: a census"),
+            "{reason}"
+        );
+        assert!(reason.contains("pid 7 not verified"), "{reason}");
     }
 
     #[test]

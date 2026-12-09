@@ -27,6 +27,7 @@ use teapot_core::edit::{ApplyOptions, EditArgs, NoSources, parse_edits};
 use teapot_core::flow::{Flow, FlowId, FlowState, Provenance};
 use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_engine::allocator::{Allocator, COUNTER, SpendOn, StateDirSpender};
+use teapot_engine::browser::sandbox::SandboxGate;
 use teapot_engine::capture::bus::{BusConfig, EventBus, EventKind, InterceptChange, Item};
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
@@ -256,6 +257,8 @@ struct Setup {
     /// `[noise] extra` entries: when any, the intercept stage answers
     /// `noise:` with the engine's classifier over them (bn-2dne).
     noise: Vec<teapot_core::noise::ExtraSpec>,
+    /// bn-23vf: the browser sandbox gate the listener holds.
+    sandbox: Option<SandboxGate>,
 }
 
 impl Setup {
@@ -267,6 +270,7 @@ impl Setup {
             scope,
             config: config.to_owned(),
             noise: Vec::new(),
+            sandbox: None,
         }
     }
 
@@ -455,6 +459,7 @@ where
     let lab_gate = Arc::clone(&gate);
     let lab_allocator = allocator.clone();
     let lab_bus = bus.clone();
+    let sandbox_gate = setup.sandbox.clone();
     let lab =
         Lab::new("intercept")
             .workers(2)
@@ -466,6 +471,7 @@ where
                 let mut ctx = ConnContext {
                     capture,
                     bus: lab_bus,
+                    sandbox_gate,
                     minter: Arc::new(MinterSlot::default()),
                     relay: RelayTimeouts {
                         upstream_response: Duration::from_secs(11),
@@ -1183,6 +1189,46 @@ fn client_disconnect_while_paused_removes_the_flow_from_the_queue_and_marks_it()
         [
             InterceptChange::Held(Direction::Request),
             InterceptChange::Released(Release::ClientGone)
+        ]
+    );
+}
+
+/// bn-23vf (review cr-1btk0z): the browser's sandbox gate closes while a
+/// request is paused: the queue says the gate let it go (not that the
+/// connection ended another way), and the flow is the gate's cut.
+#[test]
+fn a_gate_close_while_paused_releases_the_flow_as_the_gate_s_cut() {
+    let gate = SandboxGate::new();
+    gate.open();
+    let setup = Setup {
+        sandbox: Some(gate.clone()),
+        ..Setup::unbound(scope(&[APP]), PAUSE_REQUESTS)
+    };
+    let (ran, net) = run(12, &setup, move |cx, ctl| async move {
+        let _c = open_and_send(&ctl, &get("/", APP)).await;
+        let paused = ctl.paused(&cx, 1).await;
+        gate.close();
+        ctl.drained(&cx).await;
+        ctl.queue().resume(paused.id, Decision::Forward)
+    });
+    assert!(
+        matches!(ran.out, Err(QueueError::NotHeld(_))),
+        "{:?}",
+        ran.out
+    );
+    net.assert_no_peer_reached();
+    let flow = &ran.flows[0];
+    assert_eq!(flow.state, FlowState::Error, "{flow:?}");
+    assert!(
+        has_tag(flow, "browser-sandbox-unverified"),
+        "{:?}",
+        flow.annotations
+    );
+    assert_eq!(
+        intercept_events(&ran.events),
+        [
+            InterceptChange::Held(Direction::Request),
+            InterceptChange::Released(Release::SandboxGate)
         ]
     );
 }

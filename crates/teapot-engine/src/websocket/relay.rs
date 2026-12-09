@@ -45,6 +45,7 @@
 //!
 //! Owner: bn-qap; the hook hold: bn-2nel.
 
+use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::{Pin, pin};
@@ -127,6 +128,9 @@ pub enum WsEnd {
     Cancelled,
     /// The pass gate revoked the connection's lease (bn-2iq).
     Revoked(RevokeReason),
+    /// bn-23vf: the browser's sandbox gate closed the connection's
+    /// generation; the flow is tagged `browser-sandbox-unverified`.
+    SandboxGate,
     /// An engine/job stop cut a partially written injected frame; the
     /// connection closes because continuing would leave invalid framing.
     OriginatedStopped(crate::stop::StopReason),
@@ -215,7 +219,28 @@ struct ActiveInjection {
 struct FailedInjection {
     queued: super::inject::Queued,
     written: usize,
-    interruption: crate::stop::Interruption,
+    /// Why it stopped: a stop's interruption, or (bn-23vf) the relay's end.
+    error: super::inject::InjectError,
+}
+
+/// bn-23vf: a message whose bytes the hold released into `out`, recorded
+/// once they are written (stream offsets of `out`, [`Pump::out_appended`]).
+/// `end` is unknown while a control frame waits inside an open message.
+#[derive(Debug)]
+struct Unsent {
+    message: WsMessage,
+    start: u64,
+    end: Option<u64>,
+}
+
+/// bn-23vf: a message whose bytes are in the read buffer, recorded once the
+/// buffer is written. `range` is its place in the buffer, when known (a
+/// rule-miss batch); `batch` records it with the read's other misses.
+#[derive(Debug)]
+struct UnsentRead {
+    message: WsMessage,
+    range: Option<(usize, usize)>,
+    batch: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -354,6 +379,19 @@ struct Pump {
     injected: Vec<super::inject::Queued>,
     failed_injections: Vec<FailedInjection>,
     injection_end: Option<crate::stop::StopReason>,
+    /// bn-23vf: bytes of `out` written so far, from the first.
+    out_done: u64,
+    /// bn-23vf: what was released and is recorded once written; at the
+    /// relay's end, what was not is recorded as not sent.
+    unsent: VecDeque<Unsent>,
+    unsent_read: Vec<UnsentRead>,
+    /// Written, to record ([`Self::needs_drain`]).
+    sent: Vec<WsMessage>,
+    sent_batch: Vec<WsMessage>,
+    /// The frames of a rule-miss read, and the stream offset of its first
+    /// byte.
+    miss_spans: Vec<FrameSpan>,
+    miss_base: u64,
 }
 
 impl Pump {
@@ -399,6 +437,13 @@ impl Pump {
             injected: Vec::new(),
             failed_injections: Vec::new(),
             injection_end: None,
+            out_done: 0,
+            unsent: VecDeque::new(),
+            unsent_read: Vec::new(),
+            sent: Vec::new(),
+            sent_batch: Vec::new(),
+            miss_spans: Vec::new(),
+            miss_base: 0,
         };
         if let Some(observer) = &mut pump.observer {
             observer.feed(&pump.buf, &mut pump.found);
@@ -423,6 +468,8 @@ impl Pump {
             || !self.failed_injections.is_empty()
             || !self.completed_edits.is_empty()
             || !self.failed_edits.is_empty()
+            || !self.sent.is_empty()
+            || !self.sent_batch.is_empty()
         {
             return true;
         }
@@ -444,6 +491,96 @@ impl Pump {
 
     const fn paused(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Bytes ever put in `out` (bn-23vf).
+    const fn out_appended(&self) -> u64 {
+        self.out_done + (self.out.len() - self.out_at) as u64
+    }
+
+    /// Moves what `out` has written whole to `sent`.
+    fn confirm_out(&mut self) {
+        while self
+            .unsent
+            .front()
+            .is_some_and(|u| u.end.is_some_and(|end| end <= self.out_done))
+        {
+            if let Some(unsent) = self.unsent.pop_front() {
+                self.sent.push(unsent.message);
+            }
+        }
+    }
+
+    /// Moves the read buffer's messages to `sent` once it is written.
+    fn confirm_read(&mut self) {
+        if self.written < self.filled {
+            return;
+        }
+        for unsent in self.unsent_read.drain(..) {
+            if unsent.batch {
+                self.sent_batch.push(unsent.message);
+            } else {
+                self.sent.push(unsent.message);
+            }
+        }
+    }
+
+    /// `message`, whose bytes the hold released (from stream offset
+    /// `before` of `out`) or are in the read buffer, waits for its write;
+    /// what to record now otherwise (bn-23vf).
+    fn defer(&mut self, before: u64, message: WsMessage) -> Option<WsMessage> {
+        if message.provenance == WsProvenance::Dropped {
+            return Some(message);
+        }
+        if self.hold.is_some() {
+            let after = self.out_appended();
+            if after > before {
+                self.unsent.push_back(Unsent {
+                    message,
+                    start: before,
+                    end: Some(after),
+                });
+                self.confirm_out();
+                return None;
+            }
+            return Some(message);
+        }
+        if self.written < self.filled {
+            self.unsent_read.push(UnsentRead {
+                message,
+                range: None,
+                batch: false,
+            });
+            return None;
+        }
+        Some(message)
+    }
+
+    /// Control frames that waited inside an open message have gone into
+    /// `out` once no control waits any more.
+    fn resolve_unsent(&mut self) {
+        if self.hold.as_ref().is_some_and(|h| !h.controls.is_empty()) {
+            return;
+        }
+        let end = self.out_appended();
+        for unsent in &mut self.unsent {
+            if unsent.end.is_none() {
+                unsent.end = Some(end.max(unsent.start));
+            }
+        }
+        self.confirm_out();
+    }
+
+    /// bn-23vf: the relay ended. An injection still being written stops
+    /// with `error`, settled with the prefix it wrote.
+    fn end_injection(&mut self, error: impl FnOnce() -> super::inject::InjectError) {
+        if let Some(active) = self.injection.take() {
+            self.failed_injections.push(FailedInjection {
+                queued: active.queued,
+                written: active.written,
+                error: error(),
+            });
+        }
     }
 
     /// True only where a new data frame cannot split anything already read,
@@ -522,7 +659,8 @@ impl Pump {
             return false;
         }
         hold.from = observer.position();
-        observer.clear_spans();
+        self.miss_spans = observer.take_spans();
+        self.miss_base = hold.from.saturating_sub(self.filled as u64);
         self.read_capture = ReadCapture::BeforeWrite;
         true
     }
@@ -617,7 +755,7 @@ impl Pump {
                     self.failed_injections.push(FailedInjection {
                         queued: active.queued,
                         written: active.written,
-                        interruption,
+                        error: super::inject::InjectError::Interrupted(Box::new(interruption)),
                     });
                     return Poll::Pending;
                 }
@@ -669,6 +807,8 @@ impl Pump {
                             edit.wrote(self.out_at, self.out_at + n);
                         }
                         self.out_at += n;
+                        self.out_done += n as u64;
+                        self.confirm_out();
                         self.moved += n as u64;
                         self.flush = true;
                         *progressed = true;
@@ -693,6 +833,7 @@ impl Pump {
                     }
                     Poll::Ready(Ok(n)) => {
                         self.written += n;
+                        self.confirm_read();
                         self.moved += n as u64;
                         *progressed = true;
                         continue;
@@ -831,6 +972,8 @@ where
         hooks,
         intercept,
         tagged: std::collections::BTreeSet::new(),
+        gate_cut: false,
+        finalize: None,
     };
     let observers = match switch {
         Switch::WebSocket { extensions } => {
@@ -872,9 +1015,15 @@ where
     let idle = limits.idle;
     let mut timer = pin!(asupersync::time::sleep(cx.now(), idle));
     let mut revoked = pin!(lease.revoked(cx));
+    // bn-23vf: a close of the browser's sandbox gate ends the relay even
+    // when nothing reads (both directions paused for the operator).
+    let mut gate_revoked = pin!(crate::browser::gate::revoked());
     let end = loop {
         rec.drain(&mut up).await;
         rec.drain(&mut down).await;
+        if rec.gate_cut {
+            break WsEnd::SandboxGate;
+        }
         if let Some(reason) = up.injection_end.or(down.injection_end) {
             break WsEnd::OriginatedStopped(reason);
         }
@@ -883,6 +1032,9 @@ where
             // First, so that nothing moves once the lease is revoked.
             if let Poll::Ready(r) = revoked.as_mut().poll(task) {
                 return Poll::Ready(Some(WsEnd::Revoked(r.reason)));
+            }
+            if gate_revoked.as_mut().poll(task).is_ready() {
+                return Poll::Ready(Some(WsEnd::SandboxGate));
             }
             // A pending pause's sleep and the stream I/O are cancellation
             // checkpoints. Check before either pump so cancellation cannot
@@ -962,10 +1114,33 @@ where
     // from the opposite pump, after this direction already moved a prefix.
     // Preserve that exact prefix even on cancellation; otherwise a visible
     // replacement could disappear from durable history altogether.
+    if end == WsEnd::SandboxGate {
+        // No hook runs for what is left; the cut's tag goes first, with the
+        // cut's own budget (bn-23vf).
+        rec.gate_cut = true;
+        rec.gate_cut().await;
+    }
     up.fail_active_edit();
     down.fail_active_edit();
     rec.record_edits(&mut up).await;
     rec.record_edits(&mut down).await;
+    // bn-23vf: an injection being written stops with the relay, and is
+    // settled with the prefix it wrote.
+    let ended = || {
+        if end == WsEnd::SandboxGate {
+            super::inject::InjectError::SandboxGate
+        } else {
+            super::inject::InjectError::ConnectionEnded
+        }
+    };
+    up.end_injection(ended);
+    down.end_injection(ended);
+    // bn-23vf: the lane takes no injection any more; one queued and not
+    // started (behind a message still open on its direction) is settled
+    // with the end's error below, never left to an unknown answer.
+    let queued = injection
+        .as_ref()
+        .map_or_else(Vec::new, |lane| lane.close(end == WsEnd::SandboxGate));
     // Whatever was open when the relay ended is captured as interrupted.
     up.finish_observer();
     down.finish_observer();
@@ -978,7 +1153,19 @@ where
         rec.abort_pending(&mut down).await;
         rec.drain(&mut up).await;
         rec.drain(&mut down).await;
+        for queued in queued {
+            rec.record_failed_injection(FailedInjection {
+                queued,
+                written: 0,
+                error: ended(),
+            })
+            .await;
+        }
     }
+    // bn-23vf: nothing is written from here: each message recorded as far
+    // as its bytes went.
+    rec.settle_unsent(&mut up).await;
+    rec.settle_unsent(&mut down).await;
     if let WsEnd::Revoked(reason) = end {
         rec.tag(reason.tag().to_owned()).await;
     }
@@ -1002,6 +1189,11 @@ struct Recorder<'a, S> {
     /// bn-2f58: operator interception after `hooks`.
     intercept: Option<WebSocketIntercept>,
     tagged: std::collections::BTreeSet<String>,
+    /// bn-23vf: the browser's sandbox gate closed during a hook: the relay
+    /// ends, and no hook runs again.
+    gate_cut: bool,
+    /// bn-23vf: after the gate's cut, the one budget of the cut's records.
+    finalize: Option<crate::relay::streaming::Finalize>,
 }
 
 impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
@@ -1030,9 +1222,79 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         }
     }
 
+    /// bn-23vf: before the gate's cut, a wait gives up at the deadline or
+    /// when the gate closes; after it, within the cut's budget
+    /// ([`crate::relay::streaming::capture_give_up`]).
     async fn record(&mut self, event: CaptureEvent) {
-        let give_up = asupersync::time::sleep(self.cx.now(), self.capture.give_up);
-        let _ = self.capture.recorder.record(event, give_up).await;
+        let wait = self.wait();
+        let give_up =
+            crate::relay::streaming::capture_give_up(self.cx, wait, self.finalize.as_ref());
+        let _ = self.capture.recorder.record_with(event, give_up).await;
+    }
+
+    fn wait(&self) -> Duration {
+        self.finalize
+            .as_ref()
+            .map_or(self.capture.give_up, |finalize| {
+                finalize.evidence_wait(self.cx, self.capture.give_up)
+            })
+    }
+
+    /// bn-23vf: the gate's cut: its tag first, with the cut's whole budget,
+    /// whatever the relay still records after it.
+    async fn gate_cut(&mut self) {
+        let finalize = crate::relay::streaming::Finalize::start(self.cx, self.capture.give_up);
+        self.finalize = Some(finalize);
+        let give_up = asupersync::time::sleep(self.cx.now(), finalize.final_wait(self.cx));
+        let tag = CaptureEvent::Tag(crate::browser::gate::SANDBOX_UNVERIFIED.to_owned());
+        let _ = self.capture.recorder.record(tag, give_up).await;
+    }
+
+    /// What `pump` wrote whole since the last drain (bn-23vf).
+    async fn record_sent(&mut self, pump: &mut Pump) {
+        for message in std::mem::take(&mut pump.sent) {
+            self.record(CaptureEvent::WebSocket(Box::new(message)))
+                .await;
+        }
+        let batch = std::mem::take(&mut pump.sent_batch);
+        if !batch.is_empty() {
+            let (cx, finalize) = (self.cx, self.finalize);
+            let wait = self.wait();
+            self.capture
+                .recorder
+                .record_websocket_batch(batch.into_iter(), || {
+                    crate::relay::streaming::capture_give_up(cx, wait, finalize.as_ref())
+                })
+                .await;
+        }
+    }
+
+    /// bn-23vf: the relay ended. What `pump` wrote whole is recorded as
+    /// sent; what it did not write at all as received and not sent
+    /// (`dropped`); a message cut part-way as interrupted.
+    async fn settle_unsent(&mut self, pump: &mut Pump) {
+        pump.confirm_out();
+        pump.confirm_read();
+        self.record_sent(pump).await;
+        let out_done = pump.out_done;
+        for unsent in std::mem::take(&mut pump.unsent) {
+            let message = match unsent.end {
+                Some(_) if out_done > unsent.start => interrupted_message(unsent.message),
+                _ => unsent_message(unsent.message),
+            };
+            self.record(CaptureEvent::WebSocket(Box::new(message)))
+                .await;
+        }
+        let written = pump.written;
+        for unsent in std::mem::take(&mut pump.unsent_read) {
+            let message = match unsent.range {
+                Some((_, end)) if written >= end => unsent.message,
+                Some((start, _)) if written <= start => unsent_message(unsent.message),
+                _ => interrupted_message(unsent.message),
+            };
+            self.record(CaptureEvent::WebSocket(Box::new(message)))
+                .await;
+        }
     }
 
     async fn tag(&mut self, tag: String) {
@@ -1057,24 +1319,33 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         .await;
     }
 
-    async fn capture_misses(&mut self, pump: &mut Pump) {
+    /// bn-23vf: a read of complete rule misses is recorded as one batch
+    /// once it is written ([`Pump::confirm_read`]), each message as far as
+    /// it was at the relay's end.
+    fn capture_misses(&mut self, pump: &mut Pump) {
         let direction = pump.direction;
         let at = self.capture.clock.now_utc();
-        let seq = &mut self.seq;
-        let give_up = self.capture.give_up;
-        let cx = self.cx;
-        let messages = pump.found.drain(..).map(|observed| {
+        let base = pump.miss_base;
+        let spans = std::mem::take(&mut pump.miss_spans);
+        let place =
+            |offset: u64| usize::try_from(offset.saturating_sub(base)).unwrap_or(usize::MAX);
+        let mut spans = spans.into_iter();
+        for observed in std::mem::take(&mut pump.found) {
             let Observed::Message(captured) = observed else {
                 unreachable!("complete rule-miss batch contains only messages");
             };
-            let message = Self::message(direction, captured, *seq, at);
-            *seq += 1;
-            message
-        });
-        self.capture
-            .recorder
-            .record_websocket_batch(messages, || asupersync::time::sleep(cx.now(), give_up))
-            .await;
+            let message = Self::message(direction, captured, self.seq, at);
+            self.seq += 1;
+            let range = spans
+                .next()
+                .map(|span| (place(span.start), place(span.end)));
+            pump.unsent_read.push(UnsentRead {
+                message,
+                range,
+                batch: true,
+            });
+        }
+        pump.confirm_read();
     }
 
     async fn record_edits(&mut self, pump: &mut Pump) {
@@ -1091,8 +1362,13 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
     /// Records everything `pump` found, in order; with a hold, runs the
     /// hooks of each whole data message and releases what goes on (module
     /// docs).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the recorder's one ordered pass over a direction's evidence"
+    )]
     async fn drain(&mut self, pump: &mut Pump) {
         self.record_edits(pump).await;
+        self.record_sent(pump).await;
         for failed in std::mem::take(&mut pump.failed_injections) {
             self.record_failed_injection(failed).await;
         }
@@ -1104,13 +1380,14 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                 self.tag_once(super::intercept::TIMED_OUT_TAG.to_owned())
                     .await;
             }
+            let before = pump.out_appended();
             let message = Self::apply_decision(pump, decided.held, decided.decision);
             if let Some(delivery) = decided.delivery
                 && (!pump.out.is_empty() || pump.flush)
             {
                 pump.deliveries.push(delivery);
             }
-            if let Some(message) = message {
+            if let Some(message) = message.and_then(|m| pump.defer(before, m)) {
                 self.record(CaptureEvent::WebSocket(Box::new(message)))
                     .await;
             }
@@ -1122,7 +1399,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             std::mem::take(&mut pump.read_capture),
             ReadCapture::BeforeWrite
         ) {
-            self.capture_misses(pump).await;
+            self.capture_misses(pump);
             return;
         }
         let direction = pump.direction;
@@ -1144,12 +1421,13 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     let message =
                         Self::message(direction, captured, self.seq, self.capture.clock.now_utc());
                     self.seq += 1;
+                    let before = pump.out_appended();
                     let final_message = if let Some(span) = completing {
                         self.place(pump, span, message, holdable).await
                     } else {
                         Some(message)
                     };
-                    if let Some(message) = final_message {
+                    if let Some(message) = final_message.and_then(|m| pump.defer(before, m)) {
                         self.record(CaptureEvent::WebSocket(Box::new(message)))
                             .await;
                     }
@@ -1195,6 +1473,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                 hold.release_all(&mut pump.out);
             }
         }
+        pump.resolve_unsent();
         if skipped {
             self.tag_once(WS_SKIPPED_TAG.to_owned()).await;
         }
@@ -1221,6 +1500,14 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             // Inside an open message it waits for the message; else it goes.
             if buffer.open && !buffer.passing {
                 buffer.controls.push(span);
+                // bn-23vf: recorded once it goes, with the message.
+                let start = pump.out_appended();
+                pump.unsent.push_back(Unsent {
+                    message,
+                    start,
+                    end: None,
+                });
+                return None;
             } else if !buffer.open {
                 buffer.release_to(span.end, &mut pump.out);
             }
@@ -1230,7 +1517,18 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         buffer.open = false;
         let controls = std::mem::take(&mut buffer.controls);
         let verdict = match &self.hooks {
-            Some(hooks) if holdable && !passing => Some(hooks.message(self.cx, &message).await),
+            Some(hooks) if holdable && !passing && !self.gate_cut => {
+                // bn-23vf: a close of the browser's sandbox gate ends the
+                // wait (no I/O would). The message stays held, unsent, and
+                // is recorded as received and not sent (`dropped`); the
+                // relay ends as the gate's cut.
+                let hook = hooks.message(self.cx, &message);
+                let Ok(verdict) = crate::browser::gate::unless_revoked(hook).await else {
+                    self.gate_cut = true;
+                    return Some(unsent_message(message));
+                };
+                Some(verdict)
+            }
             _ => None,
         };
         if !holdable && !passing {
@@ -1459,10 +1757,12 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             payload_bytes,
             self.capture.clock.now_utc(),
         );
-        let give_up = asupersync::time::sleep(self.cx.now(), self.capture.give_up);
+        // bn-23vf: after the gate's cut, within the cut's budget.
+        let wait = self.wait();
+        let give_up = asupersync::time::sleep(self.cx.now(), wait);
         let recorded = asupersync::time::timeout(
             self.cx.now(),
-            self.capture.give_up,
+            wait,
             self.capture.recorder.record_committed(
                 CaptureEvent::WebSocket(Box::new(message)),
                 give_up,
@@ -1473,21 +1773,24 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         .unwrap_or(false);
         queued.settle_job();
         let readable = recorded
-            && queued
-                .intent
-                .message_exists(
+            && self
+                .bounded(queued.intent.message_exists(
                     self.cx,
                     queued.flow,
                     seq,
                     queued.direction,
                     queued.opcode,
                     payload_bytes,
-                )
-                .await;
+                ))
+                .await
+                .unwrap_or(false);
         if !readable {
-            let _ = queued
-                .intent
-                .settle(self.cx, "sent-evidence-unavailable".to_owned(), 2)
+            let _ = self
+                .bounded(
+                    queued
+                        .intent
+                        .settle(self.cx, "sent-evidence-unavailable".to_owned(), 2),
+                )
                 .await;
             queued.answer(
                 self.cx,
@@ -1495,10 +1798,10 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             );
             return;
         }
-        if !queued
-            .intent
-            .settle(self.cx, format!("sent:{seq}"), 0)
+        if !self
+            .bounded(queued.intent.settle(self.cx, format!("sent:{seq}"), 0))
             .await
+            .unwrap_or(false)
         {
             queued.answer(
                 self.cx,
@@ -1518,19 +1821,21 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
     }
 
     async fn record_failed_injection(&mut self, mut failed: FailedInjection) {
+        let code = failed.error.reason();
         if failed.written == 0 {
-            let _ = failed
-                .queued
-                .intent
-                .settle(
-                    self.cx,
-                    format!("interrupted:{}", failed.interruption.reason.as_str()),
-                    4,
-                )
-                .await;
-            failed.queued.answer_refused(self.cx, failed.interruption);
+            let reason = format!("interrupted:{code}");
+            self.settle_intent(&failed.queued, reason).await;
+            failed.queued.answer(self.cx, Err(failed.error));
             return;
         }
+        // bn-23vf: the frame bytes that went, exactly: a write cut inside
+        // the frame's header sent no payload byte, and the stored message
+        // alone would not tell that it began.
+        let reason = format!(
+            "interrupted:{code}:wire-bytes={}/{}",
+            failed.written,
+            failed.queued.wire.len()
+        );
         let header = failed
             .queued
             .wire
@@ -1554,16 +1859,26 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         );
         self.record(CaptureEvent::WebSocket(Box::new(message)))
             .await;
-        let _ = failed
-            .queued
-            .intent
-            .settle(
-                self.cx,
-                format!("interrupted:{}", failed.interruption.reason.as_str()),
-                4,
-            )
-            .await;
-        failed.queued.answer_refused(self.cx, failed.interruption);
+        self.settle_intent(&failed.queued, reason).await;
+        failed.queued.answer(self.cx, Err(failed.error));
+    }
+
+    /// Settles a failed injection's intent; after the gate's cut, within
+    /// the cut's budget (bn-23vf).
+    async fn settle_intent(&self, queued: &super::inject::Queued, reason: String) {
+        let _ = self.bounded(queued.intent.settle(self.cx, reason, 4)).await;
+    }
+
+    /// `work`, a write of the store's; after the gate's cut, `None` when
+    /// it does not finish within the cut's budget (bn-23vf).
+    async fn bounded<F: Future>(&self, work: F) -> Option<F::Output> {
+        if self.finalize.is_some() {
+            asupersync::time::timeout(self.cx.now(), self.wait(), work)
+                .await
+                .ok()
+        } else {
+            Some(work.await)
+        }
     }
 }
 
@@ -1617,6 +1932,21 @@ fn sent_message(original: &WsMessage, payload: &[u8], edited: bool) -> WsMessage
     message
 }
 
+/// bn-23vf: a message no byte of which was written: received, not sent.
+fn unsent_message(mut message: WsMessage) -> WsMessage {
+    if let Some(received) = message.received_payload.take() {
+        message.payload = received;
+    }
+    message.provenance = WsProvenance::Dropped;
+    message
+}
+
+/// bn-23vf: a message the relay's end cut part-way through its write.
+const fn interrupted_message(mut message: WsMessage) -> WsMessage {
+    message.payload.completeness = Completeness::Interrupted;
+    message
+}
+
 fn dropped_message(mut original: WsMessage) -> WsMessage {
     original.provenance = WsProvenance::Dropped;
     original.received_payload = None;
@@ -1656,6 +1986,11 @@ fn replace_held(
 fn failed(side: Side, error: &io::Error, upward: bool) -> WsEnd {
     if is_cancelled(error) {
         return WsEnd::Cancelled;
+    }
+    // bn-23vf: a write the browser's sandbox gate refused (a census that
+    // closed it at the write) is the gate's cut, not a side failing.
+    if crate::browser::gate::take_refusal() {
+        return WsEnd::SandboxGate;
     }
     let client_side = matches!((side, upward), (Side::From, true) | (Side::To, false));
     if client_side {

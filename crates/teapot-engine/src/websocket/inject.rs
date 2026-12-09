@@ -120,6 +120,10 @@ pub enum InjectError {
     /// The relay ended after enqueue and before the whole message was sent.
     #[error("the WebSocket connection ended before the injection completed")]
     ConnectionEnded,
+    /// bn-23vf: the browser's sandbox gate closed before the whole message
+    /// was sent.
+    #[error("the browser's sandbox gate closed before the WebSocket injection completed")]
+    SandboxGate,
     /// Internal acknowledgement channel ended with the connection.
     #[error("the WebSocket connection ended without an injection result")]
     AcknowledgementEnded,
@@ -153,6 +157,7 @@ impl InjectError {
             Self::Stopped(e) => e.reason.as_str(),
             Self::Job(_) => "job-ended",
             Self::Interrupted(e) => e.reason.as_str(),
+            Self::SandboxGate => crate::browser::gate::SANDBOX_UNVERIFIED,
             Self::EvidenceUnavailable => "evidence-unavailable",
             Self::IntentPassChanged => "intent-pass-changed",
             Self::IntentUnavailable(_) => "intent-unavailable",
@@ -679,9 +684,19 @@ impl Registered {
     }
 }
 
+impl Registered {
+    /// bn-23vf: the relay ended. No injection is taken any more: one not yet
+    /// queued fails with the end's error (`gate_cut`: the browser's sandbox
+    /// gate's, [`InjectError::SandboxGate`]). The injections queued and not
+    /// started, oldest first, for the relay to settle.
+    pub(crate) fn close(&self, gate_cut: bool) -> Vec<Queued> {
+        self.connection.queue.close(gate_cut)
+    }
+}
+
 impl Drop for Registered {
     fn drop(&mut self) {
-        self.connection.queue.close();
+        drop(self.connection.queue.close(false));
         let mut live = locked(&self.registry.inner.live);
         if live
             .get(&self.flow)
@@ -750,10 +765,6 @@ impl Queued {
         None
     }
 
-    pub(crate) fn answer_refused(&mut self, cx: &Cx, interruption: Interruption) {
-        self.answer(cx, Err(InjectError::Interrupted(Box::new(interruption))));
-    }
-
     pub(crate) fn sent(&self, bytes: u64) {
         if let Some(admission) = &self.admission {
             admission.ticket().sent(bytes);
@@ -794,7 +805,20 @@ struct QueueState {
     messages: usize,
     bytes: usize,
     closed: bool,
+    /// bn-23vf: the browser's sandbox gate's cut closed it.
+    gate_cut: bool,
     waker: Option<Waker>,
+}
+
+impl QueueState {
+    /// The error of an injection the closed queue no longer takes.
+    const fn closed_error(&self) -> InjectError {
+        if self.gate_cut {
+            InjectError::SandboxGate
+        } else {
+            InjectError::ConnectionEnded
+        }
+    }
 }
 
 struct Entry {
@@ -814,6 +838,7 @@ impl Queue {
                 messages: 0,
                 bytes: 0,
                 closed: false,
+                gate_cut: false,
                 waker: None,
             }),
         }
@@ -829,7 +854,7 @@ impl Queue {
         }
         let mut state = locked(&self.state);
         if state.closed {
-            return Err(InjectError::ConnectionEnded);
+            return Err(state.closed_error());
         }
         if state.messages >= self.limits.messages {
             return Err(InjectError::QueueFull);
@@ -914,22 +939,32 @@ impl Queue {
         }
     }
 
-    fn close(&self) {
-        let (entries, waker) = {
+    /// Closes the queue; the ready entries, in order (bn-23vf).
+    fn close(&self, gate_cut: bool) -> Vec<Queued> {
+        let (order, mut entries, waker) = {
             let mut state = locked(&self.state);
             if state.closed {
-                return;
+                return Vec::new();
             }
             state.closed = true;
-            state.order.clear();
+            state.gate_cut = gate_cut;
             state.messages = 0;
             state.bytes = 0;
-            (std::mem::take(&mut state.entries), state.waker.take())
+            (
+                std::mem::take(&mut state.order),
+                std::mem::take(&mut state.entries),
+                state.waker.take(),
+            )
         };
+        let ready = order
+            .iter()
+            .filter_map(|id| entries.remove(id).and_then(|entry| entry.ready))
+            .collect();
         drop(entries);
         if let Some(waker) = waker {
             waker.wake();
         }
+        ready
     }
 }
 
@@ -947,7 +982,10 @@ impl Reservation {
     ) -> Result<(), InjectError> {
         let waker = {
             let mut state = locked(&self.queue.state);
-            if state.closed || !state.entries.contains_key(&self.id) {
+            if state.closed {
+                return Err(state.closed_error());
+            }
+            if !state.entries.contains_key(&self.id) {
                 return Err(InjectError::ConnectionEnded);
             }
             // The queue lock is the lifecycle boundary: close cannot race

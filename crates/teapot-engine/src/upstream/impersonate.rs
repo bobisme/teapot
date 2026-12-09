@@ -697,6 +697,12 @@ impl AsyncWrite for ImpersonateStream {
         if self.dispatched {
             return Poll::Ready(Ok(()));
         }
+        // bn-23vf: the gate's close cancelled this transaction (or would
+        // refuse it): a task draining after the close sees the gate's
+        // refusal, not the cancellation's error.
+        if let Some(refused) = crate::browser::gate::refusal_if_revoked() {
+            return Poll::Ready(Err(refused));
+        }
         if let Some(error) = &self.dispatch_error {
             return Poll::Ready(Err(io::Error::other(error.clone())));
         }
@@ -760,6 +766,10 @@ impl AsyncRead for ImpersonateStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        // bn-23vf: as a gate-checked stream's read.
+        if let Some(refused) = crate::browser::gate::refusal_if_revoked() {
+            return Poll::Ready(Err(refused));
+        }
         if let Some((chunk, offset)) = &mut self.current {
             let len = (chunk.len() - *offset).min(buf.remaining());
             buf.put_slice(&chunk[*offset..*offset + len]);

@@ -6,7 +6,9 @@
 //! only by connections holding a ticket of the same gate and generation, so
 //! every stream an owner carries stops with the owner when the gate closes.
 //! Each scenario relays through `serve_http1` on a shared `ConnContext`; a
-//! gated client runs as the listener runs it, inside `gate::gated`.
+//! gated client runs as the listener runs it, inside `gate::gated`, its
+//! stream gate-checked, and the dialer's streams are gate-checked as
+//! `upstream::dial::TcpDialer`'s are.
 
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
@@ -23,13 +25,15 @@ use asupersync::net::tcp::TcpListenerApi;
 use asupersync::runtime::TaskHandle;
 use asupersync::tls::TlsAcceptor;
 use teapot_core::flow::ConnectionFacts;
+use teapot_core::flow::{Flow, FlowId, FlowState};
 use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_engine::allocator::{Allocator, SpendOn, StateDirSpender};
-use teapot_engine::browser::gate::{SandboxGate, Ticket, gated};
+use teapot_engine::browser::gate::{CloseCause, GateChecked, SandboxGate, Ticket, gated};
 use teapot_engine::dispatch::{ConnContext, ConnSettings};
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::{GateSettings, RelayPolicy};
 use teapot_engine::h2::driver::{AllowAll, Driver, Event, Limits, NoopRecorder};
+use teapot_engine::h2::upstream::open_pause;
 use teapot_engine::pipeline::provenance::ListenerRole;
 use teapot_engine::relay::http1::{ConnInfo, RelayParts, serve_http1};
 use teapot_engine::stop::StopController;
@@ -41,6 +45,13 @@ use teapot_lab::driver::Lab;
 use teapot_lab::pki::{LabPki, Variant};
 use teapot_lab::resolver::{ScriptedResolver, Step};
 use teapot_lab::vnet::{NetListener, NetStream, VirtualNet};
+use teapot_store::backup::GcGate;
+use teapot_store::blob::BlobConfig;
+use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
+use teapot_store::config::budget::BudgetConfig;
+use teapot_store::project::{Acquired, ProjectDir};
+use teapot_store::query::FlowReader;
+use teapot_store::writer::WriterConfig;
 
 use super::h2_upstream::{ALLOWED, PASS, PEER, SHORT};
 
@@ -126,7 +137,7 @@ impl AsyncWrite for Paused {
 }
 
 impl Dial for Pausing {
-    type Stream = Paused;
+    type Stream = GateChecked<Paused>;
 
     async fn dial(
         &self,
@@ -134,10 +145,10 @@ impl Dial for Pausing {
         addr: std::net::SocketAddr,
         timeout: Duration,
     ) -> Result<Self::Stream, DialError> {
-        Ok(Paused {
+        Ok(GateChecked(Paused {
             stream: self.net.dial(cx, addr, timeout).await?,
             pause: self.clone(),
-        })
+        }))
     }
 }
 
@@ -197,6 +208,8 @@ fn spawn_origin(
                                 log.lock().expect("lock")[index].paths.push(path.clone());
                                 if path == "/upload" {
                                     pause.arm();
+                                } else if path == "/hold" {
+                                    // bn-23vf: never answered.
                                 } else if driver
                                     .send_headers(
                                         stream_id,
@@ -246,7 +259,7 @@ fn relay_one(
                 inside_tunnel: false,
             };
             let relay: Pin<Box<dyn Future<Output = _> + Send + '_>> =
-                Box::pin(serve_http1(&scx, &ctx, server, info));
+                Box::pin(serve_http1(&scx, &ctx, GateChecked(server), info));
             let _ = gated(ticket, relay).await;
         })
         .expect("relay task");
@@ -324,6 +337,19 @@ where
     F: FnOnce(Cx, Rig, SandboxGate) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    with_rig_capturing(name, seed, None, scenario);
+}
+
+/// [`with_rig`], the browser context capturing into `capture`.
+fn with_rig_capturing<F, Fut>(
+    name: &'static str,
+    seed: u64,
+    capture: Option<CaptureHandle>,
+    scenario: F,
+) where
+    F: FnOnce(Cx, Rig, SandboxGate) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let fixture = tempfile::tempdir().expect("fixture");
     let pass = fixture.path().join("engagement.toml");
     std::fs::write(&pass, PASS).expect("write pass");
@@ -387,6 +413,7 @@ where
         let browser_gate = SandboxGate::new();
         let mut browser = ctx.sibling(None);
         browser.sandbox_gate = Some(browser_gate.clone());
+        browser.capture = capture;
         let log = OriginLog::default();
         let listeners = (Arc::clone(&origin), Arc::clone(&proxy));
         spawn_origin(&cx, origin, tls, clock, pause.clone(), Arc::clone(&log));
@@ -556,4 +583,442 @@ fn a_close_stops_a_browser_upload_parked_mid_data() {
         let origin = rig.origin();
         assert!(origin.iter().all(|c| c.body == 0), "{origin:?}");
     });
+}
+
+/// A capture store in a temporary directory (bn-23vf).
+struct Store {
+    dir: ProjectDir,
+    supervisor: CaptureSupervisor,
+    _acquired: Acquired,
+    _tmp: tempfile::TempDir,
+}
+
+impl Store {
+    fn start() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path().join("project"));
+        let acquired = dir.acquire("h2-gate-lanes").expect("project lock");
+        let supervisor = CaptureSupervisor::start(
+            SupervisorParts {
+                dir: dir.clone(),
+                writer: WriterConfig {
+                    batch_window: Duration::from_millis(5),
+                    ..WriterConfig::default()
+                },
+                blobs: BlobConfig::default(),
+                budget: BudgetConfig {
+                    max_store: 64 * 1024 * 1024,
+                    min_free: 16 * 1024 * 1024,
+                    check_interval: Duration::from_secs(600),
+                    ..BudgetConfig::default()
+                },
+                probes: Arc::new(SystemProbes),
+                clock: Arc::new(|| time::OffsetDateTime::UNIX_EPOCH),
+                gate: GcGate::new(),
+            },
+            &acquired.lock,
+        )
+        .expect("capture supervisor");
+        Self {
+            dir,
+            supervisor,
+            _acquired: acquired,
+            _tmp: tmp,
+        }
+    }
+
+    /// Every record committed, then the only flow.
+    fn flow(self) -> Flow {
+        let mut flows = self.flows();
+        assert_eq!(flows.len(), 1, "{flows:?}");
+        flows.remove(0)
+    }
+
+    /// Every record committed, then every flow.
+    fn flows(self) -> Vec<Flow> {
+        self.supervisor.shutdown().expect("commit capture records");
+        let reader = FlowReader::open(&self.dir).expect("flow reader");
+        (1..)
+            .map_while(|id| reader.get(FlowId(id)).expect("read flow"))
+            .collect()
+    }
+}
+
+/// The flow whose request went to `path`.
+fn flow_to(flows: &[Flow], path: &str) -> Flow {
+    flows
+        .iter()
+        .find(|f| {
+            f.request
+                .line
+                .as_ref()
+                .is_some_and(|l| l.target.0.ends_with(path.as_bytes()))
+        })
+        .unwrap_or_else(|| panic!("no flow to {path}: {flows:#?}"))
+        .clone()
+}
+
+/// bn-23vf: `flow` ended as the gate's cut before any byte of its request
+/// was sent: an error tagged `browser-sandbox-unverified`, with the gate's
+/// reason, not an ordinary upstream failure.
+fn assert_cut_before_sending(flow: &Flow) -> String {
+    assert_eq!(flow.state, FlowState::Error, "{flow:#?}");
+    assert!(
+        flow.annotations
+            .tags
+            .iter()
+            .any(|t| t == "browser-sandbox-unverified"),
+        "{flow:#?}"
+    );
+    let error = flow.error.clone().unwrap_or_default();
+    assert!(error.contains("sandbox gate closed"), "{error}");
+    assert!(!error.contains("may have reached the server"), "{error}");
+    error
+}
+
+/// A browser exchange on `rig`'s browser context whose HTTP/2 open pauses
+/// at `phase` on the lane's pooled owner; the gate closes for `cause`
+/// while it waits, and the owner ends (its next read is the gate's
+/// refusal). Then `meanwhile` runs, and the open goes on.
+async fn open_across_a_close<M, MFut>(
+    cx: &Cx,
+    rig: &Rig,
+    gate: &SandboxGate,
+    phase: open_pause::Phase,
+    cause: &CloseCause,
+    meanwhile: M,
+) where
+    M: FnOnce() -> MFut,
+    MFut: Future<Output = ()>,
+{
+    gate.open();
+    // The lane's owner, pooled.
+    let reply = exchange_on(cx, rig, gate.ticket(), "/warm").await;
+    assert!(reply.starts_with(b"HTTP/1.1 204"), "{reply:?}");
+    let pause = open_pause::next(phase);
+    // A keep-alive request, and behind it more of the browser's pipelined
+    // requests than the relay holds (`max_pipelined`, 64 KiB): while the
+    // open waits the relay's watch on the client fills its buffer and
+    // stops reading. From then on the task does no gated I/O, and no
+    // refusal marks it.
+    let mut pipelined =
+        format!("GET https://{ALLOWED}/after-close HTTP/1.1\r\nHost: {ALLOWED}\r\n\r\n")
+            .into_bytes();
+    let body = 80 * 1024;
+    pipelined.extend(
+        format!(
+            "POST https://{ALLOWED}/pipelined HTTP/1.1\r\nHost: {ALLOWED}\r\nContent-Length: {body}\r\n\r\n"
+        )
+        .into_bytes(),
+    );
+    pipelined.resize(pipelined.len() + body, b'x');
+    let (mut server, mut reply) = relay_one(
+        cx,
+        &rig.net,
+        &rig.proxy,
+        &rig.browser,
+        gate.ticket(),
+        pipelined,
+        None,
+    );
+    let reached = pause.clone();
+    until(cx, "the open paused", || reached.reached()).await;
+    asupersync::time::sleep(cx.now(), Duration::from_millis(50)).await;
+    gate.close_for(cause);
+    let origin = Arc::clone(&rig.origin);
+    until(cx, "the lane's owner ended", || {
+        origin.lock().expect("lock").iter().all(|c| c.ended)
+    })
+    .await;
+    // The owner task is gone with its receiver.
+    asupersync::time::sleep(cx.now(), Duration::from_millis(50)).await;
+    meanwhile().await;
+    pause.release();
+    assert_eq!(reply.join(cx).await.expect("client"), b"");
+    server.join(cx).await.expect("relay");
+    let origin = rig.origin();
+    assert!(
+        origin.iter().all(|c| !c
+            .paths
+            .iter()
+            .any(|p| p == "/after-close" || p == "/pipelined")),
+        "{origin:?}"
+    );
+}
+
+/// [`exchange`] on the browser context.
+async fn exchange_on(cx: &Cx, rig: &Rig, ticket: Option<Ticket>, path: &str) -> Vec<u8> {
+    let (mut server, mut reply) = relay_one(
+        cx,
+        &rig.net,
+        &rig.proxy,
+        &rig.browser,
+        ticket,
+        get(path),
+        None,
+    );
+    let reply = reply.join(cx).await.expect("client");
+    server.join(cx).await.expect("relay");
+    reply
+}
+
+/// bn-23vf (review cr-1btk0z): a revoked browser task, draining, takes a
+/// request it had already read to the lane's pooled HTTP/2 owner after the
+/// owner saw the gate's cut. It does no gated I/O there, so no refusal
+/// marks it; the connection itself says the gate cut it, and the flow is
+/// the gate's cut, not an ordinary upstream failure.
+#[test]
+fn a_buffered_request_reaching_a_retired_pooled_owner_is_the_gate_s_cut() {
+    let store = Store::start();
+    let capture = Some(store.supervisor.handle());
+    with_rig_capturing(
+        "h2 gate retired owner",
+        39,
+        capture,
+        |cx, rig, gate| async move {
+            open_across_a_close(
+                &cx,
+                &rig,
+                &gate,
+                open_pause::Phase::Admission,
+                &CloseCause::Unstated,
+                || async {},
+            )
+            .await;
+        },
+    );
+    let flows = store.flows();
+    assert_cut_before_sending(&flow_to(&flows, "/after-close"));
+}
+
+/// The same, the close coming after the open was admitted on the owner
+/// and before it was sent there: the owner's queue is gone, and that too
+/// is the gate's cut.
+#[test]
+fn a_close_after_an_open_s_admission_before_its_send_is_the_gate_s_cut() {
+    let store = Store::start();
+    let capture = Some(store.supervisor.handle());
+    with_rig_capturing(
+        "h2 gate before send",
+        41,
+        capture,
+        |cx, rig, gate| async move {
+            open_across_a_close(
+                &cx,
+                &rig,
+                &gate,
+                open_pause::Phase::Send,
+                &CloseCause::Unstated,
+                || async {},
+            )
+            .await;
+        },
+    );
+    let flows = store.flows();
+    assert_cut_before_sending(&flow_to(&flows, "/after-close"));
+}
+
+/// An open queued on an owner parked mid-write (its DATA) when the gate
+/// closes: the owner answers it, as it ends, as the gate's cut.
+#[test]
+fn an_open_queued_on_an_owner_the_gate_cuts_is_the_gate_s_cut() {
+    let store = Store::start();
+    let capture = Some(store.supervisor.handle());
+    with_rig_capturing(
+        "h2 gate queued open",
+        43,
+        capture,
+        |cx, rig, gate| async move {
+            gate.open();
+            let body = vec![b'x'; 4096];
+            let request = format!(
+                "POST https://{ALLOWED}/upload HTTP/1.1\r\nHost: {ALLOWED}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            let (mut upload, mut upload_reply) = relay_one(
+                &cx,
+                &rig.net,
+                &rig.proxy,
+                &rig.browser,
+                gate.ticket(),
+                request,
+                Some((rig.pause.clone(), body)),
+            );
+            let pause = rig.pause.clone();
+            until(&cx, "the DATA write parked", || pause.waiting()).await;
+            // A second browser connection takes the same owner; its open
+            // waits in the owner's queue behind the parked write.
+            let (mut queued, mut queued_reply) = relay_one(
+                &cx,
+                &rig.net,
+                &rig.proxy,
+                &rig.browser,
+                gate.ticket(),
+                get("/queued"),
+                None,
+            );
+            asupersync::time::sleep(cx.now(), Duration::from_millis(200)).await;
+            assert_eq!(rig.dials(), 1, "the second request took its own connection");
+            gate.close();
+            rig.pause.disarm();
+            assert_eq!(queued_reply.join(&cx).await.expect("client"), b"");
+            queued.join(&cx).await.expect("relay");
+            assert_eq!(upload_reply.join(&cx).await.expect("client"), b"");
+            upload.join(&cx).await.expect("relay");
+            let origin = rig.origin();
+            assert!(
+                origin
+                    .iter()
+                    .all(|c| !c.paths.iter().any(|p| p == "/queued")),
+                "{origin:?}"
+            );
+        },
+    );
+    let flows = store.flows();
+    assert_cut_before_sending(&flow_to(&flows, "/queued"));
+}
+
+/// bn-23vf (review cr-1btk0z): a cut flow's reason names its own
+/// generation's close, even when the next generation opened and closed for
+/// another cause before the flow got to record it (here its open waits;
+/// a stalled capture is the same delay).
+#[test]
+fn a_cut_flow_keeps_its_own_generation_s_close_cause() {
+    let store = Store::start();
+    let capture = Some(store.supervisor.handle());
+    with_rig_capturing(
+        "h2 gate own cause",
+        45,
+        capture,
+        |cx, rig, gate| async move {
+            let next = gate.clone();
+            open_across_a_close(
+                &cx,
+                &rig,
+                &gate,
+                open_pause::Phase::Admission,
+                &CloseCause::Census("pid 9: a renderer in seccomp mode 0".to_owned()),
+                move || async move {
+                    next.open();
+                    next.close_for(&CloseCause::Ended);
+                },
+            )
+            .await;
+        },
+    );
+    let flows = store.flows();
+    let error = assert_cut_before_sending(&flow_to(&flows, "/after-close"));
+    assert!(
+        error.contains("pid 9: a renderer in seccomp mode 0"),
+        "{error}"
+    );
+    assert!(!error.contains("the browser is ending"), "{error}");
+}
+
+/// bn-23vf: a browser stream waits for its answer on an upstream HTTP/2
+/// connection when the gate closes. The connection ends at once, and so
+/// does the flow: `interrupted` (its HEADERS reached the origin), tagged
+/// `browser-sandbox-unverified`, with the gate's reason; never left `live`.
+#[test]
+fn a_close_ends_a_browser_stream_awaiting_its_answer_as_the_gate_s_cut() {
+    let store = Store::start();
+    let capture = Some(store.supervisor.handle());
+    with_rig_capturing(
+        "h2 gate awaiting",
+        37,
+        capture,
+        |cx, rig, gate| async move {
+            gate.open();
+            let (mut server, mut reply) = relay_one(
+                &cx,
+                &rig.net,
+                &rig.proxy,
+                &rig.browser,
+                gate.ticket(),
+                get("/hold"),
+                None,
+            );
+            let origin = Arc::clone(&rig.origin);
+            until(&cx, "the origin has the request", || {
+                origin
+                    .lock()
+                    .expect("lock")
+                    .iter()
+                    .any(|c| c.paths.iter().any(|p| p == "/hold"))
+            })
+            .await;
+            let t0 = cx.now().as_nanos();
+            gate.close();
+            assert_eq!(reply.join(&cx).await.expect("client"), b"");
+            server.join(&cx).await.expect("relay");
+            let took = Duration::from_nanos(cx.now().as_nanos() - t0);
+            assert!(took < Duration::from_secs(1), "the cut waited {took:?}");
+        },
+    );
+    let flow = store.flow();
+    assert_eq!(flow.state, FlowState::Interrupted, "{flow:?}");
+    assert!(
+        flow.annotations
+            .tags
+            .iter()
+            .any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    let error = flow.error.unwrap_or_default();
+    assert!(error.contains("sandbox gate closed"), "{error}");
+    assert!(error.contains("may have reached the server"), "{error}");
+}
+
+/// bn-23vf (review cr-1btk0z): a browser stream over an upstream HTTP/2
+/// connection is answered whole; the store has room for every record of
+/// its flow but its end, which waits; the gate closes as the browser ends,
+/// and the store frees 5 s later. The flow ends as the gate's cut, naming
+/// the ending it interrupted, never `live` and never the ordinary end
+/// committed after the close.
+#[test]
+fn a_browser_stream_whose_end_alone_waits_as_the_gate_closes_ends_as_the_cut() {
+    use teapot_engine::pipeline::capture::stall;
+    let store = Store::start();
+    let capture = Some(store.supervisor.handle());
+    with_rig_capturing(
+        "h2 gate end waits",
+        38,
+        capture,
+        |cx, rig, gate| async move {
+            gate.open();
+            stall::hold_ends();
+            let (mut server, mut reply) = relay_one(
+                &cx,
+                &rig.net,
+                &rig.proxy,
+                &rig.browser,
+                gate.ticket(),
+                get("/ok"),
+                None,
+            );
+            asupersync::time::sleep(cx.now(), Duration::from_secs(1)).await;
+            gate.close_for(&CloseCause::Ended);
+            asupersync::time::sleep(cx.now(), Duration::from_secs(5)).await;
+            stall::release();
+            let _ = reply.join(&cx).await.expect("client");
+            server.join(&cx).await.expect("relay");
+        },
+    );
+    let flow = store.flow();
+    assert_eq!(flow.state, FlowState::Interrupted, "{flow:?}");
+    assert!(
+        flow.annotations
+            .tags
+            .iter()
+            .any(|t| t == "browser-sandbox-unverified"),
+        "{flow:?}"
+    );
+    let error = flow.error.unwrap_or_default();
+    assert!(error.contains("the browser is ending"), "{error}");
+    assert!(error.contains("may have reached the server"), "{error}");
+    assert!(
+        error.contains("as the exchange was ending (complete)"),
+        "{error}"
+    );
 }

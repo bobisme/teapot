@@ -960,7 +960,7 @@ pub struct TailIntercept {
     /// For `held`: which message is paused, `request` or `response`.
     pub direction: Option<String>,
     /// For `released`: why (`forwarded`, `edited`, `dropped`, `timed-out`,
-    /// `client-gone`, `ended`).
+    /// `client-gone`, `ended`, `browser-sandbox-unverified`).
     pub release: Option<String>,
     /// For `held`: the paused flow's row (state `intercepted`), when it is
     /// stored and matches the tail's filter. A summary like a `flow` item's;

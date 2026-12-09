@@ -19,6 +19,13 @@
 //! `batch-ms` no longer changes how fast a scan sends. It still sets how
 //! long proxy capture is grouped into one commit.
 //!
+//! Both queue bounds hold for every record, with two exceptions that keep
+//! capture moving: one record larger than `queue-bytes` gets into an empty
+//! queue, and so does a flow recorded with its end in one group (a gate
+//! cut's flow, at most `queue::MAX_START_GROUP` records) when it holds more
+//! records than `queue-records` (bn-23vf). Such a group never passes
+//! `queue-bytes`.
+//!
 //! Every key is optional; [`Writer::resolve`] fills the defaults
 //! ([`WriterConfig::default`]) and checks the values.
 //!

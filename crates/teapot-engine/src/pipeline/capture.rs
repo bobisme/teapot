@@ -242,6 +242,24 @@ pub trait RecordSink: Send + Sync {
     fn try_send_batch(&self, _records: &mut Vec<Record>) -> bool {
         false
     }
+
+    /// bn-23vf: queues a new flow and the records `records(id, whole)`
+    /// builds for its ID right after it, all or nothing, within the
+    /// store's bounds (`whole` false: without what can be spared, for a
+    /// group that could never fit whole; `Sender::try_start_flow_with`).
+    /// `Ready(Some(Ok))`: queued; `Ready(Some(Err))`: the sink is closed,
+    /// or the group could never fit; `Pending`: no room for all of them
+    /// now (the task is woken when room frees); `Ready(None)`: this sink
+    /// cannot, and the caller starts the flow and sends the records as
+    /// usual.
+    fn poll_start_with(
+        &self,
+        _start: &FlowStart,
+        _records: &dyn Fn(FlowId, bool) -> Vec<Record>,
+        _task: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Result<FlowId, SinkClosed>>> {
+        Poll::Ready(None)
+    }
 }
 
 impl RecordSink for Sender {
@@ -262,6 +280,30 @@ impl RecordSink for Sender {
 
     fn try_send_batch(&self, records: &mut Vec<Record>) -> bool {
         Self::try_send_batch(self, records)
+    }
+
+    fn poll_start_with(
+        &self,
+        start: &FlowStart,
+        records: &dyn Fn(FlowId, bool) -> Vec<Record>,
+        task: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Result<FlowId, SinkClosed>>> {
+        use teapot_store::queue::StartWithError;
+        if stall::on() && stall::poll_held_for(records(FlowId(0), true).len() + 1, task) {
+            return Poll::Pending;
+        }
+        match self.try_start_flow_with(start.clone(), records, Some(task.waker())) {
+            Ok(id) => Poll::Ready(Some(Ok(id))),
+            Err(StartWithError::Full) => Poll::Pending,
+            Err(e) => {
+                if matches!(e, StartWithError::TooLarge) {
+                    tracing::warn!("a flow and its end were not recorded: {e}");
+                }
+                Poll::Ready(Some(Err(SinkClosed {
+                    reason: e.to_string(),
+                })))
+            }
+        }
     }
 }
 
@@ -367,6 +409,10 @@ pub enum Recorded {
     /// up; capture stays on for the flow's later records
     /// ([`FlowRecorder::record_chunk`]).
     Skipped,
+    /// bn-23vf: not captured because the browser's sandbox gate cut the
+    /// wait for room first ([`GiveUp::Cut`]); capture stays on, so the
+    /// caller records the gate's cut in its place.
+    Cut,
 }
 
 #[derive(Debug)]
@@ -427,8 +473,24 @@ impl<S: RecordSink> FlowRecorder<S> {
 
     /// Sends one event, waiting for room while the queue is full, until
     /// `give_up` completes (module docs). Never fails: an event that cannot
-    /// be captured turns capture off for the rest of the flow.
+    /// be captured turns capture off for the rest of the flow
+    /// ([`record_with`](Self::record_with) can skip one event instead).
     pub async fn record<G: Future<Output = ()>>(
+        &mut self,
+        event: CaptureEvent,
+        give_up: G,
+    ) -> Recorded {
+        self.record_with(event, async move {
+            give_up.await;
+            GiveUp::Lose
+        })
+        .await
+    }
+
+    /// [`record`](Self::record), where `give_up` says how it gave up: with
+    /// [`GiveUp::Skip`] (not for a start) only this event is missing
+    /// ([`Recorded::Skipped`]) and capture stays on.
+    pub async fn record_with<G: Future<Output = GiveUp>>(
         &mut self,
         event: CaptureEvent,
         give_up: G,
@@ -438,9 +500,10 @@ impl<S: RecordSink> FlowRecorder<S> {
             (State::Off, _) => (State::Off, Recorded::Uncaptured),
             (State::Ready(sink), CaptureEvent::Start(start)) => {
                 match race(sink.start_flow(*start), give_up).await {
-                    Some(Ok(flow)) => (State::Capturing { sink, flow }, Recorded::Captured),
-                    Some(Err(_)) => lose(&self.counters.lost),
-                    None => lose(&self.counters.gave_up),
+                    Ok(Ok(flow)) => (State::Capturing { sink, flow }, Recorded::Captured),
+                    Ok(Err(_)) => lose(&self.counters.lost),
+                    Err(GiveUp::Cut) => (State::Ready(sink), Recorded::Cut),
+                    Err(_) => lose(&self.counters.gave_up),
                 }
             }
             // Nothing to attach a record to before the start, and nothing
@@ -454,10 +517,18 @@ impl<S: RecordSink> FlowRecorder<S> {
                     self.state = State::Capturing { sink, flow };
                     return Recorded::Uncaptured;
                 };
-                match race(sink.send(record), give_up).await {
-                    Some(Ok(())) => (State::Capturing { sink, flow }, Recorded::Captured),
-                    Some(Err(_)) => lose(&self.counters.lost),
-                    None => lose(&self.counters.gave_up),
+                let end = matches!(record, Record::FlowEnd(_));
+                match race(stall::end_room(end, sink.send(record)), give_up).await {
+                    Ok(Ok(())) => (State::Capturing { sink, flow }, Recorded::Captured),
+                    Ok(Err(_)) => lose(&self.counters.lost),
+                    Err(why) => match why {
+                        GiveUp::Skip => {
+                            self.counters.truncated.fetch_add(1, Ordering::Relaxed);
+                            (State::Capturing { sink, flow }, Recorded::Skipped)
+                        }
+                        GiveUp::Cut => (State::Capturing { sink, flow }, Recorded::Cut),
+                        GiveUp::Lose => lose(&self.counters.gave_up),
+                    },
                 }
             }
         };
@@ -465,13 +536,59 @@ impl<S: RecordSink> FlowRecorder<S> {
         recorded
     }
 
+    /// bn-23vf: records `events` and then `last` (a cut's tags and the
+    /// flow's end) together: one batch when the queue has room for all,
+    /// else one after another under the one `give_up`, `last` first: the
+    /// flow's end is never the record the wait runs out on while a tag
+    /// before it took the room (a tag after the end is stored as any
+    /// other). As [`record`](Self::record) otherwise.
+    pub async fn record_final<G: Future<Output = ()>>(
+        &mut self,
+        events: Vec<CaptureEvent>,
+        last: CaptureEvent,
+        give_up: G,
+    ) -> Recorded {
+        let State::Capturing { sink, flow } = &self.state else {
+            let mut give_up = pin!(give_up);
+            for event in events {
+                self.record(event, give_up.as_mut()).await;
+            }
+            return self.record(last, give_up).await;
+        };
+        let flow = *flow;
+        let mut records: Vec<Record> = events
+            .into_iter()
+            .chain(std::iter::once(last))
+            .filter_map(|event| event.into_record(flow))
+            .collect();
+        if !stall::held(records.len()) && sink.try_send_batch(&mut records) {
+            return Recorded::Captured;
+        }
+        records.rotate_right(1);
+        let mut give_up = pin!(give_up);
+        for record in records {
+            let unavailable = match race(sink.send(record), give_up.as_mut()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => &self.counters.lost,
+                Err(()) => &self.counters.gave_up,
+            };
+            let (next, recorded) = lose(unavailable);
+            self.state = next;
+            return recorded;
+        }
+        Recorded::Captured
+    }
+
     /// Records completed WebSocket messages before the relay writes their
     /// bytes. A full batch falls back to the usual per-record wait and deadline.
-    pub(crate) async fn record_websocket_batch<G: Future<Output = ()>>(
+    pub(crate) async fn record_websocket_batch<G>(
         &mut self,
         messages: impl ExactSizeIterator<Item = WsMessage>,
         give_up: impl Fn() -> G,
-    ) {
+    ) where
+        G: Future,
+        G::Output: Into<GiveUp>,
+    {
         debug_assert!(messages.len() <= MAX_WEBSOCKET_BATCH_RECORDS);
         let State::Capturing { sink, flow } = &self.state else {
             messages.for_each(drop);
@@ -483,14 +600,23 @@ impl<S: RecordSink> FlowRecorder<S> {
                 .filter_map(|message| WsRecord::from_owned_message(*flow, message))
                 .map(|record| Record::WebSocket(Box::new(record))),
         );
-        if sink.try_send_batch(&mut records) {
+        if !stall::held(records.len()) && sink.try_send_batch(&mut records) {
             return;
         }
         for record in records {
-            let unavailable = match race(sink.send(record), give_up()).await {
-                Some(Ok(())) => continue,
-                Some(Err(_)) => &self.counters.lost,
-                None => &self.counters.gave_up,
+            let wait = give_up();
+            let wait = async move { wait.await.into() };
+            let unavailable = match race(sink.send(record), wait).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => &self.counters.lost,
+                Err(why) => match why {
+                    // bn-23vf: only this message is missing.
+                    GiveUp::Skip | GiveUp::Cut => {
+                        self.counters.truncated.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    GiveUp::Lose => &self.counters.gave_up,
+                },
             };
             self.state = lose(unavailable).0;
             return;
@@ -520,13 +646,13 @@ impl<S: RecordSink> FlowRecorder<S> {
             return Recorded::Uncaptured;
         };
         match race(sink.send(record), give_up).await {
-            Some(Ok(())) => Recorded::Captured,
-            Some(Err(_)) => {
+            Ok(Ok(())) => Recorded::Captured,
+            Ok(Err(_)) => {
                 let (next, recorded) = lose(&self.counters.lost);
                 self.state = next;
                 recorded
             }
-            None => {
+            Err(()) => {
                 self.counters.truncated.fetch_add(1, Ordering::Relaxed);
                 Recorded::Skipped
             }
@@ -540,18 +666,209 @@ fn lose<S>(counter: &AtomicU64) -> (State<S>, Recorded) {
     (State::Off, Recorded::Uncaptured)
 }
 
-/// Polls `work` first, then `give_up`: `None` when giving up came first.
-async fn race<F: Future, G: Future<Output = ()>>(work: F, give_up: G) -> Option<F::Output> {
+/// How a capture wait that gave up ends ([`FlowRecorder::record`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiveUp {
+    /// Capture is off for the rest of the flow (a deadline).
+    Lose,
+    /// bn-23vf: only this event is missing; the flow's end still goes to
+    /// the store (the browser's sandbox gate cut the flow, and its records
+    /// of the cut come first).
+    Skip,
+    /// bn-23vf: the browser's sandbox gate cut the wait (polled before the
+    /// work, so a close and room seen in the same poll are the cut): this
+    /// event is not recorded and capture stays on; the caller records the
+    /// gate's cut in its place ([`Recorded::Cut`]). The give-up of every
+    /// revocation-aware capture wait (`relay::streaming::cut_give_up`).
+    Cut,
+}
+
+impl From<()> for GiveUp {
+    fn from((): ()) -> Self {
+        Self::Lose
+    }
+}
+
+/// A capture wait: `work` until `give_up`, `Err` with how it gave up when
+/// giving up came first.
+///
+/// bn-23vf: the one capture wait of every flow's records. Once the wait
+/// has waited (from its second poll), a give-up that is the gate's cut
+/// ([`GiveUp::Cut`]) wins even when `work` is ready in the same poll: no
+/// record is committed after the cut. Any other give-up loses to ready
+/// work, as a deadline does. The first poll tries `work` alone, as a
+/// queue with room needs nothing more (the callers check the gate before
+/// a wait of a flow's end: [`race_cut_first`] for one that does not).
+pub(crate) fn race<F, G>(work: F, give_up: G) -> impl Future<Output = Result<F::Output, G::Output>>
+where
+    F: Future,
+    G: Future,
+    G::Output: Into<GiveUp> + Copy,
+{
+    race_from(work, give_up, false)
+}
+
+/// [`race`], the gate's cut polled before `work` from the first poll on.
+pub(crate) fn race_cut_first<F, G>(
+    work: F,
+    give_up: G,
+) -> impl Future<Output = Result<F::Output, G::Output>>
+where
+    F: Future,
+    G: Future,
+    G::Output: Into<GiveUp> + Copy,
+{
+    race_from(work, give_up, true)
+}
+
+async fn race_from<F, G>(work: F, give_up: G, cut_first: bool) -> Result<F::Output, G::Output>
+where
+    F: Future,
+    G: Future,
+    G::Output: Into<GiveUp> + Copy,
+{
     let mut work = pin!(work);
     let mut give_up = pin!(give_up);
+    let mut given = None;
+    let mut waited = cut_first;
     poll_fn(|cx| {
-        if let Poll::Ready(out) = work.as_mut().poll(cx) {
-            return Poll::Ready(Some(out));
+        if std::mem::replace(&mut waited, true)
+            && given.is_none()
+            && let Poll::Ready(why) = give_up.as_mut().poll(cx)
+        {
+            if why.into() == GiveUp::Cut {
+                return Poll::Ready(Err(why));
+            }
+            given = Some(why);
         }
-        if give_up.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
+        if !stall::poll_held(cx)
+            && let Poll::Ready(out) = work.as_mut().poll(cx)
+        {
+            return Poll::Ready(Ok(out));
         }
-        Poll::Pending
+        if given.is_none()
+            && let Poll::Ready(why) = give_up.as_mut().poll(cx)
+        {
+            given = Some(why);
+        }
+        given.map_or(Poll::Pending, |why| Poll::Ready(Err(why)))
     })
     .await
+}
+
+/// Tests (bn-23vf): the capture queue of the flows this thread polls has
+/// no room (or room for a few records) until released, as when the store's
+/// writer stalls.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod stall {
+    use std::cell::{Cell, RefCell};
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    thread_local! {
+        static HELD: Cell<bool> = const { Cell::new(false) };
+        static ENDS: Cell<bool> = const { Cell::new(false) };
+        static ROOM: Cell<usize> = const { Cell::new(0) };
+        static WAITING: RefCell<Vec<Waker>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// From now on, no capture record of this thread's flows gets room.
+    pub fn hold() {
+        hold_with_room(0);
+    }
+
+    /// From now on, only `room` more capture records of this thread's flows
+    /// get room (a flow's start counts as one).
+    pub fn hold_with_room(room: usize) {
+        HELD.set(true);
+        ROOM.set(room);
+    }
+
+    /// From now on, the queue has room for every record of this thread's
+    /// flows but a flow's ordinary end ([`end_room`]): a store that stalls
+    /// right as the flow ends.
+    pub fn hold_ends() {
+        ENDS.set(true);
+    }
+
+    /// Records get room again; every wait goes on.
+    pub fn release() {
+        HELD.set(false);
+        ENDS.set(false);
+        for waker in WAITING.take() {
+            waker.wake();
+        }
+    }
+
+    /// Whether `count` records get no room now; takes the room when they
+    /// do.
+    pub(crate) fn held(count: usize) -> bool {
+        if !HELD.get() {
+            return false;
+        }
+        let room = ROOM.get();
+        if room >= count {
+            ROOM.set(room - count);
+            return false;
+        }
+        true
+    }
+
+    /// [`held`] for one record, the task woken at [`release`] when held.
+    pub(crate) fn poll_held(cx: &Context<'_>) -> bool {
+        poll_held_for(1, cx)
+    }
+
+    /// [`held`], the task woken at [`release`] when held.
+    pub(crate) fn poll_held_for(count: usize, cx: &Context<'_>) -> bool {
+        if !held(count) {
+            return false;
+        }
+        WAITING.with_borrow_mut(|waiting| waiting.push(cx.waker().clone()));
+        true
+    }
+
+    /// Whether a seam is on (a record count is worth working out).
+    pub(crate) fn on() -> bool {
+        HELD.get()
+    }
+
+    /// `send`, the queueing of a flow's end when `end`, waits while
+    /// [`hold_ends`] holds.
+    pub(crate) async fn end_room<F: Future>(end: bool, send: F) -> F::Output {
+        if end {
+            std::future::poll_fn(|cx| {
+                if !ENDS.get() {
+                    return Poll::Ready(());
+                }
+                WAITING.with_borrow_mut(|waiting| waiting.push(cx.waker().clone()));
+                Poll::Pending
+            })
+            .await;
+        }
+        send.await
+    }
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+pub(crate) mod stall {
+    pub(crate) const fn held(_: usize) -> bool {
+        false
+    }
+
+    pub(crate) const fn poll_held(_: &std::task::Context<'_>) -> bool {
+        false
+    }
+
+    pub(crate) const fn poll_held_for(_: usize, _: &std::task::Context<'_>) -> bool {
+        false
+    }
+
+    pub(crate) const fn on() -> bool {
+        false
+    }
+
+    pub(crate) async fn end_room<F: std::future::Future>(_: bool, send: F) -> F::Output {
+        send.await
+    }
 }
