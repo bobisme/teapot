@@ -460,7 +460,9 @@ first challenge prints the command that does. See
   [notes/third-party-validation.md](../notes/third-party-validation.md)
   says which were fixed. Still missed: second-order answers (a payload
   whose reflection shows on another page), SQL injection in a URL or path
-  value, a SQL error whose page shows only a driver stack frame and no message
+  value on a `scan start --macro` scan (those are probed only on scans of
+  captured flows: on a macro step every request is built anew, so the
+  checks keep their older, narrower value grammar there), a SQL error whose page shows only a driver stack frame and no message
   (`sqli.driver-error` reports a tentative lead of unknown class, not a firm finding), and
   disclosure checks other than stack traces on scan answers.
   A lead is a review candidate. The cross-session lead table holds 2,000

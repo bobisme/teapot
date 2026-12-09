@@ -1822,3 +1822,442 @@ mod raw_payload {
         assert!(text(&wire.unwrap_or_default()).starts_with("POST /f?a=a%20b%0D%0A HTTP/1.1\r\n"));
     }
 }
+
+/// bn-10kc: a payload written after the captured value keeps that value as
+/// it was read, at every location, whatever `/`, `+` or `%` it carries;
+/// the payload's own bytes are written as [`write`] writes a payload.
+mod appended {
+    use super::*;
+
+    /// Writes `tail` after the value of point `id` and returns the outcome
+    /// and the request as sent.
+    fn append(raw: &[u8], id: &str, tail: &[u8]) -> (Outcome, Option<Vec<u8>>) {
+        let (request, body) = captured(raw);
+        let found = extraction(&request, &body);
+        let point = find(&found, id);
+        let src = Source::new(&request, &body, &found.points);
+        let outcome = write_appended(&src, point, tail, &Options::default(), None);
+        let wire = outcome.edited.as_ref().map(wire_of);
+        (outcome, wire)
+    }
+
+    /// The points of a request as sent: id to value.
+    fn reread(wire: &[u8]) -> Vec<(String, String)> {
+        let (request, body) = captured(wire);
+        extraction(&request, &body)
+            .points
+            .iter()
+            .map(|p| (p.id.as_str().to_owned(), p.value.clone()))
+            .collect()
+    }
+
+    fn value_of(points: &[(String, String)], id: &str) -> Option<String> {
+        points.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone())
+    }
+
+    /// One request with a URL- or path-like value (`/`, `+`, `%`) at every
+    /// location that reads one.
+    fn url_values() -> Vec<Vec<u8>> {
+        let body = "u=https%3A%2F%2Fh%2Fa%2Bb%25c&n=1";
+        let json = r#"{"u":"https://h/a+b%c","n":1}"#;
+        vec![
+            format!(
+                "POST /items/https%3A%2F%2Fh%2Fp%2Bq%25r/view?u=https%3A%2F%2Fh%2Fa%2Bb%25c&n=1 HTTP/1.1\r\nHost: t.example\r\nCookie: u=https://h/a+b%25c; n=1\r\nX-Api: https://h/a+b%c\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes(),
+            json_request(json),
+            xml_request("<r><u>https://h/a+b%c</u><n>1</n></r>"),
+        ]
+    }
+
+    /// Every point of every fixture: the value reads back as the captured
+    /// value then the tail, and every other point is as it was.
+    #[test]
+    fn every_point_reads_back_as_its_value_then_the_tail() {
+        let tail = "' AND '1'='1";
+        let mut count = 0;
+        for raw in fixtures().into_iter().chain(url_values()) {
+            let before = reread(&raw);
+            let (request, body) = captured(&raw);
+            let found = extraction(&request, &body);
+            for point in &found.points {
+                if point.location == Location::Multipart && point.file {
+                    continue; // a file name refuses a quote
+                }
+                let src = Source::new(&request, &body, &found.points);
+                let outcome =
+                    write_appended(&src, point, tail.as_bytes(), &Options::default(), None);
+                let Some(edited) = &outcome.edited else {
+                    assert!(
+                        matches!(
+                            outcome.report.skip,
+                            Some(SkipReason::ReadOnly | SkipReason::NoPlace)
+                        ) || !point.present,
+                        "{}: {:?}",
+                        point.id,
+                        outcome.report
+                    );
+                    continue;
+                };
+                let after = reread(&wire_of(edited));
+                let id = point.id.as_str();
+                assert_eq!(
+                    value_of(&after, id),
+                    Some(format!("{}{tail}", point.value)),
+                    "{id} in {}",
+                    text(&raw)
+                );
+                for (other, value) in &before {
+                    // A nested point's containers change with it.
+                    let related = other == id
+                        || other.starts_with(&format!("{id}>"))
+                        || id.starts_with(&format!("{other}>"));
+                    if !related {
+                        assert_eq!(
+                            value_of(&after, other).as_ref(),
+                            Some(value),
+                            "{other} changed by a write at {id}"
+                        );
+                    }
+                }
+                count += 1;
+            }
+        }
+        assert!(count > 40, "only {count} points were checked");
+    }
+
+    /// An empty tail writes the request exactly as captured.
+    #[test]
+    fn an_empty_tail_is_the_original_request() {
+        for raw in fixtures().into_iter().chain(url_values()) {
+            let (request, body) = captured(&raw);
+            let found = extraction(&request, &body);
+            for point in found.points.iter().filter(|p| p.present) {
+                let src = Source::new(&request, &body, &found.points);
+                let outcome = write_appended(&src, point, b"", &Options::default(), None);
+                if let Some(edited) = &outcome.edited {
+                    assert_eq!(text(&wire_of(edited)), text(&raw), "{}", point.id);
+                    assert!(
+                        outcome.report.notes.contains(&WriteNote::UnchangedOriginal),
+                        "{}",
+                        point.id
+                    );
+                }
+            }
+        }
+    }
+
+    /// A query value's `/`, `+` and `%` stay as captured (`%2F`, `%2B`,
+    /// `%25`); the tail's own `%27` is written as given. Joining the two
+    /// into one payload would write the `+` raw (a space to a form
+    /// decoder) and the `%` raw.
+    #[test]
+    fn a_query_value_keeps_its_escapes() {
+        let raw = &url_values()[0];
+        let (_, wire) = append(raw, "p1:query:u", b"%27 x");
+        let wire = text(&wire.unwrap_or_default());
+        assert!(
+            wire.starts_with(
+                "POST /items/https%3A%2F%2Fh%2Fp%2Bq%25r/view?u=https%3A%2F%2Fh%2Fa%2Bb%25c%27%20x&n=1 HTTP/1.1\r\n"
+            ),
+            "{wire}"
+        );
+        // The joined payload drifts: the `+` reads back as a space.
+        let (_, joined) = put(raw, "p1:query:u", b"https://h/a+b%c'");
+        let joined = reread(&joined.unwrap_or_default());
+        assert_eq!(
+            value_of(&joined, "p1:query:u").as_deref(),
+            Some("https://h/a b%c'")
+        );
+    }
+
+    /// A path segment's `%2F` stays `%2F`: the route keeps its segments.
+    /// Joined, the `/` is written raw and splits the segment.
+    #[test]
+    fn a_path_segment_keeps_its_slash_escaped() {
+        let raw = &url_values()[0];
+        let (_, wire) = append(raw, "p1:path:2", b"'");
+        let wire = text(&wire.unwrap_or_default());
+        assert!(
+            wire.starts_with("POST /items/https%3A%2F%2Fh%2Fp%2Bq%25r'/view?u="),
+            "{wire}"
+        );
+        let after = reread(wire.as_bytes());
+        assert_eq!(
+            value_of(&after, "p1:path:2").as_deref(),
+            Some("https://h/p+q%r'")
+        );
+        assert_eq!(value_of(&after, "p1:path:3").as_deref(), Some("view"));
+
+        let (_, joined) = put(raw, "p1:path:2", b"https://h/p+q%r'");
+        let joined = text(&joined.unwrap_or_default());
+        assert!(
+            joined.starts_with("POST /items/https://h/p+q%r'/view?"),
+            "{joined}"
+        );
+    }
+
+    /// A form value's `+` and `%` stay escaped; the tail's space is `%20`.
+    #[test]
+    fn a_form_value_keeps_its_escapes() {
+        let raw = &url_values()[0];
+        let (outcome, wire) = append(raw, "p1:form:u", b"' x");
+        assert!(outcome.written(), "{:?}", outcome.report);
+        let wire = text(&wire.unwrap_or_default());
+        assert!(
+            wire.ends_with("\r\n\r\nu=https%3A%2F%2Fh%2Fa%2Bb%25c'%20x&n=1"),
+            "{wire}"
+        );
+    }
+
+    /// Cookie and header values are not percent-decoded: the value goes as
+    /// captured, `%25` and all.
+    #[test]
+    fn cookie_and_header_values_go_as_captured() {
+        let raw = &url_values()[0];
+        let (_, wire) = append(raw, "p1:cookie:u", b"'");
+        assert!(text(&wire.unwrap_or_default()).contains("Cookie: u=https://h/a+b%25c'; n=1"));
+        let (_, wire) = append(raw, "p1:header:x-api", b"'");
+        assert!(text(&wire.unwrap_or_default()).contains("X-Api: https://h/a+b%c'\r\n"));
+    }
+
+    /// A captured `%` that is not an escape is closed when the tail would
+    /// complete it: `50%` then `41` is `50%2541`, not `50%41` (`50A`).
+    #[test]
+    fn an_open_percent_is_not_completed_by_the_tail() {
+        let raw = b"GET /s?q=50% HTTP/1.1\r\nHost: t.example\r\n\r\n";
+        let (_, wire) = append(raw, "p1:query:q", b"41");
+        let wire = wire.unwrap_or_default();
+        assert!(text(&wire).starts_with("GET /s?q=50%2541 HTTP/1.1"));
+        assert_eq!(
+            value_of(&reread(&wire), "p1:query:q").as_deref(),
+            Some("50%41")
+        );
+    }
+
+    /// Review cr-wbzw8t: extraction reads `extract::MAX_PATH` bytes of the
+    /// path, so a segment that crosses the cut is a point holding only its
+    /// prefix. An appended write there is refused, not written at the cut:
+    /// a cut in plain bytes and one inside a `%2F`, origin- and
+    /// absolute-form targets.
+    #[test]
+    fn a_segment_cut_by_the_path_limit_is_refused() {
+        use crate::points::extract::MAX_PATH;
+        for prefix in ["", "http://t.example"] {
+            // `/a/` then a long segment; the cut falls at MAX_PATH: among
+            // the `x`s, after the `%`, after the `%2`.
+            let lead = "/a/";
+            for (filler, cut_in) in [
+                (MAX_PATH, "plain bytes"),
+                (MAX_PATH - lead.len() - 1, "an escape after %"),
+                (MAX_PATH - lead.len() - 2, "an escape after %2"),
+            ] {
+                let filler = "x".repeat(filler);
+                let segment = format!("{filler}%2F%2Fmore");
+                let raw =
+                    format!("GET {prefix}{lead}{segment}/end HTTP/1.1\r\nHost: t.example\r\n\r\n");
+                let (request, body) = captured(raw.as_bytes());
+                let found = extraction(&request, &body);
+                let point = find(&found, "p1:path:2");
+                assert!(
+                    point.value.len() < segment.len(),
+                    "{cut_in}: the point should hold a prefix"
+                );
+                let src = Source::new(&request, &body, &found.points);
+                let outcome = write_appended(&src, point, b"'", &Options::default(), None);
+                assert_eq!(
+                    outcome.report.skip,
+                    Some(SkipReason::StalePoint),
+                    "{prefix} {cut_in}: {:?}",
+                    outcome.report
+                );
+                assert!(outcome.edited.is_none());
+            }
+        }
+        // The whole segment under the limit is written.
+        let raw =
+            b"GET http://t.example/a/b%2Fc;jsessionid=Z/end HTTP/1.1\r\nHost: t.example\r\n\r\n";
+        let (outcome, wire) = append(raw, "p1:path:2", b"'");
+        assert!(outcome.written(), "{:?}", outcome.report);
+        assert!(text(&wire.unwrap_or_default()).starts_with("GET /a/b%2Fc';jsessionid=Z/end "));
+    }
+
+    /// Review cr-wbzw8t round 2: a multipart value, a cookie or a header
+    /// whose captured bytes are not UTF-8 is held lossily (`0xFF` is
+    /// U+FFFD), so an appended write there is refused, not sent with the
+    /// replacement character; a plain write is not affected.
+    #[test]
+    fn a_value_that_is_not_utf8_is_refused_where_it_is_joined() {
+        let body: &[u8] =
+            b"--B\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhi\xFFthere\r\n--B--\r\n";
+        let mut multipart = format!(
+            "POST /m HTTP/1.1\r\nHost: t.example\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        multipart.extend_from_slice(body);
+        let head: &[u8] =
+            b"GET /h HTTP/1.1\r\nHost: t.example\r\nCookie: sid=a\xFFb; n=1\r\nX-Api: k\xFFey\r\n\r\n";
+        for (raw, id) in [
+            (&multipart[..], "p1:multipart:title"),
+            (head, "p1:cookie:sid"),
+            (head, "p1:header:x-api"),
+        ] {
+            let (request, body) = captured(raw);
+            let found = extraction(&request, &body);
+            let point = find(&found, id);
+            assert!(point.value.contains('\u{FFFD}'), "{id}: {:?}", point.value);
+            let (outcome, _) = append(raw, id, b"'");
+            assert_eq!(
+                outcome.report.skip,
+                Some(SkipReason::StalePoint),
+                "{id}: {:?}",
+                outcome.report
+            );
+            assert!(outcome.edited.is_none(), "{id}");
+            let (outcome, _) = put(raw, id, b"x");
+            assert!(outcome.written(), "{id}: {:?}", outcome.report);
+        }
+        // The other cookie and nothing else of the same request is affected.
+        let (outcome, _) = append(head, "p1:cookie:n", b"'");
+        assert!(outcome.written(), "{:?}", outcome.report);
+    }
+
+    /// Review cr-wbzw8t round 3: nested points. Base64 of bytes that are
+    /// not UTF-8 makes no nested point at all (the decoding is strict), so
+    /// there is nothing to append to. A nested point inside a cookie read
+    /// lossily (a `0xFF` beside it) is refused for an appended write; a
+    /// plain write still goes through.
+    #[test]
+    fn a_nested_point_over_a_lossy_value_is_refused() {
+        let binary = STANDARD.encode(b"{\"a\":\"\xFF\"}");
+        let raw = format!("GET /n?s={binary} HTTP/1.1\r\nHost: t.example\r\n\r\n");
+        let (request, body) = captured(raw.as_bytes());
+        let found = extraction(&request, &body);
+        assert!(
+            !found.points.iter().any(|p| p.location == Location::Nested),
+            "{:?}",
+            found
+                .points
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        let mut raw = b"GET /n HTTP/1.1\r\nHost: t.example\r\nCookie: d={\"a\":\"x\xFF\",\"n\":\"1\"}\r\n\r\n".to_vec();
+        let (request, body) = captured(&raw);
+        let found = extraction(&request, &body);
+        let Some(point) = found
+            .points
+            .iter()
+            .find(|p| p.location == Location::Nested && p.value == "1")
+        else {
+            panic!(
+                "no nested point: {:?}",
+                found
+                    .points
+                    .iter()
+                    .map(|p| p.id.as_str())
+                    .collect::<Vec<_>>()
+            );
+        };
+        let src = Source::new(&request, &body, &found.points);
+        let outcome = write_appended(&src, point, b"'", &Options::default(), None);
+        assert_eq!(
+            outcome.report.skip,
+            Some(SkipReason::StalePoint),
+            "{:?}",
+            outcome.report
+        );
+        let outcome = write(&src, point, b"2", &Options::default(), None);
+        assert!(outcome.written(), "{:?}", outcome.report);
+        // Without the 0xFF the same point takes an appended write.
+        raw.retain(|&b| b != 0xFF);
+        let (request, body) = captured(&raw);
+        let found = extraction(&request, &body);
+        let src = Source::new(&request, &body, &found.points);
+        let point = find(&found, point.id.as_str());
+        let outcome = write_appended(&src, point, b"'", &Options::default(), None);
+        assert!(outcome.written(), "{:?}", outcome.report);
+    }
+
+    /// Review cr-wbzw8t round 4: XML leaves and attributes are read lossily
+    /// too, and so is an XML value a nested point sits in.
+    #[test]
+    fn an_xml_value_that_is_not_utf8_is_refused() {
+        let body: &[u8] = b"<r a=\"v\xFFw\"><x>p\xFFq</x><d>{\"m\":\"y\xFF\",\"n\":\"1\"}</d></r>";
+        let mut raw = format!(
+            "POST /x HTTP/1.1\r\nHost: t.example\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(body);
+        let (request, body) = captured(&raw);
+        let found = extraction(&request, &body);
+        let ids: Vec<&str> = found.points.iter().map(|p| p.id.as_str()).collect();
+        let nested = found
+            .points
+            .iter()
+            .find(|p| p.location == Location::Nested && p.value == "1")
+            .unwrap_or_else(|| panic!("no nested point in {ids:?}"));
+        let cases = [
+            find(&found, "p1:xml:/r/x").clone(),
+            find(&found, "p1:xml:/r/@a").clone(),
+            nested.clone(),
+        ];
+        let src = Source::new(&request, &body, &found.points);
+        for point in &cases {
+            let outcome = write_appended(&src, point, b"'", &Options::default(), None);
+            assert_eq!(
+                outcome.report.skip,
+                Some(SkipReason::StalePoint),
+                "{}: {:?}",
+                point.id,
+                outcome.report
+            );
+            let outcome = write(&src, point, b"2", &Options::default(), None);
+            assert!(outcome.written(), "{}: {:?}", point.id, outcome.report);
+        }
+    }
+
+    /// Review cr-wbzw8t round 5: a query, form or path value read from bytes
+    /// that are not UTF-8 (`%FF`, `%FE`, a raw `0xFF`) holds U+FFFD, and
+    /// two such values read the same: an appended write there is refused.
+    #[test]
+    fn a_url_value_that_is_not_utf8_is_refused() {
+        let body = "u=a%FEb";
+        let mut raw = format!(
+            "POST /p/c%FFd/e?q=x%FFy HTTP/1.1\r\nHost: t.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(body.as_bytes());
+        for id in ["p1:query:q", "p1:form:u", "p1:path:2"] {
+            let (request, body) = captured(&raw);
+            let found = extraction(&request, &body);
+            assert!(find(&found, id).value.contains('\u{FFFD}'), "{id}");
+            let (outcome, _) = append(&raw, id, b"'");
+            assert_eq!(
+                outcome.report.skip,
+                Some(SkipReason::StalePoint),
+                "{id}: {:?}",
+                outcome.report
+            );
+            let (outcome, _) = put(&raw, id, b"x");
+            assert!(outcome.written(), "{id}: {:?}", outcome.report);
+        }
+        // A raw 0xFF byte in the query reads the same way.
+        let raw = b"GET /s?q=x\xFFy HTTP/1.1\r\nHost: t.example\r\n\r\n";
+        let (outcome, _) = append(raw, "p1:query:q", b"'");
+        assert_eq!(outcome.report.skip, Some(SkipReason::StalePoint));
+    }
+
+    /// A JSON number with a tail becomes a string, as a joined payload does.
+    #[test]
+    fn a_json_number_with_a_tail_is_a_string() {
+        let (outcome, wire) = append(&json_request(JSON), "p1:json:$.user.age", b"'");
+        assert!(outcome.report.notes.contains(&WriteNote::JsonString));
+        assert!(text(&wire.unwrap_or_default()).contains(r#""age":"30'""#));
+    }
+}

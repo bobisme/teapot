@@ -41,6 +41,40 @@ pub fn minimal(payload: &[u8], also: &[u8]) -> (Vec<u8>, usize) {
     (out, escaped)
 }
 
+/// `captured` (a value's bytes as captured in a query, form or path) then
+/// `tail` (already escaped), for a payload written after the captured value
+/// (bn-10kc). The captured bytes go as they are, so the value reads as it
+/// did under any decoder: a `/` that was `%2F` stays `%2F`, a `+` that was
+/// `%2B` stays `%2B`, a `%` that was `%25` stays `%25`. The one change: a
+/// `%` at the end of `captured` that is not an escape (`50%`, `%4`) would
+/// become one with the tail's first bytes (`50%` then `41`), so that `%` is
+/// written `%25` -- the value still reads the same, and it is counted in
+/// `escaped`.
+pub fn after_captured(captured: &[u8], tail: &[u8], mut escaped: usize) -> (Vec<u8>, usize) {
+    let hex = |b: Option<&u8>| b.is_some_and(u8::is_ascii_hexdigit);
+    let n = captured.len();
+    // Where a `%` sits that the tail would complete into an escape.
+    let open = if n >= 1 && captured[n - 1] == b'%' && hex(tail.first()) && hex(tail.get(1)) {
+        Some(n - 1)
+    } else if n >= 2 && captured[n - 2] == b'%' && hex(captured.get(n - 1)) && hex(tail.first()) {
+        Some(n - 2)
+    } else {
+        None
+    };
+    let mut out = Vec::with_capacity(captured.len() + tail.len() + 2);
+    match open {
+        Some(at) => {
+            out.extend_from_slice(&captured[..at]);
+            out.extend_from_slice(b"%25");
+            out.extend_from_slice(&captured[at + 1..]);
+            escaped += 1;
+        }
+        None => out.extend_from_slice(captured),
+    }
+    out.extend_from_slice(tail);
+    (out, escaped)
+}
+
 /// Percent-escapes everything but the unreserved characters: for a value
 /// that is decoded text (what a nested rewrite gives for a query, form or
 /// path value), so `%` and `+` are escaped too.
@@ -136,6 +170,20 @@ mod tests {
         let (out, n) = minimal(b"a b&c#d%41+e\xc3\xa9'\"<>", b"&#");
         assert_eq!(out, b"a%20b%26c%23d%41+e%C3%A9'\"<>");
         assert_eq!(n, 5);
+    }
+
+    #[test]
+    fn captured_bytes_go_first_and_an_open_percent_is_closed() {
+        assert_eq!(
+            after_captured(b"a%2Fb%2Bc%25", b"%27", 1),
+            (b"a%2Fb%2Bc%25%27".to_vec(), 1)
+        );
+        // `50%` then `41`: the `%` would start `%41` (an `A`).
+        assert_eq!(after_captured(b"50%", b"41", 0), (b"50%2541".to_vec(), 1));
+        assert_eq!(after_captured(b"x%4", b"1", 0), (b"x%2541".to_vec(), 1));
+        // A tail that cannot complete it leaves the `%` alone.
+        assert_eq!(after_captured(b"50%", b"'", 0), (b"50%'".to_vec(), 0));
+        assert_eq!(after_captured(b"", b"'", 0), (b"'".to_vec(), 0));
     }
 
     #[test]

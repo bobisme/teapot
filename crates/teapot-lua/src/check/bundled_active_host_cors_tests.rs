@@ -208,6 +208,7 @@ fn run(
     host.submit(Job {
         id,
         kind: JobKind::Active(Box::new(ActiveCall {
+            macro_target: false,
             script: SCRIPT.to_owned(),
             check: check.to_owned(),
             flow: Arc::new(snap),

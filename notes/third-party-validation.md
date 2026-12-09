@@ -39,7 +39,7 @@ scan (GET only, then every method), `authz compare` and export findings.
 
 | Found | Fixed by |
 | --- | --- |
-| G1 to G4 (SQL injection shapes) | bn-a86r. The URL and path part of G4 is still open: bn-10kc |
+| G1 to G4 (SQL injection shapes) | bn-a86r; the URL and path part of G4: bn-10kc (not on `--macro` scans) |
 | G5 to G8 (redirect, traversal, Node frames, listings) | bn-35jk |
 | G9, G10, G12, G14 (stack traces in scan answers) and the passive false positives | bn-g3fx |
 | G13 and bug 5 (crawler and `<base href>`) | bn-2ixs |

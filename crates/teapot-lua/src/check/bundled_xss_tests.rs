@@ -233,6 +233,7 @@ fn run(page: Page, probe: Option<Json>, ceiling: usize) -> Outcome {
     host.submit(Job {
         id,
         kind: JobKind::Active(Box::new(ActiveCall {
+            macro_target: false,
             script: "active-xss".to_owned(),
             check: "xss.reflected".to_owned(),
             flow: Arc::new(snap),

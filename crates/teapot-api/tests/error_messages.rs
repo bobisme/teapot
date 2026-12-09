@@ -630,7 +630,17 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/fuzz/rules.rs", "cut", SLICE),
     ("teapot-core/src/fuzz/payloads.rs", "next_line", SLICE),
     ("teapot-core/src/points/write/direct.rs", "splice", SLICE),
+    (
+        "teapot-core/src/points/write/encode.rs",
+        "after_captured",
+        SLICE,
+    ),
     ("teapot-core/src/points/write/direct.rs", "of", SLICE),
+    (
+        "teapot-core/src/points/write/direct.rs",
+        "whole_segment",
+        SLICE,
+    ),
     (
         "teapot-core/src/points/write/direct.rs",
         "filename_range",

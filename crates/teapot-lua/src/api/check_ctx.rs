@@ -7,8 +7,9 @@
 //! | Member | What |
 //! |---|---|
 //! | `ctx.check` | the check's id |
+//! | `ctx.macro` | true when the endpoint is a macro step (`scan start --macro`): an `append` edit is refused there (`macro-target`, bn-10kc) |
 //! | `ctx.point` | the point under test: `id`, `location`, `name`, `class`, `value` (the original, decoded), `present`, `file`, `encoding` (a nested point's chain), `probe` (the probe stage's result, or nil); `nil` for a run with no point |
-//! | `ctx.point:with(payload, {jwt = false, document = false})` | the point with `payload` written in: an edit for `ctx:send` (nothing is sent yet); `document = true` replaces an XML point's whole document |
+//! | `ctx.point:with(payload, {jwt = false, document = false, append = false})` | the point with `payload` written in: an edit for `ctx:send` (nothing is sent yet); `document = true` replaces an XML point's whole document; `append = true` writes `payload` after the point's value, which goes exactly as captured (bn-10kc) |
 //! | `ctx.flow` | the endpoint's base flow, read only (as `t.flows.get` gives it) |
 //! | `ctx:send(edit)` | sends the edit through the scan job: a response object (below) |
 //! | `ctx:baseline()` | the point's baseline: the scan's, or the unmodified request sent `baselines` times |
@@ -214,8 +215,8 @@ pub const REFERENCE: [ApiEntry; 9] = [
     ApiEntry {
         name: "ctx.point:with",
         availability: Availability::CheckOnly,
-        signature: "local edit = ctx.point:with(payload, {jwt = false, document = false})",
-        summary: "The point with payload (a string of bytes, at most 4 MiB) written in, for ctx:send: nothing is sent yet. The bytes go in as given with only the escaping the location needs; jwt = true writes inside a JWT payload (read-only otherwise); document = true replaces the whole request body and is accepted only at an XML point.",
+        signature: "local edit = ctx.point:with(payload, {jwt = false, document = false, append = false})",
+        summary: "The point with payload (a string of bytes, at most 4 MiB) written in, for ctx:send: nothing is sent yet. The bytes go in as given with only the escaping the location needs; jwt = true writes inside a JWT payload (read-only otherwise); document = true replaces the whole request body and is accepted only at an XML point; append = true writes payload after the point's value, and the value goes exactly as captured (a query's %2B, a path segment's %2F stay so), where joining value .. payload would write the decoded value back and can change it. An empty payload with append = true is the request as captured. On a macro scan (ctx.macro is true) every send is built from a fresh run of the macro, and an append edit is refused (macro-target): write value .. payload there.",
     },
     ApiEntry {
         name: "ctx.flow",
@@ -277,6 +278,11 @@ pub struct ActiveCall {
     pub point: Option<Point>,
     /// What the probe stage saw at the point (bn-2x8g), as JSON.
     pub probe: Option<serde_json::Value>,
+    /// bn-10kc: the endpoint is a macro step (`scan start --macro`): every
+    /// send is built from a fresh run of the macro, and the engine refuses
+    /// an `append` edit there (`macro-target`). Lua reads it as
+    /// `ctx.macro`.
+    pub macro_target: bool,
 }
 
 impl fmt::Debug for ActiveCall {
@@ -287,6 +293,7 @@ impl fmt::Debug for ActiveCall {
             .field("flow", &self.flow.flow.id)
             .field("point", &self.point.as_ref().map(|p| p.id.as_str()))
             .field("probe", &self.probe.is_some())
+            .field("macro_target", &self.macro_target)
             .finish()
     }
 }
@@ -373,6 +380,9 @@ pub struct PointEdit {
     pub jwt: bool,
     /// Replace the whole XML document instead of the selected XML leaf.
     pub document: bool,
+    /// The payload goes after the point's captured value, which is written
+    /// as captured (`write::write_appended`, bn-10kc).
+    pub append: bool,
 }
 
 impl fmt::Debug for PointEdit {
@@ -381,6 +391,7 @@ impl fmt::Debug for PointEdit {
             .field("payload", &format_args!("<{} bytes>", self.payload.len()))
             .field("jwt", &self.jwt)
             .field("document", &self.document)
+            .field("append", &self.append)
             .finish()
     }
 }
@@ -621,6 +632,7 @@ pub fn job(lua: &Lua, call: &ActiveCall) -> mlua::Result<Function> {
 pub fn ctx_object(lua: &Lua, call: &ActiveCall) -> mlua::Result<Table> {
     let ctx = lua.create_table()?;
     ctx.set("check", call.check.as_str())?;
+    ctx.set("macro", call.macro_target)?;
     ctx.set("flow", crate::flow::flow_object(lua, (*call.flow).clone())?)?;
     if let Some(point) = &call.point {
         ctx.set("point", point_table(lua, point, call.probe.as_ref())?)?;
@@ -695,46 +707,43 @@ fn with(_: &Lua, args: MultiValue) -> mlua::Result<EditUd> {
             ),
         ));
     }
-    let (jwt, document) = match args.next() {
-        None | Some(Value::Nil) => (false, false),
+    let (jwt, document, append) = match args.next() {
+        None | Some(Value::Nil) => (false, false, false),
         Some(Value::Table(opts)) => {
             for pair in opts.pairs::<Value, Value>().take(8) {
                 let (key, _) = pair?;
-                let ok = matches!(&key, Value::String(s) if matches!(s.as_bytes().as_ref(), b"jwt" | b"document"));
+                let ok = matches!(&key, Value::String(s) if matches!(s.as_bytes().as_ref(), b"jwt" | b"document" | b"append"));
                 if !ok {
                     return Err(bad(
                         "ctx.point:with",
-                        "the options table takes `jwt` and `document` only".to_owned(),
+                        "the options table takes `jwt`, `document` and `append` only".to_owned(),
                     ));
                 }
             }
-            let jwt = match opts.get::<Value>("jwt")? {
-                Value::Nil => false,
-                Value::Boolean(b) => b,
-                other => {
-                    return Err(bad(
+            let flag = |name: &str| -> mlua::Result<bool> {
+                match opts.get::<Value>(name)? {
+                    Value::Nil => Ok(false),
+                    Value::Boolean(b) => Ok(b),
+                    other => Err(bad(
                         "ctx.point:with",
-                        format!("`jwt` is true or false, not {}", other.type_name()),
-                    ));
+                        format!("`{name}` is true or false, not {}", other.type_name()),
+                    )),
                 }
             };
-            let document = match opts.get::<Value>("document")? {
-                Value::Nil => false,
-                Value::Boolean(b) => b,
-                other => {
-                    return Err(bad(
-                        "ctx.point:with",
-                        format!("`document` is true or false, not {}", other.type_name()),
-                    ));
-                }
-            };
+            let (jwt, document, append) = (flag("jwt")?, flag("document")?, flag("append")?);
             if jwt && document {
                 return Err(bad(
                     "ctx.point:with",
                     "`jwt` and `document` cannot both be true".to_owned(),
                 ));
             }
-            (jwt, document)
+            if document && append {
+                return Err(bad(
+                    "ctx.point:with",
+                    "`document` and `append` cannot both be true".to_owned(),
+                ));
+            }
+            (jwt, document, append)
         }
         Some(other) => {
             return Err(bad(
@@ -747,6 +756,7 @@ fn with(_: &Lua, args: MultiValue) -> mlua::Result<EditUd> {
         payload,
         jwt,
         document,
+        append,
     }))
 }
 
@@ -875,6 +885,7 @@ fn timing_payload(value: &Value, what: &str) -> mlua::Result<PointEdit> {
                 payload,
                 jwt: false,
                 document: false,
+                append: false,
             })
         }
         Value::UserData(ud) => ud.borrow::<EditUd>().map(|e| e.0.clone()).map_err(|_| {

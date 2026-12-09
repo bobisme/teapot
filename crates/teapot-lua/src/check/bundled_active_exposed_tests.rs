@@ -243,6 +243,7 @@ fn run_at(method: &str, target: &str, at: &str, ceiling: Option<usize>, site: Si
     host.submit(Job {
         id: JobId(1),
         kind: JobKind::Active(Box::new(ActiveCall {
+            macro_target: false,
             script: "active-exposed".to_owned(),
             check: CHECK.to_owned(),
             flow: Arc::new(snap),

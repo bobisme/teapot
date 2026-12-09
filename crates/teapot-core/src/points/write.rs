@@ -38,6 +38,29 @@
 //! A value a nested rewrite computed is decoded text, so it is fully
 //! percent-encoded where it lands in a query, form or path.
 //!
+//! # After the captured value
+//!
+//! A check that tests the point's own value with something after it
+//! (`value'`, `value AND 1=1`) cannot join the two into one payload and
+//! keep the value: the value is decoded text, and a query or form `%2B`
+//! written back as `+` reads as a space, a path segment's `%2F` written as
+//! `/` splits the route, a `%25` written as `%` starts an escape.
+//! [`write_appended`] (bn-10kc) takes only the tail. In a query, form or
+//! path the value's bytes go exactly as captured, then the tail escaped as
+//! a payload is (the table above); the one change is a `%` at the very end
+//! of the captured bytes that the tail would complete into an escape
+//! (`50%` then `41`), written `%25`. Everywhere else (JSON, XML, multipart,
+//! cookie, header, a nested point) the value and the tail are joined and
+//! written as one payload: those writers keep a value as it reads. An empty
+//! tail writes the request as captured. Where value and tail are joined, a
+//! value read lossily (bytes that were not UTF-8 hold U+FFFD) would not go
+//! as captured: an appended write at a point whose value, or for a nested
+//! point whose outermost point's value, holds U+FFFD is refused
+//! ([`SkipReason::StalePoint`], review cr-wbzw8t rounds 2 to 4). A path point whose segment crosses
+//! the extraction's path limit holds only the segment's start; an appended
+//! write there is refused ([`SkipReason::StalePoint`], review cr-wbzw8t),
+//! since the tail would land inside the segment.
+//!
 //! # Raw payload mode
 //!
 //! The escapes and refusals of bn-26rd keep a written request one that
@@ -448,6 +471,34 @@ pub fn write(
     options: &Options,
     markers: Option<&mut Markers>,
 ) -> Outcome {
+    write_at(src, point, payload, *options, markers, false)
+}
+
+/// Writes `tail` after the point's captured value (bn-10kc).
+///
+/// The value goes exactly as captured, and `tail` is escaped as [`write`]
+/// escapes a payload (module docs, "After the captured value"). An empty
+/// `tail` writes the request as captured. Otherwise as [`write`]; the
+/// report's `payload_len` is the tail's.
+#[must_use]
+pub fn write_appended(
+    src: &Source<'_>,
+    point: &Point,
+    tail: &[u8],
+    options: &Options,
+    markers: Option<&mut Markers>,
+) -> Outcome {
+    write_at(src, point, tail, *options, markers, true)
+}
+
+fn write_at(
+    src: &Source<'_>,
+    point: &Point,
+    payload: &[u8],
+    options: Options,
+    markers: Option<&mut Markers>,
+    append: bool,
+) -> Outcome {
     if payload.len() > MAX_PAYLOAD {
         return Outcome::skipped(
             point,
@@ -487,7 +538,30 @@ pub fn write(
     } else {
         payload
     };
-    let mut outcome = write_bytes(src, point, sent, *options);
+    if append && !captured_whole(src, point) {
+        return Outcome::skipped(
+            point,
+            payload.len(),
+            SkipReason::StalePoint,
+            "the point holds the captured value cut or read lossily (bytes that are not UTF-8), \
+             so a payload after it would not follow the value the check read",
+        );
+    }
+    let joined;
+    let (sent, append) = if append && !url_encoded(point.location) {
+        match joined_value(point, sent) {
+            Ok(value) => {
+                joined = value;
+                (&joined[..], false)
+            }
+            Err((reason, detail)) => {
+                return Outcome::skipped(point, payload.len(), reason, detail);
+            }
+        }
+    } else {
+        (sent, append)
+    };
+    let mut outcome = write_bytes(src, point, sent, options, append);
     outcome.report.payload_len = payload.len();
     if let Some((token, markers)) = token
         && outcome.written()
@@ -535,8 +609,75 @@ fn host_refusal(src: &Source<'_>, point: &Point, payload_len: usize) -> Option<O
     ))
 }
 
-/// The write of exactly `bytes`, with no marker.
-fn write_bytes(src: &Source<'_>, point: &Point, bytes: &[u8], options: Options) -> Outcome {
+/// bn-10kc (review cr-wbzw8t rounds 2 to 5): false when the point may hold
+/// its captured value changed or cut, so a check that read the value
+/// cannot know what its tail follows. A value cut at [`MAX_POINT_VALUE`]
+/// is refused. Every extractor that reads bytes into a point's text does
+/// it with `String::from_utf8_lossy` (multipart values and file names,
+/// cookies, headers, XML leaves and attributes, the query, form and path
+/// decoders), and JSON and the nested decoders read strictly (bytes that
+/// are not UTF-8 make no point). So a value that was not UTF-8 always holds
+/// U+FFFD, and any value holding U+FFFD is refused: the point's own (in a
+/// query, form or path too, round 5: `%FF` and `%FE` both read U+FFFD, so
+/// the engine's equality check could not tell them apart) and, for a nested point, its
+/// outermost point's, which the rewrite rebuilds the request from (a
+/// query, form or path outer value included). A capture with a real
+/// U+FFFD is refused too; that is the price of one rule for every reader.
+fn captured_whole(src: &Source<'_>, point: &Point) -> bool {
+    const LOSSY: char = '\u{FFFD}';
+    if point.value.contains(LOSSY) || point.value.len() + 4 >= MAX_POINT_VALUE {
+        return false;
+    }
+    let Address::Nested { outer, .. } = &point.address else {
+        return true;
+    };
+    let mut step: &super::Step = outer;
+    while let Address::Nested { outer, .. } = &step.address {
+        step = outer;
+    }
+    // The outermost point of this request; not found, the rewrite refuses.
+    src.points
+        .iter()
+        .find(|p| p.location == step.location && p.address == step.address)
+        .is_none_or(|outermost| !outermost.value.contains(LOSSY))
+}
+
+/// bn-10kc: an appended write where the value is not percent-decoded text
+/// (JSON, XML, multipart, cookie, header, nested) is the value and the tail
+/// joined: those writers already keep a value as it reads.
+fn joined_value(point: &Point, tail: &[u8]) -> Result<Vec<u8>, (SkipReason, String)> {
+    if point.value.len() + 4 >= MAX_POINT_VALUE {
+        return Err((
+            SkipReason::ResultTooLarge,
+            "the point's value was cut, so it cannot be written in full before the payload"
+                .to_owned(),
+        ));
+    }
+    let joined = [point.value.as_bytes(), tail].concat();
+    if joined.len() > MAX_PAYLOAD {
+        return Err((
+            SkipReason::PayloadTooLarge,
+            format!("the value and the payload are over {MAX_PAYLOAD} bytes"),
+        ));
+    }
+    Ok(joined)
+}
+
+/// True for a location whose captured value is percent-decoded text: an
+/// appended write splices the captured bytes there (bn-10kc).
+const fn url_encoded(location: Location) -> bool {
+    matches!(location, Location::Query | Location::Form | Location::Path)
+}
+
+/// The write of exactly `bytes` (after the captured value when `append`),
+/// with no marker.
+fn write_bytes(
+    src: &Source<'_>,
+    point: &Point,
+    bytes: &[u8],
+    options: Options,
+    append: bool,
+) -> Outcome {
     let skip = |reason, detail: String| Outcome::skipped(point, bytes.len(), reason, detail);
     // A request with no line cannot be serialised, whatever the point: a
     // header or cookie write would be a request that is never sendable
@@ -580,18 +721,23 @@ fn write_bytes(src: &Source<'_>, point: &Point, bytes: &[u8], options: Options) 
             nested_value.as_bytes(),
             direct::Mode::Decoded,
         )
+    } else if append {
+        (point, bytes, direct::Mode::After)
     } else {
         (point, bytes, direct::Mode::Payload)
     };
 
-    let unchanged = target.value.as_bytes() == value && target.value.len() + 4 < MAX_POINT_VALUE;
+    let unchanged = (mode == direct::Mode::After && value.is_empty())
+        || (mode != direct::Mode::After
+            && target.value.as_bytes() == value
+            && target.value.len() + 4 < MAX_POINT_VALUE);
     let (line, headers, body, mut direct_notes) = if unchanged {
         notes.push(WriteNote::UnchangedOriginal);
         (None, None, None, Vec::new())
     } else {
         // Raw payload mode is for the payload's own bytes: a nested value is
         // decoded text, fully encoded where it lands, so it changes nothing.
-        let raw = options.raw && mode == direct::Mode::Payload;
+        let raw = options.raw && mode != direct::Mode::Decoded;
         match direct::write(src, target, value, mode, raw) {
             Ok(changes) => (changes.line, changes.headers, changes.body, changes.notes),
             Err(refused) => return skip(refused.reason, refused.detail),

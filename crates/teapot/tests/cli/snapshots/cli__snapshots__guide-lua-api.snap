@@ -600,8 +600,8 @@ ctx.point  [check]
   The insertion point an active check's run(ctx) tests (a scan calls run once per endpoint and point): its stable id (p1:query:id), location, name, class (query, body, path, cookie, header, ambient), the original value (decoded), present (false for a configured header the request lacks), file (a multipart file name), encoding (a nested point's chain, outermost first) and probe (what the scan's probe stage saw, or nil). nil for a run with no point.
 
 ctx.point:with  [check]
-  local edit = ctx.point:with(payload, {jwt = false, document = false})
-  The point with payload (a string of bytes, at most 4 MiB) written in, for ctx:send: nothing is sent yet. The bytes go in as given with only the escaping the location needs; jwt = true writes inside a JWT payload (read-only otherwise); document = true replaces the whole request body and is accepted only at an XML point.
+  local edit = ctx.point:with(payload, {jwt = false, document = false, append = false})
+  The point with payload (a string of bytes, at most 4 MiB) written in, for ctx:send: nothing is sent yet. The bytes go in as given with only the escaping the location needs; jwt = true writes inside a JWT payload (read-only otherwise); document = true replaces the whole request body and is accepted only at an XML point; append = true writes payload after the point's value, and the value goes exactly as captured (a query's %2B, a path segment's %2F stay so), where joining value .. payload would write the decoded value back and can change it. An empty payload with append = true is the request as captured. On a macro scan (ctx.macro is true) every send is built from a fresh run of the macro, and an append edit is refused (macro-target): write value .. payload there.
 
 ctx.flow  [check]
   ctx.flow

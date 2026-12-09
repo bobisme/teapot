@@ -237,6 +237,7 @@ fn run_timed(result: TimingResult) -> (Option<TimingRequest>, Vec<ReportRequest>
     host.submit(Job {
         id: JobId(1),
         kind: JobKind::Active(Box::new(ActiveCall {
+            macro_target: false,
             script: "active-oscmd".to_owned(),
             check: CHECK.to_owned(),
             flow: Arc::new(snap),

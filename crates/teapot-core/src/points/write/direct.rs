@@ -25,6 +25,9 @@ pub enum Mode {
     /// Decoded text (what a nested rewrite gives for the outermost point):
     /// percent-encode all but the unreserved characters.
     Decoded,
+    /// A payload after the point's captured value (bn-10kc): the captured
+    /// bytes as they are, then the payload escaped as [`Mode::Payload`].
+    After,
 }
 
 /// What a write changed.
@@ -245,10 +248,16 @@ fn check_raw(raw: &[u8], point: &Point) -> Result<()> {
     }
 }
 
-fn encode_url(value: &[u8], mode: Mode, also: &[u8]) -> (Vec<u8>, usize) {
+/// `value` encoded for a query, form or path whose captured value bytes
+/// are `captured`.
+fn encode_url(captured: &[u8], value: &[u8], mode: Mode, also: &[u8]) -> (Vec<u8>, usize) {
     match mode {
         Mode::Payload => encode::minimal(value, also),
         Mode::Decoded => encode::full(value),
+        Mode::After => {
+            let (tail, escaped) = encode::minimal(value, also);
+            encode::after_captured(captured, &tail, escaped)
+        }
     }
 }
 
@@ -270,7 +279,7 @@ fn query(
     check_raw(&target[start..end], point)?;
     // bn-1iab: raw payload mode writes a `;` as it is.
     let also: &[u8] = if raw { b"&#" } else { b"&#;" };
-    let (enc, escaped) = encode_url(value, mode, also);
+    let (enc, escaped) = encode_url(&target[start..end], value, mode, also);
     let enc = with_equals(target, start, end, enc);
     let spliced = splice(target, start, end, &enc);
     // bn-26rd (review th-es91ee): the result is read again, and refused if
@@ -310,9 +319,50 @@ fn path(
     let target = line.target.as_bytes();
     let layout = Layout::of(target);
     let (start, end) = ranged(point, Part::Path, layout.path.0, layout.path.1)?;
-    let (enc, escaped) = encode_url(value, mode, b"?#");
+    if mode == Mode::After {
+        whole_segment(target, layout.path.1, (start, end), point)?;
+    }
+    let (enc, escaped) = encode_url(&target[start..end], value, mode, b"?#");
     changes.line = Some(with_target(line, splice(target, start, end, &enc)));
     Ok(escaped)
+}
+
+/// bn-10kc (review cr-wbzw8t): an appended path write keeps the captured
+/// bytes `start..end` only when they are the whole segment and decode to
+/// the point's value. Extraction reads at most `extract::MAX_PATH` bytes
+/// of the path, so a segment that crosses that cut is a point holding only
+/// its prefix: a tail written at the span's end would land inside the
+/// segment, before bytes the value never saw (a cut inside `%2F` is worse:
+/// the tail would complete the escape). So the span must end where the
+/// segment does (`path_end` is the path's own end, before `?` or `#`):
+/// at a `/`, at the end of the path, or at a `;jsessionid=` extraction
+/// leaves out of every segment's value. Anything else is refused.
+fn whole_segment(
+    target: &[u8],
+    path_end: usize,
+    (start, end): (usize, usize),
+    point: &Point,
+) -> Result<()> {
+    const SESSION: &[u8] = b";jsessionid=";
+    let rest = target.get(end..path_end).unwrap_or_default();
+    let at_end = rest.is_empty()
+        || rest.first() == Some(&b'/')
+        || rest
+            .get(..SESSION.len())
+            .is_some_and(|r| r.eq_ignore_ascii_case(SESSION));
+    if !at_end {
+        return Err(Refused::stale(
+            "the point holds only the start of its path segment (the path is longer than \
+             extraction reads): a payload after it would land inside the segment",
+        ));
+    }
+    let decoded = crate::points::extract::path_decode(&target[start..end]);
+    if String::from_utf8_lossy(&decoded) != point.value {
+        return Err(Refused::stale(
+            "the bytes at the point are not the point's value: its points are of another request",
+        ));
+    }
+    Ok(())
 }
 
 fn form(
@@ -327,7 +377,7 @@ fn form(
     check_raw(&src.body[start..end], point)?;
     // bn-1iab: raw payload mode writes a `;` as it is.
     let also: &[u8] = if raw { b"&" } else { b"&;" };
-    let (enc, escaped) = encode_url(value, mode, also);
+    let (enc, escaped) = encode_url(&src.body[start..end], value, mode, also);
     let enc = with_equals(src.body, start, end, enc);
     let spliced = splice(src.body, start, end, &enc);
     // bn-26rd (review th-es91ee): the form is read again, and refused if it

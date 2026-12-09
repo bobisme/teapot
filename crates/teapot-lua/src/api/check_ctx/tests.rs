@@ -302,6 +302,7 @@ fn active(id: u64, check: &str, results: &mpsc::Sender<(JobId, JobResult)>) -> J
     Job {
         id,
         kind: JobKind::Active(Box::new(ActiveCall {
+            macro_target: false,
             script: "probe".to_owned(),
             check: check.to_owned(),
             flow: Arc::new(snap),
@@ -506,6 +507,7 @@ fn debug_shows_sizes_never_bytes() {
         payload: b"secret-token-value".to_vec(),
         jwt: false,
         document: false,
+        append: false,
     };
     let text = format!("{edit:?}");
     assert!(!text.contains("secret"), "{text}");
@@ -519,6 +521,7 @@ fn debug_shows_sizes_never_bytes() {
         .next()
         .expect("a point");
     let call = ActiveCall {
+        macro_target: false,
         script: "s".to_owned(),
         check: "a.b".to_owned(),
         flow: Arc::new(snap),

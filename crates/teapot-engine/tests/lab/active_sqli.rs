@@ -390,3 +390,191 @@ fn a_driver_only_error_page_is_stored_as_its_own_tentative_lead() {
     );
     lab.stop();
 }
+
+/// `%XX` decoded; with `plus`, a `+` is a space (a query or form decoder).
+fn decode(raw: &str, plus: bool) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = |i: usize| {
+            bytes
+                .get(i)
+                .and_then(|&b| char::from(b).to_digit(16))
+                .and_then(|d| u8::try_from(d).ok())
+        };
+        match bytes[at] {
+            b'%' if hex(at + 1).is_some() && hex(at + 2).is_some() => {
+                out.push(hex(at + 1).unwrap_or(0) * 16 + hex(at + 2).unwrap_or(0));
+                at += 3;
+                continue;
+            }
+            b'+' if plus => out.push(b' '),
+            b => out.push(b),
+        }
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// bn-10kc: the captured route's URL-valued segment and query value.
+const SEGMENT: &str = "https://h/p+q%r";
+const QUERY: &str = "https://h/a+b%c";
+
+/// A tiny origin with an error-based SQL injection behind a URL-valued
+/// path segment and a URL-valued query value, which answers the database
+/// error only when the request reaches the captured route
+/// (`/items/<segment>/find`, three segments) and the value read there
+/// starts with the captured value: a probe that split the route (a raw `/`)
+/// or changed the value (a raw `+` read as a space, a raw `%`) gets a 404
+/// or a plain 200. Every target it saw goes to `seen`.
+fn url_valued_origin(seen: mpsc::Sender<String>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let target = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+            let _ = seen.send(target.clone());
+            let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+            let segments: Vec<&str> = path.split('/').collect();
+            let q = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("q="))
+                .map_or_else(String::new, |v| decode(v, true));
+            let odd = |value: &str, base: &str| {
+                value
+                    .strip_prefix(base)
+                    .is_some_and(|rest| rest.matches('\'').count() % 2 == 1)
+            };
+            let (status, body) = match segments.as_slice() {
+                ["", "items", segment, "find"] => {
+                    if odd(&decode(segment, false), SEGMENT) || odd(&q, QUERY) {
+                        (
+                            "500 Internal Server Error",
+                            "You have an error in your SQL syntax; check the manual near line 1",
+                        )
+                    } else {
+                        ("200 OK", "{\"items\":[]}")
+                    }
+                }
+                _ => ("404 Not Found", "no route"),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    addr
+}
+
+/// bn-10kc: a URL-valued path segment (`%2F`, `%2B`, `%25`) and a
+/// URL-valued query value are probed, and every probe reaches the captured
+/// route with the captured value: the origin answers its SQL error only
+/// there, and sees no other route.
+#[test]
+fn url_valued_path_and_query_bases_are_probed_on_the_captured_route() {
+    let lab = Lab::start();
+    let (tx, seen) = mpsc::channel();
+    let origin = url_valued_origin(tx);
+    let path = "/items/https%3A%2F%2Fh%2Fp%2Bq%25r/find?q=https%3A%2F%2Fh%2Fa%2Bb%25c";
+    let flow = {
+        let mut stream = TcpStream::connect(lab.started.listener).expect("connect");
+        stream.set_read_timeout(Some(GUARD)).expect("guard");
+        write!(
+            stream,
+            "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
+        )
+        .expect("write");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).expect("read");
+        assert!(
+            reply.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        let deadline = Instant::now() + GUARD;
+        loop {
+            let id = lab.query("SELECT coalesce(max(flow_id), 0) FROM messages");
+            let flow = FlowId(u64::try_from(id).expect("flow id"));
+            if id > 0
+                && matches!(
+                    flows::get(&*lab.started.engine, flow),
+                    Ok(OpValue::Flow(snapshot)) if snapshot.flow.response.is_some()
+                )
+            {
+                break flow;
+            }
+            assert!(Instant::now() < deadline, "flow was never stored");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let report = lab
+        .call(
+            "scan.start",
+            &json!({"target": flow.0.to_string(), "checks": "sqli.error",
+                    "profile": "thorough", "points": "query,path", "wait": true}),
+        )
+        .expect("scan")
+        .value;
+    assert_eq!(report["state"], "completed", "{report}");
+    let active = "FROM findings WHERE source = 'active' AND check_id = 'sqli.error'";
+    assert_eq!(
+        lab.text(&format!(
+            "SELECT group_concat(point_id, ',') FROM (SELECT point_id {active} ORDER BY point_id)"
+        )),
+        "p1:path:2,p1:query:q",
+        "{report}"
+    );
+    // The SQL probes at the two URL-valued points are the requests with a
+    // quote there and no `<>` (the probe stage's marker; it and the `items`
+    // segment's probes are not under test): each stays on the
+    // three-segment route with the captured value first.
+    let targets: Vec<String> = seen.try_iter().collect();
+    let mut probes = (0, 0);
+    for target in targets
+        .iter()
+        .filter(|t| !t.contains('<') && !t.contains("%3C"))
+    {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let segments: Vec<&str> = path.split('/').collect();
+        let q = query
+            .strip_prefix("q=")
+            .map_or_else(String::new, |v| decode(v, true));
+        let segment = segments
+            .get(2)
+            .map_or_else(String::new, |s| decode(s, false));
+        let quoted = path.contains('\'') || path.contains("%27");
+        if quoted && segments.get(1) == Some(&"items") {
+            probes.0 += 1;
+            assert!(
+                // A reproduction of the finding may leave the query out.
+                segments.len() == 4
+                    && segment.starts_with(SEGMENT)
+                    && (q == QUERY || query.is_empty()),
+                "a path probe left the captured route or value: {target}"
+            );
+        }
+        if q.contains('\'') {
+            probes.1 += 1;
+            assert!(
+                segments.len() == 4 && segment == SEGMENT && q.starts_with(QUERY),
+                "a query probe left the captured route or value: {target}"
+            );
+        }
+    }
+    assert!(probes.0 >= 3 && probes.1 >= 3, "{probes:?}: {targets:?}");
+    lab.stop();
+}

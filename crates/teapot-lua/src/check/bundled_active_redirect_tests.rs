@@ -253,6 +253,7 @@ fn run_at(
     host.submit(Job {
         id: JobId(1),
         kind: JobKind::Active(Box::new(ActiveCall {
+            macro_target: false,
             script: "active-redirect-crlf".to_owned(),
             check: check.to_owned(),
             flow: Arc::new(snap),
@@ -565,6 +566,7 @@ fn a_parameter_that_already_holds_the_reserved_name_is_left_alone() {
     host.submit(Job {
         id: JobId(1),
         kind: JobKind::Active(Box::new(ActiveCall {
+            macro_target: false,
             script: "active-redirect-crlf".to_owned(),
             check: REDIRECT.to_owned(),
             flow: Arc::new(snap),

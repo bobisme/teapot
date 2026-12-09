@@ -17,8 +17,8 @@ use teapot_core::session::logged_out::CompiledRule;
 
 use super::*;
 use crate::api::check_ctx::{
-    ActiveCall, CheckOp, CheckResponse, CheckValue, ReportRequest, ResponseClass, TimingRequest,
-    TimingResult,
+    ActiveCall, CheckOp, CheckResponse, CheckValue, PointEdit, ReportRequest, ResponseClass,
+    TimingRequest, TimingResult,
 };
 use crate::handoff::{BodyState, FlowSnapshot, OpId};
 use crate::loader::bundled::ALL;
@@ -42,7 +42,29 @@ struct Fake {
     timing_results: Mutex<std::collections::VecDeque<TimingResult>>,
     timing_requests: Mutex<Vec<TimingRequest>>,
     sent: Mutex<Vec<String>>,
+    /// bn-10kc: edits that were not appended writes (`append = true`):
+    /// every SQL probe keeps the captured value as captured, so none.
+    joined: AtomicU64,
+    /// bn-10kc: appended edits; on a macro scan, none.
+    appended: AtomicU64,
     reports: Mutex<Vec<ReportRequest>>,
+}
+
+impl Fake {
+    /// The value the site reads for `edit`: an appended edit is the
+    /// captured value, then the tail (what the engine's write gives,
+    /// `write::write_appended`).
+    fn resolve(&self, edit: &mut PointEdit) {
+        if edit.append {
+            self.appended.fetch_add(1, Ordering::Relaxed);
+            let mut value = self.original.as_bytes().to_vec();
+            value.extend_from_slice(&edit.payload);
+            edit.payload = value;
+            edit.append = false;
+        } else {
+            self.joined.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 fn answer(status: u16, body: impl AsRef<[u8]>, flow: u64) -> CheckResponse {
@@ -94,7 +116,8 @@ impl OpRunner for Fake {
             panic!("only check ops are expected");
         };
         let value = match op {
-            CheckOp::Send(edit) => {
+            CheckOp::Send(mut edit) => {
+                self.resolve(&mut edit);
                 let payload = String::from_utf8_lossy(&edit.payload).into_owned();
                 let flow = {
                     let mut sent = self.sent.lock().expect("lock");
@@ -117,7 +140,11 @@ impl OpRunner for Fake {
                     .collect();
                 CheckValue::Baseline(samples)
             }
-            CheckOp::Timing(request) => {
+            CheckOp::Timing(mut request) => {
+                self.resolve(&mut request.control);
+                for (edit, _) in &mut request.delays {
+                    self.resolve(edit);
+                }
                 let result = self
                     .timing_results
                     .lock()
@@ -257,12 +284,31 @@ fn run_with_captured(
     site: Site,
     results: Vec<TimingResult>,
 ) -> Outcome {
+    run_on(check, original, captured_body, site, results, false)
+}
+
+/// bn-10kc (review cr-wbzw8t round 6): the run on a macro step's endpoint
+/// (`ctx.macro`), where the engine refuses append edits.
+fn run_macro(check: &str, original: &str, site: Site) -> Outcome {
+    run_on(check, original, r#"{"count":1}"#, site, vec![], true)
+}
+
+fn run_on(
+    check: &str,
+    original: &str,
+    captured_body: &str,
+    site: Site,
+    results: Vec<TimingResult>,
+    macro_target: bool,
+) -> Outcome {
     let fake = Arc::new(Fake {
         original: original.to_owned(),
         site,
         timing_results: Mutex::new(results.into()),
         timing_requests: Mutex::new(Vec::new()),
         sent: Mutex::new(Vec::new()),
+        joined: AtomicU64::new(0),
+        appended: AtomicU64::new(0),
         reports: Mutex::new(Vec::new()),
     });
     let runner: Arc<dyn OpRunner> = Arc::clone(&fake) as Arc<dyn OpRunner>;
@@ -276,6 +322,7 @@ fn run_with_captured(
     host.submit(Job {
         id: JobId(1),
         kind: JobKind::Active(Box::new(ActiveCall {
+            macro_target,
             script: "active-sqli".to_owned(),
             check: check.to_owned(),
             flow: Arc::new(snap),
@@ -297,6 +344,19 @@ fn run_with_captured(
     let sent = fake.sent.lock().expect("lock").clone();
     let timing = fake.timing_requests.lock().expect("lock").clone();
     let reports = fake.reports.lock().expect("lock").clone();
+    if macro_target {
+        assert_eq!(
+            fake.appended.load(Ordering::Relaxed),
+            0,
+            "no probe on a macro step is an appended write"
+        );
+    } else {
+        assert_eq!(
+            fake.joined.load(Ordering::Relaxed),
+            0,
+            "every probe is an appended write"
+        );
+    }
     Outcome {
         sent,
         timing,
@@ -929,24 +989,66 @@ fn an_email_base_is_tested_and_a_metacharacter_base_is_still_skipped() {
     assert!(skipped.reports.is_empty(), "and reports nothing");
 }
 
-/// bn-a86r (cr-yp1k2w): a base carrying a decoded slash (%2F) or plus
-/// (%2B) is skipped, not probed. Point writes do not preserve those
-/// characters across locations -- a path segment's `/` is written raw and
-/// would split the route, a query or form `+` is written raw and a form
-/// decoder reads it as a space -- so probing them could send the check to
-/// a different route or value than the captured request.
+/// bn-10kc (was bn-a86r's `a_slash_or_plus_base_is_skipped`, cr-yp1k2w):
+/// a base carrying a decoded slash (%2F), plus (%2B) or percent (%25) is
+/// probed. Every probe is an appended write, so the captured value goes as
+/// captured (the `Fake` asserts no probe joins the value itself); the
+/// write layer's tests (`points::write::tests::appended`) and the lab
+/// (`active_sqli.rs`) show the route and value are kept on the wire.
 #[test]
-fn a_slash_or_plus_base_is_skipped() {
-    let slash = run("sqli.boolean", "a/b", json_site(), vec![]);
-    assert!(slash.sent.is_empty(), "`/` stops a base (path route split)");
-    assert!(slash.reports.is_empty(), "and reports nothing");
+fn a_slash_plus_or_percent_base_is_probed() {
+    for base in ["a/b", "a+b", "https://host/a+b", "100%"] {
+        let probed = run("sqli.boolean", base, json_site(), vec![]);
+        assert!(!probed.sent.is_empty(), "{base} is probed");
+        assert_eq!(probed.sent[0], format!("{base}' AND '1'='1"), "{base}");
+    }
 
-    let plus = run("sqli.boolean", "a+b", json_site(), vec![]);
-    assert!(
-        plus.sent.is_empty(),
-        "`+` stops a base (plus-to-space drift)"
-    );
-    assert!(plus.reports.is_empty(), "and reports nothing");
+    let base = "https://host/a+b";
+    let site: Site = Box::new(move |payload| match payload {
+        p if p == base || p == format!("{base}' AND '1'='1") => json_count(3, None),
+        _ => json_count(0, None),
+    });
+    let outcome = run("sqli.boolean", base, site, vec![]);
+    assert_eq!(outcome.reports.len(), 1, "a URL-valued point is tested");
+}
+
+/// bn-10kc (review cr-wbzw8t round 6): on a macro scan the checks keep
+/// what they did before this bone: every probe writes the whole value
+/// (`base .. tail`, no append edit, which the engine refuses there), and
+/// the grammar of before still skips a base with `/`, `+` or `%`.
+#[test]
+fn a_macro_scan_writes_whole_values_with_the_grammar_of_before() {
+    let error_site = || -> Site {
+        Box::new(|payload| match payload {
+            "1'" | "1')" => answer(500, MYSQL_ERROR, 1),
+            _ => json_count(1, None),
+        })
+    };
+    let outcome = run_macro("sqli.error", "1", error_site());
+    assert_eq!(outcome.sent, ["1", "1''", "1'", "1')"]);
+    assert_eq!(outcome.reports.len(), 1);
+
+    let driver = run_macro("sqli.driver-error", "1", json_site());
+    assert_eq!(driver.sent, ["1", "1''", "1'"]);
+
+    let site: Site = Box::new(|payload| match payload {
+        "tea" | "tea' AND '1'='1" => json_count(3, None),
+        _ => json_count(0, None),
+    });
+    let boolean = run_macro("sqli.boolean", "tea", site);
+    assert_eq!(boolean.reports.len(), 1);
+    assert_eq!(boolean.sent[0], "tea' AND '1'='1");
+
+    for check in ["sqli.error", "sqli.driver-error", "sqli.boolean"] {
+        for base in ["a/b", "a+b", "https://host/a+b", "100%"] {
+            let skipped = run_macro(check, base, json_site());
+            assert!(
+                skipped.sent.is_empty(),
+                "{check} {base}: {:?}",
+                skipped.sent
+            );
+        }
+    }
 }
 
 fn json_site() -> Site {

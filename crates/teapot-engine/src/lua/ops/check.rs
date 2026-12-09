@@ -116,6 +116,18 @@ pub const REPORT_LIMIT: &str = "report-limit";
 /// The reason of `ctx:send` in a run with no point.
 pub const NO_POINT: &str = "no-point";
 
+/// bn-10kc: the reason of an `append` edit on a macro step's endpoint
+/// (`macro_append`).
+pub const MACRO_TARGET: &str = "macro-target";
+
+/// bn-10kc: the reason of an edit when a macro step's fresh request has no
+/// point with the run point's id (`fresh_point`).
+pub const POINT_MISSING: &str = "point-missing";
+
+/// bn-10kc: the reason of an `append` edit whose point a macro step bound
+/// to a value other than the one the check read (`written`).
+pub const VALUE_CHANGED: &str = "value-changed";
+
 /// bn-bgg0: the reason of `ctx:timing` from a check that does not declare
 /// `timing = true` (the scan's estimate counts no timing for it).
 pub const TIMING_NOT_DECLARED: &str = "timing-not-declared";
@@ -535,6 +547,7 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
         flow: Arc::clone(&run.target.flow),
         point: run.point.clone(),
         probe: run.probe.clone(),
+        macro_target: run.target.macro_link.is_some(),
     };
     let caller = Caller {
         script: Some(run.script.clone()),
@@ -683,6 +696,10 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
             ),
         ));
     }
+    if let Some(refused) = macro_append(call, edit) {
+        state(call).refused += 1;
+        return response(refused);
+    }
     let label = format!("scan {} at {}", run.check.id, point.id.as_str());
     if let Some(link) = &run.target.macro_link {
         // bn-3w0b: the request with the current values, the payload written
@@ -690,8 +707,8 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
         state(call).attempts += 1;
         let key = format!("check:{}:{}", run.check.id, point.id.as_str());
         let make = |target: &ActiveTarget| {
-            let at = target.point(point.id.as_str()).unwrap_or(point);
-            written(target, at, edit)
+            let at = fresh_point(target, point)?;
+            written(target, at, edit, &point.value)
         };
         let answer = Box::pin(via_link(
             cx,
@@ -706,7 +723,7 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
         .await;
         return answer.map(|r| OpValue::Check(CheckValue::Response(Box::new(r))));
     }
-    let message = match written(&run.target, point, edit) {
+    let message = match written(&run.target, point, edit, &point.value) {
         Ok(message) => message,
         Err(refusal) => {
             state(call).refused += 1;
@@ -833,13 +850,73 @@ fn link_stopped(call: &Active, stop: crate::scan::fresh::LinkStop) -> OpError {
     }
 }
 
+/// bn-10kc (review cr-wbzw8t round 6, the lead's rollback): an `append`
+/// edit is refused on a macro step's endpoint. Every send there is built
+/// from a fresh run of the macro, and nothing proves the fresh request is
+/// the one the check read: the endpoint can drift (`/users/tea` becoming
+/// `/orders/tea`), and a point id can name another parameter (a lossy or
+/// overlong name, a path ordinal under a changed route). A plain edit
+/// replaces the whole value, so a check that writes `value .. payload`
+/// sends the value it validated; an append would extend a value it never
+/// read. `ctx.macro` tells a script to do the former.
+fn macro_append(call: &Active, edit: &PointEdit) -> Option<CheckResponse> {
+    (edit.append && call.run.target.macro_link.is_some()).then(|| {
+        CheckResponse::refused(
+            MACRO_TARGET,
+            "an append edit is refused on a macro step's endpoint, whose request is built anew \
+             for every send (ctx.macro is true): write the value and the payload together; \
+             nothing was sent",
+        )
+    })
+}
+
+/// bn-10kc (review cr-wbzw8t round 5): the point of `target` with the run
+/// point's id, which every edit is written at. With a macro `target` is a
+/// fresh build of the step; when it has no point of that id (the step's
+/// request changed shape), nothing is written: falling back to the planned
+/// point would write at its old position in a request where that position
+/// is another parameter, and the answer would be credited to the run's
+/// point. Every edit, plain or appended, is refused (`point-missing`).
+fn fresh_point<'a>(
+    target: &'a ActiveTarget,
+    point: &Point,
+) -> Result<&'a Point, Box<CheckResponse>> {
+    target.point(point.id.as_str()).ok_or_else(|| {
+        Box::new(CheckResponse::refused(
+            POINT_MISSING,
+            format!(
+                "the request the macro built has no point {}: nothing was written or sent",
+                point.id.as_str()
+            ),
+        ))
+    })
+}
+
 /// The request with `edit` written at `point` (always from the original);
 /// the refusal when the point cannot take it.
+///
+/// `captured` is the value of the run's point, the one the check read as
+/// `ctx.point.value`. bn-10kc (review cr-wbzw8t round 4): an `append` edit
+/// puts its tail after the value of `point`, and with a macro `point` is
+/// the point of the same id in a fresh target whose value a macro step may
+/// have bound anew (`--macro-each request`, an expiry retry). The check
+/// decided on `captured` (active-sqli's grammar, say), so an append edit
+/// is refused (`value-changed`) unless the value it extends is that value.
 fn written(
     target: &ActiveTarget,
     point: &Point,
     edit: &PointEdit,
+    captured: &str,
 ) -> Result<Message, Box<CheckResponse>> {
+    if edit.append && point.value != captured {
+        return Err(Box::new(CheckResponse::refused(
+            VALUE_CHANGED,
+            format!(
+                "the payload goes after the value of point {}, and a macro step bound a value there other than the one the check read: nothing was sent",
+                point.id.as_str()
+            ),
+        )));
+    }
     if edit.document {
         if point.location != Location::Xml {
             return Err(Box::new(CheckResponse::refused(
@@ -878,16 +955,16 @@ fn written(
             body,
         });
     }
-    let outcome = write::write(
-        &target.source(),
-        point,
-        &edit.payload,
-        &write::Options {
-            jwt: edit.jwt,
-            raw: false,
-        },
-        None,
-    );
+    let options = write::Options {
+        jwt: edit.jwt,
+        raw: false,
+    };
+    // bn-10kc: an `append` edit keeps the captured value as captured.
+    let outcome = if edit.append {
+        write::write_appended(&target.source(), point, &edit.payload, &options, None)
+    } else {
+        write::write(&target.source(), point, &edit.payload, &options, None)
+    };
     let Some(edited) = outcome.edited else {
         let skip = outcome
             .report
@@ -981,12 +1058,31 @@ fn timing_ready(
             ),
         ));
     }
+    for edit in [&request.control, &request.delays[0].0, &request.delays[1].0] {
+        if let Some(refused) = macro_append(call, edit) {
+            return Err(timing_refused(
+                call,
+                MACRO_TARGET,
+                refused.message.unwrap_or_default(),
+            ));
+        }
+    }
     // Every payload is written before the lane is taken: a point that
     // cannot take one refuses with nothing held and nothing sent.
     let mut messages = Vec::with_capacity(3);
-    let point = target.point(point.id.as_str()).unwrap_or(point);
+    let captured = point.value.as_str();
+    let point = match fresh_point(target, point) {
+        Ok(point) => point,
+        Err(refusal) => {
+            return Err(timing_refused(
+                call,
+                POINT_MISSING,
+                refusal.message.unwrap_or_default(),
+            ));
+        }
+    };
     for edit in [&request.control, &request.delays[0].0, &request.delays[1].0] {
-        match written(target, point, edit) {
+        match written(target, point, edit, captured) {
             Ok(message) => messages.push(message),
             Err(refusal) => {
                 let word = refusal.refused.unwrap_or_default();
@@ -1782,6 +1878,168 @@ fn admit_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teapot_core::flow::Body;
+
+    /// A target as a macro step builds it, at `target`.
+    fn step(target: &str) -> ActiveTarget {
+        use teapot_core::flow::connection::Scheme;
+        use teapot_core::flow::{
+            Annotations, ConnectionFacts, Flow, FlowState, HttpVersion, Origin, Provenance,
+            RequestLine, Timing,
+        };
+        let timing: Timing = serde_json::from_str(
+            r#"{"start":"2026-11-19T10:00:00Z","headers_done":null,"body_done":null}"#,
+        )
+        .expect("timing");
+        let destination = Destination {
+            scheme: Scheme::Http,
+            host: "shop.example".to_owned(),
+            port: 80,
+        };
+        let request = Request {
+            line: Some(RequestLine {
+                method: "GET".into(),
+                target: target.into(),
+                version: HttpVersion::Http11,
+            }),
+            headers: Headers::default(),
+            body: Some(Body::complete_bytes(Vec::new())),
+            trailers: None,
+            raw_head: WireBytes::default(),
+            anomalies: vec![],
+            timing,
+        };
+        let flow = Arc::new(FlowSnapshot {
+            flow: Flow {
+                http_version: None,
+                h2_stream: None,
+                id: FlowId(1),
+                state: FlowState::Complete,
+                origin: Origin::Proxy,
+                parent: None,
+                provenance: Provenance::Relayed,
+                destination: Some(destination.clone()),
+                connection: ConnectionFacts::default(),
+                request: request.clone(),
+                request_sent: None,
+                response: None,
+                response_sent: None,
+                tunnel: None,
+                websocket: None,
+                error: None,
+                annotations: Annotations::default(),
+            },
+            request_body: BodyState::None,
+            response_body: BodyState::None,
+            in_scope: true,
+        });
+        ActiveTarget::of_macro_step(
+            request,
+            None,
+            destination,
+            flow,
+            &points::Options::default(),
+        )
+        .expect("target")
+    }
+
+    fn append(tail: &str) -> PointEdit {
+        PointEdit {
+            payload: tail.as_bytes().to_vec(),
+            jwt: false,
+            document: false,
+            append: true,
+        }
+    }
+
+    /// bn-10kc (review cr-wbzw8t round 4): with a macro, every send is
+    /// written into a fresh build of the step (`send`'s `make`, which
+    /// `via_link` calls again for an expiry retry), at the point of the same
+    /// id. When a macro step bound that point to another value than the one
+    /// the check read and validated (here a quote), no append edit is
+    /// written, so nothing is sent: the probes of sqli.error,
+    /// sqli.driver-error and sqli.boolean all refuse `value-changed`. The
+    /// value the check read still takes them, and a plain edit (which does
+    /// not extend the value) is unaffected.
+    #[test]
+    fn an_append_edit_refuses_a_value_a_macro_bound_anew() {
+        let planned = step("/s?q=tea&n=1");
+        let captured = planned.point("p1:query:q").expect("q").value.clone();
+        let fresh = step("/s?q=te'a&n=1");
+        let at = fresh.point("p1:query:q").expect("q");
+        let tails = [
+            "",
+            "''",
+            "'",
+            "')",
+            "' AND '1'='1",
+            "' AND '1'='2",
+            "%' AND 1=1 AND '%'='",
+        ];
+        for tail in tails {
+            let refused = written(&fresh, at, &append(tail), &captured).expect_err(tail);
+            assert_eq!(refused.refused.as_deref(), Some(VALUE_CHANGED), "{tail}");
+            let same = planned.point("p1:query:q").expect("q");
+            assert!(
+                written(&planned, same, &append(tail), &captured).is_ok(),
+                "{tail}"
+            );
+        }
+        let plain = PointEdit {
+            append: false,
+            ..append("x")
+        };
+        assert!(written(&fresh, at, &plain, &captured).is_ok());
+    }
+
+    /// Review cr-wbzw8t round 5: a fresh build whose request has no point
+    /// of the run point's id, but the same value at the old position (a
+    /// query or form parameter renamed, a path or multipart field moved),
+    /// takes no edit at all: the planned point is never written at in its
+    /// place. This is the send path's `make` and the timing path's point.
+    #[test]
+    fn a_fresh_request_without_the_point_takes_no_edit() {
+        let form = |name: &str| {
+            let mut t = step("/f");
+            let body = format!("{name}=tea&n=1").into_bytes();
+            t.request
+                .headers
+                .push("Content-Type", "application/x-www-form-urlencoded");
+            t.request.body = Some(Body::complete_bytes(body.clone()));
+            t.points = points::points(&t.request, &body, &points::Options::default()).into();
+            t.body = body;
+            t
+        };
+        let multipart = |name: &str| {
+            let mut t = step("/m");
+            let body = format!(
+                "--B\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\ntea\r\n--B--\r\n"
+            )
+            .into_bytes();
+            t.request
+                .headers
+                .push("Content-Type", "multipart/form-data; boundary=B");
+            t.request.body = Some(Body::complete_bytes(body.clone()));
+            t.points = points::points(&t.request, &body, &points::Options::default()).into();
+            t.body = body;
+            t
+        };
+        let cases = [
+            (step("/s?q=tea&n=1"), step("/s?x=tea&n=1"), "p1:query:q"),
+            (form("q"), form("x"), "p1:form:q"),
+            (step("/a/tea"), step("/tea"), "p1:path:2"),
+            (multipart("q"), multipart("x"), "p1:multipart:q"),
+        ];
+        for (planned, fresh, id) in cases {
+            let point = planned
+                .point(id)
+                .unwrap_or_else(|| panic!("{id} in {:?}", planned.points));
+            assert!(fresh.point(id).is_none(), "{id}");
+            let refused = fresh_point(&fresh, point).expect_err(id);
+            assert_eq!(refused.refused.as_deref(), Some(POINT_MISSING), "{id}");
+            assert!(fresh_point(&planned, point).is_ok(), "{id}");
+        }
+    }
 
     #[test]
     fn a_body_is_cut_at_the_bound() {

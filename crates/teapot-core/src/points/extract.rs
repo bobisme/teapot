@@ -269,7 +269,7 @@ fn strip_session_id(raw: &[u8]) -> &[u8] {
 }
 
 /// `%XX` as its byte; `+` stays (a path has no `+` for space).
-fn path_decode(raw: &[u8]) -> Vec<u8> {
+pub(super) fn path_decode(raw: &[u8]) -> Vec<u8> {
     let hex = |b: u8| {
         char::from(b)
             .to_digit(16)

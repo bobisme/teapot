@@ -24,11 +24,18 @@
 --
 -- Captured values are accepted only from a small positive grammar before a
 -- probe is constructed (bn-a86r G4: the grammar carries the `@`, `:` and
--- space of an email or a spaced name; a URL or path value carries a slash
--- or a plus, which the point writes do not preserve across locations, so
--- it stays skipped -- unresolved in bn-10kc -- until the write layer
--- preserves captured values per location). Existing SQL metacharacters
--- are never replayed. Findings record only point ids, techniques,
+-- space of an email or a spaced name; bn-10kc adds the `/`, `+` and `%` of
+-- a URL or path value). Every probe is written with
+-- `ctx.point:with(tail, {append = true})`: the captured value goes exactly
+-- as captured and only the tail is the check's, so a `%2F` in a path
+-- segment, a `%2B` or `%25` in a query or form stays so, and the probe
+-- reaches the captured route with the captured value. Not on a macro scan
+-- (`ctx.macro`): every send there is built from a fresh run of the macro,
+-- the engine refuses an append edit (`macro-target`), and the check writes
+-- the whole value, `base .. tail`, with the grammar of before (no `/`, `+`
+-- or `%`), so a URL- or path-valued base is probed only on a scan of
+-- captured flows (review cr-wbzw8t). Existing SQL metacharacters are
+-- never replayed. Findings record only point ids, techniques,
 -- signature categories, variant and shape names, change region names and
 -- timing numbers--never payloads or response bytes.
 
@@ -37,21 +44,35 @@ local t = require("teapot")
 local SEARCH_MAX = 262144
 
 -- bn-a86r (G4): the grammar of before, `[A-Za-z0-9_.-]`, plus `@`, `:`
--- and a space -- what an email or a name with a space carries. The engine
--- escapes these for the point's location (a space is %20 in a query, form
--- or path), so they replay safely. A slash, a plus and a percent stay
--- out: point writes do not preserve a slash or a plus across locations --
--- a path segment's `/` is written raw and would split the route, a query
--- or form `+` is written raw and a form decoder reads it as a space -- so
--- a base carrying one would send the probe to a different route or value
--- than the captured request (cr-yp1k2w); the URL/path slice stays
--- unresolved in bn-10kc). A quote, a backslash, `;`, `#`,
--- `(`, `)`, `=`, `%` or any other SQL metacharacter still stops a base:
--- it could pair with the payload's own syntax.
-local function safe_base(value)
+-- and a space -- what an email or a name with a space carries. bn-10kc
+-- adds `/`, `+` and `%`, what a URL or path carries (https://host/a+b,
+-- 100%), on a scan of captured flows. There the base is never written by
+-- the check: each probe is an
+-- appended write (`with(tail, APPEND)`), which sends the captured value's
+-- own bytes (a path segment's `%2F`, a query or form `%2B` or `%25` stay
+-- so) and only the tail is escaped for the location. Joining
+-- `base .. tail` instead would write the decoded value back: a raw `/`
+-- splits the route, a raw `+` is a space to a form decoder (cr-yp1k2w).
+-- A quote, a backslash, `;`, `#`, `(`, `)`, `=` or any other SQL
+-- metacharacter still stops a base: it could pair with the payload's own
+-- syntax.
+-- On a macro scan the base is written by the check (`base .. tail`), so
+-- the grammar of before applies there: no `/`, `+` or `%`.
+local function safe_base(ctx)
+  local value = ctx.point.value
   if type(value) ~= "string" or #value == 0 or #value > 128 then return nil end
-  if value:find("[^A-Za-z0-9_.@:%- ]") then return nil end
+  local grammar = ctx.macro and "[^A-Za-z0-9_.@:%- ]" or "[^A-Za-z0-9_.@:/+%%%- ]"
+  if value:find(grammar) then return nil end
   return value
+end
+
+-- bn-10kc: every probe is the captured value, as captured, then a tail; on
+-- a macro scan, the whole value the check validated, then the tail.
+local APPEND = { append = true }
+
+local function probe(ctx, tail)
+  if ctx.macro then return ctx.point:with(ctx.point.value .. tail) end
+  return ctx.point:with(tail, APPEND)
 end
 
 local function usable(r)
@@ -159,7 +180,7 @@ t.check.active{
   needs_reaction = true,
 
   run = function(ctx)
-    local base_value = safe_base(ctx.point.value)
+    local base_value = safe_base(ctx)
     if base_value == nil then return end
     -- A database diagnostic already present before probing is not evidence
     -- that either malformed value caused it. Check both the captured answer
@@ -169,20 +190,20 @@ t.check.active{
     local base = ctx:baseline()
     if base.blocked then return end
 
-    local original = ctx:send(ctx.point:with(base_value))
+    local original = ctx:send(probe(ctx, ""))
     if original.refused or original.blocked then return end
     if not usable(original) or signature(original) ~= nil then return end
 
-    local control = ctx:send(ctx.point:with(base_value .. "''"))
+    local control = ctx:send(probe(ctx, "''"))
     if control.refused or control.blocked then return end
     if not usable(control) or signature(control) ~= nil then return end
 
-    local first = ctx:send(ctx.point:with(base_value .. "'"))
+    local first = ctx:send(probe(ctx, "'"))
     if first.refused or first.blocked then return end
     local found = signature(first)
     if found == nil then return end
 
-    local second = ctx:send(ctx.point:with(base_value .. "')"))
+    local second = ctx:send(probe(ctx, "')"))
     if second.refused or second.blocked then return end
     if signature(second) ~= found then return end
 
@@ -223,27 +244,27 @@ t.check.active{
   needs_reaction = true,
 
   run = function(ctx)
-    local base_value = safe_base(ctx.point.value)
+    local base_value = safe_base(ctx)
     if base_value == nil then return end
     if captured_signature(ctx) ~= nil then return end
     local capture = ctx.flow and ctx.flow.response
     if capture ~= nil and type(capture.body) == "string"
       and capture.body:sub(1, SEARCH_MAX):lower():find(DRIVER_FRAME, 1, true) then return end
 
-    local original = ctx:send(ctx.point:with(base_value))
+    local original = ctx:send(probe(ctx, ""))
     if original.refused or original.blocked then return end
     if not usable(original) or signature(original) ~= nil or driver_error(original) then return end
 
-    local control = ctx:send(ctx.point:with(base_value .. "''"))
+    local control = ctx:send(probe(ctx, "''"))
     if control.refused or control.blocked then return end
     if not usable(control) or signature(control) ~= nil or driver_error(control) then return end
 
-    local first = ctx:send(ctx.point:with(base_value .. "'"))
+    local first = ctx:send(probe(ctx, "'"))
     if first.refused or first.blocked then return end
     -- A message the sqli.error signatures know is that check's finding.
     if signature(first) ~= nil or not driver_error(first) then return end
 
-    local second = ctx:send(ctx.point:with(base_value .. "')"))
+    local second = ctx:send(probe(ctx, "')"))
     if second.refused or second.blocked then return end
     if signature(second) ~= nil or not driver_error(second) then return end
 
@@ -287,7 +308,7 @@ t.check.active{
   needs_reaction = true,
 
   run = function(ctx)
-    local base_value = safe_base(ctx.point.value)
+    local base_value = safe_base(ctx)
     if base_value == nil then return end
     local base = ctx:baseline()
     if base.blocked then return end
@@ -301,8 +322,8 @@ t.check.active{
     local function add(name, tail)
       variants[#variants + 1] = {
         name = name,
-        true_value = base_value .. tail[1],
-        false_value = base_value .. tail[2],
+        true_tail = tail[1],
+        false_tail = tail[2],
       }
     end
     if numeric then
@@ -316,9 +337,9 @@ t.check.active{
     add("paren", { "')) OR (('1'='1", "')) OR (('1'='2" })
 
     for _, variant in ipairs(variants) do
-      local true1 = ctx:send(ctx.point:with(variant.true_value))
+      local true1 = ctx:send(probe(ctx, variant.true_tail))
       if true1.refused or true1.blocked or not usable(true1) then return end
-      local false1 = ctx:send(ctx.point:with(variant.false_value))
+      local false1 = ctx:send(probe(ctx, variant.false_tail))
       if false1.refused or false1.blocked or not usable(false1) then return end
 
       local true1_diff = ctx:differs(base, true1)
@@ -326,9 +347,9 @@ t.check.active{
       if not true1_diff and false1_diff then
         -- A variant that passes round one repeats once: a one-off page
         -- change never confirms it.
-        local true2 = ctx:send(ctx.point:with(variant.true_value))
+        local true2 = ctx:send(probe(ctx, variant.true_tail))
         if true2.refused or true2.blocked or not usable(true2) then return end
-        local false2 = ctx:send(ctx.point:with(variant.false_value))
+        local false2 = ctx:send(probe(ctx, variant.false_tail))
         if false2.refused or false2.blocked or not usable(false2) then return end
 
         local true2_diff = ctx:differs(base, true2)
@@ -382,7 +403,7 @@ t.check.active{
   timing = true,
 
   run = function(ctx)
-    local base_value = safe_base(ctx.point.value)
+    local base_value = safe_base(ctx)
     if base_value == nil then return end
     -- bn-a86r (G3): the delay shapes, most common first. Each screens
     -- itself on the lane (screen = true): an answer the shorter delay
@@ -392,22 +413,20 @@ t.check.active{
     -- not a probe.
     local shapes = {
       { name = "mysql-numeric",
-        payload = function(v, n) return v .. " AND SLEEP(" .. n .. ")" end },
+        tail = function(n) return " AND SLEEP(" .. n .. ")" end },
       { name = "mysql-string",
-        payload = function(v, n) return v .. "' AND SLEEP(" .. n .. ")-- -" end },
+        tail = function(n) return "' AND SLEEP(" .. n .. ")-- -" end },
       { name = "postgres",
-        payload = function(v, n) return v .. "'; SELECT pg_sleep(" .. n .. ")-- -" end },
+        tail = function(n) return "'; SELECT pg_sleep(" .. n .. ")-- -" end },
       { name = "mssql",
-        payload = function(v, n)
-          return v .. "'; WAITFOR DELAY '0:0:" .. n .. "'-- -"
-        end },
+        tail = function(n) return "'; WAITFOR DELAY '0:0:" .. n .. "'-- -" end },
     }
     for _, shape in ipairs(shapes) do
       local result = ctx:timing{
-        control = ctx.point:with(base_value),
+        control = probe(ctx, ""),
         delays = {
-          { ctx.point:with(shape.payload(base_value, 2)), 2 },
-          { ctx.point:with(shape.payload(base_value, 4)), 4 },
+          { probe(ctx, shape.tail(2)), 2 },
+          { probe(ctx, shape.tail(4)), 4 },
         },
         screen = true,
       }

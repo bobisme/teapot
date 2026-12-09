@@ -225,6 +225,7 @@ fn run_on(captured: &str, site: Site) -> Outcome {
     host.submit(Job {
         id: JobId(1),
         kind: JobKind::Active(Box::new(ActiveCall {
+            macro_target: false,
             script: "active-ssti".to_owned(),
             check: CHECK.to_owned(),
             flow: Arc::new(snap),

@@ -212,6 +212,7 @@ fn run_on(site: Site) -> Outcome {
     host.submit(Job {
         id: JobId(1),
         kind: JobKind::Active(Box::new(ActiveCall {
+            macro_target: false,
             script: "active-xxe".to_owned(),
             check: CHECK.to_owned(),
             flow: Arc::new(snap),

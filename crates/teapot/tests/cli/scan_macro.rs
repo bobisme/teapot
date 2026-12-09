@@ -55,6 +55,15 @@ t.check.active{
   end,
 }
 t.check.active{
+  id = "lab.append", title = "Appends after the value", severity = "info", payloads = 1,
+  points = { "query" },
+  run = function(ctx)
+    if ctx.point.name ~= "qty" or not ctx.macro then return {} end
+    ctx:send(ctx.point:with("Z", { append = true }))
+    return {}
+  end,
+}
+t.check.active{
   id = "lab.qty", title = "Basket quantity", severity = "info", payloads = 1,
   points = { "body" },
   run = function(ctx)
@@ -817,6 +826,43 @@ fn an_expired_token_gets_a_control_one_rerun_and_one_retry() {
     let scan = &value["scan"];
     assert_eq!(count(scan, "sent"), o.seen.len() as u64, "{scan:#}");
     assert_eq!(count(scan, "units"), o.seen.len() as u64, "{scan:#}");
+}
+
+/// bn-10kc (review cr-wbzw8t round 6): an append edit on a macro step's
+/// endpoint is refused (`macro-target`): the peer sees the baseline and the
+/// probes and no payload.
+#[test]
+fn an_append_edit_on_a_macro_step_sends_nothing() {
+    let world = token_world();
+    let origin = token_origin(&world.a, None);
+    let (exit, value) = scan_token(&world, &["--checks", "lab.append", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let requests = seen(&origin).seen.clone();
+    // 3 baseline samples and 3 probes; the payload was never written.
+    let items = requests
+        .iter()
+        .filter(|s| s.starts_with("GET /item"))
+        .count();
+    assert_eq!(items, 6, "{requests:?}");
+    assert!(!requests.iter().any(|s| s.contains('Z')), "{requests:?}");
+}
+
+/// bn-10kc (review cr-wbzw8t round 6): active-sqli on a macro step keeps
+/// what it did before this bone: whole-value writes (`1''`, `1'`), not
+/// append edits the engine would refuse.
+#[test]
+fn sql_checks_on_a_macro_step_write_whole_values() {
+    let world = token_world();
+    let origin = token_origin(&world.a, None);
+    let (exit, value) = scan_token(
+        &world,
+        &["--checks", "sqli.error", "--profile", "thorough", "--wait"],
+    );
+    assert_eq!(exit, 0, "{value:#}");
+    let requests = seen(&origin).seen.clone();
+    for probe in ["GET /item?qty=1''", "GET /item?qty=1'"] {
+        assert!(requests.iter().any(|s| s == probe), "{probe}: {requests:?}");
+    }
 }
 
 /// Criterion 4: `--max-requests` covers the earlier steps too: the peer
