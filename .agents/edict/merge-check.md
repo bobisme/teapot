@@ -26,6 +26,7 @@ If any check fails, the output explains why and what to do.
 
 1. Record the review in the workspace (if a review exists). These steps must come before the merge, because the merge destroys the workspace and its `.seal/reviews/<review-id>/` log:
    - `{ out=$(maw exec $WS -- git status --porcelain --untracked-files=all -- . ':(exclude).seal/reviews/<review-id>') && test -z "$out" || { echo "unreviewed changes: stop" >&2; false; }; }` — refuse when anything outside the review log is uncommitted. `maw ws merge` merges uncommitted additions and deletions too, and no reviewer saw them.
+   - When the approved review still has open (non-blocking) threads: one step that files them as a follow-up bone linked to the bone and resolves them with a pointer to it. `edict protocol finish` normally files them already, so this step appears only for threads still open at merge. If the threads cannot be filed (a malformed thread id, more than 500 threads), the protocol blocks instead of merging past them. `--force` skips the review gate and does not file them.
    - `maw exec $WS -- seal reviews mark-merged <review-id>` — mark review as merged while HEAD is still the approved commit.
      Exits 1 when code landed after the approval. Get a fresh LGTM rather than
      forcing it; `--allow-stale-approval` is the deliberate override. See

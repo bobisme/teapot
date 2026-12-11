@@ -190,7 +190,9 @@ this contract again with the new target commit.
 An LGTM may leave `risk:medium`/`risk:low` threads open. That is the policy,
 not an oversight: `edict protocol finish` files them as one follow-up bone,
 linked to the review, and resolves them with a pointer to it before the
-review log is recorded.
+review log is recorded. `edict protocol merge` does the same for any threads
+still open at merge (the bone was closed without finish, or a later round
+opened new ones), and blocks rather than merge when it cannot file them.
 
 ## Review policy
 
