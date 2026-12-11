@@ -141,6 +141,10 @@ pub const SKIP_CHECK_METHOD: &str = "check-method";
 pub const SKIP_UNREACHABLE: &str = "unreachable";
 /// Work not run because the job ended first.
 pub const SKIP_ENDED: &str = "ended";
+/// bn-1899: work not run because the macro step's latest build has no
+/// point that is the planned field (`crate::scan::fresh::same_point`: the
+/// endpoint changed, the point is missing or it is another field).
+pub const SKIP_POINT_CHANGED: &str = "point-changed";
 
 /// One active check the scan runs: its registration and its script.
 #[derive(Debug, Clone)]
@@ -513,6 +517,29 @@ fn macro_target(target: &Arc<ActiveTarget>) -> Arc<ActiveTarget> {
     let mut t = (*current).clone();
     t.macro_link = Some(Arc::clone(link));
     Arc::new(t)
+}
+
+/// bn-1899: the point of `target` (the checks' target, `macro_target`)
+/// that is the planned point `id` of `planned`. Without a macro the two
+/// are one request; with one, `crate::scan::fresh::same_point` decides,
+/// and `Err` means the latest build has no such field.
+fn run_point(
+    planned: &ActiveTarget,
+    target: &ActiveTarget,
+    id: Option<&PointId>,
+) -> Result<Option<Point>, ()> {
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let Some(link) = &planned.macro_link else {
+        return Ok(target.points.iter().find(|p| &p.id == id).cloned());
+    };
+    let Some(point) = planned.points.iter().find(|p| &p.id == id) else {
+        return Ok(None);
+    };
+    link.same_point(planned.side(), point, target.side())
+        .map(|p| Some(p.clone()))
+        .map_err(|_| ())
 }
 
 /// The scan's baseline of an endpoint, as a check's `ctx:baseline` gives it.
@@ -938,6 +965,7 @@ impl Pipeline {
         }
         // bn-3w0b: the checks start from the step as last built, its base
         // flow the first baseline sample (`ctx.flow`, each send's parent).
+        let planned = Arc::clone(&target);
         let target = &macro_target(&target);
         {
             let mut s = locked(&slot);
@@ -991,11 +1019,12 @@ impl Pipeline {
                 skip(&slot, reason, 1);
                 continue;
             }
-            let point = item
-                .point
-                .as_ref()
-                .and_then(|id| target.points.iter().find(|tp| &tp.id == id))
-                .cloned();
+            // bn-1899: the run's point is the planned one, proved in the
+            // step's latest build.
+            let Ok(point) = run_point(&planned, target, item.point.as_ref()) else {
+                skip(&slot, SKIP_POINT_CHANGED, 1);
+                continue;
+            };
             let run_findings = Arc::new(AtomicU64::new(0));
             {
                 let mut s = locked(&slot);

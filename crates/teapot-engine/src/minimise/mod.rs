@@ -608,7 +608,18 @@ async fn send_fresh<R: Resolve + 'static, D: Dial>(
                     .or_else(|| (!active.body.is_empty()).then(|| active.body.clone())),
             )
         } else if let Some((point, value)) = &fresh.point {
-            active.with_value(point, value).ok_or_else(|| {
+            // bn-1899: the finding's point, proved in this fresh build.
+            let at = fresh.evidence.point(point).ok_or_else(|| {
+                Stop::Refused(CommandError::refused(
+                    "macro-point",
+                    "the finding's point is not in its evidence",
+                ))
+            })?;
+            let at = fresh
+                .link
+                .same_point(fresh.evidence.side(), at, active.side())
+                .map_err(|r| Stop::Refused(CommandError::refused(r.reason, r.message)))?;
+            active.with_value(at, value).ok_or_else(|| {
                 Stop::Refused(CommandError::refused(
                     "macro-point",
                     "the finding's point cannot be written",

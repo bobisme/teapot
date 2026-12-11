@@ -7,7 +7,7 @@
 //! | Member | What |
 //! |---|---|
 //! | `ctx.check` | the check's id |
-//! | `ctx.macro` | true when the endpoint is a macro step (`scan start --macro`): an `append` edit is refused there (`macro-target`, bn-10kc) |
+//! | `ctx.macro` | true when the endpoint is a macro step (`scan start --macro`): every send is built from a fresh run of the macro, and an edit is written only at the field the engine proves is the run's point (bn-1899) |
 //! | `ctx.point` | the point under test: `id`, `location`, `name`, `class`, `value` (the original, decoded), `present`, `file`, `encoding` (a nested point's chain), `probe` (the probe stage's result, or nil); `nil` for a run with no point |
 //! | `ctx.point:with(payload, {jwt = false, document = false, append = false})` | the point with `payload` written in: an edit for `ctx:send` (nothing is sent yet); `document = true` replaces an XML point's whole document; `append = true` writes `payload` after the point's value, which goes exactly as captured (bn-10kc) |
 //! | `ctx.flow` | the endpoint's base flow, read only (as `t.flows.get` gives it) |
@@ -216,7 +216,7 @@ pub const REFERENCE: [ApiEntry; 9] = [
         name: "ctx.point:with",
         availability: Availability::CheckOnly,
         signature: "local edit = ctx.point:with(payload, {jwt = false, document = false, append = false})",
-        summary: "The point with payload (a string of bytes, at most 4 MiB) written in, for ctx:send: nothing is sent yet. The bytes go in as given with only the escaping the location needs; jwt = true writes inside a JWT payload (read-only otherwise); document = true replaces the whole request body and is accepted only at an XML point; append = true writes payload after the point's value, and the value goes exactly as captured (a query's %2B, a path segment's %2F stay so), where joining value .. payload would write the decoded value back and can change it. An empty payload with append = true is the request as captured. On a macro scan (ctx.macro is true) every send is built from a fresh run of the macro, and an append edit is refused (macro-target): write value .. payload there.",
+        summary: "The point with payload (a string of bytes, at most 4 MiB) written in, for ctx:send: nothing is sent yet. The bytes go in as given with only the escaping the location needs; jwt = true writes inside a JWT payload (read-only otherwise); document = true replaces the whole request body and is accepted only at an XML point; append = true writes payload after the point's value, and the value goes exactly as captured (a query's %2B, a path segment's %2F stay so), where joining value .. payload would write the decoded value back and can change it. An empty payload with append = true is the request as captured. On a macro scan (ctx.macro is true) every send is built from a fresh run of the macro: an edit is written only where the engine proves the fresh request's point is this one (same endpoint, raw name, occurrence and position), else it is refused (endpoint-changed, point-missing, point-changed), and an append edit is refused when the macro bound a value there other than ctx.point.value (value-changed).",
     },
     ApiEntry {
         name: "ctx.flow",
@@ -279,9 +279,9 @@ pub struct ActiveCall {
     /// What the probe stage saw at the point (bn-2x8g), as JSON.
     pub probe: Option<serde_json::Value>,
     /// bn-10kc: the endpoint is a macro step (`scan start --macro`): every
-    /// send is built from a fresh run of the macro, and the engine refuses
-    /// an `append` edit there (`macro-target`). Lua reads it as
-    /// `ctx.macro`.
+    /// send is built from a fresh run of the macro, and the engine writes an
+    /// edit only at the field it proves is the run's point (bn-1899). Lua
+    /// reads it as `ctx.macro`.
     pub macro_target: bool,
 }
 

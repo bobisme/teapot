@@ -158,6 +158,70 @@ pub struct MacroPlan {
     pub point_opts: PointOptions,
     /// Steps before the fuzzed one (`step - 1`).
     pub earlier: u64,
+    /// bn-1899: step N as planned (placeholders), its chosen points and its
+    /// route: each fresh build's positions must be these same fields
+    /// (`crate::scan::fresh::same_point`).
+    pub planned: Option<PlannedStep>,
+}
+
+/// bn-1899: step N built with placeholders, as [`MacroPlan::rebind`]
+/// compares fresh builds with it.
+#[derive(Debug, Clone)]
+pub struct PlannedStep {
+    /// The request.
+    pub request: Request,
+    /// Where it goes.
+    pub destination: Destination,
+    /// Its points and the chosen positions.
+    pub set: PointSet,
+    /// Its route (the segments a value is bound to).
+    pub route: crate::scan::fresh::Route,
+}
+
+impl MacroPlan {
+    /// bn-1899: why the positions chosen in a fresh build of step N are not
+    /// the planned ones (another endpoint, a point missing or another
+    /// field), or `None` when every position is the planned field.
+    fn rebind(&self, built: &Built, set: &PointSet) -> Option<crate::scan::fresh::Rebind> {
+        use crate::scan::fresh::{POINT_CHANGED, Rebind, Side, same_point};
+        let planned = self.planned.as_ref()?;
+        let was = Side {
+            destination: &planned.destination,
+            request: &planned.request,
+            body: &planned.set.body,
+            points: &planned.set.points,
+        };
+        let now = Side {
+            destination: &built.url.destination,
+            request: &built.request,
+            body: &set.body,
+            points: &set.points,
+        };
+        if planned.set.selected.len() != set.selected.len() {
+            return Some(Rebind {
+                reason: POINT_CHANGED,
+                message: "the request the macro built has other positions than the planned ones: nothing was written or sent".to_owned(),
+            });
+        }
+        for (&p, &f) in planned.set.selected.iter().zip(&set.selected) {
+            let (point, chosen) = (&planned.set.points[p], &set.points[f]);
+            match same_point(&planned.route, was, point, now) {
+                Ok(at) if std::ptr::eq(at, chosen) => {}
+                Ok(_) => {
+                    return Some(Rebind {
+                        reason: POINT_CHANGED,
+                        message: format!(
+                            "position {} of the request the macro built is not the planned point {}: nothing was written or sent",
+                            chosen.id.as_str(),
+                            point.id.as_str()
+                        ),
+                    });
+                }
+                Err(rebind) => return Some(rebind),
+            }
+        }
+        None
+    }
 }
 
 /// What [`run`] needs besides the job.
@@ -969,9 +1033,14 @@ pub async fn run_macro<R: Resolve + 'static, D: Dial>(
             // the payload goes where its id names.
             let mut set =
                 PointSet::of(&built.request, built.body.as_deref(), mp.point_opts.clone());
-            if set.choose(&mp.specs).is_err() {
+            let rebound = if set.choose(&mp.specs).is_err() {
+                Some("stale-point")
+            } else {
+                mp.rebind(&built, &set).map(|r| r.reason)
+            };
+            if let Some(reason) = rebound {
                 "skipped".clone_into(&mut row.outcome);
-                row.reason = Some("stale-point".to_owned());
+                row.reason = Some(reason.to_owned());
                 out.rows += 1;
                 pending.push(row);
                 if pending.len() >= FLUSH_ROWS {

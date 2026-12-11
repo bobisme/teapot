@@ -1274,7 +1274,18 @@ async fn probe_fresh<R: Resolve + 'static, D: Dial>(
         let label = format!("scan probe macro step: {} {}", point.id, kind.as_str());
         let mut skipped: Option<SkipReason> = None;
         let make = |t: &ActiveTarget| {
-            let at = t.point(point.id.as_str()).unwrap_or(point);
+            // bn-1899: the planned point, proved in the fresh build; never
+            // the planned point at its old position.
+            let planned = super::fresh::Side {
+                destination: endpoint.destination,
+                request: endpoint.request,
+                body: endpoint.body,
+                points: endpoint.points,
+            };
+            let Ok(at) = fresh.link.same_point(planned, point, t.side()) else {
+                skipped = Some(SkipReason::PointChanged);
+                return None;
+            };
             let src = Source::new(&t.request, &t.body, &t.points);
             match write_probe(&src, at, kind, canary.as_deref(), markers) {
                 Ok(v) => Some(v),

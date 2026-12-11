@@ -238,7 +238,7 @@ fn path(out: &mut Out, raw: &[u8], template: &str) {
 /// empty and `.` segments go, `..` drops the one before, a
 /// `;jsessionid=...` is cut off, at most [`MAX_SEGMENTS`] are kept, and
 /// [`MAX_PATH`] bytes read.
-fn segments(path: &[u8]) -> Vec<(usize, usize)> {
+pub(super) fn segments(path: &[u8]) -> Vec<(usize, usize)> {
     let path = head(path, MAX_PATH);
     if path == b"*" {
         return Vec::new();

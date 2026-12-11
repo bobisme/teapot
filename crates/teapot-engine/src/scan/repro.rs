@@ -636,13 +636,26 @@ async fn fresh_target(
             (!fresh.body.is_empty()).then(|| fresh.body.clone()),
         ),
         Some(point) => {
-            let value = evidence.point(&point.id).map(|p| p.value.clone());
-            match value.and_then(|v| fresh.with_value(&point.id, v.as_bytes())) {
+            // bn-1899: the finding's point, proved in the fresh build (the
+            // same endpoint, raw name, occurrence and position); `why` says
+            // which proof failed.
+            let found = evidence.point(&point.id).map(|at| {
+                link.same_point(evidence.side(), at, fresh.side())
+                    .map(|now| (now, at.value.clone()))
+            });
+            let why = match &found {
+                Some(Err(rebind)) => Some(rebind.reason),
+                _ => None,
+            };
+            match found
+                .and_then(Result::ok)
+                .and_then(|(at, v)| fresh.with_value(at, v.as_bytes()))
+            {
                 Some(written) => written,
                 None => {
                     return Err((
                         reasons::MACRO_POINT.to_owned(),
-                        json!({"point": point.id, "earlier_sent": spent}),
+                        json!({"point": point.id, "earlier_sent": spent, "why": why}),
                         spent,
                         false,
                     ));

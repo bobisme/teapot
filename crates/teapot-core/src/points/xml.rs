@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 
 use memchr::memmem;
 
+pub use super::provenance::XmlStep;
 use super::{MAX_POINT_VALUE, MAX_XML_DEPTH, MAX_XML_ELEMENTS};
 use crate::shape::MAX_NAME;
 
@@ -17,6 +18,12 @@ use crate::shape::MAX_NAME;
 pub struct Leaf {
     /// `/a/b[2]` or `/a/b/@id`.
     pub path: String,
+    /// bn-1899: the same path as structured steps of raw name bytes, whole
+    /// (not cut to
+    /// the name limit, no lossy UTF-8), each `[n]` counting siblings of the
+    /// same raw name: what tells two leaves apart whose `path` is the same
+    /// (`super::provenance`).
+    pub raw: Vec<XmlStep>,
     /// The decoded text.
     pub value: String,
     /// Raw byte range in the body: an element's content between its tags,
@@ -52,8 +59,11 @@ pub enum Stop {
 struct Frame {
     name: String,
     path: String,
+    raw: Vec<XmlStep>,
     /// How many children of each name it has had so far.
     children: BTreeMap<String, usize>,
+    /// The same, by raw name.
+    raw_children: BTreeMap<Vec<u8>, usize>,
     has_child: bool,
     content_start: usize,
 }
@@ -62,7 +72,7 @@ struct Frame {
 pub fn read(body: &[u8], max_leaves: usize) -> Read {
     let mut out = Read::default();
     let mut stack: Vec<Frame> = Vec::new();
-    let mut roots: BTreeMap<String, usize> = BTreeMap::new();
+    let mut roots: Siblings = (BTreeMap::new(), BTreeMap::new());
     let mut elements = 0usize;
     let mut at = if body.starts_with(b"\xEF\xBB\xBF") {
         3
@@ -134,8 +144,8 @@ const fn is_space(byte: u8) -> bool {
 }
 
 /// A name at `from`: bytes up to space, `/`, `>`, `=`. Cut to the
-/// inventory's name limit.
-fn name_at(body: &[u8], from: usize) -> (String, usize) {
+/// inventory's name limit; the raw bytes whole beside it.
+fn name_at(body: &[u8], from: usize) -> (String, &[u8], usize) {
     let rest = body.get(from..).unwrap_or_default();
     let len = rest
         .iter()
@@ -143,8 +153,30 @@ fn name_at(body: &[u8], from: usize) -> (String, usize) {
         .unwrap_or(rest.len());
     let raw = &rest[..len];
     let name = String::from_utf8_lossy(raw.get(..MAX_NAME).unwrap_or(raw)).into_owned();
-    (name, from + len)
+    (name, raw, from + len)
 }
+
+/// bn-1899: the raw path of a child named `raw_name` of the element at
+/// raw path `parent` (empty for the root), counted in `siblings` by raw
+/// name.
+fn raw_path(
+    parent: Vec<XmlStep>,
+    siblings: &mut BTreeMap<Vec<u8>, usize>,
+    raw_name: &[u8],
+) -> Vec<XmlStep> {
+    let count = siblings.entry(raw_name.to_vec()).or_default();
+    *count += 1;
+    let mut raw = parent;
+    raw.push(XmlStep {
+        name: raw_name.to_vec(),
+        index: *count,
+        attribute: false,
+    });
+    raw
+}
+
+/// Children counted by name and by raw name.
+type Siblings = (BTreeMap<String, usize>, BTreeMap<Vec<u8>, usize>);
 
 fn skip_space(body: &[u8], mut at: usize) -> usize {
     while body.get(at).is_some_and(|&b| is_space(b)) {
@@ -158,16 +190,16 @@ fn open(
     body: &[u8],
     tag: usize,
     stack: &mut Vec<Frame>,
-    roots: &mut BTreeMap<String, usize>,
+    roots: &mut Siblings,
     out: &mut Read,
     max_leaves: usize,
 ) -> Option<usize> {
-    let (name, mut at) = name_at(body, tag + 1);
+    let (name, raw_name, mut at) = name_at(body, tag + 1);
     if name.is_empty() {
         return None;
     }
-    // Attributes: (name, value range).
-    let mut attributes: Vec<(String, usize, usize)> = Vec::new();
+    // Attributes: (name, raw name, value range).
+    let mut attributes: Vec<(String, &[u8], usize, usize)> = Vec::new();
     let self_closing = loop {
         at = skip_space(body, at);
         match body.get(at)? {
@@ -181,7 +213,7 @@ fn open(
             }
             _ => {}
         }
-        let (attribute, after) = name_at(body, at);
+        let (attribute, raw_attribute, after) = name_at(body, at);
         if attribute.is_empty() {
             return None;
         }
@@ -196,27 +228,29 @@ fn open(
         }
         let start = at + 1;
         let end = start + memchr::memchr(quote, body.get(start..)?)?;
-        if !attributes.iter().any(|(a, _, _)| *a == attribute) {
-            attributes.push((attribute, start, end));
+        if !attributes.iter().any(|(a, _, _, _)| *a == attribute) {
+            attributes.push((attribute, raw_attribute, start, end));
         }
         at = end + 1;
     };
-    let siblings = match stack.last_mut() {
+    let parent_raw = stack.last().map_or_else(Vec::new, |p| p.raw.clone());
+    let (siblings, raw_siblings) = match stack.last_mut() {
         Some(parent) => {
             parent.has_child = true;
-            &mut parent.children
+            (&mut parent.children, &mut parent.raw_children)
         }
-        None => roots,
+        None => (&mut roots.0, &mut roots.1),
     };
     let count = siblings.entry(name.clone()).or_default();
     *count += 1;
     let count = *count;
+    let raw = raw_path(parent_raw, raw_siblings, raw_name);
     let parent_path = stack.last().map_or("", |p| p.path.as_str());
     let mut path = format!("{parent_path}/{name}");
     if count > 1 {
         let _ = write!(path, "[{count}]");
     }
-    for (attribute, start, end) in attributes {
+    for (attribute, raw_attribute, start, end) in attributes {
         if attribute == "xmlns" || attribute.starts_with("xmlns:") {
             continue;
         }
@@ -225,8 +259,15 @@ fn open(
             return Some(at + 1);
         }
         let value = decode(&body[start..end], &mut out.value_cut);
+        let mut raw = raw.clone();
+        raw.push(XmlStep {
+            name: raw_attribute.to_vec(),
+            index: 1,
+            attribute: true,
+        });
         out.leaves.push(Leaf {
             path: format!("{path}/@{attribute}"),
+            raw,
             value,
             span: Some((start, end)),
         });
@@ -237,6 +278,7 @@ fn open(
         } else {
             out.leaves.push(Leaf {
                 path,
+                raw,
                 value: String::new(),
                 span: None,
             });
@@ -245,7 +287,9 @@ fn open(
         stack.push(Frame {
             name,
             path,
+            raw,
             children: BTreeMap::new(),
+            raw_children: BTreeMap::new(),
             has_child: false,
             content_start: at + 1,
         });
@@ -262,7 +306,7 @@ fn close(
     out: &mut Read,
     max_leaves: usize,
 ) -> Option<usize> {
-    let (name, after) = name_at(body, tag + 2);
+    let (name, _, after) = name_at(body, tag + 2);
     let gt = skip_space(body, after);
     if body.get(gt) != Some(&b'>') {
         return None;
@@ -278,6 +322,7 @@ fn close(
         let value = text(content, &mut out.value_cut);
         out.leaves.push(Leaf {
             path: frame.path,
+            raw: frame.raw,
             value,
             span: Some((frame.content_start, tag)),
         });

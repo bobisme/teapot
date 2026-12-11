@@ -15,7 +15,9 @@ use teapot_store::macros::MacroDir;
 
 use crate::clock::Clock as _;
 use crate::engine::EngineCtx;
-use crate::macros::run::{Built, Checked, StoreSecrets, build_placeholder, check};
+use crate::macros::run::{
+    Built, Checked, StoreSecrets, build_placeholder, build_placeholder_as, check,
+};
 
 /// A macro step ready to be planned.
 pub(crate) struct Loaded {
@@ -27,6 +29,9 @@ pub(crate) struct Loaded {
     pub(crate) checked: Checked,
     /// Step N built with placeholders (nothing of a real value in it).
     pub(crate) built: Built,
+    /// bn-1899: step N built with other placeholders: where it differs
+    /// from `built`, a value is bound (`crate::scan::fresh::Route`).
+    pub(crate) alt: Built,
     /// Its method, as rendered.
     pub(crate) method: String,
     /// Its request target, as rendered with placeholders.
@@ -82,6 +87,8 @@ pub(crate) fn load(
             &[(ArgClass::Filter, &name)],
         ))
     })?;
+    let alt = build_placeholder_as(index, &mac.steps[index], now, b"y")
+        .map_err(|e| CommandError::usage(reasons::BAD_MACRO, e.message().to_owned()))?;
     let (method, path) = built.request.line.as_ref().map_or_else(
         || (mac.steps[index].request.method.clone(), String::new()),
         |l| {
@@ -96,6 +103,7 @@ pub(crate) fn load(
         step,
         checked,
         built,
+        alt,
         method,
         path,
     })

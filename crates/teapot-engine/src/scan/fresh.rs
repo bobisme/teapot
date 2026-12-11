@@ -25,6 +25,35 @@
 //!   sets itself go with every send as `set_by_caller` (the session's CSRF
 //!   tracking leaves them alone).
 //!
+//! # The same point (bn-1899)
+//!
+//! A point id does not prove that a point of the fresh build is the field
+//! the scan planned or the check read: names are read lossily and cut, and
+//! a path point is only a segment number. Every place that carries a point
+//! from one request to another (the probe stage, a check's run point, its
+//! sends and timing, the reproductions) asks [`same_point`] (through
+//! [`MacroLink::same_point`]), which takes the point only when:
+//!
+//! - the fresh request goes to the same endpoint: the same destination and
+//!   method, and the same whole raw path, split at every `/` with no
+//!   segment or byte cap and no normalisation (`provenance::route`): the
+//!   same number of segments, the same bytes in every segment that no
+//!   macro value is bound to (the [`Route`]; the point's own segment is the
+//!   one written, so it is not compared), and in a bound segment nothing
+//!   that moves the rest of the path: no `.` or `..`, no `/` or `\`, no
+//!   `%` once decoded, not empty (`provenance::safe_bound`). The
+//!   extraction's caps (32 segments, 8 KiB) only decide which points
+//!   exist, never what is compared (review th-3p9coo);
+//! - the fresh request has a point of that id, and its provenance
+//!   (`teapot_core::points::provenance`: the raw name bytes and which
+//!   value of that raw name it is, the location, an XML leaf's structured
+//!   raw path, a path point's segment number and its place in the whole
+//!   raw path, a nested point's outer chain)
+//!   is the planned point's.
+//!
+//! Anything else refuses the edit with a reason ([`ENDPOINT_CHANGED`],
+//! [`POINT_MISSING`], [`POINT_CHANGED`]) and nothing is sent.
+//!
 //! This is the fallback the lead's design named: values are not written into
 //! the planned target's points, because a value can sit where no insertion
 //! point is (a header that `[scan] headers` does not list, a path segment):
@@ -53,13 +82,14 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use asupersync::Cx;
+use std::sync::OnceLock;
 use teapot_api::commands::scan::ScanMacro;
 use teapot_api::registry::CommandError;
 use teapot_core::flow::{
     ConnectionFacts, Destination, Flow, FlowId, FlowState, Origin, Provenance, Request,
 };
 use teapot_core::macros::Macro;
-use teapot_core::points;
+use teapot_core::points::{self, Parts, Point, provenance};
 use teapot_core::session::SessionRef;
 use teapot_lua::handoff::{BodyState, FlowSnapshot};
 
@@ -201,6 +231,197 @@ struct State {
     failure: Option<CommandError>,
 }
 
+/// bn-1899: the reason of an edit whose fresh request goes to another
+/// endpoint than the planned one ([`same_point`]).
+pub const ENDPOINT_CHANGED: &str = "endpoint-changed";
+
+/// bn-10kc: the reason of an edit when the fresh request has no point with
+/// the planned point's id ([`same_point`]).
+pub const POINT_MISSING: &str = "point-missing";
+
+/// bn-1899: the reason of an edit when the fresh request's point of that id
+/// is another field: its provenance differs, or cannot be proved
+/// ([`same_point`]).
+pub const POINT_CHANGED: &str = "point-changed";
+
+/// Why [`same_point`] refused: a reason word and words for people (names,
+/// numbers and ids; never a value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rebind {
+    /// [`ENDPOINT_CHANGED`], [`POINT_MISSING`] or [`POINT_CHANGED`].
+    pub reason: &'static str,
+    /// In words; ends `nothing was written or sent`.
+    pub message: String,
+}
+
+impl Rebind {
+    fn new(reason: &'static str, what: &str) -> Self {
+        Self {
+            reason,
+            message: format!("{what}: nothing was written or sent"),
+        }
+    }
+}
+
+/// One request as [`same_point`] reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct Side<'a> {
+    /// Where it goes.
+    pub destination: &'a Destination,
+    /// The request.
+    pub request: &'a Request,
+    /// Its body, content-decoded (what the points were read from).
+    pub body: &'a [u8],
+    /// Its points.
+    pub points: &'a [Point],
+}
+
+impl<'a> Side<'a> {
+    fn parts(&self) -> Parts<'a> {
+        Parts::of(self.request, self.body)
+    }
+}
+
+impl ActiveTarget {
+    /// This target as [`same_point`] reads it.
+    #[must_use]
+    pub fn side(&self) -> Side<'_> {
+        Side {
+            destination: &self.destination,
+            request: &self.request,
+            body: &self.body,
+            points: &self.points,
+        }
+    }
+}
+
+/// bn-1899: which path segments of a macro step a macro value is bound to:
+/// the segments that differ between two placeholder builds of the step
+/// ([`MacroLink::planned`]). Without it every segment is compared.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Route {
+    bound: Option<Vec<bool>>,
+}
+
+impl Route {
+    /// The route of a step built twice with different placeholders.
+    #[must_use]
+    pub fn of(one: &Parts<'_>, two: &Parts<'_>) -> Self {
+        let (a, b) = (provenance::route(one), provenance::route(two));
+        if a.len() != b.len() {
+            // A placeholder never holds `/`; compare everything.
+            return Self::default();
+        }
+        Self {
+            bound: Some(a.iter().zip(&b).map(|(x, y)| x != y).collect()),
+        }
+    }
+
+    fn bound(&self, index: usize) -> bool {
+        self.bound
+            .as_ref()
+            .and_then(|b| b.get(index).copied())
+            .unwrap_or(false)
+    }
+}
+
+/// bn-1899: the one check (module docs, "The same point"): the point of
+/// `fresh` that is `point` of `planned`, or why there is none.
+///
+/// # Errors
+///
+/// [`Rebind`]: the endpoint changed, the point is missing, or it is
+/// another field.
+pub fn same_point<'f>(
+    route: &Route,
+    planned: Side<'_>,
+    point: &Point,
+    fresh: Side<'f>,
+) -> Result<&'f Point, Rebind> {
+    let id = point.id.as_str();
+    let method = |s: &Side<'_>| s.request.line.as_ref().map(|l| l.method.0.clone());
+    if planned.destination != fresh.destination || method(&planned) != method(&fresh) {
+        return Err(Rebind::new(
+            ENDPOINT_CHANGED,
+            &format!(
+                "the request the macro built goes to another destination or method than the one point {id} was planned on"
+            ),
+        ));
+    }
+    let (was, now) = (
+        provenance::route(&planned.parts()),
+        provenance::route(&fresh.parts()),
+    );
+    // The point's own segment is the one written: its place in the whole
+    // raw path, not its number in the extraction's capped one.
+    let own = match (&point.address, point.span) {
+        (points::Address::Segment { .. }, Some(span)) => {
+            was.iter().position(|s| s.start == span.start)
+        }
+        _ => None,
+    };
+    let fits = route.bound.as_ref().is_none_or(|b| b.len() == now.len());
+    if was.len() != now.len() || !fits {
+        return Err(Rebind::new(
+            ENDPOINT_CHANGED,
+            &format!(
+                "the request the macro built has {} path segments where point {id} was planned on {}",
+                now.len(),
+                was.len()
+            ),
+        ));
+    }
+    // Review th-3p9coo: every segment of the whole raw path, no cap. A
+    // segment no macro value is bound to is the same bytes; one a value is
+    // bound to must not move the rest of the path (a dot segment, a
+    // separator, a double encoding).
+    if let Some(n) = (0..now.len()).find(|&n| {
+        if route.bound(n) {
+            !provenance::safe_bound(&now[n].bytes)
+        } else {
+            Some(n) != own && was[n].bytes != now[n].bytes
+        }
+    }) {
+        return Err(Rebind::new(
+            ENDPOINT_CHANGED,
+            &format!(
+                "path segment {} of the request the macro built is not the route point {id} was planned on",
+                n + 1
+            ),
+        ));
+    }
+    let at = fresh
+        .points
+        .iter()
+        .find(|p| p.id == point.id)
+        .ok_or_else(|| {
+            Rebind::new(
+                POINT_MISSING,
+                &format!("the request the macro built has no point {id}"),
+            )
+        })?;
+    let unproven = |e: provenance::Unproven| {
+        Rebind::new(
+            POINT_CHANGED,
+            &format!(
+                "point {id} cannot be proved the planned field: {}",
+                e.as_str()
+            ),
+        )
+    };
+    let was = provenance::provenance(&planned.parts(), planned.points, point).map_err(unproven)?;
+    let now = provenance::provenance(&fresh.parts(), fresh.points, at).map_err(unproven)?;
+    if was != now {
+        return Err(Rebind::new(
+            POINT_CHANGED,
+            &format!(
+                "point {id} of the request the macro built is another field than the planned one (its raw name, occurrence or position differs)"
+            ),
+        ));
+    }
+    Ok(at)
+}
+
 /// The macro behind a `--macro` scan's endpoint (module docs).
 pub struct MacroLink {
     mac: Macro,
@@ -208,6 +429,8 @@ pub struct MacroLink {
     checked: Checked,
     each: MacroEach,
     options: points::Options,
+    /// bn-1899: set by [`Self::planned`].
+    route: OnceLock<Route>,
     state: Mutex<State>,
 }
 
@@ -245,6 +468,7 @@ impl MacroLink {
             checked,
             each,
             options,
+            route: OnceLock::new(),
             state: Mutex::new(State {
                 counts,
                 ..State::default()
@@ -491,12 +715,36 @@ impl MacroLink {
     /// The planned target: step N built with placeholders (`built`, from
     /// `crate::commands::macro_step::load`), points read with the scan's
     /// options. Its flow is a stand-in with no id (nothing was sent).
+    /// bn-1899: `alt` is the same step built with other placeholders; the
+    /// path segments where the two differ are the ones a value is bound to
+    /// ([`Route`]).
     ///
     /// # Errors
     ///
     /// Why step N cannot be a scan's endpoint.
-    pub(crate) fn planned(&self, built: Built) -> Result<ActiveTarget, CommandError> {
+    pub(crate) fn planned(&self, built: Built, alt: &Built) -> Result<ActiveTarget, CommandError> {
+        let empty = Vec::new();
+        let route = Route::of(
+            &Parts::of(&built.request, built.body.as_ref().unwrap_or(&empty)),
+            &Parts::of(&alt.request, alt.body.as_ref().unwrap_or(&empty)),
+        );
+        let _ = self.route.set(route);
         self.build(built, None)
+    }
+
+    /// bn-1899: [`same_point`] with this step's [`Route`].
+    ///
+    /// # Errors
+    ///
+    /// As [`same_point`].
+    pub fn same_point<'f>(
+        &self,
+        planned: Side<'_>,
+        point: &Point,
+        fresh: Side<'f>,
+    ) -> Result<&'f Point, Rebind> {
+        static STRICT: Route = Route { bound: None };
+        same_point(self.route.get().unwrap_or(&STRICT), planned, point, fresh)
     }
 }
 

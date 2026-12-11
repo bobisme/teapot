@@ -464,10 +464,7 @@ first challenge prints the command that does. See
   [third-party validation](validation/third-party-2026-12.md), and
   [notes/third-party-validation.md](../notes/third-party-validation.md)
   says which were fixed. Still missed: second-order answers (a payload
-  whose reflection shows on another page), SQL injection in a URL or path
-  value on a `scan start --macro` scan (those are probed only on scans of
-  captured flows: on a macro step every request is built anew, so the
-  checks keep their older, narrower value grammar there), a SQL error whose page shows only a driver stack frame and no message
+  whose reflection shows on another page), a SQL error whose page shows only a driver stack frame and no message
   (`sqli.driver-error` reports a tentative lead of unknown class, not a firm finding), and
   disclosure checks other than stack traces on scan answers.
   A lead is a review candidate. The cross-session lead table holds 2,000
@@ -483,6 +480,22 @@ first challenge prints the command that does. See
   completed send. The HTTPS-only catalogue rows were
   covered by passive tests and excluded from the plain-HTTP M5 exit comparison.
   See [M5 exit §9](../notes/m5-exit.md#9-decisions-and-deviations-of-m5).
+- On a `scan start --macro` scan every request is built again from the
+  macro, and a payload goes into the new request only at the field the
+  engine proves is the planned one (`bn-1899`): the same destination and
+  method, the same whole raw path (every segment, past the 32 segments and
+  8 KiB the inventory reads, with no normalisation) wherever no macro value
+  is bound, a bound segment that holds no `.`/`..` segment, separator or
+  `%` once decoded, and a point of the same id with the same raw name,
+  occurrence and position.
+  Otherwise the edit is refused with `endpoint-changed`, `point-missing` or
+  `point-changed` and nothing is sent; a check run whose point is already
+  gone in the latest build is skipped as `point-changed`. An append edit is
+  also refused (`value-changed`) when the macro bound a value at the point
+  other than the one the check read, as with `--macro-each request` on a
+  point the macro fills. A nested point whose inner name was read lossily
+  or may have been cut, or whose inner XML path has an index or an
+  attribute, is never carried to a new build.
 - Captures, raw exports, replay material and the project database can hold
   credentials. Use redacted exports for sharing. The M5 argument-redaction
   fixes (`bn-37b2`, `bn-4j5i`, `bn-f11l`) do not scrub earlier development

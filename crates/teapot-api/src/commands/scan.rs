@@ -360,7 +360,9 @@ pub struct ScanProgress {
     pub work_ran: u64,
     /// Work items not run, by reason: `silent` (the probe saw no reaction
     /// and the check needs one), `blocked`, `unreachable` (the target stopped answering connects), `check-method` (the check does
-    /// not take the endpoint's method), `ended` (the job ended first).
+    /// not take the endpoint's method), `ended` (the job ended first),
+    /// `point-changed` (a macro step's latest build has no point that is
+    /// the planned field, bn-1899).
     pub work_skipped: Vec<ReasonCount>,
     /// Active check runs that ended with an uncaught error or refusal (the scan goes on).
     pub check_errors: u64,

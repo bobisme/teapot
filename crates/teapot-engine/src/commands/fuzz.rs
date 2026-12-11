@@ -1029,6 +1029,7 @@ fn prepare_macro(
         step,
         checked,
         built,
+        alt,
         method,
         path,
     } = super::macro_step::load(ctx, name, step_no, chosen.reference.as_ref(), "fuzz")?;
@@ -1041,6 +1042,17 @@ fn prepare_macro(
             &[(ArgClass::Filter, &name)],
         ))
     })?;
+    // bn-1899: the planned positions, which every fresh build must keep.
+    let empty = Vec::new();
+    let planned_step = crate::fuzz::PlannedStep {
+        request: built.request.clone(),
+        destination: destination.clone(),
+        set: set.clone(),
+        route: crate::scan::fresh::Route::of(
+            &teapot_core::points::Parts::of(&built.request, built.body.as_ref().unwrap_or(&empty)),
+            &teapot_core::points::Parts::of(&alt.request, alt.body.as_ref().unwrap_or(&empty)),
+        ),
+    };
     let positions = Positions::Points(set);
 
     // A state-changing step before the fuzzed one runs again for every
@@ -1188,6 +1200,7 @@ fn prepare_macro(
                 specs: specs.to_vec(),
                 point_opts,
                 earlier,
+                planned: Some(planned_step),
             }),
             raw_payloads: false,
         },

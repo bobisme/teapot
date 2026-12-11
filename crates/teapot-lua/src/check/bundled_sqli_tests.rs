@@ -45,7 +45,7 @@ struct Fake {
     /// bn-10kc: edits that were not appended writes (`append = true`):
     /// every SQL probe keeps the captured value as captured, so none.
     joined: AtomicU64,
-    /// bn-10kc: appended edits; on a macro scan, none.
+    /// bn-10kc: appended edits.
     appended: AtomicU64,
     reports: Mutex<Vec<ReportRequest>>,
 }
@@ -287,8 +287,8 @@ fn run_with_captured(
     run_on(check, original, captured_body, site, results, false)
 }
 
-/// bn-10kc (review cr-wbzw8t round 6): the run on a macro step's endpoint
-/// (`ctx.macro`), where the engine refuses append edits.
+/// bn-10kc, bn-1899: the run on a macro step's endpoint (`ctx.macro`),
+/// where the engine takes append edits at the field it proves.
 fn run_macro(check: &str, original: &str, site: Site) -> Outcome {
     run_on(check, original, r#"{"count":1}"#, site, vec![], true)
 }
@@ -344,19 +344,11 @@ fn run_on(
     let sent = fake.sent.lock().expect("lock").clone();
     let timing = fake.timing_requests.lock().expect("lock").clone();
     let reports = fake.reports.lock().expect("lock").clone();
-    if macro_target {
-        assert_eq!(
-            fake.appended.load(Ordering::Relaxed),
-            0,
-            "no probe on a macro step is an appended write"
-        );
-    } else {
-        assert_eq!(
-            fake.joined.load(Ordering::Relaxed),
-            0,
-            "every probe is an appended write"
-        );
-    }
+    assert_eq!(
+        fake.joined.load(Ordering::Relaxed),
+        0,
+        "every probe is an appended write (macro step: {macro_target})"
+    );
     Outcome {
         sent,
         timing,
@@ -1012,12 +1004,11 @@ fn a_slash_plus_or_percent_base_is_probed() {
     assert_eq!(outcome.reports.len(), 1, "a URL-valued point is tested");
 }
 
-/// bn-10kc (review cr-wbzw8t round 6): on a macro scan the checks keep
-/// what they did before this bone: every probe writes the whole value
-/// (`base .. tail`, no append edit, which the engine refuses there), and
-/// the grammar of before still skips a base with `/`, `+` or `%`.
+/// bn-1899: on a macro scan the checks probe as on a scan of captured
+/// flows: every probe is an appended write (`run_on` asserts it), and a
+/// base with `/`, `+` or `%` is tested (bn-10kc had refused both there).
 #[test]
-fn a_macro_scan_writes_whole_values_with_the_grammar_of_before() {
+fn a_macro_scan_appends_and_takes_url_valued_bases() {
     let error_site = || -> Site {
         Box::new(|payload| match payload {
             "1'" | "1')" => answer(500, MYSQL_ERROR, 1),
@@ -1041,12 +1032,8 @@ fn a_macro_scan_writes_whole_values_with_the_grammar_of_before() {
 
     for check in ["sqli.error", "sqli.driver-error", "sqli.boolean"] {
         for base in ["a/b", "a+b", "https://host/a+b", "100%"] {
-            let skipped = run_macro(check, base, json_site());
-            assert!(
-                skipped.sent.is_empty(),
-                "{check} {base}: {:?}",
-                skipped.sent
-            );
+            let probed = run_macro(check, base, json_site());
+            assert!(!probed.sent.is_empty(), "{check} {base}");
         }
     }
 }

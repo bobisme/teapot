@@ -952,7 +952,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "work_skipped": {
-            "description": "Work items not run, by reason: `silent` (the probe saw no reaction\nand the check needs one), `blocked`, `unreachable` (the target stopped answering connects), `check-method` (the check does\nnot take the endpoint's method), `ended` (the job ended first).",
+            "description": "Work items not run, by reason: `silent` (the probe saw no reaction\nand the check needs one), `blocked`, `unreachable` (the target stopped answering connects), `check-method` (the check does\nnot take the endpoint's method), `ended` (the job ended first),\n`point-changed` (a macro step's latest build has no point that is\nthe planned field, bn-1899).",
             "items": {
               "$ref": "#/$defs/ReasonCount"
             },

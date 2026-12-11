@@ -298,6 +298,11 @@ pub enum SkipReason {
     /// the request sent would not be the original with one point changed
     /// (bn-34au; `nested.rs`, "Siblings kept").
     ContainerChanges,
+    /// bn-1899: the point was carried to a request built again (a macro
+    /// step), and that request's point of the same id is not proved the
+    /// same field (another endpoint, a point missing, or another raw name,
+    /// occurrence or position): nothing was written.
+    PointChanged,
 }
 
 impl SkipReason {
@@ -319,6 +324,7 @@ impl SkipReason {
             Self::NoMarker => "no-marker",
             Self::HostFromTarget => "host-from-target",
             Self::ContainerChanges => "container-changes",
+            Self::PointChanged => "point-changed",
         }
     }
 }

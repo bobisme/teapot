@@ -300,6 +300,7 @@ fn macro_endpoint(
         step,
         checked,
         built,
+        alt,
         ..
     } = super::macro_step::load(ctx, name, step_no, session, "scan")?;
     let changing = crate::macros::step::earlier_changing(&mac, step);
@@ -320,7 +321,7 @@ fn macro_endpoint(
         return Err(error);
     }
     let link = Arc::new(MacroLink::new(mac, step, checked, each, options.clone()));
-    let planned = link.planned(built).map_err(|e| {
+    let planned = link.planned(built, &alt).map_err(|e| {
         CommandError::usage(reasons::BAD_MACRO, e.message().to_owned()).with_fix(
             CommandLine::with_classed("teapot macros show {}", &[(ArgClass::Filter, &name)]),
         )

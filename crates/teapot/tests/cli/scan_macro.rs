@@ -828,28 +828,64 @@ fn an_expired_token_gets_a_control_one_rerun_and_one_retry() {
     assert_eq!(count(scan, "units"), o.seen.len() as u64, "{scan:#}");
 }
 
-/// bn-10kc (review cr-wbzw8t round 6): an append edit on a macro step's
-/// endpoint is refused (`macro-target`): the peer sees the baseline and the
-/// probes and no payload.
+/// bn-1899: an expiry retry is built from a fresh run of the macro, and the
+/// payload goes into it only at the point proved the planned one
+/// (`same_point`, the same check as the first send). The token is the
+/// path's second segment: a segment a macro value is bound to may change
+/// (a route the render already refuses to change shape), so the retry with
+/// the new token is sent, the payload at `qty`. A refused retry (another
+/// endpoint or field) is the unit tests' `fresh_point` cases.
 #[test]
-fn an_append_edit_on_a_macro_step_sends_nothing() {
+fn an_expiry_retry_writes_at_the_proved_point_of_the_new_build() {
+    let world = token_world();
+    let mac = TOKEN
+        .replace("item?qty=1", "item/{{tok}}?qty=1")
+        .replace("headers = [[\"X-Token\", \"{{tok}}\"]]", "");
+    world.macro_file("tok", &mac);
+    let origin = token_origin(&world.a, Some(7));
+    let (exit, value) = scan_token(&world, &["--checks", "lab.zero", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let o = seen(&origin);
+    assert_eq!(o.count("GET /token"), 2, "{:?}", o.seen);
+    // 3 baseline, 3 probes, the payload (409), the control (409), the retry.
+    assert_eq!(o.count("GET /item"), 9, "{:?}", o.seen);
+    assert_eq!(
+        o.seen.last().map(String::as_str),
+        Some("GET /item/t-2?qty=0"),
+        "{:?}",
+        o.seen
+    );
+    drop(o);
+    assert_eq!(count(macro_of(&value), "expired"), 1, "{value:#}");
+}
+
+/// bn-1899: an append edit on a macro step's endpoint is written into the
+/// fresh build at the proved point (bn-10kc had refused it, `macro-target`):
+/// the peer sees the baseline, the probes and the payload, the captured
+/// value then the tail, with the current token.
+#[test]
+fn an_append_edit_on_a_macro_step_is_sent_at_the_proved_point() {
     let world = token_world();
     let origin = token_origin(&world.a, None);
     let (exit, value) = scan_token(&world, &["--checks", "lab.append", "--wait"]);
     assert_eq!(exit, 0, "{value:#}");
-    let requests = seen(&origin).seen.clone();
-    // 3 baseline samples and 3 probes; the payload was never written.
+    let (requests, tokens) = {
+        let o = seen(&origin);
+        (o.seen.clone(), o.tokens.clone())
+    };
+    // 3 baseline samples, 3 probes and the payload.
     let items = requests
         .iter()
         .filter(|s| s.starts_with("GET /item"))
         .count();
-    assert_eq!(items, 6, "{requests:?}");
-    assert!(!requests.iter().any(|s| s.contains('Z')), "{requests:?}");
+    assert_eq!(items, 7, "{requests:?}");
+    let payloads = requests.iter().filter(|s| *s == "GET /item?qty=1Z").count();
+    assert_eq!(payloads, 1, "{requests:?}");
+    assert!(tokens.iter().all(|t| t == "t-1"), "{tokens:?}");
 }
 
-/// bn-10kc (review cr-wbzw8t round 6): active-sqli on a macro step keeps
-/// what it did before this bone: whole-value writes (`1''`, `1'`), not
-/// append edits the engine would refuse.
+/// bn-10kc, bn-1899: active-sqli on a macro step sends `1''` and `1'`
+/// (appended writes since bn-1899; the same bytes on the wire).
 #[test]
 fn sql_checks_on_a_macro_step_write_whole_values() {
     let world = token_world();

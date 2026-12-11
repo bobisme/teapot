@@ -29,12 +29,11 @@
 -- `ctx.point:with(tail, {append = true})`: the captured value goes exactly
 -- as captured and only the tail is the check's, so a `%2F` in a path
 -- segment, a `%2B` or `%25` in a query or form stays so, and the probe
--- reaches the captured route with the captured value. Not on a macro scan
--- (`ctx.macro`): every send there is built from a fresh run of the macro,
--- the engine refuses an append edit (`macro-target`), and the check writes
--- the whole value, `base .. tail`, with the grammar of before (no `/`, `+`
--- or `%`), so a URL- or path-valued base is probed only on a scan of
--- captured flows (review cr-wbzw8t). Existing SQL metacharacters are
+-- reaches the captured route with the captured value. On a macro scan
+-- (`ctx.macro`) too (bn-1899): the engine writes each probe into a fresh
+-- build of the step only at the field it proves is the one the check read,
+-- and refuses an append whose value the macro bound anew
+-- (`value-changed`). Existing SQL metacharacters are
 -- never replayed. Findings record only point ids, techniques,
 -- signature categories, variant and shape names, change region names and
 -- timing numbers--never payloads or response bytes.
@@ -46,8 +45,8 @@ local SEARCH_MAX = 262144
 -- bn-a86r (G4): the grammar of before, `[A-Za-z0-9_.-]`, plus `@`, `:`
 -- and a space -- what an email or a name with a space carries. bn-10kc
 -- adds `/`, `+` and `%`, what a URL or path carries (https://host/a+b,
--- 100%), on a scan of captured flows. There the base is never written by
--- the check: each probe is an
+-- 100%), and since bn-1899 on a macro scan too. The base is never
+-- written by the check: each probe is an
 -- appended write (`with(tail, APPEND)`), which sends the captured value's
 -- own bytes (a path segment's `%2F`, a query or form `%2B` or `%25` stay
 -- so) and only the tail is escaped for the location. Joining
@@ -56,22 +55,18 @@ local SEARCH_MAX = 262144
 -- A quote, a backslash, `;`, `#`, `(`, `)`, `=` or any other SQL
 -- metacharacter still stops a base: it could pair with the payload's own
 -- syntax.
--- On a macro scan the base is written by the check (`base .. tail`), so
--- the grammar of before applies there: no `/`, `+` or `%`.
 local function safe_base(ctx)
   local value = ctx.point.value
   if type(value) ~= "string" or #value == 0 or #value > 128 then return nil end
-  local grammar = ctx.macro and "[^A-Za-z0-9_.@:%- ]" or "[^A-Za-z0-9_.@:/+%%%- ]"
-  if value:find(grammar) then return nil end
+  if value:find("[^A-Za-z0-9_.@:/+%%%- ]") then return nil end
   return value
 end
 
--- bn-10kc: every probe is the captured value, as captured, then a tail; on
--- a macro scan, the whole value the check validated, then the tail.
+-- bn-10kc: every probe is the captured value, as captured, then a tail
+-- (on a macro scan too since bn-1899).
 local APPEND = { append = true }
 
 local function probe(ctx, tail)
-  if ctx.macro then return ctx.point:with(ctx.point.value .. tail) end
   return ctx.point:with(tail, APPEND)
 end
 

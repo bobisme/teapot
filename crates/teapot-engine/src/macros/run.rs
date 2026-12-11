@@ -883,13 +883,24 @@ pub(crate) fn build_placeholder(
     step: &Step,
     now: time::OffsetDateTime,
 ) -> Result<Built, CommandError> {
-    struct Placeholder;
+    build_placeholder_as(index, step, now, b"x")
+}
+
+/// [`build_placeholder`] with `fill` for every reference (bn-1899: two
+/// builds with different fills differ exactly where a value is bound).
+pub(crate) fn build_placeholder_as(
+    index: usize,
+    step: &Step,
+    now: time::OffsetDateTime,
+    fill: &'static [u8],
+) -> Result<Built, CommandError> {
+    struct Placeholder(&'static [u8]);
     impl Resolve for Placeholder {
         fn resolve(&self, _reference: &Reference) -> Option<Vec<u8>> {
-            Some(b"x".to_vec())
+            Some(self.0.to_vec())
         }
     }
-    build(index, step, &Placeholder, now)
+    build(index, step, &Placeholder(fill), now)
 }
 
 /// Renders step `index` and builds its request (module docs, step 3).

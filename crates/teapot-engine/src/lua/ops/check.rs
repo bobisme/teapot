@@ -116,13 +116,10 @@ pub const REPORT_LIMIT: &str = "report-limit";
 /// The reason of `ctx:send` in a run with no point.
 pub const NO_POINT: &str = "no-point";
 
-/// bn-10kc: the reason of an `append` edit on a macro step's endpoint
-/// (`macro_append`).
-pub const MACRO_TARGET: &str = "macro-target";
-
-/// bn-10kc: the reason of an edit when a macro step's fresh request has no
-/// point with the run point's id (`fresh_point`).
-pub const POINT_MISSING: &str = "point-missing";
+/// bn-10kc, bn-1899: the reasons of an edit a macro step's fresh request
+/// cannot take at the run's point (`fresh_point`,
+/// `crate::scan::fresh::same_point`).
+pub use crate::scan::fresh::{ENDPOINT_CHANGED, POINT_CHANGED, POINT_MISSING};
 
 /// bn-10kc: the reason of an `append` edit whose point a macro step bound
 /// to a value other than the one the check read (`written`).
@@ -267,12 +264,12 @@ impl ActiveTarget {
         self.points.iter().find(|p| p.id.as_str() == id)
     }
 
-    /// bn-3w0b: the request with `value` written at the point `id` (a
-    /// reproduction's payload carried into a fresh build); `None` when there
-    /// is no such point or it cannot take the value.
+    /// bn-3w0b: the request with `value` written at `point`, one of this
+    /// target's points (a reproduction's payload carried into a fresh
+    /// build, at the point `crate::scan::fresh::same_point` proved the
+    /// finding's); `None` when it cannot take the value.
     #[must_use]
-    pub fn with_value(&self, id: &str, value: &[u8]) -> Option<(Request, Option<Vec<u8>>)> {
-        let point = self.point(id)?;
+    pub fn with_value(&self, point: &Point, value: &[u8]) -> Option<(Request, Option<Vec<u8>>)> {
         let edited = write::write(
             &self.source(),
             point,
@@ -696,10 +693,6 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
             ),
         ));
     }
-    if let Some(refused) = macro_append(call, edit) {
-        state(call).refused += 1;
-        return response(refused);
-    }
     let label = format!("scan {} at {}", run.check.id, point.id.as_str());
     if let Some(link) = &run.target.macro_link {
         // bn-3w0b: the request with the current values, the payload written
@@ -707,7 +700,7 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
         state(call).attempts += 1;
         let key = format!("check:{}:{}", run.check.id, point.id.as_str());
         let make = |target: &ActiveTarget| {
-            let at = fresh_point(target, point)?;
+            let at = fresh_point(&run.target, target, point)?;
             written(target, at, edit, &point.value)
         };
         let answer = Box::pin(via_link(
@@ -850,46 +843,36 @@ fn link_stopped(call: &Active, stop: crate::scan::fresh::LinkStop) -> OpError {
     }
 }
 
-/// bn-10kc (review cr-wbzw8t round 6, the lead's rollback): an `append`
-/// edit is refused on a macro step's endpoint. Every send there is built
-/// from a fresh run of the macro, and nothing proves the fresh request is
-/// the one the check read: the endpoint can drift (`/users/tea` becoming
-/// `/orders/tea`), and a point id can name another parameter (a lossy or
-/// overlong name, a path ordinal under a changed route). A plain edit
-/// replaces the whole value, so a check that writes `value .. payload`
-/// sends the value it validated; an append would extend a value it never
-/// read. `ctx.macro` tells a script to do the former.
-fn macro_append(call: &Active, edit: &PointEdit) -> Option<CheckResponse> {
-    (edit.append && call.run.target.macro_link.is_some()).then(|| {
-        CheckResponse::refused(
-            MACRO_TARGET,
-            "an append edit is refused on a macro step's endpoint, whose request is built anew \
-             for every send (ctx.macro is true): write the value and the payload together; \
-             nothing was sent",
-        )
-    })
-}
-
-/// bn-10kc (review cr-wbzw8t round 5): the point of `target` with the run
-/// point's id, which every edit is written at. With a macro `target` is a
-/// fresh build of the step; when it has no point of that id (the step's
-/// request changed shape), nothing is written: falling back to the planned
-/// point would write at its old position in a request where that position
-/// is another parameter, and the answer would be credited to the run's
-/// point. Every edit, plain or appended, is refused (`point-missing`).
+/// bn-10kc (review cr-wbzw8t round 5), bn-1899: the point of `target`
+/// that is the run's point, which every edit is written at. With a macro
+/// `target` is a fresh build of the step, and the point is taken only when
+/// `crate::scan::fresh::same_point` proves it the field the check read
+/// (the same endpoint, the same raw name, occurrence and position): never
+/// the planned point at its old position, nor a point that only shares its
+/// id. Any edit, plain or appended, is refused otherwise
+/// (`endpoint-changed`, `point-missing`, `point-changed`), nothing sent.
+/// Without a macro `target` is the run's own. `planned` is the run's
+/// target, `point` one of its points.
 fn fresh_point<'a>(
+    planned: &ActiveTarget,
     target: &'a ActiveTarget,
     point: &Point,
 ) -> Result<&'a Point, Box<CheckResponse>> {
-    target.point(point.id.as_str()).ok_or_else(|| {
-        Box::new(CheckResponse::refused(
-            POINT_MISSING,
-            format!(
-                "the request the macro built has no point {}: nothing was written or sent",
-                point.id.as_str()
-            ),
-        ))
-    })
+    let refused =
+        |r: crate::scan::fresh::Rebind| Box::new(CheckResponse::refused(r.reason, r.message));
+    let Some(link) = &planned.macro_link else {
+        return target.point(point.id.as_str()).ok_or_else(|| {
+            refused(crate::scan::fresh::Rebind {
+                reason: POINT_MISSING,
+                message: format!(
+                    "the request has no point {}: nothing was written or sent",
+                    point.id.as_str()
+                ),
+            })
+        });
+    };
+    link.same_point(planned.side(), point, target.side())
+        .map_err(refused)
 }
 
 /// The request with `edit` written at `point` (always from the original);
@@ -1058,48 +1041,43 @@ fn timing_ready(
             ),
         ));
     }
-    for edit in [&request.control, &request.delays[0].0, &request.delays[1].0] {
-        if let Some(refused) = macro_append(call, edit) {
-            return Err(timing_refused(
-                call,
-                MACRO_TARGET,
-                refused.message.unwrap_or_default(),
-            ));
-        }
-    }
     // Every payload is written before the lane is taken: a point that
     // cannot take one refuses with nothing held and nothing sent.
-    let mut messages = Vec::with_capacity(3);
-    let captured = point.value.as_str();
-    let point = match fresh_point(target, point) {
-        Ok(point) => point,
+    let messages = match timing_messages(&run.target, target, point, request) {
+        Ok(messages) => messages,
         Err(refusal) => {
+            let word = refusal.refused.unwrap_or_default();
             return Err(timing_refused(
                 call,
-                POINT_MISSING,
+                &word,
                 refusal.message.unwrap_or_default(),
             ));
         }
     };
-    for edit in [&request.control, &request.delays[0].0, &request.delays[1].0] {
-        match written(target, point, edit, captured) {
-            Ok(message) => messages.push(message),
-            Err(refusal) => {
-                let word = refusal.refused.unwrap_or_default();
-                return Err(timing_refused(
-                    call,
-                    &word,
-                    refusal.message.unwrap_or_default(),
-                ));
-            }
-        }
-    }
     Ok(TimingReady {
         before,
         left,
         messages,
         label: format!("timing {} at {}", run.check.id, point.id.as_str()),
     })
+}
+
+/// bn-bgg0, bn-1899: the control and the two delays of a `ctx:timing`,
+/// written at the point of `target` that is the run's `point` of
+/// `planned` (`fresh_point`): the refusal when it is not proved the same
+/// field, or cannot take a payload.
+fn timing_messages(
+    planned: &ActiveTarget,
+    target: &ActiveTarget,
+    point: &Point,
+    request: &TimingRequest,
+) -> Result<Vec<Message>, Box<CheckResponse>> {
+    let captured = point.value.as_str();
+    let at = fresh_point(planned, target, point)?;
+    [&request.control, &request.delays[0].0, &request.delays[1].0]
+        .into_iter()
+        .map(|edit| written(target, at, edit, captured))
+        .collect()
 }
 
 /// bn-3w0b: the target a `ctx:timing` measures: a macro step's values are
@@ -2024,21 +2002,476 @@ mod tests {
             t.body = body;
             t
         };
+        // bn-1899: a path that lost a segment is another route first.
         let cases = [
-            (step("/s?q=tea&n=1"), step("/s?x=tea&n=1"), "p1:query:q"),
-            (form("q"), form("x"), "p1:form:q"),
-            (step("/a/tea"), step("/tea"), "p1:path:2"),
-            (multipart("q"), multipart("x"), "p1:multipart:q"),
+            (
+                step("/s?q=tea&n=1"),
+                step("/s?x=tea&n=1"),
+                "p1:query:q",
+                POINT_MISSING,
+            ),
+            (form("q"), form("x"), "p1:form:q", POINT_MISSING),
+            (step("/a/tea"), step("/tea"), "p1:path:2", ENDPOINT_CHANGED),
+            (
+                multipart("q"),
+                multipart("x"),
+                "p1:multipart:q",
+                POINT_MISSING,
+            ),
         ];
-        for (planned, fresh, id) in cases {
+        for (planned, fresh, id, word) in cases {
             let point = planned
                 .point(id)
                 .unwrap_or_else(|| panic!("{id} in {:?}", planned.points));
             assert!(fresh.point(id).is_none(), "{id}");
-            let refused = fresh_point(&fresh, point).expect_err(id);
-            assert_eq!(refused.refused.as_deref(), Some(POINT_MISSING), "{id}");
-            assert!(fresh_point(&planned, point).is_ok(), "{id}");
+            let planned = linked(planned.clone());
+            let refused = fresh_point(&planned, &fresh, point).expect_err(id);
+            assert_eq!(refused.refused.as_deref(), Some(word), "{id}");
+            assert!(fresh_point(&planned, &planned, point).is_ok(), "{id}");
         }
+    }
+
+    // ---- bn-1899: the fresh build's point is proved the planned one -------
+
+    /// `t` as a macro step's endpoint (no route: every path segment is
+    /// compared).
+    fn linked(mut t: ActiveTarget) -> ActiveTarget {
+        let mac = teapot_core::macros::Macro::new("m", Vec::new());
+        t.macro_link = Some(Arc::new(crate::scan::fresh::MacroLink::new(
+            mac,
+            2,
+            crate::macros::run::Checked::default(),
+            crate::macros::step::MacroEach::Once,
+            points::Options::default(),
+        )));
+        t
+    }
+
+    /// `step(target)` with these headers and this body, its points read
+    /// again.
+    fn built(target: &str, headers: &[(&str, &[u8])], body: &[u8]) -> ActiveTarget {
+        let mut t = step(target);
+        for (name, value) in headers {
+            t.request.headers.push(*name, *value);
+        }
+        if !body.is_empty() {
+            t.request.body = Some(Body::complete_bytes(body.to_vec()));
+        }
+        t.body = body.to_vec();
+        t.points = points::points(&t.request, &t.body, &points::Options::default()).into();
+        t
+    }
+
+    /// The point `id` of `planned`, carried to `fresh` (`fresh_point`, the
+    /// one check every send, retry and timing uses): `Ok` with its id, or
+    /// the refusal's reason.
+    fn carried(planned: &ActiveTarget, id: &str, fresh: &ActiveTarget) -> Result<String, String> {
+        let planned = linked(planned.clone());
+        let point = planned
+            .point(id)
+            .unwrap_or_else(|| panic!("{id} in {:?}", planned.points));
+        fresh_point(&planned, fresh, point)
+            .map(|p| p.id.as_str().to_owned())
+            .map_err(|r| r.refused.unwrap_or_default())
+    }
+
+    fn ids(t: &ActiveTarget, location: Location) -> Vec<String> {
+        t.points
+            .iter()
+            .filter(|p| p.location == location)
+            .map(|p| p.id.as_str().to_owned())
+            .collect()
+    }
+
+    /// Endpoint drift: `/users/tea?q=tea` built again as `/orders/tea?q=tea`
+    /// keeps `query:q`, but it is another endpoint; so is another host.
+    #[test]
+    fn an_edit_is_refused_when_the_fresh_request_goes_to_another_endpoint() {
+        let planned = step("/users/tea?q=tea");
+        assert_eq!(
+            carried(&planned, "p1:query:q", &step("/orders/tea?q=tea")),
+            Err(ENDPOINT_CHANGED.to_owned())
+        );
+        let mut elsewhere = step("/users/tea?q=tea");
+        elsewhere.destination.host = "other.example".to_owned();
+        assert_eq!(
+            carried(&planned, "p1:query:q", &elsewhere),
+            Err(ENDPOINT_CHANGED.to_owned())
+        );
+        // The same endpoint with another value takes the edit.
+        assert_eq!(
+            carried(&planned, "p1:query:q", &step("/users/tea?q=coffee&n=1")),
+            Ok("p1:query:q".to_owned())
+        );
+    }
+
+    /// A path point is only its segment number: under another route the
+    /// number names another field.
+    #[test]
+    fn a_path_ordinal_under_another_route_is_refused() {
+        let planned = step("/users/7/edit");
+        for drifted in [
+            "/orders/7/edit",
+            "/users/7/delete",
+            "/users/7",
+            "/x/users/7/edit",
+        ] {
+            assert_eq!(
+                carried(&planned, "p1:path:2", &step(drifted)),
+                Err(ENDPOINT_CHANGED.to_owned()),
+                "{drifted}"
+            );
+        }
+        // Its own segment is the one written: another value there is fine.
+        assert_eq!(
+            carried(&planned, "p1:path:2", &step("/users/8/edit")),
+            Ok("p1:path:2".to_owned())
+        );
+    }
+
+    /// A segment a macro value is bound to (it differs between two
+    /// placeholder builds) may change; the others may not.
+    #[test]
+    fn a_bound_path_segment_may_change_and_the_rest_may_not() {
+        use crate::scan::fresh::{Route, same_point};
+        let (x, y) = (step("/item/x?qty=1"), step("/item/y?qty=1"));
+        let route = Route::of(
+            &points::Parts::of(&x.request, &x.body),
+            &points::Parts::of(&y.request, &y.body),
+        );
+        let planned = step("/item/t-1?qty=1");
+        let point = planned.point("p1:query:qty").expect("qty");
+        let fresh = step("/item/t-2?qty=1");
+        assert!(same_point(&route, planned.side(), point, fresh.side()).is_ok());
+        let moved = step("/items/t-2?qty=1");
+        let refused = same_point(&route, planned.side(), point, moved.side()).expect_err("moved");
+        assert_eq!(refused.reason, ENDPOINT_CHANGED);
+        let split = step("/item/t/2?qty=1");
+        let refused = same_point(&route, planned.side(), point, split.side()).expect_err("split");
+        assert_eq!(refused.reason, ENDPOINT_CHANGED);
+        // Without the route the bound segment is compared too.
+        let refused =
+            same_point(&Route::default(), planned.side(), point, fresh.side()).expect_err("strict");
+        assert_eq!(refused.reason, ENDPOINT_CHANGED);
+    }
+
+    /// `route` for `template` with `x` and `y` for `{{route}}`, and
+    /// whether `q` of `planned` is carried to `fresh` under it.
+    fn under_route(template: &str, planned: &str, fresh: &str) -> Result<(), &'static str> {
+        use crate::scan::fresh::{Route, same_point};
+        let (x, y) = (
+            step(&template.replace("{{route}}", "x")),
+            step(&template.replace("{{route}}", "y")),
+        );
+        let route = Route::of(
+            &points::Parts::of(&x.request, &x.body),
+            &points::Parts::of(&y.request, &y.body),
+        );
+        let planned = step(planned);
+        let point = planned.point("p1:query:q").expect("q");
+        let fresh = step(fresh);
+        same_point(&route, planned.side(), point, fresh.side())
+            .map(|_| ())
+            .map_err(|r| r.reason)
+    }
+
+    /// Review th-3p9coo: an earlier step binds `route=..`, which pops the
+    /// 33rd `a`. The extraction's first 32 segments are the same; the
+    /// whole path is not.
+    #[test]
+    fn a_dot_segment_bound_past_thirty_two_segments_is_refused() {
+        let stem = "/a".repeat(33);
+        let template = format!("{stem}/{{{{route}}}}/private?q=1");
+        let planned = format!("{stem}/t-1/private?q=1");
+        assert_eq!(
+            under_route(&template, &planned, &format!("{stem}/t-2/private?q=1")),
+            Ok(())
+        );
+        for bound in ["..", ".", "%2e%2e", "..;x", "a%2Fb", ""] {
+            assert_eq!(
+                under_route(&template, &planned, &format!("{stem}/{bound}/private?q=1")),
+                Err(ENDPOINT_CHANGED),
+                "{bound}"
+            );
+        }
+        // Without a route every segment is compared, past the 32nd too.
+        let planned = linked(step(&planned));
+        assert_eq!(
+            carried(
+                &planned,
+                "p1:query:q",
+                &step(&format!("{stem}/../private?q=1"))
+            ),
+            Err(ENDPOINT_CHANGED.to_owned())
+        );
+        assert_eq!(
+            carried(
+                &planned,
+                "p1:query:q",
+                &step(&format!("{stem}/t-1/public?q=1"))
+            ),
+            Err(ENDPOINT_CHANGED.to_owned())
+        );
+    }
+
+    /// Review th-3p9coo: the same past the 8192-byte read cap.
+    #[test]
+    fn a_dot_segment_bound_past_the_path_byte_cap_is_refused() {
+        let stem = format!("/{}", "a".repeat(9000));
+        let template = format!("{stem}/b/{{{{route}}}}/private?q=1");
+        let planned = format!("{stem}/b/t-1/private?q=1");
+        assert_eq!(
+            under_route(&template, &planned, &format!("{stem}/b/t-2/private?q=1")),
+            Ok(())
+        );
+        assert_eq!(
+            under_route(&template, &planned, &format!("{stem}/b/../private?q=1")),
+            Err(ENDPOINT_CHANGED)
+        );
+        let planned = linked(step(&planned));
+        assert_eq!(
+            carried(
+                &planned,
+                "p1:query:q",
+                &step(&format!("{stem}/b/t-1/public?q=1"))
+            ),
+            Err(ENDPOINT_CHANGED.to_owned())
+        );
+    }
+
+    /// A path point is placed in the whole raw path: a change past the
+    /// 32nd segment is another endpoint, and a dot segment before the
+    /// point that keeps its number is another place.
+    #[test]
+    fn a_path_point_is_compared_in_the_whole_path() {
+        let tail = "/a".repeat(40);
+        let planned = linked(step(&format!("/users/7{tail}/edit")));
+        assert_eq!(
+            carried(
+                &planned,
+                "p1:path:2",
+                &step(&format!("/users/7{tail}/delete"))
+            ),
+            Err(ENDPOINT_CHANGED.to_owned())
+        );
+        assert_eq!(
+            carried(
+                &planned,
+                "p1:path:2",
+                &step(&format!("/users/8{tail}/edit"))
+            ),
+            Ok("p1:path:2".to_owned())
+        );
+    }
+
+    /// `%FF` and `%FE` both read as U+FFFD: `query:%EF%BF%BD` and its `#1`
+    /// name whichever comes first. Reordered, each id is another field.
+    #[test]
+    fn lossy_query_and_form_names_are_told_apart_by_their_raw_bytes() {
+        let planned = step("/s?%FF=1&%FE=2");
+        let names = ids(&planned, Location::Query);
+        assert_eq!(names.len(), 2, "{names:?}");
+        let swapped = step("/s?%FE=2&%FF=1");
+        assert_eq!(ids(&swapped, Location::Query), names);
+        for id in &names {
+            assert_eq!(
+                carried(&planned, id, &swapped),
+                Err(POINT_CHANGED.to_owned()),
+                "{id}"
+            );
+            assert_eq!(
+                carried(&planned, id, &step("/s?a=0&%FF=9&%FE=8")),
+                Ok(id.clone())
+            );
+        }
+        let form = |body: &[u8]| {
+            built(
+                "/f",
+                &[("Content-Type", b"application/x-www-form-urlencoded")],
+                body,
+            )
+        };
+        let planned = form(b"%FF=1&%FE=2");
+        let names = ids(&planned, Location::Form);
+        assert_eq!(names.len(), 2, "{names:?}");
+        for id in &names {
+            assert_eq!(
+                carried(&planned, id, &form(b"%FE=2&%FF=1")),
+                Err(POINT_CHANGED.to_owned()),
+                "{id}"
+            );
+            assert_eq!(carried(&planned, id, &form(b"%FF=3&%FE=4")), Ok(id.clone()));
+        }
+        // A query name over the name limit is cut in its id.
+        let long = |a: &str, b: &str| {
+            let stem = "n".repeat(300);
+            step(&format!("/s?{stem}{a}=1&{stem}{b}=2"))
+        };
+        let planned = long("x", "y");
+        let names = ids(&planned, Location::Query);
+        assert_eq!(names.len(), 2, "{names:?}");
+        for id in &names {
+            assert_eq!(
+                carried(&planned, id, &long("y", "x")),
+                Err(POINT_CHANGED.to_owned())
+            );
+        }
+    }
+
+    /// Cookie names are read lossily and cut to the name limit.
+    #[test]
+    fn invalid_and_overlong_cookie_names_are_told_apart() {
+        let jar = |cookie: &[u8]| built("/c", &[("Cookie", cookie)], b"");
+        let long_x = [vec![b'c'; 300], b"x".to_vec()].concat();
+        let long_y = [vec![b'c'; 300], b"y".to_vec()].concat();
+        let cases: [(Vec<u8>, Vec<u8>); 2] = [
+            (b"\xFF=1; \xFE=2".to_vec(), b"\xFE=2; \xFF=1".to_vec()),
+            (
+                [&long_x[..], b"=1; ", &long_y[..], b"=2"].concat(),
+                [&long_y[..], b"=2; ", &long_x[..], b"=1"].concat(),
+            ),
+        ];
+        for (was, now) in cases {
+            let planned = jar(&was);
+            let names = ids(&planned, Location::Cookie);
+            assert_eq!(names.len(), 2, "{names:?}");
+            assert_eq!(ids(&jar(&now), Location::Cookie), names);
+            for id in &names {
+                assert_eq!(
+                    carried(&planned, id, &jar(&now)),
+                    Err(POINT_CHANGED.to_owned()),
+                    "{id}"
+                );
+                assert_eq!(carried(&planned, id, &jar(&was)), Ok(id.clone()));
+            }
+        }
+    }
+
+    /// XML element and attribute names are read lossily and cut too.
+    #[test]
+    fn invalid_and_overlong_xml_names_are_told_apart() {
+        let doc = |body: &[u8]| built("/x", &[("Content-Type", b"application/xml")], body);
+        let long_x = [vec![b'e'; 300], b"x".to_vec()].concat();
+        let long_y = [vec![b'e'; 300], b"y".to_vec()].concat();
+        let element = |a: &[u8], b: &[u8]| {
+            [&b"<r><"[..], a, b">1</", a, b"><", b, b">2</", b, b"></r>"].concat()
+        };
+        let attribute =
+            |a: &[u8], b: &[u8]| [&b"<r><i "[..], a, b"=\"1\" ", b, b"=\"2\"/></r>"].concat();
+        let cases = [
+            (element(&long_x, &long_y), element(&long_y, &long_x)),
+            (attribute(&long_x, &long_y), attribute(&long_y, &long_x)),
+            (element(b"a\xFF", b"a\xFE"), element(b"a\xFE", b"a\xFF")),
+        ];
+        for (was, now) in cases {
+            let planned = doc(&was);
+            // The element `/r/i` that holds the attributes is the same in both.
+            let names: Vec<String> = ids(&planned, Location::Xml)
+                .into_iter()
+                .filter(|id| id != "p1:xml:/r/i")
+                .collect();
+            assert!(!names.is_empty(), "{:?}", planned.points);
+            for id in &names {
+                assert_eq!(
+                    carried(&planned, id, &doc(&now)),
+                    Err(POINT_CHANGED.to_owned()),
+                    "{id}"
+                );
+                assert_eq!(carried(&planned, id, &doc(&was)), Ok(id.clone()));
+            }
+        }
+    }
+
+    /// A nested point's id starts with its outer point's: two cookies whose
+    /// names collide give nested points that collide too.
+    #[test]
+    fn a_nested_point_inherits_its_outer_points_proof() {
+        use base64::Engine as _;
+        let inner = base64::engine::general_purpose::STANDARD.encode(br#"{"role":"user"}"#);
+        let jar = |cookie: Vec<u8>| built("/c", &[("Cookie", &cookie)], b"");
+        let was = jar([
+            &b"\xFF="[..],
+            inner.as_bytes(),
+            b"; \xFE=",
+            inner.as_bytes(),
+        ]
+        .concat());
+        let now = jar([
+            &b"\xFE="[..],
+            inner.as_bytes(),
+            b"; \xFF=",
+            inner.as_bytes(),
+        ]
+        .concat());
+        let nested = ids(&was, Location::Nested);
+        assert!(!nested.is_empty(), "{:?}", was.points);
+        assert_eq!(ids(&now, Location::Nested), nested);
+        for id in &nested {
+            assert_eq!(
+                carried(&was, id, &now),
+                Err(POINT_CHANGED.to_owned()),
+                "{id}"
+            );
+            assert_eq!(carried(&was, id, &was), Ok(id.clone()));
+        }
+    }
+
+    /// `ctx:timing` writes its control and delays at the fresh build's point
+    /// only when it is proved the run's point; else nothing is written.
+    #[test]
+    fn timing_refuses_a_fresh_request_whose_point_is_another_field() {
+        let edit = |payload: &str| PointEdit {
+            payload: payload.as_bytes().to_vec(),
+            jwt: false,
+            document: false,
+            append: false,
+        };
+        let request = TimingRequest {
+            control: edit("0"),
+            delays: [
+                (edit("1"), std::time::Duration::from_secs(1)),
+                (edit("2"), std::time::Duration::from_secs(2)),
+            ],
+            screen: false,
+        };
+        let planned = linked(step("/users/tea?%FF=1&%FE=2"));
+        let point = planned
+            .points
+            .iter()
+            .find(|p| p.location == Location::Query)
+            .expect("query")
+            .clone();
+        let same = step("/users/tea?%FF=3&%FE=4");
+        assert_eq!(
+            timing_messages(&planned, &same, &point, &request)
+                .map(|m| m.len())
+                .ok(),
+            Some(3)
+        );
+        for (fresh, word) in [
+            (step("/orders/tea?%FF=1&%FE=2"), ENDPOINT_CHANGED),
+            (step("/users/tea?%FE=2&%FF=1"), POINT_CHANGED),
+            (step("/users/tea?n=1"), POINT_MISSING),
+        ] {
+            let refused = timing_messages(&planned, &fresh, &point, &request).expect_err(word);
+            assert_eq!(refused.refused.as_deref(), Some(word));
+        }
+    }
+
+    /// bn-1899 re-admits append edits on a macro step: written at the proved
+    /// point, after the value as captured.
+    #[test]
+    fn an_append_edit_on_a_macro_step_is_written_at_the_proved_point() {
+        let planned = linked(step("/s?q=te%2Ba&n=1"));
+        let point = planned.point("p1:query:q").expect("q").clone();
+        let fresh = step("/s?n=2&q=te%2Ba");
+        let at = fresh_point(&planned, &fresh, &point).expect("proved");
+        let Ok(Message::Request { request, .. }) = written(&fresh, at, &append("'"), &point.value)
+        else {
+            panic!("written");
+        };
+        let target = request.line.expect("line").target;
+        assert_eq!(target.as_bytes(), b"/s?n=2&q=te%2Ba'");
     }
 
     #[test]

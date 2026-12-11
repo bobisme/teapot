@@ -162,6 +162,7 @@ mod extract;
 pub(crate) use extract::{MAX_PATH as MAX_POINT_PATH, MAX_SEGMENTS as MAX_POINT_SEGMENTS};
 mod id;
 pub mod nested;
+pub mod provenance;
 pub mod spec;
 #[cfg(test)]
 mod tests;
