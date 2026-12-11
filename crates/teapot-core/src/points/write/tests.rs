@@ -2083,6 +2083,114 @@ mod appended {
         assert!(text(&wire.unwrap_or_default()).starts_with("GET /a/b%2Fc';jsessionid=Z/end "));
     }
 
+    /// bn-1ytd: a plain path write at a segment cut by the path limit is
+    /// refused too (it would replace the prefix and send payload+suffix);
+    /// a path under the limit is written.
+    #[test]
+    fn a_plain_write_at_a_segment_cut_by_the_path_limit_is_refused() {
+        use crate::points::extract::MAX_PATH;
+        for prefix in ["", "http://t.example"] {
+            let filler = "x".repeat(MAX_PATH);
+            let raw =
+                format!("GET {prefix}/a/{filler}%2Fmore/end HTTP/1.1\r\nHost: t.example\r\n\r\n");
+            let (outcome, wire) = put(raw.as_bytes(), "p1:path:2", b"PAYLOAD");
+            assert_eq!(
+                outcome.report.skip,
+                Some(SkipReason::StalePoint),
+                "{prefix}: {:?}",
+                outcome.report
+            );
+            assert!(wire.is_none() && outcome.edited.is_none());
+        }
+        let raw = b"GET /a/b%2Fc;jsessionid=Z/end HTTP/1.1\r\nHost: t.example\r\n\r\n";
+        let (outcome, wire) = put(raw, "p1:path:2", b"PAYLOAD");
+        assert!(outcome.written(), "{:?}", outcome.report);
+        assert!(text(&wire.unwrap_or_default()).starts_with("GET /a/PAYLOAD;jsessionid=Z/end "));
+    }
+
+    /// bn-1ytd: a query over the read limit holds its last pair cut: a
+    /// plain write there is refused (the rest of the value would stay), in
+    /// raw payload mode too.
+    #[test]
+    fn a_plain_write_at_a_query_pair_cut_by_the_limit_is_refused() {
+        use crate::shape::MAX_QUERY;
+        let head = "a=1&b=";
+        let tail = "y".repeat(MAX_QUERY - head.len() + 50);
+        let raw = b"GET /s?a=1&b=y HTTP/1.1\r\nHost: t.example\r\n\r\n";
+        let (mut request, body) = captured(raw);
+        // The target is long: the head parser would cap it, so it is set here.
+        let Some(line) = request.line.as_mut() else {
+            panic!("no request line");
+        };
+        line.target = WireBytes(format!("/s?{head}{tail}").into_bytes());
+        let found = extraction(&request, &body);
+        let point = find(&found, "p1:query:b");
+        let src = Source::new(&request, &body, &found.points);
+        for raw in [false, true] {
+            let options = Options {
+                raw,
+                ..Options::default()
+            };
+            let outcome = write(&src, point, b"PAYLOAD", &options, None);
+            assert_eq!(
+                outcome.report.skip,
+                Some(SkipReason::StalePoint),
+                "raw {raw}: {:?}",
+                outcome.report
+            );
+            assert!(outcome.edited.is_none());
+        }
+        // The first pair of the same query ends before the cut and is not
+        // refused for it (the read-again check still sees the long query).
+        let first = find(&found, "p1:query:a");
+        let raw_mode = Options {
+            raw: true,
+            ..Options::default()
+        };
+        let outcome = write(&src, first, b"P", &raw_mode, None);
+        assert!(outcome.written(), "{:?}", outcome.report);
+    }
+
+    /// bn-1ytd: a form body over the read limit holds its last pair cut: a
+    /// plain write there is refused, with the cut as the reason. (Extraction
+    /// lists no point of a form read cut, since one value or name over its
+    /// cap is a cut already, so the point is built as a stale one would be:
+    /// its span ends at the limit of a body that grew.)
+    #[test]
+    fn a_plain_write_at_a_form_pair_cut_by_the_limit_is_refused() {
+        use crate::shape::MAX_BODY;
+        let (request, body) = captured(form_request("a=1&b=2").as_slice());
+        let found = extraction(&request, &body);
+        let mut point = find(&found, "p1:form:b").clone();
+        point.value = "y".repeat(crate::points::MAX_POINT_VALUE);
+        point.span = Some(crate::shape::ValueRange {
+            part: crate::shape::Part::Body,
+            start: 0,
+            end: MAX_BODY,
+        });
+        let grown = format!("b={}zzz", "y".repeat(MAX_BODY - 2));
+        let (request, body) = captured(form_request(&grown).as_slice());
+        let points = [point.clone()];
+        let src = Source::new(&request, &body, &points);
+        let outcome = write(&src, &point, b"PAYLOAD", &Options::default(), None);
+        assert_eq!(
+            outcome.report.skip,
+            Some(SkipReason::StalePoint),
+            "{:?}",
+            outcome.report
+        );
+        assert!(
+            outcome
+                .report
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("start of its value")),
+            "{:?}",
+            outcome.report
+        );
+        assert!(outcome.edited.is_none());
+    }
+
     /// Review cr-wbzw8t round 2: a multipart value, a cookie or a header
     /// whose captured bytes are not UTF-8 is held lossily (`0xFF` is
     /// U+FFFD), so an appended write there is refused, not sent with the

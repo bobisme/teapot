@@ -276,6 +276,7 @@ fn query(
         .query
         .ok_or_else(|| Refused::stale("the request has no query"))?;
     let (start, end) = ranged(point, Part::Query, qs, qe)?;
+    cut_pair(qe - qs, end - qs, crate::shape::MAX_QUERY, target.get(end))?;
     check_raw(&target[start..end], point)?;
     // bn-1iab: raw payload mode writes a `;` as it is.
     let also: &[u8] = if raw { b"&#" } else { b"&#;" };
@@ -319,15 +320,15 @@ fn path(
     let target = line.target.as_bytes();
     let layout = Layout::of(target);
     let (start, end) = ranged(point, Part::Path, layout.path.0, layout.path.1)?;
-    if mode == Mode::After {
-        whole_segment(target, layout.path.1, (start, end), point)?;
-    }
+    // bn-1ytd: a plain write replaces the captured bytes only, so it needs
+    // the whole segment too, or the unseen suffix would stay in place.
+    whole_segment(target, layout.path.1, (start, end), point)?;
     let (enc, escaped) = encode_url(&target[start..end], value, mode, b"?#");
     changes.line = Some(with_target(line, splice(target, start, end, &enc)));
     Ok(escaped)
 }
 
-/// bn-10kc (review cr-wbzw8t): an appended path write keeps the captured
+/// bn-10kc (review cr-wbzw8t), bn-1ytd: a path write (appended or plain) keeps the captured
 /// bytes `start..end` only when they are the whole segment and decode to
 /// the point's value. Extraction reads at most `extract::MAX_PATH` bytes
 /// of the path, so a segment that crosses that cut is a point holding only
@@ -365,6 +366,21 @@ fn whole_segment(
     Ok(())
 }
 
+/// bn-1ytd: a query or a form body is read up to `max` bytes, so over that
+/// the last pair read is cut and holds only a prefix of its value. A write
+/// there would replace the prefix and keep the unseen rest (and the edited
+/// text, shorter, could pass the read-again check). `len` is the whole text,
+/// `end` the span's end in it and `next` the byte after the span.
+fn cut_pair(len: usize, end: usize, max: usize, next: Option<&u8>) -> Result<()> {
+    if len > max && end >= max && next != Some(&b'&') {
+        return Err(Refused::stale(
+            "the point holds only the start of its value (the text is longer than extraction \
+             reads): a write would leave the rest in place",
+        ));
+    }
+    Ok(())
+}
+
 fn form(
     src: &Source<'_>,
     point: &Point,
@@ -374,6 +390,12 @@ fn form(
     changes: &mut Changes,
 ) -> Result<usize> {
     let (start, end) = ranged(point, Part::Body, 0, src.body.len())?;
+    cut_pair(
+        src.body.len(),
+        end,
+        crate::shape::MAX_BODY,
+        src.body.get(end),
+    )?;
     check_raw(&src.body[start..end], point)?;
     // bn-1iab: raw payload mode writes a `;` as it is.
     let also: &[u8] = if raw { b"&" } else { b"&;" };
