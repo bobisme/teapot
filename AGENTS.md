@@ -19,7 +19,6 @@ Reviewer roles: security
 - **Run `just check` last, on the tree you hand over** (bn-2024): a passing `just check` writes `target/.check-ok`, the hash of the working tree it passed on, and the land skips its own check when the workspace's committed tree is that tree. Commit exactly what you checked and change nothing after it; any later edit, or an untracked file left in the tree, makes the land run the whole check again.
 
 <!-- edict:managed-start -->
-
 ## Edict Workflow
 
 Tools teach their own commands: bones `bn tldr` · maw `maw tldr` (`maw --help`) · seal `seal --help` · rite `rite tldr` · edict `edict protocol --help`. Some tool docs are out of date: where a tool's quick start differs from the Rules below, the Rules win. Identity: `$AGENT`, set by the launcher; manual sessions use `<project>-dev`.
@@ -71,5 +70,4 @@ Install locally after releasing: `just install`
 - [mission.md](.agents/edict/mission.md): Missions: split a parent bone across parallel workers
 - [coordination.md](.agents/edict/coordination.md): Coordinate with sibling workers inside a mission
 - [preflight.md](.agents/edict/preflight.md): Validate toolchain health before multi-agent work
-
 <!-- edict:managed-end -->
