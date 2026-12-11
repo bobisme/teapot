@@ -25,11 +25,15 @@
 //!
 //! A login field is a typed secret when it is password-like, or named by
 //! `--hide-field`, or (credential-like or a sensitive name for the
-//! redactor, and no earlier response explains it). Its first value goes to
+//! redactor, and no earlier response explains it). Its value goes to
 //! the session's secrets under the field's name, made a secret name
-//! ([`secret_name`]); every occurrence in the request becomes
+//! ([`secret_name`]); each occurrence in the request becomes
 //! `{{secret:<session>.<name>}}` in place, and a `form:` or `query:` field
-//! also gets a substitution so the value is encoded when it is sent. A user
+//! also gets a substitution (its first occurrence) so the value is encoded
+//! when it is sent. A secret holds one value (bn-373o, bn-1y09): a later
+//! distinct value under the same name gets its own secret (`<name>_2`),
+//! the same value sent again reuses its secret, and a reference that would
+//! stand for another value than the one it replaces refuses the capture. A user
 //! name is a secret only when its field name is credential-like
 //! (`auth_user`) or `--hide-field` names it.
 //!
@@ -46,7 +50,10 @@
 //! A value of a kept step that nothing explains and that is not a typed
 //! secret is a [`ReplayGap`] (step, location, name, size, why; never the
 //! value): the macro will probably not replay. When its name is sensitive
-//! it is stored as a secret too, so the file still holds no literal.
+//! it is stored as a secret too, so the file still holds no literal. Every
+//! send in a kept step is judged, not only the first (bn-373o): a value
+//! first sent by a flow the capture leaves out and sent again by a kept
+//! step is a gap of that step, in the secrecy set like any other.
 //!
 //! Before the macro is written, [`Capture::leaks`] checks its text for each
 //! value the capture saw that must not be there (secrets, cookie values,
@@ -73,7 +80,7 @@ use teapot_api::commands::sessions_capture::{
 };
 use teapot_core::cookie::{CookieRequest, Jar, parse_set_cookie};
 use teapot_core::correlate::value::{Strength, is_credential_name, strength};
-use teapot_core::correlate::{Exchange, Why, correlate};
+use teapot_core::correlate::{Exchange, Unexplained, Why, correlate};
 use teapot_core::edit::json_path;
 use teapot_core::flow::{Destination, Flow, FlowId, Headers, Origin};
 use teapot_core::macros::{
@@ -677,17 +684,35 @@ struct Plan {
     substitute: Vec<Sub>,
 }
 
+/// The secrets a capture stores. bn-373o (review th-38n06q, bn-1y09):
+/// keyed by value, so a reference always resolves to the exact value of the
+/// parameter it replaces: each distinct value gets its own secret (named
+/// after the first place that sends it, `_2`, `_3` for a later distinct
+/// value under the same name), and the same value sent again reuses its
+/// secret.
 struct Secrets<'a> {
     session: &'a str,
     list: Vec<StoredSecret>,
-    by_place: BTreeMap<(String, String), String>,
+    by_value: BTreeMap<String, String>,
 }
 
 impl Secrets<'_> {
-    /// The secret for `(location, name)` at `step`, made when new.
+    /// False when `reference` is one of these secrets and holds another
+    /// value than `value`; true for any other reference.
+    fn holds(&self, reference: &Reference, value: &str) -> bool {
+        let Reference::Secret { name, .. } = reference else {
+            return true;
+        };
+        self.list
+            .iter()
+            .find(|s| &s.name == name)
+            .is_none_or(|s| s.value.expose_secret() == value)
+    }
+
+    /// The secret holding `value`, made when new (its info names `step`,
+    /// `location` and `name`).
     fn get(&mut self, step: u32, location: &str, name: &str, value: &str, why: &str) -> Reference {
-        let key = (location.to_owned(), name.to_owned());
-        let secret = if let Some(found) = self.by_place.get(&key) {
+        let secret = if let Some(found) = self.by_value.get(value) {
             found.clone()
         } else {
             let base = secret_name(name);
@@ -708,7 +733,7 @@ impl Secrets<'_> {
                     why: why.to_owned(),
                 },
             });
-            self.by_place.insert(key, chosen.clone());
+            self.by_value.insert(value.to_owned(), chosen.clone());
             chosen
         };
         Reference::Secret {
@@ -895,7 +920,7 @@ pub fn build(
     let mut secrets = Secrets {
         session: options.session,
         list: Vec::new(),
-        by_place: BTreeMap::new(),
+        by_value: BTreeMap::new(),
     };
 
     // Explained values: the variable, its rule and its substitution.
@@ -948,22 +973,9 @@ pub fn build(
         }
     }
 
-    // Typed secrets of the login: the first value, every occurrence.
+    // Typed secrets of the login: every occurrence, each referring to the
+    // secret that holds its own value (bn-373o, review th-38n06q).
     for (location, name) in &typed {
-        let Some(first) = params[last]
-            .iter()
-            .find(|p| p.location == *location && &p.name == name)
-        else {
-            continue;
-        };
-        if first.value.len() >= shape::MAX_VALUE {
-            return Err(CaptureError::TooLong {
-                flow: id,
-                location: location_word(*location),
-                name: name.clone(),
-                max: shape::MAX_VALUE,
-            });
-        }
         let field = recognised
             .fields
             .iter()
@@ -975,10 +987,19 @@ pub fn build(
             }
             _ => "credential",
         };
+        let mut first = None;
         for p in params[last]
             .iter()
             .filter(|p| p.location == *location && &p.name == name)
         {
+            if p.value.len() >= shape::MAX_VALUE {
+                return Err(CaptureError::TooLong {
+                    flow: id,
+                    location: location_word(*location),
+                    name: name.clone(),
+                    max: shape::MAX_VALUE,
+                });
+            }
             forbidden.push(Secret::new(p.value.as_str()));
             // A user name is no credential; it is checked as a cookie is.
             if field.is_some_and(|f| f.role == Role::User) {
@@ -986,45 +1007,48 @@ pub fn build(
             } else {
                 credentials.push(Secret::new(p.value.as_str()));
             }
-        }
-        let reference = secrets.get(
-            number(last),
-            location_word(*location),
-            name,
-            &first.value,
-            why,
-        );
-        let plan = plans.entry(last).or_default();
-        plan.assigns.push(Assign {
-            location: *location,
-            name: name.clone(),
-            occurrence: None,
-            reference: reference.clone(),
-        });
-        match location {
-            Location::Form | Location::Query => {
-                if let Ok(at) = SubAt::parse(&format!("{}:{name}", location_word(*location))) {
-                    plan.substitute.push(Sub {
-                        at,
-                        value: ref_template(reference),
-                    });
-                }
-            }
-            Location::Json
-                if first
-                    .value
+            let reference =
+                secrets.get(number(last), location_word(*location), name, &p.value, why);
+            plans.entry(last).or_default().assigns.push(Assign {
+                location: *location,
+                name: name.clone(),
+                occurrence: Some(p.occurrence),
+                reference: reference.clone(),
+            });
+            if *location == Location::Json
+                && p.value
                     .chars()
-                    .any(|c| c == '"' || c == '\\' || c.is_control()) =>
+                    .any(|c| c == '"' || c == '\\' || c.is_control())
+                && !quoted_json.contains(name)
             {
                 quoted_json.push(name.clone());
             }
-            _ => {}
+            first.get_or_insert(reference);
+        }
+        // The edit language sets a name's first occurrence: its own secret.
+        if let Some(reference) = first
+            && matches!(location, Location::Form | Location::Query)
+            && let Ok(at) = SubAt::parse(&format!("{}:{name}", location_word(*location)))
+        {
+            plans.entry(last).or_default().substitute.push(Sub {
+                at,
+                value: ref_template(reference),
+            });
         }
     }
 
-    // Values nothing explains.
+    // Values nothing explains. bn-373o: every send in a kept step, not
+    // only the first: correlation reports a value once, at its first
+    // request, which may be a flow the capture does not keep; its resends
+    // (`Correlation::resent`) are judged by the same rule.
+    let mut unexplained: Vec<&Unexplained> = correlation
+        .unexplained
+        .iter()
+        .chain(&correlation.resent)
+        .collect();
+    unexplained.sort_by_key(|u| u.step);
     let mut gaps = Vec::new();
-    for u in &correlation.unexplained {
+    for u in unexplained {
         if !kept.contains(&u.step) || is_typed(u.step, u.location, &u.name) {
             continue;
         }
@@ -1568,6 +1592,14 @@ fn write_request(
                 && p.name == assign.name
                 && assign.occurrence.is_none_or(|o| o == p.occurrence)
         }) {
+            // bn-373o (review th-38n06q): a stored reference resolves to
+            // the exact value it replaces, or the capture is refused.
+            if !secrets.holds(&assign.reference, &p.value) {
+                return Err(unwritable(
+                    location_word(p.location),
+                    "two different values would be sent as one stored secret, so the macro would not replay them",
+                ));
+            }
             if p.location == Location::Json {
                 let Some(path) = &p.json_path else { continue };
                 if let Ok(span) = json_path::locate(input.body, path) {

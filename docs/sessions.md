@@ -55,6 +55,20 @@ The capture is refused (`capture-leak`) and writes nothing when:
 
 Capture the login again against an endpoint that holds no such value.
 
+A value that no response explains (a token made by a script, a value the
+user typed) is judged on every step the capture keeps, not only on the
+request that sent it first. When a flow the capture leaves out sent it
+first and a kept step sends it again, the kept step's copy is a replay
+gap of that step, like any other. Under a sensitive name it is stored as
+a secret; otherwise the macro would hold it, so the capture is refused.
+
+Each stored secret holds one value. When one field name carries two
+different values (twice in one step, or in two steps), the second value
+gets its own secret (`api_key_2`), so a replay sends each value where it
+was sent. The same value sent again uses the same secret. If a reference
+would stand for a value other than the one it replaces, the capture is
+refused.
+
 A cookie value of one to three bytes (`lang=en`, `consent=1`) is not a
 secret, so it neither refuses a capture nor withholds the probe page: so
 short a value can be guessed. This holds only for a cookie value, and only

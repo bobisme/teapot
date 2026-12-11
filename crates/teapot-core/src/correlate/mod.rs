@@ -75,8 +75,14 @@
 //! A value is explained only when it is the server's: some response before
 //! the first request that sends it holds it. A value the client sent first
 //! (a typed name echoed back on the next page) is never explained by its
-//! echo. An unexplained value is reported once, at the first request that
-//! sends it; later requests that resend it are not reported again.
+//! echo. An unexplained value is reported once in
+//! [`Correlation::unexplained`], at the first request that sends it. Each
+//! later request that sends a value that is not the server's (a weak value,
+//! or one no response held before its first request) is listed in
+//! [`Correlation::resent`], with the same fields (bn-373o): a caller that
+//! writes only some of the steps (`sessions capture`) judges every step it
+//! writes, not only the one that sent the value first. A caller that
+//! writes every step can read `unexplained` alone.
 //!
 //! # Which rule
 //!
@@ -275,8 +281,14 @@ pub struct Correlation {
     pub steps: Vec<StepRules>,
     /// Each explained value, in request order.
     pub explained: Vec<Explained>,
-    /// Each value that could not be explained, in request order.
+    /// Each value that could not be explained, in request order, at the
+    /// first request that sends it.
     pub unexplained: Vec<Unexplained>,
+    /// Each later send of a value that is not the server's, in request
+    /// order (module doc, bn-373o): the first send is in `unexplained`
+    /// (unless it is a header only correlation reads that no response
+    /// held).
+    pub resent: Vec<Unexplained>,
     /// The work done.
     pub stats: Stats,
 }
@@ -470,6 +482,7 @@ impl fmt::Debug for Correlation {
             .field("steps", &self.steps)
             .field("explained", &self.explained)
             .field("unexplained", &self.unexplained)
+            .field("resent", &self.resent)
             .field("stats", &self.stats)
             .finish()
     }
@@ -532,11 +545,12 @@ pub fn correlate(exchanges: &[Exchange<'_>]) -> Correlation {
     let mut found = gather::candidates(considered, &mut stats);
     gather::sources(considered, &mut found, &mut stats);
     let paths: Vec<&[u8]> = considered.iter().map(|e| e.request.path).collect();
-    let (steps, explained, unexplained) = resolve::resolve(&found, &paths, &mut stats);
+    let (steps, explained, unexplained, resent) = resolve::resolve(&found, &paths, &mut stats);
     Correlation {
         steps,
         explained,
         unexplained,
+        resent,
         stats,
     }
 }

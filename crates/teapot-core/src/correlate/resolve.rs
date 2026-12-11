@@ -19,12 +19,27 @@ use crate::shape::Location;
 const MAX_TRIES: usize = 8;
 
 /// The result of step 4.
-pub type Resolved = (Vec<StepRules>, Vec<Explained>, Vec<Unexplained>);
+pub type Resolved = (
+    Vec<StepRules>,
+    Vec<Explained>,
+    Vec<Unexplained>,
+    Vec<Unexplained>,
+);
+
+/// Why an occurrence got no rule.
+enum Miss {
+    /// Reported in [`super::Correlation::unexplained`].
+    Report(Why),
+    /// A later send of a value that is not the server's (bn-373o):
+    /// reported in [`super::Correlation::resent`].
+    Resent(Why),
+}
 
 struct Out {
     steps: Vec<StepRules>,
     explained: Vec<Explained>,
     unexplained: Vec<Unexplained>,
+    resent: Vec<Unexplained>,
     /// `(step, from, expr)` of each rule written, to its index and variable.
     rules: HashMap<(usize, ExtractFrom, String), (usize, String)>,
     used_names: BTreeSet<String>,
@@ -38,27 +53,36 @@ pub fn resolve(found: &Found, paths: &[&[u8]], stats: &mut Stats) -> Resolved {
         steps: vec![StepRules::default(); paths.len()],
         explained: Vec::new(),
         unexplained: Vec::new(),
+        resent: Vec::new(),
         rules: HashMap::new(),
         used_names: BTreeSet::new(),
         path_pieces: BTreeMap::new(),
     };
     for occ in &found.occs {
         let cand = &found.cands[occ.cand];
-        if let Err(Some(why)) = explain(&mut out, occ, cand, paths) {
-            // A header only correlation reads (`headers.rs`) that no
-            // response held is the client's own (a constant, a client id):
-            // not the server's, so not reported.
-            if occ.wide && why == Why::NotFound {
-                continue;
-            }
-            if why == Why::Limit {
-                stats.limited = true;
-            }
-            out.unexplained.push(unexplained(occ, cand, why));
+        let (why, resent) = match explain(&mut out, occ, cand, paths) {
+            Ok(()) => continue,
+            Err(Miss::Report(why)) => (why, false),
+            Err(Miss::Resent(why)) => (why, true),
+        };
+        // A header only correlation reads (`headers.rs`) that no
+        // response held is the client's own (a constant, a client id):
+        // not the server's, so not reported.
+        if occ.wide && why == Why::NotFound {
+            continue;
+        }
+        if why == Why::Limit {
+            stats.limited = true;
+        }
+        let entry = unexplained(occ, cand, why);
+        if resent {
+            out.resent.push(entry);
+        } else {
+            out.unexplained.push(entry);
         }
     }
     write_paths(&mut out, paths);
-    (out.steps, out.explained, out.unexplained)
+    (out.steps, out.explained, out.unexplained, out.resent)
 }
 
 fn unexplained(occ: &Occ, cand: &Cand, why: Why) -> Unexplained {
@@ -105,16 +129,27 @@ fn affinity(param: &str, source: &str) -> u8 {
     }
 }
 
-/// `Err(None)`: not reported (a resend of a value reported before).
-fn explain(out: &mut Out, occ: &Occ, cand: &Cand, paths: &[&[u8]]) -> Result<(), Option<Why>> {
-    let first = occ.step == cand.first_request;
+/// `why` reported at the first request that sends the value, else as a
+/// resend.
+const fn miss(occ: &Occ, cand: &Cand, why: Why) -> Miss {
+    if occ.step == cand.first_request {
+        Miss::Report(why)
+    } else {
+        Miss::Resent(why)
+    }
+}
+
+/// `Err(Miss::Resent(_))`: a later send of a value that is not the
+/// server's, which a caller that keeps only some steps must judge too
+/// (bn-373o).
+fn explain(out: &mut Out, occ: &Occ, cand: &Cand, paths: &[&[u8]]) -> Result<(), Miss> {
     if cand.strength == Strength::Weak {
-        return Err(first.then_some(Why::NotFound));
+        return Err(miss(occ, cand, Why::NotFound));
     }
     // The server's value: some response before its first request holds it.
     let servers = cand.sources.iter().any(|s| s.step < cand.first_request);
     if !servers {
-        return Err(first.then(|| evidence(cand, occ.step)));
+        return Err(miss(occ, cand, evidence(cand, occ.step)));
     }
     let mut usable: Vec<(usize, &Source)> = cand
         .sources
@@ -131,11 +166,11 @@ fn explain(out: &mut Out, occ: &Occ, cand: &Cand, paths: &[&[u8]]) -> Result<(),
             *i,
         )
     });
-    let at = sub_at(occ, paths).ok_or(Some(Why::NoSubstitution))?;
+    let at = sub_at(occ, paths).ok_or(Miss::Report(Why::NoSubstitution))?;
     // The literal around the variable must make a template (it always
     // does once escaped; checked before any rule is written).
     Template::parse(&format!("{}{{{{v}}}}", escape(&occ.prefix)))
-        .map_err(|_| Some(Why::NoSubstitution))?;
+        .map_err(|_| Miss::Report(Why::NoSubstitution))?;
     let mut limit = false;
     for &(_, source) in usable.iter().take(MAX_TRIES) {
         let key = (source.step, source.rule.from, source.rule.expr.clone());
@@ -145,7 +180,7 @@ fn explain(out: &mut Out, occ: &Occ, cand: &Cand, paths: &[&[u8]]) -> Result<(),
             continue;
         }
         if !has_slot(out, occ.step, &at) {
-            return Err(Some(Why::Limit));
+            return Err(Miss::Report(Why::Limit));
         }
         let (rule, variable) = existing.unwrap_or_else(|| {
             let base = if source.name.is_empty() {
@@ -167,7 +202,7 @@ fn explain(out: &mut Out, occ: &Occ, cand: &Cand, paths: &[&[u8]]) -> Result<(),
         let substitute = match &at {
             At::Sub(at) => {
                 let value = Template::parse(&format!("{}{{{{{variable}}}}}", escape(&occ.prefix)))
-                    .map_err(|_| Some(Why::NoSubstitution))?;
+                    .map_err(|_| Miss::Report(Why::NoSubstitution))?;
                 let subs = &mut out.steps[occ.step].substitute;
                 subs.push(Sub {
                     at: at.clone(),
@@ -205,10 +240,10 @@ fn explain(out: &mut Out, occ: &Occ, cand: &Cand, paths: &[&[u8]]) -> Result<(),
         return Ok(());
     }
     if limit {
-        return Err(Some(Why::Limit));
+        return Err(Miss::Report(Why::Limit));
     }
     let latest = usable.iter().map(|(_, s)| s.step).max().unwrap_or_default();
-    Err(Some(Why::NoRule { step: latest }))
+    Err(Miss::Report(Why::NoRule { step: latest }))
 }
 
 /// Whether step `step` can take one more substitution at `at`; one slot is

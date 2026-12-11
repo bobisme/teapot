@@ -526,6 +526,43 @@ fn a_value_the_client_sent_first_is_not_explained_by_its_echo() {
     // Reported once, where it is first sent.
     assert_eq!(c.unexplained.len(), 1);
     assert_eq!(c.unexplained[0].step, 0);
+    // bn-373o: and the resend is listed apart, with its place and why.
+    assert_eq!(c.resent.len(), 1, "{c:?}");
+    let r = &c.resent[0];
+    assert_eq!(
+        (r.step, r.location, r.name.as_str(), r.len()),
+        (1, Location::Query, "ref", 14)
+    );
+    assert_eq!(r.value().expose_secret(), "Zx81Qa92Lm3Kd7");
+}
+
+#[test]
+fn a_weak_credential_resent_is_listed_and_a_server_value_is_not() {
+    // bn-373o: a weak credential-named value sent twice; a server's value
+    // sent twice is explained twice, never resent.
+    let recs = vec![
+        rec("GET", "/a?otp=1234", &[], "")
+            .reply(&[("Set-Cookie", "sid=Lm3wXa7Kp2Wd9Zq1; Path=/")], ""),
+        rec(
+            "GET",
+            "/b?otp=1234",
+            &[("Cookie", "sid=Lm3wXa7Kp2Wd9Zq1")],
+            "",
+        ),
+        rec("GET", "/c", &[("Cookie", "sid=Lm3wXa7Kp2Wd9Zq1")], ""),
+    ];
+    let c = run(&recs);
+    assert_eq!(c.unexplained.len(), 1, "{c:?}");
+    assert_eq!(
+        (c.unexplained[0].step, c.unexplained[0].why),
+        (0, Why::NotFound)
+    );
+    assert_eq!(c.resent.len(), 1, "{c:?}");
+    assert_eq!(
+        (c.resent[0].step, c.resent[0].name.as_str(), c.resent[0].why),
+        (1, "otp", Why::NotFound)
+    );
+    assert_eq!(c.explained.len(), 2, "{c:?}");
 }
 
 #[test]
