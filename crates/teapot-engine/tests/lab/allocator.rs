@@ -578,9 +578,16 @@ fn a_cancelled_dedicated_waiter_cannot_reuse_a_possibly_spent_ordinal() {
         while spender.entered.load(Ordering::SeqCst) == 0 {
             asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
         }
+        // Join before release (see the batch test below): released first,
+        // the debit's reply could beat the cancellation and the waiter
+        // would record its charge, so the cancelled path went unchecked.
         first.abort();
+        let joined = first.join(&cx).await;
+        assert!(
+            !matches!(joined, Ok(Ok(_))),
+            "the debit was still held, so its waiter got no unit: {joined:?}"
+        );
         spender.release();
-        let _ = first.join(&cx).await;
         allocator.dedicated(&cx, &units, &destination).await
     });
     assert!(
