@@ -94,10 +94,13 @@ const STEP_GUARD: Duration = Duration::from_secs(45);
 /// The scratch directory when this process is a role of a lab run. The
 /// `--exact` filter picks the role; [`ROLE_ENV`] (inherited through playpen,
 /// which keeps the environment) only says "a lab run started this".
-fn role() -> Option<PathBuf> {
-    (std::env::var_os(ROLE_ENV)? == "lab")
+fn role(name: &str) -> Option<PathBuf> {
+    let dir = (std::env::var_os(ROLE_ENV)? == "lab")
         .then(|| std::env::var_os(DIR_ENV).map(PathBuf::from))
-        .flatten()
+        .flatten()?;
+    // A role must not outlive the test that started it (bn-3dwx).
+    crate::kill::exit_with_parent(&format!("enforce::{name}"));
+    Some(dir)
 }
 
 /// Writes `text` to `dir/name` through a temporary file, so a reader never
@@ -113,7 +116,9 @@ fn publish(dir: &Path, name: &str, text: &str) {
 #[test]
 #[ignore = "a role of the enforce lab tests, run by them"]
 fn role_origin() {
-    let Some(dir) = role() else { return };
+    let Some(dir) = role("role_origin") else {
+        return;
+    };
     let listener = TcpListener::bind(ORIGIN).expect("bind the origin");
     publish(&dir, "origin.ready", "");
     for conn in listener.incoming() {
@@ -137,7 +142,9 @@ fn role_origin() {
 #[test]
 #[ignore = "a role of the enforce lab tests, run by them"]
 fn role_launcher() {
-    let Some(dir) = role() else { return };
+    let Some(dir) = role("role_launcher") else {
+        return;
+    };
     publish(&dir, "launcher.pid", &std::process::id().to_string());
     let env = process_env();
     let probe = SystemProbe::new(env.clone());
@@ -205,7 +212,9 @@ fn launch(dir: &Path, env: &Env, playpen: &Playpen) -> Value {
 #[test]
 #[ignore = "a role of the enforce lab tests, run by them"]
 fn role_engine() {
-    let Some(dir) = role() else { return };
+    let Some(dir) = role("role_engine") else {
+        return;
+    };
     let scenario = std::env::var(SCENARIO_ENV).unwrap_or_default();
     let env = process_env();
     let pass = dir.join("pass/lab.pass.toml");
@@ -438,11 +447,11 @@ impl Lab {
              ip link add d0 type dummy\nip addr add 10.99.0.1/24 dev d0\nip link set d0 up\n\
              ip link add d1 type dummy\nip addr add 10.99.1.1/32 dev d1\nip link set d1 up\n\
              ip route add default via 10.99.0.254 dev d0 onlink\n\
-             {origin} > '{d}/origin.log' 2>&1 &\n\
+             TEAPOT_ROLE_PARENT=$$:enforce::role_origin {origin} > '{d}/origin.log' 2>&1 &\n\
              opid=$!\n\
              trap 'kill $opid 2>/dev/null; wait $opid 2>/dev/null || true' EXIT\n\
              i=0; while [ ! -e '{d}/origin.ready' ] && [ $i -lt 450 ]; do sleep 0.1; i=$((i+1)); done\n\
-             unshare -U --map-user={uid} --map-group={gid} {launcher}\n",
+             TEAPOT_ROLE_PARENT=$$:enforce::role_launcher unshare -U --map-user={uid} --map-group={gid} {launcher}\n",
             d = dir.display(),
         );
         std::fs::write(dir.join("lab.sh"), script).expect("script");
@@ -454,6 +463,8 @@ impl Lab {
             .env(DIR_ENV, &dir)
             .env(SCENARIO_ENV, scenario)
             .env_remove(ENFORCED_ENV)
+            // lab.sh binds each role to its own pid; nothing ambient.
+            .env_remove(crate::kill::ROLE_PARENT)
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("XDG_DATA_HOME", dir.join("data"))
             .env("XDG_STATE_HOME", dir.join("state"))

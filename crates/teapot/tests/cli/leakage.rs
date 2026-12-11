@@ -306,7 +306,7 @@ fn config(extra: &str) -> String {
 #[test]
 #[ignore = "a role of every_marker_stays_in_the_project"]
 fn role_leaky_session() {
-    let Some(scratch) = Scratch::of_role() else {
+    let Some(scratch) = Scratch::of_role("leakage::role_leaky_session") else {
         return;
     };
     let mut options = EngineOptions::new(scratch.project(), scratch.env());

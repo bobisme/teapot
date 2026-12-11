@@ -52,6 +52,67 @@ use crate::exit_codes::{code, stdout};
 /// The scratch directory of a role.
 pub const ROLE_DIR: &str = "TEAPOT_KILL_TEST_DIR";
 
+/// The variable by which a launcher binds a role to its parent:
+/// `<launcher pid>:<role name>`, set at spawn time by the launcher that starts
+/// that one role, and by nothing else. A role only trusts a value that names
+/// itself. A value for another role (inherited by the roles it starts), a
+/// malformed one, or none at all never makes a role guess: it skips the watch.
+pub const ROLE_PARENT: &str = "TEAPOT_ROLE_PARENT";
+
+/// How often a role looks at its parent.
+const PARENT_POLL: Duration = Duration::from_millis(50);
+
+/// The value of [`ROLE_PARENT`] a launcher with pid `parent` gives role `role`.
+pub fn role_parent_value(parent: u32, role: &str) -> String {
+    format!("{parent}:{role}")
+}
+
+/// Makes role `role` end when the launcher that started it does, even if the
+/// launcher was killed with `SIGKILL`: a role child must never outlive the
+/// test that started it (a nextest timeout, ctrl-c or a panic that skips
+/// `Drop` leaves nothing to reap it).
+///
+/// The launcher bound its pid in [`ROLE_PARENT`] before the role existed.
+/// - Unset, malformed or naming another role: the watch is skipped, with a
+///   note on stderr. A role run by hand has no launcher, and a role started
+///   by another role (inside `playpen`, which may be a pid namespace whose
+///   pids differ, and which `unshare --kill-child` and the namespace's init
+///   already reap) inherited a value that is not its own. The current
+///   `getppid()` is never adopted: after a launcher died it names the reaper.
+/// - Naming this role, but not equal to `getppid()` at start: the launcher is
+///   already gone, so the role exits.
+/// - Otherwise a thread polls `getppid()` (when a parent dies the kernel
+///   reparents the child, so the id changes). That is process-wide and works
+///   on every Unix (`PR_SET_PDEATHSIG` fires when the spawning *thread* ends,
+///   and needs `unsafe` in `pre_exec`, which this workspace forbids).
+pub fn exit_with_parent(role: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let bound = std::env::var(ROLE_PARENT).ok().and_then(|v| {
+            let (pid, name) = v.split_once(':')?;
+            (name == role).then(|| pid.parse::<u32>().ok()).flatten()
+        });
+        let Some(expected) = bound else {
+            eprintln!("{role}: no parent bound for it in {ROLE_PARENT}; not watching a parent");
+            return;
+        };
+        if std::os::unix::process::parent_id() != expected {
+            std::process::exit(1);
+        }
+        std::thread::Builder::new()
+            .name("exit-with-parent".into())
+            .spawn(move || {
+                loop {
+                    if std::os::unix::process::parent_id() != expected {
+                        std::process::exit(1);
+                    }
+                    std::thread::sleep(PARENT_POLL);
+                }
+            })
+            .expect("parent watch");
+    });
+}
+
 /// Hang guard for a step that takes a moment.
 pub const GUARD: Duration = Duration::from_secs(45);
 
@@ -87,8 +148,10 @@ impl Scratch {
     }
 
     /// The scratch directory a role was given.
-    pub fn of_role() -> Option<Self> {
-        std::env::var_os(ROLE_DIR).map(|root| Self {
+    pub fn of_role(role: &str) -> Option<Self> {
+        let root = std::env::var_os(ROLE_DIR)?;
+        exit_with_parent(role);
+        Some(Self {
             root: PathBuf::from(root),
         })
     }
@@ -122,13 +185,27 @@ impl Scratch {
             .env_remove("TEAPOT_PASS")
             .env_remove("TEAPOT_FORMAT")
             .env_remove("FORMAT")
-            .env(ROLE_DIR, &self.root);
+            .env(ROLE_DIR, &self.root)
+            .env_remove(ROLE_PARENT);
     }
 
     /// Starts role `name` of this binary; with `fsize_blocks`, through `sh`
     /// with `SIGXFSZ` ignored and the file size limit `fsize_blocks` (in
     /// the shell's `ulimit -f` blocks).
     pub fn spawn_role(&self, name: &str, fsize_blocks: Option<u64>) -> Child {
+        let binding = role_parent_value(std::process::id(), name);
+        self.spawn_role_bound(name, fsize_blocks, Some(&binding))
+    }
+
+    /// [`Self::spawn_role`] with [`ROLE_PARENT`] set to `binding`, or not
+    /// set. Only the tests of the watch itself pass anything but this
+    /// process's own binding.
+    pub fn spawn_role_bound(
+        &self,
+        name: &str,
+        fsize_blocks: Option<u64>,
+        binding: Option<&str>,
+    ) -> Child {
         let exe = std::env::current_exe().expect("test binary");
         let mut command = if let Some(blocks) = fsize_blocks {
             let mut c = Command::new("sh");
@@ -153,6 +230,9 @@ impl Scratch {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         self.apply(&mut command);
+        if let Some(binding) = binding {
+            command.env(ROLE_PARENT, binding);
+        }
         command.spawn().expect("spawn role")
     }
 
@@ -190,7 +270,7 @@ impl Scratch {
             .env("TERM", "xterm")
             .stdin(Stdio::null());
         self.apply(&mut command);
-        command.env_remove(ROLE_DIR);
+        command.env_remove(ROLE_DIR).env_remove(ROLE_PARENT);
         command.output().expect("teapot runs")
     }
 
@@ -455,7 +535,7 @@ pub fn assert_still_whole(dir: &ProjectDir, before: &BTreeMap<i64, (String, Vec<
 #[test]
 #[ignore = "a role of the kill tests, run by them"]
 fn role_engine() {
-    let Some(scratch) = Scratch::of_role() else {
+    let Some(scratch) = Scratch::of_role("kill::role_engine") else {
         return;
     };
     let options = EngineOptions::new(scratch.project(), scratch.env());
@@ -481,6 +561,100 @@ pub fn start_engine(scratch: &Scratch) -> (Child, SocketAddr) {
         .parse()
         .expect("address");
     (child, listener)
+}
+
+/// An intermediate parent: starts [`role_engine`] as its child, writes
+/// `inner` (the engine's pid) and then waits forever. Only the test below
+/// starts it, and kills it with `SIGKILL`.
+#[test]
+#[ignore = "a role of a_role_ends_when_its_parent_is_killed"]
+fn role_parent() {
+    let Some(scratch) = Scratch::of_role("kill::role_parent") else {
+        return;
+    };
+    let mut engine = scratch.spawn_role("kill::role_engine", None);
+    let ready = scratch.wait_file("ready", &mut engine);
+    let pid = ready.split_whitespace().nth(1).expect("engine pid");
+    publish(&scratch.root, "inner", &format!("{pid}\n"));
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// True while process `pid` exists and is not a zombie.
+fn is_running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit(')')
+            .next()
+            .is_some_and(|rest| !rest.trim_start().starts_with('Z'))
+    })
+}
+
+/// A role child must not outlive a parent that was killed with `SIGKILL`, so a test
+/// that dies without running `Drop` (a nextest timeout, ctrl-c) leaks
+/// nothing. The chain: this test, the parent role, the engine role; the
+/// parent role is killed and the engine must go.
+#[test]
+fn a_role_ends_when_its_parent_is_killed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scratch = Scratch::new(tmp.path(), "[proxy]\nport = 0\n[log]\nlevel = \"warn\"\n");
+    let mut parent = scratch.spawn_role("kill::role_parent", None);
+    let inner = scratch.wait_file("inner", &mut parent);
+    let engine: u32 = inner.trim().parse().expect("engine pid");
+    assert!(is_running(engine), "the engine role is not running");
+    let killed = Command::new("kill")
+        .args(["-KILL", &parent.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(killed.success());
+    let _ = parent.wait();
+    // A hang guard, not a duration under test: the watch polls every 50 ms.
+    let deadline = Instant::now() + GUARD;
+    while is_running(engine) {
+        assert!(
+            Instant::now() < deadline,
+            "the engine role {engine} outlived its killed parent"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A role is not misled by a [`ROLE_PARENT`] it did not get from its own
+/// launcher: an ambient value (unparseable, or naming another role) and no
+/// value at all start the role as usual, without a parent watch.
+#[test]
+fn a_role_ignores_a_parent_binding_that_is_not_its_own() {
+    for binding in [
+        None,
+        Some("1"),
+        Some("x:kill::role_engine"),
+        Some("1:kill::role_parent"),
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let scratch = Scratch::new(tmp.path(), "[proxy]\nport = 0\n[log]\nlevel = \"warn\"\n");
+        let mut child = scratch.spawn_role_bound("kill::role_engine", None, binding);
+        scratch.wait_file("ready", &mut child);
+        let _ = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+        wait_exit(&mut child);
+    }
+}
+
+/// A role whose launcher died before the role got going exits at once, and
+/// does not adopt whatever process now is its parent.
+#[test]
+fn a_role_exits_when_its_launcher_died_before_it_started() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scratch = Scratch::new(tmp.path(), "[proxy]\nport = 0\n[log]\nlevel = \"warn\"\n");
+    let mut gone = Command::new("true").spawn().expect("true");
+    let dead = gone.id();
+    gone.wait().expect("true ends");
+    let binding = role_parent_value(dead, "kill::role_engine");
+    let mut child = scratch.spawn_role_bound("kill::role_engine", None, Some(&binding));
+    let status = wait_exit(&mut child);
+    assert_eq!(status.code(), Some(1), "{status}");
+    assert!(!scratch.root.join("ready").exists());
 }
 
 /// Waits (hang guard) for at least `n` complete flows visible to a reader.
@@ -883,7 +1057,7 @@ fn a_streamed_body_is_readable_live_and_survives_a_sigkill() {
 #[test]
 #[ignore = "a role of a_full_disk_stops_capture_and_the_proxy_keeps_relaying"]
 fn role_full_disk() {
-    let Some(scratch) = Scratch::of_role() else {
+    let Some(scratch) = Scratch::of_role("kill::role_full_disk") else {
         return;
     };
     let mut options = EngineOptions::new(scratch.project(), scratch.env());
