@@ -301,6 +301,29 @@ fn xml_malformed_and_too_deep_list_no_point() {
 }
 
 #[test]
+fn xml_end_tag_must_match_the_raw_name() {
+    let xml = |body: &[u8]| run("/x", &[("Content-Type", "application/xml")], body);
+    let long = "n".repeat(crate::shape::MAX_NAME + 8);
+    // bn-u7mj: names equal up to the cut, different past it.
+    let body = format!("<r><{long}x>1</{long}y></r>");
+    let out = xml(body.as_bytes());
+    assert_eq!(ids(&out)[1..], [] as [&str; 0]);
+    assert_eq!(out.notes, [Note::XmlMalformed]);
+    // Names that differ only in invalid UTF-8 bytes (both lossy to U+FFFD).
+    let out = xml(b"<r><a\xFF>1</a\xFE></r>");
+    assert_eq!(ids(&out)[1..], [] as [&str; 0]);
+    assert_eq!(out.notes, [Note::XmlMalformed]);
+    // The same long name and the same invalid bytes on both tags still read.
+    let body = format!("<r><{long}x>1</{long}x></r>");
+    let out = xml(body.as_bytes());
+    assert_eq!(out.notes, [] as [Note; 0]);
+    assert_eq!(ids(&out).len(), 2);
+    let out = xml(b"<r><a\xFF>1</a\xFF></r>");
+    assert_eq!(out.notes, [] as [Note; 0]);
+    assert_eq!(ids(&out).len(), 2);
+}
+
+#[test]
 fn path_segments_every_one_named_by_the_template() {
     let target = "/api/v1//users/./x/../42/edit;jsessionid=ABC?x=1";
     let out = run_with("GET", target, &[], b"", &bare());

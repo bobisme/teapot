@@ -306,13 +306,17 @@ fn close(
     out: &mut Read,
     max_leaves: usize,
 ) -> Option<usize> {
-    let (name, _, after) = name_at(body, tag + 2);
+    let (name, raw_name, after) = name_at(body, tag + 2);
     let gt = skip_space(body, after);
     if body.get(gt) != Some(&b'>') {
         return None;
     }
     let frame = stack.pop()?;
-    if frame.name != name {
+    // bn-u7mj: the end tag must name the open element byte for byte. The
+    // cut, lossy `name` alone reads `<A..x>..</A..y>` (names past the
+    // limit) and names differing only in invalid UTF-8 as a match.
+    let open_name = frame.raw.last().map(|step| step.name.as_slice());
+    if frame.name != name || open_name != Some(raw_name) {
         return None;
     }
     if !frame.has_child && out.leaves.len() >= max_leaves {
