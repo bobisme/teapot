@@ -40,6 +40,9 @@ pub struct Occ {
     pub name: String,
     /// Which occurrence of the location and name.
     pub occurrence: usize,
+    /// How many parameters of the request have this location and name
+    /// (bn-3pn5): a substitution of a repeated name must say which.
+    pub count: usize,
     /// Literal text before the value in the parameter (`Bearer `).
     pub prefix: String,
     /// For JSON, the concrete path.
@@ -108,10 +111,16 @@ pub fn candidates(exchanges: &[Exchange<'_>], stats: &mut Stats) -> Found {
             .headers
             .map_or_else(|| (Vec::new(), false), headers::params);
         stats.limited |= cut;
-        let all = shape::params(&ex.request)
+        let all: Vec<_> = shape::params(&ex.request)
             .into_iter()
             .map(|p| (p, false))
-            .chain(extra.into_iter().map(|p| (p, true)));
+            .chain(extra.into_iter().map(|p| (p, true)))
+            .collect();
+        // bn-3pn5: how often each name is sent, weak values included.
+        let mut counts: HashMap<(Location, String), usize> = HashMap::new();
+        for (p, _) in &all {
+            *counts.entry(count_key(p.location, &p.name)).or_default() += 1;
+        }
         for (p, wide) in all {
             let (prefix, token) = split_scheme(p.location, &p.value);
             if token.is_empty() {
@@ -148,10 +157,15 @@ pub fn candidates(exchanges: &[Exchange<'_>], stats: &mut Stats) -> Found {
                     (ex.request.path.get(r.start..r.end) == Some(token.as_bytes()))
                         .then_some((r.start, r.end))
                 });
+            let count = counts
+                .get(&count_key(p.location, &p.name))
+                .copied()
+                .unwrap_or(1);
             found.occs.push(Occ {
                 step,
                 cand,
                 location: p.location,
+                count,
                 name: p.name,
                 occurrence: p.occurrence,
                 prefix: prefix.to_owned(),
@@ -164,6 +178,16 @@ pub fn candidates(exchanges: &[Exchange<'_>], stats: &mut Stats) -> Found {
     stats.candidates = found.cands.len();
     stats.occurrences = found.occs.len();
     found
+}
+
+/// The key parameters of one name are counted under: a header name in
+/// any case is one name.
+fn count_key(location: Location, name: &str) -> (Location, String) {
+    if location == Location::Header {
+        (location, name.to_ascii_lowercase())
+    } else {
+        (location, name.to_owned())
+    }
 }
 
 /// `("Bearer ", token)` for a header value `<scheme> <token>`; else the

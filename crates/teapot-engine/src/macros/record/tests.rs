@@ -417,6 +417,129 @@ fn with_a_session_credentials_become_references_and_secrets() {
     assert!(next.new_secrets.iter().any(|s| s.name == "password-2"));
 }
 
+#[test]
+fn a_repeated_secret_field_gets_one_substitution_per_occurrence() {
+    // bn-3pn5: `form:password` sets the first `password` and drops the
+    // second, so each occurrence is written `form#<n>:password`, and the
+    // second value goes out encoded, not as written in place.
+    let rules = Redactor::standard();
+    let mut flows = checkout();
+    flows[1] = spec("POST", "/cart")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(&format!(
+            "nonce={NONCE}&password=MARKERpass0123456789&password=MARKER%26pass%2B9%25x+y"
+        ))
+        .reply("{}")
+        .flow(12);
+    let session = session_view("alice");
+    let built = build(
+        "checkout",
+        &flows,
+        BuildOptions {
+            session: Some(&session),
+            ..opts(&rules)
+        },
+    )
+    .expect("builds");
+    let text = file_text(&built);
+    assert!(!text.contains("MARKER"), "{text}");
+    let at: Vec<&str> = built.mac.steps[1]
+        .substitute
+        .iter()
+        .map(|s| s.at.as_str())
+        .filter(|a| a.contains("password"))
+        .collect();
+    assert_eq!(at, ["form#1:password", "form#2:password"], "{text}");
+    let secrets: Vec<(&str, &str)> = built
+        .new_secrets
+        .iter()
+        .map(|s| (s.name.as_str(), s.value.expose_secret()))
+        .collect();
+    assert!(
+        secrets.contains(&("password-2", "MARKER&pass+9%x y")),
+        "{secrets:?}"
+    );
+}
+
+#[test]
+fn a_json_body_that_repeats_a_key_is_refused() {
+    // Review cr-21i0w9 (bn-3pn5): only the last `password` is read, so the
+    // first would reach the file unchecked.
+    let rules = Redactor::standard();
+    let mut flows = checkout();
+    flows[1] = spec("POST", "/cart")
+        .header("Content-Type", "application/json")
+        .body(r#"{"nonce":"x","password":"MARKERfirst0123456","password":"MARKERsecond0123456"}"#)
+        .reply("{}")
+        .flow(12);
+    let session = session_view("alice");
+    let got = build(
+        "checkout",
+        &flows,
+        BuildOptions {
+            session: Some(&session),
+            ..opts(&rules)
+        },
+    );
+    assert!(
+        matches!(got, Err(BuildError::DuplicateJsonKey { step: 2, flow: 12 })),
+        "{:?}",
+        got.map(|b| b.mac)
+    );
+    // Review cr-21i0w9 round 2: the same bytes sent as a form are a form
+    // (one pair with no `=`), recorded as before; with no type, the gate
+    // sniffs JSON and refuses, as for a JSON type.
+    flows[1] = spec("POST", "/cart")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(r#"{"a":1,"a":2}"#)
+        .reply("{}")
+        .flow(12);
+    let form = build(
+        "checkout",
+        &flows,
+        BuildOptions {
+            session: Some(&session),
+            ..opts(&rules)
+        },
+    );
+    assert!(form.is_ok(), "{:?}", form.map(|b| b.mac));
+    flows[1] = spec("POST", "/cart")
+        .body(r#"{"a":1,"a":2}"#)
+        .reply("{}")
+        .flow(12);
+    let untyped = build(
+        "checkout",
+        &flows,
+        BuildOptions {
+            session: Some(&session),
+            ..opts(&rules)
+        },
+    );
+    assert!(
+        matches!(
+            untyped,
+            Err(BuildError::DuplicateJsonKey { step: 2, flow: 12 })
+        ),
+        "{:?}",
+        untyped.map(|b| b.mac)
+    );
+    // The same key in two objects is no repeat.
+    flows[1] = spec("POST", "/cart")
+        .header("Content-Type", "application/json")
+        .body(r#"{"a":{"k":1},"b":{"k":2}}"#)
+        .reply("{}")
+        .flow(12);
+    let control = build(
+        "checkout",
+        &flows,
+        BuildOptions {
+            session: Some(&session),
+            ..opts(&rules)
+        },
+    );
+    assert!(control.is_ok(), "{:?}", control.map(|b| b.mac));
+}
+
 const TOKEN_B: &str = "MARKERckt7Hq2Lm9Xw4Rz8Tb3";
 const ODD_TOKEN: &str = "MARKERodd5Jd8Kp2Wq7Ns4Vc";
 

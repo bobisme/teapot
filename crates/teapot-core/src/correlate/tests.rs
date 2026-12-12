@@ -1234,3 +1234,82 @@ proptest! {
         prop_assert_eq!(ub, ua);
     }
 }
+
+#[test]
+fn a_repeated_form_or_query_name_has_one_substitution_per_field() {
+    // bn-3pn5: `form:t` would set the first `t` and drop the second, so a
+    // name sent twice is written `form#1:t` and `form#2:t`, each its own.
+    let recs = vec![
+        rec("GET", "/form", &[], "").reply(
+            &[HTML],
+            r#"<form><input type="hidden" name="a" value="Zx81Qa92Lm3Kd7">
+            <input type="hidden" name="b" value="Pq47Wn20Rt8Vy5"></form>"#,
+        ),
+        rec(
+            "POST",
+            "/send?t=Zx81Qa92Lm3Kd7&t=Pq47Wn20Rt8Vy5",
+            &[FORM],
+            "t=Zx81Qa92Lm3Kd7&u=1&t=Pq47Wn20Rt8Vy5",
+        ),
+    ];
+    let c = run(&recs);
+    assert!(c.unexplained.is_empty(), "{c:?}");
+    let mut at: Vec<&str> = c.steps[1]
+        .substitute
+        .iter()
+        .map(|s| s.at.as_str())
+        .collect();
+    at.sort_unstable();
+    assert_eq!(at, ["form#1:t", "form#2:t", "query#1:t", "query#2:t"]);
+    // Each writes the value of its own field.
+    for e in c.explained.iter().filter(|e| e.step == 1) {
+        let s = sub(&c, e);
+        let want = if e.occurrence == 0 { "a" } else { "b" };
+        assert!(rule(&c, e).expr.contains(want), "{e:?} {s:?}");
+        assert_eq!(
+            s.at.nth().map(|n| usize::try_from(n.get()).unwrap_or(0)),
+            Some(e.occurrence + 1)
+        );
+    }
+}
+
+#[test]
+fn a_repeated_cookie_or_header_name_gets_no_substitution() {
+    // bn-3pn5: `cookie:` and `header:` set the first of a name and drop the
+    // others, so a repeated one is no substitution: reported, never
+    // collapsed.
+    let recs = vec![
+        rec("GET", "/a", &[], "").reply(
+            &[
+                ("X-Token", "Zx81Qa92Lm3Kd7"),
+                ("Set-Cookie", "k=Pq47Wn20Rt8Vy5; Path=/"),
+            ],
+            "",
+        ),
+        rec(
+            "GET",
+            "/b",
+            &[
+                ("X-Token", "Zx81Qa92Lm3Kd7"),
+                ("X-Token", "Zx81Qa92Lm3Kd7"),
+                ("Cookie", "k=Pq47Wn20Rt8Vy5; k=Pq47Wn20Rt8Vy5"),
+            ],
+            "",
+        ),
+    ];
+    let c = run(&recs);
+    assert!(c.steps[1].substitute.is_empty(), "{c:?}");
+    assert!(
+        c.unexplained
+            .iter()
+            .chain(&c.resent)
+            .all(|u| u.why == Why::NoSubstitution),
+        "{c:?}"
+    );
+    for location in [Location::Cookie, Location::Header] {
+        assert!(
+            c.unexplained.iter().any(|u| u.location == location),
+            "{location:?}: {c:?}"
+        );
+    }
+}

@@ -15,6 +15,8 @@
 //!
 //! Owner: bn-29j.
 
+use std::num::NonZeroU32;
+
 use super::json_path::{self, JsonPath};
 use super::{
     Edit, EditList, FieldProblem, Location, MAX_BODY_BYTES, MAX_VALUE_BYTES, ParseError,
@@ -152,6 +154,9 @@ fn shown_header(arg: &str) -> String {
 
 fn parse_set_inner(arg: &str, reader: &mut dyn SourceReader) -> Result<Edit, ParseErrorKind> {
     let (location_text, rest) = arg.split_once(':').ok_or(ParseErrorKind::NoLocation)?;
+    if let Some((base, nth)) = location_text.split_once('#') {
+        return parse_nth(base.trim(), nth.trim(), rest, reader);
+    }
     let location = Location::from_name(location_text.trim()).ok_or_else(|| {
         ParseErrorKind::UnknownLocation {
             // bn-13yf: never cut before the record.
@@ -223,6 +228,37 @@ fn parse_set_inner(arg: &str, reader: &mut dyn SourceReader) -> Result<Edit, Par
             Ok(header_edit(name, &value)?)
         }
     }
+}
+
+/// `form#<n>:<name>=<value>` and `query#<n>:<name>=<value>` (bn-3pn5):
+/// the `n`th field of that name, from 1.
+fn parse_nth(
+    base: &str,
+    nth: &str,
+    rest: &str,
+    reader: &mut dyn SourceReader,
+) -> Result<Edit, ParseErrorKind> {
+    let location = Location::from_name(base)
+        .filter(|l| matches!(l, Location::Form | Location::Query))
+        .ok_or(ParseErrorKind::BadOccurrence)?;
+    let nth = nth
+        .parse::<NonZeroU32>()
+        .ok()
+        .filter(|_| nth.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or(ParseErrorKind::BadOccurrence)?;
+    let (name, value) = rest
+        .split_once('=')
+        .ok_or(ParseErrorKind::MissingValue { location })?;
+    if name.is_empty() {
+        return Err(FieldProblem::Empty { what: "name" }.into());
+    }
+    let value = resolve(value, reader)?.into_text()?;
+    let name = name.to_owned();
+    Ok(if location == Location::Form {
+        Edit::FormNth { name, nth, value }
+    } else {
+        Edit::QueryNth { name, nth, value }
+    })
 }
 
 /// Parses one `--header 'Name: value'`. `Name:` with nothing after the colon
@@ -579,6 +615,16 @@ mod tests {
                 name: "q".into(),
                 value: M.into(),
             },
+            Edit::FormNth {
+                name: "f".into(),
+                nth: NonZeroU32::MIN,
+                value: M.into(),
+            },
+            Edit::QueryNth {
+                name: "q".into(),
+                nth: NonZeroU32::MIN,
+                value: M.into(),
+            },
             Edit::Cookie {
                 name: "c".into(),
                 value: M.into(),
@@ -597,7 +643,7 @@ mod tests {
             parse_request_text(format!("{M} /{M} HTTP/1.1\r\nX-A: {M}\r\n\r\n{M}").as_bytes())
                 .expect("a request"),
         ];
-        let mut seen = [false; 14];
+        let mut seen = [false; 16];
         for edit in &every {
             let at = match edit {
                 Edit::Json { .. } => 0,
@@ -614,6 +660,8 @@ mod tests {
                 Edit::Header { .. } => 11,
                 Edit::Body { .. } => 12,
                 Edit::Request { .. } => 13,
+                Edit::FormNth { .. } => 14,
+                Edit::QueryNth { .. } => 15,
             };
             seen[at] = true;
             let shown = edit.to_string();
@@ -705,6 +753,53 @@ mod tests {
                 value: None
             })
         );
+    }
+
+    #[test]
+    fn nth_forms_parse_after_form_and_query_only() {
+        let two = NonZeroU32::new(2).expect("two");
+        assert_eq!(
+            set("form#2:pass=a&b"),
+            Ok(Edit::FormNth {
+                name: "pass".into(),
+                nth: two,
+                value: "a&b".into(),
+            })
+        );
+        assert_eq!(
+            set("QUERY#2:p=="),
+            Ok(Edit::QueryNth {
+                name: "p".into(),
+                nth: two,
+                value: "=".into(),
+            })
+        );
+        for bad in [
+            "form#0:p=1",
+            "form#:p=1",
+            "form#+2:p=1",
+            "form#x:p=1",
+            "cookie#2:p=1",
+            "header#2:X=1",
+            "json#2:a=1",
+            "form-#2:p",
+        ] {
+            assert_eq!(
+                set(bad).map_err(|e| e.kind),
+                Err(ParseErrorKind::BadOccurrence),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            set("form#2:p").map_err(|e| e.kind),
+            Err(ParseErrorKind::MissingValue {
+                location: Location::Form
+            })
+        );
+        assert!(set("form#2:=1").is_err());
+        // A value is withheld from the message.
+        let shown = set("form#0:p=OPAQUE-M13").map_err(|e| e.to_string());
+        assert!(shown.is_err_and(|e| !e.contains("OPAQUE")));
     }
 
     #[test]

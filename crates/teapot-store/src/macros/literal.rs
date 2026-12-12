@@ -824,8 +824,8 @@ fn unmask_template(t: &Template, name: &str) -> Template {
 /// `+json`, nothing for a missing, repeated or other type), whose value is exactly
 /// one `{{secret:...}}` reference, and as the matching `at` of a
 /// substitution whose value is one such reference (`query:name`,
-/// `form:name`, `json:name`). Those spans are replaced by a mark. Every
-/// other occurrence stays and is a leak: a path segment, a value (also
+/// `form:name`, `form#2:name`, `json:name`). Those spans are replaced by a
+/// mark. Every other occurrence stays and is a leak: a path segment, a value (also
 /// `note=password=`), a header name or value, a key with a literal value,
 /// the method, text the parsers do not read. A form with a pair that has
 /// no `=`, and a body that starts with `{` and is not a JSON object, mask
@@ -855,9 +855,11 @@ pub fn mask_exempt(mac: &Macro, value: &[u8], secrets: &[SecretValue]) -> Macro 
                     "json" => body == BodyType::Json,
                     _ => true,
                 };
+                // bn-3pn5: `form#2:name` names the field as `form:name` does.
+                let nth = sub.at.nth().map_or_else(String::new, |n| format!("#{n}"));
                 if allowed
-                    && sub.at.as_str() == format!("{kind}:{name}")
-                    && let Ok(at) = SubAt::parse(&format!("{kind}:_"))
+                    && sub.at.as_str() == format!("{kind}{nth}:{name}")
+                    && let Ok(at) = SubAt::parse(&format!("{kind}{nth}:_"))
                 {
                     sub.at = at;
                 }

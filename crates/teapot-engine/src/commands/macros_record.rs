@@ -198,6 +198,7 @@ fn build_error(error: &BuildError, again: &str) -> CommandError {
         .with_fix("teapot macros create --help"),
         BuildError::BodyTooLarge { .. } => CommandError::usage("body-too-large", text),
         BuildError::BodyCut { .. } => CommandError::usage("body-cut", text),
+        BuildError::DuplicateJsonKey { .. } => CommandError::usage("duplicate-json-key", text),
         BuildError::NotText { .. } => CommandError::usage("not-text", text),
         BuildError::BinaryWithReference { .. } => {
             CommandError::usage("binary-body-reference", text)

@@ -1956,3 +1956,43 @@ mod php_cases {
         }
     }
 }
+
+#[test]
+fn a_json_body_that_repeats_a_key_is_not_read_whole() {
+    // bn-3pn5 (review cr-21i0w9): only the last member is a parameter.
+    assert!(cut_by_json(r#"{"p":"first","p":"second"}"#));
+    assert!(cut_by_json(r#"{"a":[{"p":1,"p":2}]}"#));
+    assert!(!cut_by_json(r#"{"a":{"p":1},"b":{"p":2}}"#));
+}
+
+#[test]
+fn the_duplicate_key_guard_follows_the_body_gate() {
+    // bn-3pn5 (review cr-21i0w9): judged only where the gate reads JSON,
+    // and then exactly when the analysis is cut for it.
+    let dup = br#"{"a":1,"a":2}"#;
+    let once = br#"{"a":1,"b":2}"#;
+    for (content_type, body, json) in [
+        (Some("application/json"), &dup[..], true),
+        (Some("application/vnd.api+json"), &dup[..], true),
+        (Some("application/x-www-form-urlencoded"), &dup[..], false),
+        (Some("text/plain"), &dup[..], true),
+        (None, &dup[..], true),
+        (Some("application/json"), &once[..], false),
+        (None, &once[..], false),
+    ] {
+        let h = headers(&content_type.map_or_else(Vec::new, |t| vec![("Content-Type", t)]));
+        let input = Input::new(b"POST", "https", "example.com", 443, b"/j")
+            .with_headers(&h)
+            .with_body(body);
+        let guard = json_body_with_duplicate_key(&input);
+        assert_eq!(guard, json, "{content_type:?}");
+        // The guard and the analysis agree: a guarded body is cut and read
+        // by doubt, and a form-typed one stays a form.
+        if guard {
+            assert!(analyze(&input).truncated && cut_by_doubt(&input));
+        }
+    }
+    let form = with_body("POST", "/f", "application/x-www-form-urlencoded", dup);
+    assert!(!form.truncated, "{form:?}");
+    assert!(form.params.iter().all(|p| p.location == Location::Form));
+}

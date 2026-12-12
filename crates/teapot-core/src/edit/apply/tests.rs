@@ -320,6 +320,45 @@ fn form_query_cookie_path_and_method() {
 }
 
 #[test]
+fn an_nth_field_edit_writes_that_field_encoded_and_keeps_the_others() {
+    // bn-3pn5: `form:p` keeps one `p`; `form#2:p` writes the second and
+    // keeps the first, and `query#2:` does the same in the query.
+    let raw = b"POST /a?k=1&k=2&z=0 HTTP/1.1\r\nHost: h\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 19\r\n\r\np=one&u=bob&p=two&";
+    let list = edits(&["form#2:p=a&b%c+d=e f", "query#2:k=x y+"], &[], None);
+    let (_, wire) = run_ok(raw, &list);
+    let body = "p=one&u=bob&p=a%26b%25c%2Bd%3De%20f&";
+    assert_eq!(
+        wire,
+        format!(
+            "POST /a?k=1&k=x%20y%2B&z=0 HTTP/1.1\r\nHost: h\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    );
+    let (_, first) = run_ok(raw, &edits(&["form#1:p=1"], &[], None));
+    assert!(first.ends_with("\r\n\r\np=1&u=bob&p=two&"), "{first}");
+    let (_, all) = run_ok(raw, &edits(&["form:p=1"], &[], None));
+    assert!(all.ends_with("\r\n\r\np=1&u=bob&"), "{all}");
+    // There is no third `p`: refused, the count named, nothing added.
+    let err = run(raw, &edits(&["form#3:p=1"], &[], None))
+        .map(|_| ())
+        .expect_err("no third");
+    assert_eq!(
+        err.kind,
+        ApplyErrorKind::NoSuchOccurrence {
+            what: "form field",
+            name: "p".into(),
+            nth: std::num::NonZeroU32::new(3).expect("3"),
+            found: 2,
+        }
+    );
+    assert!(err.to_string().contains("number 3: there are 2"), "{err}");
+    let err = run(raw, &edits(&["query#1:q=1"], &[], None))
+        .map(|_| ())
+        .expect_err("no q");
+    assert!(err.to_string().contains("there are 0"), "{err}");
+}
+
+#[test]
 fn json_add_and_remove_with_exact_bytes() {
     let raw = b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 40\r\n\r\n{\"csrf\":\"t0k\",\"items\":[{\"qty\":2}],\"u\":1}";
     let list = edits(

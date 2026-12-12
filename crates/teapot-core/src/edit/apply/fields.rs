@@ -94,6 +94,38 @@ pub(super) fn set_pair(text: &[u8], name: &str, value: &str) -> (Vec<u8>, bool) 
     (out, !done)
 }
 
+/// Sets the `nth` pair (from 1) of urlencoded text whose decoded key is
+/// `name` to the encoded `value`, keeping its key spelling and every other
+/// pair as it was (bn-3pn5). `Err(found)`, how many pairs have that key,
+/// when there are fewer than `nth`.
+pub(super) fn set_nth_pair(
+    text: &[u8],
+    name: &str,
+    nth: usize,
+    value: &str,
+) -> Result<Vec<u8>, usize> {
+    let mut seen = 0;
+    let mut at = 0;
+    for segment in text.split(|&b| b == b'&') {
+        let key = segment.split(|&b| b == b'=').next().unwrap_or_default();
+        if !segment.is_empty() && percent_decode(key, true) == name.as_bytes() {
+            seen += 1;
+            if seen == nth {
+                let encoded = encode_component(value);
+                let mut out = Vec::with_capacity(text.len() + encoded.len());
+                out.extend_from_slice(&text[..at]);
+                out.extend_from_slice(key);
+                out.push(b'=');
+                out.extend_from_slice(encoded.as_bytes());
+                out.extend_from_slice(&text[at + segment.len()..]);
+                return Ok(out);
+            }
+        }
+        at += segment.len() + 1;
+    }
+    Err(seen)
+}
+
 /// Removes every pair of urlencoded text whose decoded key is `name`.
 /// `None` when there is none. Other pairs are copied as they were.
 pub(super) fn remove_pair(text: &[u8], name: &str) -> Option<Vec<u8>> {
@@ -352,6 +384,32 @@ mod tests {
             ("flag=on&b=1".into(), false)
         );
         assert_eq!(pair("a=1&&b=2", "b", "3"), ("a=1&&b=3".into(), false));
+    }
+
+    #[test]
+    fn nth_pairs_keep_every_other_pair() {
+        let nth = |text: &str, name: &str, n: usize, value: &str| {
+            set_nth_pair(text.as_bytes(), name, n, value)
+                .map(|out| String::from_utf8(out).unwrap_or_default())
+        };
+        let text = "a=1&p=x&b=2&p%61ss=y&p=z";
+        assert_eq!(
+            nth(text, "p", 1, "v"),
+            Ok("a=1&p=v&b=2&p%61ss=y&p=z".into())
+        );
+        assert_eq!(
+            nth(text, "p", 2, "a&b c+%=d"),
+            Ok("a=1&p=x&b=2&p%61ss=y&p=a%26b%20c%2B%25%3Dd".into())
+        );
+        assert_eq!(
+            nth(text, "pass", 1, "w"),
+            Ok("a=1&p=x&b=2&p%61ss=w&p=z".into())
+        );
+        assert_eq!(nth(text, "p", 3, "v"), Err(2));
+        assert_eq!(nth("", "p", 1, "v"), Err(0));
+        // A key with no `=` and empty segments are kept as they were.
+        assert_eq!(nth("p&&p=1", "p", 2, "v"), Ok("p&&p=v".into()));
+        assert_eq!(nth("p&&p=1", "p", 1, "v"), Ok("p=v&&p=1".into()));
     }
 
     #[test]

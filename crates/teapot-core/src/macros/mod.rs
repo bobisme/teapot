@@ -98,6 +98,7 @@ pub mod template;
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::num::NonZeroU32;
 
 use base64::Engine as _;
 use schemars::JsonSchema;
@@ -300,7 +301,9 @@ impl ExtractFrom {
 #[serde(deny_unknown_fields)]
 pub struct Sub {
     /// Where, in the edit language without `=value`: `json:a.b`, `json+:a`,
-    /// `form:name`, `query:name`, `cookie:name`, `header:Name`, `path:`.
+    /// `form:name`, `query:name`, `cookie:name`, `header:Name`, `path:`;
+    /// `form#2:name` and `query#2:name` write the second field of a name
+    /// that repeats and keep the others ([`SubAt::field`]).
     pub at: SubAt,
     /// The value, a template (usually `{{var}}`).
     pub value: Template,
@@ -311,6 +314,8 @@ pub struct Sub {
 pub struct SubAt {
     text: String,
     location: Location,
+    /// `form#<n>:` and `query#<n>:`: the `n`th field of the name (bn-3pn5).
+    nth: Option<NonZeroU32>,
 }
 
 /// A Lua-defined command that computes variables (plan 9.8, M4).
@@ -913,12 +918,28 @@ impl SubAt {
         };
         let Some((name, rest)) = text.split_once(':') else {
             return refuse(
-                "write `json:<path>`, `json+:<path>`, `form:<name>`, `query:<name>`, `cookie:<name>`, `header:<Name>` or `path:`",
+                "write `json:<path>`, `json+:<path>`, `form:<name>`, `form#<n>:<name>`, `query:<name>`, `query#<n>:<name>`, `cookie:<name>`, `header:<Name>` or `path:`",
             );
+        };
+        let (name, nth) = match name.split_once('#') {
+            Some((name, n)) => {
+                let Some(n) = n
+                    .parse::<NonZeroU32>()
+                    .ok()
+                    .filter(|_| n.bytes().all(|b| b.is_ascii_digit()))
+                else {
+                    return refuse("`#<n>` takes a whole number from 1");
+                };
+                (name, Some(n))
+            }
+            None => (name, None),
         };
         let Some(location) = Location::from_name(name) else {
             return refuse("unknown location");
         };
+        if nth.is_some() && !matches!(location, Location::Form | Location::Query) {
+            return refuse("`#<n>` follows only `form` or `query`");
+        }
         let probe = match location {
             Location::Path if rest.is_empty() => "path:=/x".to_owned(),
             Location::Path => return refuse("`path:` takes no path (it sets the whole path)"),
@@ -946,7 +967,77 @@ impl SubAt {
         Ok(Self {
             text: text.to_owned(),
             location,
+            nth,
         })
+    }
+
+    /// Where a substitution writes occurrence `occurrence` (from 0) of the
+    /// field `name` at `location` (`form`, `query`, `cookie` or `header`)
+    /// of a request that holds `count` fields of that name (bn-3pn5).
+    ///
+    /// `form:name` sets the first field of a name and removes the others,
+    /// and `cookie:` and `header:` do the same, so they are right only for
+    /// a name sent once. A form or query name sent more than once is
+    /// written `form#<n>:name`, which sets that one field and keeps the
+    /// others; every substitution of such a name must be written so. A
+    /// repeated cookie or header has none: `None`, as for a location no
+    /// substitution writes.
+    #[must_use]
+    pub fn field(location: Location, name: &str, occurrence: usize, count: usize) -> Option<Self> {
+        let word = match location {
+            Location::Form | Location::Query | Location::Cookie | Location::Header => {
+                location.name()
+            }
+            _ => return None,
+        };
+        let text = if count <= 1 && occurrence == 0 {
+            format!("{word}:{name}")
+        } else if matches!(location, Location::Form | Location::Query) && occurrence < count {
+            let nth = u32::try_from(occurrence).ok()?.checked_add(1)?;
+            format!("{word}#{nth}:{name}")
+        } else {
+            return None;
+        };
+        Self::parse(&text).ok()
+    }
+
+    /// Where a substitution writes parameter `p` of a request whose
+    /// parameters are `params` (bn-3pn5): [`SubAt::field`] for a query,
+    /// form, cookie or header field, counted in `params`; `json:<path>` for
+    /// a JSON value whose path is sent once. `None` for any other place (a
+    /// multipart part, a path segment).
+    #[must_use]
+    pub fn for_param(params: &[crate::shape::Param], p: &crate::shape::Param) -> Option<Self> {
+        use crate::shape::Location as At;
+        let count = params
+            .iter()
+            .filter(|q| {
+                q.location == p.location
+                    && if p.location == At::Header {
+                        q.name.eq_ignore_ascii_case(&p.name)
+                    } else {
+                        q.name == p.name
+                    }
+            })
+            .count();
+        let location = match p.location {
+            At::Query => Location::Query,
+            At::Form => Location::Form,
+            At::Cookie => Location::Cookie,
+            At::Header => Location::Header,
+            At::Json if p.occurrence == 0 && count == 1 => {
+                return Self::parse(&format!("json:{}", p.json_path.as_ref()?)).ok();
+            }
+            _ => return None,
+        };
+        Self::field(location, &p.name, p.occurrence, count)
+    }
+
+    /// For `form#<n>:` and `query#<n>:`, `n`: which field of the name, from
+    /// 1. `None` for the first field with the others removed.
+    #[must_use]
+    pub const fn nth(&self) -> Option<NonZeroU32> {
+        self.nth
     }
 
     /// The text as written.
@@ -1028,13 +1119,27 @@ impl Sub {
                     Edit::JsonAdd { path, value }
                 }
             }
-            Location::Form => Edit::Form {
-                name,
-                value: text()?.to_owned(),
+            Location::Form => match self.at.nth {
+                Some(nth) => Edit::FormNth {
+                    name,
+                    nth,
+                    value: text()?.to_owned(),
+                },
+                None => Edit::Form {
+                    name,
+                    value: text()?.to_owned(),
+                },
             },
-            Location::Query => Edit::Query {
-                name,
-                value: text()?.to_owned(),
+            Location::Query => match self.at.nth {
+                Some(nth) => Edit::QueryNth {
+                    name,
+                    nth,
+                    value: text()?.to_owned(),
+                },
+                None => Edit::Query {
+                    name,
+                    value: text()?.to_owned(),
+                },
             },
             Location::Cookie => {
                 let value = text()?;

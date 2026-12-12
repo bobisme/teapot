@@ -55,6 +55,12 @@ The capture is refused (`capture-leak`) and writes nothing when:
 
 Capture the login again against an endpoint that holds no such value.
 
+A kept request whose JSON body names one key twice in one object
+(`{"password":"a","password":"b"}`, at any depth) is refused too, and so
+is `macros record` of one (`duplicate-json-key`). Servers differ on which
+value they read, and teapot reads only the last, so the other value could
+not be checked before it was written to the file.
+
 A value that no response explains (a token made by a script, a value the
 user typed) is judged on every step the capture keeps, not only on the
 request that sent it first. When a flow the capture leaves out sent it
@@ -68,6 +74,14 @@ gets its own secret (`api_key_2`), so a replay sends each value where it
 was sent. The same value sent again uses the same secret. If a reference
 would stand for a value other than the one it replaces, the capture is
 refused.
+
+Each secret in a form, query or JSON field is also written again by a
+`substitute`, so a replay sends it encoded: `&`, `%`, `+`, `=` and a space
+in a password go out percent-encoded. A `form:password` substitute sets the
+first `password` field and drops the others, so when a name is sent more
+than once in one request, each field gets its own: `form#1:password`,
+`form#2:password` (the same for `query#2:`). A cookie or header name sent
+more than once in one request gets no substitute.
 
 A cookie value of one to three bytes (`lang=en`, `consent=1`) is not a
 secret, so it neither refuses a capture nor withholds the probe page: so
@@ -188,7 +202,9 @@ substituted value cannot change the body's shape.
 
 To send a value that the check refuses, put it in a `substitute` at a
 `form:`, `query:` or `json:` location, which encodes it. Or encode the
-value before it is stored.
+value before it is stored. When the name is sent more than once, write
+`form#2:<name>` (or `query#2:`) for the second: it sets that field and
+keeps the others, where `form:<name>` sets the first and drops the rest.
 
 ## Redirect fields
 

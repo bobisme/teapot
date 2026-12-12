@@ -467,6 +467,28 @@ impl<'a> State<'a> {
                 self.note_added(added, index, Location::Query, name);
                 Ok(())
             }
+            Edit::FormNth { name, nth, value } => {
+                check_name(name)?;
+                let types = self.content_types();
+                let bytes = self.working()?;
+                check_form_content_type(&types, bytes)?;
+                let out = fields::set_nth_pair(bytes, name, nth_index(*nth), value)
+                    .map_err(|found| no_such_occurrence("form field", name, *nth, found))?;
+                self.put_body(out)
+            }
+            Edit::QueryNth { name, nth, value } => {
+                check_name(name)?;
+                let line = self.line_mut()?;
+                let target = line.target.as_bytes();
+                let parts =
+                    fields::Target::split(target).ok_or_else(|| target_error("query", target))?;
+                let query = parts.query.unwrap_or_default();
+                let out = fields::set_nth_pair(query, name, nth_index(*nth), value)
+                    .map_err(|found| no_such_occurrence("query parameter", name, *nth, found))?;
+                let joined = parts.join(parts.path, Some(&out));
+                line.target = WireBytes(joined);
+                Ok(())
+            }
             Edit::Cookie { name, value } => {
                 check_cookie(name, value)?;
                 let (headers, added) = fields::set_cookie(&self.headers, name, value);
@@ -568,6 +590,24 @@ fn no_such_field(what: &'static str, name: &str, mut present: Vec<String>) -> Ap
         name: name.to_owned(),
         nearest,
         present,
+    }
+}
+
+fn nth_index(nth: std::num::NonZeroU32) -> usize {
+    usize::try_from(nth.get()).unwrap_or(usize::MAX)
+}
+
+fn no_such_occurrence(
+    what: &'static str,
+    name: &str,
+    nth: std::num::NonZeroU32,
+    found: usize,
+) -> ApplyErrorKind {
+    ApplyErrorKind::NoSuchOccurrence {
+        what,
+        name: name.to_owned(),
+        nth,
+        found,
     }
 }
 

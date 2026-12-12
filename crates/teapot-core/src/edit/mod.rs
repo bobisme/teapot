@@ -31,6 +31,7 @@
 //! | `form-:name`, `query-:name`, `cookie-:name` | remove one; it must exist |
 //! | `form:name=value` | a field of a urlencoded body; added when absent |
 //! | `query:name=value` | a query parameter of the target; added when absent |
+//! | `form#2:name=value`, `query#2:name=value` | the second field or parameter of that name; every other one is kept; it must exist |
 //! | `cookie:name=value` | a cookie of the `Cookie` header; added when absent |
 //! | `path:=/v2/items` | the whole path of the target (the query is kept) |
 //! | `method:=PUT` | the method |
@@ -49,6 +50,7 @@
 //! Owner: bn-29j.
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -87,6 +89,9 @@ pub const HELP: &str = "\
                           remove a field, parameter or cookie; it must exist
   form:name=value         a field of a urlencoded body (added when absent)
   query:page=2            a query parameter (added when absent)
+  form#2:name=value  query#2:page=3
+                          the 2nd field or parameter of that name; the others
+                          are kept; it must exist
   cookie:session=abc      a cookie in the Cookie header (added when absent)
   path:=/v2/items         the path of the target (the query is kept)
   method:=PUT             the method
@@ -263,6 +268,27 @@ pub enum Edit {
         /// The new value, decoded.
         value: String,
     },
+    /// `--set form#<n>:<name>=<value>` (bn-3pn5): set the `n`th field of
+    /// that name (from 1) and keep every other field, repeats included;
+    /// it must exist. What a substitution writes when a name repeats.
+    FormNth {
+        /// The field name, decoded.
+        name: String,
+        /// Which field of that name, from 1.
+        nth: NonZeroU32,
+        /// The new value, decoded.
+        value: String,
+    },
+    /// `--set query#<n>:<name>=<value>`: as `form#<n>`, in the target's
+    /// query.
+    QueryNth {
+        /// The parameter name, decoded.
+        name: String,
+        /// Which parameter of that name, from 1.
+        nth: NonZeroU32,
+        /// The new value, decoded.
+        value: String,
+    },
     /// `--set cookie:<name>=<value>`: set a cookie.
     Cookie {
         /// The cookie name.
@@ -339,6 +365,12 @@ impl fmt::Display for Edit {
             Self::CookieRemove { name } => write!(f, "--set cookie-:{}", clip(name, 40)),
             Self::Form { name, .. } => write!(f, "--set form:{}={V}", clip(name, 40)),
             Self::Query { name, .. } => write!(f, "--set query:{}={V}", clip(name, 40)),
+            Self::FormNth { name, nth, .. } => {
+                write!(f, "--set form#{nth}:{}={V}", clip(name, 40))
+            }
+            Self::QueryNth { name, nth, .. } => {
+                write!(f, "--set query#{nth}:{}={V}", clip(name, 40))
+            }
             Self::Cookie { name, .. } => write!(f, "--set cookie:{}={V}", clip(name, 40)),
             Self::Path { .. } => write!(f, "--set path:={V}"),
             // bn-13yf: a method is a typed value like any other: an opaque
@@ -518,6 +550,12 @@ pub enum ParseErrorKind {
         /// The closest location.
         nearest: Option<&'static str>,
     },
+    /// A `#<n>` after a location that is not `form` or `query`, or an `n`
+    /// that is not a whole number from 1 (bn-3pn5).
+    #[error(
+        "`#<n>` picks the n-th field of a name, from 1, and only after form or query (for example `form#2:password=x`)"
+    )]
+    BadOccurrence,
     /// No `=value`.
     #[error("no `=value` after the {} name; write `{}`", .location.name(), .location.example())]
     MissingValue {
@@ -639,6 +677,19 @@ pub enum ApplyErrorKind {
         nearest: Option<String>,
         /// Up to eight names that are there.
         present: Vec<String>,
+    },
+    /// A `form#<n>:` or `query#<n>:` edit whose name is there fewer than
+    /// `n` times (bn-3pn5).
+    #[error("no {what} `{name}` number {nth}: there {}", match .found { 1 => "is 1".to_owned(), n => format!("are {n}") })]
+    NoSuchOccurrence {
+        /// `form field` or `query parameter`.
+        what: &'static str,
+        /// The name asked for.
+        name: String,
+        /// Which occurrence, from 1.
+        nth: NonZeroU32,
+        /// How many there are.
+        found: usize,
     },
     /// The request target has no path or query to edit.
     #[error("the request target `{target}` has no {part} to edit")]

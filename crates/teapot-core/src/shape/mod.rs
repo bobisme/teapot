@@ -134,6 +134,8 @@
 //!   no usable boundary or a cut `Content-Type`, no delimiter (a bare-LF body
 //!   has none), no close delimiter, or a part header with a folded line, a
 //!   bare LF, or a repeated `Content-Disposition`, `name` or `filename`.
+//!   A JSON body with an object that names one key twice, at any depth,
+//!   sets it too: only the last member is read (bn-3pn5).
 //!
 //! Each parameter also says where it is in this request, so a value can be
 //! written back to the exact place it came from (M5 insertion points,
@@ -788,10 +790,14 @@ pub(crate) fn query_cut(query: &[u8]) -> bool {
 /// Whether `input` may be cut by a doubt rather than a limit.
 ///
 /// A doubt is a body type teapot cannot prove (see [`BodyKind::Doubtful`]), a
-/// multipart body, or a raw `;` in the query or a form body. The session
-/// capture names these by its own checks (bn-1yqm) before it says "a limit".
+/// multipart body, a JSON body with an object that names one key twice
+/// (bn-3pn5), or a raw `;` in the query or a form body. The session capture
+/// names these by its own checks (bn-1yqm) before it says "a limit".
 #[must_use]
 pub fn cut_by_doubt(input: &Input<'_>) -> bool {
+    if json_body_with_duplicate_key(input) {
+        return true;
+    }
     let contents = input.content_types();
     let semicolon = |text: &[u8]| text.contains(&b';');
     match body_kind(&contents, input.body) {
@@ -799,6 +805,22 @@ pub fn cut_by_doubt(input: &Input<'_>) -> bool {
         BodyKind::Form => semicolon(input.body) || semicolon(input.query.unwrap_or_default()),
         _ => semicolon(input.query.unwrap_or_default()),
     }
+}
+
+/// Whether `input`'s body is read as JSON and an object in it names one
+/// key twice, at any depth (bn-3pn5, review cr-21i0w9).
+///
+/// The body is judged by the one body gate [`analyze`] uses: the declared
+/// type, else what `core::sniff` finds. Only
+/// the last member of such a key is a parameter, so a caller that writes
+/// the request bytes to a file refuses it. A body read as anything else
+/// (a form, multipart, a type the gate doubts) is never judged here.
+#[must_use]
+pub fn json_body_with_duplicate_key(input: &Input<'_>) -> bool {
+    matches!(
+        body_kind(&input.content_types(), input.body),
+        BodyKind::Json { .. }
+    ) && crate::edit::json_path::has_duplicate_key(input.body)
 }
 
 /// The parameters of one request. Same as `analyze(input).params`.

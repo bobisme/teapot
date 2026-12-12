@@ -216,8 +216,10 @@ pub fn written_names(edits: &EditList) -> BTreeSet<String> {
             }
             Edit::Form { name, .. }
             | Edit::FormRemove { name }
+            | Edit::FormNth { name, .. }
             | Edit::Query { name, .. }
             | Edit::QueryRemove { name }
+            | Edit::QueryNth { name, .. }
             | Edit::Cookie { name, .. }
             | Edit::CookieRemove { name }
             | Edit::Header { name, .. } => Some(name.as_str()),

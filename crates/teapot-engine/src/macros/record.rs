@@ -663,6 +663,18 @@ pub enum BuildError {
         /// The flow.
         flow: u64,
     },
+    /// A JSON request body with an object that names one key twice
+    /// (bn-3pn5): only the last value is read, so an earlier one would
+    /// reach the file unchecked.
+    #[error(
+        "step {step} (flow {flow}); the JSON request body names one key twice in one object; servers differ on which value they read and teapot reads only the last, so the other could not be checked; record the request with each key once"
+    )]
+    DuplicateJsonKey {
+        /// The step, from 1.
+        step: usize,
+        /// The flow.
+        flow: u64,
+    },
     /// A part of the request that is not text where the file needs text.
     #[error("step {step} (flow {flow}); the {part} is not UTF-8 text, which a macro file needs")]
     NotText {
@@ -1175,24 +1187,19 @@ fn secret_base(name: &str) -> String {
 }
 
 /// The substitution that writes a secret back encoded, where the location
-/// has one: `query:`, `form:`, `json:`, first occurrence only.
+/// has one: `query:`, `form:`, `json:`. bn-3pn5: every occurrence of a
+/// repeated query or form name gets its own (`form#2:name`,
+/// [`SubAt::for_param`]); `form:name` would set the first and drop the
+/// rest, and a later occurrence would be sent as written in place.
 fn secret_sub(params: &[Param], key: &Key, reference: &Reference) -> Option<Sub> {
-    if key.occurrence > 0 {
+    if !matches!(key.location, "query" | "form" | "json") {
         return None;
     }
-    let at = match key.location {
-        "query" => format!("query:{}", key.name),
-        "form" => format!("form:{}", key.name),
-        "json" => {
-            let p = params.iter().find(|p| {
-                p.location == Location::Json && p.name == key.name && p.occurrence == 0
-            })?;
-            format!("json:{}", p.json_path.as_ref()?)
-        }
-        _ => return None,
-    };
+    let p = params.iter().find(|p| {
+        p.location.as_str() == key.location && p.name == key.name && p.occurrence == key.occurrence
+    })?;
     Some(Sub {
-        at: SubAt::parse(&at).ok()?,
+        at: SubAt::for_param(params, p)?,
         value: Template::from_pieces(vec![Piece::Ref(reference.clone())]),
     })
 }
@@ -1493,6 +1500,17 @@ pub fn build(name: &str, flows: &[StepFlow], opts: BuildOptions<'_>) -> Result<B
     for (i, f) in flows.iter().enumerate() {
         drafts.push(Draft::new(i, f)?);
         let input = Input::from_request(&f.destination, &f.request, &f.request_body);
+        // bn-3pn5 (review cr-21i0w9): a body read as JSON that names a key
+        // twice is refused; the body gate decides, as for the parameters.
+        if input
+            .as_ref()
+            .is_some_and(shape::json_body_with_duplicate_key)
+        {
+            return Err(BuildError::DuplicateJsonKey {
+                step: i + 1,
+                flow: f.id,
+            });
+        }
         params.push(input.map_or_else(Vec::new, |i| shape::params(&i)));
     }
     let exchanges: Vec<Exchange<'_>> = flows

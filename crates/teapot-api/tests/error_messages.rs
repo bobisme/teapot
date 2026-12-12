@@ -481,6 +481,11 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("teapot-core/src/edit/apply/fields.rs", "split", SLICE),
     ("teapot-core/src/edit/apply/fields.rs", "set_cookie", SLICE),
+    (
+        "teapot-core/src/edit/apply/fields.rs",
+        "set_nth_pair",
+        SLICE,
+    ),
     ("teapot-core/src/cookie/mod.rs", "default_path", SLICE),
     (
         "teapot-core/src/cookie/mod.rs",

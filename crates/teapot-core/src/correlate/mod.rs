@@ -119,9 +119,9 @@
 //! earlier response only url-encoded, base64-encoded or JSON-escaped
 //! ([`Why::Encoded`]: no extract kind decodes, so it needs a `compute`
 //! step); a value inside a header such as `Location` or in text too weak
-//! for a regex ([`Why::NoRule`]); a value in a multipart field, a repeated
-//! parameter after its first occurrence, or a name no substitution can
-//! write ([`Why::NoSubstitution`]); and anything past a bound
+//! for a regex ([`Why::NoRule`]); a value in a multipart field, a cookie,
+//! header or JSON key sent more than once in one request, or a name no
+//! substitution can write ([`Why::NoSubstitution`]); and anything past a bound
 //! ([`Why::Limit`]).
 //!
 //! # Algorithm
@@ -429,8 +429,8 @@ pub enum Why {
         step: usize,
     },
     /// Explained, but the request location cannot be substituted (a
-    /// multipart field, a repeated parameter, a name the edit language
-    /// refuses, a path segment written encoded).
+    /// multipart field, a repeated cookie, header or JSON key, a name the
+    /// edit language refuses, a path segment written encoded).
     NoSubstitution,
     /// A bound of this module or of the macro model was reached.
     Limit,

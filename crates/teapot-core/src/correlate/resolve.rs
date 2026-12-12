@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::gather::{Cand, Found, Occ, RANK_REGEX, Source};
 use super::value::{self, Strength};
 use super::{Alternative, Explained, MAX_ALTERNATIVES, Stats, StepRules, Unexplained, Why};
+use crate::edit::Location as EditLocation;
 use crate::macros::template::{MAX_NAME_BYTES, RESERVED, check_var};
 use crate::macros::{
     Extract, ExtractFrom, MAX_EXTRACTS, MAX_SUBSTITUTES, MAX_URL_BYTES, Sub, SubAt, Template,
@@ -285,16 +286,19 @@ enum At {
 }
 
 fn sub_at(occ: &Occ, paths: &[&[u8]]) -> Option<At> {
-    // The edit language sets a name's first occurrence.
-    if occ.occurrence > 0 {
-        return None;
-    }
+    // bn-3pn5: one shared rule for a field of a name that may repeat:
+    // `form#<n>:` for a form or query name sent more than once, none for a
+    // repeated cookie or header (its edit would drop the others).
+    let field = |location| SubAt::field(location, &occ.name, occ.occurrence, occ.count);
     let text = match occ.location {
-        Location::Query => format!("query:{}", occ.name),
-        Location::Form => format!("form:{}", occ.name),
-        Location::Cookie => format!("cookie:{}", occ.name),
-        Location::Header => format!("header:{}", occ.name),
-        Location::Json => format!("json:{}", occ.json_path.as_ref()?),
+        Location::Query => return field(EditLocation::Query).map(At::Sub),
+        Location::Form => return field(EditLocation::Form).map(At::Sub),
+        Location::Cookie => return field(EditLocation::Cookie).map(At::Sub),
+        Location::Header => return field(EditLocation::Header).map(At::Sub),
+        // A JSON path names one value; a repeated key is not written.
+        Location::Json if occ.occurrence == 0 && occ.count == 1 => {
+            format!("json:{}", occ.json_path.as_ref()?)
+        }
         Location::Path => {
             let (start, end) = occ.path_range?;
             let path = paths.get(occ.step)?;

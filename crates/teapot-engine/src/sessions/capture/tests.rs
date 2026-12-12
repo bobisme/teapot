@@ -832,6 +832,7 @@ fn a_login_with_only_short_plain_cookies_proposes_no_probe_from_them() {
 }
 
 mod redirects;
+mod repeated;
 mod resent;
 
 /// Each case is refused when `over` (a value past the limit) and captured

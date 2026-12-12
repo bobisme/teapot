@@ -904,7 +904,7 @@ pub(crate) fn build_placeholder_as(
 }
 
 /// Renders step `index` and builds its request (module docs, step 3).
-fn build(
+pub(crate) fn build(
     index: usize,
     step: &Step,
     resolver: &dyn Resolve,

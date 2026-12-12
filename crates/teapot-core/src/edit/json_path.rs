@@ -450,6 +450,80 @@ pub fn validate(doc: &[u8]) -> Result<(), LocateError> {
         .map_err(|e| LocateError::NotJson(e.to_string()))
 }
 
+/// Whether `doc` is JSON in which some object, at any depth, names one key
+/// twice (bn-3pn5, review cr-21i0w9). `false` for text that is not JSON.
+///
+/// Parsers differ on such a document (most keep the last member, some the
+/// first, some refuse it), and every reader here (`serde_json::Value`,
+/// [`locate`]) sees only the last: a value under the earlier key is read
+/// by no check. A caller that writes request bytes to a file, or must
+/// account for every value in them, refuses such a body. Text that is
+/// cut after a repeated key counts too (fail closed). Keys are
+/// compared decoded (`"a"` and `"\u0061"` are one key). Bounded like
+/// [`validate`]: `serde_json` refuses nesting past 128 levels.
+#[must_use]
+pub fn has_duplicate_key(doc: &[u8]) -> bool {
+    /// Deserialises any JSON value; fails on an object that repeats a key.
+    struct Unique;
+
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(UniqueVisitor)
+        }
+    }
+
+    struct UniqueVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+        type Value = Unique;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_unit<E>(self) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
+            while seq.next_element::<Unique>()?.is_some() {}
+            Ok(Unique)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
+            let mut keys = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if !keys.insert(key.into_owned()) {
+                    return Err(serde::de::Error::custom(DUPLICATE));
+                }
+                map.next_value::<Unique>()?;
+            }
+            Ok(Unique)
+        }
+    }
+
+    const DUPLICATE: &str = "teapot: duplicate key";
+    match serde_json::from_slice::<Unique>(doc) {
+        Ok(Unique) => false,
+        Err(e) => e.is_data() && e.to_string().starts_with(DUPLICATE),
+    }
+}
+
 /// Finds the span of the value at `path`.
 ///
 /// # Errors
@@ -880,6 +954,33 @@ fn distance(a: &[char], b: &[char]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duplicate_keys_are_found_at_any_depth() {
+        for doc in [
+            r#"{"a":1,"a":2}"#,
+            r#"{"username":"alice","password":"FIRST-SECRET-123","password":"SECOND-SECRET-456"}"#,
+            r#"{"x":{"y":[{"p":1,"q":2,"p":3}]}}"#,
+            r#"[1,{"k":"v","k":"w"}]"#,
+            r#"{"a":1,"\u0061":2}"#,
+            // Cut after the repeat: found all the same (fail closed).
+            r#"{"a":1,"a":2"#,
+        ] {
+            assert!(has_duplicate_key(doc.as_bytes()), "{doc}");
+        }
+        for doc in [
+            r#"{"a":1,"b":{"a":2},"c":[{"a":3},{"a":4}]}"#,
+            "{}",
+            "[]",
+            "1",
+            r#""a""#,
+            "not json",
+            "",
+            r#"{"a":1} {"a":1}"#,
+        ] {
+            assert!(!has_duplicate_key(doc.as_bytes()), "{doc}");
+        }
+    }
+
     use proptest::prelude::*;
 
     use super::*;

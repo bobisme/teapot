@@ -28,9 +28,12 @@
 //! redactor, and no earlier response explains it). Its value goes to
 //! the session's secrets under the field's name, made a secret name
 //! ([`secret_name`]); each occurrence in the request becomes
-//! `{{secret:<session>.<name>}}` in place, and a `form:` or `query:` field
-//! also gets a substitution (its first occurrence) so the value is encoded
-//! when it is sent. A secret holds one value (bn-373o, bn-1y09): a later
+//! `{{secret:<session>.<name>}}` in place, and a `form:`, `query:` or
+//! `json:` field also gets a substitution so the value is encoded when it
+//! is sent (bn-3pn5): one per occurrence, `form#2:<name>` for the second of
+//! a name sent twice, since `form:<name>` sets the first and drops the
+//! rest. A sensitive value nothing explains is written the same way. A
+//! secret holds one value (bn-373o, bn-1y09): a later
 //! distinct value under the same name gets its own secret (`<name>_2`),
 //! the same value sent again reuses its secret, and a reference that would
 //! stand for another value than the one it replaces refuses the capture. A user
@@ -641,6 +644,9 @@ pub struct Options<'a> {
     pub work_budget: usize,
 }
 
+/// Why a step whose JSON body repeats a key is refused (bn-3pn5).
+pub(crate) const DUPLICATE_JSON_KEY: &str = "its JSON body names one key twice in one object; servers differ on which value they read, and teapot reads only the last, so it cannot check the other value; send the login with each key once and capture it again";
+
 const fn location_word(location: Location) -> &'static str {
     match location {
         Location::Query => "query",
@@ -894,6 +900,21 @@ pub fn build(
     // read only in part) may hold a secret past what was read, which
     // nothing could check; the capture is refused, naming the reason and no
     // value.
+    // bn-3pn5 (review cr-21i0w9): a JSON body that names one key twice is
+    // read by its last member only, so an earlier value would be written
+    // to the macro and checked by nothing. The redirect check above names
+    // it for the bodies it judges; this holds for every kept step, before
+    // the limit rule below (which `shape` also trips for it).
+    if let Some(&step) = order
+        .iter()
+        .find(|&&s| shape::json_body_with_duplicate_key(&exchanges[s].request))
+    {
+        return Err(CaptureError::Unwritable {
+            flow: flows[step].id(),
+            part: "JSON body".to_owned(),
+            why: DUPLICATE_JSON_KEY.to_owned(),
+        });
+    }
     if let Some(&step) = order.iter().find(|&&s| truncated[s]) {
         return Err(CaptureError::Unwritable {
             flow: flows[step].id(),
@@ -914,9 +935,6 @@ pub fn build(
     // seen (cookies, a user name), unfiltered.
     let mut credentials: Vec<Secret> = Vec::new();
     let mut seen: Vec<Secret> = Vec::new();
-    // JSON fields whose value the macro writes as is: noted at the end,
-    // once every value is known (the name passes the disclosure gate).
-    let mut quoted_json: Vec<String> = Vec::new();
     let mut secrets = Secrets {
         session: options.session,
         list: Vec::new(),
@@ -987,7 +1005,6 @@ pub fn build(
             }
             _ => "credential",
         };
-        let mut first = None;
         for p in params[last]
             .iter()
             .filter(|p| p.location == *location && &p.name == name)
@@ -1009,31 +1026,7 @@ pub fn build(
             }
             let reference =
                 secrets.get(number(last), location_word(*location), name, &p.value, why);
-            plans.entry(last).or_default().assigns.push(Assign {
-                location: *location,
-                name: name.clone(),
-                occurrence: Some(p.occurrence),
-                reference: reference.clone(),
-            });
-            if *location == Location::Json
-                && p.value
-                    .chars()
-                    .any(|c| c == '"' || c == '\\' || c.is_control())
-                && !quoted_json.contains(name)
-            {
-                quoted_json.push(name.clone());
-            }
-            first.get_or_insert(reference);
-        }
-        // The edit language sets a name's first occurrence: its own secret.
-        if let Some(reference) = first
-            && matches!(location, Location::Form | Location::Query)
-            && let Ok(at) = SubAt::parse(&format!("{}:{name}", location_word(*location)))
-        {
-            plans.entry(last).or_default().substitute.push(Sub {
-                at,
-                value: ref_template(reference),
-            });
+            assign_encoded(plans.entry(last).or_default(), &params[last], p, reference);
         }
     }
 
@@ -1091,12 +1084,16 @@ pub fn build(
                 u.value().expose_secret(),
                 "unexplained",
             );
-            plans.entry(u.step).or_default().assigns.push(Assign {
-                location: u.location,
-                name: u.name.clone(),
-                occurrence: Some(u.occurrence),
-                reference,
-            });
+            if let Some(p) = params[u.step].iter().find(|p| {
+                p.location == u.location && p.name == u.name && p.occurrence == u.occurrence
+            }) {
+                assign_encoded(
+                    plans.entry(u.step).or_default(),
+                    &params[u.step],
+                    p,
+                    reference,
+                );
+            }
         }
     }
 
@@ -1315,19 +1312,9 @@ pub fn build(
     for secret in &mut secrets.list {
         secret.info.field = gated(&secret.info.field);
     }
-    let mut notes: Vec<String> = quoted_json
-        .iter()
-        .map(|name| {
-            let field = if super::expiry::disclosed_safely(name, &values) {
-                format!("the JSON field `{name}`")
-            } else {
-                "a JSON field (its name is not shown)".to_owned()
-            };
-            format!(
-                "{field} holds a quote, backslash or control character: the macro writes its secret inside a JSON string as it is, so check the step before relying on it"
-            )
-        })
-        .collect();
+    // bn-3pn5: a JSON secret is written again by a `json:` substitution,
+    // escaped, so a quote or backslash in it needs no note.
+    let mut notes: Vec<String> = Vec::new();
     // bn-1yqm: the redirect fields left out of a kept step, by name only.
     for &step in &order {
         let Some(left_out) = dropped.get(&flows[step].id().0) else {
@@ -1538,6 +1525,33 @@ fn authority(destination: &Destination) -> String {
         destination.host.clone()
     };
     format!("{host}:{}", destination.port)
+}
+
+/// Puts `reference` in place of parameter `p` of a step whose parameters
+/// are `params`, and, where the location has one, the substitution that
+/// writes its value again encoded when the step is sent (bn-3pn5): every
+/// occurrence of a repeated form or query name gets its own
+/// (`form#2:name`, [`SubAt::for_param`]), so no value is sent as written
+/// in place. A JSON value gets `json:<path>`, so a quote or backslash in it
+/// is escaped. A multipart part needs none: its value is sent as it is.
+fn assign_encoded(plan: &mut Plan, params: &[Param], p: &Param, reference: Reference) {
+    if matches!(
+        p.location,
+        Location::Form | Location::Query | Location::Json
+    ) && let Some(at) = SubAt::for_param(params, p)
+        && !plan.substitute.iter().any(|s| s.at == at)
+    {
+        plan.substitute.push(Sub {
+            at,
+            value: ref_template(reference.clone()),
+        });
+    }
+    plan.assigns.push(Assign {
+        location: p.location,
+        name: p.name.clone(),
+        occurrence: Some(p.occurrence),
+        reference,
+    });
 }
 
 /// A byte range of one part and the template text that replaces it.

@@ -233,8 +233,10 @@ pub fn headers(out: &mut Collector, headers: &Headers) {
 /// empty array), named by its path (`$.items[0].qty`); the key name
 /// collapses indexes (`$.items[].qty`) and writes a key that is itself
 /// variable (an id used as a map key) as `{id}`. Not JSON, or longer than
-/// [`MAX_BODY`]: nothing. Below [`MAX_JSON_DEPTH`] a subtree is one
-/// parameter whose value is its JSON text.
+/// [`MAX_BODY`]: nothing. An object that names one key twice, at any
+/// depth, sets `truncated`: only its last member is a parameter. Below
+/// [`MAX_JSON_DEPTH`] a subtree is one parameter whose value is its JSON
+/// text.
 ///
 /// Returns the GraphQL `operationName` of the document (or of the first
 /// request of a batch), when it is a GraphQL name.
@@ -246,6 +248,10 @@ pub fn json(out: &mut Collector, body: &[u8]) -> Option<String> {
     // serde_json refuses nesting deeper than 128 before it can recurse
     // further, so parsing is bounded by the body's size.
     let document = serde_json::from_slice::<Value>(body).ok()?;
+    // bn-3pn5 (review cr-21i0w9): `Value` keeps the last of a repeated key,
+    // so a value under an earlier one would be no parameter: not read
+    // the way every server reads it, so not read whole.
+    out.truncated |= crate::edit::json_path::has_duplicate_key(body);
     let first = match &document {
         Value::Array(items) => items.first(),
         other => Some(other),

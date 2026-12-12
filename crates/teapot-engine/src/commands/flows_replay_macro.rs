@@ -176,6 +176,12 @@ fn replaces(edit: &Edit, at: &SubAt) -> bool {
         | (Edit::Cookie { name, .. } | Edit::CookieRemove { name }, Location::Cookie) => {
             name == path
         }
+        // bn-3pn5: `form#<n>:` writes one field of the name; `form:name` and
+        // `form#1:name` both write the first.
+        (Edit::FormNth { name, nth, .. }, Location::Form)
+        | (Edit::QueryNth { name, nth, .. }, Location::Query) => {
+            name == path && at.nth().map_or_else(|| nth.get() == 1, |n| n == *nth)
+        }
         (Edit::Header { name, .. }, Location::Header) => name.eq_ignore_ascii_case(path),
         // A new body replaces everything the body substitutions wrote.
         (Edit::Path { .. }, Location::Path)
@@ -194,8 +200,10 @@ fn written_name(edit: &Edit) -> Option<String> {
         }
         Edit::Form { name, .. }
         | Edit::FormRemove { name }
+        | Edit::FormNth { name, .. }
         | Edit::Query { name, .. }
         | Edit::QueryRemove { name }
+        | Edit::QueryNth { name, .. }
         | Edit::Cookie { name, .. }
         | Edit::CookieRemove { name }
         | Edit::Header { name, .. } => Some(name.clone()),
