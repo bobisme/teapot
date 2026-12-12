@@ -117,16 +117,13 @@ pub const AUTO_IMPERSONATE_OFF: &str = "teapot config set challenge.auto-imperso
 pub const IMPERSONATE_LIMITS: &str = "The impersonate backend is a reachability aid: GET and HEAD only, no request bodies, HTTP/1 only, one request at a time per engine";
 
 /// The exact command that switches one host to the impersonate backend. It
-/// sets the whole `upstream.backend` map, so it replaces entries already
-/// there; the engine reads it at start.
+/// sets that host's entry only and keeps the other `upstream.backend`
+/// entries; the engine reads the map at start.
 #[must_use]
 pub fn impersonate_command(host: &str) -> CommandLine {
     CommandLine::with_classed(
-        "teapot config set upstream.backend {}",
-        &[(
-            ArgClass::Filter,
-            &format!("{{ \"{host}\" = \"impersonate\" }}"),
-        )],
+        "teapot upstream backend set {} impersonate",
+        &[(ArgClass::Filter, &host)],
     )
 }
 
@@ -176,7 +173,7 @@ impl SwitchNotice {
                 self.host, self.vendor
             ),
             SwitchOutcome::Disabled => format!(
-                "{} is behind {} bot protection; the host stayed on native because `challenge.auto-impersonate` is off (the default). To present a browser fingerprint for this host, run `{}` (it replaces any existing `upstream.backend` entries) and restart the engine. {}",
+                "{} is behind {} bot protection; the host stayed on native because `challenge.auto-impersonate` is off (the default). To present a browser fingerprint for this host, run `{}` (other hosts' backends are kept) and restart the engine. {}",
                 self.host,
                 self.vendor,
                 impersonate_command(&self.host),

@@ -69,6 +69,7 @@ pub mod sessions_capture;
 pub mod sessions_check;
 pub mod sitemap;
 pub mod stop;
+pub mod upstream;
 pub mod version;
 
 use crate::registry::{CommandInfo, RegistryError};
@@ -320,6 +321,10 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<intercept_ws::WsEdit>,
     // bn-3pxi: Loopback demo.
     CommandInfo::of::<demo::Demo>,
+    // bn-2fg4: per-host upstream backend.
+    CommandInfo::of::<upstream::UpstreamBackendList>,
+    CommandInfo::of::<upstream::UpstreamBackendSet>,
+    CommandInfo::of::<upstream::UpstreamBackendUnset>,
 ];
 
 /// The descriptions of every public command.

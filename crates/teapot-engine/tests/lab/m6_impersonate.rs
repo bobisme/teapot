@@ -885,8 +885,7 @@ fn default_config_challenge_keeps_the_host_native_and_advises_the_switch_command
     );
     let advice = teapot_engine::challenge::switch_advice(&notices[0]);
     assert_eq!(advice.kind, "challenge-backend");
-    let command =
-        format!("teapot config set upstream.backend '{{ \"{HOST}\" = \"impersonate\" }}'");
+    let command = format!("teapot upstream backend set {HOST} impersonate");
     assert_eq!(advice.command.as_deref(), Some(command.as_str()));
     assert!(advice.message.contains(&command), "{}", advice.message);
     for limit in [

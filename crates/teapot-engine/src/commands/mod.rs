@@ -79,6 +79,7 @@ pub mod sessions_capture;
 pub mod sessions_check;
 pub mod sitemap;
 pub mod stop;
+pub mod upstream;
 pub(crate) mod writer;
 
 use std::path::PathBuf;
@@ -343,6 +344,10 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::intercept_ws::WsEdit>,
     // bn-3pxi: Loopback demo.
     Registry::register::<teapot_api::commands::demo::Demo>,
+    // bn-2fg4: per-host upstream backend.
+    Registry::register::<teapot_api::commands::upstream::UpstreamBackendList>,
+    Registry::register::<teapot_api::commands::upstream::UpstreamBackendSet>,
+    Registry::register::<teapot_api::commands::upstream::UpstreamBackendUnset>,
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -585,6 +590,10 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::intercept_ws::WsEdit>,
     // bn-3pxi: Loopback demo.
     Registry::register::<teapot_api::commands::demo::Demo>,
+    // bn-2fg4: per-host upstream backend.
+    Registry::register::<teapot_api::commands::upstream::UpstreamBackendList>,
+    Registry::register::<teapot_api::commands::upstream::UpstreamBackendSet>,
+    Registry::register::<teapot_api::commands::upstream::UpstreamBackendUnset>,
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows

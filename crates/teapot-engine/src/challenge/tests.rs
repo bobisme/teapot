@@ -534,7 +534,7 @@ fn the_default_config_stays_native_and_advises_the_exact_switch_command() {
         backends.for_host(&host),
         teapot_core::flow::connection::UpstreamBackend::Native
     );
-    let command = r#"teapot config set upstream.backend '{ "app.example.test" = "impersonate" }'"#;
+    let command = "teapot upstream backend set app.example.test impersonate";
     let advice = switch_advice(&notice);
     assert_eq!(advice.command.as_deref(), Some(command));
     assert!(advice.message.contains(command), "{}", advice.message);

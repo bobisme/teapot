@@ -1440,6 +1440,19 @@ pub const TOPICS: &[Topic] = &[
                 "Inspect one exact host's clearance; drop it with teapot clearances drop when the host should challenge again",
                 "teapot clearances show app.example.test",
             ),
+            // bn-2fg4: one host's backend, without replacing the map.
+            step(
+                "Present a browser fingerprint for one host that stayed on native after a challenge. This sets that host's entry only; other hosts keep their backends. Restart the engine to apply it",
+                "teapot upstream backend set app.example.test impersonate",
+            ),
+            step(
+                "See which hosts have a backend entry",
+                "teapot upstream backend list",
+            ),
+            step(
+                "Return one host to native, again with a restart",
+                "teapot upstream backend unset app.example.test",
+            ),
             step(
                 "Inspect the recorded challenge evidence. Active scan payloads can still be blocked after a successful preflight; the target owner must allowlist the authorized test source when that happens",
                 "teapot flows list tag:challenge --json",

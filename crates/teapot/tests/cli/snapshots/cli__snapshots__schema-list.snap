@@ -1252,6 +1252,30 @@ expression: pretty(&listing)
       "name": "demo",
       "streaming": false,
       "summary": "Start a local practice app"
+    },
+    {
+      "command": "upstream backend list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "upstream.backend.list",
+      "streaming": false,
+      "summary": "List the per-host upstream backends"
+    },
+    {
+      "command": "upstream backend set",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "upstream.backend.set",
+      "streaming": false,
+      "summary": "Set the upstream backend of one host"
+    },
+    {
+      "command": "upstream backend unset",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "upstream.backend.unset",
+      "streaming": false,
+      "summary": "Remove the upstream backend entry of one host"
     }
   ]
 }

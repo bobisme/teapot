@@ -272,6 +272,14 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "an unpinned name resolves as before or not at all under --enforce; the pass is unchanged",
     ),
     (
+        "upstream.backend.set",
+        "chooses the transport (native or impersonate) that reaches an allowed host; the gate still checks scope and the pass first, and the impersonate backend is no wider than native",
+    ),
+    (
+        "upstream.backend.unset",
+        "returns a host to the native transport; the pass and scope are unchanged",
+    ),
+    (
         "ca.regenerate",
         "replaces the CA that signs intercepted certificates; it changes what clients trust, not what the pass permits",
     ),

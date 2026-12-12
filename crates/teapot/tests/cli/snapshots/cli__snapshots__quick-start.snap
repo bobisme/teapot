@@ -171,4 +171,7 @@ Commands:
   teapot sessions use               Set the project's default session
   teapot sitemap show               Show the site map as a tree: hosts, paths, methods and what was seen at each
   teapot stop                       Halt every job and all traffic teapot originates, now
+  teapot upstream backend list      List the per-host upstream backends
+  teapot upstream backend set       Set the upstream backend of one host
+  teapot upstream backend unset     Remove the upstream backend entry of one host
   teapot version                    Show the version and build details for bug reports

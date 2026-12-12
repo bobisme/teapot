@@ -79,9 +79,12 @@ defaults to `false`. On the first challenge from a host on the native backend,
 teapot reports that the host is behind bot protection. The CLI shows this as
 advice in the JSON envelope and the text output, and the TUI shows the same
 notice. It includes the exact command that switches that host, for example
-`teapot config set upstream.backend '{ "app.example.test" = "impersonate" }'`.
-The command replaces the whole `upstream.backend` map, so include any entries
-already set. Restart the engine to apply it. A switched host serves only GET and
+`teapot upstream backend set app.example.test impersonate`. The command changes
+that host's entry only; other hosts keep their backends. Restart the engine to
+apply it. `teapot upstream backend list` shows the entries, and
+`teapot upstream backend unset app.example.test` removes one (the host uses
+native again after a restart). `teapot config set upstream.backend ...` still
+works, but it replaces the whole map. A switched host serves only GET and
 HEAD, on every port, until you remove the entry and restart.
 
 To get the old behaviour, set `teapot config set challenge.auto-impersonate true`

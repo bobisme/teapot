@@ -53,6 +53,8 @@ pub const SURFACES: &[&Surface] = &[
     &crate::m6_http2_race::SURFACE,
     // bn-yzb1: Doctor target option (`m6_doctor_target.rs`).
     &crate::m6_doctor_target::SURFACE,
+    // bn-2fg4: upstream backend set|unset|list (`m6_upstream_backend.rs`).
+    &crate::m6_upstream_backend::SURFACE,
 ];
 
 // Existing coverage is in the sessions guide and shared snapshot tables.
@@ -121,6 +123,9 @@ const M6_DECLARATIONS: &[(&str, &str)] = &[
     ("intercept_ws::WsDrop", "intercept.ws.drop"),
     ("intercept_ws::WsEdit", "intercept.ws.edit"),
     ("demo::Demo", "demo"),
+    ("upstream::UpstreamBackendList", "upstream.backend.list"),
+    ("upstream::UpstreamBackendSet", "upstream.backend.set"),
+    ("upstream::UpstreamBackendUnset", "upstream.backend.unset"),
 ];
 
 #[test]

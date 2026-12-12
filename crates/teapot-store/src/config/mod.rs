@@ -392,6 +392,13 @@ pub enum ConfigError {
         /// The file.
         path: PathBuf,
     },
+    /// Saving would make the file longer than [`MAX_CONFIG_LEN`], which the
+    /// loader refuses. Nothing was written.
+    #[error("{} would be larger than {MAX_CONFIG_LEN} bytes after this change; nothing was written", path.display())]
+    WouldBeTooLarge {
+        /// The file.
+        path: PathBuf,
+    },
     /// The file is not valid TOML.
     #[error("{}: {message}", path.display())]
     Syntax {
@@ -640,8 +647,9 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Validation errors (nothing is written), or [`ConfigError::Io`]; on an
-    /// I/O error the old file is left as it was.
+    /// Validation errors (nothing is written), [`ConfigError::WouldBeTooLarge`] when
+    /// the result is over [`MAX_CONFIG_LEN`] (the loader would refuse it), or
+    /// [`ConfigError::Io`]; on an error the old file is left as it was.
     pub fn save(&self) -> Result<(), ConfigError> {
         self.validate()?;
         write_atomic(&self.path, self.to_text().as_bytes())
@@ -762,7 +770,16 @@ pub fn replace_file(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
 }
 
 /// Replaces `path` with `contents` atomically, mode 0600.
+///
+/// Every writer of `config.toml` ([`Config::save`], [`replace_file`]) ends
+/// here, so the read cap is enforced once: a file the loader would refuse
+/// ([`MAX_CONFIG_LEN`]) is never written, and the old file is left as it was.
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
+    if contents.len() as u64 > MAX_CONFIG_LEN {
+        return Err(ConfigError::WouldBeTooLarge {
+            path: path.to_owned(),
+        });
+    }
     let io_err = |p: &Path, source| ConfigError::Io {
         path: p.to_owned(),
         source,
@@ -983,6 +1000,29 @@ listen = \"127.0.0.1:8080\"
         let text = std::fs::read_to_string(&path).expect("read");
         assert!(text.contains("# The proxy example."), "{text}");
         assert!(text.contains("max-connections = 8"), "{text}");
+    }
+
+    #[test]
+    fn a_save_over_the_read_cap_is_refused_and_leaves_the_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("config.toml");
+        // The largest file the loader takes, then one more byte.
+        let cap = usize::try_from(MAX_CONFIG_LEN).expect("len");
+        let mut text = vec![b'a'; cap - 1];
+        text[0] = b'#';
+        text.push(b'\n');
+        std::fs::write(&path, &text).expect("write");
+        let mut config = Config::load_with(&path, REGISTRY).expect("a file at the cap loads");
+        config.document_mut()["example"]["listen"] = toml_edit::value("x");
+        let err = config.save().expect_err("over the cap");
+        assert!(matches!(err, ConfigError::WouldBeTooLarge { .. }), "{err}");
+        assert_eq!(std::fs::read(&path).expect("read"), text);
+        Config::load_with(&path, REGISTRY).expect("still loads");
+        let err = replace_file(&path, &vec![b'#'; cap + 1]).expect_err("over the cap");
+        assert!(matches!(err, ConfigError::WouldBeTooLarge { .. }), "{err}");
+        assert_eq!(std::fs::read(&path).expect("read"), text);
+        // No temporary file is left behind.
+        assert_eq!(std::fs::read_dir(tmp.path()).expect("dir").count(), 1);
     }
 
     #[test]

@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use teapot_core::flow::connection::UpstreamBackend;
 use teapot_core::scope::{HostPattern, ScopeEntry};
 
-use super::{Applies, KeyInfo, Section};
+use toml_edit::{Item, Table, Value};
+
+use super::{Applies, Config, ConfigError, KeyInfo, Section};
 
 /// `[upstream]` settings. An empty map uses the native backend everywhere.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,7 +38,7 @@ impl Section for Upstream {
             "map",
             Some("{}"),
             Applies::AtStart,
-            "Maps exact canonical hosts or wildcard subdomains to native or impersonate; native is the default, and a selected unavailable backend refuses the request",
+            "Maps exact canonical hosts or wildcard subdomains to native or impersonate; native is the default, and a selected unavailable backend refuses the request; `teapot upstream backend set` edits one host without replacing the map",
         ),
         KeyInfo::new(
             "upstream.impersonate-default-profile",
@@ -88,11 +90,134 @@ impl Upstream {
             .collect()
     }
 
+    /// The configured `(host key, backend name)` entries, in key order.
+    pub fn backend_entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.backend.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
     /// The validated fallback profile name for the impersonate backend.
     #[must_use]
     pub fn impersonate_default_profile(&self) -> &str {
         &self.impersonate_default_profile
     }
+}
+
+/// The key under which `upstream.backend` holds `raw`.
+///
+/// It is the text [`Upstream::rules`] requires of a key, so a command's
+/// spelling and the engine's lookup agree. Case, a trailing dot and internationalized labels
+/// are normalised (`App.Example.Test.` is `app.example.test`).
+///
+/// # Errors
+///
+/// `raw` is not a host name or `*.example.com` pattern: it has a scheme, a
+/// port or a path, or is an empty or invalid name. The text is not echoed.
+pub fn backend_key(raw: &str) -> Result<String, String> {
+    let invalid = || {
+        "a host must be a host name or a *.example.com pattern, with no scheme, port or path"
+            .to_owned()
+    };
+    let entry = ScopeEntry::parse(raw.trim()).map_err(|_| invalid())?;
+    if entry.scheme().is_some() || entry.port().is_some() || !entry.path().matches_every_path() {
+        return Err(invalid());
+    }
+    let key = entry.host().host_text();
+    // The key must read back as itself, as `rules` requires.
+    let again = ScopeEntry::parse(&key).map_err(|_| invalid())?;
+    if again.host().host_text() != key {
+        return Err(invalid());
+    }
+    Ok(key)
+}
+
+fn upstream_error(config: &Config, message: &str) -> ConfigError {
+    ConfigError::Section {
+        path: config.path().to_owned(),
+        name: Upstream::NAME.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+/// The `[upstream.backend]` table of `config`, created when `create`.
+fn backend_table(
+    config: &mut Config,
+    create: bool,
+) -> Result<Option<&mut dyn toml_edit::TableLike>, ConfigError> {
+    let path = config.path().to_owned();
+    let fail = |what: &str| ConfigError::Section {
+        path: path.clone(),
+        name: Upstream::NAME.to_owned(),
+        message: format!("`{what}` is not a table"),
+    };
+    let doc = config.document_mut();
+    if !create && doc.get(Upstream::NAME).is_none() {
+        return Ok(None);
+    }
+    let upstream = doc.entry(Upstream::NAME).or_insert_with(|| {
+        let mut table = Table::new();
+        table.set_implicit(true);
+        Item::Table(table)
+    });
+    let Some(upstream) = upstream.as_table_like_mut() else {
+        return Err(fail("upstream"));
+    };
+    if !create && upstream.get("backend").is_none() {
+        return Ok(None);
+    }
+    let backend = upstream
+        .entry("backend")
+        .or_insert_with(|| Item::Table(Table::new()));
+    backend
+        .as_table_like_mut()
+        .map(Some)
+        .ok_or_else(|| fail("upstream.backend"))
+}
+
+/// Sets `host_key` to `backend` in `upstream.backend` and returns the backend
+/// it had, if any. Only that key changes; every other entry and the comments
+/// around it stay. `host_key` comes from [`backend_key`].
+///
+/// # Errors
+///
+/// [`ConfigError::Section`] naming `upstream` when `backend` is not `native`
+/// or `impersonate`, or `upstream.backend` is not a table.
+pub fn set_backend(
+    config: &mut Config,
+    host_key: &str,
+    backend: &str,
+) -> Result<Option<String>, ConfigError> {
+    if !matches!(backend, "native" | "impersonate") {
+        return Err(upstream_error(
+            config,
+            "upstream.backend values must be native or impersonate",
+        ));
+    }
+    let previous = config.section::<Upstream>()?.backend.get(host_key).cloned();
+    let missing = upstream_error(config, "upstream.backend could not be created");
+    let table = backend_table(config, true)?.ok_or(missing)?;
+    let mut value = Value::from(backend);
+    if let Some(Item::Value(old)) = table.get(host_key) {
+        // In place, so the comments around the value stay.
+        *value.decor_mut() = old.decor().clone();
+    }
+    table.insert(host_key, Item::Value(value));
+    Ok(previous)
+}
+
+/// Removes `host_key` from `upstream.backend` and returns the backend it had,
+/// or `None` when it had none. Only that key changes.
+///
+/// # Errors
+///
+/// [`ConfigError::Section`] when `upstream.backend` is not a table.
+pub fn remove_backend(config: &mut Config, host_key: &str) -> Result<Option<String>, ConfigError> {
+    let previous = config.section::<Upstream>()?.backend.get(host_key).cloned();
+    if previous.is_some()
+        && let Some(table) = backend_table(config, false)?
+    {
+        table.remove(host_key);
+    }
+    Ok(previous)
 }
 
 fn validate_profile_name(profile: &str) -> Result<(), String> {

@@ -128,4 +128,5 @@ mod m6_release;
 mod m6_socks;
 mod m6_surface;
 mod m6_tui_detach;
+mod m6_upstream_backend;
 mod m6_websocket;
