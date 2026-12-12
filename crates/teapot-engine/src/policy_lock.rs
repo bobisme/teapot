@@ -233,6 +233,8 @@ pub const LOCKED: &[Locked] = &[
     // slot. No M5 command is expected to be locked: none widens the pass,
     // scope or policy. A bone that decides otherwise adds its line here and
     // says why in its report.
+    // M6.5 (notes/m6-5-layout.md): the same rule.
+    // bn-1wcr: proxy setup, if a LAN setup listener counts as a policy change.
 ];
 
 /// Mutating commands in the policy nouns that the lock deliberately lets
@@ -575,6 +577,18 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "findings.export",
         "reads stored findings, appends only a redacted action-audit row and may write an operator-chosen report file; changes no pass, scope or policy",
     ),
+    // M6.5 (notes/m6-5-layout.md): a line under your slot for each mutating
+    // command the lock lets through.
+    // bn-3hnr: api import (file, and the URL form of bn-1r35).
+    // bn-2u1k: api infer --output.
+    // bn-3907: api diff (raises leads).
+    // bn-2bvs: params discover.
+    // bn-2znx: token edit|sign --output (and --apply of bn-2r2w).
+    // bn-1hvi: token attack.
+    // bn-i3c1: baselines save|import|export.
+    // bn-1wcr: proxy setup, unless it is locked (see LOCKED).
+    // bn-2id7: proxy qr.
+    // bn-2zg9: upstream override clear.
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-yzb1: doctor --target.
     (

@@ -13,6 +13,27 @@ pub use crate::m5_surface::Surface;
 
 /// The M6 additions to the command surface checks.
 pub const SURFACES: &[&Surface] = &[
+    // M6.5 (notes/m6-5-layout.md): one surface per owning bone.
+    // bn-3hnr: api import.
+    // bn-1r35: api import from a URL.
+    // bn-2u1k: api infer.
+    // bn-3907: api diff.
+    // bn-35go: crawl start --from-api.
+    // bn-2bvs: params discover.
+    // bn-1m2s: params list discoveries.
+    // bn-1645: token decode.
+    // bn-2znx: token edit|sign.
+    // bn-1r3d: token crack.
+    // bn-1hvi: token attack.
+    // bn-2r2w: token --apply.
+    // bn-i3c1: baselines save|list|show|export|import.
+    // bn-3rkk: baselines diff.
+    // bn-3ba1: scan start --baseline --fail-on new.
+    // bn-3czy: engine pipe.
+    // bn-1n7m: --remote.
+    // bn-1wcr: proxy setup.
+    // bn-2id7: proxy qr.
+    // bn-2zg9: upstream override list|clear.
     // M6 (notes/m6-layout.md): one surface per owning bone.
     // bn-2m4t: clearance revocation.
     CLEARANCES,

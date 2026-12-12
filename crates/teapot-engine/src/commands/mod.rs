@@ -311,6 +311,18 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::fuzz::FuzzResultsCommand>,
     // bn-31fz: flows race (needs an engine: no line).
     // bn-ouj1: flows minimise (needs an engine: no line).
+    // M6.5 (notes/m6-5-layout.md): a line under your slot only if your
+    // command runs offline.
+    // bn-3hnr: api import.
+    // bn-2u1k: api infer.
+    // bn-3907: api diff.
+    // bn-1m2s: discovery results.
+    // bn-1645: token decode.
+    // bn-2znx: token edit|sign.
+    // bn-1r3d: token crack.
+    // bn-i3c1: baselines save|list|show|export|import.
+    // bn-3rkk: baselines diff.
+    // bn-2zg9: upstream override list.
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2m4t: exact-host clearance revocation.
     Registry::register::<teapot_api::commands::clearances::ClearancesDrop>,
@@ -538,6 +550,21 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::flows_race::FlowsRace>,
     // bn-ouj1: flows minimise.
     Registry::register::<teapot_api::commands::flows_minimise::FlowsMinimise>,
+    // M6.5 (notes/m6-5-layout.md): register each command under its own slot.
+    // bn-3hnr: api import.
+    // bn-2u1k: api infer.
+    // bn-3907: api diff.
+    // bn-2bvs: params discover.
+    // bn-1m2s: discovery results, if a command is needed.
+    // bn-1645: token decode.
+    // bn-2znx: token edit|sign.
+    // bn-1r3d: token crack.
+    // bn-1hvi: token attack.
+    // bn-i3c1: baselines save|list|show|export|import.
+    // bn-3rkk: baselines diff.
+    // bn-1wcr: proxy setup.
+    // bn-2id7: proxy qr.
+    // bn-2zg9: upstream override list|clear.
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2m4t: exact-host clearance revocation.
     Registry::register::<teapot_api::commands::clearances::ClearancesDrop>,

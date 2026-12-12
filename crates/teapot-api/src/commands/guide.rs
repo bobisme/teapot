@@ -1263,6 +1263,13 @@ pub const TOPICS: &[Topic] = &[
             ),
         ],
     },
+    // M6.5 (notes/m6-5-layout.md): one topic under its owner’s slot.
+    // bn-3907: `api`.
+    // bn-1m2s: `discover`.
+    // bn-1645: `tokens` (later token bones add steps to it).
+    // bn-3ba1: `baselines`.
+    // bn-1n7m: `remote`.
+    // bn-2id7: `phone`.
     // M6 (notes/m6-layout.md): one topic under its owner’s slot.
     // bn-2ytv: `http2`.
     Topic {
