@@ -183,7 +183,10 @@ fn detach(
         Ok(pair) => pair,
         Err(e) => return fail(stderr, style, &e),
     };
-    let mut child = match std::process::Command::new(&command[0])
+    let mut process = std::process::Command::new(&command[0]);
+    // bn-1zne: under the tests, the background demo ends with the test.
+    teapot_engine::test_owner::bind(&mut process, &env.vars);
+    let mut child = match process
         .args(&command[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

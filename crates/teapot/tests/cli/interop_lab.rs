@@ -156,6 +156,27 @@ fn quote(args: &[OsString]) -> String {
         .join(" ")
 }
 
+/// True when `unshare` with `outer` creates a pid namespace: `--pid` (or
+/// `--pid=...`), or a short flag group holding `p` (such as `-Urnpm`).
+fn creates_pid_namespace(outer: &[&str]) -> bool {
+    outer.iter().any(|arg| {
+        *arg == "--pid"
+            || arg.starts_with("--pid=")
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('p'))
+    })
+}
+
+/// bn-1zne: only the namespaced labs drop the test owner.
+#[test]
+fn only_a_lab_in_a_pid_namespace_drops_the_test_owner() {
+    let namespaced = ["-Urnpm", "--fork", "--kill-child", "--mount-proc"];
+    assert!(creates_pid_namespace(&namespaced), "chromium, chromium-h2");
+    assert!(!creates_pid_namespace(&["-Urn", "--kill-child"]), "playpen");
+    assert!(creates_pid_namespace(&["--pid", "--fork"]));
+    assert!(creates_pid_namespace(&["--pid=/proc/1/ns/pid"]));
+    assert!(!creates_pid_namespace(&["--propagation", "private"]));
+}
+
 /// Runs `entry` of this binary as a role in a fresh lab directory under
 /// `name`, inside a private network; returns the directory once the role
 /// wrote `result.json`.
@@ -195,12 +216,28 @@ pub fn run_lab(
         id_of("-g"),
     );
     fs::write(dir.join("lab.sh"), script).expect("script");
-    let mut child = Command::new("unshare")
+    let mut command = Command::new("unshare");
+    command
         .args(outer)
         .arg("sh")
         .arg(dir.join("lab.sh"))
         .current_dir(&dir)
-        .env(ROLE_ENV, "lab")
+        .env(ROLE_ENV, "lab");
+    // bn-1zne: in a pid namespace no owner can be resolved (teapot would
+    // refuse to run), and `unshare --kill-child` with the namespace's init
+    // ends the lab. Without one, the lab's teapot is watched: this test, by
+    // its explicit pid.
+    // Without a pidfd (Linux before 5.3) no owner can be watched: none is
+    // set, as before bn-1zne.
+    if creates_pid_namespace(outer) || !teapot_engine::test_owner::pidfd_supported() {
+        command.env_remove(teapot_engine::test_owner::TEST_OWNER_ENV);
+    } else {
+        command.env(
+            teapot_engine::test_owner::TEST_OWNER_ENV,
+            std::process::id().to_string(),
+        );
+    }
+    let mut child = command
         .env("TEAPOT_INTEROP_DIR", &dir)
         .env(
             "PLAYWRIGHT_BROWSERS_PATH",

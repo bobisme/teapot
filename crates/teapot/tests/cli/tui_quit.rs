@@ -86,6 +86,19 @@ impl World {
             .env("TERM", "xterm")
             .env("NO_COLOR", "1")
             .current_dir(self.root());
+        // bn-1zne: the TUI runs on a terminal of its own (a process group of
+        // its own), so `pgid` would name the TUI, and an engine it starts
+        // would end with it. Name this test, where a pidfd can watch it;
+        // without one (Linux before 5.3) set none, as before bn-1zne, since
+        // teapot refuses an owner it cannot watch.
+        if teapot_engine::test_owner::pidfd_supported() {
+            cmd.env(
+                teapot_engine::test_owner::TEST_OWNER_ENV,
+                std::process::id().to_string(),
+            );
+        } else {
+            cmd.env_remove(teapot_engine::test_owner::TEST_OWNER_ENV);
+        }
     }
 
     fn run(&self, args: &[&str]) -> Output {

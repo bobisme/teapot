@@ -178,6 +178,57 @@ The bone's conditions:
 
 `cargo test --workspace --locked` still works and passes; it is just slower.
 
+## Test processes end with their test (bn-1zne)
+
+A test that starts the real `teapot` binary can leave a process behind: a
+`proxy start --detach` engine (or one a command such as `scan` starts for
+itself) is in a process group of its own and outlives the test. The tests'
+`Drop` guards run `proxy stop`, but a nextest timeout, a `SIGKILL` or a panic
+past the guard skips them, and the engine keeps its ports and CPU.
+
+So every test names itself the owner of what it starts:
+
+- `.config/nextest.toml` has a setup script
+  (`scripts/nextest-test-owner.sh`) that sets `TEAPOT_TEST_OWNER=pgid` for
+  every test. Nextest runs each test as the leader of its own process group,
+  so `pgid` names the test. It does so only when `pidfd_open` works: it
+  calls it (syscall 434, through `perl`) in the same environment and seccomp
+  filter as the tests. Anywhere it fails (an old kernel, a filter, no perl,
+  not Linux) it prints one warning with the reason ("pidfd_open unavailable
+  (...): test processes are not tied to their test; leaked engines
+  possible") and sets nothing, so the tests run as before bn-1zne. The tests
+  that set an owner themselves (`owner_watch.rs`, `tui_quit.rs`, the interop
+  lab) skip that part there; the proof tests say "skipped".
+- A debug `teapot` with that variable watches the owner (a pidfd) from
+  `main`. When the owner ends, the process sends itself `SIGTERM` (an engine
+  shuts down as usual) and exits 10 s later if it still runs.
+  The pidfd is the only check of the owner, and the watch fails closed:
+  with the variable set, `teapot` refuses to run (exit 1, before any work)
+  when the owner cannot be resolved (a malformed value, or `pgid` where the
+  process group cannot be read) or no pidfd can be opened (Linux before 5.3,
+  no descriptors left, a seccomp filter, not Linux). The setup script's
+  probe keeps the variable away from every such place. A detached engine
+  that refuses exits
+  before it answers, and `proxy start --detach` fails with its startup log.
+  `TEAPOT_TEST_OWNER_FAULT` forces the refusals in `tests/cli/owner_watch.rs`.
+  The interop labs in a pid namespace remove the variable (`unshare
+  --kill-child` ends them); the playpen lab, which has none, names the test
+  by its pid.
+- Where `teapot` starts a child in a new process group (`proxy start
+  --detach`, the TUI's engine, `demo --detach`), the child gets the owner as
+  a process id. The playpen launcher does not pass it into the sandbox.
+- A test whose `teapot` runs in another process group names its own pid:
+  `tests/cli/tui_quit.rs` (the TUI runs under `script`, on its own terminal).
+
+Release builds ignore the variable, and with it unset nothing changes.
+`cargo test` does not set it: there the guards are all there is.
+`tests/cli/owner_watch.rs` kills a test-like parent with `SIGKILL` and checks
+that its engine is gone within 15 s (in practice well under a second).
+
+Test binaries that run themselves again as a child (a "role") are a separate
+case: `tests/cli/kill.rs` `exit_with_parent` (bn-3dwx) for the CLI roles;
+bn-2sce for the rest.
+
 ## Tried and rejected
 
 bn-qky8 rejected nothing; bn-31ks's trials are under "Build options" and

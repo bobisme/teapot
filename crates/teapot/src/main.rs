@@ -46,6 +46,9 @@ use crate::route::{
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     let env = Env::from_process();
+    // bn-1zne: under the tests, end with the test that started this process
+    // (debug builds, and only when TEAPOT_TEST_OWNER is set).
+    teapot_engine::test_owner::watch(&env.vars);
     // bn-1nb: `teapot` (with only start flags) at a terminal opens the TUI.
     if env.stdout_tty
         && env.stdin_tty

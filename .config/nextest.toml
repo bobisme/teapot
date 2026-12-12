@@ -2,6 +2,9 @@
 # tests with nextest: every test is its own process, and the test binaries run
 # side by side, so the slowest test bounds the run instead of the slowest binary.
 
+# bn-1zne: setup scripts set TEAPOT_TEST_OWNER for every test (see the end).
+experimental = ["setup-scripts"]
+
 [profile.default]
 # bn-jcn9: `m5_exit::` is not in the default run. It is one test of about
 # 125 s (the milestone exit demonstration: one real scan of the whole testbed),
@@ -70,3 +73,17 @@ path = "junit.xml"
 # human text (which carries colour codes on a CI runner).
 [profile.browser.junit]
 path = "junit.xml"
+
+# bn-1zne: every test names itself the owner of the `teapot` processes it
+# starts (TEAPOT_TEST_OWNER=pgid: nextest runs each test as the leader of its
+# own process group). A debug `teapot` ends when its owner does, so a detached
+# engine dies with a test killed by a timeout or SIGKILL, or one that panicked
+# past its `Drop` guard (crates/teapot-engine/src/test_owner.rs). Only where
+# pidfd_open works (the script calls it); elsewhere it warns and sets
+# nothing, and the tests run as before.
+[scripts.setup.test-owner]
+command = { command-line = "scripts/nextest-test-owner.sh", relative-to = "workspace-root" }
+
+[[profile.default.scripts]]
+filter = 'all()'
+setup = 'test-owner'

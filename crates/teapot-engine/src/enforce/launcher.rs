@@ -1103,7 +1103,10 @@ impl Launch {
                 .args(&self.args)
                 .env(ENFORCED_ENV, self.paths.dir())
                 .env(PASS_DIGEST_ENV, self.pass_digest.to_string())
-                .env(ENGINE_RESULT_ENV, self.result_path()),
+                .env(ENGINE_RESULT_ENV, self.result_path())
+                // bn-1zne: this launcher watches the test; inside playpen
+                // (perhaps a pid namespace) its pid means nothing.
+                .env_remove(crate::test_owner::TEST_OWNER_ENV),
         )
         .map_err(|source| EnforceError::Spawn {
             program: self.program.clone(),

@@ -1593,6 +1593,9 @@ fn detach(
     } else {
         process.env_remove(TUI_STARTED_ENV);
     }
+    // bn-1zne: under the tests, the engine leaves this process group, so it
+    // gets the test as a process id and ends with it (crate::test_owner).
+    crate::test_owner::bind(&mut process, env);
     let mut child = process
         .args(&command[1..])
         .env(DETACHED_ENV, "1")
