@@ -33,6 +33,7 @@ use serde_json::Value;
 use teapot_api::commands::requests::RequestsLookup;
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::refused::RefusedPort;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -210,8 +211,13 @@ pub struct World {
     pub origin: Origin,
     /// A loopback port the pass lists and nothing listens on.
     pub closed: u16,
+    /// bn-7cy2: holds `closed` bound and not listening, so the connection
+    /// is refused and no other process can take the port meanwhile.
+    _closed_hold: RefusedPort,
     /// bn-6e58: projects added beside `p` (their engines stop with it).
     others: Mutex<Vec<String>>,
+    /// bn-1uz5: the log of each background send, by the CLI's pid.
+    send_logs: Mutex<Vec<(u32, PathBuf)>>,
 }
 
 impl World {
@@ -230,17 +236,17 @@ impl World {
         }
         fs::set_permissions(tmp.path().join("run"), fs::Permissions::from_mode(0o700))
             .expect("chmod");
-        // Bound and let go: nothing listens on it (the kernel hands out
-        // ephemeral ports in turn, so it is not given again at once).
-        let closed = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("a free port")
-            .port();
+        // Held, not dropped: a dropped port is free for another process
+        // (a parallel check) to answer on (bn-7cy2).
+        let closed_hold = RefusedPort::new();
+        let closed = closed_hold.port();
         let world = Self {
             tmp,
             origin: Origin::start(),
             closed,
+            _closed_hold: closed_hold,
             others: Mutex::default(),
+            send_logs: Mutex::default(),
         };
         if pass {
             world.write_pass();
@@ -418,16 +424,78 @@ impl World {
     }
 
     /// Starts `requests send` with `args` in the background: its output is
-    /// the caller's lost reply.
+    /// the caller's lost reply. The output goes to `send-<n>.log` in the
+    /// root, not away, so a wait that finds the CLI gone can say why
+    /// ([`Self::wait_at_origin`]).
     pub fn send_in_background(&self, args: &[&str]) -> std::process::Child {
         let mut all = vec!["requests", "send"];
         all.extend_from_slice(args);
         all.push("--json");
-        self.command(&all)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn send")
+        let mut logs = self.send_logs.lock().expect("send logs");
+        let path = self.root().join(format!("send-{}.log", logs.len()));
+        let log = fs::File::create(&path).expect("send log");
+        let mut command = self.command(&all);
+        command.stdout(log.try_clone().expect("clone")).stderr(log);
+        let child = command.spawn().expect("spawn send");
+        logs.push((child.id(), path));
+        child
+    }
+
+    /// bn-1uz5: waits until the origin has read each request line in
+    /// `lines` (`"GET /stall HTTP/1.1"`), and returns. Not "the origin has
+    /// read one request": that count is shared with whatever else reaches
+    /// the origin's port, and a wait on `count() == 1` that a second
+    /// request overtakes never ends. It fails at once, with what the origin
+    /// saw and what the CLI printed, when `send` has ended before the
+    /// request arrived (a CLI that failed would otherwise be waited on for
+    /// the whole guard), and at the guard with the same evidence.
+    pub fn wait_at_origin(&self, send: &mut std::process::Child, lines: &[&str]) {
+        self.wait_at_origin_until(send, &format!("{lines:?}"), || {
+            let seen = self.origin.requests();
+            lines.iter().all(|l| seen.iter().any(|s| s == l))
+        });
+    }
+
+    /// [`Self::wait_at_origin`] for any condition on the origin.
+    pub fn wait_at_origin_until(
+        &self,
+        send: &mut std::process::Child,
+        what: &str,
+        reached: impl Fn() -> bool,
+    ) {
+        let report = |send: &std::process::Child, ended: Option<String>| {
+            let path = self
+                .send_logs
+                .lock()
+                .expect("send logs")
+                .iter()
+                .find(|(pid, _)| *pid == send.id())
+                .map(|(_, path)| path.clone());
+            let out = path
+                .and_then(|path| fs::read_to_string(path).ok())
+                .unwrap_or_default();
+            format!(
+                "no {what} at the origin: the origin saw {:?} ({} connections, {} TLS); the \
+                 send {}; its output: {out}",
+                self.origin.requests(),
+                self.origin.connections(),
+                self.origin.tls(),
+                ended.map_or_else(|| "was still running".to_owned(), |e| format!("ended: {e}")),
+            )
+        };
+        let deadline = Instant::now() + GUARD;
+        loop {
+            if reached() {
+                return;
+            }
+            if let Some(status) = send.try_wait().expect("the send's status") {
+                // It may have ended just after the origin read it.
+                assert!(reached(), "{}", report(send, Some(status.to_string())));
+                return;
+            }
+            assert!(Instant::now() < deadline, "{}", report(send, None));
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -921,7 +989,7 @@ fn a_kill_during_the_dial_reads_uncertain_with_no_flow_and_nothing_is_sent_again
     let w = World::new();
     let url = format!("https://127.0.0.1:{}/x", w.origin.port);
     let mut send = w.send_in_background(&["GET", &url, "--ref", "dial"]);
-    wait_for("the TLS hello at the origin", || w.origin.tls() == 1);
+    w.wait_at_origin_until(&mut send, "TLS hello", || w.origin.tls() >= 1);
     let live = w.wait_lookup("dial", |l| l["state"] == "in-progress");
     assert_eq!(live["evidence"]["last_recorded"], "dispatching", "{live:#}");
     w.kill_engine();
@@ -978,7 +1046,7 @@ fn a_kill_during_the_dial_reads_uncertain_with_no_flow_and_nothing_is_sent_again
 fn a_kill_during_the_exchange_reads_uncertain_with_the_flow_and_nothing_is_sent_again() {
     let w = World::new();
     let mut send = w.send_in_background(&["POST", &w.url("/stall"), "--body", "x", "--ref", "mid"]);
-    wait_for("the request at the origin", || w.origin.count() == 1);
+    w.wait_at_origin(&mut send, &["POST /stall HTTP/1.1"]);
     let live = w.wait_lookup("mid", |l| {
         l["state"] == "in-progress" && !flow_ids(l).is_empty()
     });
@@ -1009,7 +1077,7 @@ fn a_kill_between_redirect_hops_reads_uncertain_with_each_committed_hop() {
     let w = World::new();
     let mut send =
         w.send_in_background(&["GET", &w.url("/redir"), "--follow", "3", "--ref", "chain"]);
-    wait_for("both hops at the origin", || w.origin.count() == 2);
+    w.wait_at_origin(&mut send, &["GET /redir HTTP/1.1", "GET /stall HTTP/1.1"]);
     let live = w.wait_lookup("chain", |l| flow_ids(l).len() == 2);
     assert_eq!(live["state"], "in-progress", "{live:#}");
     let flows = flow_ids(&live);
@@ -1045,7 +1113,7 @@ fn a_kill_between_redirect_hops_reads_uncertain_with_each_committed_hop() {
 fn a_kill_after_the_response_before_it_is_stored_reads_uncertain() {
     let w = World::new();
     let mut send = w.send_in_background(&["GET", &w.url("/slow"), "--ref", "late"]);
-    wait_for("the request at the origin", || w.origin.count() == 1);
+    w.wait_at_origin(&mut send, &["GET /slow HTTP/1.1"]);
     let at_origin = w.found("late");
     assert_eq!(
         at_origin["accounting"]["charges"][0]["recorded"], true,
@@ -1228,6 +1296,32 @@ fn a_refused_connection_reads_refused_with_no_flow() {
     assert_eq!(w.origin.count(), 0);
 }
 
+/// bn-1uz5: a send that ends before its request reaches the origin (here:
+/// refused at a closed port) ends the wait at once and says what the CLI
+/// printed, where the old `count() == 1` wait ran out the 45 s guard
+/// knowing nothing.
+#[test]
+#[should_panic(expected = "ended: exit status")]
+fn a_wait_for_the_origin_stops_at_once_when_the_send_has_ended() {
+    let w = World::new();
+    let url = format!("http://127.0.0.1:{}/x", w.closed);
+    let mut send = w.send_in_background(&["GET", &url, "--ref", "gone"]);
+    let started = Instant::now();
+    let guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        w.wait_at_origin(&mut send, &["GET /x HTTP/1.1"]);
+    }));
+    let Err(why) = guard else {
+        panic!("the wait ended with no request at the origin");
+    };
+    assert!(started.elapsed() < GUARD / 2, "the wait ran to its guard");
+    let text = why.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(
+        text.contains("refused"),
+        "the CLI's output is missing: {text}"
+    );
+    std::panic::resume_unwind(why);
+}
+
 /// The CLI process is killed mid-exchange and the engine keeps running: the
 /// engine cancels the command (its caller went away), so no end is
 /// recorded and the running engine's lookup says `uncertain` (not
@@ -1237,7 +1331,7 @@ fn a_refused_connection_reads_refused_with_no_flow() {
 fn a_caller_killed_mid_exchange_reads_uncertain_while_the_engine_runs() {
     let w = World::new();
     let mut send = w.send_in_background(&["GET", &w.url("/stall"), "--ref", "orphan"]);
-    wait_for("the request at the origin", || w.origin.count() == 1);
+    w.wait_at_origin(&mut send, &["GET /stall HTTP/1.1"]);
     let live = w.wait_lookup("orphan", |l| {
         l["state"] == "in-progress" && !flow_ids(l).is_empty()
     });

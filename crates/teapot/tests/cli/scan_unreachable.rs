@@ -7,12 +7,12 @@
 //! after `[jobs] max-connect-failures` connect failures in a row.
 
 use std::fs;
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use serde_json::Value;
+use teapot_test_support::refused::RefusedPort;
 
 use crate::authz_compare::teapot_command;
 use crate::exit_codes::{code, stderr, stdout};
@@ -115,16 +115,13 @@ impl Drop for World {
     }
 }
 
-/// A loopback port nothing listens on.
-fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    listener.local_addr().expect("addr").port()
-}
-
 #[test]
 fn a_scan_of_a_target_that_does_not_answer_ends_incomplete_with_the_target_named() {
     let w = World::new();
-    let port = closed_port();
+    // A loopback port nothing listens on, held for the whole test: a dropped
+    // port is free for another process to answer on (bn-7cy2).
+    let closed = RefusedPort::new();
+    let port = closed.port();
     let target = format!("127.0.0.1:{port}");
     for n in ["a", "b", "c"] {
         w.import(port, &format!("/{n}?q=1"));

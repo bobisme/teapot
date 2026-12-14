@@ -427,31 +427,57 @@ fn a_proxy_off_the_pass_stops_the_start_and_pass_check_agrees() {
 
 /// A proxy that is teapot's own listener would send every connection back
 /// into teapot: refused.
+///
+/// teapot must bind the port itself, so the test cannot hold it: between the
+/// moment the test frees it and the moment the engine binds it, another
+/// process (a parallel check) can take it, and the engine then stops with
+/// "address is in use" before the loop is looked at (bn-hz30). That start
+/// attempt says nothing about the loop, so the test tries again on a new
+/// port, and only that failure is retried: any other answer is the answer.
 #[test]
 fn a_proxy_that_is_teapots_own_listener_is_refused() {
+    const ATTEMPTS: usize = 16;
     let w = World::new(true);
     let pass = w.pass_path().to_string_lossy().into_owned();
-    // The port must be free for teapot to listen on it.
-    let free = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = free.local_addr().expect("addr").port();
-    drop(free);
-    w.write_pass(&[w.origin, port]);
-    let listen_free = format!("127.0.0.1:{port}");
-    let mode = format!("upstream:http://{listen_free}");
-    let (exit, value, _) = w.json(&[
-        "proxy",
-        "start",
-        "--detach",
-        "--no-enforce",
-        "--listen",
-        &listen_free,
-        "--pass",
-        &pass,
-        "--mode",
-        &mode,
-    ]);
-    assert_ne!(exit, 0, "{value:#}");
-    assert_eq!(value["error"]["reason"], "upstream-proxy-loop", "{value:#}");
+    let mut lost = Vec::new();
+    for _ in 0..ATTEMPTS {
+        // The port must be free for teapot to listen on it.
+        let free = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = free.local_addr().expect("addr").port();
+        drop(free);
+        w.write_pass(&[w.origin, port]);
+        let listen_free = format!("127.0.0.1:{port}");
+        let mode = format!("upstream:http://{listen_free}");
+        let (exit, value, _) = w.json(&[
+            "proxy",
+            "start",
+            "--detach",
+            "--no-enforce",
+            "--listen",
+            &listen_free,
+            "--pass",
+            &pass,
+            "--mode",
+            &mode,
+        ]);
+        if lost_the_port(&value) {
+            lost.push(port);
+            continue;
+        }
+        assert_ne!(exit, 0, "{value:#}");
+        assert_eq!(value["error"]["reason"], "upstream-proxy-loop", "{value:#}");
+        return;
+    }
+    panic!("another process took the port on each of {ATTEMPTS} tries: {lost:?}");
+}
+
+/// True when a `proxy start --detach` envelope says the engine could not
+/// bind the port it was given because it is in use.
+fn lost_the_port(value: &Value) -> bool {
+    value["error"]["reason"] == "engine-start-failed"
+        && value["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("\"reason\":\"listen-failed\""))
 }
 
 /// A user name or password in the proxy URL is refused, with the fix

@@ -36,6 +36,13 @@
 //! whatever runs in between. It also wakes once, when the launcher exits:
 //! no poll interval and no wakeups. It needs Linux 5.3 or later; elsewhere
 //! a bound role refuses to run.
+//!
+//! # A port that refuses
+//!
+//! [`refused::RefusedPort`]: a loopback port nothing listens on and nothing
+//! else can take, for a test that expects a refused connection (bn-7cy2).
+
+pub mod refused;
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
