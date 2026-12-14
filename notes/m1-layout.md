@@ -217,7 +217,7 @@ Added to `[workspace.dependencies]` and referenced per crate with `workspace = t
 | idna | 1.1.0 | core | bn-2mk | UTS 46. Provisional: bn-2mk records the choice. Its ICU data crates are `Unicode-3.0`, already allowed |
 | regex | 1.13.2 | core, store | bn-ely, bn-3nu, bn-148 | already in the tree through asupersync |
 | base64 | 0.23.1 | core, store, engine | bn-3tf (sniffing), bn-148 (HAR), bn-1a5 (SPKI pin) | already in the tree |
-| serde | 1.0.229, `derive` | core, store, api, engine, bin | everywhere | |
+| serde | 1.0.230, `derive` | core, store, api, engine, bin | everywhere | |
 | serde_json | 1.0.154 | core, store, api, engine, bin | everywhere | |
 | thiserror | 2.0.21 | core, store, api, engine, bin | error types | |
 | time | 0.3.55, `serde`, `parsing`, `formatting`, `macros` | core, store, api, engine, lab, testbed | bn-2at timestamps, bn-2fs, bn-2t4, bn-3e1 | hallpass needs `time` as a direct dependency |
