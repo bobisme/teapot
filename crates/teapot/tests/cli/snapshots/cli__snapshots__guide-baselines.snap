@@ -1,0 +1,23 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Save a scan as a CI baseline
+
+1. Scan and wait: the JSON names the scan's job
+   teapot scan start --wait --yes --json
+
+2. Save that finished scan as the baseline `main`: its run, the endpoints and points it evaluated, and its findings by fingerprint
+   teapot baselines save main --job 7
+
+3. Write it to a file to commit beside your tests (redacted, mode 0600, the same bytes for the same baseline)
+   teapot baselines export main --output baseline.json
+
+4. In CI, read the committed file into the project (a file of another format version, changed or too large is refused whole)
+   teapot baselines import ./baseline.json --replace
+
+5. The baselines the project has
+   teapot baselines list
+
+6. What one holds: how its scan ended, its checks, endpoints and findings
+   teapot baselines show main

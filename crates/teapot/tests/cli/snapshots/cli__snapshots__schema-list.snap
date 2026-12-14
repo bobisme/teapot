@@ -1158,6 +1158,46 @@ expression: pretty(&listing)
       "summary": "Show a JWT's header and claims, unverified"
     },
     {
+      "command": "baselines save",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "baselines.save",
+      "streaming": false,
+      "summary": "Save a finished scan as a named baseline for CI"
+    },
+    {
+      "command": "baselines list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "baselines.list",
+      "streaming": false,
+      "summary": "List the saved and imported baselines"
+    },
+    {
+      "command": "baselines show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "baselines.show",
+      "streaming": false,
+      "summary": "Show what a baseline holds: its run, endpoints and findings"
+    },
+    {
+      "command": "baselines export",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "baselines.export",
+      "streaming": false,
+      "summary": "Write a baseline to a portable, redacted file"
+    },
+    {
+      "command": "baselines import",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "baselines.import",
+      "streaming": false,
+      "summary": "Read a baseline file into the project"
+    },
+    {
       "command": "clearances drop",
       "destructive": 1,
       "effect": "mutating",

@@ -1,0 +1,393 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "BaselinesImportArgs": {
+        "description": "Arguments of `teapot baselines import`.",
+        "properties": {
+          "file": {
+            "description": "The baseline file (`baselines export` writes it). A relative path is\nrelative to where you run teapot.",
+            "type": "string"
+          },
+          "name": {
+            "default": null,
+            "description": "Store it under this name instead of the name in the file.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replace": {
+            "default": false,
+            "description": "Replace the baseline of the same name.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/BaselinesImportArgs"
+  },
+  "command": "baselines import",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "baselines.import",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "BaselineSummary": {
+        "description": "One baseline, without its items.",
+        "properties": {
+          "checks": {
+            "description": "Active checks in the check set.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "complete": {
+            "description": "The scan's verdict: its plan ran to its end.",
+            "type": "boolean"
+          },
+          "digest": {
+            "description": "`sha256:` of the content: the same for the same scan of the same\nendpoints in any project.",
+            "type": "string"
+          },
+          "end_reason": {
+            "description": "Why the job ended, when it did not complete.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "endpoints": {
+            "description": "Endpoints evaluated.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "evaluations": {
+            "description": "(check, endpoint or point) pairs evaluated cleanly.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "findings": {
+            "description": "Findings.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "format_version": {
+            "description": "The file format version.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "incomplete": {
+            "description": "Why it is not complete; null when it is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job": {
+            "description": "The scan job it was saved from, while that job exists; null for an\nimported baseline.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Its name.",
+            "type": "string"
+          },
+          "origin": {
+            "description": "`saved` (from a job of this project) or `imported` (from a file).",
+            "type": "string"
+          },
+          "points": {
+            "description": "Insertion points evaluated.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "profile": {
+            "description": "The scan profile.",
+            "type": "string"
+          },
+          "saved": {
+            "description": "When it was saved (RFC 3339).",
+            "type": "string"
+          },
+          "state": {
+            "description": "The job's end state: `completed`, `stopped`, `budget`, ...",
+            "type": "string"
+          },
+          "teapot": {
+            "description": "The teapot that wrote it.",
+            "type": "string"
+          },
+          "unfinished": {
+            "description": "Check runs that did not finish cleanly (an error, a stop, a refused\nrequest): never counted as evaluated.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "origin",
+          "state",
+          "complete",
+          "profile",
+          "checks",
+          "endpoints",
+          "points",
+          "evaluations",
+          "unfinished",
+          "findings",
+          "digest",
+          "format_version",
+          "teapot",
+          "saved"
+        ],
+        "type": "object"
+      },
+      "BaselineWritten": {
+        "description": "What `baselines save` or `baselines import` did.",
+        "properties": {
+          "baseline": {
+            "$ref": "#/$defs/BaselineSummary",
+            "description": "The baseline."
+          },
+          "masked": {
+            "description": "Values the export rules masked on the way in (titles, templates, the\nscope).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "result": {
+            "description": "`saved` (a new name) or `replaced`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "result",
+          "masked",
+          "baseline"
+        ],
+        "type": "object"
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "baseline": {
+        "$ref": "#/$defs/BaselineWritten"
+      }
+    },
+    "required": [
+      "baseline",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Read a baseline file into the project"
+}

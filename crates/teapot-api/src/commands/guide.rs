@@ -1301,6 +1301,37 @@ pub const TOPICS: &[Topic] = &[
         ],
     },
     // bn-3ba1: `baselines`.
+    // bn-i3c1 started it with the commands that exist; bn-3ba1 owns it and
+    // adds `scan start --baseline --fail-on new`, bn-3rkk `baselines diff`.
+    // m6_5_baselines.rs runs steps 2 to 6 against the testbed.
+    Topic {
+        name: "baselines",
+        title: "Save a scan as a CI baseline",
+        summary: "save a finished scan as a named, redacted baseline and carry it to CI as a file",
+        steps: &[
+            step(
+                "Scan and wait: the JSON names the scan's job",
+                "teapot scan start --wait --yes --json",
+            ),
+            step(
+                "Save that finished scan as the baseline `main`: its run, the endpoints and points it evaluated, and its findings by fingerprint",
+                "teapot baselines save main --job 7",
+            ),
+            step(
+                "Write it to a file to commit beside your tests (redacted, mode 0600, the same bytes for the same baseline)",
+                "teapot baselines export main --output baseline.json",
+            ),
+            step(
+                "In CI, read the committed file into the project (a file of another format version, changed or too large is refused whole)",
+                "teapot baselines import ./baseline.json --replace",
+            ),
+            step("The baselines the project has", "teapot baselines list"),
+            step(
+                "What one holds: how its scan ended, its checks, endpoints and findings",
+                "teapot baselines show main",
+            ),
+        ],
+    },
     // bn-1n7m: `remote`.
     // bn-2id7: `phone`.
     // M6 (notes/m6-layout.md): one topic under its owner’s slot.

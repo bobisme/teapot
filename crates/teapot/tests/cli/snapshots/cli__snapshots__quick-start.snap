@@ -20,6 +20,11 @@ Commands:
   teapot api infer                  Write an OpenAPI description of the API the captured flows show
   teapot authz compare              Replay captured requests as other sessions and classify each answer
   teapot authz matrix               Show the stored authorization results as a grid of endpoints by session, surprising cells marked
+  teapot baselines export           Write a baseline to a portable, redacted file
+  teapot baselines import           Read a baseline file into the project
+  teapot baselines list             List the saved and imported baselines
+  teapot baselines save             Save a finished scan as a named baseline for CI
+  teapot baselines show             Show what a baseline holds: its run, endpoints and findings
   teapot browser                    Launch a browser that uses the proxy and trusts the CA
   teapot browser approve            Approve the project's browser.path by its exact path and digest
   teapot ca export                  Export the CA certificate (and, level 3, its key)

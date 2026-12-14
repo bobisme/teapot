@@ -327,6 +327,11 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-2znx: token edit|sign.
     // bn-1r3d: token crack.
     // bn-i3c1: baselines save|list|show|export|import.
+    Registry::register::<teapot_api::commands::baselines::BaselinesSave>,
+    Registry::register::<teapot_api::commands::baselines::BaselinesList>,
+    Registry::register::<teapot_api::commands::baselines::BaselinesShow>,
+    Registry::register::<teapot_api::commands::baselines::BaselinesExport>,
+    Registry::register::<teapot_api::commands::baselines::BaselinesImport>,
     // bn-3rkk: baselines diff.
     // bn-2zg9: upstream override list.
     // M6 (notes/m6-layout.md): register each command under its own slot.
@@ -574,6 +579,11 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-1r3d: token crack.
     // bn-1hvi: token attack.
     // bn-i3c1: baselines save|list|show|export|import.
+    Registry::register::<teapot_api::commands::baselines::BaselinesSave>,
+    Registry::register::<teapot_api::commands::baselines::BaselinesList>,
+    Registry::register::<teapot_api::commands::baselines::BaselinesShow>,
+    Registry::register::<teapot_api::commands::baselines::BaselinesExport>,
+    Registry::register::<teapot_api::commands::baselines::BaselinesImport>,
     // bn-3rkk: baselines diff.
     // bn-1wcr: proxy setup.
     // bn-2id7: proxy qr.
@@ -687,3 +697,5 @@ pub mod intercept_ws;
 pub mod api_import;
 // bn-2u1k: api infer.
 pub mod api_infer;
+// bn-i3c1: baselines save|list|show|export|import.
+pub mod baselines;

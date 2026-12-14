@@ -302,6 +302,11 @@ pub const ALL: &[Describe] = &[
     // bn-1r3d: token crack.
     // bn-1hvi: token attack.
     // bn-i3c1: baselines save|list|show|export|import.
+    CommandInfo::of::<baselines::BaselinesSave>,
+    CommandInfo::of::<baselines::BaselinesList>,
+    CommandInfo::of::<baselines::BaselinesShow>,
+    CommandInfo::of::<baselines::BaselinesExport>,
+    CommandInfo::of::<baselines::BaselinesImport>,
     // bn-3rkk: baselines diff.
     // bn-1wcr: proxy setup.
     // bn-2id7: proxy qr.
@@ -1087,3 +1092,5 @@ pub mod intercept_ws;
 pub mod api_import;
 // bn-2u1k: api infer.
 pub mod api_infer;
+// bn-i3c1: baselines save|list|show|export|import.
+pub mod baselines;

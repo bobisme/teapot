@@ -43,6 +43,8 @@ pub mod selector;
 pub mod send_refs;
 // bn-u4h5: snapshots of caller-grouped referenced sends and jobs.
 pub mod runs;
+// bn-i3c1 (M6.5, notes/m6-5-layout.md): CI run baselines (v14).
+pub mod run_baselines;
 pub mod sessions;
 pub mod sitemap;
 pub mod verify;

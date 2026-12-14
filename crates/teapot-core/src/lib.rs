@@ -46,6 +46,8 @@ pub mod points;
 // bn-37b2: one list of sensitive names for the exports (teapot-store) and the
 // audit log (teapot-api).
 pub mod redact;
+// bn-i3c1 (M6.5, notes/m6-5-layout.md): CI run baselines and their file.
+pub mod run_baseline;
 pub mod scan;
 pub mod scope;
 pub mod session;

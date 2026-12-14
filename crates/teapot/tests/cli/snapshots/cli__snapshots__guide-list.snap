@@ -28,6 +28,7 @@ fuzz            send payload lists at one or more positions and sort what came b
 checks          the bundled checks, a passive or active check of your own, and lead rules
 agents          the output contract, exit codes and how to find any command's shape
 tokens          read a token's header and claims, unverified, and pick one when a flow holds several
+baselines       save a finished scan as a named, redacted baseline and carry it to CI as a file
 http2           filter recorded traffic by protocol, inspect stream IDs, and export HAR
 websocket       read captured messages, pause and decide live messages, and safely inject into an existing connection
 socks           SOCKS5 CONNECT with proxy-side name resolution

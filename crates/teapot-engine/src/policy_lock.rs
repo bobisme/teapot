@@ -602,6 +602,18 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // bn-2znx: token edit|sign --output (and --apply of bn-2r2w).
     // bn-1hvi: token attack.
     // bn-i3c1: baselines save|import|export.
+    (
+        "baselines.save",
+        "stores a copy of one finished scan's results under a name; it sends nothing and changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
+    ),
+    (
+        "baselines.import",
+        "stores a baseline read from one local file; it sends nothing and changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
+    ),
+    (
+        "baselines.export",
+        "reads a stored baseline, appends only a redacted action-audit row and writes an operator-chosen file; changes no pass, scope or policy",
+    ),
     // bn-1wcr: proxy setup, unless it is locked (see LOCKED).
     // bn-2id7: proxy qr.
     // bn-2zg9: upstream override clear.

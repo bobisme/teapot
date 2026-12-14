@@ -1,0 +1,73 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Read a baseline file into the project
+
+Usage: teapot baselines import [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  The baseline file (`baselines export` writes it). A relative path is
+          relative to where you run teapot.
+
+Options:
+      --name <NAME>  Store it under this name instead of the name in the file.
+      --replace      Replace the baseline of the same name.
+  -h, --help         Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+Reads a `teapot-baseline` file and stores it as a run baseline.
+
+The file is untrusted input: it is read with limits (32 MiB, 50,000 endpoints,
+500,000 insertion points, 2,000,000 evaluations, 100,000 findings, 10,000 items
+in another list, 4096 bytes for a string, 8,000,000 entries: strings, list items
+and keys), each charged as the file is read, and its structure, identities,
+order and digest are checked; a file over a limit, malformed, changed after its
+export, or of another format version is refused whole and writes nothing.
+
+A refusal names a reason and a place in the file, never the file's text. Fixed
+fields (times, versions, states, check IDs, shape keys, point IDs) must be in
+their canonical form; free text (names aside) goes through the export rules
+again. A baseline is stored only when this teapot reads its own file of it back.
+
+A name that exists is refused unless --replace. Sends nothing. Works with no
+engine running.
+
+Examples:
+  # Read the committed baseline
+  teapot baselines import ./baseline.json
+
+  # Read it again under another name
+  teapot baselines import ./baseline.json --name main-old --replace
+
+Agent workflow:
+  # Read the committed file
+  teapot baselines import ./baseline.json --json
+
+  # What it holds
+  teapot baselines show main --json
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

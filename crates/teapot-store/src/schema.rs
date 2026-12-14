@@ -34,6 +34,9 @@
 //! Version 13 is `sql/v13_api_docs.sql` (bn-3hnr, notes/m6-5-layout.md):
 //! `api_documents`, `api_operations` and `api_parameters`, the API
 //! descriptions `teapot api import` reads.
+//! Version 14 is `sql/v14_run_baselines.sql` (bn-i3c1, notes/m6-5-layout.md):
+//! `run_baselines` and `run_baseline_items`, the CI run baselines `teapot
+//! baselines` saves and imports.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -138,6 +141,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 13,
         sql: &[include_str!("../sql/v13_api_docs.sql")],
+    },
+    // bn-i3c1 (notes/m6-5-layout.md): run_baselines, run_baseline_items
+    // (tests/schema_v14.rs).
+    Migration {
+        version: 14,
+        sql: &[include_str!("../sql/v14_run_baselines.sql")],
     },
 ];
 

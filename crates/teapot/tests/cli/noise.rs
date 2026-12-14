@@ -421,15 +421,16 @@ fn an_engine_classifies_as_it_captures_with_the_noise_config_and_a_rule_filter_c
 #[test]
 fn the_engine_classifies_a_project_from_before_noise_classes_once_at_start() {
     let (tmp, root) = project(mixed());
-    // Keep the captured flows and remove the objects added after v3 (v13's
-    // tables first). Drop the v9 columns carrying cross-column checks before
+    // Keep the captured flows and remove the objects added after v3 (v14's
+    // and v13's tables first). Drop the v9 columns carrying cross-column checks before
     // their inputs.
     {
         let dir = ProjectDir::new(&root);
         let lock = dir.acquire("test").expect("acquire");
         let conn = teapot_store::open::open_write(&dir, &lock.lock).expect("open");
         conn.execute_batch(
-            "DROP TABLE api_parameters; DROP TABLE api_operations; DROP TABLE api_documents; \
+            "DROP TABLE run_baseline_items; DROP TABLE run_baselines; \
+             DROP TABLE api_parameters; DROP TABLE api_operations; DROP TABLE api_documents; \
              DROP TABLE header_links; DROP TABLE header_lines; DROP TABLE header_text; \
              DROP INDEX body_index_state; \
              DROP TABLE clearances; DROP INDEX ws_messages_received_hash; \
