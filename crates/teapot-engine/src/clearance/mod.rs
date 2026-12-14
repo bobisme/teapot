@@ -45,6 +45,18 @@ pub use teapot_core::session::{AlpnOffer, EgressIdentity, EgressRoute, Transport
 pub mod capture;
 pub mod jobs;
 
+/// bn-3a87: whether clearance credentials may be earned, kept or sent for
+/// this destination. Only HTTPS may.
+///
+/// Plaintext traffic is never recorded and never carries a clearance.
+/// [`Clearances::record`], [`Clearances::apply`], the capture seams and the
+/// contained solver all ask this one predicate, so a solve that could not
+/// record is refused before its browser starts.
+#[must_use]
+pub fn transport_allows_clearance(destination: &Destination) -> bool {
+    destination.scheme == Scheme::Https
+}
+
 /// Supplies effective-egress binding evidence for a destination.
 ///
 /// Implementations either use a fact proved by the selected transport/backend
@@ -733,7 +745,7 @@ impl Clearances {
     ) -> Result<Recorded, RecordError> {
         let host = teapot_store::clearances::canonical_host(&destination.host)
             .map_err(|_| RecordError::InvalidHost)?;
-        if destination.scheme != Scheme::Https {
+        if !transport_allows_clearance(destination) {
             return Err(RecordError::InsecureTransport);
         }
         let mut nonce = [0_u8; 16];
@@ -1087,7 +1099,7 @@ impl Clearances {
         {
             return Ok(None);
         }
-        if destination.scheme != Scheme::Https {
+        if !transport_allows_clearance(destination) {
             return Err(ApplyError::InsecureTransport);
         }
         // bn-inr9: an old record has no offer. It never matches any send:

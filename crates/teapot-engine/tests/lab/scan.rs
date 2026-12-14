@@ -3077,12 +3077,15 @@ fn a_plan_with_more_endpoints_than_the_list_holds_counts_the_rest() {
     assert!(small["plan"].get("skipped_omitted").is_none(), "{small}");
 }
 
-/// bn-dmw5: a contained solve that never clears: it holds for `hold` (real
-/// time, short) and fails as a solve that ran out its time budget does. It
-/// counts its solves and notes when each began and ended.
+/// bn-dmw5: a contained solve that never clears. If it is started it holds
+/// for `hold` (real time, short) and fails as a solve that ran out its time
+/// budget does. It counts its solves. bn-3a87: the scan lab peers are plain
+/// HTTP and the lab has no HTTPS peer to trust, so no solve ever starts here.
+/// The one-failed-solve behaviour is covered over HTTPS at the solver level
+/// (`m6_clearance_jobs`).
 struct NeverClears {
     hold: Duration,
-    solves: Mutex<Vec<(String, Instant, Instant)>>,
+    solves: Mutex<Vec<String>>,
 }
 
 impl teapot_engine::clearance::jobs::Solver for NeverClears {
@@ -3102,13 +3105,11 @@ impl teapot_engine::clearance::jobs::Solver for NeverClears {
         >,
     > {
         Box::pin(async move {
-            let began = Instant::now();
+            self.solves
+                .lock()
+                .expect("solves")
+                .push(request.destination.host);
             asupersync::time::sleep(cx.now(), self.hold).await;
-            self.solves.lock().expect("solves").push((
-                request.destination.host,
-                began,
-                Instant::now(),
-            ));
             Err(teapot_engine::clearance::jobs::SolveError::Budget(
                 "time budget of 90 seconds was exhausted".to_owned(),
             ))
@@ -3116,19 +3117,20 @@ impl teapot_engine::clearance::jobs::Solver for NeverClears {
     }
 }
 
-/// bn-dmw5: `[challenge] solve` is on by default. A host that challenges
-/// every answer gets one contained solve in a scan, however many of its
-/// requests are challenged at once; after that solve fails, the host's
-/// later work is skipped at once and the report says the host was
-/// challenged and not cleared, and why. Another host in the same scan is
-/// tested as usual. The browser is a fake that holds 300 ms and fails, so
-/// the test waits on no real solve budget.
+/// bn-3a87: `[challenge] solve` is on by default, but a clearance is only
+/// ever stored for an HTTPS host, so a solve for a plain-HTTP host is refused
+/// before any browser starts (it used to launch Chromium and wait its whole
+/// 90 s budget for nothing). A plain-HTTP host that challenges every answer
+/// gets no solve in a scan; the ordinary blocked-answer count stops it, and
+/// the report says the host was challenged and not cleared, and why. Another
+/// host in the same scan is tested as usual. The fake browser counts its
+/// solves and holds 300 ms if one starts, so a started solve would show.
 #[test]
 #[allow(
     clippy::too_many_lines,
-    reason = "the one solve, the skipped work, the report and the other host are one scenario"
+    reason = "the refused solve, the stopped host, the report and the other host are one scenario"
 )]
-fn a_host_that_challenges_every_answer_gets_one_failed_solve_and_the_report_says_why() {
+fn a_plain_http_host_that_challenges_every_answer_gets_no_solve_and_the_report_says_why() {
     // No Chromium for the engine (`browser.path` names none), so the
     // engine attaches no solver of its own and the fake below is the one.
     let lab = Lab::start_with(
@@ -3182,27 +3184,15 @@ fn a_host_that_challenges_every_answer_gets_one_failed_solve_and_the_report_says
     let took = began.elapsed();
     let report = envelope.value;
 
-    // One solve for the challenging host, none for the other.
+    // No browser started for either host.
     let solves = browser.solves.lock().expect("solves").clone();
-    assert_eq!(solves.len(), 1, "one solve for the host: {solves:?}");
-    assert_eq!(solves[0].0, "127.0.0.1");
-    // Other requests to the host were challenged while that solve ran, and
-    // started none of their own.
-    let (_, solve_began, solve_ended) = solves[0];
+    assert!(
+        solves.is_empty(),
+        "no solve for a plain-HTTP host: {solves:?}"
+    );
     let visits = since(&challenging, mark);
     assert!(visits.iter().all(|v| v.challenged), "{visits:?}");
-    let during = visits
-        .iter()
-        .filter(|v| {
-            v.answered
-                .is_some_and(|a| a > solve_began && a < solve_ended)
-        })
-        .count();
-    assert!(
-        during >= 1,
-        "a challenged answer came in while the solve ran: {visits:?}"
-    );
-    // The scan did not wait on anything but the one short solve.
+    // The scan did not wait on any solve.
     assert!(took < Duration::from_secs(20), "the scan took {took:?}");
 
     // The host was stopped: its later work was skipped, not sent.
@@ -3226,7 +3216,7 @@ fn a_host_that_challenges_every_answer_gets_one_failed_solve_and_the_report_says
         report["challenged_not_cleared"],
         json!([{
             "host": "127.0.0.1",
-            "reason": "the clearance solve ended without a clearance: time budget of 90 seconds was exhausted",
+            "reason": "plain HTTP: a clearance cannot be stored",
         }]),
         "{report}"
     );

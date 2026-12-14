@@ -616,7 +616,11 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         };
         let clearance = match driver.solve(cx, request).await {
             Ok(clearance) => clearance,
-            Err(error @ crate::clearance::jobs::SolveError::Unavailable) => {
+            // bn-3a87: no browser ran for these two either.
+            Err(
+                error @ (crate::clearance::jobs::SolveError::Unavailable
+                | crate::clearance::jobs::SolveError::PlainHttp),
+            ) => {
                 job.record_challenge_not_cleared(&host, &error.to_string());
                 return first;
             }

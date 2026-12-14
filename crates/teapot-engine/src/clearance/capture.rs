@@ -470,7 +470,7 @@ impl ManualCapture {
         session: &CaptureSession,
         now: Duration,
     ) {
-        if destination.scheme != Scheme::Https
+        if !super::transport_allows_clearance(destination)
             || !provenance.is_relayed()
             || !self.inner.cookie_names.contains_key(&challenge.vendor)
             || !self.is_authorized(session, now)
@@ -529,7 +529,7 @@ impl ManualCapture {
         earned_at: time::OffsetDateTime,
         alpn: super::AlpnOffer,
     ) -> Result<Option<Notice>, ObserveError> {
-        if destination.scheme != Scheme::Https || !provenance.is_relayed() {
+        if !super::transport_allows_clearance(destination) || !provenance.is_relayed() {
             return Ok(None);
         }
         let Some(route) = Route::of(destination) else {

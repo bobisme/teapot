@@ -23,7 +23,7 @@ use asupersync::Cx;
 use asupersync::sync::Notify;
 use asupersync::time::sleep;
 use teapot_core::challenge::Challenge;
-use teapot_core::flow::{Destination, FlowId, Scheme};
+use teapot_core::flow::{Destination, FlowId};
 use teapot_core::session::Secret;
 
 use super::{CapturedClearance, Clearances, RecordError, Recorded};
@@ -112,6 +112,11 @@ pub enum SolveError {
         "an earlier clearance solve for this host failed in this job, so no browser was started ({0})"
     )]
     FailedEarlier(String),
+    /// bn-3a87: the destination is plain HTTP. [`Clearances::record`] refuses
+    /// it, so no solve could ever store a clearance. The solve is refused
+    /// before a browser starts and before the job's solve ledger is touched.
+    #[error("plain HTTP: a clearance cannot be stored")]
+    PlainHttp,
 }
 
 impl SolveError {
@@ -120,10 +125,11 @@ impl SolveError {
     /// failed ([`Self::Browser`]), or it ended with no clearance
     /// ([`Self::NoClearance`]). The sender adds the fourth case, a retry
     /// that is still challenged after a solve. [`Self::Unavailable`] and
-    /// [`Self::Disabled`] are not: no browser ran and nothing was tried
-    /// against the host. They cost nothing to repeat, and the ordinary
-    /// blocked-host stop still bounds the host. An engine stop and a
-    /// cancelled solve are the job's end, not the host's answer.
+    /// [`Self::Disabled`] are not, and neither is [`Self::PlainHttp`]: no
+    /// browser ran and nothing was tried against the host. They cost
+    /// nothing to repeat, and the ordinary blocked-host stop still bounds
+    /// the host. An engine stop and a cancelled solve are the job's end, not
+    /// the host's answer.
     #[must_use]
     pub const fn is_failed_solve(&self) -> bool {
         matches!(self, Self::Budget(_) | Self::Browser(_) | Self::NoClearance)
@@ -342,6 +348,14 @@ impl CoalescingSolver {
     }
 
     async fn run(&self, cx: &Cx, request: SolveRequest) -> Result<Solved, SolveError> {
+        // bn-3a87: the one gate every caller passes (the sender attaches
+        // every solver inside this wrapper). It asks the predicate
+        // `Clearances::record` asks, so a solve that could never store its
+        // clearance is refused before a browser starts, and before the
+        // job's one-solve ledger: nothing was tried against the host.
+        if !super::transport_allows_clearance(&request.destination) {
+            return Err(SolveError::PlainHttp);
+        }
         let host = teapot_store::clearances::canonical_host(&request.destination.host)
             .map_err(|_| SolveError::Browser("the challenged host is invalid".to_owned()))?;
         let compatibility = SolveCompatibility::of(&request);
@@ -580,7 +594,7 @@ impl JobCapture {
         challenge: &Challenge,
         request: Option<&AuthenticBrowserRequest>,
     ) {
-        if destination.scheme != Scheme::Https
+        if !super::transport_allows_clearance(destination)
             || !same_host(destination, &self.destination)
             || challenge.vendor != self.vendor
             || !self.cookie_names.contains_key(&challenge.vendor)
@@ -617,7 +631,9 @@ impl JobCapture {
         let Some(request) = request else {
             return Ok(None);
         };
-        if destination.scheme != Scheme::Https || !same_host(destination, &self.destination) {
+        if !super::transport_allows_clearance(destination)
+            || !same_host(destination, &self.destination)
+        {
             return Ok(None);
         }
         // Keep the pending transition held through durable persistence and

@@ -17,7 +17,10 @@ blocked answer. A solve that fails ends the host for the job. A solve fails
 when it times out, when the browser fails or ends with no clearance, or when
 the one retry is still challenged. The job starts no other solve for that
 host and skips its later work. When no Chromium is found, no solve runs, and
-the host is stopped after its blocked answers as usual. A scan lists every
+the host is stopped after its blocked answers as usual. A plain `http://`
+host gets no solve either: teapot stores a clearance only for an HTTPS host,
+so it refuses the solve before any browser starts, with the reason
+`plain HTTP: a clearance cannot be stored`. A scan lists every
 challenged host that it did not clear in `challenged_not_cleared`, with the
 reason; `teapot scan status` shows the same list.
 Macro replay solving requires `--solve`. Pair it with `--headed` to show the

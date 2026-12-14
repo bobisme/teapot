@@ -178,19 +178,30 @@ impl Wake for CountingWake {
     }
 }
 
+/// A TLS peer for two concurrent challenged originals and one retry. A solve
+/// is only started for an HTTPS destination (bn-3a87).
 fn serve_two_concurrent_challenges(
     listener: TcpListener,
 ) -> (mpsc::Receiver<Vec<Vec<u8>>>, std::thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::sync_channel(1);
+    let config = tls_server_config();
     let peer = std::thread::spawn(move || {
-        let read_head = |stream: &mut std::net::TcpStream| {
+        let accept = |listener: &TcpListener| {
+            let (stream, address) = listener.accept().expect("planned TLS connection");
+            assert!(address.ip().is_loopback());
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .expect("peer read timeout");
+            StreamOwned::new(
+                ServerConnection::new(Arc::clone(&config)).expect("TLS connection"),
+                stream,
+            )
+        };
+        let read_head = |stream: &mut StreamOwned<ServerConnection, std::net::TcpStream>| {
             let mut request = Vec::new();
             let mut piece = [0_u8; 1024];
             while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = stream.read(&mut piece).expect("read request");
+                let read = stream.read(&mut piece).expect("read TLS request");
                 assert_ne!(read, 0, "request head ended early");
                 request.extend_from_slice(&piece[..read]);
             }
@@ -199,24 +210,24 @@ fn serve_two_concurrent_challenges(
         let mut originals = Vec::new();
         let mut original_streams = Vec::new();
         for _ in 0..2 {
-            let (mut stream, address) = listener.accept().expect("original connection");
-            assert!(address.ip().is_loopback());
+            let mut stream = accept(&listener);
             originals.push(read_head(&mut stream));
             original_streams.push(stream);
         }
         let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         for stream in &mut original_streams {
             stream.write_all(challenge).expect("write challenge");
+            stream.flush().expect("flush challenge");
         }
         drop(original_streams);
 
         let mut requests = originals;
-        let (mut stream, address) = listener.accept().expect("single retry connection");
-        assert!(address.ip().is_loopback());
+        let mut stream = accept(&listener);
         requests.push(read_head(&mut stream));
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             .expect("write answer");
+        stream.flush().expect("flush answer");
         tx.send(requests).expect("return requests");
     });
     (rx, peer)
@@ -243,13 +254,7 @@ fn generation() -> TransportGeneration {
     TransportGeneration::parse("00000000000000000000000000000033").expect("generation")
 }
 
-fn serve_tls_responses_and_count(
-    listener: TcpListener,
-    responses: Vec<Vec<u8>>,
-) -> (
-    std::sync::mpsc::Receiver<Vec<Vec<u8>>>,
-    std::thread::JoinHandle<()>,
-) {
+fn tls_server_config() -> Arc<ServerConfig> {
     let key = KeyPair::generate().expect("TLS key");
     let certificate = CertificateParams::new(vec![HOST.to_owned()])
         .expect("TLS names")
@@ -266,7 +271,17 @@ fn serve_tls_responses_and_count(
             )
             .expect("TLS server config");
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let config = Arc::new(config);
+    Arc::new(config)
+}
+
+fn serve_tls_responses_and_count(
+    listener: TcpListener,
+    responses: Vec<Vec<u8>>,
+) -> (
+    std::sync::mpsc::Receiver<Vec<Vec<u8>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let config = tls_server_config();
     let (requests_tx, requests_rx) = std::sync::mpsc::sync_channel(1);
     let peer = std::thread::spawn(move || {
         let mut requests = Vec::new();
@@ -605,6 +620,174 @@ fn missing_browser_preserves_blocking_and_does_not_consume_the_host_solve_allowa
     assert!(!not_cleared[0].failed_solve);
 }
 
+/// bn-3a87: `Clearances::record` refuses a non-HTTPS destination, so a solve
+/// for a plain-HTTP host could never store a clearance. The solver refuses
+/// it before any browser starts. The send is returned as the ordinary
+/// challenge, the host is reported as challenged and not cleared with the
+/// reason, and nothing is stopped or counted as a failed solve: no browser
+/// ran, as when Chromium is absent.
+#[test]
+fn a_plain_http_challenge_starts_no_browser_and_the_report_says_why() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("challenge peer");
+    let address = listener.local_addr().expect("peer address");
+    let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let (requests_rx, peer) =
+        serve_responses_and_count(listener, vec![challenge.clone(), challenge]);
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let replay = tcp_replay_client(
+        clock.clone(),
+        &gate,
+        Arc::new(BackendChoice::default()),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("impersonate backend"),
+        address,
+    );
+    let clearances = Clearances::memory(clock.clone());
+    // A browser that would record a clearance and let the retry go out, if
+    // it were ever started.
+    let browser = Arc::new(FakeBrowser::new(clearances.clone()));
+    let sender = SessionSend::new(replay, Sessions::new(clock.clone())).with_clearances(clearances);
+    sender.attach_clearance_solver(browser.clone());
+    let jobs = retry_jobs(&clock, &gate);
+
+    let (outcomes, stopped, counters, failure, not_cleared) = on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("scan", json!({})).max_requests(2).solve())
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let mut outcomes = Vec::new();
+        for label in ["first plain challenge", "second plain challenge"] {
+            let mut request = replay_request(address, Scheme::Http);
+            request.kind = WorkKind::Job;
+            request.job = Some(job.id());
+            let admission = job
+                .admit(
+                    &cx,
+                    label,
+                    &RequestTarget::new("http", HOST, address.port()),
+                )
+                .await
+                .expect("challenge admitted");
+            let outcome = sender
+                .send(
+                    &cx,
+                    SessionRequest::new(request, None)
+                        .with_options(SendOptions::default().in_job(job.clone())),
+                )
+                .await
+                .expect("ordinary challenge is returned");
+            admission.sent();
+            if !outcome.job_block_accounted() {
+                job.record_block(HOST, outcome.blocked());
+            }
+            outcomes.push(outcome);
+        }
+        let stopped = job.host_stopped(HOST);
+        let counters = job.counters();
+        let failure = job.clearance_solve_failure(HOST);
+        let (not_cleared, _) = job.challenged_not_cleared();
+        drop(job);
+        let _ = handle.finish(json!({}));
+        jobs.shutdown("plain http solve test complete");
+        (outcomes, stopped, counters, failure, not_cleared)
+    });
+
+    assert_eq!(
+        browser.calls.load(Ordering::Acquire),
+        0,
+        "a solve that could never record a clearance never reaches the browser"
+    );
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("peer request count");
+    peer.join().expect("peer");
+    assert_eq!(requests.len(), 2, "no retry went out");
+    assert!(
+        outcomes.iter().all(|outcome| outcome.blocked().is_some()),
+        "every ordinary challenge remains outwardly visible"
+    );
+    assert!(!stopped, "refusing the solve does not stop the host");
+    assert_eq!(counters.sent, 2);
+    assert_eq!(counters.blocked, 2);
+    assert_eq!(failure, None, "no browser ran, so no solve failed");
+    assert_eq!(not_cleared.len(), 1, "{not_cleared:?}");
+    assert_eq!(not_cleared[0].host, HOST);
+    assert_eq!(
+        not_cleared[0].reason,
+        "plain HTTP: a clearance cannot be stored"
+    );
+    assert!(!not_cleared[0].failed_solve);
+}
+
+/// bn-3a87: the solver-level half. A plain-HTTP solve is refused before the
+/// browser and before the job's one-solve ledger, so it neither starts a
+/// browser nor spends the host's allowance: an HTTPS solve for the same host
+/// still makes exactly one, and a failure of it still skips later ones.
+#[test]
+fn a_plain_http_solve_is_refused_without_spending_the_hosts_one_https_solve() {
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let jobs = retry_jobs(&clock, &gate);
+    let browser = Arc::new(NeverClearsHost::default());
+    browser.release.store(true, Ordering::Release);
+    let solver = Arc::new(CoalescingSolver::new(browser.clone()));
+    let observed = browser;
+    on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("scan", json!({})).solve())
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let request_for = |scheme: Scheme, port: u16| SolveRequest {
+            job: job.clone(),
+            url: format!("{}://{HOST}:{port}/a", scheme.as_str()),
+            destination: teapot_core::flow::Destination {
+                scheme,
+                host: HOST.to_owned(),
+                port,
+            },
+            parent: None,
+            vendor: "cloudflare".to_owned(),
+            headed: false,
+        };
+
+        for _ in 0..3 {
+            assert_eq!(
+                solver.solve(&cx, request_for(Scheme::Http, 80)).await,
+                Err(SolveError::PlainHttp)
+            );
+        }
+        assert_eq!(observed.solves_for(HOST), 0, "no browser for plain HTTP");
+        assert_eq!(job.clearance_solve_failure(HOST), None);
+        assert_eq!(job.challenged_not_cleared().0.len(), 0);
+
+        // The HTTPS solve for the host is still its one solve.
+        assert_eq!(
+            solver.solve(&cx, request_for(Scheme::Https, 443)).await,
+            Err(SolveError::Budget(
+                "time budget of 90 seconds was exhausted".to_owned()
+            ))
+        );
+        assert_eq!(observed.solves_for(HOST), 1, "exactly one HTTPS solve");
+        assert_eq!(
+            solver.solve(&cx, request_for(Scheme::Https, 443)).await,
+            Err(SolveError::FailedEarlier(NEVER_CLEARED.to_owned()))
+        );
+        // Plain HTTP is still refused as such after a failure.
+        assert_eq!(
+            solver.solve(&cx, request_for(Scheme::Http, 80)).await,
+            Err(SolveError::PlainHttp)
+        );
+        assert_eq!(observed.solves_for(HOST), 1, "still one browser");
+
+        drop(job);
+        let _ = handle.finish(json!({}));
+        jobs.shutdown("plain http solver test complete");
+    });
+}
+
 #[test]
 fn original_challenge_reaching_host_limit_is_counted_before_and_prevents_solve_traffic() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("challenge peer");
@@ -808,7 +991,7 @@ fn concurrent_same_host_challenges_share_one_solve_and_exactly_one_retry() {
             .expect("job starts");
         let job = handle.job_ref();
         let send_one = |sender: SessionSend<_, _>, job: teapot_engine::jobs::JobRef| {
-            let mut request = replay_request(address, Scheme::Http);
+            let mut request = replay_request(address, Scheme::Https);
             request.kind = WorkKind::Job;
             request.job = Some(job.id());
             move |task_cx: Cx| async move {
@@ -816,7 +999,7 @@ fn concurrent_same_host_challenges_share_one_solve_and_exactly_one_retry() {
                     .admit(
                         &task_cx,
                         "original concurrent challenge",
-                        &RequestTarget::new("http", HOST, address.port()),
+                        &RequestTarget::new("https", HOST, address.port()),
                     )
                     .await
                     .expect("original admitted");
@@ -1023,8 +1206,8 @@ fn coalesced_waiter_stops_immediately_and_a_job_never_reopens_a_used_destination
             solver
                 .solve(&cx, request_for(owner_job.clone(), other_scheme))
                 .await,
-            Err(SolveError::IncompatibleActive),
-            "HTTP and HTTPS destinations of one canonical host cannot solve simultaneously or share results"
+            Err(SolveError::PlainHttp),
+            "bn-3a87: a plain-HTTP destination is refused before it can join or contest the host's solve"
         );
         assert!(
             jobs.stop_job(waiter_job.id(), "stop only the coalesced waiter")
@@ -1153,7 +1336,7 @@ fn stopping_the_job_during_a_fake_solve_cleans_up_the_browser_worker() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("challenge peer");
     let address = listener.local_addr().expect("peer address");
     let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
-    let (requests_rx, peer) = serve_responses_and_count(listener, vec![challenge]);
+    let (requests_rx, peer) = serve_tls_responses_and_count(listener, vec![challenge]);
     let clock = LabClock::default().shared();
     let gate = unbound(clock.clone());
     let replay = tcp_replay_client(
@@ -1174,7 +1357,7 @@ fn stopping_the_job_during_a_fake_solve_cleans_up_the_browser_worker() {
             .await
             .expect("job starts");
         let job = handle.job_ref();
-        let mut request = replay_request(address, Scheme::Http);
+        let mut request = replay_request(address, Scheme::Https);
         request.kind = WorkKind::Job;
         request.job = Some(job.id());
         let mut task = cx
