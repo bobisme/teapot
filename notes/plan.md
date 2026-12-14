@@ -594,7 +594,7 @@ teapot resume                            lift a pass stop once the pass is valid
 
 teapot proxy start|stop|status           run the engine headless; --listen, --mode, --detach
 teapot proxy qr                          QR code for phone setup (1.1)
-teapot engine pipe                       (1.1) bridge standard input and output to the control socket; used by --remote
+teapot engine pipe [--project DIR]       (1.1) bridge standard input and output to the control socket; used by --remote
 teapot pass attach <file>|show|detach    hallpass pass for this project
 teapot pass check <url|host:port>        would the pass allow this, and why not
 teapot hosts add|remove|list|suggest     pin what a name resolves to

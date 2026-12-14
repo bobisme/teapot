@@ -38,6 +38,7 @@ pub const SURFACES: &[&Surface] = &[
     &crate::m6_5_baselines_diff::SURFACE,
     // bn-3ba1: scan start --baseline --fail-on new.
     // bn-3czy: engine pipe.
+    // A front-end command, not in the registry: `m6_5_engine_pipe.rs`.
     // bn-1n7m: --remote.
     // bn-1wcr: proxy setup.
     // bn-2id7: proxy qr.

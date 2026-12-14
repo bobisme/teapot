@@ -1,0 +1,21 @@
+---
+source: crates/teapot/tests/cli/m6_5_engine_pipe.rs
+expression: stdout(&out)
+---
+Connect standard input and output to the running engine
+
+Usage: teapot engine pipe [--project <DIR>]
+
+Options:
+      --project <DIR>    Project directory [default: nearest .teapot/ upward from here]
+      --format <FORMAT>  How errors are written on stderr [possible values: text, pretty, json]
+      --json             Errors as the JSON error envelope on stderr
+  -h, --help             Print help
+
+Joins standard input and output to the control socket of the project's running engine, for `ssh HOST teapot engine pipe --project DIR` (what `teapot --remote` runs). Standard output carries only the engine's frames; diagnostics go to standard error.
+
+It finds the engine as every command does: the engine lock, the socket directory (mode 0700, yours) and the socket (yours). The client's first frame must be its hello. It goes to the engine unchanged, and the engine's welcome is checked against the project and the engine instance in the lock before the pipe writes anything to standard output or reads past the hello. It never starts an engine and never opens a network port.
+
+End of input closes the socket's write side; the pipe ends when the engine closes the connection or the reader of its output goes away.
+
+Exit codes: 0 the engine or the reader closed the stream, 1 usage error or a bad first frame, 2 no engine runs, the socket is not safe, the engine is not the one the lock names, or an I/O error.

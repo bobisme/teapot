@@ -157,7 +157,7 @@ impl SocketEngines {
     }
 }
 
-fn locate_error(error: ProjectError) -> CommandError {
+pub fn locate_error(error: ProjectError) -> CommandError {
     match error {
         ProjectError::NotOwned { .. } => {
             CommandError::refused("project-not-owned", error.to_string())

@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/m6_5_engine_pipe.rs
+expression: stderr(&out)
+---
+Error: unexpected argument '--yes' found (unknown-argument)
+Fix: teapot engine pipe --help

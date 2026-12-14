@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/m6_5_engine_pipe.rs
+expression: scrubbed
+---
+{"error":{"code":2,"fix":"teapot proxy start --detach --project <root>/p","message":"no engine runs for this project; teapot engine pipe connects to a running engine and never starts one","reason":"engine-not-running"},"advice":[]}

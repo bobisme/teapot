@@ -13,6 +13,8 @@
 mod cli;
 mod demo;
 mod doctor;
+// bn-3czy: engine pipe.
+mod engine_pipe;
 mod errors;
 mod format;
 mod globals;
@@ -49,6 +51,18 @@ fn main() -> ExitCode {
     // bn-1zne: under the tests, end with the test that started this process
     // (debug builds, and only when TEAPOT_TEST_OWNER is set).
     teapot_engine::test_owner::watch(&env.vars);
+    // bn-3czy: `teapot engine pipe`, before anything that may reach an
+    // engine; standard output carries only the protocol.
+    if engine_pipe::wanted(&args) {
+        let exit = engine_pipe::run(
+            &args,
+            &env,
+            std::io::stdin(),
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        );
+        return ExitCode::from(exit.code());
+    }
     // bn-1nb: `teapot` (with only start flags) at a terminal opens the TUI.
     if env.stdout_tty
         && env.stdin_tty

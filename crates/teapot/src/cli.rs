@@ -145,11 +145,16 @@ impl Catalog {
             .arg_required_else_help(true);
         let root = globals::add(root);
         let tree = self.tree();
-        root.subcommands(
-            tree.children
-                .iter()
-                .map(|(segment, node)| build(segment, node)),
-        )
+        let mut commands: Vec<Command> = tree
+            .children
+            .iter()
+            .map(|(segment, node)| build(segment, node))
+            .collect();
+        // bn-3czy: `engine pipe` is a front-end command, run before this
+        // tree parses anything (`engine_pipe::wanted`); listed for help.
+        commands.push(crate::engine_pipe::command());
+        commands.sort_by(|a, b| a.get_name().cmp(b.get_name()));
+        root.subcommands(commands)
     }
 
     /// Parses a command line (`args[0]` is the program): clap checks it,

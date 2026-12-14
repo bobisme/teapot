@@ -65,10 +65,10 @@ use teapot_api::registry::{
     CommandInfo, Confirmation, Destructive, Envelope, ErrorClass, Exit, Handler, Items, NoArgs,
     NoItems, Reply, StreamHandler,
 };
-use teapot_api::socket::client::{Connection, deadline_after, remaining_until};
+use teapot_api::socket::client::{Connection, RelayedHello, deadline_after, remaining_until};
 use teapot_api::socket::dir::{ProjectKey, SocketPaths};
 use teapot_api::socket::discovery::{
-    Discovered, DiscoveryConfig, LockHolder, discover, discover_until,
+    Discovered, DiscoveryConfig, LockHolder, discover, discover_relayed, discover_until,
 };
 use teapot_api::socket::protocol::BUILD_VERSION;
 use teapot_core::dirs::{self, Env};
@@ -697,7 +697,9 @@ pub struct FoundEngine {
     pub socket: PathBuf,
 }
 
-fn lock_unreadable(e: &LockError) -> CommandError {
+/// The engine lock cannot be read (exit 2); bn-3czy: also `engine pipe`'s.
+#[must_use]
+pub fn lock_unreadable(e: &LockError) -> CommandError {
     CommandError::system(
         "lock-unreadable",
         format!("cannot tell whether an engine runs: {e}"),
@@ -739,7 +741,22 @@ pub fn find_engine(
     env: &Env,
     config: &DiscoveryConfig,
 ) -> Result<Option<FoundEngine>, CommandError> {
-    find_engine_inner(dir, env, config, None)
+    find_engine_inner(dir, env, config, Reach::Unbounded)
+}
+
+/// bn-3czy: [`find_engine`] for `teapot engine pipe`: the handshake sends
+/// the piped client's own `hello` unchanged; the engine that answers is
+/// checked against the project and its lock as for any client.
+///
+/// # Errors
+/// As [`find_engine`].
+pub fn find_engine_relayed(
+    dir: &ProjectDir,
+    env: &Env,
+    config: &DiscoveryConfig,
+    hello: &RelayedHello,
+) -> Result<Option<FoundEngine>, CommandError> {
+    find_engine_inner(dir, env, config, Reach::Relayed(hello))
 }
 
 /// Discover the engine without spending more than the remaining startup time.
@@ -752,15 +769,30 @@ pub fn find_engine_until(
     config: &DiscoveryConfig,
     deadline: Instant,
 ) -> Result<Option<FoundEngine>, CommandError> {
-    find_engine_inner(dir, env, config, Some(deadline))
+    find_engine_inner(dir, env, config, Reach::Until(deadline))
+}
+
+/// How [`find_engine_inner`] connects.
+#[derive(Clone, Copy)]
+enum Reach<'a> {
+    /// As this CLI, with the discovery configuration's own timeouts.
+    Unbounded,
+    /// As this CLI, within a deadline.
+    Until(Instant),
+    /// With a relayed client's hello (bn-3czy).
+    Relayed(&'a RelayedHello),
 }
 
 fn find_engine_inner(
     dir: &ProjectDir,
     env: &Env,
     config: &DiscoveryConfig,
-    deadline: Option<Instant>,
+    reach: Reach<'_>,
 ) -> Result<Option<FoundEngine>, CommandError> {
+    let deadline = match reach {
+        Reach::Until(until) => Some(until),
+        Reach::Unbounded | Reach::Relayed(_) => None,
+    };
     let lock_path = dir.lock_path();
     let retry_until = deadline_after(config.start_grace);
     let retry_until = deadline.map_or(retry_until, |bound| bound.min(retry_until));
@@ -797,10 +829,11 @@ fn find_engine_inner(
             })
         })
     };
-    let discovered = deadline.map_or_else(
-        || discover(&paths, &key, ClientKind::Cli, probe, config),
-        |until| discover_until(&paths, &key, ClientKind::Cli, probe, config, until),
-    )?;
+    let discovered = match reach {
+        Reach::Unbounded => discover(&paths, &key, ClientKind::Cli, probe, config),
+        Reach::Until(until) => discover_until(&paths, &key, ClientKind::Cli, probe, config, until),
+        Reach::Relayed(hello) => discover_relayed(&paths, &key, hello, probe, config),
+    }?;
     match discovered {
         Discovered::NotRunning { .. } => Ok(None),
         Discovered::Running(connection) => {

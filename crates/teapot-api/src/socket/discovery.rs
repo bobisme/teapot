@@ -35,7 +35,9 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use super::client::{ClientConfig, ClientError, Connection, deadline_after, remaining_until};
+use super::client::{
+    ClientConfig, ClientError, Connection, RelayedHello, deadline_after, remaining_until,
+};
 use super::dir::{ProjectKey, SocketDirError, SocketFile, SocketPaths, socket_file};
 use super::handshake::check_welcome;
 use super::protocol::{Hello, reason};
@@ -156,7 +158,35 @@ where
     F: FnMut() -> Result<Option<LockHolder>, E>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    discover_inner(paths, project, kind, holder, config, None)
+    let hello = Hello::new(kind, Some(project.to_string()));
+    discover_inner(paths, project, &Greeting::Own(hello), holder, config, None)
+}
+
+/// bn-3czy: [`discover`] for a relay (`teapot engine pipe`): the handshake
+/// sends `hello`, the relayed client's own hello, unchanged, and the welcome
+/// is checked against the project and the lock as for any client.
+///
+/// # Errors
+/// As [`discover`].
+pub fn discover_relayed<F, E>(
+    paths: &SocketPaths,
+    project: &ProjectKey,
+    hello: &RelayedHello,
+    holder: F,
+    config: &DiscoveryConfig,
+) -> Result<Discovered, DiscoveryError>
+where
+    F: FnMut() -> Result<Option<LockHolder>, E>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    discover_inner(
+        paths,
+        project,
+        &Greeting::Relayed(hello),
+        holder,
+        config,
+        None,
+    )
 }
 
 /// Like [`discover`], with an absolute limit for connecting and handshaking.
@@ -175,13 +205,49 @@ where
     F: FnMut() -> Result<Option<LockHolder>, E>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    discover_inner(paths, project, kind, holder, config, Some(deadline))
+    let hello = Hello::new(kind, Some(project.to_string()));
+    discover_inner(
+        paths,
+        project,
+        &Greeting::Own(hello),
+        holder,
+        config,
+        Some(deadline),
+    )
+}
+
+/// The hello discovery sends.
+enum Greeting<'a> {
+    /// This client's own.
+    Own(Hello),
+    /// A relayed client's, as it sent it (bn-3czy).
+    Relayed(&'a RelayedHello),
+}
+
+impl Greeting<'_> {
+    fn connect(
+        &self,
+        path: &std::path::Path,
+        config: &ClientConfig,
+        deadline: Option<Instant>,
+    ) -> Result<Connection, ClientError> {
+        match (self, deadline) {
+            (Self::Own(hello), None) => Connection::connect(path, hello, config),
+            (Self::Own(hello), Some(until)) => {
+                Connection::connect_until(path, hello, config, until)
+            }
+            (Self::Relayed(hello), None) => Connection::connect_relayed(path, hello, config),
+            (Self::Relayed(hello), Some(until)) => {
+                Connection::connect_relayed_until(path, hello, config, until)
+            }
+        }
+    }
 }
 
 fn discover_inner<F, E>(
     paths: &SocketPaths,
     project: &ProjectKey,
-    kind: ClientKind,
+    greeting: &Greeting<'_>,
     mut holder: F,
     config: &DiscoveryConfig,
     deadline: Option<Instant>,
@@ -192,7 +258,6 @@ where
 {
     let retry_until = deadline_after(config.start_grace);
     let retry_until = deadline.map_or(retry_until, |bound| bound.min(retry_until));
-    let hello = Hello::new(kind, Some(project.to_string()));
     loop {
         let Some(lock) = holder().map_err(|e| DiscoveryError::Lock(Box::new(e)))? else {
             let stale_socket = matches!(socket_file(paths.socket()), Ok(SocketFile::Socket { .. }));
@@ -206,10 +271,7 @@ where
             Err(e) => return Err(e.into()),
         }
         if let SocketFile::Socket { .. } = socket_file(paths.socket())? {
-            let connected = deadline.map_or_else(
-                || Connection::connect(paths.socket(), &hello, &config.client),
-                |until| Connection::connect_until(paths.socket(), &hello, &config.client, until),
-            );
+            let connected = greeting.connect(paths.socket(), &config.client, deadline);
             match connected {
                 Ok(conn) => {
                     return match check_welcome(conn.welcome(), project, Some(&lock.instance)) {

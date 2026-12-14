@@ -861,7 +861,7 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("teapot-api/src/socket/server.rs", "read_frame", SLICE),
     ("teapot-api/src/socket/server.rs", "run_request", SLICE),
-    ("teapot-api/src/socket/client.rs", "read", SLICE),
+    ("teapot-api/src/socket/client.rs", "read_frame", SLICE),
     ("teapot-api/src/commands/guide.rs", "command_of", SLICE),
     (
         "teapot-api/src/commands/clients.rs",
@@ -1293,6 +1293,10 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("teapot-engine/src/jobs/lanes.rs", "status", LIST),
     ("teapot/src/printed.rs", "command", SLICE),
+    // bn-3czy: the bytes read, `buf[..n]`, copied on as they came.
+    ("teapot/src/engine_pipe.rs", "first_frame", SLICE),
+    ("teapot/src/engine_pipe.rs", "copy_in", SLICE),
+    ("teapot/src/engine_pipe.rs", "copy_out", SLICE),
     ("teapot/src/format/escape.rs", "unicode_escape", SLICE),
     ("teapot/src/format/text.rs", "table", SLICE),
     ("teapot/src/format/text.rs", "blocks", SLICE),

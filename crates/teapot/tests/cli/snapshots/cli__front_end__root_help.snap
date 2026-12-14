@@ -26,6 +26,7 @@ Commands:
   demo        Start a local practice app
   doctor      Check the installation and say what is wrong
   encode      Encode text as base64, URL, hex or HTML
+  engine      pipe
   findings    dismiss, export, fix, list, reopen, repro, show
   flows       delete, diff, export, import, list, minimise, note, race, replay,
               show, tag, tail, values, ws

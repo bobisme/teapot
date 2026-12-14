@@ -149,23 +149,39 @@ about mixed builds beyond this rule.
 
 ### `engine pipe` (bn-3czy)
 
-- `teapot engine pipe [--project DIR]` is a front-end command in `bin/`,
-  not a registry command. It finds the project's engine through the
-  existing lock and socket discovery.
-- It never starts an engine and never opens or migrates the store. With no
-  engine it prints one line on stderr and exits 2 before it reads stdin.
-- It copies stdin to the socket and the socket to stdout. Diagnostics go
-  to stderr only.
-- It checks identity in the stream. The client's `hello` passes through
-  unchanged. The pipe reads the engine's first frame. For a `welcome` it
-  runs `check_welcome(welcome, project, Some(instance))` with the project
-  key and the instance from the remote lock file. On a mismatch it writes
-  an `error` frame with `wrong-project` or `wrong-engine` to stdout and
-  exits. Otherwise it forwards the welcome byte for byte. Frame size
-  limits are the existing ones.
-- End of input on either side closes both and exits. Nothing new listens
-  on any port.
-
+- `teapot engine pipe [--project DIR]` is a front-end command in `bin/`
+  (`engine_pipe.rs`), not a registry command. `main` runs it before
+  anything that may reach an engine. It finds the project's engine through
+  the existing lock and socket discovery.
+- It never starts an engine and never creates or migrates a project. With
+  no engine it writes one error on stderr (`engine-not-running`) and exits
+  2 before it reads stdin.
+- It copies stdin to the socket and the socket to stdout, byte for byte.
+  Diagnostics go to stderr only; `--json` writes them as the error
+  envelope.
+- It checks identity in the stream. The client's first frame must be its
+  `hello` (else exit 1, `malformed-frame`). The hello goes to the engine
+  unchanged (`RelayedHello`, `find_engine_relayed`), and discovery checks
+  the welcome with `check_welcome(welcome, project, Some(instance))`, the
+  instance from the lock file. On a mismatch the pipe writes one error on
+  stderr (`wrong-project`, `wrong-engine` or `protocol-mismatch`), nothing
+  on stdout, and exits 2. Otherwise it forwards the welcome and anything
+  after it byte for byte. Stdin past the hello is not read before the
+  welcome is checked. Frame size limits are the existing ones.
+- The socket directory and socket checks are the existing ones: an unsafe
+  directory is `socket-unsafe`, exit 2.
+- Two directions, one 64 KiB buffer each, blocking writes: a slow reader
+  slows the engine (which drops stream items with a `gap` frame), and
+  nothing queues without bound.
+- Ends. End of stdin shuts down the socket's write side; the engine then
+  closes (it cancels the running request) and the pipe exits 0. The engine
+  closing ends the pipe, exit 0. A reader that goes away (`EPIPE`) ends it,
+  exit 0. A socket error is `connection-lost`, a stdin or stdout error
+  `pipe-io`, exit 2. Stdin closed before any byte is exit 0.
+- Nothing new listens on any port. The pipe starts no process.
+- So for bn-1n7m: the client tells the pipe's failures apart by exit code
+  and the stderr reason, not by a frame. A pipe that exits 0 before a
+  welcome means the engine went away.
 ### `--remote` (bn-1n7m)
 
 - `teapot --remote DEST [--project DIR] <command>`, and `teapot --remote

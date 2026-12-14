@@ -130,6 +130,8 @@ pub struct Connection {
     stream: UnixStream,
     decoder: FrameDecoder,
     welcome: Welcome,
+    /// bn-3czy: the welcome as the engine sent it, with its line end.
+    welcome_frame: Vec<u8>,
     next_id: u64,
     /// Set once the connection can no longer be used.
     broken: bool,
@@ -139,6 +141,56 @@ pub struct Connection {
 
 /// Size of each read from the engine.
 const READ_CHUNK: usize = 64 * 1024;
+
+/// bn-3czy: a client's hello as that client sent it.
+///
+/// `teapot engine pipe` passes it to the engine unchanged, so the engine
+/// sees the client's own kind, build and protocol, and answers it as it
+/// would answer the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayedHello {
+    /// The frame and its line end.
+    frame: Vec<u8>,
+    hello: Hello,
+}
+
+impl RelayedHello {
+    /// Reads a client's first frame (without its line end, as
+    /// [`FrameDecoder::next_frame`] gives it).
+    ///
+    /// # Errors
+    ///
+    /// [`FrameError::TooLarge`] past [`MAX_CLIENT_FRAME`];
+    /// [`FrameError::Malformed`] when it is not a hello frame.
+    pub fn parse(frame: &[u8]) -> Result<Self, FrameError> {
+        match decode::<ClientFrame>(frame, MAX_CLIENT_FRAME)? {
+            ClientFrame::Hello(hello) => {
+                let mut frame = frame.to_vec();
+                frame.push(b'\n');
+                Ok(Self { frame, hello })
+            }
+            ClientFrame::Request(_) => Err(FrameError::Malformed(
+                "the first frame must be a hello".to_owned(),
+            )),
+        }
+    }
+
+    /// The hello.
+    #[must_use]
+    pub const fn hello(&self) -> &Hello {
+        &self.hello
+    }
+}
+
+/// bn-3czy: a checked connection handed to a relay
+/// ([`Connection::into_relay`]).
+#[derive(Debug)]
+pub struct RelayStart {
+    /// The connection, with no timeouts.
+    pub stream: UnixStream,
+    /// What the engine sent so far, to pass on first.
+    pub sent: Vec<u8>,
+}
 
 /// An absolute blocking-client deadline `timeout` from now.
 #[must_use]
@@ -164,11 +216,33 @@ impl Connection {
     /// when the engine does not answer within the handshake timeout; the
     /// engine's refusal; a bad frame.
     pub fn connect(path: &Path, hello: &Hello, config: &ClientConfig) -> Result<Self, ClientError> {
+        let frame = encode(&ClientFrame::Hello(hello.clone()), MAX_CLIENT_FRAME)?;
+        Self::connect_frame(path, &frame, config)
+    }
+
+    /// bn-3czy: [`Self::connect`] with a client's own hello, sent to the
+    /// engine as that client sent it (`teapot engine pipe`).
+    ///
+    /// # Errors
+    /// As [`Self::connect`].
+    pub fn connect_relayed(
+        path: &Path,
+        hello: &RelayedHello,
+        config: &ClientConfig,
+    ) -> Result<Self, ClientError> {
+        Self::connect_frame(path, &hello.frame, config)
+    }
+
+    fn connect_frame(
+        path: &Path,
+        hello: &[u8],
+        config: &ClientConfig,
+    ) -> Result<Self, ClientError> {
         let stream = UnixStream::connect(path).map_err(|source| ClientError::Connect {
             path: path.to_owned(),
             source,
         })?;
-        Self::handshake(stream, path, hello, config)
+        Self::handshake_impl(stream, path, hello, config, None)
     }
 
     /// Connects and handshakes within the remaining startup time.
@@ -178,6 +252,29 @@ impl Connection {
     pub fn connect_until(
         path: &Path,
         hello: &Hello,
+        config: &ClientConfig,
+        deadline: Instant,
+    ) -> Result<Self, ClientError> {
+        let frame = encode(&ClientFrame::Hello(hello.clone()), MAX_CLIENT_FRAME)?;
+        Self::connect_frame_until(path, &frame, config, deadline)
+    }
+
+    /// bn-3czy: [`Self::connect_until`] with a client's own hello.
+    ///
+    /// # Errors
+    /// As [`Self::connect_until`].
+    pub fn connect_relayed_until(
+        path: &Path,
+        hello: &RelayedHello,
+        config: &ClientConfig,
+        deadline: Instant,
+    ) -> Result<Self, ClientError> {
+        Self::connect_frame_until(path, &hello.frame, config, deadline)
+    }
+
+    fn connect_frame_until(
+        path: &Path,
+        hello: &[u8],
         config: &ClientConfig,
         deadline: Instant,
     ) -> Result<Self, ClientError> {
@@ -221,13 +318,14 @@ impl Connection {
         hello: &Hello,
         config: &ClientConfig,
     ) -> Result<Self, ClientError> {
-        Self::handshake_impl(stream, path, hello, config, None)
+        let frame = encode(&ClientFrame::Hello(hello.clone()), MAX_CLIENT_FRAME)?;
+        Self::handshake_impl(stream, path, &frame, config, None)
     }
 
     fn handshake_impl(
         stream: UnixStream,
         path: &Path,
-        hello: &Hello,
+        hello: &[u8],
         config: &ClientConfig,
         deadline: Option<Instant>,
     ) -> Result<Self, ClientError> {
@@ -244,6 +342,7 @@ impl Connection {
                 instance: String::new(),
                 pid: 0,
             },
+            welcome_frame: Vec::new(),
             next_id: 1,
             broken: false,
             deadline,
@@ -256,10 +355,14 @@ impl Connection {
             },
             other => other,
         };
-        let frame = encode(&ClientFrame::Hello(hello.clone()), MAX_CLIENT_FRAME)?;
-        conn.write_frame(&frame).map_err(|e| busy(e.into()))?;
-        match conn.read().map_err(busy)? {
-            ServerFrame::Welcome(welcome) => conn.welcome = welcome,
+        conn.write_frame(hello).map_err(|e| busy(e.into()))?;
+        let raw = conn.read_frame().map_err(busy)?;
+        match decode(&raw, MAX_SERVER_FRAME)? {
+            ServerFrame::Welcome(welcome) => {
+                conn.welcome = welcome;
+                conn.welcome_frame = raw;
+                conn.welcome_frame.push(b'\n');
+            }
             ServerFrame::Error { exit, body, .. } => {
                 return Err(refusal(exit, body));
             }
@@ -282,6 +385,27 @@ impl Connection {
     #[must_use]
     pub const fn welcome(&self) -> &Welcome {
         &self.welcome
+    }
+
+    /// bn-3czy: the stream and what the engine sent on it so far, for a
+    /// relay that carries the rest of the conversation byte for byte:
+    /// the welcome as the engine sent it (as `encode` writes every frame,
+    /// one line of JSON and its line end), then the bytes read after it and
+    /// not yet taken as frames (an `error` frame refusing the hello may
+    /// follow the welcome). The stream keeps no timeouts. Call it right
+    /// after the connection is made and checked, before any request.
+    ///
+    /// # Errors
+    /// The timeouts cannot be cleared.
+    pub fn into_relay(self) -> Result<RelayStart, ClientError> {
+        self.stream.set_read_timeout(None)?;
+        self.stream.set_write_timeout(None)?;
+        let mut sent = self.welcome_frame;
+        sent.extend(self.decoder.into_buffered());
+        Ok(RelayStart {
+            stream: self.stream,
+            sent,
+        })
     }
 
     /// Runs one command on the engine. Items of a streaming command go to
@@ -505,11 +629,17 @@ impl Connection {
 
     /// Reads the next frame.
     fn read(&mut self) -> Result<ServerFrame, ClientError> {
+        let frame = self.read_frame()?;
+        Ok(decode(&frame, MAX_SERVER_FRAME)?)
+    }
+
+    /// Reads the next frame's bytes, without its line end.
+    fn read_frame(&mut self) -> Result<Vec<u8>, ClientError> {
         let mut scratch = vec![0u8; READ_CHUNK];
         loop {
             if let Some(frame) = self.decoder.next_frame()? {
                 self.max_frame_bytes = self.max_frame_bytes.max(frame.len());
-                return Ok(decode(&frame, MAX_SERVER_FRAME)?);
+                return Ok(frame);
             }
             self.apply_deadline()?;
             let n = match self.stream.read(&mut scratch) {
@@ -618,5 +748,63 @@ mod deadline_tests {
         assert!(started.elapsed() < Duration::from_secs(2), "{err}");
         done.send(()).expect("release peer");
         server.join().expect("peer");
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    /// bn-3czy: a relayed hello reaches the engine as the client wrote it
+    /// (key order and spacing kept, so it was not decoded and encoded
+    /// again), and the relay gets the welcome and the bytes after it as
+    /// the engine sent them.
+    #[test]
+    fn a_relayed_hello_and_the_answer_pass_byte_for_byte() {
+        let dir = tempfile::tempdir().expect("socket directory");
+        let path = dir.path().join("socket");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let client_hello = br#"{"client":"tui",  "build":"9.9","protocol":2,"type":"hello"}"#;
+        let welcome = encode(
+            &ServerFrame::Welcome(Welcome {
+                protocol: super::super::protocol::PROTOCOL_VERSION,
+                build: "e".to_owned(),
+                project: "p".to_owned(),
+                instance: "i".to_owned(),
+                pid: 7,
+            }),
+            MAX_SERVER_FRAME,
+        )
+        .expect("welcome");
+        let after = br#"{"type":"error","id":null,"exit":2,"bo"#.to_vec();
+        let sent = [welcome.clone(), after.clone()].concat();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept");
+            let mut got = Vec::new();
+            let mut byte = [0u8; 1];
+            while !got.ends_with(b"\n") {
+                peer.read_exact(&mut byte).expect("hello byte");
+                got.push(byte[0]);
+            }
+            peer.write_all(&sent).expect("answer");
+            got
+        });
+        let hello = RelayedHello::parse(client_hello).expect("a hello");
+        assert_eq!(hello.hello().build, "9.9");
+        let conn = Connection::connect_relayed(&path, &hello, &ClientConfig::default())
+            .expect("handshake");
+        assert_eq!(conn.welcome().instance, "i");
+        let got = server.join().expect("server");
+        assert_eq!(got, [&client_hello[..], b"\n"].concat());
+        let start = conn.into_relay().expect("relay");
+        assert_eq!(start.sent, [welcome, after].concat());
+        assert_eq!(start.stream.read_timeout().expect("timeout"), None);
+
+        let request = br#"{"type":"request","id":1,"command":"proxy.status"}"#;
+        assert!(matches!(
+            RelayedHello::parse(request),
+            Err(FrameError::Malformed(_))
+        ));
     }
 }

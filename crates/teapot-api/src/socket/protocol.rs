@@ -411,6 +411,13 @@ impl FrameDecoder {
     pub const fn has_partial(&self) -> bool {
         !self.buf.is_empty()
     }
+
+    /// bn-3czy: the bytes held and not yet taken as frames, as the peer
+    /// sent them: what a relay passes on after the frames it read itself.
+    #[must_use]
+    pub fn into_buffered(self) -> Vec<u8> {
+        self.buf
+    }
 }
 
 fn memchr_newline(bytes: &[u8]) -> Option<usize> {
