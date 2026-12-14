@@ -1260,3 +1260,13 @@
 1797107824480228	teapot-lead	itc:AQ		item.comment	bn-1zne	{"body":"Fix a1b259a1: Round 10 (a1b259a1): th-ubx90g — the premise test is one-directional. If TEAPOT_TEST_OWNER is set it must be pgid and pidfd_supported() must be true (the only unsafe state); if unset (no perl, no pidfd, seccomp) it passes and says owner watching is off. No probe or fallback added; script unchanged. Audit: every other pidfd_supported() use only skips or decides whether to set an owner; the one two-way comparison stays guarded on perl presence. just check passed on a1b259a1 (7,917 tests).. Review requested: cr-3vv6zb, workspace: bn-1zne. Rite anchor 01M9NZJDNFBWDSFPQXEFP3BPTM."}	blake3:hWYUNfrvwgcwZcvNo6KKdbUf56dFgh-J1o_Qvp-Ox3I
 1797107937400664	teapot-lead	itc:AQ		item.comment	bn-1zne	{"body":"Completed by dispatched worker; reviewed by teapot-lead; security LGTM cr-3vv6zb."}	blake3:vqrQY2OEROEKnsws2HVRQEahcrrDH2EUyBUdagBvEk0
 1797107937441976	teapot-lead	itc:AQ		item.move	bn-1zne	{"reason":"fix: a test's teapot processes end with their test; with TEAPOT_TEST_OWNER set, teapot watches the owner by pidfd and refuses to run if it cannot, and the nextest setup script sets it only where a real pidfd_open probe passes (bn-1zne)","state":"done"}	blake3:OhXxRcUwAL4JBG4sFChx15npArIig9JPetF8mJiD904
+1797230032829571	teapot-lead	itc:AQ		item.move	bn-pk2j	{"state":"doing"}	blake3:et1lNiuav_NL7WREFfa_MA6haZgl0xHbrOBJFGaxBM0
+1797230032959615	teapot-lead	itc:AQ		item.assign	bn-pk2j	{"action":"assign","agent":"teapot-lead"}	blake3:FmvymiVti6BBweurE1FAc3j7E1TmsRNTXPt2wF_pg28
+1797230038890353	teapot-lead	itc:AQ		item.move	bn-3kd4	{"state":"doing"}	blake3:Ht1XL3nLJ9tShRgYQ8Bu7liYOcdYxQ4Xq6CFEWRi1I0
+1797230038937089	teapot-lead	itc:AQ		item.assign	bn-3kd4	{"action":"assign","agent":"teapot-lead"}	blake3:vz2T4j7K5pkhRsxacdqfbHGQltlSIdu0oYqS1ZTK-DU
+1797230042195646	teapot-lead	itc:AQ		item.move	bn-2sce	{"state":"doing"}	blake3:BZXCyglWgy9TqeXzhgW5vVe7rpy9pBTyV2dUtjQk8HM
+1797230042270877	teapot-lead	itc:AQ		item.assign	bn-2sce	{"action":"assign","agent":"teapot-lead"}	blake3:oKWotkq7UjQv8Lw4ghnmBYqs4zTSSxrCjEtPfb-JMLM
+1797230045957461	teapot-lead	itc:AQ		item.move	bn-1645	{"state":"doing"}	blake3:pUMyGeM5nyDENAXHHFPNKoUsUX4TxaDM-hEIVjnx1Dk
+1797230046113942	teapot-lead	itc:AQ		item.assign	bn-1645	{"action":"assign","agent":"teapot-lead"}	blake3:MWEhgiBsCwVl-acdPikcGa7UWi03VL1PkheSmnUzAeo
+1797230049660917	teapot-lead	itc:AQ		item.move	bn-3hnr	{"state":"doing"}	blake3:2xSngT_4EhS_mL01m-NIGVP2h8R9_cWSl8Jp0H0k6Cs
+1797230049728048	teapot-lead	itc:AQ		item.assign	bn-3hnr	{"action":"assign","agent":"teapot-lead"}	blake3:uFNuM5I81IkNYjLkTEcSFCofLtptBMg4eIy1U5ddXag
