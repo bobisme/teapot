@@ -1308,7 +1308,12 @@ fn owner_evidence_paths_never_show_the_targets_keys() {
     let text = format!("{}{}", stdout(&out), stderr(&out));
     for (what, output) in [("json", value.to_string()), ("text", text)] {
         assert!(!output.contains(KEY_MARK), "{KEY_MARK} in {what}: {output}");
-        assert!(!output.contains("7f3a"), "the key in {what}: {output}");
+        // A piece of the key that no hex hash in the output can contain by
+        // chance (a bare `7f3a` can: shape keys are random-per-run hashes).
+        assert!(
+            !output.contains("tenant-7f3a"),
+            "the key in {what}: {output}"
+        );
         assert!(
             !output.contains(ALPHA_MARK),
             "{ALPHA_MARK} in {what}: {output}"

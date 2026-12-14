@@ -1187,7 +1187,8 @@ fn authz_owner_evidence_in_a_finding_never_shows_the_targets_keys() {
     assert_eq!(s.reported, 1, "{}", s.text);
     assert!(s.text.contains("$[key][key][key][key][key]"), "{}", s.text);
     assert!(!s.text.contains(KEY_MARK), "{}", s.text);
-    assert!(!s.text.contains("7f3a"), "{}", s.text);
+    // Not a bare `7f3a`: a hex hash in the text can contain that by chance.
+    assert!(!s.text.contains("tenant-7f3a"), "{}", s.text);
     assert!(!s.text.contains(ALPHA_MARK), "{}", s.text);
 }
 
