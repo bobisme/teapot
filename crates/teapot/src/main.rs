@@ -159,9 +159,12 @@ fn read_inputs(command: &str, args: &mut serde_json::Value) -> Result<(), Comman
     // or `@FILE` here (`token::resolve_input`); each bone adds its command.
     // bn-1645: token decode.
     // bn-2znx: token edit|sign.
+    // bn-1r3d: token crack.
     if matches!(
         command,
-        teapot_api::commands::token::DECODE | teapot_api::commands::token_edit::EDIT
+        teapot_api::commands::token::DECODE
+            | teapot_api::commands::token_edit::EDIT
+            | teapot_api::commands::token_crack::CRACK
     ) {
         teapot_api::commands::token::resolve_input(args, &mut std::io::stdin().lock())?;
     }

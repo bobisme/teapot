@@ -134,6 +134,8 @@ mod m6_websocket;
 mod m6_5_token;
 // bn-2znx: token edit|sign.
 mod m6_5_token_edit;
+// bn-1r3d: token crack.
+mod m6_5_token_crack;
 mod owner_watch;
 
 // M6.5 (notes/m6-5-layout.md): one test module per feature or suite.

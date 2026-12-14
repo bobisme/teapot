@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: text
 ---
-Decode, edit and sign a JWT from a flow or from text
+Decode, edit, sign and crack a JWT from a flow or from text
 
 1. Decode a token you have (or `-` for standard input, @FILE for a file). Nothing is verified: the output says UNVERIFIED, and the signature is shown only as its size
    teapot token decode eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl
@@ -18,3 +18,6 @@ Decode, edit and sign a JWT from a flow or from text
 
 5. Sign it with a key you have, an HMAC secret or a PEM private key in a file. SIGNED WITH YOUR KEY proves nothing about what the server accepts; --output writes the token to a file, mode 0600
    teapot token sign --from @last --set '/role="admin"' --key @secret.txt --json
+
+6. Look for an HS256, HS384 or HS512 token's secret in a word list of your own, offline. No word tried is printed; when one signs the token the output gives its line, and --show-secret prints it
+   teapot token crack --from @last --wordlist words.txt --json

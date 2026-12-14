@@ -458,6 +458,7 @@ mod tests {
                 "macros.create.from FlowList",
                 "scan.start.target Flow",
                 "sessions.capture.from Flow",
+                "token.crack.from Flow",
                 "token.decode.from Flow",
                 "token.edit.from Flow",
                 "token.sign.from Flow",

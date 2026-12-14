@@ -2,11 +2,12 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-decode, edit, sign
+crack, decode, edit, sign
 
 Usage: teapot token [OPTIONS] <COMMAND>
 
 Commands:
+  crack   Look for a JWT's HMAC secret in your word list, offline
   decode  Show a JWT's header and claims, unverified
   edit    Change a JWT's claims or header; the result is unsigned
   sign    Sign a JWT with a key you supply, after any changes

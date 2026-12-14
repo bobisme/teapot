@@ -179,6 +179,7 @@ Commands:
   teapot sessions use               Set the project's default session
   teapot sitemap show               Show the site map as a tree: hosts, paths, methods and what was seen at each
   teapot stop                       Halt every job and all traffic teapot originates, now
+  teapot token crack                Look for a JWT's HMAC secret in your word list, offline
   teapot token decode               Show a JWT's header and claims, unverified
   teapot token edit                 Change a JWT's claims or header; the result is unsigned
   teapot token sign                 Sign a JWT with a key you supply, after any changes

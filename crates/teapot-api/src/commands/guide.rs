@@ -1284,8 +1284,8 @@ pub const TOPICS: &[Topic] = &[
     // bn-1645: `tokens` (later token bones add steps to it).
     Topic {
         name: "tokens",
-        title: "Decode, edit and sign a JWT from a flow or from text",
-        summary: "read a token's header and claims, unverified, pick one when a flow holds several, change it and sign it with your own key",
+        title: "Decode, edit, sign and crack a JWT from a flow or from text",
+        summary: "read a token's header and claims, unverified, pick one when a flow holds several, change it, sign it with your own key and look for its HMAC secret in your word list",
         steps: &[
             step(
                 "Decode a token you have (or `-` for standard input, @FILE for a file). Nothing is verified: the output says UNVERIFIED, and the signature is shown only as its size",
@@ -1309,6 +1309,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot token sign --from @last --set '/role=\"admin\"' --key @secret.txt --json",
             ),
             // bn-1r3d: token crack step.
+            step(
+                "Look for an HS256, HS384 or HS512 token's secret in a word list of your own, offline. No word tried is printed; when one signs the token the output gives its line, and --show-secret prints it",
+                "teapot token crack --from @last --wordlist words.txt --json",
+            ),
             // bn-1hvi: token attack step.
             // bn-2r2w: token --apply step.
         ],

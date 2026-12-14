@@ -511,6 +511,11 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     // blob's name length and answers yes or no; nothing is quoted.
     ("teapot-core/src/token/sign.rs", "is_der_sequence", SLICE),
     ("teapot-core/src/token/sign.rs", "is_ssh_blob", SLICE),
+    // bn-1r3d: the word-list reader splits its read buffer at the newline
+    // it found and its line buffer at the length it wrote; no word is ever
+    // quoted.
+    ("teapot-core/src/token/crack.rs", "run", SLICE),
+    ("teapot-core/src/token/crack.rs", "end_line", SLICE),
     ("teapot-core/src/sniff/detect.rs", "parse_content_type", CAP),
     ("teapot-core/src/sniff/detect.rs", "sniff", CAP),
     ("teapot-core/src/sniff/detect.rs", "document_charset", CAP),

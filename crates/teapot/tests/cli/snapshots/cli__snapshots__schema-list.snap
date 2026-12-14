@@ -1174,6 +1174,14 @@ expression: pretty(&listing)
       "summary": "Sign a JWT with a key you supply, after any changes"
     },
     {
+      "command": "token crack",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "token.crack",
+      "streaming": false,
+      "summary": "Look for a JWT's HMAC secret in your word list, offline"
+    },
+    {
       "command": "baselines save",
       "destructive": 1,
       "effect": "mutating",

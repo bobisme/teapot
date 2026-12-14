@@ -1,0 +1,480 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "TokenCrackArgs": {
+        "description": "Arguments of `teapot token crack`.",
+        "properties": {
+          "from": {
+            "default": null,
+            "description": "Take the token from this stored flow: an ID, `@last`, `@-N` or\n`@sel`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_bytes": {
+            "default": null,
+            "description": "The most bytes of the word list read (default 1 GiB; at most 64 GiB).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_time": {
+            "default": null,
+            "description": "The most seconds the run takes (default 600; at most 86400; 0 stops\nbefore the first word).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_words": {
+            "default": null,
+            "description": "The most words tried (default 50,000,000; at most 1,000,000,000).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "occurrence": {
+            "default": null,
+            "description": "Which token of the flow, from 1, when it holds more than one (as\n`token decode` numbers them).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "show_secret": {
+            "default": false,
+            "description": "Print the secret found. Without it the output gives its line in the\nword list and its size, never its bytes.",
+            "type": "boolean"
+          },
+          "token": {
+            "default": null,
+            "description": "The token: its text, `-` to read standard input or `@FILE` to read a\nfile (one trailing newline is dropped). Leave it out with --from.\nKept out of the audit log and every log line.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "writeOnly": true,
+            "x-teapot-secret": true
+          },
+          "wordlist": {
+            "description": "The word list: a local file, one candidate secret per line.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "wordlist"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/TokenCrackArgs"
+  },
+  "command": "token crack",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "token.crack",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "CrackLimits": {
+        "description": "The bounds a run had.",
+        "properties": {
+          "max_bytes": {
+            "description": "The most bytes read.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_time_secs": {
+            "description": "The most seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_word_bytes": {
+            "description": "The longest word tried, in bytes; a longer line is skipped.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_words": {
+            "description": "The most words tried.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_words",
+          "max_bytes",
+          "max_time_secs",
+          "max_word_bytes"
+        ],
+        "type": "object"
+      },
+      "CrackResult": {
+        "description": "The result of `token crack`.",
+        "properties": {
+          "alg": {
+            "description": "The token's `alg`: `HS256`, `HS384` or `HS512`.",
+            "type": "string"
+          },
+          "blank_lines": {
+            "description": "Blank lines skipped (not tried).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytes_read": {
+            "description": "Bytes of the word list read.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "first_long_line": {
+            "description": "The first of them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "flow": {
+            "description": "The flow it was taken from.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "found": {
+            "description": "Whether a word signs the token.",
+            "type": "boolean"
+          },
+          "limits": {
+            "$ref": "#/$defs/CrackLimits",
+            "description": "The bounds of the run."
+          },
+          "line": {
+            "description": "`found`: the line of the word that signs the token. `stopped`: the\nfirst line not tried. Lines count from 1, blank and long ones too.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lines_read": {
+            "description": "Lines read to their end.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "location": {
+            "description": "Where in the flow, as `token decode` names it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "long_lines": {
+            "description": "Lines longer than `limits.max_word_bytes` skipped (not tried).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "occurrence": {
+            "description": "Its number among the flow's tokens.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "`found`, `not-found` (the whole list was read) or `stopped` (a bound\nended the run first).",
+            "type": "string"
+          },
+          "secret": {
+            "description": "With --show-secret, when found: the secret as text, if it is UTF-8\nwithout control characters (else only `secret_hex`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret_bytes": {
+            "description": "`found`: the secret's size in bytes.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "secret_hex": {
+            "description": "With --show-secret, when found: the secret's bytes in hex.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret_shown": {
+            "description": "Whether the secret is printed here (`--show-secret`).",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "`supplied` (given as text) or `flow` (taken with --from).",
+            "type": "string"
+          },
+          "stopped_by": {
+            "description": "`stopped`: `max-words`, `max-bytes`, `max-time` or `cancelled`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "words_tried": {
+            "description": "Words tried.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "outcome",
+          "found",
+          "alg",
+          "words_tried",
+          "lines_read",
+          "bytes_read",
+          "blank_lines",
+          "long_lines",
+          "secret_shown",
+          "source",
+          "limits"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "token": {
+        "$ref": "#/$defs/CrackResult"
+      }
+    },
+    "required": [
+      "token",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Look for a JWT's HMAC secret in your word list, offline"
+}

@@ -95,6 +95,18 @@ const CASES: &[(&str, &[&str])] = &[
         "token.sign.from",
         &["token", "sign", "--from", HOLE, "--key", "k"],
     ),
+    // bn-1r3d: token crack takes the token as decode does.
+    (
+        "token.crack.from",
+        &[
+            "token",
+            "crack",
+            "--from",
+            HOLE,
+            "--wordlist",
+            "/nonexistent",
+        ],
+    ),
     ("flows.ws.list.flow", &["flows", "ws", "list", HOLE]),
     ("flows.ws.show.flow", &["flows", "ws", "show", HOLE, "1"]),
     (

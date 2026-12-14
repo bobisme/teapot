@@ -1,0 +1,111 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Look for a JWT's HMAC secret in your word list, offline
+
+Usage: teapot token crack [OPTIONS] --wordlist <FILE> [TOKEN|-|@FILE]
+
+Arguments:
+  [TOKEN|-|@FILE]  The token: its text, `-` to read standard input or `@FILE` to
+                   read a file (one trailing newline is dropped). Leave it out
+                   with --from. Kept out of the audit log and every log line.
+
+Options:
+      --from <FLOW>        Take the token from this stored flow: an ID, `@last`,
+                           `@-N` or `@sel`.
+      --max-bytes <BYTES>  The most bytes of the word list read (default 1 GiB;
+                           at most 64 GiB).
+      --max-time <SECS>    The most seconds the run takes (default 600; at most
+                           86400; 0 stops before the first word).
+      --max-words <N>      The most words tried (default 50,000,000; at most
+                           1,000,000,000).
+      --occurrence <N>     Which token of the flow, from 1, when it holds more
+                           than one (as `token decode` numbers them).
+      --show-secret        Print the secret found. Without it the output gives
+                           its line in the word list and its size, never its
+                           bytes.
+      --wordlist <FILE>    The word list: a local file, one candidate secret per
+                           line.
+  -h, --help               Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+Tries each word of --wordlist FILE, a local file you name, as the HMAC secret of
+one JWT given as TOKEN (text, `-` or @FILE) or taken from a flow with --from
+(and --occurrence, as `token decode` numbers a flow's tokens).
+
+Only HS256, HS384 and HS512 tokens: alg none (no signature), RS*, PS* and ES* (a
+private key no word list holds) and any other alg are refused as alg-not-hmac,
+and a signature of the wrong size as signature-size. Each word is checked with
+ring's constant-time HMAC verify.
+
+The list is read as bytes, streamed and never loaded whole: one word per line,
+the `\n` and one `\r` before it dropped and nothing else (no other white space
+is trimmed); a word need not be UTF-8. A blank line is skipped, not tried as an
+empty secret; a line over 1024 bytes is skipped and counted, never cut.
+
+Lines are numbered from 1, blank and long ones too. One thread, words in file
+order, so the first match by line number is the one found.
+
+Bounds: --max-words (default 50,000,000), --max-bytes (default 1 GiB) and
+--max-time in seconds (default 600; 0 checks the token and the file and tries
+nothing); the first one reached stops the run, and the output names it and the
+first line not tried.
+
+No byte past --max-bytes is read, so a list exactly that long ends as stopped,
+and a line the cap cuts is not tried. Exit 0 whatever was found; outcome says
+found, not-found or stopped. No word tried is ever printed, logged or audited.
+
+The secret found is printed only with --show-secret (as text when it is
+printable UTF-8, and in hex); without it the output gives its line and size, so
+`sed -n 'Np' FILE` shows it. A word list inside a project's .teapot directory is
+refused. Nothing is sent, nothing is downloaded and no flow changes.
+
+Read-only; a supplied token needs no project, and --from works with no engine
+running.
+
+Examples:
+  # Try a word list against a token you have
+  teapot token crack eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSJ9.c3brGQkxoiCgrl5LGiV0go9qgN0MtrdnDBCCfJ45f_Q --wordlist words.txt
+
+  # The newest flow's token, and print the secret when found
+  teapot token crack --from @last --wordlist words.txt --show-secret
+
+  # At most a million words and a minute, as JSON
+  teapot token crack --from 412 --wordlist words.txt --max-words 1000000 --max-time 60 --json
+
+Agent workflow:
+  # Read the token first
+  teapot token decode --from 412 --json
+
+  # Look for its secret
+  teapot token crack --from 412 --wordlist words.txt --json
+  {"token":{"outcome":"found","found":true,"alg":"HS256","line":1234,"stopped_by":null,"words_tried":1234,"lines_read":1234,"bytes_read":10871,"blank_lines":0,"long_lines":0,"first_long_line":null,"secret_shown":false,"secret_bytes":6,"secret":null,"secret_hex":null,"source":"flow","flow":412,"location":"request header authorization","occurrence":1,"limits":{...}},"advice":[...]}
+
+  # Sign a changed token with it
+  teapot token sign --from 412 --set '/role="admin"' --key @secret.txt
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
