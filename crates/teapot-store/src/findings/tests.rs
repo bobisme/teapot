@@ -520,11 +520,20 @@ fn endpoint_tests_are_written_with_the_finding_or_alone() {
         None
     );
     assert_eq!(last_tested(&conn, "s1-none", &[]).expect("last"), None);
-    // One index seek per kind.
+    // bn-3ba1: a work item a scan decided not to run tested nothing.
+    let mut skipped = test(TestKind::Scanned, 12, SHAPE);
+    skipped.detail = json!({ "check": "xss.reflected", "skipped": "check-method" });
+    assert_eq!(record_tests(&mut conn, &[skipped]).expect("tests"), 1);
+    assert_eq!(last_tested(&conn, SHAPE, &[]).expect("last"), Some(at(4)));
+    assert_eq!(
+        last_tested(&conn, SHAPE, &[TestKind::Scanned]).expect("last"),
+        Some(at(0))
+    );
+    // The index still narrows by shape and kind.
     let plan: Vec<String> = conn
         .prepare(
             "EXPLAIN QUERY PLAN SELECT max(at) FROM endpoint_tests WHERE shape_key = ?1 \
-             AND kind IN ('scanned', 'fuzzed')",
+             AND kind IN ('scanned', 'fuzzed') AND json_extract(detail, '$.skipped') IS NULL",
         )
         .expect("explain")
         .query_map([SHAPE], |r| r.get(3))

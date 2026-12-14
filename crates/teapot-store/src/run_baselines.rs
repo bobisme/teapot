@@ -17,7 +17,9 @@
 //! # What belongs to the job
 //!
 //! - Its tests: the `endpoint_tests` rows of kind `scanned` that carry its
-//!   ID. The rows of another job on the same endpoints are not read.
+//!   ID. The rows of another job on the same endpoints are not read. A row
+//!   that records a work item the scan decided not to run (`skipped`,
+//!   bn-3ba1) is no evaluation and is not read here; [`outcomes`] reads it.
 //! - The endpoints they name, from `sitemap_nodes` by shape key.
 //! - Its findings: those it found first or last, or that hold evidence it
 //!   wrote, as `findings list --job` selects them.
@@ -185,6 +187,89 @@ pub fn evidence(
     )))
 }
 
+/// What one row of a scan job says of one work item (bn-3ba1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The check ran and finished cleanly (with or without a finding).
+    Clean,
+    /// The check ran and did not finish cleanly: an error, a cut, a refused
+    /// request.
+    Unfinished,
+    /// The scan decided not to run it, for this reason (`check-method`,
+    /// `silent`).
+    Decided(String),
+}
+
+/// One work item's row: the endpoint, the point (`None`: the endpoint as a
+/// whole), the check and what the row says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkOutcome {
+    /// The shape key.
+    pub shape_key: String,
+    /// The point ID.
+    pub point_id: Option<String>,
+    /// The check ID.
+    pub check: String,
+    /// What it says.
+    pub outcome: Outcome,
+}
+
+/// Every `scanned` row of scan `job`, decided skips included (bn-3ba1's
+/// CI gate), read with the same bound as [`evidence`]'s tests: more than
+/// [`Limits::max_evaluations`] rows is refused.
+///
+/// # Errors
+///
+/// Over the limit, a row that names no check, SQLite errors.
+pub fn outcomes(
+    conn: &Connection,
+    job: u64,
+    limits: &Limits,
+) -> Result<Vec<WorkOutcome>, BaselinesError> {
+    let mut stmt = conn.prepare(
+        "SELECT shape_key, point_id, json_extract(detail, '$.check'), \
+         json_extract(detail, '$.skipped'), \
+         json_extract(detail, '$.error') IS NULL \
+           AND coalesce(json_extract(detail, '$.cut'), 0) = 0 \
+           AND coalesce(json_extract(detail, '$.refused'), 0) = 0 \
+         FROM endpoint_tests WHERE job = ?1 AND kind = 'scanned' ORDER BY id LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![i64_of(job), bound(limits.max_evaluations)], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, bool>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.len() as u64 > limits.max_evaluations {
+        return Err(too_many("evaluations", limits.max_evaluations));
+    }
+    rows.into_iter()
+        .map(|(shape_key, point_id, check, skipped, clean)| {
+            let check = check.filter(|c| !c.is_empty()).ok_or_else(|| {
+                BaselinesError::Row(format!(
+                    "an endpoint test of job {job} names no check, so it cannot be compared"
+                ))
+            })?;
+            let outcome = match skipped {
+                Some(reason) => Outcome::Decided(reason),
+                None if clean => Outcome::Clean,
+                None => Outcome::Unfinished,
+            };
+            Ok(WorkOutcome {
+                shape_key,
+                point_id,
+                check,
+                outcome,
+            })
+        })
+        .collect()
+}
+
 /// The job's check runs ([`evidence`]).
 fn tests_of(
     conn: &Connection,
@@ -197,7 +282,8 @@ fn tests_of(
          json_extract(detail, '$.error') IS NULL \
            AND coalesce(json_extract(detail, '$.cut'), 0) = 0 \
            AND coalesce(json_extract(detail, '$.refused'), 0) = 0 \
-         FROM endpoint_tests WHERE job = ?1 AND kind = 'scanned' ORDER BY id LIMIT ?2",
+         FROM endpoint_tests WHERE job = ?1 AND kind = 'scanned' \
+           AND json_extract(detail, '$.skipped') IS NULL ORDER BY id LIMIT ?2",
     )?;
     let tests = stmt
         .query_map(params![id, bound(limits.max_evaluations)], |r| {
@@ -240,7 +326,7 @@ fn endpoints_of(
     let mut stmt = conn.prepare(
         "SELECT shape_key, method, scheme, host, port, template FROM sitemap_nodes \
          WHERE shape_key IN (SELECT shape_key FROM endpoint_tests \
-           WHERE job = ?1 AND kind = 'scanned') \
+           WHERE job = ?1 AND kind = 'scanned' AND json_extract(detail, '$.skipped') IS NULL) \
          ORDER BY shape_key LIMIT ?2",
     )?;
     let endpoints = stmt

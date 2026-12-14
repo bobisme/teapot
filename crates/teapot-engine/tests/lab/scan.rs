@@ -398,6 +398,58 @@ fn a_silent_endpoint_gets_exactly_the_estimate_and_skips_the_gated_check() {
     // The job's row is the result: the same numbers without the live table.
     let status = lab.ok("scan.status", &json!({"job": id}));
     assert_eq!(status["probe"], report["probe"]);
+    // bn-3ba1 (review th-38zkag): the decision is recorded as the item's
+    // outcome, with its reason, and is no check run.
+    assert_eq!(
+        lab.text(&format!(
+            "SELECT group_concat(json_extract(detail, '$.check') || ' ' || \
+             json_extract(detail, '$.skipped')) FROM endpoint_tests \
+             WHERE job = {id} AND kind = 'scanned'"
+        )),
+        "lab.gated silent",
+        "{report}"
+    );
+    lab.stop();
+}
+
+/// bn-3ba1: a check that takes only POST, at a GET endpoint.
+const POST_ONLY: &str = r#"local t = require("teapot")
+t.check.active{
+  id = "lab.posts", title = "Takes POST only", severity = "info", payloads = 1,
+  points = { "query" }, methods = { "POST" },
+  run = function(ctx)
+    ctx:send(ctx.point:with("p1"))
+    return {}
+  end,
+}
+"#;
+
+#[test]
+fn a_check_that_does_not_take_the_method_leaves_a_recorded_decision() {
+    // bn-3ba1 (review th-38zkag): the skip is a decision about the item,
+    // so the item has a recorded outcome, and nothing was sent for it.
+    let lab = Lab::start(&[("lab", POST_ONLY)]);
+    let flow = lab.base("/app/vuln/xss/html?page=1");
+    let report = lab.ok(
+        "scan.start",
+        &json!({"target": flow.0.to_string(), "checks": "lab.posts", "wait": true}),
+    );
+    assert_eq!(report["progress"]["work_ran"], 0, "{report}");
+    let skipped = report["progress"]["work_skipped"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["reason"] == "check-method"))
+        .unwrap_or_else(|| panic!("no check-method skip: {report}"));
+    assert_eq!(skipped["count"], 1, "{report}");
+    let id = report["job"].as_u64().expect("job");
+    assert_eq!(
+        lab.text(&format!(
+            "SELECT group_concat(json_extract(detail, '$.check') || ' ' || \
+             json_extract(detail, '$.skipped') || ' ' || coalesce(point_id, '-')) \
+             FROM endpoint_tests WHERE job = {id} AND kind = 'scanned'"
+        )),
+        "lab.posts check-method p1:query:page",
+        "{report}"
+    );
     lab.stop();
 }
 

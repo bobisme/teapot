@@ -13,6 +13,24 @@ expression: pretty(schema)
             "description": "Run the active checks (the default when --passive is not given).",
             "type": "boolean"
           },
+          "allow_unevaluated": {
+            "default": null,
+            "description": "With --baseline: how many work items (a check at an endpoint and\ninsertion point) may be left unevaluated in a run that still counts\nas complete (default 0); the items the baseline holds that the run\ndid not plan count too. It never passes a finding of the baseline\nleft unevaluated, a new finding, a run that did not complete, or an\nincomparable run.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "baseline": {
+            "default": null,
+            "description": "With --wait --fail-on new: the saved baseline to compare the\nfinished run with (`teapot baselines list`). Checked before the scan\nstarts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "checks": {
             "default": null,
             "description": "Only these checks: ids or families, comma-separated\n(`xss.reflected,sqli`).",
@@ -28,7 +46,7 @@ expression: pretty(schema)
           },
           "fail_on": {
             "default": null,
-            "description": "With --wait: exit 3 (reason `findings`) when an open finding of this\nscan is this severity or worse (`info`, `low`, `medium`, `high`,\n`critical`).",
+            "description": "With --wait: exit 3 (reason `findings`) when an open finding of this\nscan is this severity or worse (`info`, `low`, `medium`, `high`,\n`critical`). `new` (with --baseline): exit 3 unless the run\ncompleted, is comparable with the baseline, re-evaluated each of\nits findings, left no work item unevaluated (past\n--allow-unevaluated) and found nothing new.",
             "type": [
               "string",
               "null"

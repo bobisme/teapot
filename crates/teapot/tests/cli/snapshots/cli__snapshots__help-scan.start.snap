@@ -14,13 +14,27 @@ Arguments:
 Options:
       --active
           Run the active checks (the default when --passive is not given).
+      --allow-unevaluated <N>
+          With --baseline: how many work items (a check at an endpoint and
+          insertion point) may be left unevaluated in a run that still counts
+          as complete (default 0); the items the baseline holds that the run
+          did not plan count too. It never passes a finding of the baseline
+          left unevaluated, a new finding, a run that did not complete, or an
+          incomparable run.
+      --baseline <NAME>
+          With --wait --fail-on new: the saved baseline to compare the
+          finished run with (`teapot baselines list`). Checked before the scan
+          starts.
       --checks <IDS>
           Only these checks: ids or families, comma-separated
           (`xss.reflected,sqli`).
-      --fail-on <SEVERITY>
+      --fail-on <SEVERITY|new>
           With --wait: exit 3 (reason `findings`) when an open finding of this
           scan is this severity or worse (`info`, `low`, `medium`, `high`,
-          `critical`).
+          `critical`). `new` (with --baseline): exit 3 unless the run
+          completed, is comparable with the baseline, re-evaluated each of
+          its findings, left no work item unevaluated (past
+          --allow-unevaluated) and found nothing new.
       --headed
           Show the contained browser when a challenge needs operator action.
       --macro <NAME>
@@ -167,7 +181,23 @@ budget before the plan finished, more than half the endpoints blocked, or
 passive replay could not check all selected history) or, with --fail-on
 SEVERITY, when an open finding of this scan is that severity or worse.
 
---sessions names the sessions the authorization check compares.
+In CI, --wait --baseline NAME --fail-on new compares the finished run with the
+saved baseline NAME as `teapot baselines diff` does (the baseline is checked
+before the scan starts, so a run that cannot be judged sends nothing) and exits
+0 only when the run completed, is comparable with it, re-evaluated every finding
+it holds, left no work item unevaluated and found nothing new; otherwise 3, with
+a gate-failed entry for each cause in this order: new-findings, incomplete,
+incomparable (a partial run that also found something new says both).
+
+A work item is one check at one endpoint and insertion point of the scan's plan;
+it is unevaluated unless the check finished cleanly there, or the scan recorded
+why it did not apply, on a host that was not challenged; the items the baseline
+holds that the run did not plan count too.
+
+--allow-unevaluated N lets up to N such items count as covered, and never passes
+a finding of the baseline left unevaluated, a new finding, a run that did not
+complete or an incomparable one. The result's `baseline` holds the verdict and
+the diff. --sessions names the sessions the authorization check compares.
 
 --macro NAME --step N scans step N of a recorded macro instead of flows of
 history (no target, --passive or --sessions with it): the steps before it run
@@ -191,6 +221,9 @@ Examples:
 
   # Scan it within 500 requests and wait; exit 3 on a high finding or an incomplete scan
   teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes
+
+  # In CI: exit 3 on a new finding, an incomplete run or one not comparable with the baseline `main`
+  teapot scan start --wait --baseline main --fail-on new --yes
 
   # One check at one captured flow's endpoint
   teapot scan start 412 --checks xss.reflected --yes

@@ -131,6 +131,88 @@ fn evidence_is_the_jobs_own_and_never_another_runs() {
 }
 
 #[test]
+fn a_decided_skip_is_an_outcome_and_never_evidence() {
+    // bn-3ba1 (review th-38zkag): the scan recorded why a check did not
+    // apply. `outcomes` reads it as a decision; the baseline's evidence
+    // holds no test for it, and an endpoint with only such rows is not one
+    // the job tested.
+    let conn = conn();
+    job(&conn, 1);
+    node(&conn, A, "/a");
+    node(&conn, B, "/b");
+    tested(&conn, 1, A, Some("p1:query:q"), CLEAN);
+    tested(
+        &conn,
+        1,
+        A,
+        Some("p1:query:q"),
+        r#"{"check": "lab.err", "error": "boom"}"#,
+    );
+    tested(
+        &conn,
+        1,
+        A,
+        Some("p1:query:r"),
+        r#"{"check": "lab.gated", "skipped": "silent"}"#,
+    );
+    tested(
+        &conn,
+        1,
+        B,
+        None,
+        r#"{"check": "lab.gated", "skipped": "check-method"}"#,
+    );
+    let (_, ev) = evidence(&conn, 1, &Limits::DEFAULT)
+        .expect("reads")
+        .expect("job 1");
+    assert_eq!(ev.tests.len(), 2, "{:?}", ev.tests);
+    assert!(
+        ev.tests
+            .iter()
+            .all(|t| t.point_id.as_deref() == Some("p1:query:q"))
+    );
+    assert_eq!(ev.endpoints.len(), 1);
+    assert_eq!(ev.endpoints[0].shape_key, A);
+    let got = outcomes(&conn, 1, &Limits::DEFAULT).expect("outcomes");
+    let want = [
+        (A, Some("p1:query:q"), "lab.gated", Outcome::Clean),
+        (A, Some("p1:query:q"), "lab.err", Outcome::Unfinished),
+        (
+            A,
+            Some("p1:query:r"),
+            "lab.gated",
+            Outcome::Decided("silent".to_owned()),
+        ),
+        (
+            B,
+            None,
+            "lab.gated",
+            Outcome::Decided("check-method".to_owned()),
+        ),
+    ]
+    .map(|(shape, point, check, outcome)| WorkOutcome {
+        shape_key: shape.to_owned(),
+        point_id: point.map(str::to_owned),
+        check: check.to_owned(),
+        outcome,
+    });
+    assert_eq!(got, want);
+    // The same bound as the evidence, and the same refusal of a row that
+    // names no check.
+    let small = Limits {
+        max_evaluations: 3,
+        ..Limits::DEFAULT
+    };
+    assert!(outcomes(&conn, 1, &small).is_err());
+    tested(&conn, 1, B, None, r#"{"skipped": "silent"}"#);
+    assert!(outcomes(&conn, 1, &Limits::DEFAULT).is_err());
+    assert_eq!(
+        outcomes(&conn, 9, &Limits::DEFAULT).expect("none"),
+        Vec::new()
+    );
+}
+
+#[test]
 fn a_run_that_errored_was_cut_or_refused_is_not_clean() {
     let conn = conn();
     job(&conn, 1);

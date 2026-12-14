@@ -28,7 +28,8 @@
 //!
 //! bn-3rkk's `baselines diff` reads a baseline with
 //! `teapot_store::run_baselines::load`; bn-3ba1's `scan start --baseline`
-//! does the same, after the scan, with the scan's own [`run_of`].
+//! does the same before the scan, and after it makes the run's own baseline
+//! in memory with [`run_of`] and [`assembled`], as `save` does.
 
 use std::fs::{File, OpenOptions};
 use std::future::{Future, ready};
@@ -397,6 +398,44 @@ fn challenged_of(report: &ScanReport) -> Challenged {
     }
 }
 
+/// The sealed baseline `name` of scan `job`, from its [`run_of`] and its
+/// evidence read in one transaction: the one way a job becomes a baseline,
+/// for `save` and for bn-3ba1's `scan start --baseline` (which keeps it in
+/// memory and writes nothing).
+pub(super) fn assembled(
+    name: &str,
+    job: &JobRow,
+    run: Run,
+    evidence: core::Evidence,
+    at: OffsetDateTime,
+    limits: &Limits,
+) -> Result<Sealed, CommandError> {
+    let head = Head {
+        name: name.to_owned(),
+        saved: stamp(at),
+        teapot: env!("CARGO_PKG_VERSION").to_owned(),
+        source: Source {
+            job: job.id,
+            accounting_run: job.run.clone(),
+            started: time_of(job.started_at_ns),
+            ended: job.ended_at_ns.and_then(time_of),
+        },
+        run,
+    };
+    core::assemble(head, evidence, &Redactor::standard(), limits).map_err(|e| match e {
+        AssembleError::NoEndpoint(key) => CommandError::system(
+            "sitemap-behind",
+            format!(
+                "the site map has no endpoint {key} that scan {} tested, so the baseline \
+                 cannot name it; nothing was written",
+                job.id
+            ),
+        )
+        .with_fix("teapot sitemap show"),
+        AssembleError::File(e) => file_error(&e),
+    })
+}
+
 /// The save, inside one transaction on the writer's connection.
 fn save_in(
     conn: &mut Connection,
@@ -427,31 +466,7 @@ fn save_in(
             &[(ArgClass::Kept, &args.name), (ArgClass::Kept, &job.id)],
         )));
     }
-    let head = Head {
-        name: args.name.clone(),
-        saved: stamp(at),
-        teapot: env!("CARGO_PKG_VERSION").to_owned(),
-        source: Source {
-            job: job.id,
-            accounting_run: job.run.clone(),
-            started: time_of(job.started_at_ns),
-            ended: job.ended_at_ns.and_then(time_of),
-        },
-        run,
-    };
-    let sealed =
-        core::assemble(head, evidence, &Redactor::standard(), &limits).map_err(|e| match e {
-            AssembleError::NoEndpoint(key) => CommandError::system(
-                "sitemap-behind",
-                format!(
-                    "the site map has no endpoint {key} that scan {} tested, so the baseline \
-                     cannot name it; nothing was written",
-                    job.id
-                ),
-            )
-            .with_fix("teapot sitemap show"),
-            AssembleError::File(e) => file_error(&e),
-        })?;
+    let sealed = assembled(&args.name, &job, run, evidence, at, &limits)?;
     let written = store::write(
         &tx,
         &sealed,

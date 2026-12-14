@@ -193,6 +193,15 @@ fn summary_fields(command: &str) -> Option<&'static [&'static str]> {
             "findings.reported",
             "waiting.idle_secs",
             "waiting.on",
+            // bn-3ba1: `--baseline NAME --fail-on new`; `baseline.reason`
+            // is joined in `summary_rest`.
+            "baseline.name",
+            "baseline.passed",
+            "baseline.new_findings",
+            "baseline.not_retested",
+            "baseline.coverage.unevaluated",
+            "baseline.coverage.allowed",
+            "baseline.diff.status",
         ],
         _ => return None,
     })
@@ -222,6 +231,19 @@ fn summary_rest(
             .collect::<Vec<_>>()
             .join("\n");
         value.insert("check_error_details".to_owned(), Value::String(details));
+    }
+    // bn-3ba1: every cause of a failed baseline verdict, in its order.
+    if let Some(reason) = env
+        .value
+        .pointer("/baseline/reason")
+        .and_then(Value::as_array)
+        .filter(|r| !r.is_empty())
+    {
+        let words: Vec<&str> = reason.iter().filter_map(Value::as_str).collect();
+        value.insert(
+            "baseline.reason".to_owned(),
+            Value::String(words.join(", ")),
+        );
     }
     // bn-3m6r: a target that stopped answering, and what was not tested.
     if let Some(list) = env.value.get("unreachable")

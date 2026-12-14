@@ -416,6 +416,21 @@ expression: pretty(schema)
             "const": "passive",
             "description": "Whether the passive checks ran.",
             "type": "string"
+          },
+          {
+            "const": "kind",
+            "description": "The job kind.",
+            "type": "string"
+          },
+          {
+            "const": "active",
+            "description": "Whether the active checks ran.",
+            "type": "string"
+          },
+          {
+            "const": "session",
+            "description": "The session they sent as.",
+            "type": "string"
           }
         ]
       },
@@ -652,6 +667,11 @@ expression: pretty(schema)
           {
             "const": "profile-changed",
             "description": "The runs used other scan profiles.",
+            "type": "string"
+          },
+          {
+            "const": "session-changed",
+            "description": "The runs sent as other sessions: what one\nidentity did not find another may not reach.",
             "type": "string"
           },
           {

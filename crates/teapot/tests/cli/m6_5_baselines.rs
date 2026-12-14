@@ -936,10 +936,21 @@ fn the_baselines_guide_runs_as_printed_after_a_scan() {
     // check stands in for them, so the job is this test's own.
     let job = w.scan(Some(&flow.to_string()), "lab.report").to_string();
     for line in &lines[1..] {
-        let words: Vec<String> = crate::m6_surface::command_args(line)
+        let mut words: Vec<String> = crate::m6_surface::command_args(line)
             .into_iter()
             .map(|word| if word == "7" { job.clone() } else { word })
             .collect();
+        // bn-3ba1's CI steps scan as the first step does: the lab check
+        // stands in for the profile's, at the flow of the baseline's scan.
+        if line.starts_with("teapot scan start") {
+            let at = words.iter().position(|w| w == "start").expect("start") + 1;
+            let fixed = [
+                flow.to_string(),
+                "--checks".to_owned(),
+                "lab.report".to_owned(),
+            ];
+            words.splice(at..at, fixed);
+        }
         let args: Vec<&str> = words.iter().map(String::as_str).collect();
         let (exit, value) = w.json(&args);
         assert_eq!(exit, 0, "{line}: {value:#}");

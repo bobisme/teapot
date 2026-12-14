@@ -717,6 +717,12 @@ struct Slot {
     counts: StageCounts,
     /// Rows for `endpoint_tests`, in the order the runs ended.
     tests: Vec<RunTest>,
+    /// bn-3ba1 (review th-38zkag): a row for each work item the scan
+    /// decided not to run, with the decision (`skipped`: `check-method`, or
+    /// `silent` when the probe stage ran to its end and saw no reaction).
+    /// A recorded outcome, never an evaluation: the baselines reader leaves
+    /// them out. A skip that decided nothing (blocked, ended, ...) has none.
+    decided: Vec<EndpointTest>,
     /// Work items settled: run, or skipped with a reason.
     settled: u64,
     /// Items run.
@@ -1019,17 +1025,29 @@ impl Pipeline {
                 skip(&slot, SKIP_BLOCKED, 1);
                 continue;
             }
+            // bn-3ba1: the two skips that are a decision about this item
+            // leave a row saying so.
+            let decided = |reason: &str| EndpointTest {
+                shape_key: endpoint.shape.as_str().to_owned(),
+                point_id: item.point.as_ref().map(|id| id.as_str().to_owned()),
+                kind: TestKind::Scanned,
+                job: Some(job.id().0),
+                flow: target.parent,
+                detail: json!({"check": item.check, "skipped": reason}),
+                at: engine.clock.now_utc(),
+            };
             if !takes_method(&check.reg, &endpoint.method) {
                 skip(&slot, SKIP_CHECK_METHOD, 1);
+                locked(&slot).decided.push(decided(SKIP_CHECK_METHOD));
                 continue;
             }
             if !payloads_go(item.gated, point_probe) {
-                let reason = if point_probe.is_some_and(probe::Probe::silent) {
-                    SKIP_SILENT
+                if point_probe.is_some_and(probe::Probe::silent) {
+                    skip(&slot, SKIP_SILENT, 1);
+                    locked(&slot).decided.push(decided(SKIP_SILENT));
                 } else {
-                    SKIP_ENDED
-                };
-                skip(&slot, reason, 1);
+                    skip(&slot, SKIP_ENDED, 1);
+                }
                 continue;
             }
             // bn-1899: the run's point is the planned one, proved in the
@@ -1410,6 +1428,7 @@ impl Scheduler<'_> {
             finished,
             skipped,
             inflight,
+            decided,
         ) = {
             let mut s = locked(&slot);
             (
@@ -1429,6 +1448,7 @@ impl Scheduler<'_> {
                 s.finished,
                 std::mem::take(&mut s.skipped),
                 s.inflight.take(),
+                std::mem::take(&mut s.decided),
             )
         };
         let mut tests: Vec<EndpointTest> = tests
@@ -1437,6 +1457,7 @@ impl Scheduler<'_> {
                 test.row.detail["findings"] = json!(test.findings.load(Ordering::Relaxed));
                 test.row
             })
+            .chain(decided)
             .collect();
         // bn-1b46: a run the stop cut ran all the same. Its findings were
         // counted as `ctx:report` persisted them, and it gets its

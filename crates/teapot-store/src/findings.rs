@@ -1082,6 +1082,9 @@ pub fn tests_of(
 /// When endpoint `shape_key` was last tested in one of `kinds` (empty: any
 /// kind), for lead ranking.
 ///
+/// A row that records a work item a scan decided not to run
+/// (`detail.skipped`, bn-3ba1) tested nothing and is not read.
+///
 /// # Errors
 ///
 /// SQLite errors.
@@ -1104,7 +1107,8 @@ pub fn last_tested(
     // One index seek per kind (`endpoint_tests_shape (shape_key, kind, at)`).
     let n: Option<i64> = conn.query_row(
         &format!(
-            "SELECT max(at) FROM endpoint_tests WHERE shape_key = ?1 AND kind IN ({})",
+            "SELECT max(at) FROM endpoint_tests WHERE shape_key = ?1 AND kind IN ({}) \
+             AND json_extract(detail, '$.skipped') IS NULL",
             ps.join(", ")
         ),
         params_from_iter(params),

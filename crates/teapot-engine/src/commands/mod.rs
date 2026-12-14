@@ -717,3 +717,5 @@ pub mod api_diff;
 pub mod baselines;
 // bn-3rkk: baselines diff.
 pub mod baselines_diff;
+// bn-3ba1: scan start --baseline NAME --fail-on new.
+pub mod scan_baseline;

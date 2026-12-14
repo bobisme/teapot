@@ -42,10 +42,50 @@
 //! | Exit | When |
 //! |---|---|
 //! | 0 | started (the job id), a dry run, or with `--wait` a complete scan under `--fail-on` |
+//! | 0 | `--wait --baseline NAME --fail-on new`: the run completed, is comparable with the baseline, re-evaluated every finding of the baseline, left no more planned work items unevaluated than `--allow-unevaluated`, and found nothing new |
 //! | 1 | usage: a bad filter, profile, class, check id, `--fail-on` without `--wait`, no `--yes` off a terminal (every scan that sends), nothing to scan |
+//! | 1 | usage: `--fail-on new` without `--baseline`, `--baseline` or `--allow-unevaluated` without `--fail-on new`, a baseline that does not exist or cannot be read (`unknown-baseline`, `invalid-baseline-name`, or the reader's reason); checked before the scan starts, so nothing is sent |
 //! | 1 | `no-history`: a URL with no flow under it; the fix is `crawl start` |
 //! | 3 | `--wait`: reason `findings` (an open finding of this scan at or above `--fail-on`) or `incomplete` (stopped, a pass stop, the budget before the plan finished, more than half the endpoints blocked) |
+//! | 3 | `--wait --baseline NAME --fail-on new`: one `gate-failed` entry per cause, in this order: `new-findings`, `incomplete`, `incomparable` (see "CI baselines") |
 //! | 4 | out of scope, `ceiling-reached`, the window, a pass stop |
+//!
+//! # CI baselines
+//!
+//! `--wait --baseline NAME --fail-on new` (bn-3ba1, plan 9.15) compares the
+//! finished run with the saved baseline NAME through `baselines diff`'s one
+//! comparison (`teapot_core::run_baseline::diff`, A the baseline, B this
+//! run, read back from its committed rows as `baselines save` reads a job),
+//! and puts the result in [`ScanReport::baseline`]. Its `reason` lists every
+//! cause that fails the run, in a fixed order, and hides none:
+//!
+//! - `new-findings`: the diff calls a finding of this run new.
+//! - `incomplete`, with its own causes in [`ScanBaseline::incomplete`]:
+//!   `run-incomplete` (stopped, a pass stop, the budget, an interrupted
+//!   write, blocked endpoints, ...); `baseline-not-retested` (a finding of
+//!   the baseline that this run did not evaluate comparably, for any
+//!   reason: not planned, skipped, errored, challenged; review th-3295kn);
+//!   `unevaluated-work` (more work items unevaluated than
+//!   `--allow-unevaluated N`, default 0, notes/m6-5-layout.md owner
+//!   question 4); `unread` (the run could not be read back).
+//! - `incomparable`: the runs differ (`diff.differences`): scope, profile,
+//!   check set, classes, methods, passive, active, session, teapot.
+//!
+//! A work item is one check at one endpoint and insertion point, or at the
+//! endpoint as a whole (review th-38zkag). The planned items come from the
+//! scan's own plan, never from its rows. Each must end in a recorded
+//! outcome on a host the run did not see challenged: the check finished
+//! cleanly (with or without a finding), or the scan recorded that it did not
+//! apply (`check-method`; `silent`: the probe stage ran to its end and the
+//! point did not react). Any other item is unevaluated: no row, a run that
+//! did not finish cleanly (an error, a stop, a refused or cut request), a
+//! challenged host. So is each item the baseline holds that this run did
+//! not plan.
+//!
+//! A run that is partial and also found something new reports both, and
+//! exits 3. `--allow-unevaluated` relaxes the work-item count only: it
+//! never passes a finding of the baseline left unevaluated, a run that did
+//! not complete, an incomparable run or a new finding.
 //!
 //! Handlers: `teapot-engine::commands::scan`; the job is
 //! `teapot-engine::scan::run`.
@@ -88,6 +128,17 @@ pub mod reasons {
     pub const FINDINGS: &str = "findings";
     /// `--wait`: the scan did not run its plan far enough to judge (exit 3).
     pub const INCOMPLETE: &str = "incomplete";
+    /// bn-3ba1: `--fail-on new`: a finding the baseline does not hold
+    /// (exit 3).
+    pub const NEW_FINDINGS: &str = "new-findings";
+    /// bn-3ba1: `--fail-on new`: the run differs from the baseline in a way
+    /// that makes them not comparable (exit 3).
+    pub const INCOMPARABLE: &str = "incomparable";
+    /// bn-3ba1: `--fail-on new` with no `--baseline` (exit 1).
+    pub const NEW_WITHOUT_BASELINE: &str = "fail-on-new-without-baseline";
+    /// bn-3ba1: `--baseline` or `--allow-unevaluated` without `--fail-on
+    /// new` (exit 1).
+    pub const BASELINE_WITHOUT_NEW: &str = "baseline-without-fail-on-new";
     // bn-3w0b: `--macro NAME --step N`, the same words as `fuzz start`.
     pub use crate::commands::fuzz::reasons::{
         BAD_MACRO, BAD_STEP, EARLIER_STEP_FAILED, MACRO_STATE_CHANGING,
@@ -180,9 +231,25 @@ pub struct ScanStartArgs {
     pub wait: bool,
     /// With --wait: exit 3 (reason `findings`) when an open finding of this
     /// scan is this severity or worse (`info`, `low`, `medium`, `high`,
-    /// `critical`).
+    /// `critical`). `new` (with --baseline): exit 3 unless the run
+    /// completed, is comparable with the baseline, re-evaluated each of
+    /// its findings, left no work item unevaluated (past
+    /// --allow-unevaluated) and found nothing new.
     #[serde(default)]
     pub fail_on: Option<String>,
+    /// With --wait --fail-on new: the saved baseline to compare the
+    /// finished run with (`teapot baselines list`). Checked before the scan
+    /// starts.
+    #[serde(default)]
+    pub baseline: Option<String>,
+    /// With --baseline: how many work items (a check at an endpoint and
+    /// insertion point) may be left unevaluated in a run that still counts
+    /// as complete (default 0); the items the baseline holds that the run
+    /// did not plan count too. It never passes a finding of the baseline
+    /// left unevaluated, a new finding, a run that did not complete, or an
+    /// incomparable run.
+    #[serde(default)]
+    pub allow_unevaluated: Option<u64>,
     /// Print the plan and the estimate beside the units left; send nothing.
     #[serde(default)]
     pub dry_run: bool,
@@ -685,6 +752,76 @@ impl ScanNotCleared {
     }
 }
 
+/// bn-3ba1: a finished run judged against a saved baseline (`--wait
+/// --baseline NAME --fail-on new`; the module docs, "CI baselines").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ScanBaseline {
+    /// The baseline's name.
+    pub name: String,
+    /// True when the run passes: `reason` is empty (exit 0).
+    pub passed: bool,
+    /// Every cause that fails the run, in this order: `new-findings`,
+    /// `incomplete`, `incomparable`. Empty when it passes.
+    pub reason: Vec<String>,
+    /// Why the run is `incomplete`, in this order: `run-incomplete` (it
+    /// did not complete), `baseline-not-retested` (a finding of the
+    /// baseline it did not evaluate comparably; never allowed),
+    /// `unevaluated-work` (more work items unevaluated than allowed),
+    /// `unread` (it could not be read back). Empty when it is not.
+    pub incomplete: Vec<String>,
+    /// Findings of this run the diff calls new.
+    pub new_findings: u64,
+    /// Findings of the baseline this run did not evaluate comparably (the
+    /// diff's unevaluated findings): any one makes the run `incomplete`,
+    /// whatever `--allow-unevaluated` says.
+    pub not_retested: u64,
+    /// What the run left unevaluated, by work item, against the allowance.
+    pub coverage: ScanBaselineCoverage,
+    /// Why the run could not be read back to compare (it had not ended,
+    /// or its rows are past the baseline limits); `incomplete` then holds
+    /// `unread`. Null when it was.
+    pub unread: Option<String>,
+    /// The comparison, A the baseline and B this run, as `teapot baselines
+    /// diff` makes it; each list holds the first [`LISTED`] items. Null when
+    /// the run could not be read back.
+    pub diff: Option<teapot_core::run_baseline::diff::Diff>,
+}
+
+/// bn-3ba1: how much work a baseline-aware run left unevaluated. A work
+/// item is one check at one endpoint and insertion point (or the endpoint
+/// as a whole), as the scan's plan holds it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ScanBaselineCoverage {
+    /// Work items the run planned.
+    pub planned_work: u64,
+    /// Planned items with a recorded outcome on a host the run did not see
+    /// challenged: the check finished cleanly (with or without a finding),
+    /// or the scan recorded why it did not apply.
+    pub evaluated_work: u64,
+    /// Of those, the items the scan decided did not apply (`check-method`:
+    /// the check does not test the endpoint's method; `silent`: the probe
+    /// stage ran to its end and the point did not react).
+    pub decided_work: u64,
+    /// Planned items with no recorded outcome (the scan ended before
+    /// them, or skipped them for a reason it did not decide).
+    pub no_outcome_work: u64,
+    /// Planned items whose check did not finish cleanly (an error, a stop,
+    /// a refused or cut request).
+    pub unfinished_work: u64,
+    /// Planned items on a host the run saw challenged and did not clear.
+    pub challenged_work: u64,
+    /// Items the baseline holds (a check it ran at an endpoint or point)
+    /// that this run did not plan.
+    pub baseline_unplanned_work: u64,
+    /// `planned_work - evaluated_work + baseline_unplanned_work`, plus
+    /// any difference between the plan and the work the job recorded
+    /// (none, unless they disagree: then it fails closed).
+    pub unevaluated: u64,
+    /// `--allow-unevaluated` (default 0): unevaluated work items allowed.
+    /// It never allows a finding of the baseline left unevaluated.
+    pub allowed: u64,
+}
+
 /// bn-29t8: a running scan that has sent nothing for this many seconds
 /// says what it waits on (`waiting` in `scan status`).
 pub const STALL_AFTER_SECS: u64 = 30;
@@ -806,6 +943,11 @@ pub struct ScanReport {
     /// without `--macro`.
     #[serde(default, rename = "macro", skip_serializing_if = "Option::is_none")]
     pub macro_run: Option<ScanMacro>,
+    /// bn-3ba1: `--wait --baseline NAME --fail-on new`: the run judged
+    /// against the baseline. Only in that reply: never stored with the job,
+    /// so `scan status` does not show it.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Box<ScanBaseline>>,
     /// When it started (RFC 3339); null with `--dry-run`.
     pub started: Option<String>,
     /// When it ended; null while it runs.
@@ -876,7 +1018,20 @@ impl Command for ScanStart {
          when the scan is incomplete (stopped, a pass stop, the budget before the plan finished, \
          more than half the endpoints blocked, or passive replay could not check all selected \
          history) or, with --fail-on SEVERITY, when an open finding of \
-         this scan is that severity or worse. --sessions names the sessions the authorization check \
+         this scan is that severity or worse. In CI, --wait --baseline NAME --fail-on new \
+         compares the finished run with the saved baseline NAME as `teapot baselines diff` \
+         does (the baseline is checked before the scan starts, so a run that cannot be judged \
+         sends nothing) and exits 0 only when the run completed, is comparable with it, re-evaluated every \
+         finding it holds, left no work item unevaluated and found nothing new; otherwise 3, \
+         with a gate-failed entry for each cause in this order: new-findings, incomplete, \
+         incomparable (a partial run that also found something new says both). A work item is \
+         one check at one endpoint and insertion point of the scan's plan; it is unevaluated \
+         unless the check finished cleanly there, or the scan recorded why it did not apply, on \
+         a host that was not challenged; the items the baseline holds that the run did not plan \
+         count too. --allow-unevaluated N lets up to N such items count as covered, and never \
+         passes a finding of the baseline left unevaluated, a new finding, a run that did not \
+         complete or an incomparable one. The result's `baseline` holds the verdict and the diff. \
+         --sessions names the sessions the authorization check \
          compares. --macro NAME --step N scans step N of a recorded macro instead of flows of \
          history (no target, --passive or --sessions with it): the steps before it run first in the \
          job (an admission and a unit each, the same session and budget) and bind the values step N \
@@ -925,6 +1080,7 @@ impl Command for ScanStart {
         "methods",
         "findings",
         "passive",
+        "baseline",
         "started",
         "ended",
     ])
@@ -950,8 +1106,11 @@ impl Command for ScanStart {
         ArgHint::flag("rate").value_name("PER_SEC"),
         ArgHint::flag("max_requests").value_name("N"),
         ArgHint::flag("max_time").value_name("SECS"),
-        ArgHint::flag("fail_on").value_name("SEVERITY")
-            .words(&["info", "low", "medium", "high", "critical"]),
+        ArgHint::flag("fail_on").value_name("SEVERITY|new")
+            .words(&["info", "low", "medium", "high", "critical", "new"]),
+        // bn-3ba1: CI baselines.
+        ArgHint::flag("baseline").value_name("NAME"),
+        ArgHint::flag("allow_unevaluated").value_name("N"),
     ])
     .examples(&[
         Example::new(
@@ -961,6 +1120,10 @@ impl Command for ScanStart {
         Example::new(
             "Scan it within 500 requests and wait; exit 3 on a high finding or an incomplete scan",
             "teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes",
+        ),
+        Example::new(
+            "In CI: exit 3 on a new finding, an incomplete run or one not comparable with the baseline `main`",
+            "teapot scan start --wait --baseline main --fail-on new --yes",
         ),
         Example::new(
             "One check at one captured flow's endpoint",

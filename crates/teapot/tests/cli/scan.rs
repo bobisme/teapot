@@ -55,6 +55,11 @@ pub const SURFACE: Surface = Surface {
             "teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes",
             2,
         ),
+        // bn-3ba1: the CI gate (m6_5_ci_exit.rs runs it against the testbed).
+        (
+            "teapot scan start --wait --baseline main --fail-on new --yes",
+            2,
+        ),
         ("teapot scan start 412 --checks xss.reflected --yes", 2),
         (
             "teapot scan start 'host:app.example.test' --profile thorough --session alice --yes",
@@ -91,6 +96,8 @@ pub const SURFACE: Surface = Surface {
         ("teapot config list", 0),
         ("teapot jobs list --kind scan", 0),
         ("teapot projects verify", 0),
+        // bn-3ba1: the fix of `--fail-on new` without `--baseline`.
+        ("teapot baselines list", 0),
     ],
     printed_templates: &[
         ("teapot crawl start {}", "teapot-engine/tests/lab/scan.rs"),

@@ -1340,11 +1340,11 @@ pub const TOPICS: &[Topic] = &[
     // bn-3ba1: `baselines`.
     // bn-i3c1 started it with the commands that exist; bn-3ba1 owns it and
     // adds `scan start --baseline --fail-on new`, bn-3rkk `baselines diff`.
-    // m6_5_baselines.rs runs steps 2 to 8 against the testbed.
+    // m6_5_baselines.rs runs steps 2 to 10 against the testbed.
     Topic {
         name: "baselines",
-        title: "Save a scan as a CI baseline",
-        summary: "save a finished scan as a named, redacted baseline and carry it to CI as a file",
+        title: "Save a scan as a CI baseline and gate CI on it",
+        summary: "save a finished scan as a named, redacted baseline, carry it to CI as a file, and fail the build on anything new or unjudged",
         steps: &[
             step(
                 "Scan and wait: the JSON names the scan's job",
@@ -1375,6 +1375,15 @@ pub const TOPICS: &[Topic] = &[
             step(
                 "Compare them: what is new, gone, unchanged, and unevaluated (with why); a finding is gone only where `ci` evaluated it comparably",
                 "teapot baselines diff main ci",
+            ),
+            // bn-3ba1: the CI gate.
+            step(
+                "The CI gate: scan, wait, and judge the run against `main` as the diff does. Exit 0 only when it completed, is comparable with `main`, re-evaluated every finding `main` holds, left no work item (a check at an endpoint and insertion point of the scan's plan) without a recorded outcome, and found nothing new; else 3, with every cause in `scan.baseline.reason` and one gate-failed entry each, in this order: new-findings, incomplete, incomparable (why it is incomplete is in `scan.baseline.incomplete`). An unknown or damaged baseline is exit 1 before anything is sent",
+                "teapot scan start --wait --baseline main --fail-on new --yes",
+            ),
+            step(
+                "Let up to N work items stay unevaluated (an errored check, one the scan never reached, one `main` holds that this run did not plan) and still pass; it never passes a finding of `main` left unevaluated, a new finding, a run that did not complete or one that is not comparable",
+                "teapot scan start --wait --baseline main --fail-on new --allow-unevaluated 5 --yes",
             ),
         ],
     },

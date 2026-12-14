@@ -146,7 +146,9 @@ mod m6_5_api_import;
 mod m6_5_api_infer;
 // bn-3907: api diff.
 mod m6_5_api_diff;
-// bn-3czy: engine pipe.
 mod m6_5_baselines;
 mod m6_5_baselines_diff;
+// bn-3ba1: scan start --baseline NAME --fail-on new.
+mod m6_5_ci_exit;
+// bn-3czy: engine pipe.
 mod m6_5_engine_pipe;

@@ -29,7 +29,7 @@ checks          the bundled checks, a passive or active check of your own, and l
 agents          the output contract, exit codes and how to find any command's shape
 api             import a description, see what the flows show that it does not document, and what it documents that no flow reached
 tokens          read a token's header and claims, unverified, pick one when a flow holds several, change it, sign it with your own key and look for its HMAC secret in your word list
-baselines       save a finished scan as a named, redacted baseline and carry it to CI as a file
+baselines       save a finished scan as a named, redacted baseline, carry it to CI as a file, and fail the build on anything new or unjudged
 http2           filter recorded traffic by protocol, inspect stream IDs, and export HAR
 websocket       read captured messages, pause and decide live messages, and safely inject into an existing connection
 socks           SOCKS5 CONNECT with proxy-side name resolution

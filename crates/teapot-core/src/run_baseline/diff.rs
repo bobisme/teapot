@@ -41,7 +41,8 @@
 //!
 //! A finding of A counts as comparably evaluated by B only when the two runs
 //! had the same scope, the same teapot version (the nearest record of the
-//! checks' versions a baseline has), the same profile, and the finding's
+//! checks' versions a baseline has), the same profile, the same session
+//! (bn-3ba1), and the finding's
 //! check is a member of both runs' recorded check sets, each of them whole
 //! (review th-3kjdw9): a check that only one run planned, or that a run's
 //! partial list cannot show it planned, is never compared.
@@ -66,7 +67,7 @@ use std::fmt::Write as _;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use super::{Endpoint, Finding, Point, RunBaseline, Sealed};
+use super::{Endpoint, Finding, Point, Run, RunBaseline, Sealed};
 use crate::findings::Severity;
 
 /// What a diff says of one item.
@@ -118,6 +119,9 @@ pub enum Reason {
     TeapotChanged,
     /// The runs used other scan profiles.
     ProfileChanged,
+    /// The runs sent as other sessions: what one
+    /// identity did not find another may not reach.
+    SessionChanged,
     /// The finding's check is not a member of both runs' check sets.
     CheckSetChanged,
     /// A run recorded only part of its check set (a scan of an older
@@ -142,6 +146,7 @@ impl Reason {
             Self::ScopeChanged => "scope-changed",
             Self::TeapotChanged => "teapot-changed",
             Self::ProfileChanged => "profile-changed",
+            Self::SessionChanged => "session-changed",
             Self::CheckSetChanged => "check-set-changed",
             Self::CheckSetUnknown => "check-set-unknown",
             Self::Challenged => "challenged",
@@ -158,6 +163,7 @@ impl Reason {
             Self::ScopeChanged => "the runs had other scopes",
             Self::TeapotChanged => "other teapot versions saved them, so the checks may differ",
             Self::ProfileChanged => "the runs used other scan profiles",
+            Self::SessionChanged => "the runs sent as other sessions",
             Self::CheckSetChanged => "its check is not in both runs' recorded check sets",
             Self::CheckSetUnknown => {
                 "a run recorded only part of its check set, so its check may not have been planned"
@@ -193,6 +199,12 @@ pub enum Difference {
     Methods,
     /// Whether the passive checks ran.
     Passive,
+    /// The job kind.
+    Kind,
+    /// Whether the active checks ran.
+    Active,
+    /// The session they sent as.
+    Session,
 }
 
 impl Difference {
@@ -208,6 +220,9 @@ impl Difference {
             Self::Classes => "classes",
             Self::Methods => "methods",
             Self::Passive => "passive",
+            Self::Kind => "kind",
+            Self::Active => "active",
+            Self::Session => "session",
         }
     }
 }
@@ -564,8 +579,10 @@ struct Ids {
 struct Gap {
     ids: Ids,
     scope: bool,
-    teapot: bool,
-    profile: bool,
+    /// Another teapot version, profile or session, the first in that
+    /// order: what keeps every finding from being compared once the scopes
+    /// match.
+    unlike: Option<Reason>,
 }
 
 impl Gap {
@@ -577,32 +594,27 @@ impl Gap {
                 fingerprint: a.identities.fingerprint != b.identities.fingerprint,
             },
             scope: a.run.scope != b.run.scope,
-            teapot: a.teapot != b.teapot,
-            profile: a.run.profile != b.run.profile,
+            unlike: [
+                (a.teapot != b.teapot, Reason::TeapotChanged),
+                (a.run.profile != b.run.profile, Reason::ProfileChanged),
+                (a.run.session != b.run.session, Reason::SessionChanged),
+            ]
+            .into_iter()
+            .find_map(|(differs, why)| differs.then_some(why)),
         }
     }
 
     fn differences(&self, a: &RunBaseline, b: &RunBaseline) -> Vec<Difference> {
-        let (ra, rb) = (&a.run, &b.run);
-        [
-            (
-                self.ids.shape || self.ids.point || self.ids.fingerprint,
-                Difference::Identities,
-            ),
-            (self.scope, Difference::Scope),
-            (self.teapot, Difference::Teapot),
-            (self.profile, Difference::Profile),
-            (
-                ra.checks != rb.checks || !ra.checks_whole() || !rb.checks_whole(),
-                Difference::CheckSet,
-            ),
-            (ra.classes != rb.classes, Difference::Classes),
-            (ra.methods != rb.methods, Difference::Methods),
-            (ra.passive != rb.passive, Difference::Passive),
-        ]
-        .into_iter()
-        .filter_map(|(differs, d)| differs.then_some(d))
-        .collect()
+        let mut out = Vec::new();
+        if self.ids.shape || self.ids.point || self.ids.fingerprint {
+            out.push(Difference::Identities);
+        }
+        if a.teapot != b.teapot {
+            out.push(Difference::Teapot);
+        }
+        out.extend(run_differences(&a.run, &b.run));
+        out.sort_unstable();
+        out
     }
 
     /// What keeps a finding of `check` from being compared, whoever
@@ -610,10 +622,8 @@ impl Gap {
     fn finding(&self, a: &View<'_>, b: &View<'_>, check: &str) -> Option<Reason> {
         if self.scope {
             Some(Reason::ScopeChanged)
-        } else if self.teapot {
-            Some(Reason::TeapotChanged)
-        } else if self.profile {
-            Some(Reason::ProfileChanged)
+        } else if self.unlike.is_some() {
+            self.unlike
         } else if !a.baseline.run.checks_whole() || !b.baseline.run.checks_whole() {
             Some(Reason::CheckSetUnknown)
         } else if !(a.in_check_set(check) && b.in_check_set(check)) {
@@ -624,6 +634,58 @@ impl Gap {
             None
         }
     }
+}
+
+/// How two runs' [`Run`]s differ in what they were asked to do (bn-3ba1,
+/// review th-vhtyz3).
+///
+/// Fail closed: every field of `Run` is compared unless it is listed below
+/// as an outcome. `Run` is destructured whole, so a field added to it later
+/// does not compile here until it is put on one side or the other.
+///
+/// Not compared, because they say how the run went, not what it tested;
+/// the CI gate judges them as completeness and coverage, and the diff
+/// reads them per item: `state`, `end_reason`, `complete`, `incomplete`,
+/// `planned`, `progress` and `challenged`. `checks_partial` is compared with
+/// `checks` (a partial set is never the same set). `teapot` and the
+/// identity versions are fields of [`RunBaseline`], compared by [`Gap`].
+fn run_differences(a: &Run, b: &Run) -> Vec<Difference> {
+    let Run {
+        kind,
+        state: _,
+        end_reason: _,
+        complete: _,
+        incomplete: _,
+        profile,
+        active,
+        passive,
+        checks,
+        checks_partial: _,
+        classes,
+        methods,
+        session,
+        scope,
+        planned: _,
+        progress: _,
+        challenged: _,
+    } = a;
+    [
+        (*kind != b.kind, Difference::Kind),
+        (*scope != b.scope, Difference::Scope),
+        (*profile != b.profile, Difference::Profile),
+        (
+            *checks != b.checks || !a.checks_whole() || !b.checks_whole(),
+            Difference::CheckSet,
+        ),
+        (*classes != b.classes, Difference::Classes),
+        (*methods != b.methods, Difference::Methods),
+        (*passive != b.passive, Difference::Passive),
+        (*active != b.active, Difference::Active),
+        (*session != b.session, Difference::Session),
+    ]
+    .into_iter()
+    .filter_map(|(differs, d)| differs.then_some(d))
+    .collect()
 }
 
 /// The class of an item from whether each run evaluated it: new, unchanged
@@ -1328,7 +1390,7 @@ mod tests {
     #[test]
     fn a_changed_scope_profile_or_teapot_marks_nothing_gone() {
         type Change = fn(&mut RunBaseline);
-        let cases: [(Change, Reason, Difference); 3] = [
+        let cases: [(Change, Reason, Difference); 4] = [
             (
                 |b| b.run.scope.push("10.0.0.1".to_owned()),
                 Reason::ScopeChanged,
@@ -1343,6 +1405,12 @@ mod tests {
                 |b| "0.2.0".clone_into(&mut b.teapot),
                 Reason::TeapotChanged,
                 Difference::Teapot,
+            ),
+            // bn-3ba1 (review th-vhtyz3): another identity.
+            (
+                |b| b.run.session = Some("anon".to_owned()),
+                Reason::SessionChanged,
+                Difference::Session,
             ),
         ];
         for (change, reason, difference) in cases {
@@ -1361,6 +1429,82 @@ mod tests {
             assert_eq!((n.class, n.reason), (Class::New, Some(reason)));
             assert_eq!(class_of(&d, CHECK, E1, Some(P)).class, Class::Unchanged);
         }
+    }
+
+    /// bn-3ba1 (review th-vhtyz3): every field of `Run` that says what the
+    /// run was asked to do gives its own difference; the outcome fields give
+    /// none. A field added to `Run` does not compile in `run_differences`
+    /// until it is classed.
+    #[test]
+    fn each_compared_run_field_gives_its_difference_and_outcomes_give_none() {
+        type Change = fn(&mut Run);
+        let compared: [(Change, Difference); 9] = [
+            (|r| "fuzz".clone_into(&mut r.kind), Difference::Kind),
+            (|r| r.scope.push("10.0.0.1".to_owned()), Difference::Scope),
+            (|r| "quick".clone_into(&mut r.profile), Difference::Profile),
+            (|r| r.checks.retain(|c| c == CHECK), Difference::CheckSet),
+            (|r| r.classes.push("body".to_owned()), Difference::Classes),
+            (|r| "all".clone_into(&mut r.methods), Difference::Methods),
+            (|r| r.passive = true, Difference::Passive),
+            // The reviewer's reproducers: `--passive` without `--active`,
+            // and another `--session`.
+            (|r| r.active = false, Difference::Active),
+            (
+                |r| r.session = Some("member".to_owned()),
+                Difference::Session,
+            ),
+        ];
+        for (change, difference) in compared {
+            let mut b = run();
+            change(&mut b);
+            assert_eq!(run_differences(&run(), &b), [difference], "{difference:?}");
+            assert_eq!(run_differences(&b, &run()), [difference], "{difference:?}");
+        }
+        let partial = Run {
+            checks_partial: Some(true),
+            ..run()
+        };
+        assert_eq!(run_differences(&run(), &partial), [Difference::CheckSet]);
+        let outcomes = Run {
+            state: "stopped".to_owned(),
+            end_reason: Some("operator".to_owned()),
+            complete: false,
+            incomplete: Some("stopped".to_owned()),
+            planned: Planned {
+                endpoints: 9,
+                points: 9,
+                work: 9,
+            },
+            progress: Progress {
+                work_ran: 3,
+                ..Progress::default()
+            },
+            challenged: Challenged {
+                hosts: vec!["127.0.0.1".to_owned()],
+                partial: false,
+            },
+            ..run()
+        };
+        assert_eq!(run_differences(&run(), &outcomes), []);
+    }
+
+    /// bn-3ba1: a passive-only rerun of an active baseline is incomparable,
+    /// and another session marks no finding gone.
+    #[test]
+    fn another_session_or_no_active_checks_is_incomparable_and_marks_nothing_gone() {
+        let mut b = a();
+        b.run.session = Some("anon".to_owned());
+        b.findings.clear();
+        let d = run_diff(a(), b);
+        assert_eq!(d.status, Status::Incomparable);
+        assert_eq!(d.differences, [Difference::Session]);
+        assert_eq!(d.counts.findings.gone, 0);
+        let mut b = a();
+        b.run.active = false;
+        b.run.passive = true;
+        let d = run_diff(a(), b);
+        assert_eq!(d.status, Status::Incomparable);
+        assert_eq!(d.differences, [Difference::Passive, Difference::Active]);
     }
 
     #[test]

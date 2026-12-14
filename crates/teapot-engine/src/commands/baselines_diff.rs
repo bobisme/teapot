@@ -27,8 +27,9 @@ use super::findings::{reader, sql_error};
 use super::projects::ProjectCtx;
 use crate::engine::EngineCtx;
 
-/// Loads and seals the baseline `name`.
-fn sealed(conn: &Connection, name: &str) -> Result<Sealed, CommandError> {
+/// Loads and seals the baseline `name` (bn-3ba1's `scan start --baseline`
+/// reads it so too).
+pub(super) fn sealed(conn: &Connection, name: &str) -> Result<Sealed, CommandError> {
     teapot_store::run_baselines::load(conn, name)
         .map_err(|e| store_error(&e))?
         .ok_or_else(|| unknown(name))?

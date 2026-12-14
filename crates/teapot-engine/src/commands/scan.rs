@@ -131,6 +131,45 @@ fn usage(reason: &'static str, message: impl Into<String>) -> CommandError {
 
 // ---- The flags ----------------------------------------------------------------------
 
+/// `--fail-on`: a severity, or bn-3ba1's `new` (with `--baseline`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailOn {
+    /// An open finding of this severity or worse.
+    At(Severity),
+    /// The run judged against `--baseline` (`super::scan_baseline`).
+    New,
+}
+
+impl FailOn {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::At(s) => s.as_str(),
+            Self::New => "new",
+        }
+    }
+}
+
+/// bn-3ba1: what goes with `--fail-on new`, `--baseline` and
+/// `--allow-unevaluated` (usage, exit 1; nothing read, nothing sent).
+fn baseline_flags(args: &ScanStartArgs, fail_on: Option<FailOn>) -> Result<(), CommandError> {
+    let new = fail_on == Some(FailOn::New);
+    if new && args.baseline.is_none() {
+        return Err(usage(
+            reasons::NEW_WITHOUT_BASELINE,
+            "--fail-on new judges the run against a saved baseline, so it needs --baseline NAME",
+        )
+        .with_fix("teapot baselines list"));
+    }
+    if !new && (args.baseline.is_some() || args.allow_unevaluated.is_some()) {
+        return Err(usage(
+            reasons::BASELINE_WITHOUT_NEW,
+            "--baseline and --allow-unevaluated judge the run for --fail-on new, so they need \
+             --wait --fail-on new",
+        ));
+    }
+    Ok(())
+}
+
 /// The options after the flags and `[scan]`.
 struct Flags {
     profile: Profile,
@@ -139,7 +178,7 @@ struct Flags {
     headers: Vec<String>,
     // bn-zjj3: `[scan] repro-max`.
     repro_max: u32,
-    fail_on: Option<Severity>,
+    fail_on: Option<FailOn>,
     active: bool,
     passive: bool,
 }
@@ -157,17 +196,24 @@ fn flags(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Flags, CommandError> {
         .fail_on
         .as_deref()
         .map(|w| {
-            w.trim().parse::<Severity>().map_err(|_| {
+            let w = w.trim();
+            if w.eq_ignore_ascii_case("new") {
+                return Ok(FailOn::New);
+            }
+            w.parse::<Severity>().map(FailOn::At).map_err(|_| {
                 usage(
                     "bad-severity",
                     format!(
-                        "--fail-on takes info, low, medium, high or critical, not `{}`",
+                        "--fail-on takes info, low, medium, high, critical or new (with \
+                         --baseline), not `{}`",
                         clip(w)
                     ),
                 )
             })
         })
         .transpose()?;
+    // bn-3ba1:
+    baseline_flags(args, fail_on)?;
     if fail_on.is_some() && !args.wait {
         return Err(usage(
             "fail-on-without-wait",
@@ -751,7 +797,7 @@ struct Prepared {
     job: ScanJob,
     spec: JobSpec,
     advice: Vec<Advice>,
-    fail_on: Option<Severity>,
+    fail_on: Option<FailOn>,
     exact: u64,
 }
 
@@ -767,6 +813,8 @@ fn methods_command(args: &ScanStartArgs, known: &Known) -> Option<CommandLine> {
             dry_run: false,
             wait: false,
             fail_on: None,
+            baseline: None,
+            allow_unevaluated: None,
             ..args.clone()
         },
         known,
@@ -788,6 +836,8 @@ fn thorough_command(args: &ScanStartArgs, plan: &ScanPlan, known: &Known) -> Opt
             dry_run: false,
             wait: false,
             fail_on: None,
+            baseline: None,
+            allow_unevaluated: None,
             ..args.clone()
         },
         known,
@@ -1158,7 +1208,7 @@ fn finish(
             max_requests: budget.max_requests,
             max_time_secs: budget.max_time.as_secs(),
             rate: args.rate,
-            fail_on: flags.fail_on.map(|s| s.as_str().to_owned()),
+            fail_on: flags.fail_on.map(|f| f.as_str().to_owned()),
             sessions: args.sessions.as_deref().map_or_else(Vec::new, |s| {
                 s.split(',')
                     .map(str::trim)
@@ -1231,6 +1281,7 @@ fn finish(
         started: None,
         ended: None,
         macro_run: link.as_ref().map(|l| l.counts()),
+        baseline: None,
     };
     let exact = plan
         .estimate()
@@ -1744,18 +1795,45 @@ fn nothing_to_scan(prepared: &Prepared) -> CommandError {
     )
 }
 
+/// bn-3ba1: `--baseline NAME`, read before the scan starts.
+struct Judged {
+    baseline: teapot_core::run_baseline::Sealed,
+    /// The work items of the plan the job runs (review th-38zkag: taken
+    /// from the plan, never inferred from rows).
+    planned: super::scan_baseline::Planned,
+    allowed: u64,
+}
+
 /// `--wait`'s gates on the ended scan: `findings` first, then
-/// `incomplete`.
+/// `incomplete`. With `--fail-on new` (bn-3ba1), the run judged against
+/// the baseline instead: one gate for each cause, in the verdict's order
+/// (`super::scan_baseline`).
 fn gated(
     ctx: &EngineCtx,
     mut reply: Reply<ScanReport>,
     report: &ScanReport,
-    fail_on: Option<Severity>,
+    fail_on: Option<FailOn>,
+    judged: Option<&Judged>,
 ) -> Result<Reply<ScanReport>, CommandError> {
     let id = report.job.unwrap_or_default();
+    if let Some(j) = judged {
+        let verdict = super::scan_baseline::judge(
+            ctx,
+            id,
+            &j.baseline,
+            &j.planned,
+            j.allowed,
+            ctx.clock.now_utc(),
+        );
+        for (reason, message) in super::scan_baseline::causes(id, &verdict) {
+            reply = reply.fail_gate(reason, message);
+        }
+        reply.value.baseline = Some(Box::new(verdict));
+        return Ok(reply);
+    }
     let failing = match fail_on {
-        Some(threshold) => Some((threshold, failing(ctx, id, threshold)?)),
-        None => None,
+        Some(FailOn::At(threshold)) => Some((threshold, failing(ctx, id, threshold)?)),
+        Some(FailOn::New) | None => None,
     };
     if let Some((threshold, n)) = failing.filter(|(_, n)| *n > 0) {
         reply = reply.fail_gate(
@@ -1790,6 +1868,17 @@ fn gated(
 #[allow(clippy::too_many_lines)]
 async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>, CommandError> {
     let prepared = prepare(ctx, &args).await?;
+    // bn-3ba1: the baseline is read before anything is sent, so a CI run
+    // that cannot be judged sends nothing. Boxed: it is held across the
+    // wait, and the start future stays small.
+    let judged = match args.baseline.as_deref() {
+        Some(name) if prepared.fail_on == Some(FailOn::New) => Some(Box::new(Judged {
+            baseline: super::scan_baseline::load(ctx, name)?,
+            planned: super::scan_baseline::Planned::of(&prepared.job.plan),
+            allowed: args.allow_unevaluated.unwrap_or(0),
+        })),
+        _ => None,
+    };
     if args.dry_run {
         return Ok(dry_run(&prepared));
     }
@@ -1884,7 +1973,7 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
     challenge_result(
         ctx,
         id,
-        gated(ctx, reply, &report, fail_on).map(|reply| {
+        gated(ctx, reply, &report, fail_on, judged.as_deref()).map(|reply| {
             reply.next(CommandLine::with_ids(
                 "teapot findings list --job {}",
                 &[&id],
@@ -2038,6 +2127,7 @@ fn empty(row: &JobRow) -> ScanReport {
         started: None,
         ended: None,
         macro_run: None,
+        baseline: None,
     }
 }
 
