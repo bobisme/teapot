@@ -1297,3 +1297,11 @@
 1797238721842539	teapot-lead	itc:AQ		item.move	bn-3hnr	{"reason":"feat: teapot api import reads local OpenAPI 3, Swagger 2, Postman and GraphQL introspection files under one budget charged as reading happens, never follows a reference to another file or URL, stores them atomically and idempotently in schema v13, and sitemap show lists the imported operations nobody reached as unseen (bn-3hnr)","state":"done"}	blake3:6SKdqVTrtV8922OIhDGyxG4EE-HdBUqqbMF5rhCJX68
 1797238727773032	teapot-lead	itc:AQ		item.create	bn-130m	{"description":"Review cr-2xjsjy for bn-3hnr was approved with 1 open non-blocking thread(s) (risk:medium/low under the security-review severity gate). Fix them here.\n\n- th-q02kh8 (crates/teapot-store/src/api_docs.rs:547)\n\nRead them with: maw exec bn-3hnr -- seal review cr-2xjsjy (before the merge) or seal review cr-2xjsjy (after it).","kind":"task","labels":["review"],"title":"Follow-ups from security review cr-2xjsjy (bn-3hnr)"}	blake3:Ff7AESGRhxflg1TYf3nX4U0tmEXNQpdH03c9Qn-uBF0
 1797238727871891	teapot-lead	itc:AQ		item.comment	bn-3hnr	{"body":"Open non-blocking threads from cr-2xjsjy filed as follow-up: bn-130m"}	blake3:rbhhoeEAsgRauhDf-6j6AGRsC7OoxKFdsYv9GMPd3bg
+1797238766733866	teapot-lead	itc:AQ		item.move	bn-i3c1	{"state":"doing"}	blake3:X1VwqxcnvCdflN98hERLARoIJqehKEvAmzCh4FekBsE
+1797238766750954	teapot-lead	itc:AQ		item.assign	bn-i3c1	{"action":"assign","agent":"teapot-lead"}	blake3:VSzYQjkhTxieVFUlQ_nqvawYFa9wUiWAj7lYZUzYKsE
+1797238769398593	teapot-lead	itc:AQ		item.move	bn-2u1k	{"state":"doing"}	blake3:8EpnVtYV7MVMk6sv94VVgDeFw6m7zvc8Nbuf2Iz83z0
+1797238769421993	teapot-lead	itc:AQ		item.assign	bn-2u1k	{"action":"assign","agent":"teapot-lead"}	blake3:-xAwfhy3lIwP6SjCjfVuFLueDvPZwfjsfIy2jsL1qqo
+1797238772117900	teapot-lead	itc:AQ		item.move	bn-cr34	{"state":"doing"}	blake3:_2CVzrQwy7bUmMMlxaDSuyqN7cvqZFD016Kgm9k-4eE
+1797238772140237	teapot-lead	itc:AQ		item.assign	bn-cr34	{"action":"assign","agent":"teapot-lead"}	blake3:SLE7GH3IYqR-iQbuLcHMuaPW_cgx738q4ZqK8pyUfdY
+1797238774918140	teapot-lead	itc:AQ		item.move	bn-dmw5	{"state":"doing"}	blake3:AOw5sA_0x3j9BwfDMbTQsKhEMDfP8ISiX3i1wRXoUzs
+1797238774932154	teapot-lead	itc:AQ		item.assign	bn-dmw5	{"action":"assign","agent":"teapot-lead"}	blake3:Q7xwluSf64soiJmSg1Jp0WI2JegHs7ry5oGDNDX_yUw
