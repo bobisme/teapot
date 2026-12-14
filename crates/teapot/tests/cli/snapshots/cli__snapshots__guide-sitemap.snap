@@ -13,8 +13,11 @@ Inspect captured endpoints and parameters
 3. Add the operations of an API description you were given (OpenAPI, Swagger, Postman or a saved GraphQL schema): the tree then lists the ones no captured flow has reached as `unseen`
    teapot api import ./openapi.yaml
 
-4. The flows of one endpoint (the shape key is in the JSON)
+4. Write an OpenAPI description of what the captured flows show (teapot's own scans and fuzzing are not read; credentials are never an example)
+   teapot api infer app.example.test --output api.json
+
+5. The flows of one endpoint (the shape key is in the JSON)
    teapot flows list shape:s1-0123456789abcdef0123456789abcdef
 
-5. Every parameter seen, where it appears and sample values (credentials masked)
+6. Every parameter seen, where it appears and sample values (credentials masked)
    teapot params list --host app.example.test

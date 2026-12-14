@@ -593,6 +593,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "stores the operations an API description file names; it reads one local file, sends nothing, follows no reference to another file or URL, and changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
     ),
     // bn-2u1k: api infer --output.
+    (
+        "api.infer",
+        "reads captured flows and may write an operator-chosen description file; it sends nothing and changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
+    ),
     // bn-3907: api diff (raises leads).
     // bn-2bvs: params discover.
     // bn-2znx: token edit|sign --output (and --apply of bn-2r2w).

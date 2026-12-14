@@ -292,6 +292,7 @@ pub const ALL: &[Describe] = &[
     // bn-3hnr: api import.
     CommandInfo::of::<api_import::ApiImport>,
     // bn-2u1k: api infer.
+    CommandInfo::of::<api_infer::ApiInfer>,
     // bn-3907: api diff.
     // bn-2bvs: params discover.
     // bn-1m2s: discovery results, if a command is needed.
@@ -1084,3 +1085,5 @@ pub mod intercept_ws;
 // M6.5 (notes/m6-5-layout.md): ownership in each module.
 // bn-3hnr: api import.
 pub mod api_import;
+// bn-2u1k: api infer.
+pub mod api_infer;

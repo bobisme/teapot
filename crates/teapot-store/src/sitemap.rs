@@ -239,7 +239,19 @@ pub fn sample_is_sensitive(location: Location, name: &str, value: &str) -> bool 
     {
         return true;
     }
-    redactor.scrub(value.as_bytes()) != value.as_bytes()
+    text_is_secret(value)
+}
+
+/// True when the export redaction rules find a secret in `text`.
+///
+/// bn-2u1k (review th-5saxbb): a secret format, a `Bearer` or `Basic`
+/// credential, the value after a sensitive name, a `user:secret@` token:
+/// the value half of [`sample_is_sensitive`]. `api infer` judges every
+/// name, path segment, media type, session and host it takes from a flow by
+/// it.
+#[must_use]
+pub fn text_is_secret(text: &str) -> bool {
+    redactor().scrub(text.as_bytes()) != text.as_bytes()
 }
 
 fn redactor() -> &'static Redactor {

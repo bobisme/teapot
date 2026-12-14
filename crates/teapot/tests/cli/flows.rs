@@ -190,6 +190,16 @@ fn put(tx: &Sender, flow: &Flow) {
             }),
         );
     }
+    // bn-2u1k: `api infer` attributes operations to sessions.
+    if let Some(session) = &flow.annotations.session {
+        send(
+            tx,
+            Record::Annotate(Annotation {
+                flow: id,
+                change: AnnotationChange::Session(Some(session.clone())),
+            }),
+        );
+    }
     send(
         tx,
         Record::FlowEnd(FlowEnd {

@@ -1169,6 +1169,14 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/api_doc/postman.rs", "value", SLICE),
     ("teapot-core/src/api_doc/postman.rs", "split", SLICE),
     ("teapot-core/src/api_doc/tree.rs", "is_float", SLICE),
+    // bn-2u1k: core::api_infer caps the sessions and media types it keeps,
+    // slices templates at the braces it finds, and rolls a JSON path back to
+    // the mark it took.
+    ("teapot-core/src/api_infer/mod.rs", "clip", CAP),
+    ("teapot-core/src/api_infer/mod.rs", "erase", SLICE),
+    ("teapot-core/src/api_infer/mod.rs", "path_items", SLICE),
+    ("teapot-core/src/api_infer/schema.rs", "visit_seq", SLICE),
+    ("teapot-core/src/api_infer/schema.rs", "visit_map", SLICE),
     (
         "teapot-engine/src/commands/authz_matrix.rs",
         "cut_prefix",

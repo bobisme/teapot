@@ -102,6 +102,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub use normal::parse_server;
+// bn-2u1k: `core::api_infer` spells its templates' patterns by the same rule.
+pub(crate) use normal::pattern;
 
 /// The limits [`parse`] enforces; see the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

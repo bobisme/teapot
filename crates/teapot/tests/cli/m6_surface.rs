@@ -17,7 +17,8 @@ pub const SURFACES: &[&Surface] = &[
     // bn-3hnr: api import (`m6_5_api_import.rs`).
     &crate::m6_5_api_import::SURFACE,
     // bn-1r35: api import from a URL.
-    // bn-2u1k: api infer.
+    // bn-2u1k: api infer (`m6_5_api_infer.rs`).
+    &crate::m6_5_api_infer::SURFACE,
     // bn-3907: api diff.
     // bn-35go: crawl start --from-api.
     // bn-2bvs: params discover.

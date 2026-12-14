@@ -2,13 +2,14 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-import
+import, infer
 
 Usage: teapot api [OPTIONS] <COMMAND>
 
 Commands:
   import  Import an API description (OpenAPI, Swagger, Postman, GraphQL) as
           known operations
+  infer   Write an OpenAPI description of the API the captured flows show
   help    Print this message or the help of the given subcommand(s)
 
 Options:

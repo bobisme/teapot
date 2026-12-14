@@ -136,3 +136,5 @@ mod owner_watch;
 
 // M6.5 (notes/m6-5-layout.md): one test module per feature or suite.
 mod m6_5_api_import;
+// bn-2u1k: api infer.
+mod m6_5_api_infer;

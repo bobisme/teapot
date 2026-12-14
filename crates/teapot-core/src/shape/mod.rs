@@ -1034,3 +1034,22 @@ pub fn canonical_host(host: &str) -> String {
 pub fn path_template(path: &[u8]) -> String {
     path::template(path).text
 }
+
+/// bn-2u1k: whether a name (a query or form name, a JSON object key) is
+/// itself variable.
+///
+/// It is the rule that writes such a name `{id}` in [`Param::shape_name`]
+/// (module docs, "Which segments are parameters"). `core::api_infer` folds
+/// the values under such keys into one `additionalProperties` schema, as the
+/// shape key folds them into one name.
+#[must_use]
+pub fn is_variable_name(name: &str) -> bool {
+    path::is_variable_name(name.as_bytes())
+}
+
+/// bn-2u1k: `%XX` decoded to its byte, as path segments are decoded (`+`
+/// stays): `core::api_infer` judges a segment's decoded text too.
+#[must_use]
+pub fn percent_decode(raw: &[u8]) -> Vec<u8> {
+    path::percent_decode(raw)
+}

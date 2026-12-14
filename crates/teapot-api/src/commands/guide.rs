@@ -956,6 +956,11 @@ pub const TOPICS: &[Topic] = &[
                 "Add the operations of an API description you were given (OpenAPI, Swagger, Postman or a saved GraphQL schema): the tree then lists the ones no captured flow has reached as `unseen`",
                 "teapot api import ./openapi.yaml",
             ),
+            // bn-2u1k: api infer (bn-3907's `api` topic may take it over).
+            step(
+                "Write an OpenAPI description of what the captured flows show (teapot's own scans and fuzzing are not read; credentials are never an example)",
+                "teapot api infer app.example.test --output api.json",
+            ),
             step(
                 "The flows of one endpoint (the shape key is in the JSON)",
                 "teapot flows list shape:s1-0123456789abcdef0123456789abcdef",

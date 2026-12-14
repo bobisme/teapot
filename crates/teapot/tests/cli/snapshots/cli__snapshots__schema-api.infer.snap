@@ -1,0 +1,341 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "ApiInferArgs": {
+        "description": "Arguments of `teapot api infer`.",
+        "properties": {
+          "host": {
+            "default": null,
+            "description": "The host to describe (any scheme and port), as `sitemap show` names\nit. Without it the flows must all be on one host.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output": {
+            "default": null,
+            "description": "Write the description to this file (mode 0600, a regular file there\nis replaced) instead of standard output. A relative path is relative\nto where you run teapot.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/ApiInferArgs"
+  },
+  "command": "api infer",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "api.infer",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ApiInferred": {
+        "description": "What `api infer` read and wrote.",
+        "properties": {
+          "bodies_not_read": {
+            "description": "Bodies not described: cut, over 1 MiB, or not the JSON they claimed\nto be.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytes": {
+            "description": "Bytes of the document.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "content": {
+            "description": "The document, without `--output` (at most 4 MiB). Text output prints\nit alone, as the file would hold it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "excluded_active": {
+            "description": "Flows not read because teapot's own active work sent them (scan,\nfuzz, race and minimise flows): they carry payloads, not the\napplication's own requests.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "excluded_other": {
+            "description": "Other flows not read: an origin or state this build does not know,\na request teapot refused, a flow still in flight, a malformed or\npassed-through one, or a method or target a description cannot hold.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flows": {
+            "description": "Flows of the host read.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "host": {
+            "description": "The host described (canonical form); none when no flow was read and\nnone was named. Target text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "masked_examples": {
+            "description": "Examples written as `[REDACTED]` because every value seen there\nlooked like a credential.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "description": "The file's mode, with `--output`: always `0600`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "openapi": {
+            "description": "The `OpenAPI` version of the document: `3.1.0`.",
+            "type": "string"
+          },
+          "operations": {
+            "description": "Operations described: a method on a path.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "parameters": {
+            "description": "Parameters of all of them (path, query, header, cookie and body\nfields).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "The file written, with `--output`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "openapi",
+          "flows",
+          "excluded_active",
+          "excluded_other",
+          "bodies_not_read",
+          "operations",
+          "parameters",
+          "masked_examples",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "api": {
+        "$ref": "#/$defs/ApiInferred"
+      }
+    },
+    "required": [
+      "api",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Write an OpenAPI description of the API the captured flows show"
+}

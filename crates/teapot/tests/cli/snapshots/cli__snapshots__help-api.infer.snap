@@ -1,0 +1,91 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Write an OpenAPI description of the API the captured flows show
+
+Usage: teapot api infer [OPTIONS] [HOST]
+
+Arguments:
+  [HOST]  The host to describe (any scheme and port), as `sitemap show` names
+          it. Without it the flows must all be on one host.
+
+Options:
+  -o, --output <FILE>  Write the description to this file (mode 0600, a regular
+                       file there is replaced) instead of standard output. A
+                       relative path is relative to where you run teapot.
+  -h, --help           Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+Reads the captured flows of one host and writes an OpenAPI 3.1 description
+(JSON) of what they show: each method and path template as the site map names it
+(`/orders/{id}`), its query, header, cookie and path parameters with the type
+their values have, request and response schemas folded from every JSON, form and
+multipart body seen (a field present in only some bodies is optional, a field
+seen with several types lists them all), the responses by status, and the
+sessions that reached each operation.
+
+The same flows give the same document whatever order they were captured in.
+Flows that teapot's own scans, fuzzing, races and minimisation sent are never
+read, so their payloads are never described; nor are the browser's own calls,
+challenged or refused requests and flows still in flight.
+
+Each example is the smallest value seen that the export redaction rules do not
+call a credential (every cookie, authorization and token-like names, secret
+formats); where every value was one, the example is `[REDACTED]`.
+
+The same rules judge every other text taken from a flow: a path segment that
+holds a secret is written `{secret}`, a parameter, field or JSON name or a
+session `[REDACTED]`, a media type `application/x-redacted`, and a host is not
+written at all; every string is checked again as the document is written, and
+one that still holds a secret fails the command.
+
+The work has limits, charged as flows are read: 100,000 flows, 256 MiB of
+bodies, 2,000 operations, 512 parameters an operation, 16 MiB of description and
+a 32 MiB document; past one the command fails and writes nothing. Without HOST
+the flows must all be on one host.
+
+With --output the file is created mode 0600 (a regular file there is replaced);
+without it the document is printed alone on standard output, at most 4 MiB.
+Nothing is sent. It works with no engine running. A relative --output is
+relative to where you run teapot, also when an engine writes it.
+
+Examples:
+  # Describe what the captured flows show of one host
+  teapot api infer app.example.test
+
+  # Write it to a file
+  teapot api infer app.example.test --output api.json
+
+Agent workflow:
+  # See the endpoints captured
+  teapot sitemap show app.example.test
+
+  # Write their description
+  teapot api infer app.example.test -o api.json --json
+  {"api":{"host":"app.example.test","openapi":"3.1.0","flows":42,"excluded_active":0,"excluded_other":0,"bodies_not_read":0,"operations":9,"parameters":23,"masked_examples":2,"bytes":18234,"path":"/home/me/api.json","mode":"0600"},"advice":[...]}
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

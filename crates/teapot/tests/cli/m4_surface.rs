@@ -544,6 +544,8 @@ const DISCOVERY_WALK: &[(&str, i32)] = &[
     ("teapot sitemap show app.example.test", 0),
     // bn-3hnr: the walk puts a small description in the working directory.
     ("teapot api import ./openapi.yaml", 0),
+    // bn-2u1k: the walk's flows are on one host.
+    ("teapot api infer app.example.test --output api.json", 0),
     (
         "teapot flows list shape:s1-0123456789abcdef0123456789abcdef",
         0,

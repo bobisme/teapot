@@ -13,6 +13,8 @@
 // minimise, points, scan; owners in each file.
 // bn-3hnr (M6.5, notes/m6-5-layout.md): supplied API descriptions.
 pub mod api_doc;
+// bn-2u1k (M6.5, notes/m6-5-layout.md): API descriptions inferred from flows.
+pub mod api_infer;
 pub mod authz;
 pub mod baseline;
 pub mod challenge;

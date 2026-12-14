@@ -1142,6 +1142,14 @@ expression: pretty(&listing)
       "summary": "Import an API description (OpenAPI, Swagger, Postman, GraphQL) as known operations"
     },
     {
+      "command": "api infer",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "api.infer",
+      "streaming": false,
+      "summary": "Write an OpenAPI description of the API the captured flows show"
+    },
+    {
       "command": "token decode",
       "destructive": 1,
       "effect": "read-only",

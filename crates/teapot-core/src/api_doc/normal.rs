@@ -223,7 +223,7 @@ pub(super) fn template(base: &str, path: &str) -> Option<String> {
 /// `{*}`; a literal segment is what `crate::shape::path_template` makes of
 /// it (`42` is `{id}`, `a b` is `a%20b`). The pattern never holds `{*}`
 /// otherwise: the site map writes `{` of a literal as `%7B`.
-pub(super) fn pattern(template: &str) -> String {
+pub fn pattern(template: &str) -> String {
     let mut out = String::new();
     for segment in template.split('/').filter(|s| !s.is_empty()) {
         if segment.contains('{') {
