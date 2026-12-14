@@ -590,7 +590,7 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // bn-3hnr: api import (file, and the URL form of bn-1r35).
     (
         "api.import",
-        "stores the operations an API description file names; it reads one local file, sends nothing, follows no reference to another file or URL, and changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
+        "stores the operations an API description names; a file is read and nothing is sent; a URL is fetched with one bounded GET (or, with --graphql, one introspection POST), the request and each redirect hop judged by scope and the pass and spending a unit; no reference to another file or URL is followed, and it changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
     ),
     // bn-2u1k: api infer --output.
     (

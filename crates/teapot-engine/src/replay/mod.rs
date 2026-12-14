@@ -59,7 +59,9 @@
 //! unit and its own flow whose parent is the previous hop's flow. A hop a
 //! check refuses is not sent; the redirect response stays in its flow and
 //! the refusal is in [`Replayed::follow_refused`]. See `send` for how the
-//! next request is built.
+//! next request is built. A client made with
+//! [`ReplayClient::with_no_downgrade`] (bn-1r35, `api import URL`) refuses a
+//! hop from `https` to `http` the same way, before it is resolved.
 //!
 //! # Sessions (bn-wef0)
 //!
@@ -433,6 +435,11 @@ pub struct ReplaySettings {
     /// Optional hard response-body ceiling. Unlike `capture_cap`, crossing
     /// this stops the read and closes the exchange instead of draining it.
     pub hard_response_cap: Option<u64>,
+    /// bn-1r35: a redirect from `https` to `http` is not followed: the hop
+    /// is refused before anything is resolved or sent
+    /// ([`ReplayClient::with_no_downgrade`]). Off by default, where such a
+    /// hop is followed with its credentials removed.
+    pub refuse_downgrade: bool,
     /// Head limits for reading the response.
     pub limits: Limits,
     /// How long one capture record may wait for room in the writer's queue.
@@ -450,6 +457,7 @@ impl ReplaySettings {
             time,
             capture_cap: DEFAULT_CAPTURE_CAP,
             hard_response_cap: None,
+            refuse_downgrade: false,
             limits: Limits::default(),
             capture_give_up: Duration::from_secs(30),
             piece: 64 * 1024,
@@ -785,6 +793,17 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         let mut client = self.clone();
         client.settings.capture_cap = client.settings.capture_cap.min(limit);
         client.settings.hard_response_cap = Some(limit);
+        client
+    }
+
+    /// bn-1r35: a copy that never follows a redirect from `https` to
+    /// `http`: such a hop ends the send with
+    /// [`Replayed::follow_refused`], and nothing is resolved or sent for it
+    /// (`api import URL`).
+    #[must_use]
+    pub fn with_no_downgrade(&self) -> Self {
+        let mut client = self.clone();
+        client.settings.refuse_downgrade = true;
         client
     }
 
@@ -1318,6 +1337,16 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     break;
                 }
             };
+            if self.settings.refuse_downgrade
+                && destination.scheme == teapot_core::flow::Scheme::Https
+                && next.destination.scheme == teapot_core::flow::Scheme::Http
+            {
+                replayed.follow_refused = Some(SendError::Unsendable(
+                    "the redirect goes from https to http, which this send does not follow"
+                        .to_owned(),
+                ));
+                break;
+            }
             let parent = last.flow.or(send.parent);
             let provenance = FlowProvenance::originated(send.origin, parent);
             let leg = Leg {

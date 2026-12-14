@@ -9,6 +9,8 @@
 //! owners for M1 are listed in `notes/m1-layout.md`.
 
 pub mod allocator;
+// bn-1r35 (M6.5, notes/m6-5-layout.md): the URL form of `api import`.
+pub mod api_fetch;
 pub mod approval;
 // M4 (notes/m4-layout.md, bn-1d7b): authz, challenge, crawl, discovery, jobs,
 // macros, modes, sessions; owners in each module's file.

@@ -10,12 +10,17 @@ expression: pretty(schema)
         "properties": {
           "dry_run": {
             "default": false,
-            "description": "Read and check the file and report what it holds, without writing.",
+            "description": "Read and check the description and report what it holds, without\nwriting. A URL is still fetched.",
             "type": "boolean"
           },
           "file": {
-            "description": "The description: an OpenAPI 3 or Swagger 2 document (JSON or YAML),\na Postman collection (v2.0 or v2.1) or a saved GraphQL introspection\nresult (JSON). A relative path is relative to where you run teapot.",
+            "description": "The description: an OpenAPI 3 or Swagger 2 document (JSON or YAML),\na Postman collection (v2.0 or v2.1) or a saved GraphQL introspection\nresult (JSON). A file (a relative path is relative to where you run\nteapot), or an http or https URL the engine fetches; with --graphql,\nthe URL of a GraphQL endpoint.",
             "type": "string"
+          },
+          "graphql": {
+            "default": false,
+            "description": "Ask the GraphQL endpoint at the URL for its schema: one POST of the\nstandard introspection query to that URL, no redirect followed. The\noperations are placed on the endpoint.",
+            "type": "boolean"
           },
           "server": {
             "default": null,
@@ -247,8 +252,17 @@ expression: pretty(schema)
             "type": "integer"
           },
           "file": {
-            "description": "The file read, as given.",
+            "description": "The file or URL read, as given.",
             "type": "string"
+          },
+          "flows": {
+            "description": "The flows the requests were recorded as.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
           },
           "format": {
             "description": "`openapi-3`, `swagger-2`, `postman` or `graphql`.",
@@ -285,6 +299,12 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "requests": {
+            "description": "Requests sent: the first and each redirect hop; 0 for a file.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "result": {
             "description": "`imported` (a new document), `updated` (a file imported before whose\ncontent changed), `unchanged` (the same content again: no row\nchanged), or with `--dry-run` what an import would do.",
             "type": "string"
@@ -300,6 +320,10 @@ expression: pretty(schema)
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "source": {
+            "description": "`file`, `url` (fetched) or `graphql` (asked for its schema).",
+            "type": "string"
           },
           "spec_version": {
             "description": "The version of the format the file states (`3.0.3`, `2.0`, `v2.1.0`).",
@@ -331,6 +355,8 @@ expression: pretty(schema)
         },
         "required": [
           "file",
+          "source",
+          "requests",
           "dry_run",
           "result",
           "format",

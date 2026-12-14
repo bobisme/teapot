@@ -46,6 +46,13 @@ pub const SURFACE: Surface = Surface {
             "teapot api import ./schema.json --server https://app.example.test/graphql",
             1,
         ),
+        // bn-1r35: a URL needs the engine, and none runs for the scratch
+        // project: refused before anything is sent.
+        ("teapot api import https://app.example.test/openapi.json", 2),
+        (
+            "teapot api import --graphql https://app.example.test/graphql",
+            2,
+        ),
     ],
     no_captured: &[(
         "api.import",

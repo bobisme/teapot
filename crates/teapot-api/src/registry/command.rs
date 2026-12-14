@@ -445,6 +445,9 @@ pub enum PathForm {
     PayloadSource,
     /// A script name, or a path when it has a `/` or ends in `.lua`.
     NameOrFile,
+    /// bn-1r35: a path, unless it is a URL (`scheme://...`,
+    /// [`looks_like_a_url`](super::paths::looks_like_a_url)), which is kept.
+    FileOrUrl,
 }
 
 /// bn-37b2: how an argument that can carry part of a request is recorded.

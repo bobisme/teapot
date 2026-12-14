@@ -948,6 +948,7 @@ mod tests {
             Some(PathForm::PayloadSource)
         );
         assert_eq!(named("requests.send", "body"), Some(PathForm::AtFile));
+        assert_eq!(named("api.import", "file"), Some(PathForm::FileOrUrl));
     }
 
     /// bn-3mhv: every argument marked as a path is made absolute by the
@@ -968,6 +969,11 @@ mod tests {
                 PathForm::SetAtFile => ("json:a=@v.txt", "json:a=@/work/here/v.txt", "json:a=text"),
                 PathForm::PayloadSource => ("words.txt", "/work/here/words.txt", "range:1-3"),
                 PathForm::NameOrFile => ("./s.lua", "/work/here/./s.lua", "orders"),
+                PathForm::FileOrUrl => (
+                    "openapi.yaml",
+                    "/work/here/openapi.yaml",
+                    "https://api.example.test/openapi.json",
+                ),
             }
         };
         let mut infos = all().expect("declarations are valid");

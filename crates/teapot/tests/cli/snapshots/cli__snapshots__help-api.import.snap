@@ -5,14 +5,20 @@ expression: help
 Import an API description (OpenAPI, Swagger, Postman, GraphQL) as known
 operations
 
-Usage: teapot api import [OPTIONS] <FILE>
+Usage: teapot api import [OPTIONS] <FILE|URL>
 
 Arguments:
-  <FILE>  The description: an OpenAPI 3 or Swagger 2 document (JSON or YAML),
-          a Postman collection (v2.0 or v2.1) or a saved GraphQL introspection
-          result (JSON). A relative path is relative to where you run teapot.
+  <FILE|URL>  The description: an OpenAPI 3 or Swagger 2 document (JSON or
+              YAML), a Postman collection (v2.0 or v2.1) or a saved GraphQL
+              introspection result (JSON). A file (a relative path is relative
+              to where you run teapot), or an http or https URL the engine
+              fetches; with --graphql, the URL of a GraphQL endpoint.
 
 Options:
+      --graphql       Ask the GraphQL endpoint at the URL for its schema: one
+                      POST of the standard introspection query to that URL, no
+                      redirect followed. The operations are placed on the
+                      endpoint.
       --server <URL>  The origin (and base path) the operations are on, in place
                       of the servers the document names:
                       `https://api.example.test/v1`. Needed for a GraphQL
@@ -43,12 +49,24 @@ Global options:
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
 
-Reads an API description from a local file and stores its operations: each
-method and path (a GraphQL field), its parameters, their types and an example
-for each. It reads OpenAPI 3.0 and 3.1 and Swagger 2.0 (JSON or YAML), Postman
-collections v2.0 and v2.1, and a GraphQL introspection result saved as JSON.
+Reads an API description from a local file or a URL and stores its operations:
+each method and path (a GraphQL field), its parameters, their types and an
+example for each. It reads OpenAPI 3.0 and 3.1 and Swagger 2.0 (JSON or YAML),
+Postman collections v2.0 and v2.1, and a GraphQL introspection result saved as
+JSON.
 
-The file is untrusted input and is read with limits: 16 MiB, 64 levels of
+A URL (http or https, with no user information, query or fragment) is fetched by
+the running engine with one GET and no credentials: the request and each
+redirect it follows (at most 5, never from https to http) are judged by the
+scope and the pass before anything is sent, spend a unit each and are recorded
+as flows tagged `api-import`; the body is read through the 16 MiB limit, decoded
+under it (gzip, deflate, br, zstd), and the fetch is cut after 60 s.
+
+`--graphql URL` sends one POST of the standard introspection query to that URL
+only, follows no redirect, and places the operations on it. Anything but a
+complete 2xx answer writes nothing.
+
+The description is untrusted input and is read with limits: 16 MiB, 64 levels of
 nesting, 1,000,000 values, 1 MiB for one string, 64 MiB of text made in all
 (YAML aliases, variables and references counted), 100,000 `$ref` steps,
 10,000,000 values looked at, 20,000 operations and 512 parameters each (repeats
@@ -57,7 +75,7 @@ with a `$ref` loop is refused whole and writes nothing.
 
 A `$ref` inside the file is followed; a reference to another file or a URL is
 never opened or fetched: it is counted in `external_refs` and what it stands for
-is left out. Nothing is sent.
+is left out. Nothing is sent for a file.
 
 The operations are placed on the origin the document's servers name (Swagger:
 `https` unless only `http` is listed); `--server URL` replaces it, and places
@@ -68,8 +86,9 @@ or changes nothing (`unchanged`). An example that looks like a credential is not
 stored. `sitemap show` lists the imported operations no captured flow has
 reached as `unseen`.
 
-With --dry-run the file is read and checked and nothing is written. Works with
-no engine running; with one, the engine's writer stores the rows.
+With --dry-run the description is read and checked and nothing is written (a URL
+is still fetched). A file works with no engine running; with one, the engine's
+writer stores the rows. A URL needs the engine.
 
 Examples:
   # Check what a description holds
@@ -80,6 +99,12 @@ Examples:
 
   # Import a saved GraphQL schema for its endpoint
   teapot api import ./schema.json --server https://app.example.test/graphql
+
+  # Fetch a description the site publishes
+  teapot api import https://app.example.test/openapi.json
+
+  # Ask a GraphQL endpoint for its schema
+  teapot api import --graphql https://app.example.test/graphql
 
 Agent workflow:
   # Check the file

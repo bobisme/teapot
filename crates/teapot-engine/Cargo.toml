@@ -72,6 +72,8 @@ serde_json.workspace = true
 [dev-dependencies]
 # Enable the manual watchdog clock in this crate's integration tests only.
 teapot-engine = { path = ".", features = ["test-watchdog", "test-hooks"] }
+# bn-1r35: gzip bodies (and a bomb) for the API description fetch tests.
+flate2.workspace = true
 insta.workspace = true
 proptest.workspace = true
 # bn-3h1n: the lab peers read a connection's end with poll(POLLRDHUP), the

@@ -5,6 +5,9 @@
 mod m5_containment;
 #[path = "lab/m5_false_positives.rs"]
 mod m5_false_positives;
+// bn-1r35 (M6.5): `api import URL` and `--graphql` against loopback fixtures.
+#[path = "lab/m6_5_api_url.rs"]
+mod m6_5_api_url;
 #[path = "lab/m6_backend.rs"]
 mod m6_backend;
 #[path = "lab/m6_challenge_switch.rs"]

@@ -1,4 +1,4 @@
-//! Handler of `api import <file>` over `teapot_core::api_doc` and
+//! Handler of `api import <file|url>` over `teapot_core::api_doc` and
 //! `teapot_store::api_docs`.
 //!
 //! Owner: bn-3hnr (M6.5, notes/m6-5-layout.md). Types:
@@ -27,10 +27,17 @@
 //! known by the opened file's canonical path: the same file imported again
 //! keeps its ID.
 //!
-//! # Seams
+//! # The URL form (bn-1r35)
 //!
-//! bn-1r35 adds the URL form: a URL in place of `FILE`, fetched under its
-//! own bounds, then the same [`Parsed`] path with the source kind `url`.
+//! An argument that is a URL (`crate::api_fetch::is_url`) is fetched by the
+//! engine (`crate::api_fetch`: every hop through the scope and the pass, the
+//! body under the same `max_bytes`, a total time bound), then its bytes go
+//! the same way as a file's: [`parse_bytes`], [`Parsed::store`]. The
+//! document is known by the kind `url` (or `graphql` with `--graphql`) and
+//! the canonical URL, so the same URL imported again keeps its ID. A fetch
+//! that fails, or bytes that do not parse, write nothing: the stored
+//! version stays. With no engine the URL form is refused before anything is
+//! sent (`engine-not-running`).
 
 use std::fs::{File, OpenOptions};
 use std::future::{Future, ready};
@@ -56,15 +63,21 @@ use time::OffsetDateTime;
 use super::Offline;
 use super::flows_import::on_thread;
 use super::projects::{ProjectCtx, existing};
+use crate::api_fetch::{self, Kind, Target};
 use crate::clock::{Clock as _, SystemClock};
 use crate::engine::EngineCtx;
 
-/// A file read and parsed, owned, ready to store.
+/// A file read (or a URL fetched) and parsed, owned, ready to store.
 struct Parsed {
     args: ApiImportArgs,
-    /// The opened file's path ([`Source::identity`]): the document's
-    /// identity.
+    /// Where the bytes came from.
+    kind: SourceKind,
+    /// The opened file's path ([`Source::identity`]), or the canonical URL:
+    /// the document's identity.
     source: String,
+    /// Requests the fetch sent (0 for a file) and their flows.
+    requests: u64,
+    flows: Vec<u64>,
     digest: String,
     size: u64,
     /// The `--server` as stored: origin and base path.
@@ -210,17 +223,93 @@ fn read_bounded(arg: &str, file: File, limit: usize) -> Result<Vec<u8>, CommandE
     Ok(bytes)
 }
 
+/// The `--server` given, checked; for `--graphql`, the endpoint itself.
+fn server_of(args: &ApiImportArgs) -> Result<Option<api_doc::Server>, CommandError> {
+    let text = if args.graphql {
+        Some(args.file.as_str())
+    } else {
+        args.server.as_deref()
+    };
+    text.map(api_doc::parse_server)
+        .transpose()
+        .map_err(|e| doc_error(&e))
+}
+
+/// The arguments' own conflicts, before anything is read or sent.
+fn check_args(args: &ApiImportArgs) -> Result<(), CommandError> {
+    if args.graphql && !api_fetch::is_url(&args.file) {
+        return Err(CommandError::usage(
+            "graphql-needs-url",
+            "--graphql asks a GraphQL endpoint for its schema, so give its URL; a saved \
+             introspection result is imported as a file without --graphql",
+        )
+        .with_fix("teapot api import --graphql https://app.example.test/graphql"));
+    }
+    if args.graphql && args.server.is_some() {
+        return Err(CommandError::usage(
+            "graphql-server-conflict",
+            "--graphql places the operations on the endpoint it asks, so --server is not taken \
+             with it",
+        )
+        .with_fix("teapot api import --graphql https://app.example.test/graphql"));
+    }
+    Ok(())
+}
+
 /// Checks the arguments, reads the file and parses it. No store access.
 fn parse(path: &Path, args: ApiImportArgs) -> Result<Parsed, CommandError> {
-    let server = args
-        .server
-        .as_deref()
-        .map(api_doc::parse_server)
-        .transpose()
-        .map_err(|e| doc_error(&e))?;
+    let server = server_of(&args)?;
     let limits = Limits::DEFAULT;
     let Source { file, identity } = open_source(&args.file, path, limits.max_bytes)?;
     let bytes = read_bounded(&args.file, file, limits.max_bytes)?;
+    parse_bytes(&bytes, args, server, SourceKind::File, identity)
+}
+
+/// A fetched description, decoded and parsed: blocking work, for the
+/// import's own thread. No store access.
+fn parse_fetched(
+    fetched: api_fetch::Fetched,
+    target: &Target,
+    kind: Kind,
+    args: ApiImportArgs,
+) -> Result<Parsed, CommandError> {
+    let server = server_of(&args)?;
+    let requests = fetched.requests;
+    let flows = fetched.flows.clone();
+    let bytes = api_fetch::decode(fetched, Limits::DEFAULT.max_bytes)?;
+    let source_kind = match kind {
+        Kind::Document => SourceKind::Url,
+        Kind::GraphQl => SourceKind::GraphQl,
+    };
+    let mut parsed = parse_bytes(&bytes, args, server, source_kind, target.source.clone())
+        .map_err(|e| match kind {
+            Kind::GraphQl if e.reason() == "api-doc-unknown-format" => not_introspection(),
+            _ => e,
+        })?;
+    if kind == Kind::GraphQl && parsed.doc.format != api_doc::Format::GraphQl {
+        return Err(not_introspection());
+    }
+    parsed.requests = requests;
+    parsed.flows = flows;
+    Ok(parsed)
+}
+
+fn not_introspection() -> CommandError {
+    CommandError::usage(
+        "graphql-not-introspection",
+        "the endpoint's answer is not a GraphQL introspection result (introspection may be \
+         turned off there); nothing was written",
+    )
+}
+
+/// The bytes of a description, parsed under [`Limits::DEFAULT`].
+fn parse_bytes(
+    bytes: &[u8],
+    args: ApiImportArgs,
+    server: Option<api_doc::Server>,
+    kind: SourceKind,
+    source: String,
+) -> Result<Parsed, CommandError> {
     let stored_server = server.as_ref().map(|s| {
         let origin = s
             .origin
@@ -228,11 +317,21 @@ fn parse(path: &Path, args: ApiImportArgs) -> Result<Parsed, CommandError> {
             .map_or_else(String::new, api_doc::Origin::label);
         format!("{origin}{}", s.base_path)
     });
-    let doc = api_doc::parse(&bytes, &Options { server, limits }).map_err(|e| doc_error(&e))?;
+    let doc = api_doc::parse(
+        bytes,
+        &Options {
+            server,
+            limits: Limits::DEFAULT,
+        },
+    )
+    .map_err(|e| doc_error(&e))?;
     Ok(Parsed {
         args,
-        source: identity,
-        digest: api_doc::digest(&bytes),
+        kind,
+        source,
+        requests: 0,
+        flows: Vec::new(),
+        digest: api_doc::digest(bytes),
         size: bytes.len() as u64,
         server: stored_server,
         doc,
@@ -246,7 +345,7 @@ fn nanos(at: OffsetDateTime) -> i64 {
 impl Parsed {
     fn import(&self, at_ns: i64) -> Import<'_> {
         Import {
-            kind: SourceKind::File,
+            kind: self.kind,
             source: &self.source,
             digest: &self.digest,
             size: self.size,
@@ -283,6 +382,9 @@ impl Parsed {
         hosts.truncate(MAX_HOSTS_LISTED);
         ApiImported {
             file: self.args.file.clone(),
+            source: self.kind.as_str().to_owned(),
+            requests: self.requests,
+            flows: self.flows.clone(),
             dry_run: self.args.dry_run,
             result: word.to_owned(),
             document: None,
@@ -305,8 +407,8 @@ impl Parsed {
 
     /// What an import would do, from a read connection.
     fn dry_run(&self, conn: &Connection) -> Result<ApiImported, CommandError> {
-        let known = api_docs::document(conn, SourceKind::File, &self.source)
-            .map_err(|e| store_error(&e))?;
+        let known =
+            api_docs::document(conn, self.kind, &self.source).map_err(|e| store_error(&e))?;
         let mut result = self.result(match &known {
             None => "imported",
             Some(row) if row.fingerprint == self.doc.fingerprint() => "unchanged",
@@ -394,10 +496,18 @@ fn reply(result: ApiImported, host: Option<String>) -> Reply<ApiImported> {
         ));
     }
     let next = if result.dry_run {
-        Some(CommandLine::with_classed(
-            "teapot api import {}",
-            &[(ArgClass::Kept, &result.file)],
-        ))
+        Some(match result.source.as_str() {
+            "file" => {
+                CommandLine::with_classed("teapot api import {}", &[(ArgClass::Kept, &result.file)])
+            }
+            "graphql" => CommandLine::with_classed(
+                "teapot api import --graphql {}",
+                &[(ArgClass::Url, &result.file)],
+            ),
+            _ => {
+                CommandLine::with_classed("teapot api import {}", &[(ArgClass::Url, &result.file)])
+            }
+        })
     } else {
         host.map(|host| {
             CommandLine::with_classed("teapot sitemap show {}", &[(ArgClass::Url, &host)])
@@ -417,6 +527,15 @@ fn reply(result: ApiImported, host: Option<String>) -> Reply<ApiImported> {
 
 /// Offline: read, then write under the engine lock.
 fn offline(ctx: &Offline, args: ApiImportArgs) -> Result<Reply<ApiImported>, CommandError> {
+    check_args(&args)?;
+    if api_fetch::is_url(&args.file) {
+        return Err(CommandError::system(
+            "engine-not-running",
+            "a URL is fetched by the engine, through the scope and the pass, and no engine \
+             runs for this project; nothing was sent",
+        )
+        .with_fix("teapot proxy start"));
+    }
     let path = file_path(ctx, &args.file)?;
     let dir = existing(ctx)?;
     let parsed = parse(&path, args)?;
@@ -451,14 +570,41 @@ impl Handler<EngineCtx> for ApiImport {
         ctx: &EngineCtx,
         args: ApiImportArgs,
     ) -> impl Future<Output = Result<Reply<ApiImported>, CommandError>> + Send {
-        let prepared = file_path(ctx, &args.file).and_then(|path| Ok((path, existing(ctx)?)));
+        let url = api_fetch::is_url(&args.file);
+        let prepared = check_args(&args).and_then(|()| {
+            let path = if url {
+                None
+            } else {
+                Some(file_path(ctx, &args.file)?)
+            };
+            Ok((path, existing(ctx)?))
+        });
         let capture = ctx.capture.clone();
+        let replay = ctx.replay.clone();
         let at_ns = nanos(ctx.clock.now_utc());
         async move {
             let (path, dir) = prepared?;
-            // Reading and normalizing a large file is blocking work: its own
-            // thread, so the runtime's workers keep relaying.
-            let running = on_thread(move || parse(&path, args)).map_err(|e| {
+            // Reading and normalizing a large description is blocking work:
+            // its own thread, so the runtime's workers keep relaying.
+            let running = if let Some(path) = path {
+                on_thread(move || parse(&path, args))
+            } else {
+                // Everything about the arguments is checked before the
+                // fetch, so a bad one sends nothing.
+                let target = api_fetch::target(&args.file)?;
+                server_of(&args)?;
+                let kind = if args.graphql {
+                    Kind::GraphQl
+                } else {
+                    Kind::Document
+                };
+                let cx = super::writer::current_cx()?;
+                let fetched =
+                    api_fetch::fetch(&replay, &cx, &target, kind, Limits::DEFAULT.max_bytes)
+                        .await?;
+                on_thread(move || parse_fetched(fetched, &target, kind, args))
+            }
+            .map_err(|e| {
                 CommandError::system("thread-failed", format!("cannot start the import: {e}"))
             })?;
             let parsed = running.await.map_err(|()| {

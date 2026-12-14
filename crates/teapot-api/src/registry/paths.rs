@@ -10,8 +10,8 @@
 //!
 //! Nothing is read or checked: a path that does not exist is the engine's
 //! error, as before. A value that is not a path in its form (`--body` text,
-//! `-`, a `list:` payload source, a script name) is left as it is. A URL is
-//! never an argument with a path form.
+//! `-`, a `list:` payload source, a script name, a URL where the form takes
+//! one) is left as it is.
 
 use std::path::Path;
 
@@ -24,6 +24,18 @@ use super::command::{ArgHint, CommandSpec, PathForm};
 #[must_use]
 pub fn looks_like_a_path(target: &str) -> bool {
     target.contains('/') || Path::new(target).extension().is_some_and(|x| x == "lua")
+}
+
+/// bn-1r35: whether `text` is a URL rather than a path: a scheme (a letter,
+/// then letters, digits, `+`, `-` or `.`) and `://`. The `api import`
+/// handler reads its argument by the same rule.
+#[must_use]
+pub fn looks_like_a_url(text: &str) -> bool {
+    text.split_once("://").is_some_and(|(scheme, _)| {
+        let mut chars = scheme.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
 }
 
 fn absolute(text: &str, cwd: &Path) -> String {
@@ -54,6 +66,9 @@ pub fn resolve_value(form: PathForm, text: &str, cwd: &Path) -> Option<String> {
         },
         PathForm::NameOrFile => {
             (looks_like_a_path(text) && relative(text)).then(|| absolute(text, cwd))
+        }
+        PathForm::FileOrUrl => {
+            (!looks_like_a_url(text) && relative(text)).then(|| absolute(text, cwd))
         }
     }
 }

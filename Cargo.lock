@@ -3551,6 +3551,7 @@ dependencies = [
  "aho-corasick",
  "asupersync",
  "base64",
+ "flate2",
  "getrandom 0.4.3",
  "hallpass",
  "insta",
