@@ -155,6 +155,13 @@ fn read_inputs(command: &str, args: &mut serde_json::Value) -> Result<(), Comman
         })?;
         teapot_api::commands::sessions::resolve_input(args, &mut std::io::stdin().lock(), &cwd)?;
     }
+    // M6.5 (notes/m6-5-layout.md): token commands read `TOKEN` given as `-`
+    // or `@FILE` here (`token::resolve_input`); each bone adds its command.
+    // bn-1645: token decode.
+    // bn-2znx: token edit|sign.
+    if matches!(command, teapot_api::commands::token::DECODE) {
+        teapot_api::commands::token::resolve_input(args, &mut std::io::stdin().lock())?;
+    }
     Ok(())
 }
 

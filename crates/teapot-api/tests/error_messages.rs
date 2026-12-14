@@ -503,6 +503,8 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "find_in_headers",
         SLICE,
     ),
+    // bn-1645: the token workbench's search of a flow.
+    ("teapot-core/src/token/select.rs", "find", CAP),
     ("teapot-core/src/sniff/detect.rs", "parse_content_type", CAP),
     ("teapot-core/src/sniff/detect.rs", "sniff", CAP),
     ("teapot-core/src/sniff/detect.rs", "document_charset", CAP),

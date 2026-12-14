@@ -130,6 +130,8 @@ mod m6_surface;
 mod m6_tui_detach;
 mod m6_upstream_backend;
 mod m6_websocket;
+// bn-1645: token decode.
+mod m6_5_token;
 mod owner_watch;
 
 // M6.5 (notes/m6-5-layout.md): one test module per feature or suite.

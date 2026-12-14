@@ -113,7 +113,7 @@ impl Project {
         id
     }
 
-    fn committed(&self) {
+    pub fn committed(&self) {
         // A hang guard of about 60 s (30,000 sleeps of 2 ms), not a
         // performance bound; counted, since engine sources read no clock.
         for _ in 0..30_000 {
@@ -126,8 +126,14 @@ impl Project {
         panic!("the writer did not commit");
     }
 
-    fn offline(&self) -> Offline {
+    pub fn offline(&self) -> Offline {
         Offline::new(Some(self.tmp.path().to_owned()))
+    }
+
+    /// The writer's queue, to send a flow's later records (bn-1645: a body
+    /// that arrives after a search).
+    pub fn sender(&self) -> Sender {
+        self.writer.sender()
     }
 
     fn reader(&self) -> FlowReader {
@@ -322,7 +328,7 @@ fn flow(spec: Spec<'_>) -> Flow {
     }
 }
 
-fn plain(path: &str, status: u16) -> Flow {
+pub fn plain(path: &str, status: u16) -> Flow {
     flow(Spec {
         path: path.as_bytes(),
         status,

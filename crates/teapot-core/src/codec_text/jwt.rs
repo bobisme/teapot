@@ -98,7 +98,9 @@ pub fn looks_like(input: &str) -> bool {
         })
 }
 
-fn segment(text: &str, max: usize) -> Result<Vec<u8>, CodecError> {
+/// One base64url segment, decoded; at most `max` bytes. Shared with the
+/// token workbench (`crate::token`, bn-1645), so both agree on a segment.
+pub(crate) fn segment(text: &str, max: usize) -> Result<Vec<u8>, CodecError> {
     let (bytes, alphabet) = b64::decode(text, max)?;
     if alphabet == b64::Alphabet::Standard {
         return Err(invalid("a segment uses the standard base64 alphabet"));
@@ -106,7 +108,8 @@ fn segment(text: &str, max: usize) -> Result<Vec<u8>, CodecError> {
     Ok(bytes)
 }
 
-fn object(bytes: &[u8], what: &'static str) -> Result<Map<String, Value>, CodecError> {
+/// A decoded segment as a JSON object, or [`CodecError::Invalid`] with `what`.
+pub(crate) fn object(bytes: &[u8], what: &'static str) -> Result<Map<String, Value>, CodecError> {
     match serde_json::from_slice::<Value>(bytes) {
         Ok(Value::Object(map)) => Ok(map),
         _ => Err(invalid(what)),
@@ -139,8 +142,9 @@ pub fn parse(input: &str, max: usize) -> Result<Jwt, CodecError> {
 pub const MAX_FOUND: usize = 8;
 /// Longest header value [`find_in_headers`] reads.
 const MAX_VALUE: usize = 8 * 1024;
-/// Longest token it decodes, per segment (also the cap on a name).
-const MAX_SEGMENT: usize = 16 * 1024;
+/// Longest token it decodes, per segment (also the cap on a name). The
+/// token workbench uses the same cap (bn-1645).
+pub const MAX_SEGMENT: usize = 16 * 1024;
 
 /// A token found in a message's headers (bn-drg4). Unverified like every
 /// [`Jwt`]: where it sits says nothing about whether it is genuine.
@@ -154,7 +158,7 @@ pub struct FoundJwt {
 }
 
 /// A name from the wire, safe to print: printable ASCII only, at most 64.
-fn tidy(name: &[u8]) -> String {
+pub(crate) fn tidy(name: &[u8]) -> String {
     name.iter()
         .take(64)
         .map(|&b| {

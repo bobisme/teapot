@@ -69,6 +69,8 @@ pub mod sessions_capture;
 pub mod sessions_check;
 pub mod sitemap;
 pub mod stop;
+// bn-1645: token decode (later token bones add their own files).
+pub mod token;
 pub mod upstream;
 pub mod version;
 
@@ -294,6 +296,7 @@ pub const ALL: &[Describe] = &[
     // bn-2bvs: params discover.
     // bn-1m2s: discovery results, if a command is needed.
     // bn-1645: token decode.
+    CommandInfo::of::<token::TokenDecode>,
     // bn-2znx: token edit|sign.
     // bn-1r3d: token crack.
     // bn-1hvi: token attack.

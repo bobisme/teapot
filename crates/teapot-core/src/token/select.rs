@@ -1,0 +1,1260 @@
+//! Which token of a stored flow a `token` command works on.
+//!
+//! Owner: bn-1645. Every `token` command takes its token the same way:
+//! text (or `-`, `@FILE`), or `--from FLOW` with `--occurrence N` when the
+//! flow holds more than one (notes/m6-5-layout.md, "Token input").
+//!
+//! # What is a token here
+//!
+//! Exactly what [`super::decode`] accepts, so the search and the decoder
+//! cannot disagree (review cr-2k9x6g). The search finds every maximal run
+//! of the characters a token may hold (base64url, `=` and `.`), splits it
+//! where an `=` cannot be padding (the decoder refuses padding inside a
+//! segment, so such an `=` separates a name from a value), and offers each
+//! three consecutive dot-separated segments to the decoder. A token is a
+//! window the decoder accepts. No prefix such as `eyJ` is assumed.
+//!
+//! # Where tokens are looked for, in this order
+//!
+//! 1. The request headers, in wire order: each header's name, then its
+//!    value (`Authorization: Bearer <token>`, each cookie, any value).
+//! 2. The request target: the path, then the query.
+//! 3. The request body.
+//! 4. The response headers (`Set-Cookie` and the rest).
+//! 5. The response body.
+//!
+//! Every body is tried as JSON, whatever its first byte; one that parses
+//! (an object, an array, a bare string) is read through its unescaped
+//! strings and keys (an object's keys in sorted order), each its own field.
+//! Each field (a header's name or value, the path, the query, a body that
+//! is not JSON, a JSON string or key) is read in up to two views: with a
+//! `%` percent-decoded once, then as it is. A token met in two views of one
+//! field is one occurrence; the same token in two cookies, two query fields
+//! or two JSON values is two occurrences.
+//!
+//! Each token found is an [`Occurrence`], numbered from 1 in that order, so
+//! `--occurrence N` names the same token every time for a stored flow. Its
+//! location ([`Occurrence::at`]) says where it is: `request header
+//! authorization`, `request cookie sid`, `request query access_token`,
+//! `request path`, `response body json id_token`, `request body field
+//! assertion`, `response set-cookie session`. Every name in it comes from
+//! the wire and goes through [`wire_label`]: withheld when [`withheld`]
+//! says it may hold a token (a `.` between base64url characters, or an
+//! escape), a plain textual test that fails closed.
+//!
+//! # Complete or not
+//!
+//! A search that dropped anything is incomplete ([`Found::complete`]): more
+//! than [`MAX_OCCURRENCES`] tokens, a body not read whole (past
+//! [`MAX_BODY_SCAN`], cut when captured, or a content coding not undone:
+//! the caller says so in [`Message::body_whole`]), a body that starts like
+//! JSON and does not parse, or a flow still open or with a body not stored
+//! yet ([`Message::pending`], from the flow's own state). [`Found::gaps`]
+//! says what.
+//!
+//! # Picking one ([`pick`])
+//!
+//! - `--occurrence N` takes the N-th, complete or not; past the end is an
+//!   error.
+//! - Without it, a token is taken only when the search was complete and
+//!   every token found has the same text. Otherwise the call is refused:
+//!   [`SelectError::Incomplete`], [`SelectError::Ambiguous`] or
+//!   [`SelectError::None`]. Candidates are listed by number and location,
+//!   never by their text.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::ops::ControlFlow;
+
+use serde_json::Value;
+
+use super::{MAX_TOKEN_TEXT, decode};
+use crate::codec_text::jwt::{self, Jwt};
+use crate::codec_text::percent;
+use crate::flow::Headers;
+use crate::redact::message_for_record;
+
+/// Most tokens listed for one flow.
+pub const MAX_OCCURRENCES: usize = 32;
+/// Most bytes of one body searched: 1 MiB (the login body cap of
+/// `sessions capture`).
+pub const MAX_BODY_SCAN: usize = 1024 * 1024;
+/// Longest name from the wire shown in a location.
+const MAX_NAME: usize = 64;
+/// How far back a name is looked for before a token.
+const MAX_LOOKBACK: usize = 4096;
+
+/// One token found in a flow.
+#[derive(Clone)]
+pub struct Occurrence {
+    /// Its number, from 1, in the order of the module docs.
+    pub index: u32,
+    /// Where it is; every wire name in it went through [`wire_label`].
+    pub at: String,
+    /// The decoded token. Unverified.
+    pub token: Jwt,
+    /// The token's text: a credential.
+    text: String,
+}
+
+impl Occurrence {
+    /// The token's text. A credential: name the use, never log it.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+impl fmt::Debug for Occurrence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Occurrence")
+            .field("index", &self.index)
+            .field("at", &self.at)
+            .field("text", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Something the search could not look at, so a token may be missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gap {
+    /// More than [`MAX_OCCURRENCES`] tokens.
+    TooMany,
+    /// A body not read whole (`request` or `response`).
+    BodyNotWhole(&'static str),
+    /// A body that starts like JSON and does not parse.
+    JsonUnreadable(&'static str),
+    /// The flow is not finished, or a body it has is not stored yet.
+    BodyPending,
+}
+
+impl Gap {
+    /// What it means, in words (no byte of the flow).
+    #[must_use]
+    pub fn describe(self) -> String {
+        match self {
+            Self::TooMany => format!("more than {MAX_OCCURRENCES} tokens"),
+            Self::BodyNotWhole(side) => format!(
+                "the {side} body was not read whole (past {} MiB, cut when captured, or still encoded)",
+                MAX_BODY_SCAN >> 20
+            ),
+            Self::JsonUnreadable(side) => {
+                format!("the {side} body looks like JSON but does not parse")
+            }
+            Self::BodyPending => {
+                "the flow is still open, or a body of it is not stored yet".to_owned()
+            }
+        }
+    }
+}
+
+/// The tokens of a flow.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    /// In order, numbered from 1.
+    pub occurrences: Vec<Occurrence>,
+    gaps: Vec<Gap>,
+}
+
+impl Found {
+    /// Whether every place was searched whole: no token can be missing.
+    #[must_use]
+    pub const fn complete(&self) -> bool {
+        self.gaps.is_empty()
+    }
+
+    /// What was not searched (empty when complete).
+    #[must_use]
+    pub fn gaps(&self) -> &[Gap] {
+        &self.gaps
+    }
+
+    /// The one place a search records what it dropped.
+    fn gap(&mut self, gap: Gap) {
+        if !self.gaps.contains(&gap) {
+            self.gaps.push(gap);
+        }
+    }
+
+    /// Whether the cap was passed: the search stops there.
+    fn stopped(&self) -> bool {
+        self.gaps.contains(&Gap::TooMany)
+    }
+
+    /// Adds one occurrence, charging the cap as it is accepted: the 33rd
+    /// records [`Gap::TooMany`] and breaks, so the scan stops there.
+    fn push(&mut self, at: String, text: &str, token: Jwt) -> ControlFlow<()> {
+        if self.occurrences.len() == MAX_OCCURRENCES {
+            self.gap(Gap::TooMany);
+            return ControlFlow::Break(());
+        }
+        let index = u32::try_from(self.occurrences.len() + 1).unwrap_or(u32::MAX);
+        self.occurrences.push(Occurrence {
+            index,
+            at,
+            token,
+            text: text.to_owned(),
+        });
+        ControlFlow::Continue(())
+    }
+}
+
+/// One message of a flow, as [`find`] reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct Message<'a> {
+    /// The headers.
+    pub headers: &'a Headers,
+    /// The request target (`/path?query`); `None` for a response.
+    pub target: Option<&'a [u8]>,
+    /// The body (decoded, at most [`MAX_BODY_SCAN`] bytes), if any.
+    pub body: Option<&'a [u8]>,
+    /// False when `body` is less than the whole body (cut at
+    /// [`MAX_BODY_SCAN`], cut when captured, or a coding not undone).
+    pub body_whole: bool,
+    /// True when more of this message may still arrive: the flow is not
+    /// finished, or the message has a body section and no stored piece of
+    /// it. The caller decides it from the flow's own state.
+    pub pending: bool,
+}
+
+/// What output shows in place of a wire string that may hold a token.
+pub const WITHHELD: &str = "(withheld: may hold a token)";
+
+/// Whether a wire string (a name, a key, `typ`, a decoded string) is
+/// withheld from output.
+///
+/// It is when it has a `.` with a base64url character on each side of it,
+/// or an escape (`%` or `\`) that may hide one. A plain
+/// textual test, not a decoder test (review cr-2k9x6g): it withholds some
+/// harmless text (`api.example.com`), never a token.
+#[must_use]
+pub fn withheld(text: &[u8]) -> bool {
+    text.iter().any(|&b| b == b'%' || b == b'\\')
+        || text
+            .windows(3)
+            .any(|w| w[1] == b'.' && is_b64url(w[0]) && is_b64url(w[2]))
+}
+
+/// A wire name (header, cookie, query or form name, JSON key, `typ`) as
+/// output may show it.
+///
+/// [`WITHHELD`] when [`withheld`] says so, `(a name of N bytes, withheld)`
+/// past 64 bytes, otherwise printable ASCII through the record redactor
+/// (`redact::message_for_record`). The one helper for every wire-derived
+/// name of a `token` reply.
+#[must_use]
+pub fn wire_label(raw: &[u8]) -> String {
+    if withheld(raw) {
+        return WITHHELD.to_owned();
+    }
+    if raw.len() > MAX_NAME {
+        return format!("(a name of {} bytes, withheld)", raw.len());
+    }
+    message_for_record(&jwt::tidy(raw))
+}
+
+/// The chosen token's decoded header or claims as output shows them.
+///
+/// A string or key that holds the full text of another candidate token of
+/// the flow (`others`), as it is or percent-decoded, is [`WITHHELD`] (keys
+/// numbered so they stay apart): no other token's text reaches the output.
+/// Everything else is shown as decoded, URLs, hosts and a token nested in
+/// the claims included; it is the chosen token's own content. A supplied
+/// token has no others, so it is shown whole.
+#[must_use]
+pub fn withhold_tokens(object: &serde_json::Map<String, Value>, others: &[&str]) -> Value {
+    fn walk(value: &Value, holds: &dyn Fn(&str) -> bool) -> Value {
+        match value {
+            Value::String(s) if holds(s) => Value::from(WITHHELD),
+            Value::Array(items) => Value::Array(items.iter().map(|v| walk(v, holds)).collect()),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                let mut hidden = 0;
+                for (k, v) in map {
+                    let key = if holds(k) {
+                        hidden += 1;
+                        format!("{WITHHELD} {hidden}")
+                    } else {
+                        k.clone()
+                    };
+                    out.insert(key, walk(v, holds));
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+    let holds = |text: &str| {
+        views(text.as_bytes()).iter().any(|view| {
+            others
+                .iter()
+                .any(|o| !o.is_empty() && memchr::memmem::find(view, o.as_bytes()).is_some())
+        })
+    };
+    walk(&Value::Object(object.clone()), &holds)
+}
+
+/// The JWS `alg` names output shows as they are (RFC 7518 and RFC 8037,
+/// with `ES256K` of RFC 8812).
+pub const KNOWN_ALGS: &[&str] = &[
+    "HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256",
+    "ES384", "ES512", "ES256K", "EdDSA", "none",
+];
+
+/// A token's `alg` as output may show it: a name of [`KNOWN_ALGS`], or
+/// `other` for any other text (the header is the wire's to write, so it may
+/// hold another token); `None` when the header has no string `alg`.
+#[must_use]
+pub fn alg_label(token: &Jwt) -> Option<&'static str> {
+    let alg = token.alg()?;
+    Some(
+        KNOWN_ALGS
+            .iter()
+            .find(|&&k| k == alg)
+            .copied()
+            .unwrap_or("other"),
+    )
+}
+
+/// The views of a place: percent-decoded once when it has a `%`, then the
+/// bytes as they are.
+fn views(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(2);
+    if bytes.contains(&b'%')
+        && let Ok(decoded) = percent::decode(&String::from_utf8_lossy(bytes), bytes.len() * 4)
+    {
+        out.push(decoded);
+    }
+    out.push(bytes.to_vec());
+    out
+}
+
+/// What a place is, for its location and how names are read back.
+#[derive(Clone, Copy)]
+enum Names {
+    /// No name: the location is fixed.
+    None,
+    /// `name=value` pairs (query, form, cookie).
+    Pairs,
+    /// `name=value` pairs or `"key": "value"` (a body).
+    Body,
+}
+
+/// Searches one logical field (a header's name or value, the path, the
+/// query, a body that is not JSON, one JSON string or key) in its views
+/// and adds its tokens to `found`. `base` is the location; a name read back
+/// before a token is added to it. A token met in two views of the field is
+/// one occurrence; met twice in one view, it is two (review cr-2k9x6g).
+fn field(found: &mut Found, base: &str, bytes: &[u8], names: Names) {
+    if found.stopped() {
+        return;
+    }
+    // Per token text of this field: occurrences added so far. A view adds
+    // a token only past that count, so a token seen in two views is one
+    // occurrence. O(1) per token; at most 32 entries live (review
+    // cr-2k9x6g round 3).
+    let mut added: HashMap<String, usize> = HashMap::new();
+    for view in views(bytes) {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let flow = scan_text(&view, |start, text, token| {
+            let nth = seen.entry(text.to_owned()).or_default();
+            *nth += 1;
+            let have = added.entry(text.to_owned()).or_default();
+            if *have >= *nth {
+                return ControlFlow::Continue(());
+            }
+            *have += 1;
+            let name = match names {
+                Names::None => None,
+                Names::Pairs => form_name(&view, start).map(|n| (None, n)),
+                Names::Body => json_key(&view, start)
+                    .map(|k| (Some("json"), k))
+                    .or_else(|| form_name(&view, start).map(|n| (Some("field"), n))),
+            };
+            let at = match name {
+                None => base.to_owned(),
+                Some((None, n)) => format!("{base} {}", wire_label(n)),
+                Some((Some(kind), n)) => format!("{base} {kind} {}", wire_label(n)),
+            };
+            found.push(at, text, token)
+        });
+        if flow.is_break() {
+            return;
+        }
+    }
+}
+
+/// A body that is JSON, as its unescaped strings and keys, each its own
+/// field.
+fn json(found: &mut Found, base: &str, value: &Value, key: Option<&str>) {
+    if found.stopped() {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            let at = key.map_or_else(
+                || format!("{base} json"),
+                |k| format!("{base} json {}", wire_label(k.as_bytes())),
+            );
+            field(found, &at, s.as_bytes(), Names::None);
+        }
+        Value::Array(items) => {
+            for item in items {
+                json(found, base, item, key);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                field(
+                    found,
+                    &format!("{base} json key"),
+                    k.as_bytes(),
+                    Names::None,
+                );
+                json(found, base, v, Some(k));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The tokens of a request and its response, in the order of the module
+/// docs, and whether the search was complete.
+#[must_use]
+pub fn find(request: Message<'_>, response: Option<Message<'_>>) -> Found {
+    let mut found = Found::default();
+    for (side, message) in [("request", Some(request)), ("response", response)] {
+        let Some(message) = message else { continue };
+        if message.pending {
+            found.gap(Gap::BodyPending);
+        }
+        for header in message.headers {
+            let name = header.name().to_ascii_lowercase();
+            field(
+                &mut found,
+                &format!("{side} header name"),
+                header.name(),
+                Names::None,
+            );
+            let (base, names) = match name.as_slice() {
+                b"cookie" => (format!("{side} cookie"), Names::Pairs),
+                b"set-cookie" => (format!("{side} set-cookie"), Names::Pairs),
+                _ => (format!("{side} header {}", wire_label(&name)), Names::None),
+            };
+            field(&mut found, &base, header.value(), names);
+        }
+        if let Some(target) = message.target {
+            let (path, query) = target
+                .iter()
+                .position(|&b| b == b'?')
+                .map_or((target, None), |q| (&target[..q], Some(&target[q + 1..])));
+            field(&mut found, &format!("{side} path"), path, Names::None);
+            if let Some(query) = query {
+                field(&mut found, &format!("{side} query"), query, Names::Pairs);
+            }
+        }
+        if let Some(body) = message.body {
+            if !message.body_whole || body.len() > MAX_BODY_SCAN {
+                found.gap(Gap::BodyNotWhole(side));
+            }
+            let body = &body[..body.len().min(MAX_BODY_SCAN)];
+            let base = format!("{side} body");
+            // Every body is tried as JSON, whatever its first byte; one that
+            // parses is read through its strings and keys (only a string of
+            // valid JSON can hold a token).
+            if let Ok(value) = serde_json::from_slice::<Value>(body) {
+                json(&mut found, &base, &value, None);
+            } else {
+                let first = body.iter().find(|b| !b.is_ascii_whitespace());
+                if matches!(first, Some(b'{' | b'[' | b'"')) && message.body_whole {
+                    found.gap(Gap::JsonUnreadable(side));
+                }
+                field(&mut found, &base, body, Names::Body);
+            }
+        }
+    }
+    found
+}
+
+/// Why no one token was picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectError {
+    /// The search was complete and found no token.
+    None,
+    /// The search was not complete ([`Found::gaps`]) and no `--occurrence`
+    /// was given: a token may be missing, so none is taken.
+    Incomplete {
+        /// How many were found.
+        count: usize,
+    },
+    /// Two or more different tokens and no `--occurrence`.
+    Ambiguous {
+        /// How many were found.
+        count: usize,
+    },
+    /// `--occurrence` past the end (or 0).
+    OutOfRange {
+        /// The number given.
+        given: u32,
+        /// How many were found.
+        count: usize,
+    },
+}
+
+/// The token `occurrence` names, or the only one (see the module docs).
+///
+/// # Errors
+///
+/// [`SelectError`].
+pub fn pick(found: &Found, occurrence: Option<u32>) -> Result<&Occurrence, SelectError> {
+    let all = &found.occurrences;
+    let Some(given) = occurrence else {
+        if !found.complete() {
+            return Err(SelectError::Incomplete { count: all.len() });
+        }
+        return match all.as_slice() {
+            [] => Err(SelectError::None),
+            [first, rest @ ..] if rest.iter().all(|o| o.text == first.text) => Ok(first),
+            _ => Err(SelectError::Ambiguous { count: all.len() }),
+        };
+    };
+    let nth = usize::try_from(given)
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| all.get(i));
+    match nth {
+        Some(one) => Ok(one),
+        None if all.is_empty() => Err(SelectError::None),
+        None => Err(SelectError::OutOfRange {
+            given,
+            count: all.len(),
+        }),
+    }
+}
+
+const fn is_b64url(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// A character a token's text may hold ([`super::decode`]: base64url
+/// segments, padded or not, joined by dots).
+const fn in_token(b: u8) -> bool {
+    is_b64url(b) || b == b'.' || b == b'='
+}
+
+/// Calls `visit(start, text, token)` for each token in `bytes` (see the
+/// module docs): maximal runs of token characters, split at each `=` that
+/// cannot be padding, and each three consecutive segments the decoder
+/// accepts.
+fn scan_text(
+    bytes: &[u8],
+    mut visit: impl FnMut(usize, &str, Jwt) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !in_token(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && in_token(bytes[i]) {
+            i += 1;
+        }
+        // Padding is only ever followed by more padding, a dot or the end.
+        let mut piece = start;
+        for j in start..i {
+            if bytes[j] == b'=' && j + 1 < i && !matches!(bytes[j + 1], b'=' | b'.') {
+                windows(bytes, piece, j + 1, &mut visit)?;
+                piece = j + 1;
+            }
+        }
+        windows(bytes, piece, i, &mut visit)?;
+    }
+    ControlFlow::Continue(())
+}
+
+/// Offers each three consecutive dot-separated segments of
+/// `bytes[start..end]` to the decoder; a window it accepts is a token and
+/// its segments are not offered again.
+fn windows(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    visit: &mut impl FnMut(usize, &str, Jwt) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    // The starts of the last segments seen, at most three.
+    let mut starts: Vec<usize> = Vec::with_capacity(3);
+    let mut seg = start;
+    loop {
+        let stop = bytes[seg..end]
+            .iter()
+            .position(|&b| b == b'.')
+            .map_or(end, |p| seg + p);
+        starts.push(seg);
+        if starts.len() == 3 {
+            let from = starts[0];
+            let text = &bytes[from..stop];
+            // A piece's last `=` may be padding or the one `=` of
+            // `name=value` (the name a token): both are tried.
+            let bare = if stop == end {
+                text.strip_suffix(b"=")
+            } else {
+                None
+            };
+            let accepted = [Some(text), bare]
+                .into_iter()
+                .flatten()
+                .filter(|text| text.len() <= MAX_TOKEN_TEXT)
+                .find_map(|text| {
+                    let t = std::str::from_utf8(text).ok()?;
+                    decode(t).ok().map(|token| (t, token))
+                });
+            if let Some((t, token)) = accepted {
+                #[cfg(test)]
+                tests::DECODED.with(|n| n.set(n.get() + 1));
+                visit(from, t, token)?;
+                starts.clear();
+            } else {
+                starts.remove(0);
+            }
+        }
+        if stop >= end {
+            break;
+        }
+        seg = stop + 1;
+    }
+    ControlFlow::Continue(())
+}
+
+/// The JSON key a string value starting at `start` belongs to:
+/// `"key": "<token>`.
+fn json_key(bytes: &[u8], start: usize) -> Option<&[u8]> {
+    let mut i = start.checked_sub(1)?;
+    if bytes[i] != b'"' {
+        return None;
+    }
+    let skip_space = |mut i: usize| {
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        i
+    };
+    i = skip_space(i);
+    i = i.checked_sub(1)?;
+    if bytes[i] != b':' {
+        return None;
+    }
+    i = skip_space(i);
+    i = i.checked_sub(1)?;
+    if bytes[i] != b'"' {
+        return None;
+    }
+    let close = i;
+    let floor = close.saturating_sub(MAX_LOOKBACK);
+    let open = (floor..close).rev().find(|&j| bytes[j] == b'"')?;
+    let key = &bytes[open + 1..close];
+    (!key.is_empty()).then_some(key)
+}
+
+/// The name of a `name=<token>` pair (query, form or cookie text).
+fn form_name(bytes: &[u8], start: usize) -> Option<&[u8]> {
+    let eq = start.checked_sub(1)?;
+    if bytes[eq] != b'=' {
+        return None;
+    }
+    let floor = eq.saturating_sub(MAX_LOOKBACK);
+    let begin = (floor..eq)
+        .rev()
+        .find(|&j| {
+            matches!(bytes[j], b'&' | b'?' | b';' | b',' | b'"' | b'\'')
+                || bytes[j].is_ascii_whitespace()
+        })
+        .map_or(floor, |j| j + 1);
+    let name = &bytes[begin..eq];
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec_text::b64;
+    use crate::token::tests::token;
+
+    fn headers(pairs: &[(&str, &str)]) -> Headers {
+        let mut h = Headers::default();
+        for (n, v) in pairs {
+            h.push(n.as_bytes().to_vec(), v.as_bytes().to_vec());
+        }
+        h
+    }
+
+    fn at(found: &Found) -> Vec<&str> {
+        found.occurrences.iter().map(|o| o.at.as_str()).collect()
+    }
+
+    fn request<'a>(
+        h: &'a Headers,
+        target: Option<&'a [u8]>,
+        body: Option<&'a [u8]>,
+    ) -> Message<'a> {
+        Message {
+            headers: h,
+            target,
+            body,
+            body_whole: true,
+            pending: false,
+        }
+    }
+
+    thread_local! {
+        /// Tokens the scan decoded and accepted, on this thread.
+        pub(super) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Round 3 (th-3qbymz): the reviewer's body, `e30.e30.cw ` 95,325 times
+    /// (about 1 MiB), stops at the 33rd token: incomplete, at most 33
+    /// tokens decoded, promptly.
+    #[test]
+    fn a_body_of_one_token_repeated_stops_at_the_cap() {
+        let body = "e30.e30.cw ".repeat(95_325);
+        assert!(body.len() <= MAX_BODY_SCAN);
+        let h = Headers::default();
+        DECODED.with(|n| n.set(0));
+        let started = std::time::Instant::now();
+        let found = find(
+            request(&h, None, None),
+            Some(request(&h, None, Some(body.as_bytes()))),
+        );
+        let took = started.elapsed();
+        assert_eq!(found.occurrences.len(), MAX_OCCURRENCES);
+        assert_eq!(found.gaps(), [Gap::TooMany]);
+        assert!(matches!(
+            pick(&found, None),
+            Err(SelectError::Incomplete { count: 32 })
+        ));
+        assert!(DECODED.with(std::cell::Cell::get) <= MAX_OCCURRENCES + 1);
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        // Past the cap nothing more is scanned, in any later field.
+        let many: Vec<(String, String)> = (0..40)
+            .map(|i| (format!("x-{i}"), "e30.e30.cw".to_owned()))
+            .collect();
+        let refs: Vec<(&str, &str)> = many.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        let h = headers(&refs);
+        DECODED.with(|n| n.set(0));
+        let found = find(
+            request(&h, Some(b"/?a=e30.e30.dA"), Some(body.as_bytes())),
+            None,
+        );
+        assert_eq!(found.occurrences.len(), MAX_OCCURRENCES);
+        assert_eq!(DECODED.with(std::cell::Cell::get), MAX_OCCURRENCES + 1);
+    }
+
+    #[test]
+    fn every_place_in_a_fixed_order_with_stable_numbers() {
+        let a = token(r#"{"alg":"HS256"}"#, r#"{"n":"a"}"#, b"1");
+        let b = token(r#"{"alg":"RS256"}"#, r#"{"n":"b"}"#, b"2");
+        let c = token(r#"{"alg":"none"}"#, r#"{"n":"c"}"#, b"");
+        let req = headers(&[
+            ("Authorization", &format!("Bearer {a}")),
+            ("Cookie", &format!("x=1; sid={b}")),
+        ]);
+        let target = format!("/reset/{c}?next=/&access_token={a}");
+        let sent_body = format!("grant=1&assertion={b}");
+        let res = headers(&[("Set-Cookie", &format!("session={c}; HttpOnly"))]);
+        let answer = format!(r#"{{"access_token" : "{a}", "list": ["{b}"], "id_token":"{c}"}}"#);
+        let found = find(
+            request(&req, Some(target.as_bytes()), Some(sent_body.as_bytes())),
+            Some(request(&res, None, Some(answer.as_bytes()))),
+        );
+        assert_eq!(
+            at(&found),
+            [
+                "request header authorization",
+                "request cookie sid",
+                "request path",
+                "request query access_token",
+                "request body field assertion",
+                "response set-cookie session",
+                // A JSON body's strings in key order.
+                "response body json access_token",
+                "response body json id_token",
+                "response body json list",
+            ]
+        );
+        let numbers: Vec<u32> = found.occurrences.iter().map(|o| o.index).collect();
+        assert_eq!(numbers, (1..=9).collect::<Vec<_>>());
+        assert_eq!(found.occurrences[2].token.alg(), Some("none"));
+        assert!(found.complete());
+        // Debug never shows the text.
+        let debug = format!("{found:?}");
+        assert!(
+            !debug.contains(&a) && debug.contains("<redacted>"),
+            "{debug}"
+        );
+    }
+
+    /// Every spelling the decoder accepts is found (review cr-2k9x6g,
+    /// th-1ehk6m): padding, percent-encoding, JSON escapes, a header that
+    /// starts with white space, a value over the old 8 KiB header cap.
+    #[test]
+    fn discovery_finds_every_spelling_the_decoder_accepts() {
+        let e = |b: &[u8]| b64::encode(b, true, 1 << 20).expect("small");
+        let pad = |b: &[u8]| {
+            let text = e(b);
+            let n = (4 - text.len() % 4) % 4;
+            text + &"=".repeat(n)
+        };
+        let padded = format!(
+            "{}.{}.{}",
+            pad(br#"{"alg":"HS256"}"#),
+            pad(b"{}"),
+            pad(b"s")
+        );
+        assert!(padded.contains("=.") && padded.ends_with("=="));
+        assert!(decode(&padded).is_ok());
+        let spaced = format!("{}.{}.{}", e(br#"{ "alg":"HS256"}"#), e(b"{}"), e(b"s2"));
+        assert!(spaced.starts_with("eyAi"));
+        let lead = format!("{}.{}.{}", e(b"\n{}"), e(b"{}"), e(b"s5"));
+        assert!(!lead.starts_with("ey"));
+        let big = token(
+            r#"{"alg":"HS256"}"#,
+            &format!(r#"{{"pad":"{}"}}"#, "A".repeat(6200)),
+            b"s3",
+        );
+        assert!(big.len() > 8 * 1024, "past the old 8 KiB header cap");
+        let plain = token(r#"{"alg":"HS256"}"#, "{}", b"s4");
+        for (place, h, target, body, want) in [
+            (
+                "padding in a query",
+                vec![],
+                format!("/?t={padded}"),
+                String::new(),
+                "request query t",
+            ),
+            (
+                "percent-encoded dots",
+                vec![],
+                format!("/?t={}", plain.replace('.', "%2E")),
+                String::new(),
+                "request query t",
+            ),
+            (
+                "JSON escapes",
+                vec![],
+                "/".to_owned(),
+                format!(r#"{{"t":"{}"}}"#, plain.replace('.', "\\u002e")),
+                "request body json t",
+            ),
+            (
+                "white space first",
+                vec![("X-T", spaced)],
+                "/".to_owned(),
+                String::new(),
+                "request header x-t",
+            ),
+            (
+                "white space before",
+                vec![("X-T", lead)],
+                "/".to_owned(),
+                String::new(),
+                "request header x-t",
+            ),
+            (
+                "a large header",
+                vec![("Authorization", format!("Bearer {big}"))],
+                "/".to_owned(),
+                String::new(),
+                "request header authorization",
+            ),
+        ] {
+            let pairs: Vec<(&str, &str)> = h.iter().map(|(n, v)| (*n, v.as_str())).collect();
+            let hs = headers(&pairs);
+            let found = find(
+                request(&hs, Some(target.as_bytes()), Some(body.as_bytes())),
+                None,
+            );
+            assert_eq!(at(&found), [want], "{place}");
+            assert!(found.complete(), "{place}");
+        }
+    }
+
+    #[test]
+    fn picking_one() {
+        let a = token(r#"{"alg":"HS256"}"#, "{}", b"1");
+        let b = token(r#"{"alg":"HS256"}"#, "{}", b"2");
+        let one = |pairs: &[(&str, &str)]| {
+            let h = headers(pairs);
+            find(request(&h, None, None), None)
+        };
+        let none = one(&[("Accept", "*/*")]);
+        assert_eq!(pick(&none, None).map(|o| o.index), Err(SelectError::None));
+        assert_eq!(
+            pick(&none, Some(1)).map(|o| o.index),
+            Err(SelectError::None)
+        );
+        // The same token twice is not ambiguous.
+        let same = one(&[("Authorization", &format!("Bearer {a}")), ("X-Token", &a)]);
+        assert_eq!(pick(&same, None).map(|o| o.index), Ok(1));
+        let two = one(&[("Authorization", &format!("Bearer {a}")), ("X-Token", &b)]);
+        assert_eq!(
+            pick(&two, None).map(|o| o.index),
+            Err(SelectError::Ambiguous { count: 2 })
+        );
+        assert_eq!(pick(&two, Some(2)).map(|o| o.index), Ok(2));
+        for given in [0, 3, u32::MAX] {
+            assert_eq!(
+                pick(&two, Some(given)).map(|o| o.index),
+                Err(SelectError::OutOfRange { given, count: 2 })
+            );
+        }
+    }
+
+    /// One rule (review cr-2k9x6g, th-17uwuf): a search that dropped
+    /// anything never picks a token by itself, even when every token it
+    /// saw is the same.
+    #[test]
+    fn an_incomplete_search_never_picks_by_itself() {
+        let a = token(r#"{"alg":"HS256"}"#, "{}", b"A");
+        let b = token(r#"{"alg":"HS256"}"#, "{}", b"B");
+        // 32 headers with A and a 33rd with B.
+        let mut pairs: Vec<(String, String)> =
+            (0..32).map(|i| (format!("x-{i}"), a.clone())).collect();
+        pairs.push(("x-last".to_owned(), b));
+        let refs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        let h = headers(&refs);
+        let found = find(request(&h, None, None), None);
+        assert_eq!(found.occurrences.len(), MAX_OCCURRENCES);
+        assert_eq!(found.gaps(), [Gap::TooMany]);
+        assert_eq!(
+            pick(&found, None).map(|o| o.index),
+            Err(SelectError::Incomplete { count: 32 })
+        );
+        assert_eq!(pick(&found, Some(1)).map(|o| o.index), Ok(1));
+        // A body not read whole, on either side.
+        let h = headers(&[("Authorization", &format!("Bearer {a}"))]);
+        let cut = Message {
+            body_whole: false,
+            ..request(&h, None, Some(b"x"))
+        };
+        for found in [find(cut, None), find(request(&h, None, None), Some(cut))] {
+            assert!(!found.complete());
+            assert!(matches!(found.gaps(), [Gap::BodyNotWhole(_)]));
+            assert!(matches!(
+                pick(&found, None),
+                Err(SelectError::Incomplete { .. })
+            ));
+        }
+        // A body that starts like JSON and does not parse.
+        let found = find(request(&h, None, Some(b"{\"a\": \"\\u00")), None);
+        assert_eq!(found.gaps(), [Gap::JsonUnreadable("request")]);
+    }
+
+    /// Wire names never carry a token into output (review cr-2k9x6g,
+    /// th-2tk66f).
+    #[test]
+    fn a_wire_name_never_carries_a_token() {
+        let a = token(r#"{"alg":"HS256"}"#, "{}", b"A");
+        let b = token(r#"{"alg":"HS256"}"#, "{}", b"B");
+        assert_eq!(wire_label(a.as_bytes()), WITHHELD);
+        assert_eq!(wire_label(b"sid"), "sid");
+        assert!(wire_label(&[b'n'; 65]).contains("65 bytes, withheld"));
+        let h = headers(&[("Cookie", &format!("{a}={b}"))]);
+        let body = format!(r#"{{"{a}": "{b}"}}"#);
+        let found = find(
+            request(
+                &h,
+                Some(format!("/?{a}={b}").as_bytes()),
+                Some(body.as_bytes()),
+            ),
+            None,
+        );
+        // The name is found as a token too, and the value is named
+        // without it.
+        let texts: Vec<&str> = found.occurrences.iter().map(Occurrence::text).collect();
+        assert_eq!(texts, [&a, &b, &a, &b, &a, &b], "{found:?}");
+        assert_eq!(
+            found.occurrences[1].at,
+            format!("request cookie {WITHHELD}")
+        );
+        for o in &found.occurrences {
+            assert!(!o.at.contains(&a) && !o.at.contains("eyJ"), "{}", o.at);
+        }
+    }
+
+    /// Round 2 (th-17uwuf): a flow still open, or a body not stored yet,
+    /// makes the search incomplete.
+    #[test]
+    fn a_pending_message_makes_the_search_incomplete() {
+        let h = headers(&[("Authorization", "Bearer e30.e30.cw")]);
+        let open = Message {
+            pending: true,
+            ..request(&h, None, None)
+        };
+        for found in [find(open, None), find(request(&h, None, None), Some(open))] {
+            assert_eq!(found.gaps(), [Gap::BodyPending]);
+            assert!(matches!(
+                pick(&found, None),
+                Err(SelectError::Incomplete { .. })
+            ));
+            assert_eq!(pick(&found, Some(1)).map(|o| o.index), Ok(1));
+        }
+    }
+
+    /// Round 2 (th-1ehk6m): every body is tried as JSON, a bare string
+    /// with escaped dots and leading white space too, on either side.
+    #[test]
+    fn a_body_that_is_a_json_string_is_read_unescaped() {
+        let h = headers(&[("Authorization", "Bearer e30.e30.cw")]);
+        let none = Headers::default();
+        for body in [
+            &br#""e30\u002ee30\u002edA""#[..],
+            b" \n\t\"e30\\u002ee30\\u002edA\"",
+        ] {
+            let sent = find(request(&h, None, Some(body)), None);
+            let answered = find(
+                request(&h, None, None),
+                Some(request(&none, None, Some(body))),
+            );
+            for (found, side) in [(sent, "request"), (answered, "response")] {
+                let texts: Vec<&str> = found.occurrences.iter().map(Occurrence::text).collect();
+                assert_eq!(texts, ["e30.e30.cw", "e30.e30.dA"], "{side}");
+                assert_eq!(found.occurrences[1].at, format!("{side} body json"));
+                assert!(found.complete(), "{side}");
+                assert_eq!(
+                    pick(&found, None).map(|o| o.index),
+                    Err(SelectError::Ambiguous { count: 2 })
+                );
+            }
+        }
+    }
+
+    /// Round 2 (th-2tk66f): a label is withheld by a plain textual test, so
+    /// a token with a base64url character glued to either side never shows.
+    #[test]
+    fn a_label_with_a_dot_between_base64url_characters_is_withheld() {
+        for text in [
+            &b"xe30.e30.cw"[..],
+            b"e30.e30.cwx",
+            b"xe30.e30.cwx",
+            b"a.b",
+            b"api.example.com",
+            b"e30%2Ee30%2Ecw",
+            b"e30\\u002ee30",
+        ] {
+            assert!(withheld(text), "{}", String::from_utf8_lossy(text));
+            assert_eq!(wire_label(text), WITHHELD);
+        }
+        for text in [
+            &b"sid"[..],
+            b"access_token",
+            b"a.",
+            b".b",
+            b"x-api-key",
+            b"v1. 2",
+        ] {
+            assert!(!withheld(text), "{}", String::from_utf8_lossy(text));
+        }
+        // The reviewer's input, and a glued character in each named place.
+        let h = headers(&[
+            ("Authorization", "Bearer e30.e30.cw"),
+            ("Cookie", "xe30.e30.cw=e30.e30.dA; e30.e30.cwy=e30.e30.dB"),
+        ]);
+        let body = br#"{"xe30.e30.cw": "e30.e30.dC", "e30.e30.cwy": "e30.e30.dD"}"#;
+        let found = find(
+            request(
+                &h,
+                Some(b"/?xe30.e30.cw=e30.e30.dA&e30.e30.cwy=e30.e30.dB"),
+                Some(body),
+            ),
+            Some(request(
+                &Headers::default(),
+                None,
+                Some(b"xe30.e30.cw=e30.e30.dE&e30.e30.cwy=e30.e30.dF"),
+            )),
+        );
+        // `e30.e30.cwy` is a token too, so it is found as one.
+        assert_eq!(found.occurrences.len(), 13, "{found:?}");
+        for o in &found.occurrences {
+            assert!(!o.at.contains("e30"), "{}", o.at);
+        }
+        let at = at(&found);
+        for place in [
+            "request cookie",
+            "request query",
+            "request body json",
+            "response body field",
+        ] {
+            let want = format!("{place} {WITHHELD}");
+            assert_eq!(
+                at.iter().filter(|a| **a == want).count(),
+                2,
+                "{place}: {at:?}"
+            );
+        }
+    }
+
+    /// Round 2 (th-3s60yx): the same token in two cookies, two query or
+    /// form fields, or two JSON values is two occurrences; in two views of
+    /// one field, one.
+    #[test]
+    fn occurrences_are_logical_fields() {
+        let h = headers(&[("Cookie", "first=e30.e30.cw; second=e30.e30.cw")]);
+        let none = Headers::default();
+        let found = find(
+            request(&h, None, None),
+            Some(request(&none, None, Some(b"e30.e30.dA"))),
+        );
+        assert_eq!(
+            at(&found),
+            [
+                "request cookie first",
+                "request cookie second",
+                "response body"
+            ]
+        );
+        assert_eq!(
+            pick(&found, Some(2)).map(Occurrence::text),
+            Ok("e30.e30.cw")
+        );
+        let found = find(
+            request(
+                &none,
+                Some(b"/?a=e30.e30.cw&b=e30%2Ee30%2Ecw&c=e30.e30.cw"),
+                Some(br#"{"x": "e30.e30.cw", "y": ["e30.e30.cw"]}"#),
+            ),
+            None,
+        );
+        assert_eq!(
+            at(&found),
+            [
+                "request query a",
+                "request query b",
+                "request query c",
+                "request body json x",
+                "request body json y",
+            ]
+        );
+        // One field in two views: one occurrence.
+        let found = find(request(&none, Some(b"/?t=e30.e30.cw%20"), None), None);
+        assert_eq!(at(&found), ["request query t"]);
+    }
+
+    #[test]
+    fn a_decoded_object_never_shows_another_token() {
+        let a = token(r#"{"alg":"HS256"}"#, "{}", b"A");
+        let claims = format!(
+            r#"{{"sub":"x","act":"{a}","list":[1,"Bearer {a}"],"{a}":{{"{a}":true}},"n":{{"k":"v"}}}}"#
+        );
+        let jwt = decode(&token(r#"{"alg":"HS256"}"#, &claims, b"B")).expect("a token");
+        let shown = withhold_tokens(&jwt.payload, &[&a]);
+        assert!(!shown.to_string().contains(&a), "{shown}");
+        assert_eq!(shown["sub"], "x");
+        assert_eq!(shown["act"], WITHHELD);
+        assert_eq!(shown["list"][1], WITHHELD);
+        assert_eq!(shown["n"]["k"], "v");
+        assert_eq!(
+            shown[format!("{WITHHELD} 1")][format!("{WITHHELD} 1")],
+            true
+        );
+        // Percent-encoded, it is withheld too.
+        let encoded = a.replace('.', "%2E");
+        let mut map = serde_json::Map::new();
+        map.insert("next".to_owned(), Value::from(format!("/cb?t={encoded}")));
+        assert_eq!(withhold_tokens(&map, &[&a])["next"], WITHHELD);
+    }
+
+    /// Lead ruling before round 3: only another candidate's text is
+    /// withheld from the chosen token's claims; URLs, hosts, addresses and
+    /// a token nested in its own claims are shown as decoded.
+    #[test]
+    fn the_chosen_tokens_own_claims_are_shown() {
+        let nested = token(r#"{"alg":"HS256"}"#, r#"{"sub":"inner"}"#, b"N");
+        let other = token(r#"{"alg":"HS256"}"#, "{}", b"O");
+        let claims = format!(
+            r#"{{"iss":"https://auth.example.com/","aud":"api.example.com","email":"alice@example.com","act":"{nested}","q":"a%2Eb"}}"#
+        );
+        let jwt = decode(&token(r#"{"alg":"HS256"}"#, &claims, b"C")).expect("a token");
+        for others in [&[][..], &[other.as_str()][..]] {
+            let shown = withhold_tokens(&jwt.payload, others);
+            assert_eq!(shown, Value::Object(jwt.payload.clone()), "{others:?}");
+        }
+    }
+
+    #[test]
+    fn only_known_algs_are_shown() {
+        let a = token(r#"{"alg":"HS256"}"#, "{}", b"A");
+        let b = token(&format!(r#"{{"alg":"{a}"}}"#), "{}", b"B");
+        let c = token(r#"{"typ":"JWT"}"#, "{}", b"C");
+        let label = |t: &str| alg_label(&decode(t).expect("a token"));
+        assert_eq!(label(&a), Some("HS256"));
+        assert_eq!(label(&b), Some("other"));
+        assert_eq!(label(&c), None);
+        assert_eq!(
+            label(&token(r#"{"alg":"hs256"}"#, "{}", b"")),
+            Some("other")
+        );
+    }
+
+    #[test]
+    fn strict_about_what_the_decoder_refuses() {
+        let a = token(r#"{"alg":"HS256"}"#, "{}", b"1");
+        // Glued to a word, malformed: not a token. A sentence's full stop
+        // after it is not part of it.
+        let body = format!("x{a} eyJub3Q.eyJub3Q.x eyJhbGciOiJIUzI1NiJ9.bm90anNvbg.c2ln end {a}.");
+        let h = Headers::default();
+        let found = find(request(&h, None, Some(body.as_bytes())), None);
+        assert_eq!(at(&found), ["request body"]);
+        assert_eq!(found.occurrences[0].text(), a);
+    }
+
+    proptest::proptest! {
+        /// Any token the decoder accepts, written with or without padding
+        /// and JSON white space, is found wherever it sits between
+        /// separators: the search and the decoder cannot drift.
+        #[test]
+        fn finds_what_the_decoder_accepts(
+            key in "[a-z]{1,8}",
+            value in "[ -~]{0,40}",
+            space in proptest::sample::select(vec!["", " ", "\n", "\t ", "\r\n"]),
+            sig in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..70),
+            padded in proptest::prelude::any::<[bool; 3]>(),
+            before in proptest::sample::select(vec!["", "x ", "Bearer ", "a=", "\"", "(", "?q=1&t=", "; s="]),
+            after in proptest::sample::select(vec!["", " ", ".", "\"", ";", "&b=2", ")", "=x", ", y"]),
+        ) {
+            let header = format!("{space}{{{space}\"alg\":\"HS256\",\"{key}\":{}}}{space}", serde_json::Value::from(value.as_str()));
+            let seg = |b: &[u8], pad: bool| {
+                let text = b64::encode(b, true, 1 << 20).expect("small");
+                let n = if pad { (4 - text.len() % 4) % 4 } else { 0 };
+                text + &"=".repeat(n)
+            };
+            let text = format!(
+                "{}.{}.{}",
+                seg(header.as_bytes(), padded[0]),
+                seg(b"{}", padded[1]),
+                seg(&sig, padded[2])
+            );
+            proptest::prop_assume!(decode(&text).is_ok());
+            let body = format!("{before}{text}{after}");
+            let h = Headers::default();
+            let found = find(request(&h, None, Some(body.as_bytes())), None);
+            // One token, the same one (`AAA=x` may read as `AAA=` or as
+            // `AAA` and `=x`: two spellings of the same bytes).
+            proptest::prop_assert_eq!(found.occurrences.len(), 1);
+            let one = &found.occurrences[0];
+            proptest::prop_assert_eq!(&one.token, &decode(&text).expect("accepted"));
+            proptest::prop_assert_eq!(one.text().trim_end_matches('='), text.trim_end_matches('='));
+        }
+
+        #[test]
+        fn never_panics(body in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..400), target in ".{0,100}") {
+            let h = Headers::default();
+            let mut b = body;
+            b.extend_from_slice(b"eyJ=\"eyJ\":\"eyJ.=.%2E");
+            let _ = find(request(&h, Some(target.as_bytes()), Some(&b)), None);
+            let _ = wire_label(&b);
+        }
+    }
+}

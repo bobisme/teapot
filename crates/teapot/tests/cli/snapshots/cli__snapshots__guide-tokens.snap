@@ -1,0 +1,14 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Decode a JWT from a flow or from text
+
+1. Decode a token you have (or `-` for standard input, @FILE for a file). Nothing is verified: the output says UNVERIFIED, and the signature is shown only as its size
+   teapot token decode eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl
+
+2. Decode the token a stored flow carries. Tokens are numbered from 1: request headers (Authorization, each cookie, a header that is a token), request path and query, request body, response headers (Set-Cookie), response body
+   teapot token decode --from @last
+
+3. Several different tokens in one flow, or a flow whose every token could not be checked (more than 32, a body past 1 MiB or cut when captured, a flow still open): the call fails and lists them by number and place, never by their text. Pick one
+   teapot token decode --from @last --occurrence 2 --json

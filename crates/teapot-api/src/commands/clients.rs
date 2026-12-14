@@ -458,6 +458,7 @@ mod tests {
                 "macros.create.from FlowList",
                 "scan.start.target Flow",
                 "sessions.capture.from Flow",
+                "token.decode.from Flow",
             ]
             .iter()
             .map(ToString::to_string)

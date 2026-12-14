@@ -1,0 +1,92 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show a JWT's header and claims, unverified
+
+Usage: teapot token decode [OPTIONS] [TOKEN|-|@FILE]
+
+Arguments:
+  [TOKEN|-|@FILE]  The token: its text, `-` to read standard input or `@FILE` to
+                   read a file (one trailing newline is dropped). Leave it out
+                   with --from. Kept out of the audit log and every log line.
+
+Options:
+      --from <FLOW>     Take the token from this stored flow: an ID, `@last`,
+                        `@-N` or `@sel`.
+      --occurrence <N>  Which token of the flow, from 1, when it holds more than
+                        one. The order: request headers, request path and query,
+                        request body, response headers, response body.
+  -h, --help            Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+Decodes a signed JWT given as TOKEN (text, `-` for standard input or @FILE) or
+taken from a stored flow with --from. Nothing is verified: the signature is not
+checked, so the header and claims are what any party could have written, and the
+output says UNVERIFIED. The signature is never shown, only its size.
+
+A flow's tokens are numbered from 1 in a fixed order: request headers
+(Authorization, each cookie, any header that is a token), the request path and
+query, the request body, the response headers (Set-Cookie), the response body
+(the first 1 MiB).
+
+A token is any text the decoder accepts, padded, percent-encoded or JSON-escaped
+too. --occurrence N picks one; without it a token is taken only when the search
+was complete and every token found is the same, else the call fails and lists
+them by number and place, never by their text.
+
+The same token in two fields counts twice. The search is incomplete past 32
+tokens, when a body was not read whole, or while the flow is still open. Limits:
+64 KiB of token text, three segments (an encrypted JWT is refused), 16 KiB per
+decoded segment.
+
+The token is kept out of the audit log, every log line and every error. A name
+or `typ` with a dot between base64url characters (or a % or \ escape) may hold a
+token and is shown as withheld, a host name too. The header and claims are shown
+as decoded, except a string that holds another token of the flow.
+
+Read-only; a supplied token needs no project, and --from works with no engine
+running.
+
+Examples:
+  # A token you have
+  teapot token decode eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MTcwMDAwMDAwMH0.c2lnbmF0dXJl
+
+  # The token of the newest flow
+  teapot token decode --from @last
+
+  # The second token of flow 412
+  teapot token decode --from 412 --occurrence 2 --json
+
+Agent workflow:
+  # Find a flow that carries a token
+  teapot flows list --limit 20
+
+  # Decode it
+  teapot token decode --from 412 --json
+  {"token":{"verified":false,"trust":"UNVERIFIED: ...","source":"flow","flow":412,"location":"request header authorization","occurrence":1,"alg":"HS256","typ":"JWT","exp":1700000000,"expires_at":"2023-11-14T22:13:20Z","issued_at":null,"not_before":null,"expired_when_sent":true,"signature_bytes":9,"header":{"alg":"HS256","typ":"JWT"},"claims":{"exp":1700000000,"sub":"alice"},"candidates":[...]},"advice":[...]}
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

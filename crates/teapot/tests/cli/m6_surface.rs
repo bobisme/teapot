@@ -22,7 +22,8 @@ pub const SURFACES: &[&Surface] = &[
     // bn-35go: crawl start --from-api.
     // bn-2bvs: params discover.
     // bn-1m2s: params list discoveries.
-    // bn-1645: token decode.
+    // bn-1645: token decode (`m6_5_token.rs`).
+    &crate::m6_5_token::SURFACE,
     // bn-2znx: token edit|sign.
     // bn-1r3d: token crack.
     // bn-1hvi: token attack.

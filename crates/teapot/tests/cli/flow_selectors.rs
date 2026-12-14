@@ -84,6 +84,8 @@ const CASES: &[(&str, &[&str])] = &[
         "flows.minimise.flow",
         &["flows", "minimise", HOLE, "--dry-run"],
     ),
+    // bn-1645: refused for no token (`no-token`), never for the selector.
+    ("token.decode.from", &["token", "decode", "--from", HOLE]),
     ("flows.ws.list.flow", &["flows", "ws", "list", HOLE]),
     ("flows.ws.show.flow", &["flows", "ws", "show", HOLE, "1"]),
     (

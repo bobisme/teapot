@@ -79,6 +79,8 @@ pub mod sessions_capture;
 pub mod sessions_check;
 pub mod sitemap;
 pub mod stop;
+// bn-1645: token decode (later token bones add their own files).
+pub mod token;
 pub mod upstream;
 pub(crate) mod writer;
 
@@ -320,6 +322,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-3907: api diff.
     // bn-1m2s: discovery results.
     // bn-1645: token decode.
+    Registry::register::<teapot_api::commands::token::TokenDecode>,
     // bn-2znx: token edit|sign.
     // bn-1r3d: token crack.
     // bn-i3c1: baselines save|list|show|export|import.
@@ -564,6 +567,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-2bvs: params discover.
     // bn-1m2s: discovery results, if a command is needed.
     // bn-1645: token decode.
+    Registry::register::<teapot_api::commands::token::TokenDecode>,
     // bn-2znx: token edit|sign.
     // bn-1r3d: token crack.
     // bn-1hvi: token attack.

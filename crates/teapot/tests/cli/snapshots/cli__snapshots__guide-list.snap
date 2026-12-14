@@ -27,6 +27,7 @@ leads           what looks worth testing by hand, ranked, with the command to te
 fuzz            send payload lists at one or more positions and sort what came back
 checks          the bundled checks, a passive or active check of your own, and lead rules
 agents          the output contract, exit codes and how to find any command's shape
+tokens          read a token's header and claims, unverified, and pick one when a flow holds several
 http2           filter recorded traffic by protocol, inspect stream IDs, and export HAR
 websocket       read captured messages, pause and decide live messages, and safely inject into an existing connection
 socks           SOCKS5 CONNECT with proxy-side name resolution

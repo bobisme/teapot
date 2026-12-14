@@ -53,3 +53,7 @@ pub mod sniff;
 // M6 (notes/m6-layout.md): ownership in each module.
 pub mod http2_translate;
 pub mod socks5;
+
+// M6.5 (notes/m6-5-layout.md): ownership in each module.
+// bn-1645: the token workbench (later token bones add submodules).
+pub mod token;

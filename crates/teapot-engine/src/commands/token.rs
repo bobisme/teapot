@@ -1,0 +1,460 @@
+//! `token decode` handler (plan 9.14), offline and on the engine.
+//!
+//! Owner: bn-1645. [`take`] is the one way a `token` command gets its token
+//! (text, or `--from FLOW` with `--occurrence N`); later token bones call
+//! it. The choice among a flow's tokens is `teapot_core::token::select`.
+//!
+//! A token is a credential: no error, advice or log line here holds its
+//! text or its signature. Candidates are named by number, place, `alg` and
+//! size. Every other string of a reply that the wire wrote is redacted
+//! first (review cr-2k9x6g): locations and `typ` by `select::wire_label`,
+//! `alg` by `select::alg_label`, a string or key of the header or claims
+//! that holds another candidate's text by `select::withhold_tokens`; the
+//! rest are fixed words and numbers.
+
+use std::fmt::Write as _;
+use std::future::Future;
+
+use teapot_api::commands::token::{
+    self as api, DecodedToken, TokenCandidate, TokenDecode, TokenDecodeArgs, TokenInput,
+    UNVERIFIED, reasons,
+};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, CommandLine, Handler, Reply};
+use teapot_core::codec_text::jwt::Jwt;
+use teapot_core::flow::{Completeness, FlowId};
+use teapot_core::token::select::{self, Found, MAX_BODY_SCAN, Message, SelectError};
+use teapot_core::token::{self, TokenError};
+use teapot_store::query::{BodyRead, Decoding, FlowReader};
+use teapot_store::record::MessageKind;
+use teapot_store::selector::Selector;
+
+use super::Offline;
+use super::flows::{Settle, open_reader, query_error, selector_error, written};
+use super::projects::ProjectCtx;
+use crate::engine::EngineCtx;
+
+/// Where a taken token came from.
+#[derive(Debug, Clone)]
+pub(crate) enum Origin {
+    /// Given as text.
+    Supplied,
+    /// Taken from a flow.
+    Flow {
+        /// The flow.
+        id: FlowId,
+        /// When its request started, seconds since the epoch.
+        sent_at: i64,
+        /// The token picked.
+        occurrence: u32,
+        /// Where it is.
+        location: String,
+        /// Every token of the flow, by number and place.
+        candidates: Vec<TokenCandidate>,
+        /// What the search could not look at (empty: complete).
+        gaps: Vec<String>,
+    },
+}
+
+/// A token a `token` command works on.
+pub(crate) struct Taken {
+    /// The decoded token. Unverified.
+    pub(crate) token: Jwt,
+    /// The token's text: a credential, never logged or shown.
+    #[allow(
+        dead_code,
+        reason = "the later token bones (edit, sign, crack, attack) work on the text"
+    )]
+    pub(crate) text: String,
+    /// Where it came from.
+    pub(crate) origin: Origin,
+    /// The texts of the flow's other candidates (credentials, never shown):
+    /// a string of the header or claims that holds one is withheld.
+    pub(crate) others: Vec<String>,
+}
+
+fn token_error(error: &TokenError) -> CommandError {
+    let reason = match error {
+        TokenError::TooLarge { .. } => reasons::TOKEN_TOO_LARGE,
+        _ => reasons::BAD_TOKEN,
+    };
+    CommandError::usage(reason, format!("not a signed JWT: {error}"))
+        .with_fix("teapot guide tokens")
+}
+
+/// The candidates of `found`, the picked one marked.
+fn candidates(found: &Found, picked: Option<u32>) -> Vec<TokenCandidate> {
+    found
+        .occurrences
+        .iter()
+        .map(|o| TokenCandidate {
+            occurrence: o.index,
+            location: o.at.clone(),
+            alg: select::alg_label(&o.token).map(str::to_owned),
+            bytes: o.text().len(),
+            selected: picked == Some(o.index),
+        })
+        .collect()
+}
+
+/// `1 request header authorization (HS256, 120 bytes); 2 ...`: never the
+/// text.
+fn listed(found: &Found) -> String {
+    let mut out = String::new();
+    for o in &found.occurrences {
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        let _ = write!(
+            out,
+            "{} {} ({}, {} bytes)",
+            o.index,
+            o.at,
+            select::alg_label(&o.token).unwrap_or("no alg"),
+            o.text().len()
+        );
+    }
+    if found.gaps().contains(&select::Gap::TooMany) {
+        out.push_str("; more not listed");
+    }
+    out
+}
+
+/// `the request body was not read whole ...; more than 32 tokens`.
+fn gaps(found: &Found) -> Vec<String> {
+    found.gaps().iter().map(|g| g.describe()).collect()
+}
+
+fn select_error(error: SelectError, id: FlowId, found: &Found) -> CommandError {
+    let pick_first =
+        || CommandLine::with_ids("teapot token decode --from {} --occurrence 1", &[&id]);
+    match error {
+        SelectError::None => CommandError::usage(
+            reasons::NO_TOKEN,
+            if found.complete() {
+                format!("flow {id} holds no JWT in its headers, request target or bodies")
+            } else {
+                format!(
+                    "no JWT was found in the parts of flow {id} that could be checked ({})",
+                    gaps(found).join("; ")
+                )
+            },
+        )
+        .with_fix(CommandLine::with_ids("teapot flows show {}", &[&id])),
+        SelectError::Ambiguous { count } => CommandError::usage(
+            reasons::AMBIGUOUS_TOKEN,
+            format!(
+                "flow {id} holds {count} different tokens; say which with --occurrence N: {}",
+                listed(found)
+            ),
+        )
+        .with_fix(pick_first()),
+        SelectError::Incomplete { count } => CommandError::usage(
+            reasons::TOKEN_SEARCH_INCOMPLETE,
+            format!(
+                "not every token in flow {id} could be checked ({}), so none is taken by itself; \
+                 pick one with --occurrence N. Found {count}: {}",
+                gaps(found).join("; "),
+                if count == 0 { "none".to_owned() } else { listed(found) }
+            ),
+        )
+        .with_fix(pick_first()),
+        SelectError::OutOfRange { given, count } => CommandError::usage(
+            reasons::NO_SUCH_OCCURRENCE,
+            format!(
+                "flow {id} holds {count} tokens, so --occurrence takes 1 to {count}, not {given}: {}",
+                listed(found)
+            ),
+        )
+        .with_fix(pick_first()),
+    }
+}
+
+/// Reads up to [`MAX_BODY_SCAN`] bytes of a body, decoded; and whether
+/// that is the whole body as sent: not cut here, not cut when captured
+/// (`Completeness::Complete`), its content coding undone.
+fn body(
+    reader: &FlowReader,
+    id: FlowId,
+    kind: MessageKind,
+) -> Result<(Option<Vec<u8>>, bool), CommandError> {
+    let read = BodyRead {
+        decode: true,
+        max_bytes: MAX_BODY_SCAN,
+    };
+    Ok(reader
+        .read_body(id, kind, read)
+        .map_err(query_error)?
+        .map_or((None, true), |b| {
+            let whole = !b.cut
+                && b.completeness == Completeness::Complete
+                && !matches!(b.decoding, Decoding::Unsupported { .. });
+            (Some(b.bytes), whole)
+        }))
+}
+
+async fn from_flow(
+    ctx: &(impl ProjectCtx + Settle),
+    from: &str,
+    occurrence: Option<u32>,
+) -> Result<Taken, CommandError> {
+    let written = written(ctx).await?;
+    let reader = open_reader(ctx)?;
+    let selector: Selector = from.parse().map_err(|e| selector_error(&e, "show"))?;
+    let id = written
+        .resolve(&reader, selector)
+        .map_err(|e| selector_error(&e, "show"))?;
+    let flow = reader.get(id).map_err(query_error)?.ok_or_else(|| {
+        CommandError::usage("no-such-flow", format!("flow {id} does not exist"))
+            .with_fix("teapot flows list")
+    })?;
+    let (request_body, request_whole) = body(&reader, id, MessageKind::Request)?;
+    let (response_body, response_whole) = match flow.response {
+        Some(_) => body(&reader, id, MessageKind::Response)?,
+        None => (None, true),
+    };
+    let target = flow.request.line.as_ref().map(|l| l.target.as_bytes());
+    // More may arrive while the flow is not finished, or while a message
+    // with a body section has no stored piece of it (review cr-2k9x6g).
+    let open = !flow.state.is_final();
+    let found = select::find(
+        Message {
+            headers: &flow.request.headers,
+            target,
+            body: request_body.as_deref(),
+            body_whole: request_whole,
+            pending: open || (flow.request.body.is_some() && request_body.is_none()),
+        },
+        flow.response.as_ref().map(|r| Message {
+            headers: &r.headers,
+            target: None,
+            body: response_body.as_deref(),
+            body_whole: response_whole,
+            pending: open || (r.body.is_some() && response_body.is_none()),
+        }),
+    );
+    let picked = select::pick(&found, occurrence).map_err(|e| select_error(e, id, &found))?;
+    let mut others: Vec<String> = found
+        .occurrences
+        .iter()
+        .map(|o| o.text().to_owned())
+        .filter(|t| t != picked.text())
+        .collect();
+    others.sort_unstable();
+    others.dedup();
+    Ok(Taken {
+        token: picked.token.clone(),
+        text: picked.text().to_owned(),
+        others,
+        origin: Origin::Flow {
+            id,
+            sent_at: flow.request.timing.start.unix_timestamp(),
+            occurrence: picked.index,
+            location: picked.at.clone(),
+            candidates: candidates(&found, Some(picked.index)),
+            gaps: gaps(&found),
+        },
+    })
+}
+
+/// The token of a `token` command: the text given, or the one `--from`
+/// and `--occurrence` name.
+///
+/// # Errors
+///
+/// Exit 1: no token or two ways given; `-` or `@FILE` unread; a text that
+/// is not a signed JWT; a flow that does not exist, holds no token, or
+/// holds several and no `--occurrence` picks one. No error holds the text.
+pub(crate) async fn take(
+    ctx: &(impl ProjectCtx + Settle),
+    input: TokenInput<'_>,
+) -> Result<Taken, CommandError> {
+    match (input.token, input.from) {
+        (Some(_), Some(_)) => Err(api::input_error(
+            "give the token's text or take it from a flow with --from, not both",
+        )),
+        (None, None) => Err(api::input_error(
+            "say which token: give its text (or - for standard input, @FILE for a file), or take it from a flow with --from",
+        )),
+        (Some(_), None) if input.occurrence.is_some() => Err(api::input_error(
+            "--occurrence picks among the tokens of a flow; it goes with --from FLOW",
+        )),
+        (Some(text), None) => {
+            let text = text.expose();
+            if text == "-" || text.starts_with('@') {
+                return Err(CommandError::usage(
+                    reasons::INPUT_NOT_READ,
+                    "`-` and `@FILE` are read by the teapot command line; send the token's text",
+                )
+                .with_fix("teapot token decode --from @last"));
+            }
+            let token = token::decode(text).map_err(|e| token_error(&e))?;
+            Ok(Taken {
+                token,
+                text: text.clone(),
+                origin: Origin::Supplied,
+                others: Vec::new(),
+            })
+        }
+        (None, Some(from)) => from_flow(ctx, from, input.occurrence).await,
+    }
+}
+
+fn decoded(taken: Taken) -> Reply<DecodedToken> {
+    let t = &taken.token;
+    let others: Vec<&str> = taken.others.iter().map(String::as_str).collect();
+    let mut out = DecodedToken {
+        verified: false,
+        trust: UNVERIFIED.to_owned(),
+        source: "supplied".to_owned(),
+        flow: None,
+        location: None,
+        occurrence: None,
+        alg: select::alg_label(t).map(str::to_owned),
+        typ: t.typ().map(|typ| select::wire_label(typ.as_bytes())),
+        exp: t.exp(),
+        expires_at: t.time("exp"),
+        issued_at: t.time("iat"),
+        not_before: t.time("nbf"),
+        expired_when_sent: None,
+        signature_bytes: t.signature_len,
+        header: select::withhold_tokens(&t.header, &others),
+        claims: select::withhold_tokens(&t.payload, &others),
+        candidates: Vec::new(),
+        search_complete: None,
+        search_gaps: Vec::new(),
+    };
+    let mut advice = vec![Advice::new(AdviceLevel::Warn, "unverified", UNVERIFIED)];
+    if let Origin::Flow {
+        id,
+        sent_at,
+        occurrence,
+        location,
+        candidates,
+        gaps,
+    } = taken.origin
+    {
+        "flow".clone_into(&mut out.source);
+        out.flow = Some(id.0);
+        out.expired_when_sent = t.exp().map(|exp| exp < sent_at);
+        out.location = Some(location);
+        out.occurrence = Some(occurrence);
+        if candidates.len() > 1 {
+            advice.push(
+                Advice::new(
+                    AdviceLevel::Info,
+                    "more-tokens",
+                    format!(
+                        "flow {id} holds {} tokens; this is number {occurrence} (see candidates)",
+                        candidates.len()
+                    ),
+                )
+                .with_command(CommandLine::with_ids(
+                    "teapot token decode --from {} --occurrence {}",
+                    &[&id, &(if occurrence == 1 { 2 } else { 1 })],
+                )),
+            );
+        }
+        out.candidates = candidates;
+        out.search_complete = Some(gaps.is_empty());
+        if !gaps.is_empty() {
+            advice.push(Advice::new(
+                AdviceLevel::Warn,
+                "search-incomplete",
+                format!(
+                    "not every token in flow {id} could be checked ({}); the candidates may miss some",
+                    gaps.join("; ")
+                ),
+            ));
+        }
+        out.search_gaps = gaps;
+    }
+    let mut reply = Reply::new(out);
+    for a in advice {
+        reply = reply.advise(a);
+    }
+    reply
+}
+
+async fn decode(
+    ctx: &(impl ProjectCtx + Settle),
+    args: TokenDecodeArgs,
+) -> Result<Reply<DecodedToken>, CommandError> {
+    take(ctx, args.input()).await.map(decoded)
+}
+
+macro_rules! decode_handler {
+    ($ctx:ty) => {
+        impl Handler<$ctx> for TokenDecode {
+            fn run(
+                ctx: &$ctx,
+                args: TokenDecodeArgs,
+            ) -> impl Future<Output = Result<Reply<DecodedToken>, CommandError>> + Send {
+                decode(ctx, args)
+            }
+        }
+    };
+}
+
+decode_handler!(Offline);
+decode_handler!(EngineCtx);
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use teapot_core::flow::{Body, FlowState};
+    use teapot_store::record::{BodyEnd, FlowEnd, Record};
+
+    use super::*;
+    use crate::commands::flows::tests::{Project, block_on, plain};
+
+    fn run(p: &Project, from: FlowId) -> Result<Reply<DecodedToken>, CommandError> {
+        let args: TokenDecodeArgs =
+            serde_json::from_value(json!({"from": from.to_string()})).expect("args");
+        block_on(decode(&p.offline(), args))
+    }
+
+    /// Review cr-2k9x6g round 2 (th-17uwuf): a flow whose response head is
+    /// stored and whose body is not yet is not searched whole, so no token
+    /// is taken by itself; once the body (B) is stored and the flow ends,
+    /// the same flow is ambiguous.
+    #[test]
+    fn an_open_flow_is_not_searched_whole_until_it_ends() {
+        let p = Project::new();
+        let mut open = plain("/", 200);
+        open.state = FlowState::Live;
+        open.request
+            .headers
+            .push(b"Authorization".to_vec(), b"Bearer e30.e30.cw".to_vec());
+        let response = open.response.as_mut().expect("a response");
+        response
+            .headers
+            .push(b"content-length".to_vec(), b"10".to_vec());
+        response.body = None;
+        response.timing.body_done = None;
+        let id = p.store(&open);
+        let e = run(&p, id).expect_err("refused while open");
+        assert_eq!(
+            e.reason(),
+            reasons::TOKEN_SEARCH_INCOMPLETE,
+            "{}",
+            e.message()
+        );
+        assert!(e.message().contains("still open"), "{}", e.message());
+
+        let tx = p.sender();
+        let body = Body::complete_bytes(b"e30.e30.dA".to_vec());
+        let end = BodyEnd::from_body(id, MessageKind::Response, &body, None, None).expect("body");
+        tx.send_blocking(Record::Body(Box::new(end))).expect("send");
+        tx.send_blocking(Record::FlowEnd(FlowEnd {
+            flow: id,
+            state: FlowState::Complete,
+            ended_at: open.request.timing.start + time::Duration::seconds(1),
+            error: None,
+            tunnel: None,
+        }))
+        .expect("send");
+        p.committed();
+        let e = run(&p, id).expect_err("ambiguous once whole");
+        assert_eq!(e.reason(), reasons::AMBIGUOUS_TOKEN, "{}", e.message());
+    }
+}

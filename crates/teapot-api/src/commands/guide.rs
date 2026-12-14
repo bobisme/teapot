@@ -1272,6 +1272,29 @@ pub const TOPICS: &[Topic] = &[
     // bn-3907: `api`.
     // bn-1m2s: `discover`.
     // bn-1645: `tokens` (later token bones add steps to it).
+    Topic {
+        name: "tokens",
+        title: "Decode a JWT from a flow or from text",
+        summary: "read a token's header and claims, unverified, and pick one when a flow holds several",
+        steps: &[
+            step(
+                "Decode a token you have (or `-` for standard input, @FILE for a file). Nothing is verified: the output says UNVERIFIED, and the signature is shown only as its size",
+                "teapot token decode eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl",
+            ),
+            step(
+                "Decode the token a stored flow carries. Tokens are numbered from 1: request headers (Authorization, each cookie, a header that is a token), request path and query, request body, response headers (Set-Cookie), response body",
+                "teapot token decode --from @last",
+            ),
+            step(
+                "Several different tokens in one flow, or a flow whose every token could not be checked (more than 32, a body past 1 MiB or cut when captured, a flow still open): the call fails and lists them by number and place, never by their text. Pick one",
+                "teapot token decode --from @last --occurrence 2 --json",
+            ),
+            // bn-2znx: token edit|sign steps.
+            // bn-1r3d: token crack step.
+            // bn-1hvi: token attack step.
+            // bn-2r2w: token --apply step.
+        ],
+    },
     // bn-3ba1: `baselines`.
     // bn-1n7m: `remote`.
     // bn-2id7: `phone`.
