@@ -58,6 +58,28 @@
 //! reached, or where a probe got a 1xx to 3xx answer, is always shown. The
 //! flows stay in the store and in `flows list`.
 //!
+//! # Unseen operations
+//!
+//! Operations of the API descriptions `api import` stored, that no node of
+//! the map matches, are `unseen` rows (bn-3hnr, notes/m6-5-layout.md). They
+//! come after their host's tree, one row each, with the method and the path
+//! as the description spells it, and `(unseen)` in the tree text; a host
+//! that only a description names gets its own host row, after the hosts of
+//! the map. A node matches an operation when it has the same scheme, host,
+//! port and method and the same path segments, a placeholder of the
+//! description standing for any one segment; a GraphQL field matches a node
+//! of its endpoint whose operation has the field's name. The rows are read
+//! at show time: the map itself holds only what was seen.
+//!
+//! `--host` and `--path` apply to them; `--depth` and folding do not (they
+//! are a list, not a tree). A host hidden by scope hides its unseen rows
+//! too; a host that only a description names was never judged, so its
+//! scope is `unknown` and `--in-scope` leaves it out. `--filter` leaves them out: no flow matches an
+//! operation nobody has seen. They take room under `--limit` as other rows
+//! do; what does not fit is counted in `unseen_more`. At most
+//! [`MAX_UNSEEN_CHECKS`] operations are looked up in one call;
+//! `unseen_cut` says when that bound stopped the lookups.
+//!
 //! # Credentials
 //!
 //! A node holds no parameter values, so the command shows none (`params
@@ -98,6 +120,12 @@ pub const DIR: &str = "dir";
 pub const NODE: &str = "node";
 /// `kind` of the row that stands for the children left out of a directory.
 pub const FOLD: &str = "fold";
+/// `kind` of an imported operation no node matches (bn-3hnr).
+pub const UNSEEN: &str = "unseen";
+
+/// Most imported operations one `sitemap show` looks up in the map
+/// (bn-3hnr): each is one indexed query.
+pub const MAX_UNSEEN_CHECKS: u32 = 20_000;
 
 /// Arguments of `teapot sitemap show`.
 #[allow(
@@ -154,6 +182,14 @@ pub struct SitemapShowArgs {
     pub fields: Vec<String>,
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 const fn default_limit() -> u32 {
     DEFAULT_LIMIT
 }
@@ -185,7 +221,7 @@ impl Default for SitemapShowArgs {
 /// One row of the tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SitemapRow {
-    /// `host`, `dir`, `node` or `fold`.
+    /// `host`, `dir`, `node`, `fold` or `unseen`.
     pub kind: String,
     /// Indent level of the row in the tree: 0 for a host.
     pub depth: u32,
@@ -198,10 +234,10 @@ pub struct SitemapRow {
     /// The whole path of the row: the template of a node, the directory of
     /// a `dir` or `fold` row; `/` for a host row. Never cut. Target text.
     pub path: String,
-    /// For a node: the method.
+    /// For a node or an unseen row: the method.
     pub method: Option<String>,
     /// For a node: the GraphQL operation name of its shape, when it has one.
-    /// Target text.
+    /// For an unseen row: the GraphQL field (`query user`). Target text.
     pub operation: Option<String>,
     /// For a node: its shape key (`s1-...`).
     pub shape_key: Option<String>,
@@ -249,6 +285,10 @@ pub struct SitemapRow {
     /// secret value masked): it is not the call as typed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command_redacted: bool,
+    /// For an unseen row: the ID of the API description that names it (the
+    /// lowest, when several do).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_document: Option<u64>,
 }
 
 /// The result of `sitemap show`.
@@ -287,6 +327,16 @@ pub struct SitemapShown {
     pub backlog: u64,
     /// The follower's state with a running engine; null without one.
     pub follower: Option<String>,
+    /// Unseen rows shown: imported operations no node matches.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unseen: u64,
+    /// Unseen operations left out by `--limit`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unseen_more: u64,
+    /// True when [`MAX_UNSEEN_CHECKS`] stopped the lookups: more imported
+    /// operations may be unseen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unseen_cut: bool,
     /// The rows.
     pub rows: Vec<SitemapRow>,
 }
@@ -322,7 +372,9 @@ impl Command for SitemapShow {
          are kept. A flow filter keeps the nodes that \
          have a flow matching it: the words after HOST, as `flows list` takes them, or \
          `--filter` (the form to use with no HOST); both forms add terms. A node holds no parameter values; `params \
-         list` has those. Hosts, paths and names come from the target and are escaped. \
+         list` has those. Operations of imported API descriptions (`api import`) that no \
+         node matches are listed after their host as `unseen` rows. \
+         Hosts, paths and names come from the target and are escaped. \
          With a running engine the answer says how far behind the map is; without one \
          it is read from the store. Read-only.",
     )

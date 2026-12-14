@@ -1,0 +1,95 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Import an API description (OpenAPI, Swagger, Postman, GraphQL) as known
+operations
+
+Usage: teapot api import [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  The description: an OpenAPI 3 or Swagger 2 document (JSON or YAML),
+          a Postman collection (v2.0 or v2.1) or a saved GraphQL introspection
+          result (JSON). A relative path is relative to where you run teapot.
+
+Options:
+      --server <URL>  The origin (and base path) the operations are on, in place
+                      of the servers the document names:
+                      `https://api.example.test/v1`. Needed for a GraphQL
+                      schema, and for a document whose servers are relative or
+                      missing.
+  -h, --help          Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+Reads an API description from a local file and stores its operations: each
+method and path (a GraphQL field), its parameters, their types and an example
+for each. It reads OpenAPI 3.0 and 3.1 and Swagger 2.0 (JSON or YAML), Postman
+collections v2.0 and v2.1, and a GraphQL introspection result saved as JSON.
+
+The file is untrusted input and is read with limits: 16 MiB, 64 levels of
+nesting, 1,000,000 values, 1 MiB for one string, 64 MiB of text made in all
+(YAML aliases, variables and references counted), 100,000 `$ref` steps,
+10,000,000 values looked at, 20,000 operations and 512 parameters each (repeats
+counted), each charged as the file is read; a file over a limit, malformed, or
+with a `$ref` loop is refused whole and writes nothing.
+
+A `$ref` inside the file is followed; a reference to another file or a URL is
+never opened or fetched: it is counted in `external_refs` and what it stands for
+is left out. Nothing is sent.
+
+The operations are placed on the origin the document's servers name (Swagger:
+`https` unless only `http` is listed); `--server URL` replaces it, and places
+the operations of a GraphQL schema or of a document whose servers are relative.
+
+Importing the same file again replaces what it said, keeping its ID (`updated`),
+or changes nothing (`unchanged`). An example that looks like a credential is not
+stored. `sitemap show` lists the imported operations no captured flow has
+reached as `unseen`.
+
+With --dry-run the file is read and checked and nothing is written. Works with
+no engine running; with one, the engine's writer stores the rows.
+
+Examples:
+  # Check what a description holds
+  teapot api import ./openapi.yaml --dry-run
+
+  # Import it
+  teapot api import ./openapi.yaml
+
+  # Import a saved GraphQL schema for its endpoint
+  teapot api import ./schema.json --server https://app.example.test/graphql
+
+Agent workflow:
+  # Check the file
+  teapot api import ./openapi.yaml --dry-run --json
+
+  # Import it
+  teapot api import ./openapi.yaml
+
+  # See what nobody has reached yet
+  teapot sitemap show app.example.test
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -6,6 +6,8 @@
 //! its own error type; there is no crate-wide error enum to edit.
 
 pub mod annotate;
+// bn-3hnr (M6.5, notes/m6-5-layout.md): supplied API descriptions (v13).
+pub mod api_docs;
 pub mod audit;
 // M4 (notes/m4-layout.md, bn-1d7b): authz, jobs, macros, sessions, sitemap;
 // owners in each file.

@@ -272,7 +272,8 @@ struct Slot<T> {
 type SlotState<T> = (Option<Result<T, ()>>, Option<Waker>);
 
 /// A job running on its own thread, as a future. A panic in the job is `Err`.
-struct OnThread<T>(Arc<Slot<T>>);
+/// bn-3hnr: `api import` reads and normalizes its file the same way.
+pub(super) struct OnThread<T>(Arc<Slot<T>>);
 
 impl<T> Future for OnThread<T> {
     type Output = Result<T, ()>;
@@ -288,7 +289,7 @@ impl<T> Future for OnThread<T> {
 }
 
 /// Runs `job` on a new thread. `Err` when the thread cannot be started.
-fn on_thread<T: Send + 'static>(
+pub(super) fn on_thread<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Result<OnThread<T>, std::io::Error> {
     let slot = Arc::new(Slot {

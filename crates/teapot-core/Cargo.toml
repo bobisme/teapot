@@ -27,6 +27,8 @@ idna.workspace = true
 memchr.workspace = true
 publicsuffix.workspace = true
 regex.workspace = true
+# bn-3hnr (M6.5): the YAML event parser of core/api_doc (`api import`).
+saphyr-parser.workspace = true
 schemars.workspace = true
 # bn-1d7b (M4): HTML (core/html, bn-4914) and URL joining (html, discover, crawl).
 scraper.workspace = true

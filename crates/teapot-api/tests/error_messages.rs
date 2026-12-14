@@ -1155,6 +1155,18 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-engine/src/commands/sitemap.rs", "cut", SLICE),
     ("teapot-engine/src/commands/sitemap.rs", "feed", SLICE),
     ("teapot-engine/src/commands/sitemap.rs", "node_row", CAP),
+    // bn-3hnr: the unseen rows that fit the reply.
+    ("teapot-engine/src/commands/sitemap.rs", "unseen_rows", LIST),
+    // bn-3hnr: `api import` (the hosts listed) and core::api_doc (an API
+    // description is read as data: titles, names and examples are capped to
+    // store and show them; the readers slice at offsets they find).
+    ("teapot-engine/src/commands/api_import.rs", "result", LIST),
+    ("teapot-core/src/api_doc/normal.rs", "clip", CAP),
+    ("teapot-core/src/api_doc/normal.rs", "label", CAP),
+    ("teapot-core/src/api_doc/normal.rs", "substitute", SLICE),
+    ("teapot-core/src/api_doc/postman.rs", "value", SLICE),
+    ("teapot-core/src/api_doc/postman.rs", "split", SLICE),
+    ("teapot-core/src/api_doc/tree.rs", "is_float", SLICE),
     (
         "teapot-engine/src/commands/authz_matrix.rs",
         "cut_prefix",

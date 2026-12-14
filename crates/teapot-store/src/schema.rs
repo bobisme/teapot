@@ -31,6 +31,9 @@
 //! Version 12 is `sql/v12_authz_identity_partial.sql` (bn-28z2, review
 //! cr-2htawl): the `authz_results.identity_partial` review flag (0 for the
 //! rows already stored).
+//! Version 13 is `sql/v13_api_docs.sql` (bn-3hnr, notes/m6-5-layout.md):
+//! `api_documents`, `api_operations` and `api_parameters`, the API
+//! descriptions `teapot api import` reads.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -129,6 +132,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 12,
         sql: &[include_str!("../sql/v12_authz_identity_partial.sql")],
+    },
+    // bn-3hnr (notes/m6-5-layout.md): api_documents, api_operations,
+    // api_parameters (tests/schema_v13.rs).
+    Migration {
+        version: 13,
+        sql: &[include_str!("../sql/v13_api_docs.sql")],
     },
 ];
 

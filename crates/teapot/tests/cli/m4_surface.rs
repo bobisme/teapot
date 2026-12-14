@@ -542,6 +542,8 @@ fn the_macros_guide_walks_from_recording_a_checkout_to_verifying_it() {
 const DISCOVERY_WALK: &[(&str, i32)] = &[
     ("teapot flows list 'host:app.example.test'", 0),
     ("teapot sitemap show app.example.test", 0),
+    // bn-3hnr: the walk puts a small description in the working directory.
+    ("teapot api import ./openapi.yaml", 0),
     (
         "teapot flows list shape:s1-0123456789abcdef0123456789abcdef",
         0,
@@ -580,6 +582,12 @@ fn the_discovery_guide_walks_from_flows_to_the_map_and_the_parameters() {
         );
         std::thread::sleep(Duration::from_millis(50));
     };
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/cli/api_fixtures/openapi.yaml"),
+        w.root().join("openapi.yaml"),
+    )
+    .expect("the description");
     let ran = walk(
         &w,
         "sitemap",

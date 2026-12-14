@@ -1,0 +1,32 @@
+{
+  "info": {
+    "name": "Shop requests",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [{"key": "base", "value": "https://shop.example.test/api"}],
+  "item": [
+    {
+      "name": "Orders",
+      "item": [
+        {
+          "name": "List orders",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{base}}/orders?page=2",
+              "query": [{"key": "page", "value": "2"}]
+            }
+          }
+        },
+        {
+          "name": "Cancel order",
+          "request": {
+            "method": "POST",
+            "url": "{{base}}/orders/:id/cancel",
+            "body": {"mode": "urlencoded", "urlencoded": [{"key": "reason", "value": "late"}]}
+          }
+        }
+      ]
+    }
+  ]
+}

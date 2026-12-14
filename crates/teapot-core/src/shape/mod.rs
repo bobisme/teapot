@@ -1024,3 +1024,13 @@ pub fn canonical_host(host: &str) -> String {
         _ => params::cap(host.to_owned(), MAX_HOST).to_lowercase(),
     }
 }
+
+/// bn-3hnr: the path template a site-map node has for `path`.
+///
+/// `path` is the path part of a request target, no query: `/v1/orders/42`
+/// gives `/v1/orders/{id}`. `core::api_doc` matches an imported operation's
+/// literal segments with it, so both sides are spelled by the one rule.
+#[must_use]
+pub fn path_template(path: &[u8]) -> String {
+    path::template(path).text
+}

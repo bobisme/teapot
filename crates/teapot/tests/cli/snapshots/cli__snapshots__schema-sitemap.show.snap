@@ -288,6 +288,15 @@ expression: pretty(schema)
       "SitemapRow": {
         "description": "One row of the tree.",
         "properties": {
+          "api_document": {
+            "description": "For an unseen row: the ID of the API description that names it (the\nlowest, when several do).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "below": {
             "description": "For a `dir` or node row: nodes below it left out by `--depth`.",
             "format": "uint64",
@@ -393,7 +402,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "kind": {
-            "description": "`host`, `dir`, `node` or `fold`.",
+            "description": "`host`, `dir`, `node`, `fold` or `unseen`.",
             "type": "string"
           },
           "last_at": {
@@ -413,7 +422,7 @@ expression: pretty(schema)
             ]
           },
           "method": {
-            "description": "For a node: the method.",
+            "description": "For a node or an unseen row: the method.",
             "type": [
               "string",
               "null"
@@ -429,7 +438,7 @@ expression: pretty(schema)
             ]
           },
           "operation": {
-            "description": "For a node: the GraphQL operation name of its shape, when it has one.\nTarget text.",
+            "description": "For a node: the GraphQL operation name of its shape, when it has one.\nFor an unseen row: the GraphQL field (`query user`). Target text.",
             "type": [
               "string",
               "null"
@@ -581,6 +590,22 @@ expression: pretty(schema)
           },
           "shown": {
             "description": "Node rows shown.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unseen": {
+            "description": "Unseen rows shown: imported operations no node matches.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unseen_cut": {
+            "description": "True when [`MAX_UNSEEN_CHECKS`] stopped the lookups: more imported\noperations may be unseen.",
+            "type": "boolean"
+          },
+          "unseen_more": {
+            "description": "Unseen operations left out by `--limit`.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

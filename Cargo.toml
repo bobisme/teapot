@@ -25,6 +25,13 @@ unnecessary_wraps = "allow"
 # they need more). The table that maps each entry to the bones that need it is
 # notes/m1-layout.md ("Dependencies").
 [workspace.dependencies]
+# M6.5 (notes/m6-5-layout.md): workspace dependency rows.
+# bn-3hnr: the YAML reader of `api import` (teapot-core api_doc). saphyr-parser
+# is the maintained successor of yaml-rust2 (serde_yaml is archived), has no
+# unsafe code of its own, and is MIT OR Apache-2.0 (docs/licensing.md). Only
+# its event parser is used: teapot builds the tree itself, under its own size,
+# depth, node and alias-expansion limits.
+saphyr-parser = "=0.4.1"
 # M6 (notes/m6-layout.md): workspace dependency rows.
 # bn-2z5j: parser for the bundled Public Suffix List (docs/licensing.md).
 publicsuffix = "=2.3.0"

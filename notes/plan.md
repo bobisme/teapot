@@ -1111,6 +1111,7 @@ The template format is described here from memory, not from a fresh read of its 
 ### 9.11 API import and inference (1.1)
 
 - **Import.** `teapot api import openapi.yaml` (OpenAPI 3, Swagger 2), a Postman collection, or `teapot api import --graphql <url>`, which sends the introspection query. Imported operations appear in the site map marked "not yet seen", with example requests built from the schema. `crawl start --from-api` requests them, safe methods only unless told otherwise.
+  **Done in part (bn-3hnr):** `teapot api import FILE` reads OpenAPI 3.0 and 3.1, Swagger 2.0 (JSON or YAML), Postman v2 collections and a saved introspection result, under fixed limits, and never opens a reference to another file or URL. `sitemap show` lists the imported operations no flow has reached as `unseen`. Each parameter keeps one example value; whole example requests are left to `crawl start --from-api` (bn-35go). The URL and `--graphql` forms are bn-1r35.
 - **Infer.** `teapot api infer api.example.com` writes an OpenAPI description of what was observed: path templates (the endpoint deduplication from the crawler), parameters with types and sample values, request and response schemas merged across samples, and which sessions could reach each operation.
 - **Diff.** `teapot api diff` compares documented with observed. Observed but undocumented endpoints and parameters become leads (shadow API). Documented but never seen is the list of what the test has not covered.
 

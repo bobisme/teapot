@@ -73,6 +73,26 @@ assertion. The build embeds the checked-in copy for offline use.
 `teapot version --json` reports `public_suffix_list_date` from its header.
 [Official Public Suffix List download](https://publicsuffix.org/list/public_suffix_list.dat)
 
+## YAML parsing (M6.5)
+
+`api import` reads YAML API descriptions with `saphyr-parser` 0.4.1
+(bn-3hnr). It is `MIT OR Apache-2.0` and pulls in `arraydeque` 0.5.1 (`MIT
+OR Apache-2.0`) and `thiserror`. All are on the allow-list, so `deny.toml`
+needs no entry. `THIRD-PARTY-NOTICES` lists both crates.
+
+It was chosen over the alternatives for these reasons:
+
+- `serde_yaml` is archived and no longer maintained. `serde_yml` and
+  `serde_norway` are forks of it with their own maintenance and `unsafe`
+  questions.
+- `saphyr-parser` is the maintained successor of `yaml-rust2`, by the same
+  people, with releases in November 2026. It is pure Rust and has no
+  `unsafe` code of its own. `arraydeque` has some, but teapot does not use
+  the buffered input that needs it.
+- teapot uses only its event parser. teapot builds the tree itself and
+  enforces its own limits on size, nesting, values, string length and alias
+  expansion (`core::api_doc`). It does not rely on the parser's defaults.
+
 ## Optional impersonate backend (M6)
 
 The `impersonate` feature uses exact release-candidate versions of `wreq` and

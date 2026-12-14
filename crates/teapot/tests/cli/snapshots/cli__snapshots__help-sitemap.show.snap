@@ -88,10 +88,11 @@ shows them); their flows are kept.
 A flow filter keeps the nodes that have a flow matching it: the words after
 HOST, as `flows list` takes them, or `--filter` (the form to use with no HOST);
 both forms add terms. A node holds no parameter values; `params list` has those.
-Hosts, paths and names come from the target and are escaped.
 
-With a running engine the answer says how far behind the map is; without one it
-is read from the store. Read-only.
+Operations of imported API descriptions (`api import`) that no node matches are
+listed after their host as `unseen` rows. Hosts, paths and names come from the
+target and are escaped. With a running engine the answer says how far behind the
+map is; without one it is read from the store. Read-only.
 
 Examples:
   # The whole map, in the order it is kept

@@ -588,6 +588,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // M6.5 (notes/m6-5-layout.md): a line under your slot for each mutating
     // command the lock lets through.
     // bn-3hnr: api import (file, and the URL form of bn-1r35).
+    (
+        "api.import",
+        "stores the operations an API description file names; it reads one local file, sends nothing, follows no reference to another file or URL, and changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
+    ),
     // bn-2u1k: api infer --output.
     // bn-3907: api diff (raises leads).
     // bn-2bvs: params discover.

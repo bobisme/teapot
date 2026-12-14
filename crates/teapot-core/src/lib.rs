@@ -11,6 +11,8 @@
 // crawl, discover, html, macros, mode, session, shape; owners in each file.
 // M5 (notes/m5-layout.md, bn-2qw2): baseline, findings, fuzz, leads,
 // minimise, points, scan; owners in each file.
+// bn-3hnr (M6.5, notes/m6-5-layout.md): supplied API descriptions.
+pub mod api_doc;
 pub mod authz;
 pub mod baseline;
 pub mod challenge;

@@ -16,6 +16,7 @@ with the command that fixes them. Text ends with a `Next:` line.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
 
 Commands:
+  teapot api import                 Import an API description (OpenAPI, Swagger, Postman, GraphQL) as known operations
   teapot authz compare              Replay captured requests as other sessions and classify each answer
   teapot authz matrix               Show the stored authorization results as a grid of endpoints by session, surprising cells marked
   teapot browser                    Launch a browser that uses the proxy and trusts the CA

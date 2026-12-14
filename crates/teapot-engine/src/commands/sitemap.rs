@@ -29,6 +29,13 @@
 //! and passed over in step 2 unless `--include-probes`, before `--filter`
 //! looks them up, so they cost no flow query.
 //!
+//! Imported operations (bn-3hnr) are looked up after each host's walk:
+//! [`teapot_store::api_docs::visit_ops`] gives the host's operations one at
+//! a time and [`teapot_store::api_docs::is_seen`] asks the map about each
+//! (one indexed query, [`MAX_UNSEEN_CHECKS`] in one call). The ones no node
+//! matches become `unseen` rows after the host's tree; hosts that only a
+//! description names come after the map's hosts.
+//!
 //! `--filter` asks, for each node the walk reaches, whether a flow matches
 //! `<filter> shape:<key>` (a one-row query, [`FILTER_CHECKS`] of them at
 //! most, for [`FILTER_TIME`] at most): the node is in the view when one
@@ -36,18 +43,19 @@
 //! `filter-cut` advice says how many nodes were looked at and which bound
 //! stopped it; the counts are then lower bounds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::future::{Future, ready};
 use std::time::Duration;
 use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::commands::sitemap::{
-    DIR, FOLD, HOST, LABEL_CLIP, MAX_LIMIT, NODE, SitemapRow, SitemapShow, SitemapShowArgs,
-    SitemapShown,
+    DIR, FOLD, HOST, LABEL_CLIP, MAX_LIMIT, MAX_UNSEEN_CHECKS, NODE, SitemapRow, SitemapShow,
+    SitemapShowArgs, SitemapShown, UNSEEN,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
 use teapot_core::filter::Filter;
+use teapot_store::api_docs::{self, ApiHost, PlacedOp};
 use teapot_store::query::{FlowReader, ListOptions, ScanLimits};
 use teapot_store::sitemap::{self, HostRow, Node, Slot, Under};
 use time::OffsetDateTime;
@@ -388,37 +396,43 @@ struct Layout<'a> {
     rows: Vec<SitemapRow>,
 }
 
+/// A row of `kind` with nothing but its place in the tree.
+fn blank_row(kind: &str, depth: u32, tree: String, host: String, path: String) -> SitemapRow {
+    SitemapRow {
+        kind: kind.to_owned(),
+        depth,
+        tree,
+        host,
+        path,
+        method: None,
+        operation: None,
+        shape_key: None,
+        flows_command: None,
+        count: None,
+        refused: None,
+        blocked: None,
+        statuses: None,
+        content_types: Vec::new(),
+        origins: Vec::new(),
+        sessions: Vec::new(),
+        first_flow: None,
+        last_flow: None,
+        first_at: None,
+        last_at: None,
+        scope: None,
+        nodes: None,
+        below: None,
+        hidden: None,
+        hidden_nodes: None,
+        command: None,
+        command_redacted: false,
+        api_document: None,
+    }
+}
+
 impl Layout<'_> {
     fn blank(&self, kind: &str, depth: u32, tree: String, path: String) -> SitemapRow {
-        SitemapRow {
-            kind: kind.to_owned(),
-            depth,
-            tree,
-            host: self.host_name.clone(),
-            path,
-            method: None,
-            operation: None,
-            shape_key: None,
-            flows_command: None,
-            count: None,
-            refused: None,
-            blocked: None,
-            statuses: None,
-            content_types: Vec::new(),
-            origins: Vec::new(),
-            sessions: Vec::new(),
-            first_flow: None,
-            last_flow: None,
-            first_at: None,
-            last_at: None,
-            scope: None,
-            nodes: None,
-            below: None,
-            hidden: None,
-            hidden_nodes: None,
-            command: None,
-            command_redacted: false,
-        }
+        blank_row(kind, depth, tree, self.host_name.clone(), path)
     }
 
     fn indent(depth: u32) -> String {
@@ -681,6 +695,11 @@ struct Totals {
     first_command: Option<CommandLine>,
     rows: Vec<SitemapRow>,
     error: Option<CommandError>,
+    /// Unseen rows shown, left for `--limit`, and the lookups made.
+    unseen: u64,
+    unseen_more: u64,
+    unseen_checks: u32,
+    unseen_cut: bool,
 }
 
 #[allow(clippy::too_many_lines, reason = "validate, walk the hosts, say how")]
@@ -745,7 +764,14 @@ fn show(
         bound: FilterBound::new(ctx.clock()),
         ..Totals::default()
     };
+    // bn-3hnr: no flow matches an operation nobody has seen, so a filtered
+    // view has no unseen rows.
+    let unseen = !filtering && api_docs::any(conn).map_err(|e| store_error(&e))?;
+    let mut visited: HashSet<(String, String, u16)> = HashSet::new();
     let hosts_result = sitemap::visit_hosts(conn, args.host.as_deref(), &mut |row| {
+        if unseen {
+            visited.insert((row.scheme.clone(), row.host.to_ascii_lowercase(), row.port));
+        }
         if !source.trim().is_empty() && totals.rows.len() >= limit {
             // Hosts past the limit are not searched: their nodes are not counted.
             totals.filter_cut = true;
@@ -762,7 +788,18 @@ fn show(
             totals.hidden_nodes += row.nodes;
             return true;
         }
-        let result = one_host(&reader, &row, args, &source, fold, limit, &mut totals);
+        let before = totals.rows.len();
+        let mut result = one_host(&reader, &row, args, &source, fold, limit, &mut totals);
+        if unseen && result.is_ok() {
+            let origin = ApiHost {
+                scheme: row.scheme.clone(),
+                host: row.host.clone(),
+                port: row.port,
+            };
+            let shown = totals.rows.len() > before;
+            let scope = (!shown).then(|| host_scope(&row));
+            result = unseen_rows(conn, &origin, args, limit, scope, &mut totals);
+        }
         if let Err(e) = result {
             totals.error = Some(e);
             return false;
@@ -772,6 +809,29 @@ fn show(
     hosts_result.map_err(|e| store_error(&e))?;
     if let Some(error) = totals.error.take() {
         return Err(error);
+    }
+    if unseen && !(args.in_scope && scoped) {
+        // Hosts that only a description names: never judged, so `unknown`.
+        let api_hosts = api_docs::visit_hosts(conn, args.host.as_deref(), &mut |origin| {
+            if visited.contains(&(
+                origin.scheme.clone(),
+                origin.host.to_ascii_lowercase(),
+                origin.port,
+            )) {
+                return true;
+            }
+            match unseen_rows(conn, &origin, args, limit, Some("unknown"), &mut totals) {
+                Ok(()) => !totals.unseen_cut,
+                Err(e) => {
+                    totals.error = Some(e);
+                    false
+                }
+            }
+        });
+        api_hosts.map_err(|e| store_error(&e))?;
+        if let Some(error) = totals.error.take() {
+            return Err(error);
+        }
     }
 
     let mut view = if args.in_scope {
@@ -815,6 +875,9 @@ fn show(
         map,
         backlog: counts.backlog_flows,
         follower: follower.as_ref().map(|f| f.state.as_str().to_owned()),
+        unseen: totals.unseen,
+        unseen_more: totals.unseen_more,
+        unseen_cut: totals.unseen_cut,
         rows: totals.rows,
     };
     Ok(advise(
@@ -1002,6 +1065,99 @@ fn one_host(
     Ok(())
 }
 
+/// Whether `template` is `path` or below it, segment by segment; a
+/// placeholder on either side stands for any one segment.
+fn under_path(template: &str, path: Option<&str>) -> bool {
+    let Some(path) = path else { return true };
+    let want = segments(path);
+    let have = segments(template);
+    want.len() <= have.len()
+        && want
+            .iter()
+            .zip(&have)
+            .all(|(w, h)| w == h || is_placeholder(w) || is_placeholder(h))
+}
+
+/// The row of an imported operation no node matches.
+fn unseen_row(host_name: &str, op: &PlacedOp) -> SitemapRow {
+    let label = path_of(
+        &segments(&op.template)
+            .iter()
+            .map(|s| clip(s))
+            .collect::<Vec<_>>(),
+    );
+    let tree = op.graphql.as_ref().map_or_else(
+        || format!("  {label} (unseen)"),
+        |field| format!("  {label} (unseen, {})", clip(field)),
+    );
+    let mut row = blank_row(UNSEEN, 1, tree, host_name.to_owned(), op.template.clone());
+    row.method = Some(op.method.clone());
+    row.operation.clone_from(&op.graphql);
+    row.api_document = u64::try_from(op.document).ok();
+    row
+}
+
+/// Adds the unseen rows of one origin (module docs). `host_scope` is the
+/// scope of the host row to add first, when the host has no row yet.
+fn unseen_rows(
+    conn: &teapot_store::annotate::Connection,
+    origin: &ApiHost,
+    args: &SitemapShowArgs,
+    limit: usize,
+    host_scope: Option<&str>,
+    totals: &mut Totals,
+) -> Result<(), CommandError> {
+    let mut ops = Vec::new();
+    let mut failure = None;
+    let visited = api_docs::visit_ops(conn, origin, &mut |op| {
+        if !under_path(&op.template, args.path.as_deref()) {
+            return true;
+        }
+        if totals.unseen_checks >= MAX_UNSEEN_CHECKS {
+            totals.unseen_cut = true;
+            return false;
+        }
+        totals.unseen_checks += 1;
+        match api_docs::is_seen(conn, origin, &op) {
+            Ok(true) => {}
+            Ok(false) => ops.push(op),
+            Err(e) => {
+                failure = Some(e);
+                return false;
+            }
+        }
+        true
+    });
+    if let Some(e) = failure {
+        return Err(store_error(&e));
+    }
+    visited.map_err(|e| store_error(&e))?;
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let name = host_label(&origin.scheme, &origin.host, origin.port);
+    let mut room = limit.saturating_sub(totals.rows.len());
+    if let Some(scope) = host_scope {
+        if room == 0 {
+            totals.unseen_more += ops.len() as u64;
+            return Ok(());
+        }
+        let mut host_row = blank_row(HOST, 0, clip(&name), name.clone(), "/".to_owned());
+        host_row.scope = Some(scope.to_owned());
+        host_row.nodes = Some(0);
+        totals.rows.push(host_row);
+        totals.hosts += 1;
+        room -= 1;
+    }
+    let shown = ops.len().min(room);
+    for op in &ops[..shown] {
+        totals.rows.push(unseen_row(&name, op));
+    }
+    totals.unseen += shown as u64;
+    totals.unseen_more += (ops.len() - shown) as u64;
+    Ok(())
+}
+
 /// How current the map is, in words.
 fn freshness(
     engine: bool,
@@ -1056,9 +1212,51 @@ fn probes_advice(args: &SitemapShowArgs, hidden: u64) -> Advice {
     ))
 }
 
+/// The advice about unseen rows (module docs).
+fn unseen_advice(args: &SitemapShowArgs, shown: &SitemapShown) -> Vec<Advice> {
+    let mut out = Vec::new();
+    if shown.unseen > 0 {
+        out.push(Advice::new(
+            AdviceLevel::Info,
+            "unseen",
+            format!(
+                "{} operations of imported API descriptions have no node in the map: no \
+                 captured flow has reached them (the `unseen` rows)",
+                shown.unseen
+            ),
+        ));
+    }
+    if shown.unseen_more > 0 {
+        let wider = args.limit.saturating_mul(4).clamp(1, MAX_LIMIT);
+        out.push(
+            Advice::new(
+                AdviceLevel::Info,
+                "unseen-more",
+                format!(
+                    "{} more unseen operations are not shown: `--limit` {} bounds the rows",
+                    shown.unseen_more, args.limit
+                ),
+            )
+            .with_command(command(args, Some(wider), args.include_out_of_scope)),
+        );
+    }
+    if shown.unseen_cut {
+        out.push(Advice::new(
+            AdviceLevel::Warn,
+            "unseen-cut",
+            format!(
+                "{MAX_UNSEEN_CHECKS} imported operations were looked up in the map and the \
+                 lookups stopped: more may be unseen; narrow with a host or --path"
+            ),
+        ));
+    }
+    out
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "what the advice is about: the call, the map, the follower, the answer and how --filter ended"
+    clippy::too_many_lines,
+    reason = "what the advice is about: the call, the map, the follower, the answer and how --filter ended; one advice after another"
 )]
 fn advise(
     ctx: &impl SitemapCtx,
@@ -1116,6 +1314,9 @@ fn advise(
             .with_command(command(args, Some(wider), args.include_out_of_scope)),
         );
     }
+    reply = unseen_advice(args, shown)
+        .into_iter()
+        .fold(reply, Reply::advise);
     if shown.filter_cut {
         let why = match stopped {
             Some(FilterStop::Checks) => format!(", its bound of {FILTER_CHECKS},"),

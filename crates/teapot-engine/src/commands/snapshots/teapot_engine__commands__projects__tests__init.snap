@@ -16,7 +16,7 @@ expression: "shape(&dir, &envelope)"
     "dry_run": false,
     "id": "<id>",
     "path": "<dir>",
-    "schema_version": 12,
+    "schema_version": 13,
     "store": "<dir>/.teapot"
   }
 }

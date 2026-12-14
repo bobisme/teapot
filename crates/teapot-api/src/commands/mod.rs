@@ -288,6 +288,7 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<flows_minimise::FlowsMinimise>,
     // M6.5 (notes/m6-5-layout.md): register each command under its own slot.
     // bn-3hnr: api import.
+    CommandInfo::of::<api_import::ApiImport>,
     // bn-2u1k: api infer.
     // bn-3907: api diff.
     // bn-2bvs: params discover.
@@ -1076,3 +1077,7 @@ mod tests {
 pub mod demo;
 pub mod flows_ws;
 pub mod intercept_ws;
+
+// M6.5 (notes/m6-5-layout.md): ownership in each module.
+// bn-3hnr: api import.
+pub mod api_import;

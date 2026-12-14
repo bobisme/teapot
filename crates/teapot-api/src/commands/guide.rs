@@ -951,6 +951,11 @@ pub const TOPICS: &[Topic] = &[
                 "The endpoints seen so far, as a tree",
                 "teapot sitemap show app.example.test",
             ),
+            // bn-3hnr: api import (bn-3907's `api` topic may take it over).
+            step(
+                "Add the operations of an API description you were given (OpenAPI, Swagger, Postman or a saved GraphQL schema): the tree then lists the ones no captured flow has reached as `unseen`",
+                "teapot api import ./openapi.yaml",
+            ),
             step(
                 "The flows of one endpoint (the shape key is in the JSON)",
                 "teapot flows list shape:s1-0123456789abcdef0123456789abcdef",

@@ -1,0 +1,37 @@
+{
+  "data": {
+    "__schema": {
+      "queryType": {"name": "Query"},
+      "mutationType": {"name": "Mutation"},
+      "subscriptionType": null,
+      "types": [
+        {
+          "kind": "OBJECT",
+          "name": "Query",
+          "fields": [
+            {
+              "name": "order",
+              "description": "One order",
+              "args": [
+                {"name": "id", "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "ID"}}}
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "OBJECT",
+          "name": "Mutation",
+          "fields": [
+            {
+              "name": "cancelOrder",
+              "args": [
+                {"name": "id", "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "ID"}}},
+                {"name": "reason", "type": {"kind": "SCALAR", "name": "String"}, "defaultValue": "\"late\""}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

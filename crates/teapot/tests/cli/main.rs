@@ -131,3 +131,6 @@ mod m6_tui_detach;
 mod m6_upstream_backend;
 mod m6_websocket;
 mod owner_watch;
+
+// M6.5 (notes/m6-5-layout.md): one test module per feature or suite.
+mod m6_5_api_import;

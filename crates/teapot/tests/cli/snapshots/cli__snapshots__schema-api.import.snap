@@ -1,0 +1,375 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "ApiImportArgs": {
+        "description": "Arguments of `teapot api import`.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Read and check the file and report what it holds, without writing.",
+            "type": "boolean"
+          },
+          "file": {
+            "description": "The description: an OpenAPI 3 or Swagger 2 document (JSON or YAML),\na Postman collection (v2.0 or v2.1) or a saved GraphQL introspection\nresult (JSON). A relative path is relative to where you run teapot.",
+            "type": "string"
+          },
+          "server": {
+            "default": null,
+            "description": "The origin (and base path) the operations are on, in place of the\nservers the document names: `https://api.example.test/v1`. Needed\nfor a GraphQL schema, and for a document whose servers are relative\nor missing.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/ApiImportArgs"
+  },
+  "command": "api import",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "api.import",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ApiImported": {
+        "description": "What `api import` did, or with `--dry-run` would do.",
+        "properties": {
+          "digest": {
+            "description": "`sha256:` of the bytes read.",
+            "type": "string"
+          },
+          "document": {
+            "description": "The document's ID; with `--dry-run`, the ID it has when the file\nwas imported before.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "dry_run": {
+            "description": "True when nothing was written.",
+            "type": "boolean"
+          },
+          "external_refs": {
+            "description": "References to other files or URLs: counted and never followed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "file": {
+            "description": "The file read, as given.",
+            "type": "string"
+          },
+          "format": {
+            "description": "`openapi-3`, `swagger-2`, `postman` or `graphql`.",
+            "type": "string"
+          },
+          "hosts": {
+            "description": "The origins the operations are on (`https://api.example.test`), at\nmost 20. Target text.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "masked_examples": {
+            "description": "Example values not stored because they look like credentials.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "operations": {
+            "description": "Operations: a method on a path (for GraphQL, a field).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "parameters": {
+            "description": "Parameters of all of them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "placed": {
+            "description": "Operations placed on an origin, so `sitemap show` can list them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "result": {
+            "description": "`imported` (a new document), `updated` (a file imported before whose\ncontent changed), `unchanged` (the same content again: no row\nchanged), or with `--dry-run` what an import would do.",
+            "type": "string"
+          },
+          "size": {
+            "description": "Bytes read.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped": {
+            "description": "Operations and parameters left out (a method that is not HTTP, a\npath or name over its length limit, a parameter that is only an\nexternal reference).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "spec_version": {
+            "description": "The version of the format the file states (`3.0.3`, `2.0`, `v2.1.0`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "description": "The title the file gives. Target text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unplaced": {
+            "description": "Operations on no origin (the document names none, or only a relative\none): `--server` places them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "description": "The API version the file gives. Target text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "file",
+          "dry_run",
+          "result",
+          "format",
+          "digest",
+          "size",
+          "operations",
+          "parameters",
+          "placed",
+          "unplaced",
+          "hosts",
+          "external_refs",
+          "skipped",
+          "masked_examples"
+        ],
+        "type": "object"
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "api": {
+        "$ref": "#/$defs/ApiImported"
+      }
+    },
+    "required": [
+      "api",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Import an API description (OpenAPI, Swagger, Postman, GraphQL) as known operations"
+}

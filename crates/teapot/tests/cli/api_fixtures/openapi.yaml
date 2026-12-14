@@ -1,0 +1,45 @@
+# bn-3hnr: a small OpenAPI 3 document for `api import` (m6_5_api_import.rs).
+openapi: 3.0.3
+info:
+  title: Shop
+  version: 2.1.0
+servers:
+  - url: https://shop.example.test/api
+paths:
+  /orders/{orderId}:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    get:
+      operationId: getOrder
+      summary: One order
+      parameters:
+        - name: expand
+          in: query
+          schema: {type: string, enum: [items, customer]}
+        - name: Authorization
+          in: header
+          example: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJlLXNpZ25hdHVyZQ
+    delete:
+      operationId: deleteOrder
+  /orders:
+    post:
+      operationId: createOrder
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NewOrder'}
+components:
+  parameters:
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      schema: {type: integer, example: 42}
+  schemas:
+    NewOrder:
+      type: object
+      required: [sku]
+      properties:
+        sku: {type: string, example: TEA-1}
+        quantity: {type: integer, default: 1}

@@ -14,7 +14,8 @@ pub use crate::m5_surface::Surface;
 /// The M6 additions to the command surface checks.
 pub const SURFACES: &[&Surface] = &[
     // M6.5 (notes/m6-5-layout.md): one surface per owning bone.
-    // bn-3hnr: api import.
+    // bn-3hnr: api import (`m6_5_api_import.rs`).
+    &crate::m6_5_api_import::SURFACE,
     // bn-1r35: api import from a URL.
     // bn-2u1k: api infer.
     // bn-3907: api diff.
