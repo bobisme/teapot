@@ -1241,13 +1241,20 @@ fn finish(
     // derived command as the audit log records a URL (`scan start <url>`:
     // no user information, no secret parameter value), so the job row
     // stores it as it is.
-    let mut spec = JobSpec::new(
-        JOB_KIND,
-        serde_json::to_value(&report).unwrap_or_else(|_| json!({})),
-    )
-    .max_requests(budget.max_requests)
-    .max_time(budget.max_time)
-    .headed_solve(args.headed);
+    // bn-3rkk (review th-3kjdw9): the report lists the first LISTED checks
+    // of the check set; the job row keeps the whole of it beside the report,
+    // for a run baseline to say which checks the scan evaluated.
+    let mut settings = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+    if let serde_json::Value::Object(map) = &mut settings {
+        map.insert(
+            CHECKS_ALL.to_owned(),
+            json!(by_id.keys().collect::<Vec<_>>()),
+        );
+    }
+    let mut spec = JobSpec::new(JOB_KIND, settings)
+        .max_requests(budget.max_requests)
+        .max_time(budget.max_time)
+        .headed_solve(args.headed);
     if !args.no_solve {
         spec = spec.solve();
     }
@@ -1597,6 +1604,10 @@ fn start_error(e: &crate::jobs::StartError) -> CommandError {
     error = error.with_failure_fix(&e);
     error
 }
+
+/// bn-3rkk: the key of a scan job's `settings` that holds its whole check
+/// set, by ID, sorted (the report's `settings.checks` is cut at `LISTED`).
+pub const CHECKS_ALL: &str = "checks_all";
 
 /// Starts the job from a task of the engine's runtime and answers its id.
 async fn spawn(

@@ -20,6 +20,7 @@ Commands:
   teapot api infer                  Write an OpenAPI description of the API the captured flows show
   teapot authz compare              Replay captured requests as other sessions and classify each answer
   teapot authz matrix               Show the stored authorization results as a grid of endpoints by session, surprising cells marked
+  teapot baselines diff             Compare two baselines: what is new, gone and unevaluated
   teapot baselines export           Write a baseline to a portable, redacted file
   teapot baselines import           Read a baseline file into the project
   teapot baselines list             List the saved and imported baselines

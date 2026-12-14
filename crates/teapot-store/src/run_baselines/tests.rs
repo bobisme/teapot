@@ -188,6 +188,11 @@ fn baseline(conn: &Connection, name: &str, job_id: u64) -> Sealed {
     let (_, e) = evidence(conn, job_id, &Limits::DEFAULT)
         .expect("reads")
         .expect("job");
+    // The check set holds every check the job's rows name, as a scan's job
+    // records it (bn-3rkk: the seal refuses evidence outside the set).
+    let mut checks: Vec<String> = e.tests.iter().map(|t| t.check.clone()).collect();
+    checks.sort();
+    checks.dedup();
     let head = Head {
         name: name.to_owned(),
         saved: "2026-12-14T00:00:00Z".to_owned(),
@@ -202,6 +207,7 @@ fn baseline(conn: &Connection, name: &str, job_id: u64) -> Sealed {
             complete: true,
             profile: "standard".to_owned(),
             methods: "get".to_owned(),
+            checks,
             ..Run::default()
         },
     };

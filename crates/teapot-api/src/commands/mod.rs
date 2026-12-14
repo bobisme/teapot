@@ -312,6 +312,7 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<baselines::BaselinesExport>,
     CommandInfo::of::<baselines::BaselinesImport>,
     // bn-3rkk: baselines diff.
+    CommandInfo::of::<baselines_diff::BaselinesDiff>,
     // bn-1wcr: proxy setup.
     // bn-2id7: proxy qr.
     // bn-2zg9: upstream override list|clear.
@@ -1104,3 +1105,5 @@ pub mod api_import;
 pub mod api_infer;
 // bn-i3c1: baselines save|list|show|export|import.
 pub mod baselines;
+// bn-3rkk: baselines diff.
+pub mod baselines_diff;

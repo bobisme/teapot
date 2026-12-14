@@ -1152,7 +1152,7 @@ For running teapot in CI against a staging site.
 
 - `teapot baselines save main --job 7` stores one finished scan's endpoint set and findings as a named baseline. `baselines export` writes it as a redacted file to commit; `baselines import` reads it back. The commands are `baselines`, not `runs`: `runs` is the M6 `--run` accounting grouping (bn-u4h5).
 - A baseline also stores how the run ended, the check set and its version, the scope, and which endpoints and insertion points were actually evaluated.
-- `teapot baselines diff main` reports what is new and what is gone: endpoints, parameters, findings. Something is "gone" only if this run evaluated it and did not find it. An entry that was skipped, blocked by a challenge or never reached is "not evaluated".
+- `teapot baselines diff main ci` reports what is new, gone, unchanged and not evaluated: endpoints, parameters, findings (bn-3rkk). Something is "gone" only if this run evaluated it and did not find it. An entry that was skipped, blocked by a challenge or never reached is "not evaluated", with the reason. Only a finding can be gone: a baseline holds what a scan evaluated, not what it looked for.
 - `teapot scan start --wait --baseline main --fail-on new` exits 0 only for a run that completed, is comparable with the baseline, and found nothing new. New findings exit 3 with reason `findings`. A run that was cancelled, stopped by the pass, mostly blocked, or made with a different check set also exits 3, with reason `incomplete` or `incomparable`, so an interrupted scan cannot turn a build green.
 - This needs findings to have a stable fingerprint: check ID, endpoint shape and insertion point, never flow IDs or timestamps. That is a requirement on the findings model from M5 onward.
 

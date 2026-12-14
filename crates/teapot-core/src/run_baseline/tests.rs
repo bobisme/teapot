@@ -19,6 +19,7 @@ fn run() -> Run {
         active: true,
         passive: false,
         checks: vec!["xss.reflected".to_owned(), "lab.gated".to_owned()],
+        checks_partial: Some(false),
         classes: vec!["query".to_owned()],
         methods: "get".to_owned(),
         session: None,
@@ -33,6 +34,7 @@ fn run() -> Run {
             work_ran: 4,
             ..Progress::default()
         },
+        challenged: Challenged::default(),
     }
 }
 

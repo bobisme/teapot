@@ -21,3 +21,9 @@ Save a scan as a CI baseline
 
 6. What one holds: how its scan ended, its checks, endpoints and findings
    teapot baselines show main
+
+7. Save this run's finished scan as `ci`
+   teapot baselines save ci --job 7
+
+8. Compare them: what is new, gone, unchanged, and unevaluated (with why); a finding is gone only where `ci` evaluated it comparably
+   teapot baselines diff main ci

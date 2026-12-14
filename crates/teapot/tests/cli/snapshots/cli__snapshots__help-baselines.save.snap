@@ -44,9 +44,11 @@ Global options:
 
 Saves one finished scan job (`--job`, named explicitly) as a run baseline: how
 it ended (state, end reason, complete), what it was asked to do (profile, the
-check set, point classes, methods, session, scope), the versions of its
-identities, each endpoint and insertion point it evaluated with the checks run
-there, and the findings it found by fingerprint.
+whole check set as its job recorded it, point classes, methods, session, scope;
+a job of an older teapot recorded only the first 50 checks, and the baseline
+marks its check set partial), the versions of its identities, each endpoint and
+insertion point it evaluated with the checks run there, and the findings it
+found by fingerprint.
 
 Only that job's rows are read: another scan of the same endpoints adds nothing
 to it. A check run that errored, was cut by a stop or had a request refused is

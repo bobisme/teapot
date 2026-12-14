@@ -1214,6 +1214,14 @@ expression: pretty(&listing)
       "summary": "Read a baseline file into the project"
     },
     {
+      "command": "baselines diff",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "baselines.diff",
+      "streaming": false,
+      "summary": "Compare two baselines: what is new, gone and unevaluated"
+    },
+    {
       "command": "clearances drop",
       "destructive": 1,
       "effect": "mutating",

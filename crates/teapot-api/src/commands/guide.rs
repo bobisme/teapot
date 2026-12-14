@@ -1316,7 +1316,7 @@ pub const TOPICS: &[Topic] = &[
     // bn-3ba1: `baselines`.
     // bn-i3c1 started it with the commands that exist; bn-3ba1 owns it and
     // adds `scan start --baseline --fail-on new`, bn-3rkk `baselines diff`.
-    // m6_5_baselines.rs runs steps 2 to 6 against the testbed.
+    // m6_5_baselines.rs runs steps 2 to 8 against the testbed.
     Topic {
         name: "baselines",
         title: "Save a scan as a CI baseline",
@@ -1342,6 +1342,15 @@ pub const TOPICS: &[Topic] = &[
             step(
                 "What one holds: how its scan ended, its checks, endpoints and findings",
                 "teapot baselines show main",
+            ),
+            // bn-3rkk: baselines diff.
+            step(
+                "Save this run's finished scan as `ci`",
+                "teapot baselines save ci --job 7",
+            ),
+            step(
+                "Compare them: what is new, gone, unchanged, and unevaluated (with why); a finding is gone only where `ci` evaluated it comparably",
+                "teapot baselines diff main ci",
             ),
         ],
     },

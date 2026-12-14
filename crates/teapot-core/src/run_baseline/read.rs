@@ -320,6 +320,12 @@ fn strings<'de, D: Deserializer<'de>>(
     .deserialize(d)
 }
 
+/// A bool that is there: `null` is refused, and an absent key is the
+/// field's default (`None`), not this.
+pub(super) fn present_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
+}
+
 pub(super) fn short_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     strings(d, SHORT, "items in one list")
 }

@@ -4,7 +4,7 @@
 //! Owner: bn-i3c1 (M6.5, notes/m6-5-layout.md). The tables are
 //! `teapot_store::run_baselines` (schema v14); the commands are `teapot
 //! baselines save|list|show|export|import`
-//! (`teapot-engine::commands::baselines`). bn-3rkk adds `diff.rs` here;
+//! (`teapot-engine::commands::baselines`). bn-3rkk's `diff.rs` compares two;
 //! bn-3ba1 reads a baseline for `scan start --baseline NAME --fail-on new`.
 //!
 //! A run baseline is not the M5 response baseline of [`crate::baseline`],
@@ -27,6 +27,29 @@
 //!   what was evaluated.
 //! - [`Finding`]s: the findings the job found, by their versioned
 //!   fingerprint, with the check, severity, confidence, state and title.
+//! - [`Challenged`]: the hosts the scan saw challenged or blocked and did
+//!   not clear, where nothing it says counts as evaluated.
+//!
+//! [`diff`] compares two baselines (`teapot baselines diff`, bn-3rkk).
+//!
+//! # The check set
+//!
+//! [`Run::checks`] is the scan's check set, and [`Run::checks_partial`]
+//! says how much of it (reviews th-3kjdw9, th-2ch40b):
+//!
+//! - `false`: the whole set. A save writes it when the scan's job recorded
+//!   its whole set (`checks_all`). Every evaluated or unfinished check of
+//!   the file is one of `checks`; the seal refuses any other.
+//! - `true`: part of it. A save writes it for a job of an older teapot,
+//!   which recorded only the report's first 50 checks.
+//! - absent: unknown, a file written before teapot recorded it (those
+//!   kept the first 50 checks too). It is read as partial, not refused,
+//!   and stays absent, so the file keeps its bytes and its digest.
+//!
+//! A partial or unknown set accepts evidence for checks outside it, and a
+//! diff compares no finding of the run: each is `check-set-unknown`, never
+//! gone. A save never leaves the key out, so a new file cannot pass for an
+//! older one.
 //!
 //! Every identity is versioned and none is a local row ID: shape keys
 //! (`s1-`), point IDs (`p1:`), fingerprints (`f1-`) and check IDs. Two
@@ -70,6 +93,7 @@ use crate::points::ID_VERSION as POINT_ID_VERSION;
 use crate::redact::Redactor;
 use crate::shape::KEY_VERSION as SHAPE_KEY_VERSION;
 
+pub mod diff;
 mod fields;
 mod read;
 #[cfg(test)]
@@ -109,7 +133,7 @@ pub struct Limits {
     /// Entries of the file: every string, every list element and every key
     /// of the top object, each charged before it is built. Every other
     /// value (a number, a boolean, a null, a key of a nested object) is a
-    /// field of an object of a fixed shape of at most 16 fields under one of
+    /// field of an object of a fixed shape of at most 17 fields under one of
     /// these, so the whole file holds at most a fixed multiple of this many
     /// values (review th-1oh6qm).
     pub max_entries: u64,
@@ -205,6 +229,19 @@ pub struct Run {
     /// The check set: the active checks planned, by ID, sorted.
     #[serde(deserialize_with = "read::short_list")]
     pub checks: Vec<String>,
+    /// Whether `checks` is only part of the check set (the module docs, "The check set"):
+    /// `false` when the save read the job's whole set, `true` when the job
+    /// recorded only part of it, absent (`None`) in a file written before
+    /// teapot recorded it. Only `false` makes the set whole. A save always
+    /// writes it; an absent key stays absent through import, seal and
+    /// export, so an older file keeps its bytes and digest. `null` is
+    /// refused.
+    #[serde(
+        default,
+        deserialize_with = "read::present_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub checks_partial: Option<bool>,
     /// The point classes tested, sorted.
     #[serde(deserialize_with = "read::short_list")]
     pub classes: Vec<String>,
@@ -221,6 +258,132 @@ pub struct Run {
     pub planned: Planned,
     /// How far it got.
     pub progress: Progress,
+    /// The hosts it saw challenged or blocked and did not clear (bn-3rkk);
+    /// absent when none.
+    #[serde(default, skip_serializing_if = "Challenged::is_empty")]
+    pub challenged: Challenged,
+}
+
+impl Run {
+    /// `checks` is known to be the whole check set: `checks_partial` is
+    /// `false`. A partial or unknown set holds evidence for checks outside
+    /// it, and no finding of the run is compared (the module docs, "The check set").
+    #[must_use]
+    pub const fn checks_whole(&self) -> bool {
+        matches!(self.checks_partial, Some(false))
+    }
+}
+
+/// The hosts a run saw challenged or blocked and did not clear.
+///
+/// They are the scan report's `challenged_not_cleared` (bn-dmw5) and
+/// `blocked_hosts`. What the run says of an endpoint on one of them is not
+/// an evaluation, clean or not: a check there may have been answered by the
+/// challenge ([`diff`](self::diff)).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Challenged {
+    /// The hosts, lower case, without brackets, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "read::long_list")]
+    pub hosts: Vec<String>,
+    /// The scan listed only some of them, so no host is known to be clear.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+impl Challenged {
+    /// No host, and the list is whole.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.hosts.is_empty() && !self.partial
+    }
+
+    /// Whether what a run says at `origin` is under a challenge: its host is
+    /// listed, the list is partial, or the origin is not one
+    /// [`parse_origin`] reads, so no host can be ruled out (fail closed,
+    /// review th-25w5f0).
+    #[must_use]
+    pub fn covers(&self, origin: &str) -> bool {
+        let Some(o) = parse_origin(origin) else {
+            return true;
+        };
+        self.partial
+            || self
+                .hosts
+                .binary_search_by(|h| h.as_str().cmp(o.host))
+                .is_ok()
+    }
+}
+
+/// An origin as a baseline holds it, parsed by [`parse_origin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Origin<'a> {
+    /// `http` or `https`.
+    pub scheme: &'a str,
+    /// The host, as [`Challenged::hosts`] holds hosts: an IPv6 address
+    /// without its brackets.
+    pub host: &'a str,
+    /// The port, when the origin gives one.
+    pub port: Option<u16>,
+}
+
+/// `text` as `scheme://host[:port]`, if it is exactly that and nothing
+/// else (review th-25w5f0).
+///
+/// The scheme is `http` or `https`; a canonical host
+/// ([`canon_host`]), an IPv6 address in brackets; a decimal port 1 to 65535
+/// with no leading zero; no user information, path, query or fragment. The
+/// one origin rule of a baseline: the seal refuses any other origin, and
+/// the diff counts any other origin as challenged.
+#[must_use]
+pub fn parse_origin(text: &str) -> Option<Origin<'_>> {
+    let (scheme, rest) = text.split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    // The host, and what follows it: nothing, or `:` and the port.
+    let (host, after) = if let Some(v6) = rest.strip_prefix('[') {
+        let (host, after) = v6.split_once(']')?;
+        if !host.contains(':') {
+            return None;
+        }
+        (host, after)
+    } else {
+        match rest.split_once(':') {
+            Some((host, _)) => (host, rest.strip_prefix(host)?),
+            None => (rest, ""),
+        }
+    };
+    canon_host(host)?;
+    let port = match after {
+        "" => None,
+        p => {
+            let digits = p.strip_prefix(':')?;
+            let ok = (1..=5).contains(&digits.len())
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && !digits.starts_with('0');
+            Some(digits.parse::<u16>().ok().filter(|_| ok)?)
+        }
+    };
+    Some(Origin { scheme, host, port })
+}
+
+/// `host`, if it is a canonical host.
+///
+/// That is a name as the proxy canonicalizes names (lower case, no trailing
+/// dot), or an IP address as it prints addresses (IPv6 compressed, without
+/// brackets). Nothing is rewritten:
+/// any other spelling is refused, so a value the export rules would mask is
+/// seen as it was given (`fields.rs`).
+#[must_use]
+pub fn canon_host(host: &str) -> Option<String> {
+    use crate::names::canonical::{WireHost, canonicalize_server_name};
+    let canonical = match canonicalize_server_name(host.as_bytes()).ok()? {
+        WireHost::Name(name) => name.as_str().to_owned(),
+        WireHost::Address(ip) => ip.to_string(),
+    };
+    (canonical == host).then_some(canonical)
 }
 
 /// What a run planned.
@@ -280,7 +443,7 @@ pub struct Endpoint {
     /// `GET`, `POST`, ...
     #[serde(deserialize_with = "read::short")]
     pub method: String,
-    /// `scheme://host:port`.
+    /// `scheme://host[:port]` ([`parse_origin`]).
     #[serde(deserialize_with = "read::long")]
     pub origin: String,
     /// The path template (redacted).

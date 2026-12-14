@@ -1,0 +1,235 @@
+---
+source: crates/teapot/tests/cli/m6_5_baselines_diff.rs
+expression: "serde_json::to_string_pretty(&value).expect(\"json\")"
+---
+{
+  "advice": [
+    {
+      "level": "warn",
+      "message": "B ended incomplete or left planned insertion points unevaluated, so what it did not evaluate is unevaluated, not gone",
+      "type": "baseline-incomplete"
+    },
+    {
+      "level": "info",
+      "message": "3 findings of A were not comparably evaluated by B; each says why",
+      "type": "unevaluated-findings"
+    }
+  ],
+  "diff": {
+    "a": {
+      "complete": true,
+      "digest": "sha256:e20e4b5a589816af2a07fcaca6b4e04c3c6362affb18715b44da1455c84e463a",
+      "incomplete": null,
+      "name": "main",
+      "profile": "standard",
+      "state": "completed",
+      "teapot": "0.1.0"
+    },
+    "b": {
+      "complete": true,
+      "digest": "sha256:b0134bb53e3479b98ddf53f82ef83bb585af5d6a9428c33ec3d4e41b520aedc8",
+      "incomplete": null,
+      "name": "ci",
+      "profile": "standard",
+      "state": "completed",
+      "teapot": "0.1.0"
+    },
+    "counts": {
+      "endpoints": {
+        "gone": 0,
+        "new": 0,
+        "unchanged": 1,
+        "unevaluated": 2
+      },
+      "findings": {
+        "gone": 1,
+        "new": 1,
+        "unchanged": 1,
+        "unevaluated": 3
+      },
+      "points": {
+        "gone": 0,
+        "new": 1,
+        "unchanged": 2,
+        "unevaluated": 2
+      }
+    },
+    "coverage": {
+      "evaluated_points": 3,
+      "planned_points": 4
+    },
+    "differences": [],
+    "endpoints": [
+      {
+        "class": "unevaluated",
+        "key": "s1-00112233445566778899aabbccddeeff",
+        "method": "GET",
+        "origin": "http://app.example.test:8080",
+        "reason": "no-evidence",
+        "template": "/three"
+      },
+      {
+        "class": "unevaluated",
+        "key": "s1-fedcba9876543210fedcba9876543210",
+        "method": "GET",
+        "origin": "http://cdn.example.test:8080",
+        "reason": "challenged",
+        "template": "/two"
+      },
+      {
+        "class": "unchanged",
+        "key": "s1-0123456789abcdef0123456789abcdef",
+        "method": "GET",
+        "origin": "http://app.example.test:8080",
+        "reason": null,
+        "template": "/one"
+      }
+    ],
+    "findings": [
+      {
+        "check": "lab.flip",
+        "class": "new",
+        "endpoint": "s1-0123456789abcdef0123456789abcdef",
+        "fingerprint": "f1-7dbd05eebcd5a8c20e8089d18723bce0",
+        "place": {
+          "method": "GET",
+          "origin": "http://app.example.test:8080",
+          "template": "/one"
+        },
+        "point": "p1:query:y",
+        "reason": "no-evidence",
+        "severity": "high",
+        "title": "Flips at y"
+      },
+      {
+        "check": "lab.flip",
+        "class": "gone",
+        "endpoint": "s1-0123456789abcdef0123456789abcdef",
+        "fingerprint": "f1-6b356c1931be0f65c045953135082d15",
+        "place": {
+          "method": "GET",
+          "origin": "http://app.example.test:8080",
+          "template": "/one"
+        },
+        "point": "p1:query:page",
+        "reason": null,
+        "severity": "high",
+        "title": "Flips at page"
+      },
+      {
+        "check": "lab.report",
+        "class": "unevaluated",
+        "endpoint": "s1-00112233445566778899aabbccddeeff",
+        "fingerprint": "f1-80436a97dcbb7a6e0d80f363faa5d915",
+        "place": {
+          "method": "GET",
+          "origin": "http://app.example.test:8080",
+          "template": "/three"
+        },
+        "point": "p1:query:id",
+        "reason": "no-evidence",
+        "severity": "high",
+        "title": "Reflected at id"
+      },
+      {
+        "check": "lab.report",
+        "class": "unevaluated",
+        "endpoint": "s1-fedcba9876543210fedcba9876543210",
+        "fingerprint": "f1-c053e79b88aff6fdc79ba9781374f1e8",
+        "place": {
+          "method": "GET",
+          "origin": "http://cdn.example.test:8080",
+          "template": "/two"
+        },
+        "point": "p1:query:q",
+        "reason": "challenged",
+        "severity": "high",
+        "title": "Reflected at q"
+      },
+      {
+        "check": "lab.flip",
+        "class": "unevaluated",
+        "endpoint": "s1-0123456789abcdef0123456789abcdef",
+        "fingerprint": "f1-c05496925bcf8f7a06bd1ee2e5429395",
+        "place": {
+          "method": "GET",
+          "origin": "http://app.example.test:8080",
+          "template": "/one"
+        },
+        "point": "p1:query:x",
+        "reason": "unfinished",
+        "severity": "high",
+        "title": "Errors at x later"
+      },
+      {
+        "check": "lab.report",
+        "class": "unchanged",
+        "endpoint": "s1-0123456789abcdef0123456789abcdef",
+        "fingerprint": "f1-8a5f0e556ac3f1cda289e957239762c4",
+        "place": {
+          "method": "GET",
+          "origin": "http://app.example.test:8080",
+          "template": "/one"
+        },
+        "point": "p1:query:page",
+        "reason": null,
+        "severity": "high",
+        "title": "Reflected at page"
+      }
+    ],
+    "omitted": {
+      "endpoints": 0,
+      "findings": 0,
+      "points": 0
+    },
+    "points": [
+      {
+        "class": "new",
+        "endpoint": "s1-0123456789abcdef0123456789abcdef",
+        "method": "GET",
+        "origin": "http://app.example.test:8080",
+        "point": "p1:query:y",
+        "reason": "no-evidence",
+        "template": "/one"
+      },
+      {
+        "class": "unevaluated",
+        "endpoint": "s1-00112233445566778899aabbccddeeff",
+        "method": "GET",
+        "origin": "http://app.example.test:8080",
+        "point": "p1:query:id",
+        "reason": "no-evidence",
+        "template": "/three"
+      },
+      {
+        "class": "unevaluated",
+        "endpoint": "s1-fedcba9876543210fedcba9876543210",
+        "method": "GET",
+        "origin": "http://cdn.example.test:8080",
+        "point": "p1:query:q",
+        "reason": "challenged",
+        "template": "/two"
+      },
+      {
+        "class": "unchanged",
+        "endpoint": "s1-0123456789abcdef0123456789abcdef",
+        "method": "GET",
+        "origin": "http://app.example.test:8080",
+        "point": "p1:query:page",
+        "reason": null,
+        "template": "/one"
+      },
+      {
+        "class": "unchanged",
+        "endpoint": "s1-0123456789abcdef0123456789abcdef",
+        "method": "GET",
+        "origin": "http://app.example.test:8080",
+        "point": "p1:query:x",
+        "reason": null,
+        "template": "/one"
+      }
+    ],
+    "status": "incomplete",
+    "text": "a  main  completed, complete; standard profile; teapot 0.1.0; sha256:e20e4b5a589816af2a07fcaca6b4e04c3c6362affb18715b44da1455c84e463a\nb  ci  completed, complete; standard profile; teapot 0.1.0; sha256:b0134bb53e3479b98ddf53f82ef83bb585af5d6a9428c33ec3d4e41b520aedc8\nstatus  incomplete\ncoverage  b evaluated 3 of 4 planned insertion points\n\n            new  gone  unchanged  unevaluated\nendpoints     0     0          1            2\npoints        1     0          2            2\nfindings      1     1          1            3\n\n? endpoint s1-00112233445566778899aabbccddeeff  GET http://app.example.test:8080/three  [b: no-evidence: the run holds no evidence for it (skipped, never reached, or tested by another run)]\n? endpoint s1-fedcba9876543210fedcba9876543210  GET http://cdn.example.test:8080/two  [b: challenged: its host challenged or blocked the run and was not cleared]\n+ point    s1-0123456789abcdef0123456789abcdef  p1:query:y GET http://app.example.test:8080/one  [a: no-evidence: the run holds no evidence for it (skipped, never reached, or tested by another run)]\n? point    s1-00112233445566778899aabbccddeeff  p1:query:id GET http://app.example.test:8080/three  [b: no-evidence: the run holds no evidence for it (skipped, never reached, or tested by another run)]\n? point    s1-fedcba9876543210fedcba9876543210  p1:query:q GET http://cdn.example.test:8080/two  [b: challenged: its host challenged or blocked the run and was not cleared]\n+ finding  f1-7dbd05eebcd5a8c20e8089d18723bce0  lab.flip high GET http://app.example.test:8080/one p1:query:y: Flips at y  [a: no-evidence: the run holds no evidence for it (skipped, never reached, or tested by another run)]\n- finding  f1-6b356c1931be0f65c045953135082d15  lab.flip high GET http://app.example.test:8080/one p1:query:page: Flips at page\n? finding  f1-80436a97dcbb7a6e0d80f363faa5d915  lab.report high GET http://app.example.test:8080/three p1:query:id: Reflected at id  [b: no-evidence: the run holds no evidence for it (skipped, never reached, or tested by another run)]\n? finding  f1-c053e79b88aff6fdc79ba9781374f1e8  lab.report high GET http://cdn.example.test:8080/two p1:query:q: Reflected at q  [b: challenged: its host challenged or blocked the run and was not cleared]\n? finding  f1-c05496925bcf8f7a06bd1ee2e5429395  lab.flip high GET http://app.example.test:8080/one p1:query:x: Errors at x later  [b: unfinished: its check did not finish cleanly there (an error, a stop or a refused request)]\n"
+  }
+}

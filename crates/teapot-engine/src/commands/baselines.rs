@@ -44,14 +44,14 @@ use teapot_api::commands::baselines::{
     BaselinesList, BaselinesListArgs, BaselinesListed, BaselinesSave, BaselinesSaveArgs,
     BaselinesShow, BaselinesShowArgs, MAX_SHOWN,
 };
-use teapot_api::commands::scan::ScanReport;
+use teapot_api::commands::scan::{LISTED, ScanReport};
 use teapot_api::registry::{
     Advice, AdviceLevel, ArgClass, CommandError, CommandLine, Handler, Reply, clipped_for_record,
 };
 use teapot_core::redact::Redactor;
 use teapot_core::run_baseline::{
-    self as core, AssembleError, FileError, Head, Limits, Planned, Progress, Run, RunBaseline,
-    Sealed, Source,
+    self as core, AssembleError, Challenged, FileError, Head, Limits, Planned, Progress, Run,
+    RunBaseline, Sealed, Source,
 };
 use teapot_core::scope::ScopeEntry;
 use teapot_store::annotate::Connection;
@@ -62,6 +62,7 @@ use time::OffsetDateTime;
 use super::Offline;
 use super::findings::{FindingsHost, reader, sql_error};
 use super::projects::ProjectCtx;
+use super::scan::CHECKS_ALL;
 use crate::engine::EngineCtx;
 use crate::text::stamp;
 
@@ -79,7 +80,7 @@ fn bad_name(name: &str) -> CommandError {
     .with_fix("teapot baselines save main --job 7")
 }
 
-fn check_name(name: &str) -> Result<(), CommandError> {
+pub(super) fn check_name(name: &str) -> Result<(), CommandError> {
     if core::valid_name(name) {
         Ok(())
     } else {
@@ -87,7 +88,7 @@ fn check_name(name: &str) -> Result<(), CommandError> {
     }
 }
 
-fn unknown(name: &str) -> CommandError {
+pub(super) fn unknown(name: &str) -> CommandError {
     CommandError::usage(
         "unknown-baseline",
         format!("there is no baseline named `{name}`"),
@@ -99,7 +100,7 @@ fn unknown(name: &str) -> CommandError {
 /// diagnostic boundary of a refused baseline (review th-1pokkc). A
 /// [`FileError`]'s text is fixed words, schema names, indexes, numbers and
 /// byte offsets only, never a value of the file, so it is shown as it is.
-fn file_error(error: &FileError) -> CommandError {
+pub(super) fn file_error(error: &FileError) -> CommandError {
     let export = Some("teapot baselines export main --output baseline.json");
     let (reason, fix) = match error {
         FileError::TooLarge { .. } | FileError::TooMany { .. } | FileError::TooLong { .. } => {
@@ -138,7 +139,7 @@ fn file_error(error: &FileError) -> CommandError {
     }
 }
 
-fn store_error(error: &BaselinesError) -> CommandError {
+pub(super) fn store_error(error: &BaselinesError) -> CommandError {
     match error {
         BaselinesError::Exists(name) => CommandError::usage(
             "baseline-exists",
@@ -317,6 +318,7 @@ pub fn run_of(job: &JobRow) -> Result<Run, CommandError> {
         .with_fix("teapot projects verify")
     })?;
     let s = &report.settings;
+    let (checks, checks_partial) = checks_of(job, &s.checks);
     Ok(Run {
         kind: job.kind.clone(),
         state: job.state.clone(),
@@ -326,7 +328,9 @@ pub fn run_of(job: &JobRow) -> Result<Run, CommandError> {
         profile: s.profile.clone(),
         active: s.active,
         passive: s.passive,
-        checks: s.checks.clone(),
+        checks,
+        // Written either way, so a new file never reads as an older one.
+        checks_partial: Some(checks_partial),
         classes: s.classes.clone(),
         methods: s.methods.clone(),
         session: job.session.clone(),
@@ -342,7 +346,55 @@ pub fn run_of(job: &JobRow) -> Result<Run, CommandError> {
             endpoints_unreachable: report.progress.endpoints_unreachable,
             work_ran: report.progress.work_ran,
         },
+        challenged: challenged_of(&report),
     })
+}
+
+/// bn-3rkk (review th-3kjdw9): the scan's whole check set, from its job
+/// row ([`CHECKS_ALL`]); the report's list is cut at [`LISTED`]. A job that
+/// did not record it (one started by an older teapot) gives the report's
+/// list, marked partial, so no finding of it is compared.
+fn checks_of(job: &JobRow, listed: &[String]) -> (Vec<String>, bool) {
+    let all = job
+        .settings
+        .get(CHECKS_ALL)
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .map(|id| id.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        });
+    match all {
+        Some(Some(ids)) => (ids, false),
+        _ => (listed.to_vec(), true),
+    }
+}
+
+/// bn-3rkk: the hosts the scan saw challenged (bn-dmw5) or blocked and did
+/// not clear. The report lists at most [`LISTED`] of each; a list that may
+/// have been cut is partial, so no host of the run counts as clear.
+fn challenged_of(report: &ScanReport) -> Challenged {
+    let hosts = report
+        .challenged_not_cleared
+        .iter()
+        .map(|h| h.host.as_str())
+        .chain(report.blocked_hosts.iter().map(String::as_str))
+        .map(|h| core::canon_host(h).ok_or(()))
+        .collect::<Result<Vec<_>, ()>>();
+    let cut = report.challenged_not_cleared_omitted > 0
+        || report.challenged_not_cleared.len() >= LISTED
+        || report.blocked_hosts.len() >= LISTED;
+    match hosts {
+        Ok(hosts) => Challenged {
+            hosts,
+            partial: cut,
+        },
+        // A host this build cannot name: no host is known to be clear.
+        Err(()) => Challenged {
+            hosts: Vec::new(),
+            partial: true,
+        },
+    }
 }
 
 /// The save, inside one transaction on the writer's connection.
@@ -549,9 +601,11 @@ fn show(
         - endpoints.len()
         - findings.len()) as u64;
     let RunBaseline { run, source, .. } = baseline;
+    let checks_partial = !run.checks_whole();
     Ok(Reply::new(BaselineShown {
         baseline: summary(&row),
         checks: run.checks,
+        checks_partial,
         scope: run.scope,
         session: run.session,
         accounting_run: source.accounting_run,

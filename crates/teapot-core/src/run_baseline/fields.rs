@@ -25,7 +25,9 @@
 //! | `run.profile` | `quick`, `standard`, `thorough` |
 //! | `run.methods` | `get`, `all` |
 //! | `run.classes[]` | a point class (`query`, `body`, `path`, `cookie`, `header`, `ambient`) |
-//! | `run.checks[]`, `endpoints[].checks[]` and `.unfinished[]`, the same of points, `findings[].check` | a check ID: `[a-z0-9][a-z0-9._-]*`, at most 128 bytes, not secret-shaped |
+//! | `run.challenged.hosts[]` | a canonical host ([`super::canon_host`]), no brackets, not secret-shaped |
+//! | `run.checks[]`, `endpoints[].checks[]` and `.unfinished[]`, the same of points, `findings[].check` | a check ID: `[a-z0-9][a-z0-9._-]*`, at most 128 bytes, not secret-shaped; an evaluated or unfinished check is one of `run.checks` when the set is whole (`run.checks_partial` is `false`; true or absent is partial, reviews th-3kjdw9, th-2ch40b) |
+//! | `endpoints[].origin` | `scheme://host[:port]` exactly ([`super::parse_origin`], review th-25w5f0), not secret-shaped |
 //! | `endpoints[].key`, `findings[].endpoint` | a shape key (`s1-` and 32 hex) |
 //! | `endpoints[].method` | 1 to 20 bytes of `A-Z`, not secret-shaped |
 //! | `endpoints[].points[].id`, `findings[].point` | a point ID, hashed when secret-shaped |
@@ -33,8 +35,8 @@
 //! | `findings[].severity`, `.confidence`, `.state` | their enums (the reader) |
 //!
 //! **(b) Free text**, through the export rules: `run.scope[]`,
-//! `run.session`, `source.accounting_run`, `endpoints[].origin` (as a URL),
-//! `endpoints[].template` (as a request target), `findings[].title`.
+//! `run.session`, `source.accounting_run`, `endpoints[].template` (as a
+//! request target), `findings[].title`.
 //!
 //! An error names a place by schema names and indexes only
 //! (`$.endpoints[3].points[0].id`), never by a value of the file.
@@ -43,8 +45,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::{
-    FileError, Finding, Identities, Limits, MAX_NAME, RunBaseline, portable_point, read, sorted,
-    valid_name,
+    FileError, Finding, Identities, Limits, MAX_NAME, RunBaseline, canon_host, parse_origin,
+    portable_point, read, sorted, valid_name,
 };
 use crate::findings::Fingerprint;
 use crate::points::{PointClass, PointId};
@@ -263,6 +265,14 @@ impl RunBaseline {
                 rewrite(t, canon_time, || at.into(), "not an RFC 3339 time")?;
             }
         }
+        for (k, host) in self.run.challenged.hosts.iter_mut().enumerate() {
+            rewrite(
+                host,
+                canon_host,
+                || format!("$.run.challenged.hosts[{k}]"),
+                "not a host",
+            )?;
+        }
         for (i, e) in self.endpoints.iter_mut().enumerate() {
             rewrite(
                 &mut e.key,
@@ -304,9 +314,17 @@ impl RunBaseline {
                 return Err(invalid(format!("$.run.checks[{k}]"), SECRET));
             }
         }
+        for (k, h) in self.run.challenged.hosts.iter().enumerate() {
+            if !plain(redactor, h) {
+                return Err(invalid(format!("$.run.challenged.hosts[{k}]"), SECRET));
+            }
+        }
         for (i, e) in self.endpoints.iter().enumerate() {
             if !plain(redactor, &e.method) {
                 return Err(invalid(format!("$.endpoints[{i}].method"), SECRET));
+            }
+            if !plain(redactor, &e.origin) {
+                return Err(invalid(format!("$.endpoints[{i}].origin"), SECRET));
             }
             let lists = [("checks", &e.checks), ("unfinished", &e.unfinished)];
             for (field, list) in lists {
@@ -347,7 +365,6 @@ impl RunBaseline {
             }
         };
         let free = |s: &str| redactor.text(s);
-        let url = |s: &str| String::from_utf8_lossy(&redactor.url(s.as_bytes())).into_owned();
         let target =
             |s: &str| String::from_utf8_lossy(&redactor.request_target(s.as_bytes())).into_owned();
         let point = |s: &str| portable_point(redactor, s);
@@ -361,7 +378,6 @@ impl RunBaseline {
             text(value, &free);
         }
         for endpoint in &mut self.endpoints {
-            text(&mut endpoint.origin, &url);
             text(&mut endpoint.template, &target);
             for p in &mut endpoint.points {
                 text(&mut p.id, &point);
@@ -381,6 +397,7 @@ impl RunBaseline {
         self.run.checks = sorted(std::mem::take(&mut self.run.checks));
         self.run.classes = sorted(std::mem::take(&mut self.run.classes));
         self.run.scope = sorted(std::mem::take(&mut self.run.scope));
+        self.run.challenged.hosts = sorted(std::mem::take(&mut self.run.challenged.hosts));
         for endpoint in &mut self.endpoints {
             endpoint.points.sort_by(|a, b| a.id.cmp(&b.id));
             endpoint.points.dedup_by(|later, kept| {
@@ -513,6 +530,7 @@ impl RunBaseline {
             ("checks", &r.checks),
             ("classes", &r.classes),
             ("scope", &r.scope),
+            ("challenged.hosts", &r.challenged.hosts),
         ] {
             if count(list.len()) > limits.max_list {
                 return Err(FileError::TooMany {
@@ -528,6 +546,17 @@ impl RunBaseline {
         if let Some(k) = r.classes.iter().position(|c| !class(c)) {
             return Err(invalid(format!("$.run.classes[{k}]"), "not a point class"));
         }
+        if let Some(k) = r
+            .challenged
+            .hosts
+            .iter()
+            .position(|h| canon_host(h).as_deref() != Some(h.as_str()))
+        {
+            return Err(invalid(
+                format!("$.run.challenged.hosts[{k}]"),
+                "not a host",
+            ));
+        }
         Ok(())
     }
 
@@ -540,20 +569,30 @@ impl RunBaseline {
         }
         ascending(&self.endpoints, |e| e.key.as_str(), "$.endpoints")?;
         let (mut points, mut evaluations) = (0_u64, 0_u64);
+        let set = self
+            .run
+            .checks_whole()
+            .then_some(self.run.checks.as_slice());
         for (i, e) in self.endpoints.iter().enumerate() {
             let at = format!("$.endpoints[{i}]");
             canonical(&e.key, canon_shape, &format!("{at}.key"), "not a shape key")?;
             if !method(&e.method) {
                 return Err(invalid(format!("{at}.method"), "not 1 to 20 bytes of A-Z"));
             }
-            checks_of(&at, &e.checks, &e.unfinished)?;
+            if parse_origin(&e.origin).is_none() {
+                return Err(invalid(
+                    format!("{at}.origin"),
+                    "not an origin: http or https, a canonical host, an optional port and nothing more",
+                ));
+            }
+            checks_of(&at, &e.checks, &e.unfinished, set)?;
             ascending(&e.points, |p| p.id.as_str(), &format!("{at}.points"))?;
             points += count(e.points.len());
             evaluations += count(e.checks.len() + e.unfinished.len());
             for (j, p) in e.points.iter().enumerate() {
                 let at = format!("{at}.points[{j}]");
                 canonical(&p.id, canon_point, &format!("{at}.id"), "not a point ID")?;
-                checks_of(&at, &p.checks, &p.unfinished)?;
+                checks_of(&at, &p.checks, &p.unfinished, set)?;
                 evaluations += count(p.checks.len() + p.unfinished.len());
             }
         }
@@ -683,11 +722,27 @@ fn ascending<T>(items: &[T], key: impl Fn(&T) -> &str, at: &str) -> Result<(), F
         })
 }
 
-fn checks_of(at: &str, checks: &[String], unfinished: &[String]) -> Result<(), FileError> {
+/// The evaluated and unfinished checks of an endpoint or a point: sorted
+/// check IDs, none both, and each one of `set`, the run's check set, when it
+/// is whole (review th-3kjdw9).
+fn checks_of(
+    at: &str,
+    checks: &[String],
+    unfinished: &[String],
+    set: Option<&[String]>,
+) -> Result<(), FileError> {
     for (field, list) in [("checks", checks), ("unfinished", unfinished)] {
         ascending(list, |c| c.as_str(), &format!("{at}.{field}"))?;
         if let Some(k) = list.iter().position(|c| !check_id(c)) {
             return Err(invalid(format!("{at}.{field}[{k}]"), CHECK_RULE));
+        }
+        if let Some(set) = set
+            && let Some(k) = list.iter().position(|c| set.binary_search(c).is_err())
+        {
+            return Err(invalid(
+                format!("{at}.{field}[{k}]"),
+                "a check that is not in $.run.checks, and the check set is whole",
+            ));
         }
     }
     if let Some(k) = checks

@@ -33,6 +33,7 @@ pub const SURFACES: &[&Surface] = &[
     // bn-i3c1: baselines save|list|show|export|import.
     &crate::m6_5_baselines::SURFACE,
     // bn-3rkk: baselines diff.
+    &crate::m6_5_baselines_diff::SURFACE,
     // bn-3ba1: scan start --baseline --fail-on new.
     // bn-3czy: engine pipe.
     // bn-1n7m: --remote.

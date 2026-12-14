@@ -109,7 +109,9 @@ impl Command for BaselinesSave {
     .about(
         "Saves one finished scan job (`--job`, named explicitly) as a run baseline: how \
          it ended (state, end reason, complete), what it was asked to do (profile, the \
-         check set, point classes, methods, session, scope), the versions of its \
+         whole check set as its job recorded it, point classes, methods, session, scope; \
+         a job of an older teapot recorded only the first 50 checks, and the baseline \
+         marks its check set partial), the versions of its \
          identities, each endpoint and insertion point it evaluated with the checks run \
          there, and the findings it found by fingerprint. Only that job's rows are read: \
          another scan of the same endpoints adds nothing to it. A check run that errored, \
@@ -253,6 +255,12 @@ pub struct BaselineShown {
     pub baseline: BaselineSummary,
     /// The check set, by ID.
     pub checks: Vec<String>,
+    /// `checks` may be only part of the check set: the scan's job recorded
+    /// only the first 50 (an older teapot), or the file is older than the
+    /// record. A diff compares no finding of it. Absent when the set is
+    /// whole.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks_partial: bool,
     /// The scope the scan ran under.
     pub scope: Vec<String>,
     /// The session it sent as.

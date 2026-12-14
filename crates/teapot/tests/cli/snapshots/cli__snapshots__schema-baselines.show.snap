@@ -322,6 +322,10 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "checks_partial": {
+            "description": "`checks` may be only part of the check set: the scan's job recorded\nonly the first 50 (an older teapot), or the file is older than the\nrecord. A diff compares no finding of it. Absent when the set is\nwhole.",
+            "type": "boolean"
+          },
           "endpoints": {
             "description": "The endpoints, by shape key: the first 1000.",
             "items": {

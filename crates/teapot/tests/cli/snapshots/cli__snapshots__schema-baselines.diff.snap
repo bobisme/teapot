@@ -1,0 +1,823 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "BaselinesDiffArgs": {
+        "description": "Arguments of `teapot baselines diff`.",
+        "properties": {
+          "a": {
+            "description": "The earlier baseline's name (A).",
+            "type": "string"
+          },
+          "b": {
+            "description": "The later baseline's name (B).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/BaselinesDiffArgs"
+  },
+  "command": "baselines diff",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "baselines.diff",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "BaselinesDiffed": {
+        "description": "Two baselines compared.",
+        "properties": {
+          "a": {
+            "$ref": "#/$defs/Side",
+            "description": "The earlier baseline."
+          },
+          "b": {
+            "$ref": "#/$defs/Side",
+            "description": "The later baseline."
+          },
+          "counts": {
+            "$ref": "#/$defs/Tally",
+            "description": "How many items fell in each class."
+          },
+          "coverage": {
+            "$ref": "#/$defs/Coverage",
+            "description": "How much of its plan B evaluated."
+          },
+          "differences": {
+            "description": "How the runs differ; empty when they are comparable.",
+            "items": {
+              "$ref": "#/$defs/Difference"
+            },
+            "type": "array"
+          },
+          "endpoints": {
+            "description": "The endpoints, by class (new, gone, unevaluated, unchanged) and\nshape key: the first `shown`.",
+            "items": {
+              "$ref": "#/$defs/EndpointItem"
+            },
+            "type": "array"
+          },
+          "findings": {
+            "description": "The findings, by class and fingerprint.",
+            "items": {
+              "$ref": "#/$defs/FindingItem"
+            },
+            "type": "array"
+          },
+          "omitted": {
+            "$ref": "#/$defs/Omitted",
+            "description": "Items past the ones listed."
+          },
+          "points": {
+            "description": "The insertion points, by class, shape key and point ID.",
+            "items": {
+              "$ref": "#/$defs/PointItem"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/$defs/Status",
+            "description": "What the comparison can stand for."
+          },
+          "text": {
+            "description": "The comparison as text for people: both sides, the status, the\ncounts, then one line per listed item that is not unchanged, `+` new,\n`-` gone and `?` unevaluated, with the reason. Holds target text\n(templates, titles); the CLI escapes it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "a",
+          "b",
+          "status",
+          "differences",
+          "coverage",
+          "counts",
+          "endpoints",
+          "points",
+          "findings",
+          "omitted",
+          "text"
+        ],
+        "type": "object"
+      },
+      "Class": {
+        "description": "What a diff says of one item.",
+        "oneOf": [
+          {
+            "const": "new",
+            "description": "In B, not in A.",
+            "type": "string"
+          },
+          {
+            "const": "gone",
+            "description": "A finding of A that B evaluated comparably and did not find.",
+            "type": "string"
+          },
+          {
+            "const": "unevaluated",
+            "description": "Not comparably evaluated by B; never a sign that it is gone.",
+            "type": "string"
+          },
+          {
+            "const": "unchanged",
+            "description": "In both.",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "Counts": {
+        "description": "How many items fell in each class.",
+        "properties": {
+          "gone": {
+            "description": "Gone (findings only).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "new": {
+            "description": "New.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unchanged": {
+            "description": "Unchanged.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unevaluated": {
+            "description": "Unevaluated.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "new",
+          "gone",
+          "unchanged",
+          "unevaluated"
+        ],
+        "type": "object"
+      },
+      "Coverage": {
+        "description": "How much of what B planned it evaluated.",
+        "properties": {
+          "evaluated_points": {
+            "description": "Insertion points B evaluated (a check finished cleanly there, on a\nhost that was not challenged).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "planned_points": {
+            "description": "Insertion points B's scan planned.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "planned_points",
+          "evaluated_points"
+        ],
+        "type": "object"
+      },
+      "Difference": {
+        "description": "A way the two runs differ that makes them not comparable.",
+        "oneOf": [
+          {
+            "const": "identities",
+            "description": "The versions of their identities.",
+            "type": "string"
+          },
+          {
+            "const": "scope",
+            "description": "Their scopes.",
+            "type": "string"
+          },
+          {
+            "const": "teapot",
+            "description": "The teapot versions that saved them.",
+            "type": "string"
+          },
+          {
+            "const": "profile",
+            "description": "Their scan profiles.",
+            "type": "string"
+          },
+          {
+            "const": "check-set",
+            "description": "Their check sets, or a run recorded only part of its own.",
+            "type": "string"
+          },
+          {
+            "const": "classes",
+            "description": "The point classes they tested.",
+            "type": "string"
+          },
+          {
+            "const": "methods",
+            "description": "The methods they tested (`get` or `all`).",
+            "type": "string"
+          },
+          {
+            "const": "passive",
+            "description": "Whether the passive checks ran.",
+            "type": "string"
+          }
+        ]
+      },
+      "EndpointItem": {
+        "description": "One endpoint of the diff.",
+        "properties": {
+          "class": {
+            "$ref": "#/$defs/Class",
+            "description": "What the diff says of it."
+          },
+          "key": {
+            "description": "Its shape key.",
+            "type": "string"
+          },
+          "method": {
+            "description": "The method.",
+            "type": "string"
+          },
+          "origin": {
+            "description": "`scheme://host:port`. Target text.",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Reason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For `unevaluated`, why B gives no comparable evaluation; for `new`,\nwhy A gave none, or null when A evaluated it."
+          },
+          "template": {
+            "description": "The path template (redacted). Target text.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "class",
+          "key",
+          "method",
+          "origin",
+          "template"
+        ],
+        "type": "object"
+      },
+      "FindingItem": {
+        "description": "One finding of the diff.",
+        "properties": {
+          "check": {
+            "description": "Its check.",
+            "type": "string"
+          },
+          "class": {
+            "$ref": "#/$defs/Class",
+            "description": "What the diff says of it."
+          },
+          "endpoint": {
+            "description": "Its endpoint's shape key.",
+            "type": "string"
+          },
+          "fingerprint": {
+            "description": "Its fingerprint.",
+            "type": "string"
+          },
+          "place": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Place"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where its endpoint is; null when neither baseline evaluated it (a\npassive finding)."
+          },
+          "point": {
+            "description": "Its point ID; null for the endpoint as a whole.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Reason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For `unevaluated`, why B gives no comparable evaluation of its check\nthere; for `new`, why A gave none, or null when A evaluated it and\ndid not find it."
+          },
+          "severity": {
+            "$ref": "#/$defs/Severity",
+            "description": "Its severity (from B when B found it)."
+          },
+          "title": {
+            "description": "One line (redacted). Target text.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "class",
+          "fingerprint",
+          "check",
+          "severity",
+          "endpoint",
+          "title"
+        ],
+        "type": "object"
+      },
+      "Omitted": {
+        "description": "Items past the ones listed.",
+        "properties": {
+          "endpoints": {
+            "description": "Endpoints.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "findings": {
+            "description": "Findings.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "points": {
+            "description": "Insertion points.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "endpoints",
+          "points",
+          "findings"
+        ],
+        "type": "object"
+      },
+      "Place": {
+        "description": "Where an endpoint is, as its baseline names it.",
+        "properties": {
+          "method": {
+            "description": "The method.",
+            "type": "string"
+          },
+          "origin": {
+            "description": "`scheme://host:port`. Target text.",
+            "type": "string"
+          },
+          "template": {
+            "description": "The path template (redacted). Target text.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "origin",
+          "template"
+        ],
+        "type": "object"
+      },
+      "PointItem": {
+        "description": "One insertion point of the diff.",
+        "properties": {
+          "class": {
+            "$ref": "#/$defs/Class",
+            "description": "What the diff says of it."
+          },
+          "endpoint": {
+            "description": "Its endpoint's shape key.",
+            "type": "string"
+          },
+          "method": {
+            "description": "The method.",
+            "type": "string"
+          },
+          "origin": {
+            "description": "`scheme://host:port`. Target text.",
+            "type": "string"
+          },
+          "point": {
+            "description": "Its point ID.",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Reason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "As for an endpoint."
+          },
+          "template": {
+            "description": "The path template (redacted). Target text.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "class",
+          "endpoint",
+          "point",
+          "method",
+          "origin",
+          "template"
+        ],
+        "type": "object"
+      },
+      "Reason": {
+        "description": "Why a run gave no comparable evaluation of an item.",
+        "oneOf": [
+          {
+            "const": "identity-changed",
+            "description": "The baselines use other versions of the item's identity.",
+            "type": "string"
+          },
+          {
+            "const": "scope-changed",
+            "description": "The runs had other scopes.",
+            "type": "string"
+          },
+          {
+            "const": "teapot-changed",
+            "description": "Other teapot versions saved them, so the checks may differ.",
+            "type": "string"
+          },
+          {
+            "const": "profile-changed",
+            "description": "The runs used other scan profiles.",
+            "type": "string"
+          },
+          {
+            "const": "check-set-changed",
+            "description": "The finding's check is not a member of both runs' check sets.",
+            "type": "string"
+          },
+          {
+            "const": "check-set-unknown",
+            "description": "A run recorded only part of its check set (a scan of an older\nteapot), so no check is known to be in it.",
+            "type": "string"
+          },
+          {
+            "const": "challenged",
+            "description": "The item's host challenged or blocked the run and was not cleared.",
+            "type": "string"
+          },
+          {
+            "const": "no-evidence",
+            "description": "The run holds no evidence for it: skipped, never reached, out of its\nplan, or evaluated by another run.",
+            "type": "string"
+          },
+          {
+            "const": "unfinished",
+            "description": "The run's check there did not finish cleanly: an error, a stop or a\nrefused request.",
+            "type": "string"
+          }
+        ]
+      },
+      "Severity": {
+        "description": "How bad a finding is. Ordered: `Info` is the least.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Informational.",
+            "type": "string"
+          },
+          {
+            "const": "low",
+            "description": "Low.",
+            "type": "string"
+          },
+          {
+            "const": "medium",
+            "description": "Medium.",
+            "type": "string"
+          },
+          {
+            "const": "high",
+            "description": "High.",
+            "type": "string"
+          },
+          {
+            "const": "critical",
+            "description": "Critical.",
+            "type": "string"
+          }
+        ]
+      },
+      "Side": {
+        "description": "One side of a diff.",
+        "properties": {
+          "complete": {
+            "description": "Its scan ran its plan to the end.",
+            "type": "boolean"
+          },
+          "digest": {
+            "description": "`sha256:` of its content.",
+            "type": "string"
+          },
+          "incomplete": {
+            "description": "Why it is not complete; null when it is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The baseline's name.",
+            "type": "string"
+          },
+          "profile": {
+            "description": "Its scan profile.",
+            "type": "string"
+          },
+          "state": {
+            "description": "Its scan's end state.",
+            "type": "string"
+          },
+          "teapot": {
+            "description": "The teapot that saved it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "digest",
+          "teapot",
+          "state",
+          "complete",
+          "profile"
+        ],
+        "type": "object"
+      },
+      "Status": {
+        "description": "What the comparison can stand for.",
+        "oneOf": [
+          {
+            "const": "comparable",
+            "description": "The runs are comparable and B evaluated every insertion point it\nplanned.",
+            "type": "string"
+          },
+          {
+            "const": "incomplete",
+            "description": "B ended incomplete, or left a planned insertion point unevaluated\n(notes/m6-5-layout.md, owner question 4).",
+            "type": "string"
+          },
+          {
+            "const": "incomparable",
+            "description": "The runs differ in a way listed in `differences`.",
+            "type": "string"
+          }
+        ]
+      },
+      "Tally": {
+        "description": "The counts of each kind of item.",
+        "properties": {
+          "endpoints": {
+            "$ref": "#/$defs/Counts",
+            "description": "Endpoints."
+          },
+          "findings": {
+            "$ref": "#/$defs/Counts",
+            "description": "Findings."
+          },
+          "points": {
+            "$ref": "#/$defs/Counts",
+            "description": "Insertion points."
+          }
+        },
+        "required": [
+          "endpoints",
+          "points",
+          "findings"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "diff": {
+        "$ref": "#/$defs/BaselinesDiffed"
+      }
+    },
+    "required": [
+      "diff",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Compare two baselines: what is new, gone and unevaluated"
+}

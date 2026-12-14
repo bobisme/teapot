@@ -2,11 +2,12 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-export, import, list, save, show
+diff, export, import, list, save, show
 
 Usage: teapot baselines [OPTIONS] <COMMAND>
 
 Commands:
+  diff    Compare two baselines: what is new, gone and unevaluated
   export  Write a baseline to a portable, redacted file
   import  Read a baseline file into the project
   list    List the saved and imported baselines

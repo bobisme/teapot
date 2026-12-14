@@ -944,7 +944,8 @@ fn the_baselines_guide_runs_as_printed_after_a_scan() {
         let (exit, value) = w.json(&args);
         assert_eq!(exit, 0, "{line}: {value:#}");
     }
-    assert_eq!(w.names(), ["main"]);
+    // bn-3rkk's steps save `ci` from the same job and compare the two.
+    assert_eq!(w.names(), ["ci", "main"]);
     assert_eq!(w.show("main")["baseline"]["origin"], "imported");
 }
 

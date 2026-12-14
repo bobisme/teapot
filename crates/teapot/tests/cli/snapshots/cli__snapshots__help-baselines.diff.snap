@@ -1,0 +1,84 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Compare two baselines: what is new, gone and unevaluated
+
+Usage: teapot baselines diff [OPTIONS] <A> <B>
+
+Arguments:
+  <A>  The earlier baseline's name (A).
+  <B>  The later baseline's name (B).
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+Compares baseline A (the earlier) with baseline B by their versioned identities,
+never by row IDs: endpoints by shape key, insertion points by point ID, findings
+by fingerprint. Each item is `new` (B has it, A does not), `unchanged` (both
+have it), `gone` or `unevaluated`.
+
+A finding is gone only when B evaluated it comparably and did not find it: B's
+run has a clean evaluation of the same check at the same endpoint and point,
+under the same scope, teapot version and profile, with the check a member of
+both runs' recorded check sets.
+
+Anything else is unevaluated, with the reason: no evidence (skipped, never
+reached, or tested by another run), a check that did not finish cleanly (an
+error, a stop, a refused request), a host that challenged or blocked the run and
+was not cleared (an origin that is not exactly `scheme://host[:port]` counts as
+challenged), a change of scope, teapot version, profile, check set or identity
+version, or a check set a run recorded only in part (`check-set-unknown`).
+
+Endpoints and points are never gone: a baseline holds what its scan evaluated,
+not what it looked for. A new item says why A did not evaluate it, when it did
+not.
+
+`status` is `incomparable` when the runs differ (`differences`), `incomplete`
+when B ended incomplete or left a planned insertion point unevaluated, else
+`comparable`. The lists are sorted by class (new, gone, unevaluated, unchanged)
+and identity, the first 1000 of each; the counts are whole.
+
+The same two baselines give the same bytes. Text shows the counts and every
+listed change; `--json` has everything. Both baselines are read and checked as
+an imported file is. Read-only; works with no engine running.
+
+Examples:
+  # What changed since `main`
+  teapot baselines diff main ci
+
+Agent workflow:
+  # Read the committed baseline
+  teapot baselines import ./baseline.json --replace
+
+  # Save this run's scan as `ci`
+  teapot baselines save ci --job 9
+
+  # Compare them
+  teapot baselines diff main ci --json
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
