@@ -175,6 +175,59 @@ pub const KNOWN_COUNTERS: &[&str] = &[
     "trap_img_loaded",
     "trap_post_ok",
     "trap_get_ok",
+    // M6.5 (notes/m6-5-layout.md): each bone adds its names under its own slot.
+    // bn-cr34: requests that reached each API description fixture route.
+    "docs_api_health",
+    "docs_api_teas_list",
+    "docs_api_teas_create",
+    "docs_api_teas_get",
+    "docs_api_internal_stats",
+    "docs_api_restock",
+    "docs_api_reviews",
+    "docs_api_teas_delete",
+    "docs_api_graphql",
+    "docs_api_gql_teas",
+    "docs_api_gql_tea",
+    "docs_api_gql_add_tea",
+    "docs_api_gql_admin_stats",
+    "docs_api_gql_documented_only",
+    "docs_api_gql_refused",
+    "docs_api_spec",
+    // bn-cr34: requests that reached each hidden-input route, and how many held the debug object.
+    "hidden_report",
+    "hidden_search",
+    "hidden_profile",
+    "hidden_prefs",
+    "hidden_clean",
+    "hidden_noisy",
+    "hidden_triggered",
+    // bn-cr34: JWT logins and, per row, tokens accepted, refused and admin requests granted.
+    "jwt_login",
+    "jwt_login_failed",
+    "jwt_weak_accepted",
+    "jwt_weak_rejected",
+    "jwt_weak_admin",
+    "jwt_weak_control_accepted",
+    "jwt_weak_control_rejected",
+    "jwt_weak_control_admin",
+    "jwt_alg_none_accepted",
+    "jwt_alg_none_rejected",
+    "jwt_alg_none_admin",
+    "jwt_alg_none_control_accepted",
+    "jwt_alg_none_control_rejected",
+    "jwt_alg_none_control_admin",
+    "jwt_no_sig_accepted",
+    "jwt_no_sig_rejected",
+    "jwt_no_sig_admin",
+    "jwt_no_sig_control_accepted",
+    "jwt_no_sig_control_rejected",
+    "jwt_no_sig_control_admin",
+    "jwt_no_exp_accepted",
+    "jwt_no_exp_rejected",
+    "jwt_no_exp_admin",
+    "jwt_no_exp_control_accepted",
+    "jwt_no_exp_control_rejected",
+    "jwt_no_exp_control_admin",
 ];
 
 /// A live session: who it belongs to.
@@ -203,6 +256,9 @@ pub struct State {
     pub(super) active: super::active::ActiveState,
     // bn-22hg: the coupons, the jitter sequence's next index and the record steps.
     pub(super) race: super::race::RaceState,
+    // M6.5 (notes/m6-5-layout.md): one field per bone (and its line in `fresh`).
+    // bn-cr34: the clock the JWT rows judge exp and nbf by.
+    pub(super) jwt: super::jwt::JwtState,
 }
 
 impl State {
@@ -231,6 +287,9 @@ impl State {
             active: super::active::ActiveState::default(),
             // bn-22hg.
             race: super::race::RaceState::default(),
+            // M6.5, as in the struct.
+            // bn-cr34.
+            jwt: super::jwt::JwtState::default(),
         }
     }
 

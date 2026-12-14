@@ -1,0 +1,86 @@
+{
+  "data": {
+    "__schema": {
+      "queryType": { "name": "Query" },
+      "mutationType": { "name": "Mutation" },
+      "subscriptionType": null,
+      "types": [
+        {
+          "kind": "OBJECT",
+          "name": "Query",
+          "fields": [
+            {
+              "name": "teas",
+              "description": "Matched: described and served",
+              "args": [
+                { "name": "kind", "type": { "kind": "SCALAR", "name": "String", "ofType": null }, "defaultValue": null },
+                { "name": "limit", "type": { "kind": "SCALAR", "name": "Int", "ofType": null }, "defaultValue": "10" }
+              ],
+              "type": { "kind": "NON_NULL", "name": null, "ofType": { "kind": "LIST", "name": null, "ofType": { "kind": "OBJECT", "name": "Tea", "ofType": null } } }
+            },
+            {
+              "name": "tea",
+              "description": "Matched: described and served",
+              "args": [
+                { "name": "id", "type": { "kind": "NON_NULL", "name": null, "ofType": { "kind": "SCALAR", "name": "ID", "ofType": null } }, "defaultValue": null }
+              ],
+              "type": { "kind": "OBJECT", "name": "Tea", "ofType": null }
+            },
+            {
+              "name": "reviews",
+              "description": "Documented only: the testbed never resolves it",
+              "args": [
+                { "name": "teaId", "type": { "kind": "NON_NULL", "name": null, "ofType": { "kind": "SCALAR", "name": "ID", "ofType": null } }, "defaultValue": null }
+              ],
+              "type": { "kind": "NON_NULL", "name": null, "ofType": { "kind": "LIST", "name": null, "ofType": { "kind": "OBJECT", "name": "Review", "ofType": null } } }
+            }
+          ]
+        },
+        {
+          "kind": "OBJECT",
+          "name": "Mutation",
+          "fields": [
+            {
+              "name": "addTea",
+              "description": "Matched: described and served; changes state",
+              "args": [
+                { "name": "name", "type": { "kind": "NON_NULL", "name": null, "ofType": { "kind": "SCALAR", "name": "String", "ofType": null } }, "defaultValue": null },
+                { "name": "kind", "type": { "kind": "SCALAR", "name": "String", "ofType": null }, "defaultValue": null }
+              ],
+              "type": { "kind": "OBJECT", "name": "Tea", "ofType": null }
+            },
+            {
+              "name": "removeTea",
+              "description": "Documented only: the testbed never resolves it; changes state",
+              "args": [
+                { "name": "id", "type": { "kind": "NON_NULL", "name": null, "ofType": { "kind": "SCALAR", "name": "ID", "ofType": null } }, "defaultValue": null }
+              ],
+              "type": { "kind": "SCALAR", "name": "Boolean", "ofType": null }
+            }
+          ]
+        },
+        {
+          "kind": "OBJECT",
+          "name": "Tea",
+          "fields": [
+            { "name": "id", "args": [], "type": { "kind": "NON_NULL", "name": null, "ofType": { "kind": "SCALAR", "name": "ID", "ofType": null } } },
+            { "name": "name", "args": [], "type": { "kind": "NON_NULL", "name": null, "ofType": { "kind": "SCALAR", "name": "String", "ofType": null } } },
+            { "name": "kind", "args": [], "type": { "kind": "SCALAR", "name": "String", "ofType": null } }
+          ]
+        },
+        {
+          "kind": "OBJECT",
+          "name": "Review",
+          "fields": [
+            { "name": "id", "args": [], "type": { "kind": "NON_NULL", "name": null, "ofType": { "kind": "SCALAR", "name": "ID", "ofType": null } } },
+            { "name": "text", "args": [], "type": { "kind": "NON_NULL", "name": null, "ofType": { "kind": "SCALAR", "name": "String", "ofType": null } } }
+          ]
+        },
+        { "kind": "SCALAR", "name": "String", "fields": null },
+        { "kind": "SCALAR", "name": "Int", "fields": null },
+        { "kind": "SCALAR", "name": "ID", "fields": null },
+        { "kind": "SCALAR", "name": "Boolean", "fields": null }
+      ]
+    }
+  }
+}

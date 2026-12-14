@@ -1,0 +1,81 @@
+{
+  "info": {
+    "name": "Testbed tea shop API (fixture)",
+    "description": "The same described operations as openapi3.json, as a Postman collection. Give `api import` --server http://127.0.0.1:PORT; the requests start with {{baseUrl}} and the paths are complete.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Health",
+      "request": {
+        "method": "GET",
+        "url": { "raw": "{{baseUrl}}/app/docs-api/v1/health", "host": ["{{baseUrl}}"], "path": ["app", "docs-api", "v1", "health"] }
+      }
+    },
+    {
+      "name": "Teas",
+      "item": [
+        {
+          "name": "List teas",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/app/docs-api/v1/teas?limit=10&kind=green",
+              "host": ["{{baseUrl}}"],
+              "path": ["app", "docs-api", "v1", "teas"],
+              "query": [
+                { "key": "limit", "value": "10" },
+                { "key": "kind", "value": "green" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Add tea",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\"name\": \"sencha\", \"kind\": \"green\"}", "options": { "raw": { "language": "json" } } },
+            "url": { "raw": "{{baseUrl}}/app/docs-api/v1/teas", "host": ["{{baseUrl}}"], "path": ["app", "docs-api", "v1", "teas"] }
+          }
+        },
+        {
+          "name": "Get tea",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/app/docs-api/v1/teas/:id",
+              "host": ["{{baseUrl}}"],
+              "path": ["app", "docs-api", "v1", "teas", ":id"],
+              "variable": [{ "key": "id", "value": "1" }]
+            }
+          }
+        },
+        {
+          "name": "Delete tea (documented only)",
+          "request": {
+            "method": "DELETE",
+            "url": {
+              "raw": "{{baseUrl}}/app/docs-api/v1/teas/:id",
+              "host": ["{{baseUrl}}"],
+              "path": ["app", "docs-api", "v1", "teas", ":id"],
+              "variable": [{ "key": "id", "value": "1" }]
+            }
+          }
+        },
+        {
+          "name": "List reviews (documented only)",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/app/docs-api/v1/teas/:id/reviews",
+              "host": ["{{baseUrl}}"],
+              "path": ["app", "docs-api", "v1", "teas", ":id", "reviews"],
+              "variable": [{ "key": "id", "value": "1" }]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

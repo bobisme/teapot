@@ -381,6 +381,11 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         super::gaps::ROUTES,
         // bn-28z2: pages that name a user.
         super::identity::ROUTES,
+        // M6.5 (notes/m6-5-layout.md): fixtures for release 1.1.
+        // bn-cr34: API descriptions, hidden inputs and JWT verifiers.
+        super::api_docs::ROUTES,
+        super::hidden_params::ROUTES,
+        super::jwt::ROUTES,
     ]
 }
 
@@ -503,6 +508,18 @@ where
     // bn-28z2: pages that name a user.
     if let Some(call) = miss.find(req, super::identity::ROUTES) {
         return super::identity::serve(conn, req, &call).await;
+    }
+
+    // M6.5 (notes/m6-5-layout.md): fixtures for release 1.1, in group order.
+    // bn-cr34: API descriptions, hidden inputs and JWT verifiers.
+    if let Some(call) = miss.find(req, super::api_docs::ROUTES) {
+        return super::api_docs::serve(conn, req, &call).await;
+    }
+    if let Some(call) = miss.find(req, super::hidden_params::ROUTES) {
+        return super::hidden_params::serve(conn, req, &call).await;
+    }
+    if let Some(call) = miss.find(req, super::jwt::ROUTES) {
+        return super::jwt::serve(conn, req, &call).await;
     }
 
     if miss.allow.is_empty() {

@@ -1,0 +1,77 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Testbed tea shop API (fixture)",
+    "version": "1.0.0",
+    "description": "A description of part of /app/docs-api/v1 on the testbed. It leaves out two served operations on purpose (observed only) and describes two the testbed never serves (documented only). Give `api import` --server http://127.0.0.1:PORT; the paths below are complete."
+  },
+  "paths": {
+    "/app/docs-api/v1/health": {
+      "get": {
+        "operationId": "health",
+        "summary": "Matched: described and served",
+        "responses": { "200": { "description": "ok" } }
+      }
+    },
+    "/app/docs-api/v1/teas": {
+      "get": {
+        "operationId": "listTeas",
+        "summary": "Matched: described and served",
+        "parameters": [
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "default": 10 } },
+          { "name": "kind", "in": "query", "required": false, "schema": { "type": "string", "enum": ["green", "black", "herbal"] } }
+        ],
+        "responses": { "200": { "description": "the teas" } }
+      },
+      "post": {
+        "operationId": "addTea",
+        "summary": "Matched: described and served; changes state",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeaInput" } } }
+        },
+        "responses": { "201": { "description": "created" } }
+      }
+    },
+    "/app/docs-api/v1/teas/{id}": {
+      "get": {
+        "operationId": "getTea",
+        "summary": "Matched: described and served",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "example": 1 } }
+        ],
+        "responses": { "200": { "description": "one tea" }, "404": { "description": "no such tea" } }
+      },
+      "delete": {
+        "operationId": "deleteTea",
+        "summary": "Documented only: the testbed never serves it; changes state",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "example": 1 } }
+        ],
+        "responses": { "204": { "description": "deleted" } }
+      }
+    },
+    "/app/docs-api/v1/teas/{id}/reviews": {
+      "get": {
+        "operationId": "listReviews",
+        "summary": "Documented only: the testbed never serves it",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "example": 1 } }
+        ],
+        "responses": { "200": { "description": "the reviews" } }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "TeaInput": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "example": "sencha" },
+          "kind": { "type": "string", "enum": ["green", "black", "herbal"] }
+        }
+      }
+    }
+  }
+}

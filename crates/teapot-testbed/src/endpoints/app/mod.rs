@@ -18,6 +18,9 @@
 //! | `crawl_traps.rs` | links a crawler must not follow, and a page with `<base href>` | bn-2ixs |
 //! | `bearer.rs` | the bearer area: pages and an API that accept only `Authorization: Bearer` (M5) | bn-3pp4 |
 //! | `identity.rs` | the caller's own profile and a leaky page showing any user's | bn-28z2 |
+//! | `api_docs.rs` | `OpenAPI` 3, Postman and GraphQL descriptions of a small API, with operations described and never served and served and never described (1.1) | bn-cr34 |
+//! | `hidden_params.rs` | hidden debug inputs (query, body, header, cookie) with a clean and a noisy control (1.1) | bn-cr34 |
+//! | `jwt.rs` | a weak-secret JWT endpoint and the classic verification mistakes, each beside a correct twin (1.1) | bn-cr34 |
 //!
 //! bn-11nm owns this file and the hook into `crate::routes`. M4,
 //! notes/m4-layout.md (bn-1d7b wrote this list); M5 rows bn-2qw2,
@@ -42,3 +45,8 @@ pub mod demo;
 pub mod gaps;
 // bn-28z2: pages that name a user (own profile, a leaky one).
 pub mod identity;
+// M6.5 (notes/m6-5-layout.md): fixtures for release 1.1, ownership in each module.
+// bn-cr34: API descriptions, hidden inputs and JWT verifiers.
+pub mod api_docs;
+pub mod hidden_params;
+pub mod jwt;
