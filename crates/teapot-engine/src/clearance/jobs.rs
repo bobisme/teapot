@@ -106,6 +106,118 @@ pub enum SolveError {
     /// Browser completed without a configured clearance cookie.
     #[error("the browser completed without a usable clearance (image CAPTCHAs are not solved)")]
     NoClearance,
+    /// bn-dmw5: an earlier solve for this canonical host failed in this
+    /// job, so no browser is started again. It carries that failure.
+    #[error(
+        "an earlier clearance solve for this host failed in this job, so no browser was started ({0})"
+    )]
+    FailedEarlier(String),
+}
+
+impl SolveError {
+    /// bn-dmw5: whether a browser solve ran for the host and failed: it
+    /// timed out or hit its request budget ([`Self::Budget`]), the browser
+    /// failed ([`Self::Browser`]), or it ended with no clearance
+    /// ([`Self::NoClearance`]). The sender adds the fourth case, a retry
+    /// that is still challenged after a solve. [`Self::Unavailable`] and
+    /// [`Self::Disabled`] are not: no browser ran and nothing was tried
+    /// against the host. They cost nothing to repeat, and the ordinary
+    /// blocked-host stop still bounds the host. An engine stop and a
+    /// cancelled solve are the job's end, not the host's answer.
+    #[must_use]
+    pub const fn is_failed_solve(&self) -> bool {
+        matches!(self, Self::Budget(_) | Self::Browser(_) | Self::NoClearance)
+    }
+}
+
+/// bn-dmw5: the hosts one job saw challenged and did not clear, and why.
+///
+/// It is the job's failed-solve memory: once a solve for a canonical host
+/// failed ([`SolveError::is_failed_solve`], or a retry still challenged
+/// after a solve), every later solve for that host in the job is skipped at
+/// once with [`SolveError::FailedEarlier`] and this reason. It also keeps
+/// the reason for a challenged host that no solve ran for (no Chromium,
+/// solving off), so the scan summary says the same thing on every machine.
+/// A solve failure replaces such a reason; otherwise the first reason wins.
+/// Keys are the job's canonical host keys.
+#[derive(Debug, Default)]
+pub struct NotCleared {
+    hosts: Mutex<BTreeMap<String, NotClearedHost>>,
+    omitted: AtomicU64,
+}
+
+/// One host a job saw challenged and did not clear.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotClearedHost {
+    /// Canonical host.
+    pub host: String,
+    /// Why it was not cleared, in words; never a credential.
+    pub reason: String,
+    /// A solve ran for it and failed: later solves are skipped.
+    pub failed_solve: bool,
+}
+
+impl NotCleared {
+    /// Hosts kept; past this many, hosts are counted only.
+    pub const MAX_HOSTS: usize = crate::challenge::MAX_TRACKED_HOSTS;
+
+    /// A solve ran for `host` and failed. Later solves for it are skipped.
+    pub fn failed_solve(&self, host: &str, reason: &str) {
+        self.note(host, reason, true);
+    }
+
+    /// `host` was challenged and no solve ran for it.
+    pub fn not_attempted(&self, host: &str, reason: &str) {
+        self.note(host, reason, false);
+    }
+
+    fn note(&self, host: &str, reason: &str, failed_solve: bool) {
+        let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(seen) = hosts.get_mut(host) {
+            if failed_solve && !seen.failed_solve {
+                reason.clone_into(&mut seen.reason);
+                seen.failed_solve = true;
+            }
+            return;
+        }
+        if hosts.len() >= Self::MAX_HOSTS {
+            drop(hosts);
+            self.omitted.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        hosts.insert(
+            host.to_owned(),
+            NotClearedHost {
+                host: host.to_owned(),
+                reason: reason.to_owned(),
+                failed_solve,
+            },
+        );
+    }
+
+    /// The failure of an earlier solve for `host`, when one failed.
+    #[must_use]
+    pub fn solve_failure(&self, host: &str) -> Option<String> {
+        self.hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(host)
+            .filter(|seen| seen.failed_solve)
+            .map(|seen| seen.reason.clone())
+    }
+
+    /// Every kept host in host order, and how many more were not kept.
+    #[must_use]
+    pub fn list(&self) -> (Vec<NotClearedHost>, u64) {
+        let hosts = self
+            .hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        (hosts, self.omitted.load(Ordering::Relaxed))
+    }
 }
 
 /// Browser boundary used by the session sender. Deterministic tests install a
@@ -172,12 +284,12 @@ impl CoalescingSolver {
                 let permit = request
                     .job
                     .join_clearance_solve(host)
-                    .ok_or(SolveError::AlreadyAttempted)?;
+                    .ok_or_else(|| Self::used(request, host))?;
                 return Ok(SolveRole::Waiter(shared, permit));
             }
             let Some(permit) = request.job.start_clearance_solve(host) else {
                 drop(active);
-                return Err(SolveError::AlreadyAttempted);
+                return Err(Self::used(request, host));
             };
             let shared = Arc::new(SharedSolve::new(
                 host.to_owned(),
@@ -188,6 +300,14 @@ impl CoalescingSolver {
             drop(active);
             return Ok(SolveRole::Owner(shared, permit));
         }
+    }
+
+    /// The job already used its one solve for `host`: why, for the caller.
+    fn used(request: &SolveRequest, host: &str) -> SolveError {
+        request
+            .job
+            .clearance_solve_failure(host)
+            .map_or(SolveError::AlreadyAttempted, SolveError::FailedEarlier)
     }
 
     async fn wait_for_shared(
@@ -228,6 +348,13 @@ impl CoalescingSolver {
         match self.flight(&request, &host, &compatibility)? {
             SolveRole::Waiter(shared, permit) => {
                 let result = Self::wait_for_shared(&request, &shared).await;
+                if let Err(error) = &result
+                    && error.is_failed_solve()
+                {
+                    request
+                        .job
+                        .record_clearance_solve_failure(&host, &error.to_string());
+                }
                 if matches!(&result, Err(SolveError::Unavailable)) {
                     permit.unavailable();
                 } else {
@@ -240,7 +367,15 @@ impl CoalescingSolver {
             }
             SolveRole::Owner(shared, permit) => {
                 let owner = SolveOwner::new(shared);
+                let job = request.job.clone();
                 let result = self.inner.solve(cx, request).await;
+                // bn-dmw5: remembered before the permit closes the host, so
+                // a later caller that finds it closed also finds why.
+                if let Err(error) = &result
+                    && error.is_failed_solve()
+                {
+                    job.record_clearance_solve_failure(&host, &error.to_string());
+                }
                 if matches!(&result, Err(SolveError::Unavailable)) {
                     permit.unavailable();
                 } else {

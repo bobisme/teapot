@@ -236,6 +236,29 @@ fn summary_rest(
             .join("\n");
         value.insert("unreachable".to_owned(), Value::String(lines));
     }
+    // bn-dmw5: a host that challenged the scan and was not cleared, and why.
+    if let Some(list) = env.value.get("challenged_not_cleared")
+        && let Ok(hosts) =
+            serde_json::from_value::<Vec<teapot_api::commands::scan::ScanNotCleared>>(list.clone())
+        && !hosts.is_empty()
+    {
+        let mut lines = hosts
+            .iter()
+            .map(teapot_api::commands::scan::ScanNotCleared::describe)
+            .collect::<Vec<_>>();
+        if let Some(more) = env
+            .value
+            .get("challenged_not_cleared_omitted")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+        {
+            lines.push(format!("{more} more host(s) not listed"));
+        }
+        value.insert(
+            "challenged_not_cleared".to_owned(),
+            Value::String(lines.join("\n")),
+        );
+    }
     if value.is_empty() {
         return None;
     }
@@ -476,6 +499,30 @@ mod tests {
         assert!(summary.value.get("plan").is_none());
         assert!(summary.advice[0].message.contains("as endpoints finish"));
         assert!(env.value["plan"].is_object());
+    }
+
+    /// bn-dmw5: the text summary says which hosts challenged the scan and
+    /// were not cleared, and why.
+    #[test]
+    fn status_summary_names_each_challenged_host_not_cleared_and_why() {
+        let env = Envelope {
+            key: Cow::Borrowed("scan"),
+            value: json!({
+                "job": 4, "state": "completed", "sent": 4,
+                "challenged_not_cleared": [
+                    {"host": "app.example.test", "reason": "the solve timed out"},
+                ],
+                "challenged_not_cleared_omitted": 2,
+            }),
+            advice: Vec::new(),
+            exit: Exit::Success,
+        };
+        let summary = status_summary("scan.start", &env).expect("summary");
+        assert_eq!(
+            summary.value["challenged_not_cleared"],
+            "app.example.test: challenged, not cleared: the solve timed out\n\
+             2 more host(s) not listed"
+        );
     }
 
     /// bn-3cav: a summary's keys are the dotted `snake_case` JSON paths of

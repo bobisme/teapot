@@ -407,6 +407,15 @@ fn fake_browser_second_challenge_drops_clearance_and_stops_host_without_looping(
             .is_some_and(|errors| errors.as_array().is_some_and(|errors| errors.len() == 1)),
         "clear error is retained: {result}"
     );
+    // bn-dmw5: a challenge still there after the solve is a failed solve.
+    assert_eq!(
+        result["challenged_not_cleared"],
+        json!([{
+            "host": HOST,
+            "reason": "the one clearance retry after the solve was challenged again",
+        }]),
+        "{result}"
+    );
 }
 
 #[test]
@@ -519,7 +528,7 @@ fn missing_browser_preserves_blocking_and_does_not_consume_the_host_solve_allowa
     sender.attach_clearance_solver(missing.clone());
     let jobs = retry_jobs(&clock, &gate);
 
-    let (outcomes, stopped, counters) = on_runtime(move |cx| async move {
+    let (outcomes, stopped, counters, failure, not_cleared) = on_runtime(move |cx| async move {
         let handle = jobs
             .start(&cx, JobSpec::new("scan", json!({})).max_requests(2).solve())
             .await
@@ -557,10 +566,12 @@ fn missing_browser_preserves_blocking_and_does_not_consume_the_host_solve_allowa
         }
         let stopped = job.host_stopped(HOST);
         let counters = job.counters();
+        let failure = job.clearance_solve_failure(HOST);
+        let (not_cleared, _) = job.challenged_not_cleared();
         drop(job);
         let _ = handle.finish(json!({}));
         jobs.shutdown("missing-browser test complete");
-        (outcomes, stopped, counters)
+        (outcomes, stopped, counters, failure, not_cleared)
     });
 
     assert_eq!(
@@ -583,6 +594,15 @@ fn missing_browser_preserves_blocking_and_does_not_consume_the_host_solve_allowa
     );
     assert_eq!(counters.sent, 2);
     assert_eq!(counters.blocked, 2);
+    // bn-dmw5: no browser ran, so it is no failed solve; the host is still
+    // reported as challenged and not cleared, with why.
+    assert_eq!(failure, None);
+    assert_eq!(not_cleared.len(), 1, "{not_cleared:?}");
+    assert_eq!(
+        not_cleared[0].reason,
+        "no Chromium is available for a contained clearance solve"
+    );
+    assert!(!not_cleared[0].failed_solve);
 }
 
 #[test]
@@ -1182,4 +1202,185 @@ fn stopping_the_job_during_a_fake_solve_cleans_up_the_browser_worker() {
     assert_eq!(requests.len(), 1);
     peer.join().expect("peer");
     assert_eq!(browser.active.load(Ordering::Acquire), 0);
+}
+
+/// bn-dmw5: a browser that never clears `HOST` (each solve for it holds
+/// until released, then fails as a solve that ran out its time budget) and
+/// clears every other host at once. It counts its solves by host.
+#[derive(Debug, Default)]
+struct NeverClearsHost {
+    solves: Mutex<Vec<String>>,
+    release: AtomicBool,
+}
+
+impl NeverClearsHost {
+    fn solves_for(&self, host: &str) -> usize {
+        self.solves
+            .lock()
+            .expect("solves")
+            .iter()
+            .filter(|h| *h == host)
+            .count()
+    }
+}
+
+const NEVER_CLEARED: &str =
+    "the clearance solve ended without a clearance: time budget of 90 seconds was exhausted";
+
+impl Solver for NeverClearsHost {
+    fn solve<'a>(
+        &'a self,
+        cx: &'a Cx,
+        request: SolveRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Solved, SolveError>> + Send + 'a>> {
+        Box::pin(async move {
+            let host = request.destination.host.clone();
+            self.solves.lock().expect("solves").push(host.clone());
+            if host != HOST {
+                return Ok(Solved {
+                    host,
+                    record_id: ClearanceRecordId::from_bytes([0x44; 16]),
+                });
+            }
+            while !self.release.load(Ordering::Acquire) {
+                sleep(cx.now(), Duration::from_millis(5)).await;
+            }
+            Err(SolveError::Budget(
+                "time budget of 90 seconds was exhausted".to_owned(),
+            ))
+        })
+    }
+}
+
+/// bn-dmw5: the job's failed-solve memory. Concurrent callers for one host
+/// start one browser: a compatible one waits for its result, another skips
+/// at once. Once it failed, every later solve for the host in the job is
+/// skipped at once with the failure as its reason, on any port or URL; a
+/// host that clears is unaffected; another job (another scan) starts fresh.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the concurrent, failed, skipped, unaffected and next-job assertions are one scenario"
+)]
+fn a_failed_solve_skips_every_later_solve_for_the_host_in_the_job_with_its_reason() {
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let jobs = retry_jobs(&clock, &gate);
+    let browser = Arc::new(NeverClearsHost::default());
+    let solver = Arc::new(CoalescingSolver::new(browser.clone()));
+    let observed = browser;
+    on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("scan", json!({})).solve())
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let request_for =
+            |job: &teapot_engine::jobs::JobRef, host: &str, port: u16, path: &str| SolveRequest {
+                job: job.clone(),
+                url: format!("https://{host}:{port}{path}"),
+                destination: teapot_core::flow::Destination {
+                    scheme: Scheme::Https,
+                    host: host.to_owned(),
+                    port,
+                },
+                parent: None,
+                vendor: "cloudflare".to_owned(),
+                headed: false,
+            };
+
+        // Three workers of the scan are challenged by HOST at once.
+        let mut owner = solver.solve(&cx, request_for(&job, HOST, 443, "/a"));
+        assert!(
+            poll_once(owner.as_mut()).await.is_pending(),
+            "the first starts the browser and is paused in it"
+        );
+        let mut waiter = solver.solve(&cx, request_for(&job, HOST, 443, "/a"));
+        assert!(
+            poll_once(waiter.as_mut()).await.is_pending(),
+            "the same challenged URL waits for that solve's result"
+        );
+        assert_eq!(
+            solver.solve(&cx, request_for(&job, HOST, 443, "/b")).await,
+            Err(SolveError::IncompatibleActive),
+            "another URL of the host skips at once instead of a second browser"
+        );
+        assert_eq!(observed.solves_for(HOST), 1, "one browser for the host");
+
+        observed.release.store(true, Ordering::Release);
+        assert_eq!(
+            owner.await,
+            Err(SolveError::Budget(
+                "time budget of 90 seconds was exhausted".to_owned()
+            ))
+        );
+        assert_eq!(
+            waiter.await,
+            Err(SolveError::Budget(
+                "time budget of 90 seconds was exhausted".to_owned()
+            )),
+            "the waiter gets the one solve's failure"
+        );
+
+        // Every later solve for the host is skipped at once, with why.
+        for (port, path) in [(443, "/a"), (443, "/c"), (8443, "/a")] {
+            assert_eq!(
+                solver.solve(&cx, request_for(&job, HOST, port, path)).await,
+                Err(SolveError::FailedEarlier(NEVER_CLEARED.to_owned())),
+                "port {port} path {path}"
+            );
+        }
+        assert_eq!(
+            observed.solves_for(HOST),
+            1,
+            "no second browser for the host"
+        );
+        assert_eq!(
+            job.clearance_solve_failure(HOST).as_deref(),
+            Some(NEVER_CLEARED)
+        );
+
+        // A host that clears is unaffected.
+        assert!(
+            solver
+                .solve(&cx, request_for(&job, "cleared.example.test", 443, "/"))
+                .await
+                .is_ok()
+        );
+        assert_eq!(observed.solves_for("cleared.example.test"), 1);
+        assert_eq!(job.clearance_solve_failure("cleared.example.test"), None);
+        let (not_cleared, omitted) = job.challenged_not_cleared();
+        assert_eq!(omitted, 0);
+        assert_eq!(not_cleared.len(), 1, "{not_cleared:?}");
+        assert_eq!(not_cleared[0].host, HOST);
+        assert_eq!(not_cleared[0].reason, NEVER_CLEARED);
+        assert!(not_cleared[0].failed_solve);
+
+        // The memory is the job's: the next scan tries the host again.
+        let next = jobs
+            .start(&cx, JobSpec::new("scan", json!({})).solve())
+            .await
+            .expect("next job starts");
+        let next_job = next.job_ref();
+        assert_eq!(
+            solver
+                .solve(&cx, request_for(&next_job, HOST, 443, "/a"))
+                .await,
+            Err(SolveError::Budget(
+                "time budget of 90 seconds was exhausted".to_owned()
+            ))
+        );
+        assert_eq!(observed.solves_for(HOST), 2);
+
+        drop(job);
+        drop(next_job);
+        let result = handle.finish(json!({})).result;
+        assert_eq!(
+            result["challenged_not_cleared"],
+            json!([{"host": HOST, "reason": NEVER_CLEARED}]),
+            "{result}"
+        );
+        let _ = next.finish(json!({}));
+        jobs.shutdown("failed solve memory test complete");
+    });
 }

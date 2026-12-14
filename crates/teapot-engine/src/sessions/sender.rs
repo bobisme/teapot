@@ -514,20 +514,85 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
                 "the later challenge was terminal; no exact applied clearance was available to revoke; host stopped".to_owned()
             }
         };
+        job.record_challenge_not_cleared(host, &detail);
         job.record_challenge_solve_error(host, &detail);
+    }
+
+    /// bn-dmw5: the solver for a challenged job send, or `None` when no
+    /// solve runs. A challenged host no solve runs for is still reported as
+    /// not cleared, so a scan says the same on every machine.
+    fn solve_driver(
+        &self,
+        job: &JobRef,
+        host: &str,
+    ) -> Option<&std::sync::Arc<dyn crate::clearance::jobs::Solver>> {
+        let why = if !job.challenge_solve_enabled() {
+            crate::clearance::jobs::SolveError::Disabled
+        } else if let Some(driver) = self.clearance_solver.get() {
+            return Some(driver);
+        } else {
+            crate::clearance::jobs::SolveError::Unavailable
+        };
+        job.record_challenge_not_cleared(host, &why.to_string());
+        None
+    }
+
+    /// The one retry after a solve was challenged again: the host stops,
+    /// the solve counts as failed, and the new clearance is revoked.
+    fn retry_challenged_again(
+        &self,
+        job: &JobRef,
+        host: &str,
+        clearance: &crate::clearance::jobs::Solved,
+        blocked_again: &crate::challenge::Blocked,
+    ) {
+        // Fail closed before durable mutation: even when the writer is
+        // unavailable, no later work for this host may send.
+        job.stop_after_clearance_retry(host, blocked_again);
+        // bn-dmw5: the challenge was still there after the solve.
+        job.record_clearance_solve_failure(
+            host,
+            "the one clearance retry after the solve was challenged again",
+        );
+        match self
+            .clearances
+            .as_ref()
+            .map(|clearances| {
+                clearances.revoke_record(&clearance.host, clearance.record_id)
+            })
+        {
+            Some(Ok(true)) => job.record_challenge_solve_error(
+                host,
+                "the one clearance retry remained challenged; clearance dropped and host stopped",
+            ),
+            Some(Ok(false)) => job.record_challenge_solve_error(
+                host,
+                "the one clearance retry remained challenged; its clearance was already replaced or dropped, so the newer record was preserved and the host stopped",
+            ),
+            Some(Err(error)) => {
+                tracing::warn!(%host, %error, "could not revoke clearance after challenged retry");
+                job.record_challenge_solve_error(
+                    host,
+                    &format!(
+                        "the one clearance retry remained challenged; clearance revocation failed ({error}); host stopped"
+                    ),
+                );
+            }
+            None => job.record_challenge_solve_error(
+                host,
+                "the one clearance retry remained challenged; clearance revocation failed (no clearance manager); host stopped",
+            ),
+        }
     }
 
     /// Pause one challenged job send for one contained browser solve, then
     /// retry the original request exactly once. A second challenge revokes
     /// the newly recorded clearance and stops this host for the job.
     async fn clearance_solve(&self, cx: &Cx, first: SessionSent, again: &Again) -> SessionSent {
-        let Some(driver) = self.clearance_solver.get() else {
-            return first;
-        };
         let Some(job) = again.request.options.job.as_ref().map(|job| &job.0) else {
             return first;
         };
-        if !job.challenge_solve_enabled() || !confirmed_direct_challenge(&first) {
+        if !confirmed_direct_challenge(&first) {
             return first;
         }
         let Some(hop) = first.replayed.hops.first() else {
@@ -538,6 +603,9 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         };
         let blocked = hop.blocked.clone().expect("matched challenge");
         let host = hop.destination.host.clone();
+        let Some(driver) = self.solve_driver(job, &host) else {
+            return first;
+        };
         let request = crate::clearance::jobs::SolveRequest {
             job: job.clone(),
             url: solve_url(&again.request.send),
@@ -548,13 +616,23 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         };
         let clearance = match driver.solve(cx, request).await {
             Ok(clearance) => clearance,
+            Err(error @ crate::clearance::jobs::SolveError::Unavailable) => {
+                job.record_challenge_not_cleared(&host, &error.to_string());
+                return first;
+            }
             Err(
-                crate::clearance::jobs::SolveError::Unavailable
-                | crate::clearance::jobs::SolveError::IncompatibleActive
+                crate::clearance::jobs::SolveError::IncompatibleActive
                 | crate::clearance::jobs::SolveError::SharedRetryClaimed,
             ) => return first,
             Err(crate::clearance::jobs::SolveError::AlreadyAttempted) => {
                 self.stop_later_clearance_challenge(job, &host, &blocked, &first);
+                return first;
+            }
+            // bn-dmw5: skipped at once; the reason was kept when the earlier
+            // solve failed, and that failure already stopped the host.
+            Err(crate::clearance::jobs::SolveError::FailedEarlier(reason)) => {
+                tracing::debug!(%host, %reason, "clearance solve skipped: an earlier one failed");
+                job.stop_after_clearance_retry(&host, &blocked);
                 return first;
             }
             Err(error) => {
@@ -576,47 +654,15 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         let second = match Box::pin(self.retry(cx, request)).await {
             Ok(second) => second,
             Err(reason) => {
-                job.record_challenge_solve_error(
-                    &host,
-                    &format!("clearance retry was not sent: {reason}"),
-                );
+                let reason = format!("clearance retry was not sent: {reason}");
+                job.record_clearance_solve_failure(&host, &reason);
+                job.record_challenge_solve_error(&host, &reason);
                 job.stop_after_clearance_retry(&host, &blocked);
                 return first;
             }
         };
         if let Some(blocked_again) = second.blocked() {
-            // Fail closed before durable mutation: even when the writer is
-            // unavailable, no later work for this host may send.
-            job.stop_after_clearance_retry(&host, blocked_again);
-            match self
-                .clearances
-                .as_ref()
-                .map(|clearances| {
-                    clearances.revoke_record(&clearance.host, clearance.record_id)
-                })
-            {
-                Some(Ok(true)) => job.record_challenge_solve_error(
-                    &host,
-                    "the one clearance retry remained challenged; clearance dropped and host stopped",
-                ),
-                Some(Ok(false)) => job.record_challenge_solve_error(
-                    &host,
-                    "the one clearance retry remained challenged; its clearance was already replaced or dropped, so the newer record was preserved and the host stopped",
-                ),
-                Some(Err(error)) => {
-                    tracing::warn!(%host, %error, "could not revoke clearance after challenged retry");
-                    job.record_challenge_solve_error(
-                        &host,
-                        &format!(
-                            "the one clearance retry remained challenged; clearance revocation failed ({error}); host stopped"
-                        ),
-                    );
-                }
-                None => job.record_challenge_solve_error(
-                    &host,
-                    "the one clearance retry remained challenged; clearance revocation failed (no clearance manager); host stopped",
-                ),
-            }
+            self.retry_challenged_again(job, &host, &clearance, blocked_again);
         }
         second
     }

@@ -10,6 +10,16 @@ attempting a solve.
 Scan, fuzz and HTTP crawl jobs default to one contained Chromium solve per
 host and one retry when the job encounters a supported challenge. Operators
 can disable solving per job with `--no-solve` or set `[challenge] solve = false`.
+A solve has a budget of 90 seconds and 64 browser requests. Requests that
+are challenged while it runs start no second browser: a request for the same
+URL waits for its result, and any other request to the host goes on as a
+blocked answer. A solve that fails ends the host for the job. A solve fails
+when it times out, when the browser fails or ends with no clearance, or when
+the one retry is still challenged. The job starts no other solve for that
+host and skips its later work. When no Chromium is found, no solve runs, and
+the host is stopped after its blocked answers as usual. A scan lists every
+challenged host that it did not clear in `challenged_not_cleared`, with the
+reason; `teapot scan status` shows the same list.
 Macro replay solving requires `--solve`. Pair it with `--headed` to show the
 solve browser for operator interaction.
 

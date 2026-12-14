@@ -696,6 +696,9 @@ struct Shared {
     challenge_solve_errors: Mutex<Vec<(String, String)>>,
     /// One contained solve generation per canonical host for this job.
     clearance_solves: Mutex<BTreeMap<String, ClearanceSolveUse>>,
+    /// bn-dmw5: challenged hosts not cleared, and why; its failed solves
+    /// close the host to later solves in this job.
+    not_cleared: crate::clearance::jobs::NotCleared,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -706,6 +709,22 @@ enum ClearanceSolveUse {
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// bn-dmw5: the challenged hosts the job did not clear, and why.
+fn add_not_cleared(shared: &Shared, result: &mut serde_json::Map<String, Value>) {
+    let (not_cleared, omitted) = shared.not_cleared.list();
+    if not_cleared.is_empty() || result.contains_key("challenged_not_cleared") {
+        return;
+    }
+    let rows: Vec<Value> = not_cleared
+        .iter()
+        .map(|row| json!({"host": row.host, "reason": row.reason}))
+        .collect();
+    result.insert("challenged_not_cleared".to_owned(), json!(rows));
+    if omitted > 0 {
+        result.insert("challenged_not_cleared_omitted".to_owned(), json!(omitted));
+    }
 }
 
 fn add_challenge_notices(
@@ -1072,6 +1091,7 @@ impl Jobs {
             challenge_headed: spec.challenge_headed,
             challenge_solve_errors: Mutex::new(Vec::new()),
             clearance_solves: Mutex::new(BTreeMap::new()),
+            not_cleared: crate::clearance::jobs::NotCleared::default(),
         });
         let scope = serde_json::to_value(&*parts.scope.current())
             .ok()
@@ -1491,6 +1511,7 @@ impl Jobs {
         if !solve_errors.is_empty() && !result.contains_key("clearance_solve_errors") {
             result.insert("clearance_solve_errors".to_owned(), json!(solve_errors));
         }
+        add_not_cleared(shared, &mut result);
         let challenge_notices = add_challenge_notices(shared, &mut result);
         let result = Value::Object(result);
         let reason = (end.state != JobState::Completed).then(|| end.reason.clone());
@@ -1929,6 +1950,39 @@ impl JobRef {
         if errors.len() < CHALLENGE_NOTICES_LISTED {
             errors.push((lanes::canonical_host(host), message.to_owned()));
         }
+    }
+
+    /// bn-dmw5: a contained solve for `host` ran and failed (see
+    /// [`crate::clearance::jobs::SolveError::is_failed_solve`]), or its one
+    /// retry was still challenged. Every later solve for the host in this
+    /// job is skipped at once with this reason.
+    pub fn record_clearance_solve_failure(&self, host: &str, reason: &str) {
+        self.shared
+            .not_cleared
+            .failed_solve(&lanes::canonical_host(host), reason);
+    }
+
+    /// bn-dmw5: `host` answered with a challenge that no solve ran for
+    /// (no Chromium, solving off); the first reason is kept.
+    pub fn record_challenge_not_cleared(&self, host: &str, reason: &str) {
+        self.shared
+            .not_cleared
+            .not_attempted(&lanes::canonical_host(host), reason);
+    }
+
+    /// bn-dmw5: why an earlier solve for `host` failed in this job.
+    #[must_use]
+    pub fn clearance_solve_failure(&self, host: &str) -> Option<String> {
+        self.shared
+            .not_cleared
+            .solve_failure(&lanes::canonical_host(host))
+    }
+
+    /// bn-dmw5: the hosts this job saw challenged and did not clear, and
+    /// how many more were not kept.
+    #[must_use]
+    pub fn challenged_not_cleared(&self) -> (Vec<crate::clearance::jobs::NotClearedHost>, u64) {
+        self.shared.not_cleared.list()
     }
 
     /// Retains one automatic backend decision for the job's result and the

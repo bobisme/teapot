@@ -488,6 +488,24 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "ScanNotCleared": {
+        "description": "bn-dmw5: a host that answered the scan with a challenge and was not\ncleared, and why. What the scan says about it is unevaluated, not clean.",
+        "properties": {
+          "host": {
+            "description": "The host, canonical and lower case.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why, in words: the solve timed out, the browser failed, the retry\nafter the solve was challenged again, no Chromium, or solving off.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host",
+          "reason"
+        ],
+        "type": "object"
+      },
       "ScanPassive": {
         "description": "What `--passive` did over the selection.",
         "properties": {
@@ -827,6 +845,19 @@ expression: pretty(schema)
               "type": "string"
             },
             "type": "array"
+          },
+          "challenged_not_cleared": {
+            "description": "bn-dmw5: hosts that answered with a challenge and were not cleared,\nwith the reason: a contained solve failed (it timed out, the\nbrowser failed, or the retry after it was challenged again), or no\nsolve ran (no Chromium, `--no-solve`). One solve at most runs per\nhost in a scan; after it fails the host's later work is skipped.\nThe first [`LISTED`]; omitted when none.",
+            "items": {
+              "$ref": "#/$defs/ScanNotCleared"
+            },
+            "type": "array"
+          },
+          "challenged_not_cleared_omitted": {
+            "description": "Hosts not cleared past the [`LISTED`] rows. Omitted when zero.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "check_error_details": {
             "description": "Uncaught active check errors, grouped by check id and reason. First 20\ndistinct pairs in scan order. Omitted when no details were recorded.",

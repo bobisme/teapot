@@ -666,6 +666,25 @@ impl ScanUnreachable {
     }
 }
 
+/// bn-dmw5: a host that answered the scan with a challenge and was not
+/// cleared, and why. What the scan says about it is unevaluated, not clean.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanNotCleared {
+    /// The host, canonical and lower case.
+    pub host: String,
+    /// Why, in words: the solve timed out, the browser failed, the retry
+    /// after the solve was challenged again, no Chromium, or solving off.
+    pub reason: String,
+}
+
+impl ScanNotCleared {
+    /// One line: the host and why it was not cleared.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!("{}: challenged, not cleared: {}", self.host, self.reason)
+    }
+}
+
 /// bn-29t8: a running scan that has sent nothing for this many seconds
 /// says what it waits on (`waiting` in `scan status`).
 pub const STALL_AFTER_SECS: u64 = 30;
@@ -737,6 +756,17 @@ pub struct ScanReport {
     pub refused_total: u64,
     /// Hosts the job stopped work on after blocked answers in a row.
     pub blocked_hosts: Vec<String>,
+    /// bn-dmw5: hosts that answered with a challenge and were not cleared,
+    /// with the reason: a contained solve failed (it timed out, the
+    /// browser failed, or the retry after it was challenged again), or no
+    /// solve ran (no Chromium, `--no-solve`). One solve at most runs per
+    /// host in a scan; after it fails the host's later work is skipped.
+    /// The first [`LISTED`]; omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub challenged_not_cleared: Vec<ScanNotCleared>,
+    /// Hosts not cleared past the [`LISTED`] rows. Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub challenged_not_cleared_omitted: u64,
     /// Targets that stopped answering connects: the scan stopped work on
     /// each and says how much it left untested (bn-3m6r). The scan ends
     /// incomplete (`target-unreachable`). Omitted when none.
@@ -884,6 +914,8 @@ impl Command for ScanStart {
         "blocked",
         "refused_by_reason",
         "blocked_hosts",
+        "challenged_not_cleared",
+        "challenged_not_cleared_omitted",
         "unreachable",
         "unreachable_omitted",
         "unreachable_targets",
@@ -1020,6 +1052,8 @@ impl Command for ScanStatus {
         "blocked",
         "refused_by_reason",
         "blocked_hosts",
+        "challenged_not_cleared",
+        "challenged_not_cleared_omitted",
         "unreachable",
         "unreachable_omitted",
         "unreachable_targets",

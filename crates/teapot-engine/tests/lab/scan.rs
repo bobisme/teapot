@@ -31,7 +31,7 @@
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -3075,4 +3075,194 @@ fn a_plan_with_more_endpoints_than_the_list_holds_counts_the_rest() {
     );
     assert!(small.get("endpoints_omitted").is_none(), "{small}");
     assert!(small["plan"].get("skipped_omitted").is_none(), "{small}");
+}
+
+/// bn-dmw5: a contained solve that never clears: it holds for `hold` (real
+/// time, short) and fails as a solve that ran out its time budget does. It
+/// counts its solves and notes when each began and ended.
+struct NeverClears {
+    hold: Duration,
+    solves: Mutex<Vec<(String, Instant, Instant)>>,
+}
+
+impl teapot_engine::clearance::jobs::Solver for NeverClears {
+    fn solve<'a>(
+        &'a self,
+        cx: &'a asupersync::Cx,
+        request: teapot_engine::clearance::jobs::SolveRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        teapot_engine::clearance::jobs::Solved,
+                        teapot_engine::clearance::jobs::SolveError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let began = Instant::now();
+            asupersync::time::sleep(cx.now(), self.hold).await;
+            self.solves.lock().expect("solves").push((
+                request.destination.host,
+                began,
+                Instant::now(),
+            ));
+            Err(teapot_engine::clearance::jobs::SolveError::Budget(
+                "time budget of 90 seconds was exhausted".to_owned(),
+            ))
+        })
+    }
+}
+
+/// bn-dmw5: `[challenge] solve` is on by default. A host that challenges
+/// every answer gets one contained solve in a scan, however many of its
+/// requests are challenged at once; after that solve fails, the host's
+/// later work is skipped at once and the report says the host was
+/// challenged and not cleared, and why. Another host in the same scan is
+/// tested as usual. The browser is a fake that holds 300 ms and fails, so
+/// the test waits on no real solve budget.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the one solve, the skipped work, the report and the other host are one scenario"
+)]
+fn a_host_that_challenges_every_answer_gets_one_failed_solve_and_the_report_says_why() {
+    // No Chromium for the engine (`browser.path` names none), so the
+    // engine attaches no solver of its own and the fake below is the one.
+    let lab = Lab::start_with(
+        &[("lab", CHECKS)],
+        "\n[jobs]\nrate = 1000\n[browser]\npath = \"/nonexistent/teapot-lab-chromium\"\n",
+    );
+    let browser = Arc::new(NeverClears {
+        hold: Duration::from_millis(300),
+        solves: Mutex::new(Vec::new()),
+    });
+    lab.started
+        .engine
+        .sessions
+        .attach_clearance_solver(browser.clone());
+    lab.ok("scope.add", &json!({"target": "localhost"}));
+    let challenging = Peer::start_challenging(Duration::from_millis(100));
+    let mark = peer_flows(
+        &lab,
+        &challenging,
+        &["a", "b", "c", "d", "e", "f", "g", "h"],
+    );
+    // A second host (by name: the job's host key has no port) that answers.
+    let other = Peer::start_with_delay(Duration::ZERO);
+    for name in ["x", "y"] {
+        let mut stream = TcpStream::connect(lab.started.listener).expect("connect");
+        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let port = other.addr().port();
+        write!(
+            stream,
+            "GET http://localhost:{port}/peer/{name}?q=1 HTTP/1.1\r\nhost: localhost:{port}\r\nconnection: close\r\n\r\n"
+        )
+        .expect("write");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).expect("read");
+        assert!(reply.starts_with(b"HTTP/1.1 200"), "a response");
+    }
+    let deadline = Instant::now() + GUARD;
+    while lab.query("SELECT count(*) FROM flows WHERE host = 'localhost'") < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the localhost flows were never stored"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let other_mark = other.visits().len();
+
+    let began = Instant::now();
+    let envelope = lab
+        .call("scan.start", &json!({"checks": "lab.once", "wait": true}))
+        .expect("the scan ran");
+    let took = began.elapsed();
+    let report = envelope.value;
+
+    // One solve for the challenging host, none for the other.
+    let solves = browser.solves.lock().expect("solves").clone();
+    assert_eq!(solves.len(), 1, "one solve for the host: {solves:?}");
+    assert_eq!(solves[0].0, "127.0.0.1");
+    // Other requests to the host were challenged while that solve ran, and
+    // started none of their own.
+    let (_, solve_began, solve_ended) = solves[0];
+    let visits = since(&challenging, mark);
+    assert!(visits.iter().all(|v| v.challenged), "{visits:?}");
+    let during = visits
+        .iter()
+        .filter(|v| {
+            v.answered
+                .is_some_and(|a| a > solve_began && a < solve_ended)
+        })
+        .count();
+    assert!(
+        during >= 1,
+        "a challenged answer came in while the solve ran: {visits:?}"
+    );
+    // The scan did not wait on anything but the one short solve.
+    assert!(took < Duration::from_secs(20), "the scan took {took:?}");
+
+    // The host was stopped: its later work was skipped, not sent.
+    assert!(visits.len() <= 6, "{visits:?}");
+    assert_eq!(report["blocked_hosts"], json!(["127.0.0.1"]), "{report}");
+    let rows = report["endpoints"].as_array().expect("rows");
+    let challenged_rows: Vec<&Value> = rows
+        .iter()
+        .filter(|r| {
+            r["origin"]
+                .as_str()
+                .is_some_and(|o| o.contains("127.0.0.1"))
+        })
+        .collect();
+    assert_eq!(challenged_rows.len(), 8, "{report}");
+    for row in challenged_rows {
+        assert_eq!(row["state"], "blocked", "{row}");
+    }
+    // The report says the host was challenged and not cleared, and why.
+    assert_eq!(
+        report["challenged_not_cleared"],
+        json!([{
+            "host": "127.0.0.1",
+            "reason": "the clearance solve ended without a clearance: time budget of 90 seconds was exhausted",
+        }]),
+        "{report}"
+    );
+    assert!(
+        report.get("challenged_not_cleared_omitted").is_none(),
+        "{report}"
+    );
+
+    // The other host is unaffected: every endpoint done, nothing blocked.
+    let other_rows: Vec<&Value> = rows
+        .iter()
+        .filter(|r| {
+            r["origin"]
+                .as_str()
+                .is_some_and(|o| o.contains("localhost"))
+        })
+        .collect();
+    assert_eq!(other_rows.len(), 2, "{report}");
+    for row in other_rows {
+        assert_eq!(row["state"], "done", "{row}");
+    }
+    assert!(
+        other.visits().len() > other_mark,
+        "the other host was scanned"
+    );
+    assert!(
+        other.visits()[other_mark..].iter().all(|v| !v.challenged),
+        "the other host answers"
+    );
+
+    // The stored result keeps the field: `scan status` shows it too.
+    let job = report["job"].as_u64().expect("job id");
+    let status = lab.ok("scan.status", &json!({"job": job}));
+    assert_eq!(
+        status["challenged_not_cleared"], report["challenged_not_cleared"],
+        "{status}"
+    );
+    lab.stop();
 }

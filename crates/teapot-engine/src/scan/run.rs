@@ -104,8 +104,8 @@ use asupersync::runtime::TaskHandle;
 use serde_json::json;
 use teapot_api::commands::crawl::ReasonCount;
 use teapot_api::commands::scan::{
-    CHECK_ERRORS_LISTED, LISTED, ScanCheckError, ScanEndpoint, ScanPassive, ScanProbe, ScanReport,
-    ScanTarget, ScanUnreachable,
+    CHECK_ERRORS_LISTED, LISTED, ScanCheckError, ScanEndpoint, ScanNotCleared, ScanPassive,
+    ScanProbe, ScanReport, ScanTarget, ScanUnreachable,
 };
 use teapot_core::filter::Filter;
 use teapot_core::findings::{FindingState, Severity, TestKind};
@@ -385,6 +385,19 @@ impl Progress {
             ..probe_of(&self.counts)
         };
         self.report.blocked_hosts = self.blocked_hosts.iter().take(LISTED).cloned().collect();
+        // bn-dmw5: the challenged hosts the job did not clear, and why.
+        let (not_cleared, omitted) = job.challenged_not_cleared();
+        let kept = not_cleared.len().min(LISTED);
+        self.report.challenged_not_cleared_omitted =
+            omitted.saturating_add((not_cleared.len() - kept) as u64);
+        self.report.challenged_not_cleared = not_cleared
+            .into_iter()
+            .take(kept)
+            .map(|row| ScanNotCleared {
+                host: row.host,
+                reason: row.reason,
+            })
+            .collect();
         // bn-3m6r: every target the job ever found down, with or without an
         // endpoint that recorded it (the failure that reaches the limit may
         // be the last send of the scan).
