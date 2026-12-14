@@ -1007,7 +1007,9 @@ pub struct SessionSend<R, D: Dial> {
     sessions: Sessions,
     clearances: Option<crate::clearance::Clearances>,
     challenge_switch: Option<crate::challenge::ChallengeSwitcher>,
-    clearance_solver: Arc<OnceLock<Arc<dyn crate::clearance::jobs::Solver>>>,
+    /// The solver always sits inside the coalescing wrapper: its active
+    /// solves are what a challenged send attaches to (bn-cke4).
+    clearance_solver: Arc<OnceLock<Arc<crate::clearance::jobs::CoalescingSolver>>>,
     /// bn-k64x: the login hook and the login generations, shared by every
     /// clone (`login.rs`).
     logins: Arc<login::Logins<R, D>>,

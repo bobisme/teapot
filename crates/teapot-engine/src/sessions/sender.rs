@@ -310,6 +310,30 @@ fn solve_url(send: &Send) -> String {
     format!("{origin}/")
 }
 
+/// The solve a confirmed direct challenge of `sent` in `job` asks for, or
+/// `None` when `sent` is not one.
+fn solve_request(
+    job: &JobRef,
+    sent: &SessionSent,
+    again: &Again,
+) -> Option<crate::clearance::jobs::SolveRequest> {
+    if !confirmed_direct_challenge(sent) {
+        return None;
+    }
+    let hop = sent.replayed.hops.first()?;
+    let Some(crate::challenge::Blocked::Challenge { vendor, .. }) = hop.blocked.as_ref() else {
+        return None;
+    };
+    Some(crate::clearance::jobs::SolveRequest {
+        job: job.clone(),
+        url: solve_url(&again.request.send),
+        destination: hop.destination.clone(),
+        parent: hop.flow,
+        vendor: vendor.clone(),
+        headed: job.challenge_solve_headed(),
+    })
+}
+
 /// The wait for the session's turn, as work on the stop path.
 /// The limiter's key of the host `send` goes to: in a job the caller holds
 /// its slot there for the whole send.
@@ -423,6 +447,34 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         Some(notice)
     }
 
+    /// bn-cke4: attach a confirmed direct challenge in a job, as a waiter,
+    /// to the solve its own job runs for the same destination, URL, vendor
+    /// and headed mode ([`crate::clearance::jobs::CoalescingSolver::attach`]):
+    /// the one solve that settles it. The answer is marked accounted, so no
+    /// caller counts it toward `host-limit`; it still counts as a blocked
+    /// answer in the job's counters. [`crate::clearance::jobs::Attached::wait`]
+    /// then holds this send, and its slot of the owner's host lane, until
+    /// the solve ends: that hold bounds the answers a solve leaves uncounted
+    /// (one per other slot). Any other challenged answer is counted.
+    fn attach_to_running_solve(
+        &self,
+        sent: &mut SessionSent,
+        again: &Again,
+    ) -> Option<crate::clearance::jobs::Attached> {
+        if sent.job_block_accounted || !confirmed_direct_challenge(sent) {
+            return None;
+        }
+        let job = &again.request.options.job.as_ref()?.0;
+        if !job.challenge_solve_enabled() {
+            return None;
+        }
+        let solver = self.clearance_solver.get()?;
+        let attached = solver.attach(&solve_request(job, sent, again)?)?;
+        job.blocked();
+        sent.job_block_accounted = true;
+        Some(attached)
+    }
+
     /// Charge one direct challenge before any automatic challenge action can
     /// emit follow-up traffic. Returns true when the host must receive no
     /// further request in this job.
@@ -525,7 +577,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         &self,
         job: &JobRef,
         host: &str,
-    ) -> Option<&std::sync::Arc<dyn crate::clearance::jobs::Solver>> {
+    ) -> Option<&std::sync::Arc<crate::clearance::jobs::CoalescingSolver>> {
         let why = if !job.challenge_solve_enabled() {
             crate::clearance::jobs::SolveError::Disabled
         } else if let Some(driver) = self.clearance_solver.get() {
@@ -587,34 +639,39 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
 
     /// Pause one challenged job send for one contained browser solve, then
     /// retry the original request exactly once. A second challenge revokes
-    /// the newly recorded clearance and stops this host for the job.
-    async fn clearance_solve(&self, cx: &Cx, first: SessionSent, again: &Again) -> SessionSent {
+    /// the newly recorded clearance and stops this host for the job. An
+    /// `attached` send (bn-cke4) waits for the running solve instead of
+    /// asking the solver; its result is handled the same way.
+    async fn clearance_solve(
+        &self,
+        cx: &Cx,
+        first: SessionSent,
+        again: &Again,
+        attached: Option<crate::clearance::jobs::Attached>,
+    ) -> SessionSent {
         let Some(job) = again.request.options.job.as_ref().map(|job| &job.0) else {
             return first;
         };
-        if !confirmed_direct_challenge(&first) {
+        let Some(request) = solve_request(job, &first, again) else {
             return first;
-        }
+        };
         let Some(hop) = first.replayed.hops.first() else {
             return first;
         };
-        let Some(crate::challenge::Blocked::Challenge { vendor, .. }) = hop.blocked.as_ref() else {
-            return first;
-        };
-        let blocked = hop.blocked.clone().expect("matched challenge");
+        let blocked = hop
+            .blocked
+            .clone()
+            .expect("a solve request is for a challenge");
         let host = hop.destination.host.clone();
-        let Some(driver) = self.solve_driver(job, &host) else {
-            return first;
+        let result = if let Some(attached) = attached {
+            attached.wait().await
+        } else {
+            let Some(driver) = self.solve_driver(job, &host) else {
+                return first;
+            };
+            crate::clearance::jobs::Solver::solve(driver.as_ref(), cx, request).await
         };
-        let request = crate::clearance::jobs::SolveRequest {
-            job: job.clone(),
-            url: solve_url(&again.request.send),
-            destination: hop.destination.clone(),
-            parent: hop.flow,
-            vendor: vendor.clone(),
-            headed: job.challenge_solve_headed(),
-        };
-        let clearance = match driver.solve(cx, request).await {
+        let clearance = match result {
             Ok(clearance) => clearance,
             // bn-3a87: no browser ran for these two either.
             Err(
@@ -655,7 +712,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             .send
             .tags
             .push(crate::clearance::jobs::CLEARANCE_RETRY_TAG.to_owned());
-        let second = match Box::pin(self.retry(cx, request)).await {
+        let second = match Box::pin(self.retry_as(cx, request, Retry::Cleared)).await {
             Ok(second) => second,
             Err(reason) => {
                 let reason = format!("clearance retry was not sent: {reason}");
@@ -679,6 +736,16 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     /// A retry: in the caller's job (admitted first, settled after), or as
     /// a plain send. `Err` is the reason word it was not sent.
     async fn retry(&self, cx: &Cx, request: SessionRequest) -> Result<SessionSent, String> {
+        Box::pin(self.retry_as(cx, request, Retry::Plain)).await
+    }
+
+    /// [`Self::retry`], admitted as `kind` says.
+    async fn retry_as(
+        &self,
+        cx: &Cx,
+        request: SessionRequest,
+        kind: Retry,
+    ) -> Result<SessionSent, String> {
         // A retry is the caller's own request again: it borrows the slot the
         // caller holds on that host, and only that host (bn-29t8).
         let host = host_of(&request.send);
@@ -692,7 +759,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
                 .await
                 .map_err(|e| CommandError::from(&e).reason().to_owned());
         };
-        Box::pin(retry_in_job(self, cx, request, &job)).await
+        Box::pin(retry_in_job(self, cx, request, &job, kind)).await
     }
 
     /// The job's one retry of an unknown outcome (module docs): the send to
@@ -762,6 +829,13 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         if !automatic_followup(&first.replayed).allowed() {
             return first;
         }
+        // bn-cke4: an answer challenged while its job's solve for the same
+        // request runs is that solve's to settle. It is not counted toward
+        // `host-limit`, takes no other challenge action, and waits for the
+        // solve as a waiter.
+        if let Some(attached) = self.attach_to_running_solve(&mut first, &again) {
+            return Box::pin(self.clearance_solve(cx, first, &again, Some(attached))).await;
+        }
         if Self::account_direct_challenge(&mut first, &again) {
             return first;
         }
@@ -785,7 +859,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             }
         }
         if confirmed_direct_challenge(&first) {
-            return Box::pin(self.clearance_solve(cx, first, &again)).await;
+            return Box::pin(self.clearance_solve(cx, first, &again, None)).await;
         }
         // A later-hop challenge is terminal for every automatic follow-up
         // rule: replaying the original chain could repeat completed work.
@@ -1010,6 +1084,17 @@ pub fn advice(used: &ReloginUsed, session: &str) -> Vec<teapot_api::registry::Ad
     out
 }
 
+/// How a retry is admitted in its job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    /// As any request of the job ([`JobRef::admit`]).
+    Plain,
+    /// bn-cke4: the one retry of a solve that recorded a clearance
+    /// ([`JobRef::admit_cleared_retry`]): a host stopped by its blocked
+    /// answer count does not skip it; every other admit rule applies.
+    Cleared,
+}
+
 /// A retry admitted in `job` (its nested reference) and settled there: the
 /// unit and the request budget as for any request of the job.
 async fn retry_in_job<R: Resolve + 'static, D: Dial>(
@@ -1017,6 +1102,7 @@ async fn retry_in_job<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     request: SessionRequest,
     job: &JobRef,
+    kind: Retry,
 ) -> Result<SessionSent, String> {
     let destination = request.send.destination.clone();
     let target = RequestTarget::new(
@@ -1025,7 +1111,11 @@ async fn retry_in_job<R: Resolve + 'static, D: Dial>(
         destination.port,
     );
     let what = request.send.label.clone();
-    let admission = match job.admit(cx, what.clone(), &target).await {
+    let admitted = match kind {
+        Retry::Plain => job.admit(cx, what.clone(), &target).await,
+        Retry::Cleared => job.admit_cleared_retry(cx, what.clone(), &target).await,
+    };
+    let admission = match admitted {
         Ok(admission) => admission,
         Err(AdmitError::Ended(ended)) => return Err(ended.reason),
         Err(AdmitError::Skipped(skipped)) => return Err(skipped.reason.to_owned()),

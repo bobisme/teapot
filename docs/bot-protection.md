@@ -11,9 +11,14 @@ Scan, fuzz and HTTP crawl jobs default to one contained Chromium solve per
 host and one retry when the job encounters a supported challenge. Operators
 can disable solving per job with `--no-solve` or set `[challenge] solve = false`.
 A solve has a budget of 90 seconds and 64 browser requests. Requests that
-are challenged while it runs start no second browser: a request for the same
-URL waits for its result, and any other request to the host goes on as a
-blocked answer. A solve that fails ends the host for the job. A solve fails
+are challenged while it runs start no second browser. A request of the
+same job for the same URL, port, vendor and headed mode waits for the
+solve and shares its result. It does not count toward `[challenge]
+host-limit`, because the solve decides it: the request that started the
+solve sends the one retry, or the failed solve ends the host. Any other
+challenged request to the host, including one of another job, counts as a
+blocked answer as usual and goes on at once. A solve that fails ends the
+host for the job. A solve fails
 when it times out, when the browser fails or ends with no clearance, or when
 the one retry is still challenged. The job starts no other solve for that
 host and skips its later work. When no Chromium is found, no solve runs, and
@@ -23,6 +28,21 @@ so it refuses the solve before any browser starts, with the reason
 `plain HTTP: a clearance cannot be stored`. A scan lists every
 challenged host that it did not clear in `challenged_not_cleared`, with the
 reason; `teapot scan status` shows the same list.
+
+The bound: with `host-limit` L and per-host concurrency C, a job that uses
+one port of a host whose solve fails sends it at most L + C challenged
+requests. That is at most L counted blocked answers (the one that starts
+the solve included), at most C − 1 requests that wait for the solve, and
+the one retry. A waiting request is on the same port as the solve, and it
+keeps its slot of that port until the solve ends, so at most C − 1 can
+wait. Then the host is stopped, and a request that was waiting for a turn
+is skipped too. Each other port the job uses adds at most C: the requests
+already in flight there when the host stops.
+If the count reaches L while the solve runs, for example from requests for
+other URLs, the host is stopped, but the retry of a solve that recorded a
+clearance is still sent. A host stopped any other way gets no retry, and
+neither does a stopped job.
+
 Macro replay solving requires `--solve`. Pair it with `--headed` to show the
 solve browser for operator interaction.
 

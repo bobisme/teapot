@@ -24,18 +24,20 @@ use teapot_core::session::{ClearanceRecordId, EgressIdentity, Secret, TransportG
 use teapot_engine::clearance::jobs::{CoalescingSolver, SolveError, SolveRequest, Solved, Solver};
 use teapot_engine::clearance::{AlpnOffer, CapturedClearance, Clearances, FixedEgress};
 use teapot_engine::gate::window::RequestTime;
-use teapot_engine::jobs::{JobSpec, RequestTarget};
+use teapot_engine::jobs::{AdmitError, JobSpec, RequestTarget};
 use teapot_engine::replay::outcome::Outcome;
 use teapot_engine::sessions::{SendOptions, SessionRequest, SessionSend, Sessions};
 use teapot_engine::stop::WorkKind;
 use teapot_engine::upstream::backend::BackendChoice;
+use teapot_engine::upstream::dial::TcpDialer;
 use teapot_engine::upstream::impersonate::ImpersonateBackend;
 use teapot_lab::clock::LabClock;
+use teapot_lab::resolver::ScriptedResolver;
 
 use super::m6_impersonate::{
     HOST, clearance_with_stopped_writer, on_runtime, replay_request, retry_jobs,
-    retry_jobs_with_host_limit, retry_jobs_with_time, serve_responses_and_count, tcp_replay_client,
-    tcp_replay_client_with_time, unbound,
+    retry_jobs_with_host_limit, retry_jobs_with_time, retry_jobs_with_time_and_host_limit,
+    serve_responses_and_count, tcp_replay_client, tcp_replay_client_with_time, unbound,
 };
 
 #[derive(Debug)]
@@ -1565,5 +1567,839 @@ fn a_failed_solve_skips_every_later_solve_for_the_host_in_the_job_with_its_reaso
         );
         let _ = next.finish(json!({}));
         jobs.shutdown("failed solve memory test complete");
+    });
+}
+
+/// bn-cke4: the lab's replay sender.
+type LabSender = SessionSend<ScriptedResolver, TcpDialer>;
+
+/// bn-cke4: what one job request got.
+#[derive(Debug)]
+enum Worked {
+    /// Admitted and sent; reported as a job reports it.
+    Sent(Box<teapot_engine::sessions::SessionSent>),
+    /// Not admitted: the host is stopped (the reason code).
+    Skipped(&'static str),
+    /// Not admitted: the job ended.
+    Ended,
+    /// Admitted, and the send failed (why; read in assertion messages).
+    Failed(#[allow(dead_code, reason = "shown through Debug in assertion messages")] String),
+}
+
+impl Worked {
+    fn sent(&self) -> &teapot_engine::sessions::SessionSent {
+        match self {
+            Self::Sent(sent) => sent,
+            other => panic!("expected a sent request, got {other:?}"),
+        }
+    }
+}
+
+fn retried(sent: &teapot_engine::sessions::SessionSent) -> bool {
+    sent.replayed
+        .hops
+        .first()
+        .is_some_and(|hop| hop.tags.iter().any(|tag| tag == "retry:clearance"))
+}
+
+/// bn-cke4: one job request to `path` on `HOST`, admitted, sent and
+/// reported as a job's worker does.
+async fn job_send(
+    cx: &Cx,
+    sender: &LabSender,
+    job: &teapot_engine::jobs::JobRef,
+    address: std::net::SocketAddr,
+    path: &str,
+) -> Worked {
+    let mut request = replay_request(address, Scheme::Https);
+    if let teapot_engine::replay::Message::Request { request: head, .. } = &mut request.message {
+        head.line.as_mut().expect("request line").target = teapot_core::flow::WireBytes::from(path);
+    }
+    request.kind = WorkKind::Job;
+    request.job = Some(job.id());
+    let admission = match job
+        .admit(
+            cx,
+            "bn-cke4 job request",
+            &RequestTarget::new("https", HOST, address.port()),
+        )
+        .await
+    {
+        Ok(admission) => admission,
+        Err(AdmitError::Skipped(skipped)) => return Worked::Skipped(skipped.reason),
+        Err(AdmitError::Ended(_)) => return Worked::Ended,
+    };
+    let sent = match sender
+        .send(
+            cx,
+            SessionRequest::new(request, None)
+                .with_options(SendOptions::default().in_job(job.clone())),
+        )
+        .await
+    {
+        Ok(sent) => sent,
+        Err(error) => return Worked::Failed(error.to_string()),
+    };
+    admission.sent();
+    if !sent.job_block_accounted() {
+        job.record_block(HOST, sent.blocked());
+    }
+    Worked::Sent(Box::new(sent))
+}
+
+/// bn-cke4: a TLS peer for `originals` concurrent requests, each answered
+/// with a challenge. The first is answered at once; the others are held
+/// until `started()` says the solve that challenge began is running, so
+/// each of their answers comes while it runs. With `retry`, one more
+/// connection gets that answer. Then the peer counts every further
+/// connection for 250 ms (an empty entry each).
+fn serve_challenges_during_a_solve(
+    listener: TcpListener,
+    originals: usize,
+    started: impl Fn() -> bool + Send + 'static,
+    retry: Option<&'static [u8]>,
+) -> (mpsc::Receiver<Vec<Vec<u8>>>, std::thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let config = tls_server_config();
+    let peer = std::thread::spawn(move || {
+        let accept = |listener: &TcpListener| {
+            let (stream, address) = listener.accept().expect("planned TLS connection");
+            assert!(address.ip().is_loopback());
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("peer read timeout");
+            StreamOwned::new(
+                ServerConnection::new(Arc::clone(&config)).expect("TLS connection"),
+                stream,
+            )
+        };
+        let read_head = |stream: &mut StreamOwned<ServerConnection, std::net::TcpStream>| {
+            let mut request = Vec::new();
+            let mut piece = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut piece).expect("read TLS request");
+                assert_ne!(read, 0, "request head ended early");
+                request.extend_from_slice(&piece[..read]);
+            }
+            request
+        };
+        let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let mut requests = Vec::new();
+        let mut streams = Vec::new();
+        for _ in 0..originals {
+            let mut stream = accept(&listener);
+            requests.push(read_head(&mut stream));
+            streams.push(stream);
+        }
+        let mut streams = streams.into_iter();
+        let mut first = streams.next().expect("one original");
+        first.write_all(challenge).expect("write first challenge");
+        first.flush().expect("flush first challenge");
+        drop(first);
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !started() {
+            assert!(std::time::Instant::now() < until, "the solve never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for mut stream in streams {
+            stream.write_all(challenge).expect("write challenge");
+            stream.flush().expect("flush challenge");
+        }
+        if let Some(answer) = retry {
+            let mut stream = accept(&listener);
+            requests.push(read_head(&mut stream));
+            stream.write_all(answer).expect("write retry answer");
+            stream.flush().expect("flush retry answer");
+        }
+        listener.set_nonblocking(true).expect("counting listener");
+        let until = std::time::Instant::now() + Duration::from_millis(250);
+        while std::time::Instant::now() < until {
+            match listener.accept() {
+                Ok(_) => requests.push(Vec::new()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("count extra TLS request: {error}"),
+            }
+        }
+        tx.send(requests).expect("return requests");
+    });
+    (rx, peer)
+}
+
+/// bn-cke4: the lab sender with `browser` attached, its peer at `address`.
+fn lab_sender(
+    clock: &teapot_engine::clock::SharedClock,
+    gate: &Arc<teapot_engine::gate::Gate>,
+    address: std::net::SocketAddr,
+    browser: Arc<dyn Solver>,
+) -> LabSender {
+    let replay = tcp_replay_client_with_time(
+        clock.clone(),
+        gate,
+        Arc::new(BackendChoice::default()),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("impersonate backend"),
+        address,
+        LAB_TIME,
+    );
+    let sender = SessionSend::new(replay, Sessions::new(clock.clone()));
+    sender.attach_clearance_solver(browser);
+    sender
+}
+
+const LAB_TIME: RequestTime = RequestTime {
+    connect: Duration::from_secs(2),
+    head: Duration::from_secs(2),
+    body_idle: Duration::from_secs(2),
+};
+
+/// Waits on the lab clock until `done()`, at most 5 s of it.
+async fn wait_until(cx: &Cx, what: &str, done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        sleep(cx.now(), Duration::from_millis(5)).await;
+    }
+    panic!("timed out waiting until {what}");
+}
+
+/// bn-cke4: four requests of one job for one URL are challenged at once
+/// (host-limit 3, per-host concurrency 4). The first starts the solve; the
+/// other three are challenged while it runs. Before the fix each of them
+/// counted, the host stopped at the third, and the solve's retry was
+/// skipped. Now they wait for the solve as its waiters, uncounted: the host
+/// is not stopped, the solve is used, and the whole group gets exactly one
+/// retry, the owner's.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the four concurrent callers and their shared outcome are one race regression"
+)]
+fn challenges_while_a_solve_runs_do_not_stop_the_host_and_the_solve_is_used() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("challenge peer");
+    let address = listener.local_addr().expect("peer address");
+    let browser = Arc::new(PausedBrowser::default());
+    let started = browser.clone();
+    let (requests_rx, peer) = serve_challenges_during_a_solve(
+        listener,
+        4,
+        move || started.calls.load(Ordering::Acquire) > 0,
+        Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"),
+    );
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let sender = lab_sender(&clock, &gate, address, browser.clone());
+    let jobs = retry_jobs_with_time(&clock, &gate, LAB_TIME);
+    let observed = browser.clone();
+    let (results, stopped_during, stopped, counters) = on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(
+                &cx,
+                JobSpec::new("scan", json!({}))
+                    .max_requests(10)
+                    .concurrency(4)
+                    .solve(),
+            )
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let mut tasks = Vec::new();
+        for path in ["/controlled"; 4] {
+            let (sender, job) = (sender.clone(), job.clone());
+            tasks.push(
+                cx.spawn(move |task_cx: Cx| async move {
+                    job_send(&task_cx, &sender, &job, address, path).await
+                })
+                .expect("spawn job request"),
+            );
+        }
+        wait_until(&cx, "every original is challenged", || {
+            job.counters().blocked == 4
+        })
+        .await;
+        for _ in 0..10 {
+            asupersync::runtime::yield_now().await;
+        }
+        let stopped_during = job.host_stopped(HOST);
+        observed.release.store(true, Ordering::Release);
+        let mut results = Vec::new();
+        for mut task in tasks {
+            results.push(task.join(&cx).await.expect("job request task"));
+        }
+        let stopped = job.host_stopped(HOST);
+        let counters = job.counters();
+        drop(job);
+        drop(handle);
+        jobs.shutdown("bn-cke4 shared solve test complete");
+        (results, stopped_during, stopped, counters)
+    });
+
+    assert!(
+        !stopped_during,
+        "answers challenged while the solve ran did not count toward host-limit"
+    );
+    assert_eq!(browser.calls.load(Ordering::Acquire), 1, "one solve");
+    assert!(!stopped, "the solve cleared the host");
+    let sent: Vec<_> = results.iter().map(Worked::sent).collect();
+    assert_eq!(
+        sent.iter().filter(|sent| retried(sent)).count(),
+        1,
+        "the group gets exactly one retry: the owner's"
+    );
+    assert!(
+        sent.iter()
+            .filter(|sent| retried(sent))
+            .all(|sent| sent.blocked().is_none()),
+        "the retry carried the clearance and was answered"
+    );
+    assert_eq!(
+        sent.iter().filter(|sent| sent.blocked().is_some()).count(),
+        3,
+        "every waiter keeps its original blocked answer"
+    );
+    assert_eq!(counters.sent, 5, "four originals and one retry");
+    assert_eq!(
+        counters.blocked, 4,
+        "every challenged answer is still a blocked answer of the job"
+    );
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("peer request count");
+    peer.join().expect("peer");
+    assert_eq!(requests.len(), 5, "four originals, one retry, nothing more");
+}
+
+/// bn-cke4: the bound. Five workers of one job for one URL, per-host
+/// concurrency 3, host-limit 3, and a solve that fails. Three requests are
+/// sent and challenged; two wait for a turn. The waiters' answers do not
+/// count, so the host is not stopped while the solve runs. The failed solve stops the host, the two
+/// queued requests are skipped when their turn comes, and nothing more is
+/// sent: 3 challenged requests, within host-limit + concurrency.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the concurrent, queued, stopped and peer-count assertions are one bound"
+)]
+fn a_failed_solve_keeps_the_host_within_its_challenge_bound_and_then_sends_nothing() {
+    const HOST_LIMIT: usize = 3;
+    const CONCURRENCY: usize = 3;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("challenge peer");
+    let address = listener.local_addr().expect("peer address");
+    let browser = Arc::new(NeverClearsHost::default());
+    let started = browser.clone();
+    let (requests_rx, peer) = serve_challenges_during_a_solve(
+        listener,
+        CONCURRENCY,
+        move || started.solves_for(HOST) > 0,
+        None,
+    );
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let sender = lab_sender(&clock, &gate, address, browser.clone());
+    let jobs = retry_jobs_with_time(&clock, &gate, LAB_TIME);
+    let observed = browser.clone();
+    let (results, later, stopped_during, stopped, failure) = on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(
+                &cx,
+                JobSpec::new("scan", json!({}))
+                    .max_requests(20)
+                    .concurrency(3)
+                    .solve(),
+            )
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let mut tasks = Vec::new();
+        for path in ["/controlled"; 5] {
+            let (sender, job) = (sender.clone(), job.clone());
+            tasks.push(
+                cx.spawn(move |task_cx: Cx| async move {
+                    job_send(&task_cx, &sender, &job, address, path).await
+                })
+                .expect("spawn job request"),
+            );
+        }
+        wait_until(&cx, "the three sent requests are challenged", || {
+            job.counters().blocked == 3
+        })
+        .await;
+        for _ in 0..10 {
+            asupersync::runtime::yield_now().await;
+        }
+        let stopped_during = job.host_stopped(HOST);
+        observed.release.store(true, Ordering::Release);
+        let mut results = Vec::new();
+        for mut task in tasks {
+            results.push(task.join(&cx).await.expect("job request task"));
+        }
+        let later = job_send(&cx, &sender, &job, address, "/later").await;
+        let stopped = job.host_stopped(HOST);
+        let failure = job.clearance_solve_failure(HOST);
+        drop(job);
+        let _ = handle.finish(json!({}));
+        jobs.shutdown("bn-cke4 failed solve bound test complete");
+        (results, later, stopped_during, stopped, failure)
+    });
+
+    assert!(
+        !stopped_during,
+        "answers challenged while the solve ran did not count toward host-limit"
+    );
+    assert_eq!(browser.solves_for(HOST), 1, "one solve for the host");
+    assert!(stopped, "the failed solve stopped the host");
+    assert_eq!(failure.as_deref(), Some(NEVER_CLEARED));
+    let sent = results
+        .iter()
+        .filter(|worked| matches!(worked, Worked::Sent(_)))
+        .count();
+    let skipped = results
+        .iter()
+        .filter(|worked| matches!(worked, Worked::Skipped(teapot_engine::jobs::HOST_BLOCKED)))
+        .count();
+    assert_eq!(sent, CONCURRENCY, "{results:?}");
+    assert_eq!(
+        skipped, 2,
+        "the queued requests are skipped when their turn comes: {results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .filter_map(|worked| match worked {
+                Worked::Sent(sent) => Some(sent),
+                _ => None,
+            })
+            .all(|sent| sent.blocked().is_some() && !retried(sent)),
+        "a failed solve has no retry"
+    );
+    assert!(
+        matches!(later, Worked::Skipped(teapot_engine::jobs::HOST_BLOCKED)),
+        "{later:?}"
+    );
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("peer request count");
+    peer.join().expect("peer");
+    assert!(
+        requests.len() <= HOST_LIMIT + CONCURRENCY,
+        "the stated bound"
+    );
+    assert_eq!(
+        requests.len(),
+        CONCURRENCY,
+        "the three originals and nothing more"
+    );
+}
+
+/// bn-cke4: a host stopped for another reason than the blocked-answer count
+/// gets no retry, even from a solve that recorded a clearance. Here the job
+/// is stopped while the solve runs.
+#[test]
+fn a_job_stopped_during_a_solve_skips_its_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("challenge peer");
+    let address = listener.local_addr().expect("peer address");
+    let browser = Arc::new(PausedBrowser::default());
+    let started = browser.clone();
+    let (requests_rx, peer) = serve_challenges_during_a_solve(
+        listener,
+        1,
+        move || started.calls.load(Ordering::Acquire) > 0,
+        None,
+    );
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let sender = lab_sender(&clock, &gate, address, browser.clone());
+    let jobs = retry_jobs_with_time(&clock, &gate, LAB_TIME);
+    let observed = browser;
+    let worked = on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("scan", json!({})).max_requests(4).solve())
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let task = {
+            let (sender, job) = (sender.clone(), job.clone());
+            cx.spawn(move |task_cx: Cx| async move {
+                job_send(&task_cx, &sender, &job, address, "/controlled").await
+            })
+            .expect("spawn job request")
+        };
+        wait_until(&cx, "the solve runs", || {
+            observed.calls.load(Ordering::Acquire) > 0
+        })
+        .await;
+        assert!(
+            jobs.stop_job(job.id(), "stop the job during the solve")
+                .is_some()
+        );
+        observed.release.store(true, Ordering::Release);
+        let mut task = task;
+        let worked = task.join(&cx).await.expect("job request task");
+        drop(job);
+        let _ = handle.finish(json!({}));
+        jobs.shutdown("bn-cke4 stopped job test complete");
+        worked
+    });
+
+    let sent = worked.sent();
+    assert!(sent.blocked().is_some(), "the original blocked answer");
+    assert!(!retried(sent), "no retry after the job stopped");
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("peer request count");
+    peer.join().expect("peer");
+    assert_eq!(requests.len(), 1, "the original only");
+}
+
+/// bn-cke4: the admit rule of a cleared retry. A host the blocked-answer
+/// count stopped lets it through; a host stopped after a challenged
+/// clearance retry does not.
+#[test]
+fn a_cleared_retry_passes_a_count_stop_and_no_other_stop() {
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let jobs = retry_jobs(&clock, &gate);
+    on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("scan", json!({})).solve())
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let challenge = teapot_engine::challenge::Blocked::Challenge {
+            vendor: "cloudflare".to_owned(),
+            signature: "cf-mitigated".to_owned(),
+        };
+        let counted = RequestTarget::new("https", HOST, 443);
+        for _ in 0..3 {
+            job.record_block(HOST, Some(&challenge));
+        }
+        assert!(job.host_stopped(HOST));
+        assert!(matches!(
+            job.admit(&cx, "after the count stop", &counted).await,
+            Err(AdmitError::Skipped(skipped)) if skipped.reason == teapot_engine::jobs::HOST_BLOCKED
+        ));
+        let retry = job
+            .admit_cleared_retry(&cx, "cleared retry", &counted)
+            .await
+            .expect("a count stop lets the cleared retry through");
+        drop(retry);
+
+        let terminal = "terminal.example.test";
+        job.stop_after_clearance_retry(terminal, &challenge);
+        assert!(matches!(
+            job.admit_cleared_retry(&cx, "cleared retry", &RequestTarget::new("https", terminal, 443))
+                .await,
+            Err(AdmitError::Skipped(skipped)) if skipped.reason == teapot_engine::jobs::HOST_BLOCKED
+        ));
+        drop(job);
+        let _ = handle.finish(json!({}));
+        jobs.shutdown("bn-cke4 cleared retry admit test complete");
+    });
+}
+
+/// bn-cke4: blocked answers that no solve settles can still reach
+/// host-limit while a solve runs. The host stops, but the retry of the
+/// solve that recorded a clearance is still sent; later work stays skipped.
+#[test]
+fn a_count_stop_while_the_solve_runs_does_not_skip_its_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("challenge peer");
+    let address = listener.local_addr().expect("peer address");
+    let browser = Arc::new(PausedBrowser::default());
+    let started = browser.clone();
+    let (requests_rx, peer) = serve_challenges_during_a_solve(
+        listener,
+        1,
+        move || started.calls.load(Ordering::Acquire) > 0,
+        Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"),
+    );
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let sender = lab_sender(&clock, &gate, address, browser.clone());
+    let jobs = retry_jobs_with_time(&clock, &gate, LAB_TIME);
+    let observed = browser;
+    let (worked, later) = on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("scan", json!({})).max_requests(4).solve())
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let task = {
+            let (sender, job) = (sender.clone(), job.clone());
+            cx.spawn(move |task_cx: Cx| async move {
+                job_send(&task_cx, &sender, &job, address, "/controlled").await
+            })
+            .expect("spawn job request")
+        };
+        wait_until(&cx, "the solve runs", || {
+            observed.calls.load(Ordering::Acquire) > 0
+        })
+        .await;
+        // Two more blocked answers reach host-limit 3 with the original.
+        let refused = teapot_engine::challenge::Blocked::EgressBlocked;
+        job.record_block(HOST, Some(&refused));
+        job.record_block(HOST, Some(&refused));
+        assert!(job.host_stopped(HOST), "the count stopped the host");
+        observed.release.store(true, Ordering::Release);
+        let mut task = task;
+        let worked = task.join(&cx).await.expect("job request task");
+        let later = job_send(&cx, &sender, &job, address, "/later").await;
+        drop(job);
+        let _ = handle.finish(json!({}));
+        jobs.shutdown("bn-cke4 count stop retry test complete");
+        (worked, later)
+    });
+
+    let sent = worked.sent();
+    assert!(retried(sent), "the solve's retry was sent: {worked:?}");
+    assert!(sent.blocked().is_none(), "and answered");
+    assert!(
+        matches!(later, Worked::Skipped(teapot_engine::jobs::HOST_BLOCKED)),
+        "{later:?}"
+    );
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("peer request count");
+    peer.join().expect("peer");
+    assert_eq!(requests.len(), 2, "the original and the retry");
+}
+
+/// bn-cke4: how a challenged answer that comes while a solve runs differs
+/// from the solve that runs. None of them is settled by that solve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unsettled {
+    /// The review's reproducer: an Akamai challenge at another URL.
+    AkamaiAtOtherUrl,
+    /// The same vendor at another URL.
+    OtherUrl,
+    /// The same URL on another port of the host.
+    OtherPort,
+    /// The same URL, challenged by another vendor.
+    OtherVendor,
+    /// The same URL in another job whose solves are headed.
+    HeadedJob,
+    /// The same URL and parameters in another job.
+    OtherJob,
+}
+
+/// bn-cke4 (review th-3v0tcq): host-limit 2. Job A's Cloudflare challenge
+/// at /a counts one and starts a solve. While it runs, an answer the solve
+/// does not settle comes (`unsettled`). It is counted as on main, at once,
+/// so its job reaches host-limit and the next admission there is
+/// `host-blocked`. A's own solve still succeeds and sends its one retry.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the two peers, two jobs and their outcome are one scenario"
+)]
+fn an_unsettled_challenge_during_a_solve_counts(unsettled: Unsettled) {
+    let cloudflare = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let akamai_body =
+        "<html><body>Access Denied. See https://errors.edgesuite.net/18.1</body></html>";
+    let akamai = format!(
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{akamai_body}",
+        akamai_body.len()
+    )
+    .into_bytes();
+    let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec();
+    let answer = match unsettled {
+        Unsettled::AkamaiAtOtherUrl | Unsettled::OtherVendor => akamai,
+        _ => cloudflare.clone(),
+    };
+    let path = match unsettled {
+        Unsettled::AkamaiAtOtherUrl | Unsettled::OtherUrl => "/b",
+        _ => "/a",
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").expect("challenge peer");
+    let address = listener.local_addr().expect("peer address");
+    let (main_rx, main_peer, other) = if unsettled == Unsettled::OtherPort {
+        let other = TcpListener::bind("127.0.0.1:0").expect("other port peer");
+        let other_address = other.local_addr().expect("other port address");
+        let (rx, peer) = serve_tls_responses_and_count(listener, vec![cloudflare, ok]);
+        let other = serve_tls_responses_and_count(other, vec![answer]);
+        (rx, peer, Some((other_address, other)))
+    } else {
+        let (rx, peer) = serve_tls_responses_and_count(listener, vec![cloudflare, answer, ok]);
+        (rx, peer, None)
+    };
+    let unsettled_address = other.as_ref().map_or(address, |(other, _)| *other);
+    let browser = Arc::new(PausedBrowser::default());
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let sender = lab_sender(&clock, &gate, address, browser.clone());
+    let jobs = retry_jobs_with_time_and_host_limit(&clock, &gate, LAB_TIME, 2);
+    let observed = browser.clone();
+    let (owner, answered, next, stopped_at_once) = on_runtime(move |cx| async move {
+        let spec = || {
+            JobSpec::new("scan", json!({}))
+                .max_requests(8)
+                .concurrency(2)
+                .solve()
+        };
+        let handle = jobs.start(&cx, spec()).await.expect("job A starts");
+        let job = handle.job_ref();
+        let second = match unsettled {
+            Unsettled::HeadedJob => Some(
+                jobs.start(&cx, spec().headed_solve(true))
+                    .await
+                    .expect("headed job starts"),
+            ),
+            Unsettled::OtherJob => Some(jobs.start(&cx, spec()).await.expect("job B starts")),
+            _ => None,
+        };
+        let other_job = second
+            .as_ref()
+            .map_or_else(|| job.clone(), teapot_engine::jobs::JobHandle::job_ref);
+        if second.is_some() {
+            // One earlier blocked answer in job B: its next one is its limit.
+            let earlier = teapot_engine::challenge::Blocked::Challenge {
+                vendor: "cloudflare".to_owned(),
+                signature: "cloudflare-mitigated".to_owned(),
+            };
+            other_job.record_block(HOST, Some(&earlier));
+        }
+        let owner = {
+            let (sender, job) = (sender.clone(), job.clone());
+            cx.spawn(move |task_cx: Cx| async move {
+                job_send(&task_cx, &sender, &job, address, "/a").await
+            })
+            .expect("spawn owner")
+        };
+        wait_until(&cx, "job A's solve runs", || {
+            observed.calls.load(Ordering::Acquire) > 0
+        })
+        .await;
+        let before = other_job.counters().blocked;
+        let answered = {
+            let (sender, job) = (sender.clone(), other_job.clone());
+            cx.spawn(move |task_cx: Cx| async move {
+                job_send(&task_cx, &sender, &job, unsettled_address, path).await
+            })
+            .expect("spawn unsettled request")
+        };
+        wait_until(&cx, "the unsettled request is challenged", || {
+            other_job.counters().blocked > before
+        })
+        .await;
+        for _ in 0..10 {
+            asupersync::runtime::yield_now().await;
+        }
+        let stopped_at_once = other_job.host_stopped(HOST);
+        observed.release.store(true, Ordering::Release);
+        let (mut owner, mut answered) = (owner, answered);
+        let owner = owner.join(&cx).await.expect("owner task");
+        let answered = answered.join(&cx).await.expect("unsettled task");
+        let next = job_send(&cx, &sender, &other_job, address, "/c").await;
+        drop(job);
+        drop(other_job);
+        let _ = handle.finish(json!({}));
+        if let Some(second) = second {
+            let _ = second.finish(json!({}));
+        }
+        jobs.shutdown("bn-cke4 unsettled challenge test complete");
+        (owner, answered, next, stopped_at_once)
+    });
+
+    assert!(
+        stopped_at_once,
+        "{unsettled:?}: the answer counted at once and reached host-limit"
+    );
+    assert_eq!(browser.calls.load(Ordering::Acquire), 1, "{unsettled:?}");
+    let owner = owner.sent();
+    assert!(
+        retried(owner) && owner.blocked().is_none(),
+        "{unsettled:?}: job A's solve sent its one retry: {owner:?}"
+    );
+    let answered = answered.sent();
+    assert!(
+        answered.blocked().is_some() && !retried(answered),
+        "{unsettled:?}: the unsettled request keeps its blocked answer"
+    );
+    assert!(
+        matches!(next, Worked::Skipped(teapot_engine::jobs::HOST_BLOCKED)),
+        "{unsettled:?}: the next admission at the threshold is skipped: {next:?}"
+    );
+    let main = main_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("peer request count");
+    main_peer.join().expect("peer");
+    if let Some((_, (other_rx, other_peer))) = other {
+        let other = other_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("other peer request count");
+        other_peer.join().expect("other peer");
+        assert_eq!(
+            other.len(),
+            1,
+            "{unsettled:?}: one request on the other port"
+        );
+        assert_eq!(main.len(), 2, "{unsettled:?}: the owner and its retry");
+    } else {
+        assert_eq!(
+            main.len(),
+            3,
+            "{unsettled:?}: the owner, the unsettled request and the retry"
+        );
+    }
+}
+
+#[test]
+fn an_akamai_challenge_at_another_url_during_a_solve_counts() {
+    an_unsettled_challenge_during_a_solve_counts(Unsettled::AkamaiAtOtherUrl);
+}
+
+#[test]
+fn a_challenge_at_another_url_during_a_solve_counts() {
+    an_unsettled_challenge_during_a_solve_counts(Unsettled::OtherUrl);
+}
+
+#[test]
+fn a_challenge_on_another_port_during_a_solve_counts() {
+    an_unsettled_challenge_during_a_solve_counts(Unsettled::OtherPort);
+}
+
+#[test]
+fn a_challenge_from_another_vendor_during_a_solve_counts() {
+    an_unsettled_challenge_during_a_solve_counts(Unsettled::OtherVendor);
+}
+
+#[test]
+fn a_challenge_in_a_headed_job_during_a_solve_counts() {
+    an_unsettled_challenge_during_a_solve_counts(Unsettled::HeadedJob);
+}
+
+#[test]
+fn a_challenge_in_another_job_during_its_solve_counts() {
+    an_unsettled_challenge_during_a_solve_counts(Unsettled::OtherJob);
+}
+
+/// bn-cke4 (review th-1a4iog): a terminal stop after a challenged clearance
+/// retry replaces an earlier count stop, so no cleared retry passes it.
+#[test]
+fn a_terminal_stop_after_a_count_stop_refuses_the_cleared_retry() {
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let jobs = retry_jobs_with_host_limit(&clock, &gate, 2);
+    on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("scan", json!({})).solve())
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let challenge = teapot_engine::challenge::Blocked::Challenge {
+            vendor: "cloudflare".to_owned(),
+            signature: "cloudflare-mitigated".to_owned(),
+        };
+        job.record_block(HOST, Some(&challenge));
+        job.record_block(HOST, Some(&challenge));
+        assert!(job.host_stopped(HOST), "the count stopped the host");
+        job.stop_after_clearance_retry(HOST, &challenge);
+        assert!(matches!(
+            job.admit_cleared_retry(&cx, "cleared retry", &RequestTarget::new("https", HOST, 443))
+                .await,
+            Err(AdmitError::Skipped(skipped)) if skipped.reason == teapot_engine::jobs::HOST_BLOCKED
+        ));
+        drop(job);
+        let _ = handle.finish(json!({}));
+        jobs.shutdown("bn-cke4 terminal after count test complete");
     });
 }

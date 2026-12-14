@@ -102,7 +102,14 @@
 //! no request budget, not a refusal toward `max-refused`, and the job goes
 //! on with other hosts. The job's result lists the stopped hosts
 //! (`hosts_stopped`, at most [`HOSTS_STOPPED_LISTED`]) and the requests
-//! skipped (`skipped_host_blocked`).
+//! skipped (`skipped_host_blocked`). A request that was waiting for its
+//! turn when the host stopped is skipped too (bn-cke4). A challenged answer
+//! that the job's running clearance solve will settle (the same request
+//! parameters, so a waiter of that solve) is not reported here: the session
+//! sender attaches it to that solve
+//! (`clearance::jobs::CoalescingSolver::attach`). The one retry of a solve
+//! that recorded a clearance is admitted past a count stop
+//! ([`JobRef::admit_cleared_retry`]), never past any other.
 //!
 //! # Work a job runs elsewhere carries its id
 //!
@@ -2099,10 +2106,41 @@ impl JobRef {
         label: impl Into<String>,
         target: &RequestTarget,
     ) -> Result<Admission, AdmitError> {
-        match self.admit_as(cx, label.into(), target, None, None).await {
+        match self
+            .admit_as(cx, label.into(), target, None, None, false)
+            .await
+        {
             Ok(admission) => Ok(admission),
             Err(ProbeError::Admit(e)) => Err(e),
             // Only a probe's turn lapses with its lane (bn-2umc).
+            Err(ProbeError::Lapsed(_)) => Err(self.ended().into()),
+        }
+    }
+
+    /// bn-cke4: [`JobRef::admit`] for the one retry of a clearance solve
+    /// that recorded a clearance. A host that the blocked-answer count
+    /// (`host-limit`) stopped does not skip it: the count may have been
+    /// reached by answers that came while the solve ran, and the solve's
+    /// own retry is what decides the host. Every other rule applies as for
+    /// `admit`: the job's end and stop, the budgets, the scope, the window
+    /// and the pass, an unreachable target, and a host stopped any other
+    /// way (the terminal stop after a challenged clearance retry).
+    ///
+    /// # Errors
+    ///
+    /// As [`JobRef::admit`].
+    pub async fn admit_cleared_retry(
+        &self,
+        cx: &Cx,
+        label: impl Into<String>,
+        target: &RequestTarget,
+    ) -> Result<Admission, AdmitError> {
+        match self
+            .admit_as(cx, label.into(), target, None, None, true)
+            .await
+        {
+            Ok(admission) => Ok(admission),
+            Err(ProbeError::Admit(e)) => Err(e),
             Err(ProbeError::Lapsed(_)) => Err(self.ended().into()),
         }
     }
@@ -2126,7 +2164,7 @@ impl JobRef {
         within: Duration,
     ) -> Result<Admission, AdmitError> {
         match self
-            .admit_as(cx, label.into(), target, None, Some(within))
+            .admit_as(cx, label.into(), target, None, Some(within), false)
             .await
         {
             Ok(admission) => Ok(admission),
@@ -2137,7 +2175,8 @@ impl JobRef {
 
     /// [`JobRef::admit`], or with `probe` a timing probe's turn on that
     /// held lane (bn-2umc, [`lanes::TimingLane::admit`]); waiting at most
-    /// `within` for the turn (bn-30ze).
+    /// `within` for the turn (bn-30ze). `cleared_retry`: the host check of
+    /// [`JobRef::admit_cleared_retry`].
     async fn admit_as(
         &self,
         cx: &Cx,
@@ -2145,9 +2184,10 @@ impl JobRef {
         target: &RequestTarget,
         probe: Option<u64>,
         within: Option<Duration>,
+        cleared_retry: bool,
     ) -> Result<Admission, ProbeError> {
         let key = HostKey::new(&target.scheme, &target.host, target.port);
-        self.host_check(&key)?;
+        self.host_check_as(&key, cleared_retry)?;
         let scope = match &self.scope {
             Some(scope) => Some(scope.reserve().ok_or_else(|| {
                 AdmitError::Skipped(Skipped {
@@ -2188,6 +2228,14 @@ impl JobRef {
         match admission.ticket.cut(cx, turn).await {
             Ok(lanes::Turn::Slot(slot)) => {
                 admission.slot = Some(slot);
+                // bn-cke4: the host may have stopped while this request
+                // waited for its turn. It is skipped then, as if it had
+                // asked after the stop, so a stop ends the host's traffic
+                // at once and not after every queued request.
+                if let Err(skipped) = self.host_check_as(&key, cleared_retry) {
+                    drop(admission);
+                    return Err(skipped.into());
+                }
                 Ok(admission)
             }
             Ok(lanes::Turn::Lapsed(lapsed)) => {
@@ -2229,10 +2277,19 @@ impl JobRef {
 
     /// The job is not over and has not stopped work on `key`'s host.
     fn host_check(&self, key: &HostKey) -> Result<(), AdmitError> {
+        self.host_check_as(key, false)
+    }
+
+    /// [`Self::host_check`]; with `cleared_retry`, a host stopped by the
+    /// blocked-answer count passes ([`JobRef::admit_cleared_retry`]).
+    fn host_check_as(&self, key: &HostKey, cleared_retry: bool) -> Result<(), AdmitError> {
         if let Some(ended) = self.shared.ended_error() {
             return Err(ended.into());
         }
-        if locked(&self.shared.blocks).is_stopped(&key.host) {
+        let stopped = locked(&self.shared.blocks)
+            .stop_of(&key.host)
+            .is_some_and(|stop| !(cleared_retry && stop.by_count()));
+        if stopped {
             self.shared.skipped.fetch_add(1, Ordering::Relaxed);
             return Err(Skipped {
                 message: format!(

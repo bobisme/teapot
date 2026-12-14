@@ -700,9 +700,21 @@ pub struct HostStop {
     pub consecutive: u32,
     /// The last of them.
     pub blocked: Blocked,
+    /// bn-cke4: the `host-limit` count stopped it, not the terminal stop
+    /// after a clearance retry ([`HostBlocks::stop_after_clearance_retry`]).
+    #[serde(skip)]
+    by_count: bool,
 }
 
 impl HostStop {
+    /// bn-cke4: whether the blocked-answer count (`host-limit`) stopped the
+    /// host. Only such a stop lets the one retry of a recorded clearance
+    /// through (`JobRef::admit_cleared_retry`).
+    #[must_use]
+    pub const fn by_count(&self) -> bool {
+        self.by_count
+    }
+
     /// The line for the job's result.
     #[must_use]
     pub fn describe(&self) -> String {
@@ -746,9 +758,15 @@ impl HostBlocks {
     /// True when the job stopped work on `host`: send it nothing more.
     #[must_use]
     pub fn is_stopped(&self, host: &str) -> bool {
+        self.stop_of(host).is_some()
+    }
+
+    /// The stop of `host`, when the job stopped work on it.
+    #[must_use]
+    pub fn stop_of(&self, host: &str) -> Option<&HostStop> {
         self.stopped
             .iter()
-            .any(|s| s.host.eq_ignore_ascii_case(host))
+            .find(|s| s.host.eq_ignore_ascii_case(host))
     }
 
     /// Records one response (or connect) to `host`: `blocked` is its
@@ -779,6 +797,7 @@ impl HostBlocks {
             host: key,
             consecutive,
             blocked: blocked.clone(),
+            by_count: true,
         };
         self.stopped.push(stop.clone());
         HostVerdict::Stopped(stop)
@@ -786,9 +805,16 @@ impl HostBlocks {
 
     /// Stop one host immediately after the single clearance retry was also
     /// challenged. This is intentionally separate from the configurable
-    /// three-strikes counter: a solve is allowed exactly one retry.
+    /// three-strikes counter: a solve is allowed exactly one retry. A host
+    /// the count already stopped keeps its stop, now terminal (bn-cke4): no
+    /// cleared retry passes it afterwards.
     pub fn stop_after_clearance_retry(&mut self, host: &str, blocked: &Blocked) -> HostVerdict {
-        if self.is_stopped(host) {
+        if let Some(stop) = self
+            .stopped
+            .iter_mut()
+            .find(|s| s.host.eq_ignore_ascii_case(host))
+        {
+            stop.by_count = false;
             return HostVerdict::AlreadyStopped;
         }
         let key = host.to_ascii_lowercase();
@@ -797,6 +823,7 @@ impl HostBlocks {
             host: key,
             consecutive,
             blocked: blocked.clone(),
+            by_count: false,
         };
         self.stopped.push(stop.clone());
         HostVerdict::Stopped(stop)

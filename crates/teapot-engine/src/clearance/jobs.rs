@@ -300,11 +300,88 @@ impl CoalescingSolver {
             let shared = Arc::new(SharedSolve::new(
                 host.to_owned(),
                 compatibility.clone(),
+                request.job.id(),
                 Arc::downgrade(&self.active),
             ));
             active.insert(host.to_owned(), Arc::downgrade(&shared));
             drop(active);
             return Ok(SolveRole::Owner(shared, permit));
+        }
+    }
+
+    /// bn-cke4: attach a challenged send to the solve already running for
+    /// its canonical host, or `None`. Only a send that solve will settle is
+    /// attached: one of the owner's own job, with the same solve parameters
+    /// (the same scheme, host and port, so the same host slot; the same
+    /// URL, vendor and headed mode), that joins the job's solve generation
+    /// as a waiter. Its outcome is the owner's: the cleared retry, or the
+    /// failed-solve rule. "Running" is this solver's own state: a live entry
+    /// in the active map whose result is not yet published. The caller does
+    /// not count an attached answer toward `host-limit`, and
+    /// [`Attached::wait`] holds it (and its host slot) until the solve ends.
+    /// Every other send, of another job, with other parameters, to a plain
+    /// HTTP destination, or whose job's generation is closed, is not
+    /// attached: its answer is counted as any blocked answer.
+    #[must_use]
+    pub fn attach(&self, request: &SolveRequest) -> Option<Attached> {
+        if !super::transport_allows_clearance(&request.destination) {
+            return None;
+        }
+        let host = teapot_store::clearances::canonical_host(&request.destination.host).ok()?;
+        let compatibility = SolveCompatibility::of(request);
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = active.get(&host)?.upgrade()?;
+        let settles = shared.owner == request.job.id()
+            && shared.compatibility == compatibility
+            && shared
+                .result
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none();
+        let permit = if settles {
+            request.job.join_clearance_solve(&host)
+        } else {
+            None
+        };
+        drop(active);
+        let Some(permit) = permit else {
+            // `shared` drops after the active-map lock: its Drop may relock it.
+            drop(shared);
+            return None;
+        };
+        Some(Attached {
+            request: request.clone(),
+            host,
+            shared,
+            permit,
+        })
+    }
+
+    /// A compatible waiter's part of a shared solve: the owner's result,
+    /// with the failure kept in the job and the waiter's permit settled.
+    /// Only the owner receives the clearance for the host's one retry.
+    async fn wait_as_waiter(
+        request: &SolveRequest,
+        host: &str,
+        shared: &SharedSolve,
+        permit: crate::jobs::ClearanceSolvePermit,
+    ) -> Result<Solved, SolveError> {
+        let result = Self::wait_for_shared(request, shared).await;
+        if let Err(error) = &result
+            && error.is_failed_solve()
+        {
+            request
+                .job
+                .record_clearance_solve_failure(host, &error.to_string());
+        }
+        if matches!(&result, Err(SolveError::Unavailable)) {
+            permit.unavailable();
+        } else {
+            permit.complete();
+        }
+        match result {
+            Ok(_) => Err(SolveError::SharedRetryClaimed),
+            Err(error) => Err(error),
         }
     }
 
@@ -361,23 +438,7 @@ impl CoalescingSolver {
         let compatibility = SolveCompatibility::of(&request);
         match self.flight(&request, &host, &compatibility)? {
             SolveRole::Waiter(shared, permit) => {
-                let result = Self::wait_for_shared(&request, &shared).await;
-                if let Err(error) = &result
-                    && error.is_failed_solve()
-                {
-                    request
-                        .job
-                        .record_clearance_solve_failure(&host, &error.to_string());
-                }
-                if matches!(&result, Err(SolveError::Unavailable)) {
-                    permit.unavailable();
-                } else {
-                    permit.complete();
-                }
-                match result {
-                    Ok(_) => Err(SolveError::SharedRetryClaimed),
-                    Err(error) => Err(error),
-                }
+                Self::wait_as_waiter(&request, &host, &shared, permit).await
             }
             SolveRole::Owner(shared, permit) => {
                 let owner = SolveOwner::new(shared);
@@ -730,6 +791,9 @@ struct SharedSolve {
     notify: Notify,
     host: String,
     compatibility: SolveCompatibility,
+    /// bn-cke4: the job whose send started the solve. Only its own sends
+    /// attach uncounted ([`CoalescingSolver::attach`]).
+    owner: crate::stop::JobId,
     active: Weak<Mutex<HashMap<String, Weak<Self>>>>,
 }
 
@@ -737,6 +801,7 @@ impl SharedSolve {
     fn new(
         host: String,
         compatibility: SolveCompatibility,
+        owner: crate::stop::JobId,
         active: Weak<Mutex<HashMap<String, Weak<Self>>>>,
     ) -> Self {
         Self {
@@ -744,6 +809,7 @@ impl SharedSolve {
             notify: Notify::new(),
             host,
             compatibility,
+            owner,
             active,
         }
     }
@@ -766,6 +832,38 @@ impl Drop for SharedSolve {
 enum SolveRole {
     Owner(Arc<SharedSolve>, crate::jobs::ClearanceSolvePermit),
     Waiter(Arc<SharedSolve>, crate::jobs::ClearanceSolvePermit),
+}
+
+/// bn-cke4: a challenged send attached, as a waiter, to the solve of its
+/// own job that was running for its host when its answer came
+/// ([`CoalescingSolver::attach`]).
+pub struct Attached {
+    request: SolveRequest,
+    host: String,
+    shared: Arc<SharedSolve>,
+    permit: crate::jobs::ClearanceSolvePermit,
+}
+
+impl std::fmt::Debug for Attached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attached")
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Attached {
+    /// Wait for the solve to end, or for the job to end, as a waiter of
+    /// [`Solver::solve`] does: [`SolveError::SharedRetryClaimed`] when the
+    /// solve recorded a clearance (the owner sends the one retry), else the
+    /// solve's error.
+    ///
+    /// # Errors
+    ///
+    /// Always: only the owner of a solve gets its clearance.
+    pub async fn wait(self) -> Result<Solved, SolveError> {
+        CoalescingSolver::wait_as_waiter(&self.request, &self.host, &self.shared, self.permit).await
+    }
 }
 
 struct SolveOwner {
@@ -1040,6 +1138,7 @@ mod tests {
         let shared = Arc::new(SharedSolve::new(
             host.clone(),
             compatibility,
+            crate::stop::JobId(1),
             Arc::downgrade(&active),
         ));
         active

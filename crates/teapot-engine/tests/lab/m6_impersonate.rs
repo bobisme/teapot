@@ -484,7 +484,7 @@ pub(super) fn retry_jobs_with_time(
     retry_jobs_with_time_and_host_limit(clock, gate, request_time, 3)
 }
 
-fn retry_jobs_with_time_and_host_limit(
+pub(super) fn retry_jobs_with_time_and_host_limit(
     clock: &teapot_engine::clock::SharedClock,
     gate: &Arc<Gate>,
     request_time: RequestTime,

@@ -1779,7 +1779,14 @@ impl TimingLane {
             return Err(lapsed.into());
         }
         self.job
-            .admit_as(cx, label.into(), &self.target, Some(self.hold.id), None)
+            .admit_as(
+                cx,
+                label.into(),
+                &self.target,
+                Some(self.hold.id),
+                None,
+                false,
+            )
             .await
     }
 
