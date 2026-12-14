@@ -1080,6 +1080,35 @@ done"#;
             }
         }
 
+        /// Waits (bounded) until the tree is whole and still: each of the
+        /// `n` children started has run `exec` and forked its `sleep`
+        /// (`sh -c 'sleep 60; :'` cannot skip the fork), so `n` pairs stand
+        /// and nothing forks or execs again for the next minute. Before
+        /// that, a child is a copy of the root, then a shell that has not
+        /// forked yet, and two readings of `/proc` can see different trees.
+        fn wait_for_settled(&self, n: usize) {
+            let clock = crate::clock::SystemClock::shared();
+            let began = clock.monotonic();
+            loop {
+                let all = sandbox::descendants_in(Path::new("/proc"), self.pid());
+                let sleeping = all
+                    .iter()
+                    .filter(|pid| {
+                        fs::read(format!("/proc/{pid}/cmdline"))
+                            .is_ok_and(|c| c.starts_with(b"sleep\0"))
+                    })
+                    .count();
+                if sleeping == n && all.len() == 2 * n {
+                    return;
+                }
+                assert!(
+                    clock.monotonic().saturating_sub(began) < Duration::from_secs(5),
+                    "no settled tree of {n} children"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         /// Waits (bounded) until a renderer runs under the root: its fork
         /// has run `exec` (before that it is a copy of the root).
         fn wait_for_renderer(&self) {
@@ -1144,7 +1173,9 @@ done"#;
         let mut tree = Tree::new();
         tree.start("o");
         tree.start("r");
-        tree.wait_for(2);
+        // The root is this test's own child, so only its own processes are
+        // under it; the readings are taken once the tree stands still.
+        tree.wait_for_settled(2);
         let mut fast: Vec<u32> = classify_tree(Path::new("/proc"), tree.pid())
             .into_iter()
             .map(|(pid, _)| pid)
@@ -1152,6 +1183,7 @@ done"#;
         let mut slow = sandbox::descendants_in(Path::new("/proc"), tree.pid());
         fast.sort_unstable();
         slow.sort_unstable();
+        assert_eq!(fast.len(), 4, "two shells and their two sleeps");
         assert_eq!(fast, slow);
         assert_eq!(classify_tree(Path::new("/proc"), u32::MAX), []);
     }

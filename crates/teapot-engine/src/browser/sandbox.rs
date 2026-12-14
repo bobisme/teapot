@@ -354,20 +354,22 @@ mod tests {
             .stdin(Stdio::null())
             .spawn()
             .expect("sh");
-        let me = std::process::id();
+        // Read under the shell, not under this process: under `cargo test`
+        // other tests' children share this process's tree (a test's
+        // `--type=renderer` shell would be a renderer here).
+        let root = child.id();
         // The sleep appears once the shell has forked it.
         let mut found = Vec::new();
         for _ in 0..200 {
-            found = descendants(me);
-            if found.len() >= 2 {
+            found = descendants(root);
+            if !found.is_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(found.contains(&child.id()), "{found:?}");
-        assert!(found.len() >= 2, "{found:?}");
-        // Neither is a renderer.
-        assert_eq!(renderers(me), []);
+        assert_eq!(found.len(), 1, "the sleep: {found:?}");
+        // It is not a renderer.
+        assert_eq!(renderers(root), []);
         for pid in descendants(child.id()) {
             if let Some(pid) = i32::try_from(pid)
                 .ok()
