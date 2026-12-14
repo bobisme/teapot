@@ -1,0 +1,434 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "ApiDiffArgs": {
+        "description": "Arguments of `teapot api diff`.",
+        "properties": {
+          "host": {
+            "default": null,
+            "description": "The host to compare (every scheme and port of it), as `sitemap show`\nnames it. Without it, every host an imported description places an\noperation on.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/ApiDiffArgs"
+  },
+  "command": "api diff",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "api.diff",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ApiDiffed": {
+        "description": "What `api diff` compared and found.",
+        "properties": {
+          "both": {
+            "description": "Operations documented and observed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "documented_only": {
+            "description": "Operations documented and observed in no flow.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "documents": {
+            "description": "Imported descriptions read.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "excluded_active": {
+            "description": "Flows not read because teapot's own active work sent them (scan,\nfuzz, race and minimise flows).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "excluded_other": {
+            "description": "Other flows of the hosts compared not read (as `api infer`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flows": {
+            "description": "Flows read as evidence.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "host": {
+            "description": "The host compared (canonical form), when one was named. Target text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "leads": {
+            "description": "Leads raised or merged: one per observed-only operation and parameter\non an origin a description documents.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "leads_not_raised": {
+            "description": "Leads not raised: past the most one comparison raises, or the open\nleads' cap.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "observed_only": {
+            "description": "Operations observed and documented by no description.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "operations": {
+            "description": "Operations in the comparison: every row, listed or not.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "parameters_documented_only": {
+            "description": "Parameters of operations in both that a description names and no flow\ncarried.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "parameters_observed_only": {
+            "description": "Parameters of operations in both that flows carry and no description\nnames.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "parameters_variable": {
+            "description": "Observed query and body names not compared because the name is\nitself variable (an id, a hash), by operation and location.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "parameters_withheld": {
+            "description": "Observed query and body names not compared because they hold a\nsecret, by operation and location (withheld names are one there).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows": {
+            "description": "The operations, ordered by origin, path, method and status, at most\n500.",
+            "items": {
+              "$ref": "#/$defs/DiffOperation"
+            },
+            "type": "array"
+          },
+          "unjoined": {
+            "description": "Operations that cannot be compared.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "documents",
+          "flows",
+          "excluded_active",
+          "excluded_other",
+          "operations",
+          "both",
+          "observed_only",
+          "documented_only",
+          "unjoined",
+          "parameters_observed_only",
+          "parameters_documented_only",
+          "parameters_withheld",
+          "parameters_variable",
+          "leads",
+          "leads_not_raised",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "DiffOperation": {
+        "description": "One operation of the comparison.",
+        "properties": {
+          "documented_only": {
+            "description": "Query and body parameters a description names that no flow carried,\nat most 32, shown as `observed_only` is; `[REDACTED]` is a name\nthat holds a secret. Target text.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "documented_only_count": {
+            "description": "How many there are.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "method": {
+            "description": "The method, upper case.",
+            "type": "string"
+          },
+          "observed_only": {
+            "description": "Query and body parameters the flows carry that no description names\n(`query debug`), at most 32. Target text. A name is shown as it is,\nbut for `%`, `{` and `}`, written `%25`, `%7B` and `%7D`, and a name\nthat is `[REDACTED]`, written `%5BREDACTED%5D`: `{...}` and\n`[REDACTED]` are never a name's own spelling.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "observed_only_count": {
+            "description": "How many there are.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "origin": {
+            "description": "The origin (`https://api.example.test`); empty for a documented\noperation placed on none. Target text.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The path: as the description spells it when one documents it, else\nas `api infer` writes it. Target text.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why an `unjoined` operation cannot be compared: `unplaced` (on no\norigin), `graphql` (a GraphQL field) or `path-too-long`; or, for\n`both`, which parameters were not compared: `body-not-described` (the\ndescription declares a body and names none of its fields: no body\nparameter is compared) or `body-not-read` (a flow's body was cut, was\nnot the JSON, form or multipart body it claimed to be, or is of a\ntype no fields are read from: no documented body parameter is\nclaimed missing; the fields of the bodies read are still compared).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "side": {
+            "description": "For an `unjoined` operation, which side it is from: `documented` or\n`observed`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`both` (documented and observed), `observed-only`, `documented-only`,\nor `unjoined` (it cannot be compared; `reason` says why).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "method",
+          "origin",
+          "path",
+          "observed_only_count",
+          "documented_only_count"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "api": {
+        "$ref": "#/$defs/ApiDiffed"
+      }
+    },
+    "required": [
+      "api",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Compare the imported API descriptions with the operations the flows show"
+}

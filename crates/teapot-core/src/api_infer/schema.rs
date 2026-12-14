@@ -21,7 +21,7 @@ use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor
 
 use super::budget::Budget;
 use super::wire::Wire;
-use super::{InferError, MAX_EXAMPLE, MAX_JSON_DEPTH, Sensitive};
+use super::{InferError, MAX_EXAMPLE, MAX_JSON_DEPTH, Seen, Sensitive};
 use crate::api_doc::ParamType;
 use crate::shape::{self, Location};
 
@@ -244,6 +244,8 @@ pub(super) struct Node {
 #[derive(Debug, Default)]
 pub(super) struct Prop {
     pub(super) node: Node,
+    /// What its key was (bn-3907); a variable key is not a property.
+    pub(super) seen: Seen,
     /// Objects that held it.
     pub(super) present: u64,
     /// The object of its node it was last counted for, by that node's
@@ -469,8 +471,10 @@ impl<'de> Visitor<'de> for At<'_, '_, '_> {
                 }
             } else {
                 // A key that holds a secret is the mark (`wire`); keys that
-                // do fold into one property.
-                let key = ctx.wire.name(&key).into_owned();
+                // do fold into one property, which keeps that it was
+                // withheld (bn-3907).
+                let named = ctx.wire.name(&key);
+                let key = named.text().to_owned();
                 if !node.props.contains_key(&key) {
                     let made = if self.depth == 0 {
                         match ctx.top.as_mut() {
@@ -492,6 +496,7 @@ impl<'de> Visitor<'de> for At<'_, '_, '_> {
                     }
                 }
                 let prop = node.props.entry(key).or_default();
+                prop.seen.add(named, false);
                 if prop.stamp != serial {
                     prop.stamp = serial;
                     prop.present += 1;

@@ -1280,6 +1280,26 @@ pub const TOPICS: &[Topic] = &[
     },
     // M6.5 (notes/m6-5-layout.md): one topic under its owner’s slot.
     // bn-3907: `api`.
+    Topic {
+        name: "api",
+        title: "Compare an API description with what the flows show",
+        summary: "import a description, see what the flows show that it does not document, and what it documents that no flow reached",
+        steps: &[
+            step(
+                "Import the API description you were given (OpenAPI, Swagger, Postman or a saved GraphQL schema)",
+                "teapot api import ./openapi.yaml",
+            ),
+            // bn-3907: api diff.
+            step(
+                "Join its operations with the captured flows' by method, origin and path: observed-only operations and parameters (shadow API) become leads, documented-only ones are what no flow has reached yet",
+                "teapot api diff app.example.test",
+            ),
+            step(
+                "The undocumented endpoints and parameters, as leads",
+                "teapot leads list --rule api.undocumented-endpoint",
+            ),
+        ],
+    },
     // bn-1m2s: `discover`.
     // bn-1645: `tokens` (later token bones add steps to it).
     Topic {

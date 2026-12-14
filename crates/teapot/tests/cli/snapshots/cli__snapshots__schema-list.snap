@@ -1150,6 +1150,14 @@ expression: pretty(&listing)
       "summary": "Write an OpenAPI description of the API the captured flows show"
     },
     {
+      "command": "api diff",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "api.diff",
+      "streaming": false,
+      "summary": "Compare the imported API descriptions with the operations the flows show"
+    },
+    {
       "command": "token decode",
       "destructive": 1,
       "effect": "read-only",

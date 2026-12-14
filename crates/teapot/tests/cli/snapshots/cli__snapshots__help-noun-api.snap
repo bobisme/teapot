@@ -2,11 +2,13 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-import, infer
+diff, import, infer
 
 Usage: teapot api [OPTIONS] <COMMAND>
 
 Commands:
+  diff    Compare the imported API descriptions with the operations the flows
+          show
   import  Import an API description (OpenAPI, Swagger, Postman, GraphQL) as
           known operations
   infer   Write an OpenAPI description of the API the captured flows show

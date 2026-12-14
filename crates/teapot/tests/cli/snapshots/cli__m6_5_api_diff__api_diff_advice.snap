@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/m6_5_api_diff.rs
+expression: lab.scrub(&stderr(&text))
+---
+

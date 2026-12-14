@@ -769,7 +769,7 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/shape/mod.rs", "body_kind", CAP),
     ("teapot-core/src/shape/mod.rs", "word", CAP),
     ("teapot-core/src/shape/params.rs", "cap", CAP),
-    ("teapot-core/src/shape/params.rs", "pair_shape_name", SLICE),
+    ("teapot-core/src/shape/params.rs", "pair_name", SLICE),
     ("teapot-core/src/shape/params.rs", "pairs", CAP),
     (
         "teapot-core/src/multipart.rs",
@@ -923,7 +923,10 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         SLICE,
     ),
     ("teapot-engine/src/stream.rs", "poll_client_gone", SLICE),
-    ("teapot-engine/src/leads/mod.rs", "raise_job", SLICE),
+    ("teapot-engine/src/leads/mod.rs", "raise_rows", SLICE),
+    // bn-3907: caps the description and flow text the diff shows as data
+    // (a path, an origin, a parameter), already redacted, to a fixed size.
+    ("teapot-engine/src/commands/api_diff.rs", "cut", DATA),
     ("teapot-engine/src/leads/mod.rs", "publish_lead_flows", LIST),
     (
         "teapot-engine/src/enforce/launcher.rs",

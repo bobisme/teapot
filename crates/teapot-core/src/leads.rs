@@ -40,7 +40,13 @@
 //! Ties (the same rank) are broken by the store's `ORDER BY rank DESC, id`:
 //! the older lead (the smaller id) first.
 //!
-//! Owner: bn-2l53 (M5, notes/m5-layout.md).
+//! # Lead kinds raised outside the rules
+//!
+//! [`api`] holds the kinds `teapot api diff` raises (bn-3907): their stable
+//! rule ids, weights and the endpoint key they merge by.
+//!
+//! Owner: bn-2l53 (M5, notes/m5-layout.md); [`api`] bn-3907 (M6.5,
+//! notes/m6-5-layout.md).
 
 pub use crate::findings::{DismissScope, LeadKey, LeadSource, LeadState, TestKind, lead_key};
 
@@ -81,9 +87,100 @@ pub fn rank(weight: u8, rule_endpoints: u64, tested: bool) -> f64 {
     f64::from(weight) * rarity_factor(rule_endpoints) * tested_factor(tested)
 }
 
+/// bn-3907: the lead kinds `teapot api diff` raises (plan 9.11, "Diff").
+///
+/// An operation that captured flows show and no imported description
+/// documents is a lead of [`UNDOCUMENTED_ENDPOINT`]; a query or body
+/// parameter that flows of a documented operation carry and its
+/// descriptions do not name is a lead of [`UNDOCUMENTED_PARAMETER`], its
+/// point `<location>:<name>`. The ids are stored in `leads.rule` and never
+/// change.
+///
+/// Such an operation is not one site-map shape (it folds the flows of
+/// several shapes, `core::api_infer`), so its leads merge by
+/// [`endpoint_key`]: the same method, origin and joined path give the same
+/// key, and a repeated comparison merges into the same rows.
+pub mod api {
+    use std::fmt::Write as _;
+
+    use sha2::{Digest, Sha256};
+
+    /// The rule id of an operation observed but not documented.
+    pub const UNDOCUMENTED_ENDPOINT: &str = "api.undocumented-endpoint";
+
+    /// The rule id of a parameter observed but not documented.
+    pub const UNDOCUMENTED_PARAMETER: &str = "api.undocumented-parameter";
+
+    /// Every kind, in the order they are raised.
+    pub const KINDS: [&str; 2] = [UNDOCUMENTED_ENDPOINT, UNDOCUMENTED_PARAMETER];
+
+    /// Weight of [`UNDOCUMENTED_ENDPOINT`] (1 to 10): a shadow endpoint.
+    pub const ENDPOINT_WEIGHT: u8 = 5;
+
+    /// Weight of [`UNDOCUMENTED_PARAMETER`] (1 to 10).
+    pub const PARAMETER_WEIGHT: u8 = 4;
+
+    /// The prefix of an [`endpoint_key`]: not a site-map shape key (`s1-`).
+    pub const ENDPOINT_KEY_PREFIX: &str = "api1-";
+
+    /// The endpoint key of an operation.
+    ///
+    /// [`ENDPOINT_KEY_PREFIX`] and the first 128 bits of the SHA-256 of
+    /// `method`, `scheme`, `host`, `port` and the joined `path`, each
+    /// written after its length so no text can pass for another split, in
+    /// lower-case hex.
+    #[must_use]
+    pub fn endpoint_key(method: &str, scheme: &str, host: &str, port: u16, path: &str) -> String {
+        let mut text = String::from("teapot-api-endpoint 1");
+        for part in [method, scheme, host, &port.to_string(), path] {
+            let _ = write!(text, "\n{}:{part}", part.len());
+        }
+        let digest = Sha256::digest(text.as_bytes());
+        let mut key = String::from(ENDPOINT_KEY_PREFIX);
+        for byte in digest.iter().take(16) {
+            let _ = write!(key, "{byte:02x}");
+        }
+        key
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_api_endpoint_key_is_stable_and_tells_its_parts_apart() {
+        let key = api::endpoint_key("GET", "https", "api.example.test", 443, "/v1/orders/{*}");
+        // Pinned: a change to the key splits every stored API lead.
+        assert_eq!(key, "api1-8cf0f864a30f9c6fae48d6460eb6ccf5");
+        assert!(key.starts_with(api::ENDPOINT_KEY_PREFIX));
+        assert_eq!(key.len(), api::ENDPOINT_KEY_PREFIX.len() + 32);
+        let others = [
+            api::endpoint_key("POST", "https", "api.example.test", 443, "/v1/orders/{*}"),
+            api::endpoint_key("GET", "http", "api.example.test", 443, "/v1/orders/{*}"),
+            api::endpoint_key("GET", "https", "api2.example.test", 443, "/v1/orders/{*}"),
+            api::endpoint_key("GET", "https", "api.example.test", 8443, "/v1/orders/{*}"),
+            api::endpoint_key("GET", "https", "api.example.test", 443, "/v1/orders"),
+            // No text can move one part into the next.
+            api::endpoint_key(
+                "GET",
+                "https\n16:api.example.test",
+                "",
+                443,
+                "/v1/orders/{*}",
+            ),
+            api::endpoint_key(
+                "GET",
+                "https",
+                "api.example.test\n3:443",
+                443,
+                "/v1/orders/{*}",
+            ),
+        ];
+        for other in others {
+            assert_ne!(key, other);
+        }
+    }
 
     #[test]
     fn a_rare_pattern_outranks_a_common_one_of_the_same_weight() {

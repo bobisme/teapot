@@ -11,7 +11,7 @@ Usage: teapot [OPTIONS] <COMMAND>
        teapot [--project <DIR>]
 
 Commands:
-  api         import, infer
+  api         diff, import, infer
   authz       compare, matrix
   baselines   diff, export, import, list, save, show
   browser     Launch a browser that uses the proxy and trusts the CA

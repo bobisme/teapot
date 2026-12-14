@@ -102,12 +102,23 @@ pub fn cap(mut text: String, max: usize) -> String {
     text
 }
 
-/// The name the key uses for a query, form or multipart name: a name that
-/// is itself variable is `{id}`, and bracket indexes are `[]`
+/// What a query, form or multipart name is to the shape key (bn-3907):
+/// the one decision [`pair_shape_name`] spells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairName {
+    /// The name is itself variable (an id, a hash): the key writes `{id}`.
+    Variable,
+    /// A literal name, bracket indexes written `[]`; it may hold any
+    /// character, `{` and `}` included.
+    Literal(String),
+}
+
+/// What the query, form or multipart name `name` (as sent, decoded) is:
+/// variable, or literal with its bracket indexes collapsed
 /// (`items[0][qty]` is `items[][qty]`).
-fn pair_shape_name(name: &str) -> String {
+pub fn pair_name(name: &str) -> PairName {
     if is_variable_name(name.as_bytes()) {
-        return "{id}".to_owned();
+        return PairName::Variable;
     }
     let mut out = String::with_capacity(name.len());
     let mut rest = name;
@@ -124,7 +135,16 @@ fn pair_shape_name(name: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    PairName::Literal(out)
+}
+
+/// The name the key uses for a query, form or multipart name: a variable
+/// name is `{id}`, a literal one its [`pair_name`].
+fn pair_shape_name(name: &str) -> String {
+    match pair_name(name) {
+        PairName::Variable => "{id}".to_owned(),
+        PairName::Literal(name) => name,
+    }
 }
 
 /// Path parameters: one per templated segment, named `{id}@3` (the
@@ -439,6 +459,38 @@ pub fn graphql_name(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bn-3907: `pair_name` of a listed name is the kind its shape name
+    /// spells, so a literal `{id}` and a variable name are told apart, and
+    /// the cut to `MAX_NAME` keeps the kind.
+    #[test]
+    fn the_pair_name_of_a_listed_name_is_the_kind_its_shape_name_spells() {
+        let long = "ab".repeat(200);
+        let raw = format!("debug%7Bmode%7D=1&%7Bid%7D=2&12345=3&{long}=4&%5BREDACTED%5D=5&a[0]=6");
+        let mut out = Collector::new();
+        query(&mut out, raw.as_bytes());
+        let kinds: Vec<(PairName, String)> = out
+            .params
+            .iter()
+            .map(|p| (pair_name(&p.name), p.shape_name.clone()))
+            .collect();
+        let literal = |s: &str| PairName::Literal(s.to_owned());
+        assert_eq!(
+            kinds,
+            [
+                (literal("debug{mode}"), "debug{mode}".to_owned()),
+                (literal("{id}"), "{id}".to_owned()),
+                (PairName::Variable, "{id}".to_owned()),
+                (PairName::Variable, "{id}".to_owned()),
+                (literal("[REDACTED]"), "[REDACTED]".to_owned()),
+                (literal("a[]"), "a[]".to_owned()),
+            ]
+        );
+        assert!(
+            out.params[3].name.len() < long.len(),
+            "the long name was cut"
+        );
+    }
 
     #[test]
     fn bracket_indexes_collapse() {

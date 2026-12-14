@@ -598,6 +598,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "reads captured flows and may write an operator-chosen description file; it sends nothing and changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
     ),
     // bn-3907: api diff (raises leads).
+    (
+        "api.diff",
+        "compares imported API descriptions with captured flows and raises leads for what is undocumented; it sends nothing and changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
+    ),
     // bn-2bvs: params discover.
     // bn-2znx: token edit|sign --output (and --apply of bn-2r2w).
     // bn-1hvi: token attack.

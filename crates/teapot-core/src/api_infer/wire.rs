@@ -13,7 +13,9 @@
 //! - a path segment becomes the placeholder [`SECRET_SEGMENT`], as an
 //!   identifier becomes `{id}`: the path keeps its shape and its parameter;
 //! - a name or a session label becomes [`MASK`], the mark the export and
-//!   the examples use: the place stays and says a name was withheld;
+//!   the examples use: the place stays and says a name was withheld. The
+//!   folded state keeps that it was withheld ([`Named`]), so a literal
+//!   name spelled `[REDACTED]` is not taken for one (bn-3907);
 //! - a media type becomes [`REDACTED_MEDIA`], so the content map stays a map
 //!   of media types; its body is not described;
 //! - a host is not written: no title names it, no server is written, and the
@@ -34,6 +36,25 @@ pub const SECRET_SEGMENT: &str = "{secret}";
 
 /// The media type written for one that holds a secret.
 pub const REDACTED_MEDIA: &str = "application/x-redacted";
+
+/// What [`Wire::name`] made of a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Named<'a> {
+    /// Shown as it is, whatever it spells.
+    Shown(&'a str),
+    /// It holds a secret: written [`MASK`].
+    Withheld,
+}
+
+impl<'a> Named<'a> {
+    /// The text written: the name, or [`MASK`].
+    pub(super) const fn text(self) -> &'a str {
+        match self {
+            Self::Shown(text) => text,
+            Self::Withheld => MASK,
+        }
+    }
+}
 
 /// The judge of wire text (module docs).
 #[derive(Debug, Clone, Copy)]
@@ -57,12 +78,14 @@ impl Wire {
         }
     }
 
-    /// A name, key or session label: itself, or [`MASK`].
-    pub(super) fn name(self, text: &str) -> Cow<'_, str> {
+    /// A name, key or session label: shown as it is, or withheld (written
+    /// [`MASK`]). bn-3907: the decision is the value, so a literal
+    /// `[REDACTED]` is [`Named::Shown`].
+    pub(super) fn name(self, text: &str) -> Named<'_> {
         if self.holds_secret(text) {
-            Cow::Borrowed(MASK)
+            Named::Withheld
         } else {
-            Cow::Borrowed(text)
+            Named::Shown(text)
         }
     }
 

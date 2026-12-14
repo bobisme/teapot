@@ -325,6 +325,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-2u1k: api infer.
     Registry::register::<teapot_api::commands::api_infer::ApiInfer>,
     // bn-3907: api diff.
+    Registry::register::<teapot_api::commands::api_diff::ApiDiff>,
     // bn-1m2s: discovery results.
     // bn-1645: token decode.
     Registry::register::<teapot_api::commands::token::TokenDecode>,
@@ -579,6 +580,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-2u1k: api infer.
     Registry::register::<teapot_api::commands::api_infer::ApiInfer>,
     // bn-3907: api diff.
+    Registry::register::<teapot_api::commands::api_diff::ApiDiff>,
     // bn-2bvs: params discover.
     // bn-1m2s: discovery results, if a command is needed.
     // bn-1645: token decode.
@@ -709,6 +711,8 @@ pub mod intercept_ws;
 pub mod api_import;
 // bn-2u1k: api infer.
 pub mod api_infer;
+// bn-3907: api diff.
+pub mod api_diff;
 // bn-i3c1: baselines save|list|show|export|import.
 pub mod baselines;
 // bn-3rkk: baselines diff.

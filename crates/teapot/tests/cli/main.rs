@@ -144,5 +144,7 @@ mod m6_5_api_crawl;
 mod m6_5_api_import;
 // bn-2u1k: api infer.
 mod m6_5_api_infer;
+// bn-3907: api diff.
+mod m6_5_api_diff;
 mod m6_5_baselines;
 mod m6_5_baselines_diff;

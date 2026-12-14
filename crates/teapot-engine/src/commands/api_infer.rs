@@ -51,8 +51,9 @@
 //!
 //! # Seams
 //!
-//! `api diff` (bn-3907) reads the same flows the same way: call [`infer`]
-//! and compare `Inferred::operations` with the imported operations.
+//! `api diff` (bn-3907) reads the same flows the same way: [`read`] with a
+//! [`Sink`] that keeps one [`Inferrer`] per origin, under one budget for
+//! all of them (`commands::api_diff`).
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -110,6 +111,11 @@ pub enum InferFailure {
     Infer(InferError),
     /// Reading the store.
     Query(QueryError),
+    /// bn-3907: more origins than a reading keeps apart.
+    TooManyOrigins {
+        /// The limit.
+        limit: usize,
+    },
 }
 
 impl From<InferError> for InferFailure {
@@ -169,6 +175,62 @@ fn body(
     }))
 }
 
+/// The redaction rules every reading uses: the site map's (module docs,
+/// "Samples").
+pub const RULES: Rules = Rules {
+    sample: sample_is_sensitive,
+    secret: text_is_secret,
+};
+
+/// Where [`read`] folds the flows it admits. `api infer` folds a host into
+/// one [`Inferrer`]; `api diff` (bn-3907) keeps one per origin.
+pub trait Sink {
+    /// Whether a flow to `host` that is not read is counted in [`Read`].
+    fn counted(&self, host: Option<&str>) -> bool;
+
+    /// The inferrer a readable flow of `summary` (to `host`) folds into,
+    /// charged before anything else of the flow is read; `None` leaves the
+    /// flow out, uncounted.
+    ///
+    /// # Errors
+    ///
+    /// A limit passed.
+    fn inferrer(
+        &mut self,
+        summary: &Summary,
+        host: &str,
+    ) -> Result<Option<&mut Inferrer>, InferFailure>;
+
+    /// After a flow was folded into the inferrer [`Sink::inferrer`] gave:
+    /// the bytes of its bodies read.
+    ///
+    /// # Errors
+    ///
+    /// A limit passed.
+    fn folded(&mut self, body_bytes: u64) -> Result<(), InferFailure> {
+        let _ = body_bytes;
+        Ok(())
+    }
+}
+
+/// `api infer`'s sink: one host, named or the only one.
+struct OneHost {
+    inferrer: Inferrer,
+    named: Option<String>,
+}
+
+impl Sink for OneHost {
+    fn counted(&self, host: Option<&str>) -> bool {
+        self.named
+            .as_deref()
+            .is_none_or(|named| host.is_some_and(|h| canonical_host(h) == named))
+    }
+
+    fn inferrer(&mut self, _: &Summary, host: &str) -> Result<Option<&mut Inferrer>, InferFailure> {
+        Ok(self.inferrer.admit(host)?.then_some(&mut self.inferrer))
+    }
+}
+
 /// Reads the flows of `host` (or of the one host) from `reader` and folds
 /// them, under `limits` (module docs, "Reading").
 ///
@@ -180,14 +242,23 @@ pub fn infer(
     host: Option<&str>,
     limits: Limits,
 ) -> Result<(Inferred, Read), InferFailure> {
+    let mut sink = OneHost {
+        inferrer: Inferrer::new(host, limits, RULES),
+        named: host.map(canonical_host),
+    };
+    let read = read(reader, &mut sink)?;
+    Ok((sink.inferrer.finish(), read))
+}
+
+/// Reads every flow from `reader`, oldest first, and folds each readable
+/// one into the inferrer `sink` gives for it (module docs, "Reading").
+///
+/// # Errors
+///
+/// A limit passed, or the store unreadable.
+pub fn read(reader: &FlowReader, sink: &mut impl Sink) -> Result<Read, InferFailure> {
     let filter = parse_filter(LIST_FILTER)?;
     let compared = parse_filter(COMPARED_FILTER)?;
-    let rules = Rules {
-        sample: sample_is_sensitive,
-        secret: text_is_secret,
-    };
-    let named = host.map(canonical_host);
-    let mut inferrer = Inferrer::new(host, limits, rules);
     let mut read = Read::default();
     let mut after = None;
     loop {
@@ -204,12 +275,7 @@ pub fn infer(
         for summary in &page.flows {
             let verdict = readable(summary);
             // With a host named, what is counted as left out is its flows only.
-            let counted = named.as_deref().is_none_or(|named| {
-                summary
-                    .host
-                    .as_deref()
-                    .is_some_and(|h| canonical_host(h) == named)
-            });
+            let counted = sink.counted(summary.host.as_deref());
             match verdict {
                 Ok(()) => {}
                 Err(_) if !counted => continue,
@@ -226,11 +292,12 @@ pub fn infer(
                 read.excluded_other += 1;
                 continue;
             };
-            if !inferrer.admit(raw_host)? {
+            let Some(inferrer) = sink.inferrer(summary, raw_host)? else {
                 continue;
-            }
-            if !fold(reader, &compared, summary, &mut inferrer)? {
-                read.excluded_other += 1;
+            };
+            match fold(reader, &compared, summary, inferrer)? {
+                Some(bytes) => sink.folded(bytes)?,
+                None => read.excluded_other += 1,
             }
         }
         match page.next {
@@ -238,24 +305,24 @@ pub fn infer(
             None => break,
         }
     }
-    Ok((inferrer.finish(), read))
+    Ok(read)
 }
 
-/// Reads one admitted flow and folds it; `false` when it has no request to
-/// read.
+/// Reads one admitted flow and folds it: the body bytes read, or `None`
+/// when it has no request to read.
 fn fold(
     reader: &FlowReader,
     compared: &Filter,
     summary: &Summary,
     inferrer: &mut Inferrer,
-) -> Result<bool, InferFailure> {
+) -> Result<Option<u64>, InferFailure> {
     let id = summary.id;
     let Some(flow) = reader.lineage(id)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let (Some(destination), Some(line)) = (flow.destination.as_ref(), flow.request.line.as_ref())
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let request_body = if summary.req_size.is_some_and(|n| n > 0) {
         body(reader, id, MessageKind::Request)?
@@ -269,6 +336,10 @@ fn fold(
     } else {
         None
     };
+    let body_bytes = [&request_body, &response_body]
+        .iter()
+        .filter_map(|b| b.as_ref().map(|(bytes, _)| bytes.len() as u64))
+        .sum();
     // bn-10kq: a comparison's own sends are not their session's traffic.
     let session = match summary.session.as_deref().filter(|s| !s.is_empty()) {
         Some(session) if !reader.matches_id(id, compared)? => Some(session),
@@ -300,7 +371,7 @@ fn fold(
         session,
         response,
     })?;
-    Ok(true)
+    Ok(Some(body_bytes))
 }
 
 // ---- Errors -----------------------------------------------------------------------
@@ -335,6 +406,10 @@ fn failure(error: InferFailure) -> CommandError {
     match error {
         InferFailure::Infer(e) => infer_error(&e),
         InferFailure::Query(e) => query_error(e),
+        InferFailure::TooManyOrigins { limit } => CommandError::usage(
+            "api-infer-too-many-origins",
+            format!("the flows are on more than {limit} origins; nothing was written"),
+        ),
     }
 }
 

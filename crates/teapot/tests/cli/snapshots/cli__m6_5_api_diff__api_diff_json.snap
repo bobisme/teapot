@@ -1,0 +1,131 @@
+---
+source: crates/teapot/tests/cli/m6_5_api_diff.rs
+expression: "serde_json::to_string_pretty(&value).expect(\"json\")"
+---
+{
+  "advice": [
+    {
+      "command": "teapot leads list --rule api.undocumented-endpoint --project PROJECT",
+      "level": "info",
+      "message": "teapot leads list --rule api.undocumented-endpoint --project PROJECT",
+      "type": "next"
+    }
+  ],
+  "api": {
+    "both": 5,
+    "documented_only": 1,
+    "documents": 3,
+    "excluded_active": 0,
+    "excluded_other": 0,
+    "flows": 7,
+    "leads": 3,
+    "leads_not_raised": 0,
+    "observed_only": 2,
+    "operations": 10,
+    "parameters_documented_only": 2,
+    "parameters_observed_only": 2,
+    "parameters_variable": 0,
+    "parameters_withheld": 0,
+    "rows": [
+      {
+        "documented_only_count": 0,
+        "method": "GET",
+        "observed_only_count": 0,
+        "origin": "",
+        "path": "/base/health",
+        "reason": "unplaced",
+        "side": "documented",
+        "status": "unjoined"
+      },
+      {
+        "documented_only_count": 0,
+        "method": "GET",
+        "observed_only_count": 0,
+        "origin": "http://api.example.test",
+        "path": "/v1/orders/{id}",
+        "status": "observed-only"
+      },
+      {
+        "documented_only_count": 0,
+        "method": "GET",
+        "observed_only_count": 0,
+        "origin": "https://api.example.test",
+        "path": "/v1/admin/users",
+        "status": "observed-only"
+      },
+      {
+        "documented_only_count": 0,
+        "method": "GET",
+        "observed_only_count": 0,
+        "origin": "https://api.example.test",
+        "path": "/v1/items/42",
+        "status": "both"
+      },
+      {
+        "documented_only": [
+          "query api_key"
+        ],
+        "documented_only_count": 1,
+        "method": "GET",
+        "observed_only_count": 0,
+        "origin": "https://api.example.test",
+        "path": "/v1/orders",
+        "status": "documented-only"
+      },
+      {
+        "documented_only_count": 0,
+        "method": "POST",
+        "observed_only_count": 0,
+        "origin": "https://api.example.test",
+        "path": "/v1/orders",
+        "status": "both"
+      },
+      {
+        "documented_only": [
+          "query fields",
+          "query [REDACTED]"
+        ],
+        "documented_only_count": 2,
+        "method": "GET",
+        "observed_only": [
+          "query debug"
+        ],
+        "observed_only_count": 1,
+        "origin": "https://api.example.test",
+        "path": "/v1/orders/{orderId}",
+        "status": "both"
+      },
+      {
+        "documented_only_count": 0,
+        "method": "GET",
+        "observed_only_count": 0,
+        "origin": "https://api.example.test",
+        "path": "/v1/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/s16/s17/s18/s19/s20/s21/s22/s23/s24/s25/s26/s27/s28/s29/s30/s31/s32/s33",
+        "reason": "path-too-long",
+        "side": "documented",
+        "status": "unjoined"
+      },
+      {
+        "documented_only_count": 0,
+        "method": "POST",
+        "observed_only_count": 0,
+        "origin": "https://api.example.test",
+        "path": "/v1/upload",
+        "reason": "body-not-described",
+        "status": "both"
+      },
+      {
+        "documented_only_count": 0,
+        "method": "GET",
+        "observed_only": [
+          "query limit"
+        ],
+        "observed_only_count": 1,
+        "origin": "https://shop.example.test",
+        "path": "/v1/orders/{id}",
+        "status": "both"
+      }
+    ],
+    "unjoined": 2
+  }
+}

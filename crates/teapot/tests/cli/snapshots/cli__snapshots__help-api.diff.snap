@@ -1,0 +1,105 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Compare the imported API descriptions with the operations the flows show
+
+Usage: teapot api diff [OPTIONS] [HOST]
+
+Arguments:
+  [HOST]  The host to compare (every scheme and port of it), as `sitemap show`
+          names it. Without it, every host an imported description places an
+          operation on.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+Joins the operations of every imported API description (`api import`) with the
+operations the captured flows show (as `api infer` reads them) and lists each
+one as both, observed-only, documented-only or unjoined.
+
+The join key is the method, the origin (scheme, host and port) and the path with
+each placeholder segment as one wildcard: `/pets/{petId}` on a description and
+`/pets/42` in a flow are one operation, `/pets` and `/pets/42` are not, and
+nothing else matches (no prefix, no case folding).
+
+The evidence for an operation is the flows `api infer` reads: proxied, replayed
+and crawled flows that are complete, not refused, not the browser's own calls
+and not sent by teapot's scans, fuzzing, races or minimisation, on that origin,
+with that method and path. Documented-only means no such flow.
+
+For an operation in both, the query and body parameters are compared by name;
+path parameters are not (the path already matched), nor headers and cookies
+(teapot records only some headers, and cookies belong to the session), nor a
+name the flows' redaction withheld or one that is itself variable (an id or a
+hash; both are counted).
+
+A body the description declares without naming its fields is not compared, and
+when a flow's body was not read (cut, invalid, or of a type no fields are read
+from) no documented body field is claimed missing.
+
+A name is shown with `%`, `{` and `}` percent-encoded, so `{...}` and
+`[REDACTED]` are never a name's own spelling. Unjoined operations cannot be
+compared and say why: a documented operation on no origin (unplaced), a GraphQL
+field, or a path past 32 segments.
+
+Each observed-only operation and each observed-only parameter of an operation in
+both raises a lead (api.undocumented-endpoint, api.undocumented-parameter) when
+its origin is one a description documents, at most 200 a run; a repeated
+comparison merges into the same leads.
+
+Text from the descriptions and the flows is shown only when the export redaction
+rules find no secret in it (else `{secret}` for a path segment, `[REDACTED]` for
+a name or host), and examples are never shown. Without HOST, the hosts compared
+are those the descriptions place operations on.
+
+The reading has limits, charged as rows and flows are read: 50,000 imported
+operations, 100,000 flows, 256 MiB of bodies, 2,000 observed operations, 256
+origins; past one, nothing is compared and no lead is raised. The list holds 500
+operations and 32 parameters each; the counts are always whole. Nothing is sent.
+
+It works with no engine running.
+
+Examples:
+  # Compare one host with its imported descriptions
+  teapot api diff app.example.test
+
+  # Compare every host the descriptions name
+  teapot api diff
+
+Agent workflow:
+  # Import the description
+  teapot api import ./openapi.yaml
+
+  # Compare it with what the flows show
+  teapot api diff app.example.test --json
+  {"api":{"host":"app.example.test","documents":1,"flows":42,"excluded_active":0,"excluded_other":0,"operations":12,"both":9,"observed_only":1,"documented_only":2,"unjoined":0,"parameters_observed_only":1,"parameters_documented_only":3,"parameters_withheld":0,"parameters_variable":1,"leads":2,"leads_not_raised":0,"rows":[...]},"advice":[...]}
+
+  # Look at the undocumented endpoints and parameters
+  teapot leads list --rule api.undocumented-endpoint
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

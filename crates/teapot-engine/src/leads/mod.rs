@@ -317,6 +317,81 @@ fn open_leads(conn: &teapot_store::annotate::Connection) -> Result<Vec<LeadRow>,
     )?)
 }
 
+/// Raises `news` on `conn` (module docs, "The cap"): merges each by its key,
+/// drops a new distinct lead past [`MAX_LEADS`], and re-ranks every open
+/// lead of each rule in `rules`. Adds to `marked` the flows whose lead mark
+/// changed (bn-2nmj), also when it fails part way (each raise commits on
+/// its own), for the caller to publish. bn-3907: `api diff` raises its
+/// built rows through this too.
+///
+/// # Errors
+///
+/// [`store::LeadError`].
+pub(crate) fn raise_rows(
+    conn: &mut teapot_store::annotate::Connection,
+    news: &[NewLead],
+    rules: &[&str],
+    marked: &mut Vec<FlowId>,
+) -> Result<RaiseOutcome, store::LeadError> {
+    let mut open = open_lead_count(conn)?;
+    let mut out = RaiseOutcome::default();
+    // bn-2nmj: flows newly linked to a lead that is open.
+    for nl in news {
+        let existing = store::get_by_key(conn, &nl.key())?;
+        if existing.is_none() && open >= MAX_LEADS {
+            out.capped += 1;
+            continue;
+        }
+        let linked_before = match &existing {
+            Some(row) => store::flows_of(conn, row.id)?,
+            None => Vec::new(),
+        };
+        let raised = store::raise(conn, nl)?;
+        if raised.new {
+            open += 1;
+        }
+        if existing
+            .as_ref()
+            .is_some_and(|lead| lead.state == teapot_core::findings::LeadState::Open)
+            && raised.state != teapot_core::findings::LeadState::Open
+        {
+            marked.extend(linked_before.iter().copied());
+        }
+        if raised.state == teapot_core::findings::LeadState::Open && raised.flows_linked > 0 {
+            let start = marked.len();
+            marked.extend(
+                nl.flows
+                    .iter()
+                    .copied()
+                    .filter(|f| !linked_before.contains(f)),
+            );
+            let linked_after = store::flows_of(conn, raised.id)?;
+            marked.truncate(start);
+            marked.extend(
+                linked_after
+                    .into_iter()
+                    .filter(|f| !linked_before.contains(f)),
+            );
+        }
+        out.raised.push(raised);
+    }
+    // The rule's rarity changed if a new endpoint appeared; re-rank every
+    // open lead of the rule.
+    for rule in rules {
+        let rule_leads = store::list(
+            conn,
+            &store::LeadQuery {
+                states: &[teapot_core::findings::LeadState::Open],
+                rule: Some(rule),
+                limit: MAX_LEADS,
+                ..store::LeadQuery::default()
+            },
+        )?;
+        rerank_leads(conn, &rule_leads)?;
+    }
+    Ok(out)
+}
+
 /// Builds the same writer operation for synchronous and async callers.
 fn raise_job(
     news: Vec<NewLead>,
@@ -332,64 +407,7 @@ fn raise_job(
 + 'static {
     move |conn, _, _, _| {
         let mut marked: Vec<FlowId> = Vec::new();
-        let result = (|| {
-            let mut open = open_lead_count(conn)?;
-            let mut out = RaiseOutcome::default();
-            // bn-2nmj: flows newly linked to a lead that is open.
-            for nl in &news {
-                let existing = store::get_by_key(conn, &nl.key())?;
-                if existing.is_none() && open >= MAX_LEADS {
-                    out.capped += 1;
-                    continue;
-                }
-                let linked_before = match &existing {
-                    Some(row) => store::flows_of(conn, row.id)?,
-                    None => Vec::new(),
-                };
-                let raised = store::raise(conn, nl)?;
-                if raised.new {
-                    open += 1;
-                }
-                if existing
-                    .as_ref()
-                    .is_some_and(|lead| lead.state == teapot_core::findings::LeadState::Open)
-                    && raised.state != teapot_core::findings::LeadState::Open
-                {
-                    marked.extend(linked_before.iter().copied());
-                }
-                if raised.state == teapot_core::findings::LeadState::Open && raised.flows_linked > 0
-                {
-                    let start = marked.len();
-                    marked.extend(
-                        nl.flows
-                            .iter()
-                            .copied()
-                            .filter(|f| !linked_before.contains(f)),
-                    );
-                    let linked_after = store::flows_of(conn, raised.id)?;
-                    marked.truncate(start);
-                    marked.extend(
-                        linked_after
-                            .into_iter()
-                            .filter(|f| !linked_before.contains(f)),
-                    );
-                }
-                out.raised.push(raised);
-            }
-            // The rule's rarity changed if a new endpoint appeared;
-            // re-rank every open lead of the rule.
-            let rule_leads = store::list(
-                conn,
-                &store::LeadQuery {
-                    states: &[teapot_core::findings::LeadState::Open],
-                    rule: Some(&rule),
-                    limit: MAX_LEADS,
-                    ..store::LeadQuery::default()
-                },
-            )?;
-            rerank_leads(conn, &rule_leads)?;
-            Ok(out)
-        })();
+        let result = raise_rows(conn, &news, &[rule.as_str()], &mut marked);
         Leads::publish_lead_flows(&bus, marked.clone());
         teapot_store::writer::WriterJobOutcome::changed(result, marked)
     }

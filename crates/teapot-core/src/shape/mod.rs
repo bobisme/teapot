@@ -1047,6 +1047,24 @@ pub fn is_variable_name(name: &str) -> bool {
     path::is_variable_name(name.as_bytes())
 }
 
+pub use params::PairName;
+
+/// bn-3907: what a query, form or multipart name is to the shape key.
+///
+/// [`Param::shape_name`] spells it: [`PairName::Variable`] is written
+/// `{id}`, a [`PairName::Literal`] as it is, so a literal name `{id}` and a
+/// variable name share a spelling but not a kind. `name` is
+/// [`Param::name`]: its cut to [`MAX_NAME`] keeps the kind, as every name
+/// longer than the longest literal segment (96 bytes) is variable.
+#[must_use]
+pub fn pair_name(name: &str) -> PairName {
+    params::pair_name(name)
+}
+
+// A name cut to `MAX_NAME` is still past the longest literal segment, so it
+// is variable before and after the cut (`pair_name`).
+const _: () = assert!(MAX_NAME > path::LONG_SEGMENT);
+
 /// bn-2u1k: `%XX` decoded to its byte, as path segments are decoded (`+`
 /// stays): `core::api_infer` judges a segment's decoded text too.
 #[must_use]

@@ -85,7 +85,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use budget::Budget;
 use schema::{Ctx, Example, Node, Rank, Scalar, Shown};
-use wire::Wire;
+use wire::{Named, Wire};
 pub use wire::{REDACTED_MEDIA, SECRET_SEGMENT};
 
 use crate::api_doc::{self, ExampleSource, Location as DocLocation, Operation, Origin, ParamType};
@@ -282,6 +282,92 @@ pub struct Skipped {
     pub bodies: u64,
 }
 
+/// What one name the flows carried is (bn-3907).
+///
+/// It is the decision of the step that made it, not read back from its
+/// spelling. [`Operation::params`]
+/// writes a [`Self::Withheld`] name [`MASK`] and a [`Self::Variable`] one
+/// `{id}`; a literal name may spell either, and is still literal.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Name {
+    /// The name as the flows carried it (decoded, bracket indexes `[]`).
+    Literal(String),
+    /// The name is itself variable (`shape::pair_name`).
+    Variable,
+    /// The name holds a secret (`wire`): it is not given.
+    Withheld,
+}
+
+/// Why a request body was not read for its fields (bn-3907).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NotRead {
+    /// Not captured whole, or over [`MAX_BODY`].
+    Cut,
+    /// Not the JSON, form or multipart body it claimed to be, or doubtful.
+    Invalid,
+    /// Of a media type no fields are read from.
+    Media,
+}
+
+/// Whether an operation's request bodies were read for their fields
+/// (bn-3907).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestBody {
+    /// No flow of the operation carried a body.
+    Absent,
+    /// Every body was read: the body parameters are all their fields.
+    Read,
+    /// At least one body was not read (the least reason): the body
+    /// parameters are the fields of the others only.
+    NotRead(NotRead),
+}
+
+/// One observed operation with what its spelling cannot say (bn-3907):
+/// what each name is, and whether its bodies were read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observed {
+    /// The operation, as [`Inferred::operations`] gives it.
+    pub operation: Operation,
+    /// The names of its query, header, cookie and body parameters by
+    /// location, sorted: one written name is several when the flows
+    /// carried several kinds under it.
+    pub names: Vec<(DocLocation, Name)>,
+    /// Whether its request bodies were read.
+    pub body: RequestBody,
+}
+
+/// The kinds of name folded under one written name (bn-3907).
+#[derive(Debug, Default, Clone, Copy)]
+struct Seen {
+    literal: bool,
+    variable: bool,
+    withheld: bool,
+}
+
+impl Seen {
+    /// A name the wire judged, `variable` when `shape::pair_name` says so.
+    const fn add(&mut self, named: Named<'_>, variable: bool) {
+        if variable {
+            self.variable = true;
+        } else if matches!(named, Named::Withheld) {
+            self.withheld = true;
+        } else {
+            self.literal = true;
+        }
+    }
+
+    /// The names folded under `written`.
+    fn names(self, written: &str) -> impl Iterator<Item = Name> {
+        [
+            self.literal.then(|| Name::Literal(written.to_owned())),
+            self.variable.then_some(Name::Variable),
+            self.withheld.then_some(Name::Withheld),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 // ---- Folding ---------------------------------------------------------------------
 
 /// A text-valued parameter or form field.
@@ -293,6 +379,8 @@ struct Field {
     /// The flow it was last counted for.
     stamp: u64,
     example: Example,
+    /// What its name was, for each flow (bn-3907).
+    seen: Seen,
 }
 
 impl Field {
@@ -368,6 +456,8 @@ struct Op {
     multipart: Option<Fields>,
     /// Media types of request bodies not read as JSON, form or multipart.
     other_media: BTreeSet<String>,
+    /// The least reason a request body was not read (bn-3907).
+    unread: Option<NotRead>,
     responses: BTreeMap<u16, Response>,
 }
 
@@ -493,8 +583,8 @@ impl Inferrer {
                     (host.as_str(), known.as_str())
                 };
                 return Err(InferError::SeveralHosts {
-                    first: self.wire.name(first).into_owned(),
-                    second: self.wire.name(second).into_owned(),
+                    first: self.wire.name(first).text().to_owned(),
+                    second: self.wire.name(second).text().to_owned(),
                 });
             }
             None => {
@@ -561,6 +651,19 @@ impl Inferrer {
             cx.response(answer)?;
         }
         Ok(())
+    }
+
+    /// Operations made so far. bn-3907: `api diff` keeps one inferrer per
+    /// origin and charges them all to one budget.
+    #[must_use]
+    pub fn operation_count(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Bytes of description charged so far (as [`Inferred::bytes`]).
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.budget.bytes()
     }
 
     /// The description.
@@ -645,10 +748,10 @@ impl OpCx<'_> {
     /// before the cut).
     fn session(&mut self, session: Option<&str>) {
         if let Some(session) = session.filter(|s| !s.is_empty()) {
-            let session = self.wire.name(session);
+            let session = self.wire.name(session).text();
             self.op
                 .sessions
-                .insert(clip(&session, MAX_SESSION).to_owned());
+                .insert(clip(session, MAX_SESSION).to_owned());
             if self.op.sessions.len() > MAX_SESSIONS {
                 self.op.sessions.pop_last();
             }
@@ -706,14 +809,15 @@ impl OpCx<'_> {
                     if !whole {
                         continue;
                     }
-                    let name = wire.name(&p.shape_name);
+                    let named = wire.name(&p.shape_name);
+                    let name = named.text();
                     let known = if form {
                         &self.op.form
                     } else {
                         &self.op.multipart
                     }
                     .as_ref()
-                    .is_some_and(|f| f.fields.contains_key(name.as_ref()));
+                    .is_some_and(|f| f.fields.contains_key(name));
                     if !known {
                         self.new_field(name.len())?;
                     }
@@ -722,26 +826,23 @@ impl OpCx<'_> {
                     } else {
                         self.op.multipart.get_or_insert_with(Fields::default)
                     };
-                    fields
-                        .fields
-                        .entry(name.into_owned())
-                        .or_default()
-                        .observe(serial, &p.value, judge);
+                    let field = fields.fields.entry(name.to_owned()).or_default();
+                    field.seen.add(named, variable(p));
+                    field.observe(serial, &p.value, judge);
                     continue;
                 }
                 Location::Query => Place::Query,
                 Location::Header => Place::Header,
                 Location::Cookie => Place::Cookie,
             };
-            let slot = (place, wire.name(&p.shape_name).into_owned());
+            let named = wire.name(&p.shape_name);
+            let slot = (place, named.text().to_owned());
             if !self.op.params.contains_key(&slot) {
                 self.new_field(slot.1.len())?;
             }
-            self.op
-                .params
-                .entry(slot)
-                .or_default()
-                .observe(serial, &p.value, judge);
+            let field = self.op.params.entry(slot).or_default();
+            field.seen.add(named, variable(p));
+            field.observe(serial, &p.value, judge);
         }
         Ok(read)
     }
@@ -755,7 +856,7 @@ impl OpCx<'_> {
         if (read.form || read.multipart) && !exchange.request_body_whole {
             // Its fields were not folded (`params`): counted, as every body
             // not read whole.
-            self.skipped.bodies += 1;
+            self.not_read(NotRead::Cut);
             return Ok(());
         }
         if read.form
@@ -769,8 +870,12 @@ impl OpCx<'_> {
             fields.bodies += 1;
         }
         if read.json {
-            if !(exchange.request_body_whole && body.len() <= MAX_BODY && schema::is_json(body)) {
-                self.skipped.bodies += 1;
+            if !(exchange.request_body_whole && body.len() <= MAX_BODY) {
+                self.not_read(NotRead::Cut);
+                return Ok(());
+            }
+            if !schema::is_json(body) {
+                self.not_read(NotRead::Invalid);
                 return Ok(());
             }
             if self.op.json.is_none() {
@@ -802,9 +907,18 @@ impl OpCx<'_> {
         if READ_MEDIA.contains(&media.as_str()) {
             // A JSON, form or multipart body `shape` did not read (over its
             // size, or doubtful): not described, counted.
-            self.skipped.bodies += 1;
+            self.not_read(if exchange.request_body_whole && body.len() <= MAX_BODY {
+                NotRead::Invalid
+            } else {
+                NotRead::Cut
+            });
             return Ok(());
         }
+        self.op.unread = Some(
+            self.op
+                .unread
+                .map_or(NotRead::Media, |r| r.min(NotRead::Media)),
+        );
         let media = if held {
             REDACTED_MEDIA.into()
         } else {
@@ -817,6 +931,13 @@ impl OpCx<'_> {
             self.op.other_media.pop_last();
         }
         Ok(())
+    }
+
+    /// A request body not read for its fields: counted, and kept on the
+    /// operation (bn-3907).
+    fn not_read(&mut self, why: NotRead) {
+        self.skipped.bodies += 1;
+        self.op.unread = Some(self.op.unread.map_or(why, |r| r.min(why)));
     }
 
     fn response(&mut self, answer: &Answer<'_>) -> Result<(), InferError> {
@@ -853,6 +974,16 @@ impl OpCx<'_> {
             Ok(())
         }
     }
+}
+
+/// Whether a query, form or multipart parameter's name is itself variable
+/// (`shape::pair_name`, the decision its shape name spells); a header's or
+/// a cookie's never is.
+fn variable(p: &shape::Param) -> bool {
+    matches!(
+        p.location,
+        Location::Query | Location::Form | Location::Multipart
+    ) && shape::pair_name(&p.name) == shape::PairName::Variable
 }
 
 /// A path parameter's value without the extension its segment kept
@@ -1029,13 +1160,20 @@ impl Inferred {
     /// with `crate::api_doc::parse` gives. Ordered by key.
     #[must_use]
     pub fn operations(&self) -> Vec<Operation> {
-        let mut out: Vec<Operation> = Vec::new();
+        self.observed().into_iter().map(|o| o.operation).collect()
+    }
+
+    /// bn-3907: [`Self::operations`], each with what its names are and
+    /// whether its request bodies were read ([`Observed`]). Ordered by key.
+    #[must_use]
+    pub fn observed(&self) -> Vec<Observed> {
+        let mut out: Vec<Observed> = Vec::new();
         for item in self.path_items() {
             for (method, op) in &item.ops {
                 out.push(operation(&item, method, op));
             }
         }
-        out.sort_by_key(Operation::key);
+        out.sort_by_key(|o| o.operation.key());
         out
     }
 
@@ -1107,30 +1245,38 @@ fn param(
     }
 }
 
-fn operation(item: &PathItem<'_>, method: &str, op: &Op) -> Operation {
+fn operation(item: &PathItem<'_>, method: &str, op: &Op) -> Observed {
     let mut params: BTreeMap<(DocLocation, String), api_doc::Param> = BTreeMap::new();
-    let mut put = |p: api_doc::Param| {
+    let mut names: BTreeSet<(DocLocation, Name)> = BTreeSet::new();
+    let mut put = |p: api_doc::Param, seen: Seen| {
+        names.extend(seen.names(&p.name).map(|n| (p.location, n)));
         params.insert((p.location, p.name.clone()), p);
     };
     for (n, path) in &op.path {
         if let Some(name) = item.names.get(n) {
-            put(param(
-                DocLocation::Path,
-                name,
-                field_type(&path.field),
-                true,
-                &path.field.example,
-            ));
+            put(
+                param(
+                    DocLocation::Path,
+                    name,
+                    field_type(&path.field),
+                    true,
+                    &path.field.example,
+                ),
+                Seen::default(),
+            );
         }
     }
     for ((place, name), field) in &op.params {
-        put(param(
-            place.doc(),
-            name,
-            field_type(field),
-            field.present == op.flows,
-            &field.example,
-        ));
+        put(
+            param(
+                place.doc(),
+                name,
+                field_type(field),
+                field.present == op.flows,
+                &field.example,
+            ),
+            field.seen,
+        );
     }
     let media = chosen_media(op);
     let body_required = op.bodies == op.flows;
@@ -1146,13 +1292,16 @@ fn operation(item: &PathItem<'_>, method: &str, op: &Op) -> Operation {
                         } else {
                             Example::default()
                         };
-                    put(param(
-                        DocLocation::Body,
-                        name,
-                        schema::primary(prop.node.kinds),
-                        body_required && prop.present == node.objects,
-                        &example,
-                    ));
+                    put(
+                        param(
+                            DocLocation::Body,
+                            name,
+                            schema::primary(prop.node.kinds),
+                            body_required && prop.present == node.objects,
+                            &example,
+                        ),
+                        prop.seen,
+                    );
                 }
             }
         }
@@ -1163,26 +1312,38 @@ fn operation(item: &PathItem<'_>, method: &str, op: &Op) -> Operation {
                 op.multipart.as_ref()
             };
             for (name, field) in fields.map(|f| &f.fields).into_iter().flatten() {
-                put(param(
-                    DocLocation::Body,
-                    name,
-                    field_type(field),
-                    body_required && fields.is_some_and(|f| field.present == f.bodies),
-                    &field.example,
-                ));
+                put(
+                    param(
+                        DocLocation::Body,
+                        name,
+                        field_type(field),
+                        body_required && fields.is_some_and(|f| field.present == f.bodies),
+                        &field.example,
+                    ),
+                    field.seen,
+                );
             }
         }
         _ => {}
     }
-    Operation {
-        method: method.to_ascii_uppercase(),
-        origin: op.origins.first().cloned(),
-        pattern: api_doc::pattern(&item.path),
-        template: item.path.clone(),
-        graphql: None,
-        operation_id: None,
-        summary: None,
-        content_type: media,
-        params: params.into_values().collect(),
+    let body = match op.unread {
+        Some(why) => RequestBody::NotRead(why),
+        None if op.bodies == 0 => RequestBody::Absent,
+        None => RequestBody::Read,
+    };
+    Observed {
+        operation: Operation {
+            method: method.to_ascii_uppercase(),
+            origin: op.origins.first().cloned(),
+            pattern: api_doc::pattern(&item.path),
+            template: item.path.clone(),
+            graphql: None,
+            operation_id: None,
+            summary: None,
+            content_type: media,
+            params: params.into_values().collect(),
+        },
+        names: names.into_iter().collect(),
+        body,
     }
 }

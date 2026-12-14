@@ -883,3 +883,124 @@ fn a_form_or_multipart_body_not_read_whole_is_counted_not_described() {
     );
     assert_reads_back(&inferred);
 }
+
+// ---- What names and bodies are (bn-3907) ------------------------------------------
+
+/// The names of `path`'s operation at `location`.
+fn names_at(inferred: &Inferred, path: &str, location: DocLocation) -> Vec<Name> {
+    let observed = inferred.observed();
+    let op = observed
+        .iter()
+        .find(|o| o.operation.template == path)
+        .unwrap_or_else(|| panic!("{path}"));
+    op.names
+        .iter()
+        .filter(|(l, _)| *l == location)
+        .map(|(_, n)| n.clone())
+        .collect()
+}
+
+#[test]
+fn names_are_what_the_step_that_made_them_decided_not_what_they_spell() {
+    let token = SECRETS[0].0;
+    let pairs = leak(format!(
+        "debug%7Bmode%7D=1&%5BREDACTED%5D=2&%7Bid%7D=3&12345=4&{token}=5&%7Bsecret%7D=6"
+    ));
+    let key = leak(format!(
+        r#"{{"debug{{mode}}":1,"[REDACTED]":2,"{{id}}":3,"{token}":4,"{{secret}}":5}}"#
+    ));
+    let inferred = infer(&[
+        x("GET", leak(format!("/items?{pairs}"))),
+        x("POST", "/forms").body("application/x-www-form-urlencoded", pairs),
+        x("POST", "/json").json(key),
+    ]);
+    let literal = |s: &str| Name::Literal(s.to_owned());
+    let literals = [
+        literal("[REDACTED]"),
+        literal("debug{mode}"),
+        literal("{id}"),
+        literal("{secret}"),
+    ];
+    let pair_names: Vec<Name> = literals
+        .iter()
+        .cloned()
+        .chain([Name::Variable, Name::Withheld])
+        .collect();
+    assert_eq!(
+        names_at(&inferred, "/items", DocLocation::Query),
+        pair_names
+    );
+    assert_eq!(names_at(&inferred, "/forms", DocLocation::Body), pair_names);
+    // A variable key is no property: its values fold under
+    // `additionalProperties`.
+    let json_names: Vec<Name> = literals.iter().cloned().chain([Name::Withheld]).collect();
+    assert_eq!(names_at(&inferred, "/json", DocLocation::Body), json_names);
+    // The written names are what they were: a literal and a withheld name
+    // spelled alike are one, and the secret is never written.
+    let observed = inferred.observed();
+    let items = observed
+        .iter()
+        .find(|o| o.operation.template == "/items")
+        .expect("items");
+    let written: Vec<&str> = items
+        .operation
+        .params
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(written, ["[REDACTED]", "debug{mode}", "{id}", "{secret}"]);
+    let (text, _) = document(&inferred);
+    assert!(!text.contains(SECRETS[0].1), "{text}");
+    assert_eq!(
+        inferred.operations(),
+        observed
+            .into_iter()
+            .map(|o| o.operation)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn whether_a_request_body_was_read_is_kept_for_each_operation() {
+    let big = leak(format!(r#"{{"a":"{}"}}"#, "x".repeat(MAX_BODY)));
+    let inferred = infer(&[
+        x("POST", "/absent"),
+        x("POST", "/read").json(r#"{"a":1}"#),
+        x("POST", "/cut-json").json(r#"{"a":1}"#).cut(),
+        x("POST", "/big-json").json(big),
+        x("POST", "/invalid-json").json(r#"{"a":"#),
+        x("POST", "/cut-form")
+            .body("application/x-www-form-urlencoded", "a=1")
+            .cut(),
+        x("POST", "/text").body("text/plain", "a"),
+        x("POST", "/mixed").json(r#"{"a":1}"#),
+        x("POST", "/mixed").json(r#"{"b":1}"#).cut(),
+    ]);
+    let bodies: Vec<(String, RequestBody)> = inferred
+        .observed()
+        .into_iter()
+        .map(|o| (o.operation.template, o.body))
+        .collect();
+    let cut = RequestBody::NotRead(NotRead::Cut);
+    assert_eq!(
+        bodies,
+        [
+            ("/absent".to_owned(), RequestBody::Absent),
+            ("/big-json".to_owned(), cut),
+            ("/cut-form".to_owned(), cut),
+            ("/cut-json".to_owned(), cut),
+            (
+                "/invalid-json".to_owned(),
+                RequestBody::NotRead(NotRead::Invalid)
+            ),
+            ("/mixed".to_owned(), cut),
+            ("/read".to_owned(), RequestBody::Read),
+            ("/text".to_owned(), RequestBody::NotRead(NotRead::Media)),
+        ]
+    );
+    // The bodies read still give their fields.
+    assert_eq!(
+        names_at(&inferred, "/mixed", DocLocation::Body),
+        [Name::Literal("a".to_owned())]
+    );
+}

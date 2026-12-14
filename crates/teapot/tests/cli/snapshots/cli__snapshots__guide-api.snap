@@ -1,0 +1,14 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Compare an API description with what the flows show
+
+1. Import the API description you were given (OpenAPI, Swagger, Postman or a saved GraphQL schema)
+   teapot api import ./openapi.yaml
+
+2. Join its operations with the captured flows' by method, origin and path: observed-only operations and parameters (shadow API) become leads, documented-only ones are what no flow has reached yet
+   teapot api diff app.example.test
+
+3. The undocumented endpoints and parameters, as leads
+   teapot leads list --rule api.undocumented-endpoint
