@@ -27,13 +27,16 @@ idna.workspace = true
 memchr.workspace = true
 publicsuffix.workspace = true
 regex.workspace = true
+# bn-2znx (M6.5): `token sign` (core/token/sign) signs with a supplied key.
+ring.workspace = true
 # bn-3hnr (M6.5): the YAML event parser of core/api_doc (`api import`).
 saphyr-parser.workspace = true
 schemars.workspace = true
 # bn-1d7b (M4): HTML (core/html, bn-4914) and URL joining (html, discover, crawl).
 scraper.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# bn-2znx: `raw_value` lets core/token/sign/json keep each value's exact text.
+serde_json = { workspace = true, features = ["raw_value"] }
 # bn-2s3i (M4): the endpoint shape key is a SHA-256 of its canonical text
 # (core/shape); stored and compared across runs, so a cryptographic hash.
 sha2.workspace = true

@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: text
 ---
-Decode a JWT from a flow or from text
+Decode, edit and sign a JWT from a flow or from text
 
 1. Decode a token you have (or `-` for standard input, @FILE for a file). Nothing is verified: the output says UNVERIFIED, and the signature is shown only as its size
    teapot token decode eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl
@@ -12,3 +12,9 @@ Decode a JWT from a flow or from text
 
 3. Several different tokens in one flow, or a flow whose every token could not be checked (more than 32, a body past 1 MiB or cut when captured, a flow still open): the call fails and lists them by number and place, never by their text. Pick one
    teapot token decode --from @last --occurrence 2 --json
+
+4. Change a claim (a JSON Pointer and a JSON value, so a string is quoted). The result is UNVERIFIED and unsigned: it keeps the old signature, which no longer matches
+   teapot token edit --from @last --set '/role="admin"'
+
+5. Sign it with a key you have, an HMAC secret or a PEM private key in a file. SIGNED WITH YOUR KEY proves nothing about what the server accepts; --output writes the token to a file, mode 0600
+   teapot token sign --from @last --set '/role="admin"' --key @secret.txt --json

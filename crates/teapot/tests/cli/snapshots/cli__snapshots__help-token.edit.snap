@@ -1,0 +1,110 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Change a JWT's claims or header; the result is unsigned
+
+Usage: teapot token edit [OPTIONS] [TOKEN|-|@FILE]
+
+Arguments:
+  [TOKEN|-|@FILE]  The token: its text, `-` to read standard input or `@FILE` to
+                   read a file (one trailing newline is dropped). Leave it out
+                   with --from. Kept out of the audit log and every log line.
+
+Options:
+      --from <FLOW>             Take the token from this stored flow: an ID,
+                                `@last`, `@-N` or `@sel`.
+      --occurrence <N>          Which token of the flow, from 1, when it holds
+                                more than one (as `token decode` numbers them).
+  -o, --output <FILE>           Write the token to this file, mode 0600, instead
+                                of standard output.
+      --set <PATH=JSON>         Put a claim: PATH=JSON, the path a JSON Pointer
+                                (`/role`, `/user/role`, `/roles/0`, `/roles/-`
+                                to add to a list), the value JSON
+                                (`/role="admin"`, `/exp=4102444800`). Repeat it.
+      --set-header <PATH=JSON>  Put a header field: PATH=JSON (`/kid="key-2"`).
+                                Repeat it.
+      --unset <PATH>            Remove a claim at a path, which must be there.
+                                Repeat it.
+      --unset-header <PATH>     Remove a header field at a path, which must be
+                                there. Repeat it.
+  -h, --help                    Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+Edits a signed JWT given as TOKEN (text, `-` for standard input or @FILE) or
+taken from a stored flow with --from (and --occurrence, as `token decode`
+numbers a flow's tokens).
+
+--set PATH=JSON and --unset PATH change the claims, --set-header and
+--unset-header the header: a path is a JSON Pointer (`/role`, `/user/role`,
+`/roles/0`, `/roles/-` to add to a list; `~1` is a / and `~0` a ~ in a name) and
+a value is JSON, so a string is quoted: --set '/role="admin"'.
+
+Every step of a path but the last must be there; --unset needs the member to be
+there. The changes apply in the order --set-header, --unset-header, --set,
+--unset, each in the order given. Everything else is kept: a part with no change
+keeps its exact text, and an untouched value its text and place.
+
+The result is UNVERIFIED and unsigned: it keeps the old signature, which no
+longer matches, so a server that checks signatures refuses it; `token sign`
+signs. When the header and claims come out as the same bytes, the token is the
+one given, and the output says it is unchanged.
+
+Refused: a header with crit, or b64 other than true (JWS extensions not
+implemented), given or made by an edit; a header or claims with a key twice
+(parsers disagree on which wins), nesting past 32 levels, more than 64 changes,
+more than 16 KiB of new values, a part over 16 KiB or a token over 64 KiB.
+
+The token goes to standard output alone (the notes to standard error), or with
+--output to a file, mode 0600, and not into the reply. Nothing is sent and no
+flow changes. The token is kept out of the audit log, every log line and every
+error.
+
+Read-only; a supplied token needs no project, and --from works with no engine
+running.
+
+Examples:
+  # Make yourself admin (unsigned)
+  teapot token edit eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSIsInJvbGUiOiJ1c2VyIn0.c2lnbmF0dXJl --set '/role="admin"'
+
+  # A nested claim and a header field, as JSON
+  teapot token edit eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjp7InJvbGUiOiJ1c2VyIn19.c2lnbmF0dXJl --set '/user/role="admin"' --set-header '/kid="key-2"' --json
+
+  # The newest flow's token, a day longer, into a private file
+  teapot token edit --from @last --set /exp=4102444800 --output /tmp/token.txt
+
+Agent workflow:
+  # Read the token first
+  teapot token decode --from 412 --json
+
+  # Edit it
+  teapot token edit --from 412 --set '/role="admin"' --json
+  {"token":{"token":"eyJ...","signed":false,"verified":false,"trust":"UNVERIFIED: edited and not signed. ...","alg":"HS256","source":"flow","flow":412,"location":"request header authorization","occurrence":1,"changes":[{"part":"claims","op":"set","path":"/role","by":"you"}],"header":{"alg":"HS256","typ":"JWT"},"claims":{"sub":"alice","role":"admin"},"signature_bytes":32,"bytes":120},"advice":[...]}
+
+  # Sign it with a key you have
+  teapot token sign --from 412 --set '/role="admin"' --key @secret.txt
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

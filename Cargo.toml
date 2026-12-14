@@ -112,6 +112,10 @@ rcgen = { version = "0.14.10", default-features = false, features = [
   "ring",
 ] }
 sha2 = "0.11.1"
+# bn-2znx (M6.5, plan 5.3): `token sign` signs HS*, RS*, PS* and ES* with ring,
+# the copy rustls and rcgen already use (no new package). `alloc` is RSA
+# signing; default features stay off.
+ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 x509-parser = "0.18.1"
 
 # HTTP/1 codec, decoders, names, filter (teapot-core).

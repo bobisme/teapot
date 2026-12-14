@@ -86,6 +86,15 @@ const CASES: &[(&str, &[&str])] = &[
     ),
     // bn-1645: refused for no token (`no-token`), never for the selector.
     ("token.decode.from", &["token", "decode", "--from", HOLE]),
+    // bn-2znx: token edit|sign take the token as decode does.
+    (
+        "token.edit.from",
+        &["token", "edit", "--from", HOLE, "--set", "/a=1"],
+    ),
+    (
+        "token.sign.from",
+        &["token", "sign", "--from", HOLE, "--key", "k"],
+    ),
     ("flows.ws.list.flow", &["flows", "ws", "list", HOLE]),
     ("flows.ws.show.flow", &["flows", "ws", "show", HOLE, "1"]),
     (

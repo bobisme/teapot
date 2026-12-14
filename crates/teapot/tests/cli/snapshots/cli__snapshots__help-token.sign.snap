@@ -1,0 +1,112 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Sign a JWT with a key you supply, after any changes
+
+Usage: teapot token sign [OPTIONS] --key <@FILE|-|KEY> [TOKEN|-|@FILE]
+
+Arguments:
+  [TOKEN|-|@FILE]  The token: its text, `-` to read standard input or `@FILE` to
+                   read a file (one trailing newline is dropped). Leave it out
+                   with --from. Kept out of the audit log and every log line.
+
+Options:
+      --alg <ALG>               The algorithm: HS256, HS384, HS512, RS256,
+                                RS384, RS512, PS256, PS384, PS512, ES256 or
+                                ES384. Default: the token's own `alg`. The
+                                header's `alg` is set to it.
+      --from <FLOW>             Take the token from this stored flow: an ID,
+                                `@last`, `@-N` or `@sel`.
+      --key <@FILE|-|KEY>       The signing key: `@FILE` (best), `-` for
+                                standard input, or the text. An HMAC secret's
+                                text for HS*, a PEM private key for RS*, PS* and
+                                ES*. Kept out of the audit log, every log line,
+                                every error and every file; used for this call
+                                only.
+      --occurrence <N>          Which token of the flow, from 1, when it holds
+                                more than one (as `token decode` numbers them).
+  -o, --output <FILE>           Write the token to this file, mode 0600, instead
+                                of standard output.
+      --set <PATH=JSON>         Put a claim before signing: PATH=JSON
+                                (`/role="admin"`). Repeat it.
+      --set-header <PATH=JSON>  Put a header field before signing: PATH=JSON
+                                (`/kid="key-2"`). Repeat it.
+      --unset <PATH>            Remove a claim at a path before signing. Repeat
+                                it.
+      --unset-header <PATH>     Remove a header field before signing. Repeat it.
+  -h, --help                    Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+Signs a JWT given as TOKEN (text, `-` or @FILE) or taken from a flow with
+--from, with the key given as --key @FILE (best), `-` for standard input, or
+text. It takes the changes `token edit` takes (--set, --unset, --set-header,
+--unset-header) and makes them first.
+
+--alg picks the algorithm (default: the token's own alg) and the header's alg is
+set to it; a change to alg that disagrees is refused.
+
+The key must fit the algorithm: HS256, HS384 and HS512 take an HMAC secret, its
+text as given; RS256, RS384, RS512, PS256, PS384 and PS512 an RSA private key of
+2048 to 4096 bits, PEM PKCS#8 (BEGIN PRIVATE KEY) or PKCS#1 (BEGIN RSA PRIVATE
+KEY); ES256 and ES384 a P-256 or P-384 private key, PEM PKCS#8 (convert a BEGIN
+EC PRIVATE KEY with `openssl pkcs8 -topk8 -nocrypt`).
+
+An HMAC secret is never read as an RSA or EC key, and no key, public or private,
+is ever an HMAC secret: PEM (after a preamble too), an OpenSSH or RFC 4716 key,
+a JWK or JWKS, or DER, raw or base64, is refused as key-mismatch; a public key,
+an encrypted key or a file of two keys is refused.
+
+`none` is refused: a token with no signature is not signed. ES512, ES256K and
+EdDSA are not signed here. The output says SIGNED WITH YOUR KEY: the signature
+is valid for your key, which proves nothing about what a server accepts.
+
+The token goes to standard output alone, or with --output to a file, mode 0600,
+and not into the reply. The key is used for this call only: never stored,
+logged, audited or put in an error; a key on the command line stays in your
+shell history, so prefer @FILE. Nothing is sent and no flow changes.
+
+Read-only; a supplied token needs no project.
+
+Examples:
+  # Sign with an HMAC secret kept in a file
+  teapot token sign eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl --key @secret.txt
+
+  # Change a claim and sign with an RSA private key
+  teapot token sign eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl --set '/sub="admin"' --alg RS256 --key @private.pem --json
+
+  # The newest flow's token, re-signed, into a private file
+  teapot token sign --from @last --key @secret.txt --output /tmp/token.txt
+
+Agent workflow:
+  # Read the token first
+  teapot token decode --from 412 --json
+
+  # Change it and sign it
+  teapot token sign --from 412 --set '/role="admin"' --key @secret.txt --json
+  {"token":{"token":"eyJ...","signed":true,"verified":false,"trust":"SIGNED WITH YOUR KEY: ...","alg":"HS256","key":"an HMAC secret of 28 bytes","source":"flow","flow":412,"location":"request header authorization","occurrence":1,"changes":[{"part":"claims","op":"set","path":"/role","by":"you"}],"header":{"alg":"HS256","typ":"JWT"},"claims":{"sub":"alice","role":"admin"},"signature_bytes":32,"bytes":120},"advice":[...]}
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

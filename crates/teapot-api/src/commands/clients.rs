@@ -459,6 +459,8 @@ mod tests {
                 "scan.start.target Flow",
                 "sessions.capture.from Flow",
                 "token.decode.from Flow",
+                "token.edit.from Flow",
+                "token.sign.from Flow",
             ]
             .iter()
             .map(ToString::to_string)

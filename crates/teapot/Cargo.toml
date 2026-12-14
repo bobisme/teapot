@@ -46,6 +46,8 @@ insta.workspace = true
 # bn-3a3c: the fake renderer's seccomp filter (tests/cli/fake_renderer.rs).
 seccompiler.workspace = true
 proptest.workspace = true
+# bn-2znx: `token sign`'s signatures are checked with ring's verifier.
+ring.workspace = true
 schemars.workspace = true
 # bn-6vy: an origin to proxy a real request to in the CLI process tests.
 teapot-testbed.workspace = true

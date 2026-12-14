@@ -81,6 +81,8 @@ pub mod sitemap;
 pub mod stop;
 // bn-1645: token decode (later token bones add their own files).
 pub mod token;
+// bn-2znx: token edit|sign.
+pub mod token_edit;
 pub mod upstream;
 pub(crate) mod writer;
 
@@ -325,6 +327,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-1645: token decode.
     Registry::register::<teapot_api::commands::token::TokenDecode>,
     // bn-2znx: token edit|sign.
+    Registry::register::<teapot_api::commands::token_edit::TokenEdit>,
+    Registry::register::<teapot_api::commands::token_edit::TokenSign>,
     // bn-1r3d: token crack.
     // bn-i3c1: baselines save|list|show|export|import.
     Registry::register::<teapot_api::commands::baselines::BaselinesSave>,
@@ -576,6 +580,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-1645: token decode.
     Registry::register::<teapot_api::commands::token::TokenDecode>,
     // bn-2znx: token edit|sign.
+    Registry::register::<teapot_api::commands::token_edit::TokenEdit>,
+    Registry::register::<teapot_api::commands::token_edit::TokenSign>,
     // bn-1r3d: token crack.
     // bn-1hvi: token attack.
     // bn-i3c1: baselines save|list|show|export|import.

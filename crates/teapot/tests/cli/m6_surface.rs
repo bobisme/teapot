@@ -25,7 +25,8 @@ pub const SURFACES: &[&Surface] = &[
     // bn-1m2s: params list discoveries.
     // bn-1645: token decode (`m6_5_token.rs`).
     &crate::m6_5_token::SURFACE,
-    // bn-2znx: token edit|sign.
+    // bn-2znx: token edit|sign (`m6_5_token_edit.rs`).
+    &crate::m6_5_token_edit::SURFACE,
     // bn-1r3d: token crack.
     // bn-1hvi: token attack.
     // bn-2r2w: token --apply.

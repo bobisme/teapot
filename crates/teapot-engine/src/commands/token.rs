@@ -60,10 +60,6 @@ pub(crate) struct Taken {
     /// The decoded token. Unverified.
     pub(crate) token: Jwt,
     /// The token's text: a credential, never logged or shown.
-    #[allow(
-        dead_code,
-        reason = "the later token bones (edit, sign, crack, attack) work on the text"
-    )]
     pub(crate) text: String,
     /// Where it came from.
     pub(crate) origin: Origin,
@@ -72,7 +68,14 @@ pub(crate) struct Taken {
     pub(crate) others: Vec<String>,
 }
 
-fn token_error(error: &TokenError) -> CommandError {
+/// A token whose header uses a JWS extension
+/// ([`token::unsupported_header`]): refused by decode, edit and sign alike.
+pub(crate) fn unsupported_header() -> CommandError {
+    CommandError::usage(reasons::UNSUPPORTED_HEADER, token::UNSUPPORTED_HEADER)
+        .with_fix("teapot guide tokens")
+}
+
+pub(crate) fn token_error(error: &TokenError) -> CommandError {
     let reason = match error {
         TokenError::TooLarge { .. } => reasons::TOKEN_TOO_LARGE,
         _ => reasons::BAD_TOKEN,
@@ -262,9 +265,22 @@ async fn from_flow(
 /// # Errors
 ///
 /// Exit 1: no token or two ways given; `-` or `@FILE` unread; a text that
-/// is not a signed JWT; a flow that does not exist, holds no token, or
+/// is not a signed JWT; a header with `crit`, or `b64` other than `true`
+/// (`unsupported-header`); a flow that does not exist, holds no token, or
 /// holds several and no `--occurrence` picks one. No error holds the text.
 pub(crate) async fn take(
+    ctx: &(impl ProjectCtx + Settle),
+    input: TokenInput<'_>,
+) -> Result<Taken, CommandError> {
+    let taken = take_any(ctx, input).await?;
+    // A JWS extension changes how the claims read: refused, not misread.
+    if token::unsupported_header(&taken.token.header) {
+        return Err(unsupported_header());
+    }
+    Ok(taken)
+}
+
+async fn take_any(
     ctx: &(impl ProjectCtx + Settle),
     input: TokenInput<'_>,
 ) -> Result<Taken, CommandError> {

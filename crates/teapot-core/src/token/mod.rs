@@ -158,6 +158,24 @@ fn object(
     jwt::object(&bytes, "not an object").map_err(|_| TokenError::NotObject { part })
 }
 
+/// Why a token whose header uses a JWS extension is refused
+/// ([`unsupported_header`]).
+pub const UNSUPPORTED_HEADER: &str = "the header has crit, or b64 other than true: a JWS extension (RFC 7515 critical headers, RFC 7797 unencoded payload) this workbench does not implement, so its claims would be misread; it is not decoded, edited or signed";
+
+/// Whether a header uses a JWS extension this workbench does not implement.
+///
+/// That is a header with `crit`, or with `b64` set to anything but `true`.
+/// Such a token is refused, not misread: with `b64` false the payload
+/// segment is not base64url, and a `crit` entry changes how the token is
+/// processed.
+#[must_use]
+pub fn unsupported_header(header: &serde_json::Map<String, serde_json::Value>) -> bool {
+    header.contains_key("crit")
+        || header
+            .get("b64")
+            .is_some_and(|b64| *b64 != serde_json::Value::Bool(true))
+}
+
 /// Decodes a signed JWT (three base64url segments, the first two JSON
 /// objects). Surrounding white space is ignored. Nothing is verified.
 ///

@@ -62,10 +62,13 @@ tokens, when a body was not read whole, or while the flow is still open. Limits:
 64 KiB of token text, three segments (an encrypted JWT is refused), 16 KiB per
 decoded segment.
 
-The token is kept out of the audit log, every log line and every error. A name
-or `typ` with a dot between base64url characters (or a % or \ escape) may hold a
-token and is shown as withheld, a host name too. The header and claims are shown
-as decoded, except a string that holds another token of the flow.
+A header with crit, or b64 other than true, uses a JWS extension that is not
+implemented and is refused (unsupported-header) rather than misread. The token
+is kept out of the audit log, every log line and every error.
+
+A name or `typ` with a dot between base64url characters (or a % or \ escape) may
+hold a token and is shown as withheld, a host name too. The header and claims
+are shown as decoded, except a string that holds another token of the flow.
 
 Read-only; a supplied token needs no project, and --from works with no engine
 running.

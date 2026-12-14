@@ -76,6 +76,9 @@ pub mod reasons {
     pub const INPUT_NOT_UTF8: &str = "input-not-utf8";
     /// `@FILE` cannot be read.
     pub const INPUT_UNREADABLE: &str = "input-unreadable";
+    /// The header has `crit`, or `b64` other than `true`: a JWS extension
+    /// that is refused, not misread (`token decode`, `edit` and `sign`).
+    pub const UNSUPPORTED_HEADER: &str = "unsupported-header";
 }
 
 /// Arguments of `teapot token decode`.
@@ -226,7 +229,9 @@ impl Command for TokenDecode {
          text. The same token in two fields counts twice. The search is incomplete past 32 \
          tokens, when a body was not read whole, or while the flow is still open. \
          Limits: 64 KiB of token text, three \
-         segments (an encrypted JWT is refused), 16 KiB per decoded segment. The token is kept \
+         segments (an encrypted JWT is refused), 16 KiB per decoded segment. A header with \
+         crit, or b64 other than true, uses a JWS extension that is not implemented and is \
+         refused (unsupported-header) rather than misread. The token is kept \
          out of the audit log, every log line and every error. A name or `typ` with a dot \
          between base64url characters (or a % or \\ escape) may hold a token and is shown as \
          withheld, a host name too. The header and claims are shown as decoded, except a \
@@ -258,13 +263,18 @@ impl Command for TokenDecode {
     ]);
 }
 
-/// Reads a token's text: one trailing newline (`\n` or `\r\n`) is dropped,
-/// then the rest is at most [`MAX_TOKEN_TEXT`] bytes. The error never holds
-/// the bytes.
-fn read_token(reader: &mut dyn Read, what: &str) -> Result<String, CommandError> {
+/// Reads a text argument from `-` or `@FILE`: one trailing newline (`\n`
+/// or `\r\n`) is dropped, then the rest is at most `max` bytes, else the
+/// usage error `too_large`. The error never holds the bytes.
+fn read_text(
+    reader: &mut dyn Read,
+    what: &str,
+    max: usize,
+    too_large: &'static str,
+) -> Result<String, CommandError> {
     // The cap, plus room for the newline that is dropped, plus one byte to
     // tell "more" from "exactly that".
-    let room = MAX_TOKEN_TEXT as u64 + 3;
+    let room = max as u64 + 3;
     let mut bytes = Vec::new();
     reader.take(room).read_to_end(&mut bytes).map_err(|e| {
         CommandError::usage(
@@ -278,10 +288,10 @@ fn read_token(reader: &mut dyn Read, what: &str) -> Result<String, CommandError>
             bytes.pop();
         }
     }
-    if bytes.len() > MAX_TOKEN_TEXT {
+    if bytes.len() > max {
         return Err(CommandError::usage(
-            reasons::TOKEN_TOO_LARGE,
-            format!("{what} is longer than the token limit of {MAX_TOKEN_TEXT} bytes"),
+            too_large,
+            format!("{what} is longer than the limit of {max} bytes"),
         ));
     }
     String::from_utf8(bytes).map_err(|_| {
@@ -301,11 +311,34 @@ fn read_token(reader: &mut dyn Read, what: &str) -> Result<String, CommandError>
 /// Exit 1 when the input cannot be read, is not UTF-8 or is over 64 KiB.
 /// No error holds the token's text.
 pub fn resolve_input(args: &mut Value, stdin: &mut dyn Read) -> Result<(), CommandError> {
-    let Some(Value::String(text)) = args.get("token") else {
+    resolve_text(
+        args,
+        "token",
+        MAX_TOKEN_TEXT,
+        reasons::TOKEN_TOO_LARGE,
+        stdin,
+    )
+}
+
+/// bn-2znx: resolves the text argument `field` as [`resolve_input`] does
+/// the token (`-`, `@FILE`, `@@...`), at most `max` bytes, else the usage
+/// error `too_large`. `token sign` reads its `--key` with it.
+///
+/// # Errors
+///
+/// As [`resolve_input`]; no error holds the text.
+pub fn resolve_text(
+    args: &mut Value,
+    field: &str,
+    max: usize,
+    too_large: &'static str,
+    stdin: &mut dyn Read,
+) -> Result<(), CommandError> {
+    let Some(Value::String(text)) = args.get(field) else {
         return Ok(());
     };
     let resolved = if text == "-" {
-        read_token(stdin, "standard input")?
+        read_text(stdin, "standard input", max, too_large)?
     } else if let Some(literal) = text.strip_prefix("@@") {
         format!("@{literal}")
     } else if let Some(path) = text.strip_prefix('@') {
@@ -315,12 +348,12 @@ pub fn resolve_input(args: &mut Value, stdin: &mut dyn Read) -> Result<(), Comma
                 format!("cannot open {path}: {}", e.kind()),
             )
         })?;
-        read_token(&mut file, path)?
+        read_text(&mut file, path, max, too_large)?
     } else {
         return Ok(());
     };
     if let Some(map) = args.as_object_mut() {
-        map.insert("token".to_owned(), Value::String(resolved));
+        map.insert(field.to_owned(), Value::String(resolved));
     }
     Ok(())
 }

@@ -62,12 +62,12 @@ pub const SURFACE: Surface = Surface {
 };
 
 /// base64url, no padding.
-fn b64(bytes: &[u8]) -> String {
+pub fn b64(bytes: &[u8]) -> String {
     teapot_core::codec_text::b64::encode(bytes, true, 1 << 20).expect("small")
 }
 
 /// A signed-looking token: `header` and `claims` as JSON, `sig` raw.
-fn token(header: &Value, claims: &Value, sig: &[u8]) -> String {
+pub fn token(header: &Value, claims: &Value, sig: &[u8]) -> String {
     format!(
         "{}.{}.{}",
         b64(header.to_string().as_bytes()),
@@ -82,7 +82,7 @@ fn hs256(claims: &Value, sig: &[u8]) -> String {
 
 /// `teapot <args>` in `dir`, with private XDG directories and `input` on
 /// standard input.
-fn run_in(dir: &Path, args: &[&str], input: &[u8]) -> Output {
+pub fn run_in(dir: &Path, args: &[&str], input: &[u8]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_teapot"))
         .args(args)
         .current_dir(dir)
@@ -109,12 +109,12 @@ fn run_in(dir: &Path, args: &[&str], input: &[u8]) -> Output {
     child.wait_with_output().expect("wait")
 }
 
-fn ok_json(out: &Output) -> Value {
+pub fn ok_json(out: &Output) -> Value {
     assert_eq!(code(out), 0, "{}{}", stdout(out), stderr(out));
     serde_json::from_str(stdout(out).trim()).expect("one JSON object")
 }
 
-fn error_json(out: &Output, exit: i32) -> Value {
+pub fn error_json(out: &Output, exit: i32) -> Value {
     assert_eq!(code(out), exit, "{}{}", stdout(out), stderr(out));
     let v: Value = serde_json::from_str(stderr(out).trim()).expect("JSON error");
     v["error"].clone()
@@ -330,7 +330,7 @@ fn token_flows(t: &Tokens) -> Vec<Flow> {
     vec![one, two, three]
 }
 
-fn project_run(root: &Path, args: &[&str]) -> Output {
+pub fn project_run(root: &Path, args: &[&str]) -> Output {
     let mut all = args.to_vec();
     all.extend(["--project", root.to_str().expect("utf-8"), "--json"]);
     run_in(root.parent().expect("parent"), &all, b"")
@@ -501,7 +501,7 @@ fn claims_from_the_wire_are_escaped_in_text() {
 }
 
 /// Every file under `dir`, recursively.
-fn files_under(dir: &Path) -> Vec<PathBuf> {
+pub fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -516,7 +516,7 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 
 /// Imports a flow carrying `t` (as a bearer token) and `other` (in the
 /// query) from a local HAR; its ID.
-fn import_tokens(world: &crate::macros_run::World, t: &str, other: &str) -> String {
+pub fn import_tokens(world: &crate::macros_run::World, t: &str, other: &str) -> String {
     let har = json!({"log": {"version": "1.2", "creator": {"name": "test"}, "entries": [{
         "startedDateTime": "2026-11-19T10:00:00Z",
         "request": {"method": "GET", "url": format!("{}/me?id_token={other}", world.tb_origin()),
@@ -537,7 +537,7 @@ fn import_tokens(world: &crate::macros_run::World, t: &str, other: &str) -> Stri
 
 /// None of `marks` is in the audit log or the engine's logs, and the logs
 /// were written at `trace`.
-fn assert_not_stored(world: &crate::macros_run::World, marks: &[&str]) {
+pub fn assert_not_stored(world: &crate::macros_run::World, marks: &[&str]) {
     let audit = format!(
         "{:?}",
         teapot_store::audit::recent(&world.store(), 1000).expect("rows")

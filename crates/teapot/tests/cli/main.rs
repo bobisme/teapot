@@ -132,6 +132,8 @@ mod m6_upstream_backend;
 mod m6_websocket;
 // bn-1645: token decode.
 mod m6_5_token;
+// bn-2znx: token edit|sign.
+mod m6_5_token_edit;
 mod owner_watch;
 
 // M6.5 (notes/m6-5-layout.md): one test module per feature or suite.

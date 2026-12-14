@@ -1,0 +1,459 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "TokenSignArgs": {
+        "description": "Arguments of `teapot token sign`.",
+        "properties": {
+          "alg": {
+            "default": null,
+            "description": "The algorithm: HS256, HS384, HS512, RS256, RS384, RS512, PS256,\nPS384, PS512, ES256 or ES384. Default: the token's own `alg`. The\nheader's `alg` is set to it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "default": null,
+            "description": "Take the token from this stored flow: an ID, `@last`, `@-N` or\n`@sel`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "The signing key: `@FILE` (best), `-` for standard input, or the\ntext. An HMAC secret's text for HS*, a PEM private key for RS*,\nPS* and ES*. Kept out of the audit log, every log line, every error\nand every file; used for this call only.",
+            "type": "string",
+            "writeOnly": true,
+            "x-teapot-secret": true
+          },
+          "occurrence": {
+            "default": null,
+            "description": "Which token of the flow, from 1, when it holds more than one (as\n`token decode` numbers them).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output": {
+            "default": null,
+            "description": "Write the token to this file, mode 0600, instead of standard output.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "set": {
+            "default": [],
+            "description": "Put a claim before signing: PATH=JSON (`/role=\"admin\"`). Repeat it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "set_header": {
+            "default": [],
+            "description": "Put a header field before signing: PATH=JSON (`/kid=\"key-2\"`).\nRepeat it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "token": {
+            "default": null,
+            "description": "The token: its text, `-` to read standard input or `@FILE` to read a\nfile (one trailing newline is dropped). Leave it out with --from.\nKept out of the audit log and every log line.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "writeOnly": true,
+            "x-teapot-secret": true
+          },
+          "unset": {
+            "default": [],
+            "description": "Remove a claim at a path before signing. Repeat it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unset_header": {
+            "default": [],
+            "description": "Remove a header field before signing. Repeat it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/TokenSignArgs"
+  },
+  "command": "token sign",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "token.sign",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "MadeToken": {
+        "description": "A token made by `token edit` or `token sign`.",
+        "properties": {
+          "alg": {
+            "description": "The header's `alg`: a JWS name or `other`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bytes": {
+            "description": "The size of the token's text in bytes.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "changes": {
+            "description": "The changes made, in order.",
+            "items": {
+              "$ref": "#/$defs/TokenChange"
+            },
+            "type": "array"
+          },
+          "claims": {
+            "description": "The new claims, withheld the same way."
+          },
+          "flow": {
+            "description": "The flow it was taken from.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "header": {
+            "description": "The new header. A string or key that holds the text of another token\nof the flow reads `(withheld: may hold a token)`."
+          },
+          "key": {
+            "description": "Signed: the key, in words (`an RSA key of 2048 bits`); never a byte\nof it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "location": {
+            "description": "Where in the flow, as `token decode` names it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "description": "The file's mode, with --output: always `0600`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "occurrence": {
+            "description": "Its number among the flow's tokens.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "The file written, with --output.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signature_bytes": {
+            "description": "The size of the signature in bytes.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "signed": {
+            "description": "Whether it was signed here.",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "`supplied` (given as text) or `flow` (taken with --from).",
+            "type": "string"
+          },
+          "token": {
+            "description": "The new token's text, a credential. Left out with --output, whose\nfile holds it instead.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trust": {
+            "description": "What it is, in words: starts with `UNVERIFIED` (edited) or `SIGNED\nWITH YOUR KEY` (signed).",
+            "type": "string"
+          },
+          "verified": {
+            "description": "Always false: nothing here checks what a server accepts.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "signed",
+          "verified",
+          "trust",
+          "source",
+          "changes",
+          "header",
+          "claims",
+          "signature_bytes",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "TokenChange": {
+        "description": "One change made, as output shows it.",
+        "properties": {
+          "by": {
+            "description": "`signing` for the header's `alg` set by `token sign`, else `you`.",
+            "type": "string"
+          },
+          "op": {
+            "description": "`set` or `unset`.",
+            "type": "string"
+          },
+          "part": {
+            "description": "`header` or `claims`.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The path given (printable ASCII; withheld when it may hold a token,\nas a location's names are).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "part",
+          "op",
+          "path",
+          "by"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "token": {
+        "$ref": "#/$defs/MadeToken"
+      }
+    },
+    "required": [
+      "token",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Sign a JWT with a key you supply, after any changes"
+}
