@@ -1,0 +1,15 @@
+teapot-param-names (param-names.txt in this directory)
+
+The list was written for teapot by the teapot authors, from general
+knowledge of web frameworks. It is not copied or adapted from any other
+word list.
+
+Copyright (c) 2026 the teapot authors
+
+It is licensed under the same terms as teapot itself, at your option:
+
+- the MIT License (LICENSE-MIT at the root of the teapot source), or
+- the Apache License, Version 2.0 (LICENSE-APACHE at the root of the
+  teapot source).
+
+SPDX-License-Identifier: MIT OR Apache-2.0

@@ -24,6 +24,8 @@ Section 3: Lua 5.4.9, compiled into the binary (MIT, Lua.org, PUC-Rio)
 Section 4: Public Suffix List, bundled in the binary (MPL-2.0)
 Section 5: BoringSSL, compiled into the optional impersonate backend (Apache-2.0
            with support-code notices)
+Section 6: teapot parameter word list, bundled in the binary (teapot's own,
+           MIT OR Apache-2.0)
 
 ================================================================================
 SECTION 1: COMPONENTS UNDER "MIT LICENSE (WITH OPENAI/ANTHROPIC RIDER)"
@@ -426,3 +428,20 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 --------------------------------------------------------------------------------
+
+================================================================================
+SECTION 6: TEAPOT PARAMETER WORD LIST (BUNDLED IN THE BINARY)
+================================================================================
+
+teapot-param-names version 1 (2026-12-14), licence MIT OR Apache-2.0.
+
+teapot's hidden-parameter discovery tries the names in this word list. It is
+not third-party: it was written for teapot by the teapot authors and is not
+copied or adapted from any other word list. It is listed here so that every
+data file compiled into the binary is accounted for. It carries teapot's own
+licence, MIT OR Apache-2.0 (LICENSE-MIT and LICENSE-APACHE).
+
+The list is crates/teapot-core/wordlists/param-names.txt in the teapot source,
+with its licence in crates/teapot-core/wordlists/param-names.LICENSE.
+`teapot version --json` reports its name, version, date, licence and count as
+`param_word_list`.

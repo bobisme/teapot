@@ -9,6 +9,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use teapot_core::names::public_suffix::snapshot_date;
+use teapot_core::param_candidates;
 
 use super::proxy::EngineInfo;
 use crate::registry::{Command, CommandSpec, Example, NoArgs};
@@ -29,6 +30,36 @@ pub enum AnsweredBy {
 pub struct BuildFeatures {
     /// Whether the optional transport was compiled in.
     pub impersonate: bool,
+}
+
+/// A word list compiled into the binary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BundledWordList {
+    /// The list's name.
+    pub name: String,
+    /// Its version.
+    pub version: u32,
+    /// The date of that version (`YYYY-MM-DD`).
+    pub date: String,
+    /// Its SPDX licence expression.
+    pub license: String,
+    /// How many names it holds.
+    pub count: usize,
+}
+
+impl BundledWordList {
+    /// The hidden-parameter word list of `params discover` (bn-39uj).
+    #[must_use]
+    pub fn param_names() -> Self {
+        let list = param_candidates::WORD_LIST;
+        Self {
+            name: list.name.to_owned(),
+            version: list.version,
+            date: list.date.to_owned(),
+            license: list.license.to_owned(),
+            count: param_candidates::bundled().len(),
+        }
+    }
 }
 
 /// The result of `teapot version`.
@@ -63,6 +94,10 @@ pub struct VersionInfo {
     /// Date of the bundled Public Suffix List (`YYYY-MM-DD`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_suffix_list_date: Option<String>,
+    // bn-39uj.
+    /// The bundled word list of hidden-parameter names (`params discover`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_word_list: Option<BundledWordList>,
     /// Which process answered.
     pub answered_by: AnsweredBy,
     /// The engine, when it answered.
@@ -91,6 +126,7 @@ impl VersionInfo {
             asupersync_version: Some(env!("TEAPOT_ASUPERSYNC_VERSION").to_owned()),
             ftui_version: Some(env!("TEAPOT_FTUI_VERSION").to_owned()),
             public_suffix_list_date: snapshot_date().map(str::to_owned),
+            param_word_list: Some(BundledWordList::param_names()),
             answered_by,
             engine: None,
         }

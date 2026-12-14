@@ -59,5 +59,7 @@ pub mod http2_translate;
 pub mod socks5;
 
 // M6.5 (notes/m6-5-layout.md): ownership in each module.
+// bn-39uj: hidden-parameter candidates and the bundled word list.
+pub mod param_candidates;
 // bn-1645: the token workbench (later token bones add submodules).
 pub mod token;

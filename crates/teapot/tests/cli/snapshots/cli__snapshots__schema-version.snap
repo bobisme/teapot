@@ -227,6 +227,43 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "BundledWordList": {
+        "description": "A word list compiled into the binary.",
+        "properties": {
+          "count": {
+            "description": "How many names it holds.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "date": {
+            "description": "The date of that version (`YYYY-MM-DD`).",
+            "type": "string"
+          },
+          "license": {
+            "description": "Its SPDX licence expression.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The list's name.",
+            "type": "string"
+          },
+          "version": {
+            "description": "Its version.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "version",
+          "date",
+          "license",
+          "count"
+        ],
+        "type": "object"
+      },
       "CommandLine": {
         "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
         "type": "string"
@@ -376,6 +413,17 @@ expression: pretty(schema)
           "os": {
             "description": "The operating system the binary was built for.",
             "type": "string"
+          },
+          "param_word_list": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BundledWordList"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The bundled word list of hidden-parameter names (`params discover`)."
           },
           "profile": {
             "description": "`debug` or `release`.",

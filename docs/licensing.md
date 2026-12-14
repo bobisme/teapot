@@ -73,6 +73,25 @@ assertion. The build embeds the checked-in copy for offline use.
 `teapot version --json` reports `public_suffix_list_date` from its header.
 [Official Public Suffix List download](https://publicsuffix.org/list/public_suffix_list.dat)
 
+## Parameter word list (M6.5)
+
+Hidden-parameter discovery (`core::param_candidates`, bn-39uj) tries the
+names in `crates/teapot-core/wordlists/param-names.txt`, compiled into the
+binary. The teapot authors wrote it for teapot. It is not copied or adapted
+from any other word list (SecLists, Arjun, param-miner and the like), so it
+carries teapot's own licence, `MIT OR Apache-2.0`, stated in
+`param-names.LICENSE` beside it. Its header records its name, version,
+date, provenance and count.
+
+Section 6 of `THIRD-PARTY-NOTICES` names the list, its version and its
+licence, so every data file in the binary is accounted for.
+`teapot version --json` reports the same as `param_word_list`. A
+teapot-core test keeps the header, the constants in `param_candidates`,
+`about.hbs` and the notices in step, and `just package-check` requires
+section 6. On a change to the names, raise the version and the date in the
+header and in `param_candidates::WORD_LIST`, then run `just notices`. Never
+add names from another list without a licence review.
+
 ## YAML parsing (M6.5)
 
 `api import` reads YAML API descriptions with `saphyr-parser` 0.4.1

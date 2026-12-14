@@ -168,8 +168,8 @@ def check_rider_text(text, crates, rider):
 
 def check_notices(notices, crates, rider):
     markers = list(SECTION.finditer(notices))
-    require([marker[1] for marker in markers] == [b"1", b"2", b"3", b"4", b"5"],
-            "expected notice sections 1 through 5 in order")
+    require([marker[1] for marker in markers] == [b"1", b"2", b"3", b"4", b"5", b"6"],
+            "expected notice sections 1 through 6 in order")
     rider_section = notices[markers[0].end():markers[1].start()]
     ordinary_section = notices[markers[1].end():markers[2].start()]
     intro = f"\nThese crates declare the licence {RIDER}:\n".encode()
@@ -203,8 +203,12 @@ def check_notices(notices, crates, rider):
     check_rider_text(text, crates, rider)
     require(notices.count(text) == 1, "the rider license text must appear only in section 1")
     boringssl_license = source_dir(crate_named(crates, "btls-sys")) / "deps/boringssl/LICENSE"
-    require(boringssl_license.read_bytes() in notices[markers[4].end():],
+    require(boringssl_license.read_bytes() in notices[markers[4].end():markers[5].start()],
             "BoringSSL notice must reproduce the pinned btls-sys deps/boringssl/LICENSE")
+    # bn-39uj: the bundled parameter word list (teapot's own; a teapot-core
+    # test keeps the version line equal to the list's header).
+    require(b"crates/teapot-core/wordlists/param-names.txt" in notices[markers[5].end():],
+            "section 6 must name the bundled parameter word list")
 
 
 def archive_documents(archive):

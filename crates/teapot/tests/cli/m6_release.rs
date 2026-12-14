@@ -35,6 +35,18 @@ fn version_json_reports_build_metadata() {
         info["public_suffix_list_date"],
         teapot_core::names::public_suffix::snapshot_date().expect("bundled list date")
     );
+    // bn-39uj: the bundled hidden-parameter word list, as its header says.
+    let list = teapot_core::param_candidates::WORD_LIST;
+    assert_eq!(
+        info["param_word_list"],
+        json!({
+            "name": list.name,
+            "version": list.version,
+            "date": list.date,
+            "license": list.license,
+            "count": teapot_core::param_candidates::bundled().len(),
+        })
+    );
 
     for key in ["version", "os", "arch", "target", "profile", "commit"] {
         info[key] = json!(format!("<{key}>"));
