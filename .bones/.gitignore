@@ -8,3 +8,10 @@ cache/
 itc/
 lock
 events/current.events
+
+bones.db.lock
+bones.db.lock.gate
+bones.db.rebuild
+bones.db.rebuild-journal
+bones.db.rebuild-shm
+bones.db.rebuild-wal
