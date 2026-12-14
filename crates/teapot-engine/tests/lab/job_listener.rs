@@ -996,6 +996,8 @@ fn a_job_refusal_waiting_on_capture_as_the_gate_closes_is_recorded_as_the_cut() 
 
 #[test]
 fn clearance_solve_subresource_off_scope_is_refused_and_tagged_without_a_dial() {
+    // Also run as a child by a witness test (bn-2sce).
+    teapot_test_support::exit_with_parent();
     let ran = run(
         33,
         default_scope(),

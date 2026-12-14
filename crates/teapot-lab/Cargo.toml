@@ -21,3 +21,7 @@ teapot-core.workspace = true
 teapot-engine.workspace = true
 thiserror.workspace = true
 time.workspace = true
+
+[dev-dependencies]
+# bn-2sce: a role run again from its test binary ends with its test.
+teapot-test-support.workspace = true

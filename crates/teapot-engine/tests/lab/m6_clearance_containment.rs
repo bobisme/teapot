@@ -16,7 +16,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -443,8 +442,8 @@ fn an_out_of_scope_send_with_challenge_switch_never_touches_dns_or_a_peer() {
 }
 
 fn run_exact_acceptance_case(name: &str) {
-    let output = Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", name, "--nocapture"])
+    let output = teapot_test_support::role_command(name)
+        .args(["--nocapture"])
         .env("RUST_TEST_THREADS", "1")
         .output()
         .unwrap_or_else(|error| panic!("run {name}: {error}"));
@@ -507,7 +506,7 @@ fn run_job_listener_acceptance_case(name: &str) {
         },
         |(_, path)| path,
     );
-    let output = Command::new(binary)
+    let output = teapot_test_support::command(binary, name)
         .args(["--exact", name, "--nocapture"])
         .env("RUST_TEST_THREADS", "1")
         .output()

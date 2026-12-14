@@ -7,7 +7,7 @@
 //! Owner: bn-12r.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -340,6 +340,7 @@ fn pty_child_logs_while_running() {
     if std::env::var_os(CHILD_ENV).is_none() {
         return;
     }
+    teapot_test_support::exit_with_parent();
     let stderr = std::env::var_os(STDERR_ENV).is_some();
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("logs/p.log");
@@ -381,7 +382,7 @@ fn run_child_on_a_pty(stderr: bool) -> String {
         "stty cols 80 rows 24; {} --exact backend::pty_child_logs_while_running --nocapture --test-threads=1",
         exe.display()
     );
-    let mut cmd = Command::new("script");
+    let mut cmd = teapot_test_support::command("script", "backend::pty_child_logs_while_running");
     cmd.args(["-qec", &inner, "/dev/null"])
         .env(CHILD_ENV, "1")
         .stdin(Stdio::null());

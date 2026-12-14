@@ -298,6 +298,7 @@ fn signal_child() {
     let Some(dir) = std::env::var_os(CHILD_VAR) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let dir = PathBuf::from(dir);
     let mut options = EngineOptions::new(ProjectDir::new(dir.join("p")), scratch_env(&dir));
     options.linger_before_teardown = std::env::var(LINGER_VAR)
@@ -325,15 +326,9 @@ struct ChildEngine {
 impl ChildEngine {
     fn start(scratch: &Scratch, linger: Option<u64>) -> Self {
         let dir = scratch.project.parent().expect("parent").to_owned();
-        let mut command = Command::new(std::env::current_exe().expect("exe"));
+        let mut command = teapot_test_support::role_command("signal_child");
         command
-            .args([
-                "--exact",
-                "signal_child",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
+            .args(["--ignored", "--nocapture", "--test-threads=1"])
             .env(CHILD_VAR, &dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

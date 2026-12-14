@@ -54,6 +54,7 @@ fn child_stream() {
     let Some(root) = std::env::var_os(CHILD_DIR) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let chunks: usize = std::env::var(CHILD_SEED)
         .expect("chunks")
         .parse()

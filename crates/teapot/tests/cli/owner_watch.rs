@@ -187,7 +187,7 @@ fn start_with(scratch: &Scratch, owner: &str, extra: &[(&str, &str)]) -> std::pr
     scratch.apply(&mut command);
     command
         .env_remove(crate::kill::ROLE_DIR)
-        .env_remove(crate::kill::ROLE_PARENT)
+        .env_remove(teapot_test_support::PARENT_ENV)
         .env_remove(FAULT_ENV)
         .env(TEST_OWNER_ENV, owner)
         .envs(extra.iter().copied());

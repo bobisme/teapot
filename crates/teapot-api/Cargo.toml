@@ -40,3 +40,5 @@ tempfile.workspace = true
 # teapot-store may later depend on this crate (its audit sink) without a cycle
 # in the build graph.
 teapot-store.workspace = true
+# bn-2sce: a role run again from its test binary ends with its test.
+teapot-test-support.workspace = true

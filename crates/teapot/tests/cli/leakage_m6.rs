@@ -20,8 +20,6 @@ use std::net::TcpStream;
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-#[cfg(feature = "impersonate")]
-use std::process::Command;
 use std::process::Output;
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -1340,8 +1338,8 @@ fn every_registry_sender_executes_its_real_impersonate_command_path() {
 
 #[cfg(feature = "impersonate")]
 fn run_ignored_cli_acceptance_case(name: &str) {
-    let output = Command::new(std::env::current_exe().expect("CLI test binary"))
-        .args(["--exact", name, "--ignored", "--nocapture"])
+    let output = teapot_test_support::role_command(name)
+        .args(["--ignored", "--nocapture"])
         .env("RUST_TEST_THREADS", "1")
         .output()
         .unwrap_or_else(|error| panic!("run {name}: {error}"));

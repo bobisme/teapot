@@ -362,18 +362,12 @@ mod tests {
     }
 
     fn spawn_lock_child(path: &Path, grandchild: bool) -> std::process::Child {
-        let mut cmd = Command::new(std::env::current_exe().expect("exe"));
-        cmd.args([
-            "--exact",
-            "lock::tests::child_holds_lock",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD_ENV, path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        let mut cmd = teapot_test_support::role_command("lock::tests::child_holds_lock");
+        cmd.args(["--ignored", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         if grandchild {
             cmd.env(GRANDCHILD_ENV, "1");
         }
@@ -475,6 +469,7 @@ mod tests {
         let Some(path) = std::env::var_os(CHILD_ENV) else {
             return;
         };
+        teapot_test_support::exit_with_parent();
         let _lock = EngineLock::acquire(Path::new(&path), "child").expect("child lock");
         // Like an engine spawning playpen or a browser while it holds the
         // lock: the grandchild outlives this process when it is killed.
@@ -498,6 +493,97 @@ mod tests {
             let _ = g.kill();
             let _ = g.wait();
         }
+    }
+
+    /// Set for [`launcher_of_a_holder`].
+    const LAUNCHER_ENV: &str = "TEAPOT_TEST_LOCK_LAUNCHER";
+
+    /// Run as a child process by
+    /// `a_lock_holder_ends_when_its_launcher_is_killed`: starts
+    /// [`child_holds_lock`] with this process's stdin and no stdout, so
+    /// nothing of this process's ends it, prints its pid, then waits to be
+    /// killed.
+    #[test]
+    #[ignore = "helper process for a_lock_holder_ends_when_its_launcher_is_killed"]
+    fn launcher_of_a_holder() {
+        let Some(path) = std::env::var_os(LAUNCHER_ENV) else {
+            return;
+        };
+        teapot_test_support::exit_with_parent();
+        let mut holder = teapot_test_support::role_command("lock::tests::child_holds_lock")
+            .args(["--ignored", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, &path)
+            .env_remove(LAUNCHER_ENV)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the holder");
+        println!("HOLDER {}", holder.id());
+        std::thread::sleep(std::time::Duration::from_secs(300));
+        // Reached only when not killed first.
+        let _ = holder.kill();
+        let _ = holder.wait();
+    }
+
+    /// bn-2sce: a role ends when its launcher is killed with `SIGKILL`, and
+    /// releases what it held. The chain: this test, a launcher role, a lock
+    /// holder role. The holder's stdin is this test's pipe and its stdout
+    /// goes nowhere, so only the watch can end it; then the lock is free.
+    #[test]
+    fn a_lock_holder_ends_when_its_launcher_is_killed() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lock");
+        let mut launcher = teapot_test_support::role_command("lock::tests::launcher_of_a_holder")
+            .args(["--ignored", "--nocapture", "--test-threads=1"])
+            .env(LAUNCHER_ENV, &path)
+            .env_remove(CHILD_ENV)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the launcher");
+        // Kept until the end (`Child::wait` would close it): the holder's
+        // stdin.
+        let stdin = launcher.stdin.take();
+        let mut out = BufReader::new(launcher.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        let holder: u32 = loop {
+            line.clear();
+            assert!(
+                out.read_line(&mut line).expect("read") > 0,
+                "launcher ended"
+            );
+            // libtest may print the test name on the same line first.
+            if let Some((_, pid)) = line.trim().split_once("HOLDER ") {
+                break pid.parse().expect("pid");
+            }
+        };
+        // Hang guards below, not durations under test: the watch wakes when
+        // the launcher exits.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while EngineLock::holder(&path).ok().flatten().map(|h| h.pid) != Some(holder) {
+            assert!(Instant::now() < deadline, "the holder never took the lock");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        launcher.kill().expect("SIGKILL");
+        launcher.wait().expect("reap");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let lock = loop {
+            match EngineLock::acquire(&path, "parent") {
+                Ok(lock) => break lock,
+                Err(LockError::Held { .. }) => {}
+                Err(e) => panic!("{e}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the holder {holder} outlived its killed launcher"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drop(lock);
+        drop(stdin);
     }
 
     #[test]

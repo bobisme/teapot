@@ -7,7 +7,7 @@
 //! the alternate screen, painted a frame and exited cleanly.
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,7 @@ fn pty_child_runs_app() {
     if std::env::var_os(CHILD_ENV).is_none() {
         return;
     }
+    teapot_test_support::exit_with_parent();
     let result = App::new(Smoke).screen_mode(ScreenMode::AltScreen).run();
     assert!(result.is_ok(), "app failed to run: {result:?}");
 }
@@ -83,7 +84,7 @@ fn app_starts_on_a_pty() {
         "stty cols 80 rows 24; {} --exact pty_child_runs_app --nocapture --test-threads=1",
         exe.display()
     );
-    let out = Command::new("script")
+    let out = teapot_test_support::command("script", "pty_child_runs_app")
         .args(["-qec", &inner, "/dev/null"])
         .env(CHILD_ENV, "1")
         .stdin(Stdio::null())
@@ -152,6 +153,7 @@ fn pty_probe_child_recovers_buffered_key() {
     if std::env::var_os(PROBE_CHILD_ENV).is_none() {
         return;
     }
+    teapot_test_support::exit_with_parent();
     let result = App::new(ProbeKey::default())
         .screen_mode(ScreenMode::AltScreen)
         .run();
@@ -176,7 +178,7 @@ fn a_key_buffered_after_a_capability_reply_is_acted_on() {
         "stty cols 80 rows 24; {} --exact pty_probe_child_recovers_buffered_key --nocapture --test-threads=1",
         exe.display()
     );
-    let mut child = Command::new("script")
+    let mut child = teapot_test_support::command("script", "pty_probe_child_recovers_buffered_key")
         .args(["-qec", &inner, "/dev/null"])
         .env(PROBE_CHILD_ENV, "1")
         // Pin a profile that starts with synchronized output disabled, then

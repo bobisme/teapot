@@ -199,7 +199,6 @@ pub enum SeedLoopError<Tr> {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::driver::{Lab, SEED_VAR, testing};
@@ -223,23 +222,20 @@ mod tests {
     /// runs it in a child process with the variable set).
     #[test]
     fn seed_loop_for_the_env_guard() {
+        teapot_test_support::exit_with_parent();
         let lab = Lab::new("echo, 2 clients").workers(2);
         SeedLoop::new(0..20).check(|seed| lab.run(seed, |cx| testing::echo(cx, 2)));
     }
 
     #[test]
     fn with_the_seed_variable_set_a_seed_loop_fails_and_names_it() {
-        let exe = std::env::current_exe().expect("test binary path");
         for value in ["5", "0"] {
-            let out = Command::new(&exe)
-                .args([
-                    "--exact",
-                    "seed_loop::tests::seed_loop_for_the_env_guard",
-                    "--test-threads=1",
-                ])
-                .env(SEED_VAR, value)
-                .output()
-                .expect("run the test binary");
+            let out =
+                teapot_test_support::role_command("seed_loop::tests::seed_loop_for_the_env_guard")
+                    .args(["--test-threads=1"])
+                    .env(SEED_VAR, value)
+                    .output()
+                    .expect("run the test binary");
             let text = format!(
                 "{}{}",
                 String::from_utf8_lossy(&out.stdout),

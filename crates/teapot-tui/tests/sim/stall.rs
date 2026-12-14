@@ -213,6 +213,7 @@ fn engine_child() {
     let Some(root) = std::env::var_os(DIR_VAR).map(PathBuf::from) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let project = root.join("p");
     std::fs::create_dir_all(project.join(".teapot")).expect("project dir");
     std::fs::create_dir_all(root.join("run")).expect("run dir");
@@ -303,15 +304,9 @@ impl Engine {
     }
 
     fn spawn(root: &Path, pass: Option<&Path>) -> Self {
-        let mut command = Command::new(std::env::current_exe().expect("this test binary"));
+        let mut command = teapot_test_support::role_command("stall::engine_child");
         command
-            .args([
-                "--exact",
-                "stall::engine_child",
-                "--ignored",
-                "--test-threads=1",
-                "--nocapture",
-            ])
+            .args(["--ignored", "--test-threads=1", "--nocapture"])
             .env(DIR_VAR, root)
             .env("HOME", root)
             .env("XDG_STATE_HOME", root.join("state"))

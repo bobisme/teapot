@@ -12,7 +12,7 @@
 //! Owner: bn-2ws.
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,7 @@ fn mouse_pty_child() {
     if std::env::var_os(CHILD_ENV).is_none() {
         return;
     }
+    teapot_test_support::exit_with_parent();
     run(Probe::default()).expect("the probe runs on the pty");
 }
 
@@ -104,7 +105,7 @@ fn mouse_reports_on_a_pty_reach_update_with_the_region() {
         "stty cols 80 rows 24; {} --exact mouse_pty_child --nocapture --test-threads=1",
         exe.display()
     );
-    let mut child = Command::new("script")
+    let mut child = teapot_test_support::command("script", "mouse_pty_child")
         .args(["-qec", &inner, "/dev/null"])
         .env(CHILD_ENV, "1")
         .stdin(Stdio::piped())

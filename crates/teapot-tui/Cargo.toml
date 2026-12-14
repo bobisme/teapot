@@ -51,3 +51,5 @@ teapot-store.workspace = true
 # bn-14o: the request editor's end-to-end tests send to the testbed's
 # orders API on loopback through a real engine.
 teapot-testbed.workspace = true
+# bn-2sce: a role run again from its test binary ends with its test.
+teapot-test-support.workspace = true

@@ -1500,7 +1500,8 @@ exec unshare -U --map-user="$1" --map-group="$2" "$3" --exact tui_quit::enforced
             .trim()
             .to_owned()
     };
-    let output = Command::new("unshare")
+    // No pid namespace: the role is bound to this test.
+    let output = teapot_test_support::command("unshare", "tui_quit::enforced_tui_role")
         .args(["-Urn", "--kill-child", "sh", "-c", LAB, "enforced-tui"])
         .args([id("-u"), id("-g")])
         .arg(std::env::current_exe().expect("test executable"))
@@ -1522,6 +1523,7 @@ fn enforced_tui_role() {
     if std::env::var_os("TEAPOT_ENFORCED_TUI_ROLE").is_none() {
         return;
     }
+    teapot_test_support::exit_with_parent();
 
     let playpen =
         std::env::var_os("TEAPOT_PLAYPEN").map_or_else(|| PathBuf::from("playpen"), PathBuf::from);

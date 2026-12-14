@@ -55,6 +55,8 @@ teapot-tui = { path = "crates/teapot-tui" }
 # bn-3pqx (M3): the Lua host; teapot-engine runs it.
 teapot-lua = { path = "crates/teapot-lua" }
 teapot-impersonate = { path = "crates/teapot-impersonate" }
+# bn-2sce: test support (the role watch); a dev-dependency only.
+teapot-test-support = { path = "crates/teapot-test-support" }
 
 # Engagement rules, from crates.io at an exact version (notes/hallpass-api.md);
 # default-features = false drops clap and the hallpass binary.

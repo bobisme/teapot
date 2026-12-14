@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::process::Command;
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config as PropConfig, TestRunner};
@@ -773,6 +772,7 @@ fn memory_child_entry() {
     let Some(dir) = std::env::var_os(MEMORY_CHILD) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(PathBuf::from(dir));
     let (acquired, mut conn, mut store) = start(&dir, BlobConfig::default());
     let base = peak_rss_kib();
@@ -814,13 +814,8 @@ fn memory_child_entry() {
 #[test]
 fn memory_is_bounded_for_huge_bodies() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let output = Command::new(std::env::current_exe().expect("exe"))
-        .args([
-            "--exact",
-            "blob::tests::memory_child_entry",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let output = teapot_test_support::role_command("blob::tests::memory_child_entry")
+        .args(["--nocapture", "--test-threads=1"])
         .env(MEMORY_CHILD, tmp.path().join("p"))
         .output()
         .expect("child");

@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use teapot_api::registry::CommandLine;
@@ -667,6 +667,7 @@ fn pty_findings_child() {
     if std::env::var_os(FINDINGS_PTY_CHILD).is_none() {
         return;
     }
+    teapot_test_support::exit_with_parent();
     let fake = Fake::default();
     exit_findings(&fake);
     let app = App::new(LogBuffer::default()).with_client(fake.handle());
@@ -730,7 +731,7 @@ fn run_findings_pty() {
     let exe = std::env::current_exe().expect("test exe path");
     let inner = "stty cols 80 rows 24 && exec timeout 12s \"$TEAPOT_FINDINGS_TEST_EXE\" \
                  --exact findings_view::pty_findings_child --nocapture --test-threads=1";
-    let mut child = Command::new("script")
+    let mut child = teapot_test_support::command("script", "findings_view::pty_findings_child")
         .args(["-qec", inner, "/dev/null"])
         .env(FINDINGS_PTY_CHILD, "1")
         .env("TEAPOT_FINDINGS_TEST_EXE", exe)

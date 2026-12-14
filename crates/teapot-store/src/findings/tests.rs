@@ -5,7 +5,6 @@
 //! <name> --ignored`).
 
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -958,6 +957,7 @@ fn child_record() {
     let Ok(root) = std::env::var(CHILD_DIR) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let root = Path::new(&root);
     let dir = ProjectDir::new(root);
     let acquired = dir.acquire("child").expect("acquire");
@@ -999,15 +999,8 @@ fn a_kill_between_a_finding_and_its_evidence_leaves_neither_and_verifies() {
         writer.shutdown().expect("writer");
     }
     drop(acquired);
-    let exe = std::env::current_exe().expect("test binary");
-    let mut child = Command::new(exe)
-        .args([
-            "--exact",
-            "findings::tests::child_record",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let mut child = teapot_test_support::role_command("findings::tests::child_record")
+        .args(["--ignored", "--nocapture", "--test-threads=1"])
         .env(CHILD_DIR, tmp.path())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

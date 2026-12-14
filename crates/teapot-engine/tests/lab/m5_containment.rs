@@ -37,7 +37,6 @@ use std::io::Write as _;
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -421,13 +420,8 @@ fn a_metered_lab_uses_its_own_witness_and_leaves_home_empty() {
         .mode(0o700)
         .create(&guard)
         .expect("guard directory");
-    let output = Command::new(std::env::current_exe().expect("test binary"))
-        .args([
-            "--exact",
-            "m5_containment::metered_lab_child",
-            "--ignored",
-            "--nocapture",
-        ])
+    let output = teapot_test_support::role_command("m5_containment::metered_lab_child")
+        .args(["--ignored", "--nocapture"])
         .env(GUARD_HOME_VAR, home.path())
         .env("HOME", home.path())
         .env_remove("XDG_STATE_HOME")
@@ -451,6 +445,7 @@ fn metered_lab_child() {
     let Some(guard_home) = std::env::var_os(GUARD_HOME_VAR) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     assert_eq!(std::env::var_os("HOME"), Some(guard_home));
     assert!(std::env::var_os("XDG_STATE_HOME").is_none());
     let lab = Lab::start(&Opts {

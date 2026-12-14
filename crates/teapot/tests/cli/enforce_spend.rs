@@ -297,12 +297,12 @@ fn remaining_units_are_in_pass_show_and_proxy_status() {
 // ------------------------------------------------- a real spend inside playpen
 
 /// The scratch directory when this process is a role of a lab run.
-fn role(name: &str) -> Option<PathBuf> {
+fn role() -> Option<PathBuf> {
     let dir = (std::env::var_os(ROLE_ENV)? == "lab")
         .then(|| std::env::var_os(DIR_ENV).map(PathBuf::from))
         .flatten()?;
-    // A role must not outlive the test that started it (bn-3dwx).
-    crate::kill::exit_with_parent(&format!("enforce_spend::{name}"));
+    // A role must not outlive the test that started it (bn-3dwx, bn-2sce).
+    teapot_test_support::exit_with_parent();
     Some(dir)
 }
 
@@ -335,7 +335,7 @@ fn role_command(exe: &Path, entry: &str, dir: &Path) -> Vec<OsString> {
 #[test]
 #[ignore = "a role of the enforce spend lab test, run by it"]
 fn role_spend_launcher() {
-    let Some(dir) = role("role_spend_launcher") else {
+    let Some(dir) = role() else {
         return;
     };
     let env = process_env();
@@ -388,7 +388,7 @@ impl ChargeLog for RecordCharges {
 #[test]
 #[ignore = "a role of the enforce spend lab test, run by it"]
 fn role_spend() {
-    let Some(dir) = role("role_spend") else {
+    let Some(dir) = role() else {
         return;
     };
     let clock: SharedClock = SystemClock::shared();
@@ -502,7 +502,9 @@ fn real_playpen_spend_writes_the_ledger_and_the_witness() {
          ip link add d0 type dummy\nip addr add 10.99.0.1/24 dev d0\nip link set d0 up\n\
          ip link add d1 type dummy\nip addr add 10.99.1.1/32 dev d1\nip link set d1 up\n\
          ip route add default via 10.99.0.254 dev d0 onlink\n\
-         TEAPOT_ROLE_PARENT=$$:enforce_spend::role_spend_launcher unshare -U --map-user={} --map-group={} {launcher}\n",
+         {}={} unshare -U --map-user={} --map-group={} {launcher}\n",
+        teapot_test_support::PARENT_ENV,
+        teapot_test_support::binding("enforce_spend::role_spend_launcher"),
         id_of("-u"),
         id_of("-g"),
     );
@@ -514,8 +516,8 @@ fn real_playpen_spend_writes_the_ledger_and_the_witness() {
         .env(ROLE_ENV, "lab")
         .env(DIR_ENV, &dir)
         .env_remove(ENFORCED_ENV)
-        // lab.sh binds the role to its own pid; nothing ambient.
-        .env_remove(crate::kill::ROLE_PARENT)
+        // lab.sh binds the role to this test; nothing ambient.
+        .env_remove(teapot_test_support::PARENT_ENV)
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("XDG_STATE_HOME", &state)

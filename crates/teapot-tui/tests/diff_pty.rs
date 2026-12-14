@@ -2,7 +2,7 @@
 use serde_json::json;
 use std::borrow::Cow;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use teapot_api::registry::{CommandError, Envelope, Exit, ItemSink};
@@ -55,6 +55,7 @@ fn diff_pty_child() {
     if std::env::var_os(CHILD).is_none() {
         return;
     }
+    teapot_test_support::exit_with_parent();
     let app = App::new(LogBuffer::default()).with_client(SharedClient::new(Engine));
     run(Probe(app)).expect("run on pty");
 }
@@ -65,7 +66,7 @@ fn u_switches_request_form_on_a_real_pty() {
         "stty cols 80 rows 24; {} --exact diff_pty_child --nocapture --test-threads=1",
         exe.display()
     );
-    let mut child = Command::new("script")
+    let mut child = teapot_test_support::command("script", "diff_pty_child")
         .args(["-qec", &inner, "/dev/null"])
         .env(CHILD, "1")
         .stdin(Stdio::piped())

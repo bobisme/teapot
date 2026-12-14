@@ -3,7 +3,6 @@
 //! with a full queue, crash mid-batch in a child process, shutdown drain, and
 //! a throughput figure (`throughput`, ignored; run it in release mode).
 
-use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
@@ -1033,6 +1032,7 @@ fn crash_child() {
     let Some(path) = std::env::var_os(CRASH_CHILD) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(path);
     let acquired = dir.acquire("child").expect("acquire");
     let sink = AbortOnThirdCommit {
@@ -1067,9 +1067,8 @@ fn crash_child() {
 #[test]
 fn a_crash_mid_batch_loses_that_batch_only() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let exe = std::env::current_exe().expect("test binary");
-    let status = Command::new(exe)
-        .args(["writer::tests::crash_child", "--exact", "--test-threads=1"])
+    let status = teapot_test_support::role_command("writer::tests::crash_child")
+        .args(["--test-threads=1"])
         .env(CRASH_CHILD, tmp.path())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1687,6 +1686,7 @@ fn checkpoint_crash_child() {
     let Some(path) = std::env::var_os(CHECKPOINT_CRASH_CHILD) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(path);
     let acquired = dir.acquire("child").expect("acquire");
     let writer = Writer::start(
@@ -1727,13 +1727,8 @@ fn checkpoint_crash_child() {
 #[test]
 fn a_kill_during_the_writer_checkpoint_loses_nothing_committed() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let exe = std::env::current_exe().expect("test binary");
-    let status = Command::new(exe)
-        .args([
-            "writer::tests::checkpoint_crash_child",
-            "--exact",
-            "--test-threads=1",
-        ])
+    let status = teapot_test_support::role_command("writer::tests::checkpoint_crash_child")
+        .args(["--test-threads=1"])
         .env(CHECKPOINT_CRASH_CHILD, tmp.path())
         .env(ABORT_IN_CHECKPOINT, "1")
         .stdout(std::process::Stdio::null())
@@ -2479,6 +2474,7 @@ fn hurry_crash_child() {
     let Some(path) = std::env::var_os(HURRY_CRASH_CHILD) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(path);
     let acquired = dir.acquire("child").expect("acquire");
     let writer = Writer::start(
@@ -2516,13 +2512,8 @@ fn hurry_crash_child() {
 #[test]
 fn a_kill_keeps_every_waited_send_and_loses_only_the_open_batch() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let exe = std::env::current_exe().expect("test binary");
-    let status = Command::new(exe)
-        .args([
-            "writer::tests::hurry_crash_child",
-            "--exact",
-            "--test-threads=1",
-        ])
+    let status = teapot_test_support::role_command("writer::tests::hurry_crash_child")
+        .args(["--test-threads=1"])
         .env(HURRY_CRASH_CHILD, tmp.path())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

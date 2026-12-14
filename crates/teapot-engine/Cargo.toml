@@ -79,3 +79,5 @@ proptest.workspace = true
 rustix = { version = "1.1.6", default-features = false, features = ["std", "event"] }
 teapot-lab.workspace = true
 teapot-testbed.workspace = true
+# bn-2sce: a role run again from its test binary ends with its test.
+teapot-test-support.workspace = true

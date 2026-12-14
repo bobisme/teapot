@@ -16,7 +16,7 @@
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -1187,6 +1187,7 @@ fn passive_kill_child() {
     let Some(dir) = std::env::var_os(KILL_CHILD_VAR) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let root = PathBuf::from(dir);
     let project = root.join("p");
     let origin: SocketAddr = std::env::var("TEAPOT_PASSIVE_KILL_ORIGIN")
@@ -1230,14 +1231,8 @@ fn a_kill_between_a_finding_and_the_watermark_checks_again_without_a_second_repo
         "passive-instructions = 1000000000\npassive-time-ms = 60000\n",
         &[("reporter", REPORTER)],
     );
-    let mut child = Command::new(std::env::current_exe().expect("exe"))
-        .args([
-            "--exact",
-            "passive_checks::passive_kill_child",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let mut child = teapot_test_support::role_command("passive_checks::passive_kill_child")
+        .args(["--ignored", "--nocapture", "--test-threads=1"])
         .env(KILL_CHILD_VAR, tmp.path())
         .env(
             "TEAPOT_PASSIVE_KILL_ORIGIN",

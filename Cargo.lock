@@ -3465,6 +3465,7 @@ dependencies = [
  "teapot-core",
  "teapot-engine",
  "teapot-store",
+ "teapot-test-support",
  "teapot-testbed",
  "teapot-tui",
  "tempfile",
@@ -3489,6 +3490,7 @@ dependencies = [
  "teapot-core",
  "teapot-lua",
  "teapot-store",
+ "teapot-test-support",
  "tempfile",
  "thiserror",
  "time",
@@ -3557,6 +3559,7 @@ dependencies = [
  "teapot-lab",
  "teapot-lua",
  "teapot-store",
+ "teapot-test-support",
  "teapot-testbed",
  "tempfile",
  "thiserror",
@@ -3593,6 +3596,7 @@ dependencies = [
  "rustls-pki-types",
  "teapot-core",
  "teapot-engine",
+ "teapot-test-support",
  "thiserror",
  "time",
 ]
@@ -3631,12 +3635,20 @@ dependencies = [
  "serde",
  "serde_json",
  "teapot-core",
+ "teapot-test-support",
  "tempfile",
  "thiserror",
  "time",
  "toml",
  "toml_edit",
  "tracing",
+]
+
+[[package]]
+name = "teapot-test-support"
+version = "0.1.0"
+dependencies = [
+ "rustix",
 ]
 
 [[package]]
@@ -3677,6 +3689,7 @@ dependencies = [
  "teapot-engine",
  "teapot-lua",
  "teapot-store",
+ "teapot-test-support",
  "teapot-testbed",
  "tempfile",
  "thiserror",

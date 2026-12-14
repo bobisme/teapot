@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -425,15 +425,9 @@ pub fn capture(
 /// A child process of this test binary running the `#[ignore]`d test `name`
 /// with `env`, its stdout piped.
 pub fn spawn_child(name: &str, env: &[(&str, &std::ffi::OsStr)]) -> Child {
-    let mut command = Command::new(std::env::current_exe().expect("test binary"));
+    let mut command = teapot_test_support::role_command(name);
     command
-        .args([
-            name,
-            "--exact",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+        .args(["--ignored", "--nocapture", "--test-threads=1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

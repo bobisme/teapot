@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::symlink;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -399,6 +399,7 @@ fn kill_child_entry() {
     let Some(dir) = std::env::var_os(KILL_CHILD) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(PathBuf::from(dir));
     let acquired = dir.acquire("child").expect("acquire");
     let mut conn = open::open_write(&dir, &acquired.lock).expect("open");
@@ -436,13 +437,8 @@ fn kill_child_entry() {
 fn a_real_kill_between_blob_and_row() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().join("p");
-    let mut child = Command::new(std::env::current_exe().expect("exe"))
-        .args([
-            "--exact",
-            "recovery::tests::kill_child_entry",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let mut child = teapot_test_support::role_command("recovery::tests::kill_child_entry")
+        .args(["--nocapture", "--test-threads=1"])
         .env(KILL_CHILD, &root)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

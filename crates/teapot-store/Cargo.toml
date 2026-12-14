@@ -38,6 +38,8 @@ proptest.workspace = true
 # bn-1y28: `trace_v2` counts the statements the writer runs per record.
 rusqlite = { workspace = true, features = ["trace"] }
 tempfile.workspace = true
+# bn-2sce: a role run again from its test binary ends with its test.
+teapot-test-support.workspace = true
 
 # Storage benchmark at 100,000 flows (bn-2js): `cargo bench -p teapot-store`.
 [[bench]]

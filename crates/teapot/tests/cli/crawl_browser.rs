@@ -1309,6 +1309,8 @@ fn real_chromium_crawl_navigates_get_forms_itself_and_no_handler_changes_the_req
 #[test]
 #[ignore = "needs Playwright's Chromium; run with --ignored"]
 fn real_chromium_scan_captures_testbed_clearance_retries_once_and_cleans_up() {
+    // Also run as a child by a witness test (bn-2sce).
+    teapot_test_support::exit_with_parent();
     let _serial = TESTBED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1420,6 +1422,8 @@ fn real_chromium_scan_captures_testbed_clearance_retries_once_and_cleans_up() {
 #[test]
 #[ignore = "needs Playwright's Chromium; run with --ignored"]
 fn real_chromium_teapot_stop_during_clearance_solve_reaps_browser_and_closes_private_listener() {
+    // Also run as a child by a witness test (bn-2sce).
+    teapot_test_support::exit_with_parent();
     let _serial = TESTBED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

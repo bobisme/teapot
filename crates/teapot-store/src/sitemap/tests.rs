@@ -8,7 +8,6 @@
 #![allow(clippy::literal_string_with_formatting_args)]
 
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -464,6 +463,7 @@ fn child_fold() {
     let Ok(root) = std::env::var(CHILD_DIR) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let root = Path::new(&root);
     let dir = ProjectDir::new(root);
     let acquired = dir.acquire("child").expect("acquire");
@@ -499,18 +499,11 @@ fn child_fold() {
 }
 
 fn spawn_child(root: &Path, hold_at: Option<u32>) -> std::process::Child {
-    let exe = std::env::current_exe().expect("test binary");
-    let mut cmd = Command::new(exe);
-    cmd.args([
-        "--exact",
-        "sitemap::tests::child_fold",
-        "--ignored",
-        "--nocapture",
-        "--test-threads=1",
-    ])
-    .env(CHILD_DIR, root)
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null());
+    let mut cmd = teapot_test_support::role_command("sitemap::tests::child_fold");
+    cmd.args(["--ignored", "--nocapture", "--test-threads=1"])
+        .env(CHILD_DIR, root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     if let Some(n) = hold_at {
         cmd.env(CHILD_HOLD_AT, n.to_string());
     }

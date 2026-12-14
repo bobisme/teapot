@@ -20,7 +20,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -350,12 +350,18 @@ fn sample_stuck_hook(started: &Started, clock: &ManualClock) {
     }
 }
 
+/// The directory a child role was given; `None` when this process is not
+/// one. A role must not outlive the test that started it (bn-2sce).
+fn child_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os(CHILD_VAR).map(PathBuf::from)?;
+    teapot_test_support::exit_with_parent();
+    Some(dir)
+}
+
 #[test]
 #[ignore = "run in a child process by a_stuck_hook_state_is_replaced_three_times_then_lua_is_off"]
 fn child_stuck_hooks() {
-    let Some(dir) = std::env::var_os(CHILD_VAR).map(PathBuf::from) else {
-        return;
-    };
+    let Some(dir) = child_dir() else { return };
     let scratch = Scratch::with_lua(&dir, "disable-after-failures = 3\n");
     scratch.script("a-mark", MARK);
     scratch.script("h-fail", FAILS);
@@ -500,9 +506,7 @@ end)
 #[test]
 #[ignore = "run in a child process by a_stuck_check_job_ends_queued_jobs_and_the_state_is_replaced"]
 fn child_stuck_job() {
-    let Some(dir) = std::env::var_os(CHILD_VAR).map(PathBuf::from) else {
-        return;
-    };
+    let Some(dir) = child_dir() else { return };
     let scratch = Scratch::at(&dir);
     scratch.script("commands", COMMANDS);
     let fifo = dir.join("blocked-check.fifo");
@@ -609,9 +613,7 @@ end)
 #[test]
 #[ignore = "run in a child process by a_long_native_call_in_a_check_job_is_stuck_after_the_fixed_bound"]
 fn child_native_job() {
-    let Some(dir) = std::env::var_os(CHILD_VAR).map(PathBuf::from) else {
-        return;
-    };
+    let Some(dir) = child_dir() else { return };
     let scratch = Scratch::with_lua(&dir, "check-stuck-after-ms = 1000\n");
     scratch.script("commands", COMMANDS);
     scratch.script("native", NATIVE);
@@ -650,14 +652,8 @@ fn a_long_native_call_in_a_check_job_is_stuck_after_the_fixed_bound() {
 /// Runs `name` (an ignored test above) in a child process with `dir` in the
 /// environment; fails when it did not pass.
 fn in_child(name: &str, dir: &Path) {
-    let out = Command::new(std::env::current_exe().expect("exe"))
-        .args([
-            "--exact",
-            name,
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let out = teapot_test_support::role_command(name)
+        .args(["--ignored", "--nocapture", "--test-threads=1"])
         .env(CHILD_VAR, dir)
         .stdin(Stdio::null())
         .output()

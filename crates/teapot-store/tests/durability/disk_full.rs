@@ -39,7 +39,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -65,9 +65,9 @@ use crate::support::{
 /// Runs the `#[ignore]`d test `name` of this binary in a child process with
 /// `SIGXFSZ` ignored, and returns its output once it passed.
 fn run_limited(name: &str, dir: &Path) -> String {
-    let out = Command::new("sh")
+    let out = teapot_test_support::command("sh", name)
         .args(["-c", "trap '' XFSZ; exec \"$0\" \"$@\""])
-        .arg(std::env::current_exe().expect("test binary"))
+        .arg(teapot_test_support::test_binary())
         .args([
             name,
             "--exact",
@@ -149,6 +149,7 @@ fn file_len(path: &Path) -> u64 {
 #[ignore = "child process of a_full_disk_stops_capture_cleanly_and_resume_captures_again"]
 fn child_full_disk() {
     let Some(root) = child_dir() else { return };
+    teapot_test_support::exit_with_parent();
     println!();
     let dir = ProjectDir::new(root);
     let plan = Plan { seed: 42 };
@@ -317,6 +318,7 @@ fn har(dir: &ProjectDir) -> Vec<u8> {
 #[ignore = "child process of backup_and_export_to_a_full_destination_fail_cleanly"]
 fn child_full_destination() {
     let Some(root) = child_dir() else { return };
+    teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(root.join("p"));
     let out = root.join("out");
     let rendered = har(&dir);

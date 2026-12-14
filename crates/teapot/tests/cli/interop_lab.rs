@@ -194,9 +194,25 @@ pub fn run_lab(
         .expect("tempdir")
         .keep();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
-    let exe = std::env::current_exe().expect("exe");
+    let exe = teapot_test_support::test_binary();
+    // bn-2sce: each role is bound to this test, except in a pid namespace,
+    // where this test's pid means nothing (there `unshare --kill-child` and
+    // the namespace's init end the roles).
+    let bound = !creates_pid_namespace(outer);
     let role_of = |entry: &str| {
-        quote(&[
+        let mut argv: Vec<OsString> = Vec::new();
+        if bound {
+            argv.push("env".into());
+            argv.push(
+                format!(
+                    "{}={}",
+                    teapot_test_support::PARENT_ENV,
+                    teapot_test_support::binding(entry)
+                )
+                .into(),
+            );
+        }
+        argv.extend([
             exe.clone().into(),
             "--exact".into(),
             entry.into(),
@@ -204,7 +220,8 @@ pub fn run_lab(
             "--nocapture".into(),
             "--test-threads=1".into(),
             dir.clone().into(),
-        ])
+        ]);
+        quote(&argv)
     };
     let role = role_of(entry);
     let inner_script = inner_script(&role_of);
@@ -222,7 +239,9 @@ pub fn run_lab(
         .arg("sh")
         .arg(dir.join("lab.sh"))
         .current_dir(&dir)
-        .env(ROLE_ENV, "lab");
+        .env(ROLE_ENV, "lab")
+        // `role_of` binds each role; nothing ambient.
+        .env_remove(teapot_test_support::PARENT_ENV);
     // bn-1zne: in a pid namespace no owner can be resolved (teapot would
     // refuse to run), and `unshare --kill-child` with the namespace's init
     // ends the lab. Without one, the lab's teapot is watched: this test, by
@@ -281,9 +300,12 @@ fn tail(text: &str, n: usize) -> &str {
 
 /// The lab directory when this process is the role.
 pub fn role_dir() -> Option<PathBuf> {
-    (std::env::var_os(ROLE_ENV)? == "lab")
+    let dir = (std::env::var_os(ROLE_ENV)? == "lab")
         .then(|| std::env::args_os().last().map(PathBuf::from))
-        .flatten()
+        .flatten()?;
+    // A role must not outlive the test that started it (bn-2sce).
+    teapot_test_support::exit_with_parent();
+    Some(dir)
 }
 
 /// Counts datagrams arriving on a loopback UDP port until stopped.

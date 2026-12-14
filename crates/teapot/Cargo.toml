@@ -50,3 +50,5 @@ schemars.workspace = true
 # bn-6vy: an origin to proxy a real request to in the CLI process tests.
 teapot-testbed.workspace = true
 tempfile.workspace = true
+# bn-2sce: a role run again from its test binary ends with its test.
+teapot-test-support.workspace = true

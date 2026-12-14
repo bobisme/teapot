@@ -192,6 +192,7 @@ fn child_stall() {
     let Some(root) = std::env::var_os(CHILD_DIR) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(std::path::PathBuf::from(root));
     let acquired = dir.acquire("stall").expect("acquire");
     let budget = BudgetConfig {

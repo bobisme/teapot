@@ -60,6 +60,7 @@ fn child_capture() {
     let Some(root) = std::env::var_os(CHILD_DIR) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let seed = std::env::var(CHILD_SEED)
         .expect("seed")
         .parse()
@@ -323,6 +324,7 @@ fn child_recover() {
     let Some(root) = std::env::var_os(CHILD_DIR) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(PathBuf::from(root));
     let acquired = dir.acquire("recovering").expect("acquire");
     // A line of its own: libtest has printed the test name without a newline.

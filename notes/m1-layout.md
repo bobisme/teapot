@@ -29,6 +29,7 @@ Path shorthand in this note: `core/` is `crates/teapot-core/src/`, `store/` is `
 | teapot-testbed | none | dev: lab |
 | teapot (bin) | core, store, api, engine | |
 | teapot-lua, teapot-tui | none | Unchanged in M1 (M3 and M2) |
+| teapot-test-support (bn-2sce) | none | Dev-only: the role watch of the test binaries. A dev-dependency only, never of a product crate |
 
 Command argument and result types are in `api/commands/<noun>.rs`; the handlers are in `engine/commands/<noun>.rs`, because they need the engine and the store and the engine owns the registry instance (plan 5.1). The bin calls the same handlers with a read-only store when no engine runs.
 

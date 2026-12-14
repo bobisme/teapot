@@ -226,8 +226,15 @@ Release builds ignore the variable, and with it unset nothing changes.
 that its engine is gone within 15 s (in practice well under a second).
 
 Test binaries that run themselves again as a child (a "role") are a separate
-case: `tests/cli/kill.rs` `exit_with_parent` (bn-3dwx) for the CLI roles;
-bn-2sce for the rest.
+case (bn-3dwx, bn-2sce): `crates/teapot-test-support`, a dev-only crate. The
+launcher starts the role with `role_command` or `command` (or puts `binding`
+in a script), which sets `TEAPOT_ROLE_PARENT=<launcher pid>:<role>`; the role
+calls `exit_with_parent()` before any work. The role opens a pidfd on the
+launcher, checks that it is an ancestor, and exits the moment the launcher
+ends, even with `script(1)`, `timeout` or a shell in between. A bound role
+that cannot watch its launcher exits 1 before it runs. Inside a pid namespace
+(playpen, the Chromium labs) the launcher's pid means nothing: those roles
+are not bound, and the namespace ends them.
 
 ## Tried and rejected
 

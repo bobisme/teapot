@@ -15,7 +15,7 @@ use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -1109,6 +1109,7 @@ fn jobs_crash_child() {
     let Some(dir) = std::env::var_os(CHILD_VAR) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     let dir = PathBuf::from(dir);
     let opts = options(&dir, &dir.join("p"));
     let _ = engine::run(opts, |started| {
@@ -1124,14 +1125,8 @@ fn jobs_crash_child() {
 #[test]
 fn a_job_left_running_by_kill_9_is_interrupted_at_restart_and_the_project_verifies() {
     let (dir, project) = scratch();
-    let mut child = Command::new(std::env::current_exe().expect("exe"))
-        .args([
-            "--exact",
-            "jobs::jobs_crash_child",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let mut child = teapot_test_support::role_command("jobs::jobs_crash_child")
+        .args(["--ignored", "--nocapture", "--test-threads=1"])
         .env(CHILD_VAR, dir.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

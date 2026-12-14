@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -370,14 +370,8 @@ fn regenerate_through_the_engine(scratch: &Scratch, started: &Started) {
 fn in_child(name: &str, dir: &Path) -> String {
     use std::os::unix::process::ExitStatusExt;
     let started = Instant::now();
-    let out = Command::new(std::env::current_exe().expect("exe"))
-        .args([
-            "--exact",
-            name,
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let out = teapot_test_support::role_command(name)
+        .args(["--ignored", "--nocapture", "--test-threads=1"])
         .env(CHILD_VAR, dir)
         .stdin(Stdio::null())
         .output()
@@ -412,8 +406,12 @@ fn in_child(name: &str, dir: &Path) -> String {
     text
 }
 
+/// The directory a child role was given; `None` when this process is not
+/// one. A role must not outlive the test that started it (bn-2sce).
 fn child_dir() -> Option<PathBuf> {
-    std::env::var_os(CHILD_VAR).map(PathBuf::from)
+    let dir = std::env::var_os(CHILD_VAR).map(PathBuf::from)?;
+    teapot_test_support::exit_with_parent();
+    Some(dir)
 }
 
 /// Names of this process's threads.

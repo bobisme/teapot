@@ -5,7 +5,6 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::process::Command;
 use std::time::Duration;
 
 use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -474,26 +473,20 @@ fn the_exchange_is_complete_short_and_has_one_size_for_every_seed() {
 #[test]
 #[ignore = "child of the_digest_is_the_same_in_three_processes"]
 fn digest_child() {
+    teapot_test_support::exit_with_parent();
     let (digest, _) = acceptance_run();
     println!("DIGEST={digest:016x}");
 }
 
 #[test]
 fn the_digest_is_the_same_in_three_processes() {
-    let exe = std::env::current_exe().expect("test binary");
     let mut seen = BTreeSet::new();
     // bn-31ks: the three children run at the same time (and the parent's own
     // run below with them); one after another they took about 9 s.
     let children: Vec<_> = (0..3)
         .map(|_| {
-            Command::new(&exe)
-                .args([
-                    "--exact",
-                    "pki::tests::digest_child",
-                    "--ignored",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
+            teapot_test_support::role_command("pki::tests::digest_child")
+                .args(["--ignored", "--nocapture", "--test-threads=1"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()

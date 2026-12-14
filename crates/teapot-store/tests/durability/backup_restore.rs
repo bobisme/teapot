@@ -179,6 +179,7 @@ fn child_backup() {
     let Some(root) = std::env::var_os(CHILD_DIR) else {
         return;
     };
+    teapot_test_support::exit_with_parent();
     println!();
     let root = PathBuf::from(root);
     let stage = std::env::var(CHILD_STAGE).expect("stage");

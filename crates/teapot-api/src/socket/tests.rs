@@ -1216,7 +1216,11 @@ fn real_playpen_a_host_client_completes_the_handshake() {
     let paths = SocketPaths::new(&runtime, &key(PROJECT)).expect("paths");
     // What the launcher does on the host: make the 0700 directory first.
     paths.prepare().expect("prepare");
+    // Not bound (bn-2sce, `teapot_test_support`): playpen runs the role in a
+    // pid namespace of its own, where this test's pid means nothing; it
+    // ends with playpen.
     let mut child = std::process::Command::new(playpen)
+        .env_remove(teapot_test_support::PARENT_ENV)
         .args(["run", "--no-network", "--expose"])
         .arg(paths.dir())
         .arg("--")

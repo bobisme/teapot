@@ -1759,6 +1759,7 @@ fn race_pty_child() {
     if std::env::var_os("TEAPOT_RACE_PTY").is_none() {
         return;
     }
+    teapot_test_support::exit_with_parent();
     let fake = Fake::default();
     shop(&fake);
     fake.with(|e| {
@@ -1780,7 +1781,7 @@ fn race_pty_child() {
 #[test]
 fn race_grid_accepts_keyboard_and_mouse_on_a_pty() {
     use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::Instant;
     for (width, height, click) in [(80, 24, "64;18"), (160, 48, "151;17")] {
@@ -1789,7 +1790,7 @@ fn race_grid_accepts_keyboard_and_mouse_on_a_pty() {
             "stty cols {width} rows {height}; {} --exact jobs_view::race_pty_child --nocapture --test-threads=1",
             exe.display()
         );
-        let mut child = Command::new("script")
+        let mut child = teapot_test_support::command("script", "jobs_view::race_pty_child")
             .args(["-qec", &inner, "/dev/null"])
             .env("TEAPOT_RACE_PTY", "1")
             .stdin(Stdio::piped())

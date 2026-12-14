@@ -308,6 +308,8 @@ fn serve_tls_responses_and_count(
 
 #[test]
 fn fake_browser_second_challenge_drops_clearance_and_stops_host_without_looping() {
+    // Also run as a child by a witness test (bn-2sce).
+    teapot_test_support::exit_with_parent();
     let listener = TcpListener::bind("127.0.0.1:0").expect("challenge peer");
     let address = listener.local_addr().expect("peer address");
     let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
@@ -1126,6 +1128,8 @@ fn cancelling_a_started_browser_solve_consumes_the_jobs_host_generation() {
 
 #[test]
 fn stopping_the_job_during_a_fake_solve_cleans_up_the_browser_worker() {
+    // Also run as a child by a witness test (bn-2sce).
+    teapot_test_support::exit_with_parent();
     let listener = TcpListener::bind("127.0.0.1:0").expect("challenge peer");
     let address = listener.local_addr().expect("peer address");
     let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
