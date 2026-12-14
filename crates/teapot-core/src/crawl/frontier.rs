@@ -5,13 +5,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use url::Url;
 
 use super::{
-    Expect, FormSubmission, FormsMode, FoundAt, Item, MAX_LABEL_BYTES, MAX_ROUTES, Method, Options,
-    OptionsError, Reason, RobotsMode, Route, SkipExample, Skips, Source, Summary, Verdict, Why,
-    shown_url,
+    ApiBody, ApiEntry, Expect, FormSubmission, FormsMode, FoundAt, Item, MAX_LABEL_BYTES,
+    MAX_ROUTES, Method, Options, OptionsError, Reason, RobotsMode, Route, SkipExample, Skips,
+    Source, Summary, Verdict, Why, shown_url,
 };
 use crate::discover::{Discovery, Found, MAX_SITEMAP_INDEX_DEPTH, Via, join_http_raw};
 use crate::html::{Extract, FieldKind, Form, FormMethod, Link, LinkSource, Refusal, urlencode};
-use crate::redact::RecordedUrl;
+use crate::redact::{RecordedText, RecordedUrl};
 use crate::shape::{Input, Shape};
 
 // Steps of the queue passes and refusal bookkeeping, counted for tests.
@@ -72,6 +72,8 @@ struct Candidate<'a> {
     why: Why,
     expect: Expect,
     form: Option<FormSubmission>,
+    /// An API operation's body ([`Frontier::push_api`]).
+    api_body: Option<ApiBody>,
     /// Extra texts the avoid list reads, whole (a link's text, a form's
     /// name, id and submit values): never the cut display label.
     texts: Vec<&'a str>,
@@ -89,6 +91,23 @@ struct Candidate<'a> {
     /// [`Why::label`] is recorded, and judgement never reads recorded
     /// text).
     label: Option<&'a str>,
+}
+
+impl Candidate<'_> {
+    /// The body this request sends and its content type: a POST form's
+    /// fields, URL-encoded, or an API operation's body. It is part of the
+    /// dedupe key and of the shape.
+    fn body(&self) -> Option<(String, &str)> {
+        if let Some(form) = self.form.as_ref().filter(|_| self.method == Method::Post) {
+            return Some((urlencode(&form.fields), "application/x-www-form-urlencoded"));
+        }
+        self.api_body.as_ref().map(|b| {
+            (
+                String::from_utf8_lossy(&b.bytes).into_owned(),
+                b.content_type.as_str(),
+            )
+        })
+    }
 }
 
 /// The raw label the matcher reads ([`Candidate::label`]).
@@ -110,6 +129,10 @@ enum Mark {
     AssetLink,
     /// A sitemap nested past the limit.
     TooNested,
+    /// An imported API operation: the operator chose the list, so the
+    /// per-shape and sibling caps (made for links of unknown number) do not
+    /// thin it; every other rule holds.
+    Api,
 }
 
 impl Candidate<'_> {
@@ -121,6 +144,7 @@ impl Candidate<'_> {
             why,
             expect,
             form: None,
+            api_body: None,
             texts: Vec::new(),
             text_cut: false,
             text_unresolved: false,
@@ -370,6 +394,28 @@ impl<S: InScope> Frontier<S> {
         self.admit(Candidate::get(url, 0, why, expect))
     }
 
+    /// A request built from an imported API operation (bn-35go), at depth
+    /// 0, read by its content type. It meets every rule a link meets, in
+    /// the same order (`not-http`, `too-long`, `out-of-scope`, `asset`,
+    /// `destructive`, `duplicate`, `page-limit`, `memory-full`,
+    /// `queue-full`), except the per-shape and sibling caps: the operator
+    /// chose the list. Its method is the caller's to allow; a state-changing
+    /// one counts as [`Item::state_changing`]. Two entries with the same
+    /// method, URL and body are one request (`duplicate`).
+    pub fn push_api(&mut self, entry: &ApiEntry) -> Verdict {
+        let mut url = entry.url.clone();
+        url.set_fragment(None);
+        let why = Why::new(Source::Api {
+            operation: RecordedText::record_cut(&entry.operation, MAX_LABEL_BYTES),
+            document: entry.document,
+        });
+        let mut candidate = Candidate::get(url, 0, why, Expect::Page);
+        candidate.method = entry.method;
+        candidate.api_body.clone_from(&entry.body);
+        candidate.mark = Mark::Api;
+        self.admit(candidate)
+    }
+
     /// A general `GET` candidate at `depth`.
     pub fn push(&mut self, url: &Url, depth: u64, why: Why) -> Verdict {
         let mut url = url.clone();
@@ -507,7 +553,7 @@ impl<S: InScope> Frontier<S> {
         let plan = form.dummy_plan();
         let url = match method {
             Method::Get => form.get_url(&plan).unwrap_or_else(|| action.clone()),
-            Method::Post => action.clone(),
+            _ => action.clone(),
         };
         let mut texts: Vec<&str> = Vec::new();
         texts.extend(form.name.as_deref());
@@ -541,6 +587,7 @@ impl<S: InScope> Frontier<S> {
                 enctype: form.enctype,
                 fields: plan,
             }),
+            api_body: None,
             texts,
             text_cut,
             text_unresolved,
@@ -796,7 +843,7 @@ impl<S: InScope> Frontier<S> {
             Reason::Asset
         } else if let Some(word) = self.destructive(c) {
             return Some((Reason::Destructive, Some(word)));
-        } else if c.method == Method::Post && o.forms == FormsMode::Get {
+        } else if c.method == Method::Post && c.form.is_some() && o.forms == FormsMode::Get {
             Reason::PostForm
         } else if c.depth > o.max_depth {
             Reason::Depth
@@ -806,28 +853,35 @@ impl<S: InScope> Frontier<S> {
         Some((reason, None))
     }
 
+    /// A destination is refused if ANY occurrence of it is refused:
+    /// remember `c`'s for every other page and queue entry. A form's own
+    /// address is refused as well: a link to it is the same destination.
+    ///
+    /// An API request is judged as one request (bn-35go): its body refused
+    /// does not make a GET of its URL the same request, and taking back
+    /// queued API requests would make the confirmed estimate wrong. The
+    /// refusals of other sources still apply to it.
+    fn remember_refusal(&mut self, c: &Candidate<'_>, word: &str) {
+        if c.mark == Mark::Api {
+            return;
+        }
+        self.refuse_url(&c.url, word);
+        if let Some(form) = &c.form {
+            self.refuse_url(&form.action, word);
+        }
+    }
+
     fn admit(&mut self, c: Candidate<'_>) -> Verdict {
-        let body = c
-            .form
-            .as_ref()
-            .filter(|_| c.method == Method::Post)
-            .map(|f| urlencode(&f.fields));
-        let key = request_key(c.method, &c.url, body.as_deref());
+        let body = c.body();
+        let key = request_key(c.method, &c.url, body.as_ref().map(|(b, _)| b.as_str()));
         if let Some((reason, word)) = self.rule(&c) {
             if reason == Reason::Templated {
                 self.route(&c);
             }
-            // A destination is refused if ANY occurrence of it is refused:
-            // remember it for every other page and queue entry.
             if reason == Reason::Destructive
                 && let Some(word) = &word
             {
-                self.refuse_url(&c.url, word);
-                // A form's own address is refused as well: a link to it is
-                // the same destination.
-                if let Some(form) = &c.form {
-                    self.refuse_url(&form.action, word);
-                }
+                self.remember_refusal(&c, word);
             }
             return self.skip(c, reason, word);
         }
@@ -848,14 +902,15 @@ impl<S: InScope> Frontier<S> {
         let Some(mut input) = Input::from_url(method, &c.url) else {
             return self.skip(c, Reason::NotHttp, None);
         };
-        if let Some(body) = &body {
-            input.content_type = Some(b"application/x-www-form-urlencoded");
+        if let Some((body, content_type)) = &body {
+            input.content_type = Some(content_type.as_bytes());
             input.body = body.as_bytes();
         }
         let shape = Shape::of(&input);
         let shape_key = shape.key().clone();
         let samples = self.shapes.get(shape_key.as_str()).copied().unwrap_or(0);
-        if samples >= o.per_shape {
+        let capped = c.mark != Mark::Api;
+        if capped && samples >= o.per_shape {
             return self.skip(c, Reason::ShapeSeen, None);
         }
         let sibling = sibling_key(&shape);
@@ -863,6 +918,7 @@ impl<S: InScope> Frontier<S> {
             .as_ref()
             .is_some_and(|(pair, _)| !self.children.contains(pair));
         if let Some((_, parent)) = &sibling
+            && capped
             && new_child
             && self.child_counts.get(parent).copied().unwrap_or(0) >= sibling_cap(&shape, o)
         {
@@ -871,6 +927,7 @@ impl<S: InScope> Frontier<S> {
         let item_bytes = c.url.as_str().len()
             + c.why.bytes()
             + c.form.as_ref().map_or(0, FormSubmission::bytes)
+            + c.api_body.as_ref().map_or(0, ApiBody::bytes)
             + ENTRY_OVERHEAD;
         let rkey = refusal_key(&c.url);
         let mut remembered = key.len() + ENTRY_OVERHEAD + self.waiting_charge(&rkey);
@@ -910,6 +967,7 @@ impl<S: InScope> Frontier<S> {
             why: c.why,
             expect: c.expect,
             form: c.form,
+            api_body: c.api_body,
         });
         Verdict::Queued
     }
@@ -1055,8 +1113,20 @@ impl<S: InScope> Frontier<S> {
                     .map(|p| (p.name.as_str(), p.value.as_str())),
             )
         });
+        // An API operation's body (review cr-nxbzl8): its pairs are read by
+        // the same matcher and the same setting rule as a form's, and one
+        // that cannot be read in full is refused.
+        let api_pairs = c.api_body.as_ref().map(ApiBody::pairs);
+        let by_api = match &api_pairs {
+            None => None,
+            Some(Err(word)) => Some(*word),
+            Some(Ok(pairs)) => avoid
+                .form_pairs_hit(pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())))
+                .or_else(|| pairs.iter().find_map(|(n, _)| avoid.match_field(n))),
+        };
         let hit = by_url
             .or(by_pairs)
+            .or(by_api)
             .or_else(|| self.state_form(c))
             .or_else(|| c.label.and_then(|l| avoid.match_text(l)))
             .or_else(|| c.texts.iter().find_map(|t| avoid.match_text(t)))

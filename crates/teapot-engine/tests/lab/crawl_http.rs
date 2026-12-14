@@ -825,6 +825,7 @@ async fn crawl_with(
         seeds: vec![(Url::parse(seed).expect("seed"), None)],
         options,
         session,
+        api: None,
     };
     let (report, failure) = Box::pin(run_in_job(cx, &env, &job.job_ref(), plan, &live)).await;
     let stored = serde_json::to_value(&report).expect("json");
@@ -1618,6 +1619,7 @@ async fn crawl_auto(
         seeds: vec![(Url::parse(seed).expect("seed"), None)],
         options: Options::default(),
         session: None,
+        api: None,
     };
     let auto = Auto {
         may_switch: chromium.is_none(),
@@ -1845,6 +1847,7 @@ fn pages_that_record_alike_keep_their_own_children() {
                 .collect(),
             options: Options::default(),
             session: None,
+            api: None,
         };
         let (report, failure) = Box::pin(run_in_job(&cx, &env, &job.job_ref(), plan, &live)).await;
         let stored = serde_json::to_value(&report).expect("json");

@@ -210,6 +210,171 @@ expression: pretty(schema)
           }
         ]
       },
+      "ApiCrawl": {
+        "description": "The API side of a crawl from `--from-api` (bn-35go).",
+        "properties": {
+          "allowed": {
+            "description": "The methods sent: `GET`, `HEAD`, `OPTIONS`, and with `all` `POST`,\n`PUT`, `PATCH`, `DELETE`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "documents": {
+            "description": "The documents read (`api import` IDs), ascending.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "estimate": {
+            "description": "The requests queued, per method and origin, ordered by origin and\nmethod. The crawl sends no other request of these methods; the links\nof the answers are crawled as usual (GET).",
+            "items": {
+              "$ref": "#/$defs/ApiEstimate"
+            },
+            "type": "array"
+          },
+          "headers_left_out": {
+            "description": "Header and cookie parameters the descriptions name, never sent: the\ncrawl's session alone supplies credentials.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "methods": {
+            "description": "`safe` or `all` (`--api-methods`).",
+            "type": "string"
+          },
+          "operations": {
+            "description": "The first [`API_LISTED`] operations in the crawl's order.",
+            "items": {
+              "$ref": "#/$defs/ApiOperation"
+            },
+            "type": "array"
+          },
+          "operations_cut": {
+            "description": "More operations were read than are listed.",
+            "type": "boolean"
+          },
+          "planned": {
+            "description": "Operations queued as requests.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "read": {
+            "description": "Operations read: each method on a path of an origin once, however\nmany documents name it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped": {
+            "description": "Operations not requested, by reason (`out-of-scope`, `unplaced`,\n`missing-value`, `malformed-example`, `method-not-allowed`,\n`method-not-crawled`, `graphql`, `unsupported-body`, `too-large`, or\none of the frontier's: `duplicate`, `destructive`, `page-limit`,\n...).",
+            "items": {
+              "$ref": "#/$defs/ReasonCount"
+            },
+            "type": "array"
+          },
+          "state_changing": {
+            "description": "Of those, the state-changing ones (not GET, HEAD or OPTIONS).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "documents",
+          "methods",
+          "allowed",
+          "read",
+          "planned",
+          "state_changing",
+          "estimate",
+          "skipped",
+          "headers_left_out",
+          "operations"
+        ],
+        "type": "object"
+      },
+      "ApiEstimate": {
+        "description": "Requests of one method to one origin.",
+        "properties": {
+          "count": {
+            "description": "Requests.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "method": {
+            "description": "The method.",
+            "type": "string"
+          },
+          "origin": {
+            "description": "The origin (`http://127.0.0.1:8080`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "origin",
+          "count"
+        ],
+        "type": "object"
+      },
+      "ApiOperation": {
+        "description": "One imported operation and what the crawl does with it.",
+        "properties": {
+          "body_bytes": {
+            "description": "Bytes of the body sent, when it has one (the body is never shown).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detail": {
+            "description": "What is missing or malformed, for `missing-value` and\n`malformed-example` (`path id`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "method": {
+            "description": "The method.",
+            "type": "string"
+          },
+          "operation": {
+            "description": "The path as the description spells it (`/teas/{id}`), or the GraphQL\nfield. Target text.",
+            "type": "string"
+          },
+          "origin": {
+            "description": "The origin, when the document places it on one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "`queued`, or the reason it is not requested ([`ApiCrawl::skipped`]).",
+            "type": "string"
+          },
+          "target": {
+            "description": "The URL requested, its values filled from the description's examples,\nrecorded as the audit log records a URL (sensitive query values\nmasked). Absent when it is not requested.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "method",
+          "operation",
+          "outcome"
+        ],
+        "type": "object"
+      },
       "Avoided": {
         "description": "A link or form the avoid rule matched: never requested.",
         "properties": {
@@ -611,6 +776,17 @@ expression: pretty(schema)
       "CrawlReport": {
         "description": "A crawl: what `crawl start`, `crawl status` and `crawl stop` answer, and\nthe job's stored result.",
         "properties": {
+          "api": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ApiCrawl"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "bn-35go: a crawl from `--from-api`: the documents, the method\npolicy, the operations and what became of each, and the requests\nplanned per method and host. Absent for any other crawl."
+          },
           "auth": {
             "anyOf": [
               {

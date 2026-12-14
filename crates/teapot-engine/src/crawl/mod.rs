@@ -9,9 +9,11 @@
 //! | `browser/driver.rs` | CDP for crawling over `crate::browser::cdp` | bn-2x2x |
 //! | `browser/explore.rs` | page states and one-deep exploration | bn-1gy3 |
 //! | `guess.rs` | the mode guess: what `crawl start` with no `--mode` decided from the seed page | bn-2jcp |
+//! | `from_api.rs` | `--from-api`: imported API operations as frontier entries | bn-35go |
 //!
 //! M4, notes/m4-layout.md (bn-1d7b wrote this list).
 
 pub mod browser;
+pub mod from_api;
 pub mod guess;
 pub mod http;

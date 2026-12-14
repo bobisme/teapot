@@ -60,6 +60,14 @@
 //! token or a page-filled password: [`Item::shown_url`], the `Debug` output
 //! and every example mask them, so the result and the logs never hold one.
 //!
+//! # API operations (bn-35go)
+//!
+//! [`Frontier::push_api`] takes a request the caller built from an
+//! imported API operation ([`ApiEntry`]: any [`Method`], the URL, a body).
+//! It is checked by the same rules in the same order as a link, except the
+//! per-shape and sibling caps, and kept with [`Source::Api`]. A method other
+//! than `GET`, `HEAD` and `OPTIONS` makes [`Item::state_changing`] true.
+//!
 //! # Destructive words
 //!
 //! The one list and matcher is [`Avoid`] (`crawl/avoid.rs`): words and
@@ -490,6 +498,16 @@ pub enum Source {
     Rendered,
     /// The server redirected to it.
     Redirect,
+    /// An operation of an imported API description (`crawl start
+    /// --from-api`, bn-35go).
+    Api {
+        /// The method and the path as the description spells it (`GET
+        /// /teas/{id}`): target text, recorded whole, then cut to
+        /// [`MAX_LABEL_BYTES`].
+        operation: RecordedText,
+        /// The stored document the request was built from.
+        document: i64,
+    },
 }
 
 #[allow(
@@ -598,6 +616,7 @@ impl Why {
                 at: FoundAt::Key(k),
                 ..
             } => k.len(),
+            Source::Api { operation, .. } => operation.len(),
             _ => 0,
         };
         self.parent.as_ref().map_or(0, RecordedUrl::len)
@@ -607,23 +626,67 @@ impl Why {
 }
 
 /// The request method of an item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+///
+/// Links, discoveries and `GET` forms are `GET`; a `POST` form is `POST`
+/// (only with [`FormsMode::All`]). The other methods come only from an
+/// imported API operation ([`Frontier::push_api`], bn-35go).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Method {
     /// `GET`.
     Get,
-    /// `POST` (a form, only with [`FormsMode::All`]).
+    /// `HEAD` (an API operation).
+    Head,
+    /// `OPTIONS` (an API operation).
+    Options,
+    /// `POST` (a form, only with [`FormsMode::All`]; or an API operation).
     Post,
+    /// `PUT` (an API operation).
+    Put,
+    /// `PATCH` (an API operation).
+    Patch,
+    /// `DELETE` (an API operation).
+    Delete,
 }
 
 impl Method {
+    /// Every method, safe ones first.
+    pub const ALL: [Self; 7] = [
+        Self::Get,
+        Self::Head,
+        Self::Options,
+        Self::Post,
+        Self::Put,
+        Self::Patch,
+        Self::Delete,
+    ];
+
     /// The method token.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Options => "OPTIONS",
             Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
         }
+    }
+
+    /// The method of this token (upper case, as `api import` stores it);
+    /// `None` for any other (`TRACE`, `CONNECT`, ...).
+    #[must_use]
+    pub fn of(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == token)
+    }
+
+    /// `GET`, `HEAD` or `OPTIONS`: a request that is not meant to change
+    /// state on the target. Every other method may.
+    #[must_use]
+    pub const fn is_safe(self) -> bool {
+        matches!(self, Self::Get | Self::Head | Self::Options)
     }
 }
 
@@ -681,6 +744,45 @@ impl FormSubmission {
     }
 }
 
+/// The body of a request built from an imported API operation
+/// ([`Frontier::push_api`], bn-35go). Built from the description's
+/// examples: target text, never shown (only its length is).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApiBody {
+    /// The bytes sent.
+    pub bytes: Vec<u8>,
+    /// The `Content-Type` sent with them.
+    pub content_type: String,
+}
+
+impl fmt::Debug for ApiBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiBody")
+            .field("bytes", &self.bytes.len())
+            .field("content_type", &self.content_type)
+            .finish()
+    }
+}
+
+/// A request built from an imported API operation (bn-35go).
+///
+/// [`Frontier::push_api`] takes it. The caller resolved its URL from the
+/// stored origin and the description's examples, and checked its method
+/// against the crawl's method policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiEntry {
+    /// The method.
+    pub method: Method,
+    /// The URL to request.
+    pub url: Url,
+    /// The body, for an operation with body fields.
+    pub body: Option<ApiBody>,
+    /// The method and path as the description spells it (`GET /teas/{id}`).
+    pub operation: String,
+    /// The stored document it was built from.
+    pub document: i64,
+}
+
 /// One request to make, in the order the frontier hands them out.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Item {
@@ -701,6 +803,9 @@ pub struct Item {
     pub expect: Expect,
     /// The form submitted, for a form item.
     pub form: Option<FormSubmission>,
+    /// The body of an API operation's request ([`Source::Api`]), when it
+    /// has one.
+    pub api_body: Option<ApiBody>,
 }
 
 impl fmt::Debug for Item {
@@ -714,16 +819,25 @@ impl fmt::Debug for Item {
             .field("why", &self.why)
             .field("expect", &self.expect)
             .field("form", &self.form)
+            .field("api_body", &self.api_body)
             .finish()
     }
 }
 
 impl Item {
-    /// A `POST` form: sending it may change state on the target (an order,
-    /// a message, a profile change), so the caller treats it as an action.
+    /// A `POST` form, or an API operation whose method is not `GET`,
+    /// `HEAD` or `OPTIONS`: sending it may change state on the target (an
+    /// order, a message, a profile change), so the caller treats it as an
+    /// action.
     #[must_use]
     pub const fn state_changing(&self) -> bool {
-        matches!(self.method, Method::Post)
+        !self.method.is_safe()
+    }
+
+    /// True for an item built from an imported API operation.
+    #[must_use]
+    pub const fn from_api(&self) -> bool {
+        matches!(self.why.source, Source::Api { .. })
     }
 
     /// The URL for output, logs and results: for a form item, the values of
@@ -743,7 +857,100 @@ impl Item {
         self.url.as_str().len()
             + self.why.bytes()
             + self.form.as_ref().map_or(0, FormSubmission::bytes)
+            + self.api_body.as_ref().map_or(0, ApiBody::bytes)
     }
+}
+
+/// Most `(name, value)` pairs [`ApiBody::pairs`] reads from one body.
+pub const MAX_BODY_PAIRS: usize = 1024;
+/// Deepest nesting [`ApiBody::pairs`] reads in a JSON body.
+pub const MAX_BODY_DEPTH: usize = 32;
+
+impl ApiBody {
+    const fn bytes(&self) -> usize {
+        self.bytes.len() + self.content_type.len()
+    }
+
+    /// Its `(name, value)` pairs, as the avoid rules read an HTML form's
+    /// fields (review cr-nxbzl8): a form body's pairs, or every member of a
+    /// JSON body at any depth (an object or array member as its name with
+    /// an empty value, then what it holds; an array's items under the
+    /// array's name).
+    ///
+    /// # Errors
+    ///
+    /// The rule word to refuse it by, as for a cut text: `body-unreadable`
+    /// for a media type other than JSON or a form, or bytes that are not
+    /// one; `body-too-complex` past [`MAX_BODY_PAIRS`] pairs or
+    /// [`MAX_BODY_DEPTH`] levels. A body is never judged on part of it.
+    pub fn pairs(&self) -> Result<Vec<(String, String)>, &'static str> {
+        let media = self
+            .content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let mut pairs = Vec::new();
+        if media == "application/x-www-form-urlencoded" {
+            for (name, value) in url::form_urlencoded::parse(&self.bytes) {
+                if pairs.len() >= MAX_BODY_PAIRS {
+                    return Err("body-too-complex");
+                }
+                pairs.push((name.into_owned(), value.into_owned()));
+            }
+        } else if media == "application/json" || media.ends_with("+json") {
+            let value: serde_json::Value =
+                serde_json::from_slice(&self.bytes).map_err(|_| "body-unreadable")?;
+            json_pairs("", &value, 0, &mut pairs)?;
+        } else {
+            return Err("body-unreadable");
+        }
+        Ok(pairs)
+    }
+}
+
+/// The pairs of `value`, a member named `name` at `depth`
+/// ([`ApiBody::pairs`]).
+fn json_pairs(
+    name: &str,
+    value: &serde_json::Value,
+    depth: usize,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), &'static str> {
+    use serde_json::Value;
+    if depth > MAX_BODY_DEPTH {
+        return Err("body-too-complex");
+    }
+    let mut push = |name: &str, text: String| {
+        if out.len() >= MAX_BODY_PAIRS {
+            return Err("body-too-complex");
+        }
+        out.push((name.to_owned(), text));
+        Ok(())
+    };
+    match value {
+        Value::Object(members) => {
+            if depth > 0 {
+                push(name, String::new())?;
+            }
+            for (key, member) in members {
+                json_pairs(key, member, depth + 1, out)?;
+            }
+        }
+        Value::Array(items) => {
+            if depth > 0 {
+                push(name, String::new())?;
+            }
+            for item in items {
+                json_pairs(name, item, depth + 1, out)?;
+            }
+        }
+        Value::String(text) => push(name, text.clone())?,
+        Value::Null => push(name, String::new())?,
+        Value::Bool(_) | Value::Number(_) => push(name, value.to_string())?,
+    }
+    Ok(())
 }
 
 /// `url` for output (see [`Item::shown_url`]).

@@ -1671,6 +1671,7 @@ fn run(options: &Options, ops: &[Op]) -> (Vec<String>, Summary) {
             why: Why::new(Source::Seed),
             expect: Expect::Page,
             form: None,
+            api_body: None,
         });
         match op {
             Op::Seed(u) | Op::SeedRaw(u) => {
@@ -2243,4 +2244,128 @@ fn page_text_a_skip_keeps_is_recorded_before_it_is_cut() {
         "{rules:#?}"
     );
     assert!(summary.contains("$.token=[REDACTED]"), "{summary}");
+}
+
+// ---- API bodies (bn-35go, review cr-nxbzl8) ---------------------------------------------
+
+fn api_entry(method: Method, path: &str, content_type: &str, body: &str) -> ApiEntry {
+    ApiEntry {
+        method,
+        url: url(&format!("http://in.test{path}")),
+        body: Some(ApiBody {
+            bytes: body.as_bytes().to_vec(),
+            content_type: content_type.to_owned(),
+        }),
+        operation: format!("{} {path}", method.as_str()),
+        document: 1,
+    }
+}
+
+const FORM: &str = "application/x-www-form-urlencoded";
+const JSON: &str = "application/json";
+
+/// The bodies the avoid rules refuse, with the rule word: each is read as a
+/// form's fields are, a JSON member at any depth included.
+const REFUSED_BODIES: [(&str, &str, &str); 5] = [
+    (FORM, "action=disable", "disable"),
+    (JSON, r#"{"action":"disable"}"#, "disable"),
+    (JSON, r#"{"x":{"action":"delete"}}"#, "delete"),
+    (JSON, r#"{"items":[{"op":"remove"}]}"#, "remove"),
+    (JSON, r#"{"security":"low"}"#, "setting"),
+];
+
+#[test]
+fn an_api_body_passes_the_same_avoid_decision_as_a_form() {
+    for (content_type, body, word) in REFUSED_BODIES {
+        let mut f = frontier(Options::default());
+        let entry = api_entry(Method::Post, "/action", content_type, body);
+        assert_eq!(
+            f.push_api(&entry),
+            Verdict::Skipped(Reason::Destructive),
+            "{body}"
+        );
+        let refused = examples(&f, Reason::Destructive);
+        assert_eq!(
+            refused[0].word.as_deref(),
+            Some(word),
+            "{body}: {refused:?}"
+        );
+        // The same pairs in an HTML form trip the same rule.
+        if content_type == FORM {
+            let parent = root(&mut f, "http://in.test/");
+            page(
+                &mut f,
+                &parent,
+                r#"<form method="post" action="/form"><input type="hidden" name="action" value="disable"></form>"#,
+            );
+            assert_eq!(
+                examples(&f, Reason::Destructive)
+                    .iter()
+                    .filter(|e| e.word.as_deref() == Some(word))
+                    .count(),
+                2
+            );
+        }
+        // `--include-destructive` (no avoid list) lets each through.
+        let mut f = frontier(Options {
+            avoid: Avoid::none(),
+            ..Options::default()
+        });
+        assert_eq!(f.push_api(&entry), Verdict::Queued, "{body}");
+    }
+    // A clean body is queued, and a refused one takes back no GET of its URL.
+    let mut f = frontier(Options::default());
+    let get = ApiEntry {
+        method: Method::Get,
+        body: None,
+        ..api_entry(Method::Get, "/action", JSON, "")
+    };
+    assert_eq!(f.push_api(&get), Verdict::Queued);
+    let clean = api_entry(Method::Post, "/teas", JSON, r#"{"name":"sencha","n":3}"#);
+    assert_eq!(f.push_api(&clean), Verdict::Queued);
+    let refused = api_entry(Method::Post, "/action", JSON, r#"{"action":"delete"}"#);
+    assert_eq!(f.push_api(&refused), Verdict::Skipped(Reason::Destructive));
+    let sent: Vec<String> = drain(&mut f)
+        .iter()
+        .map(|i| format!("{} {}", i.method.as_str(), i.url.path()))
+        .collect();
+    assert_eq!(sent, ["GET /action", "POST /teas"]);
+}
+
+#[test]
+fn an_api_body_that_cannot_be_read_in_full_is_refused() {
+    let deep = format!(
+        "{}1{}",
+        "[".repeat(MAX_BODY_DEPTH + 2),
+        "]".repeat(MAX_BODY_DEPTH + 2)
+    );
+    let many = format!(
+        "{{{}}}",
+        (0..=MAX_BODY_PAIRS)
+            .map(|i| format!("\"k{i}\":1"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let wide_form = (0..=MAX_BODY_PAIRS)
+        .map(|i| format!("k{i}=1"))
+        .collect::<Vec<_>>()
+        .join("&");
+    for (content_type, body, word) in [
+        ("application/xml", "<a/>", "body-unreadable"),
+        (JSON, "{not json", "body-unreadable"),
+        (JSON, deep.as_str(), "body-too-complex"),
+        (JSON, many.as_str(), "body-too-complex"),
+        (FORM, wide_form.as_str(), "body-too-complex"),
+    ] {
+        let mut f = frontier(Options::default());
+        assert_eq!(
+            f.push_api(&api_entry(Method::Put, "/x", content_type, body)),
+            Verdict::Skipped(Reason::Destructive),
+            "{content_type}"
+        );
+        assert_eq!(
+            examples(&f, Reason::Destructive)[0].word.as_deref(),
+            Some(word)
+        );
+    }
 }

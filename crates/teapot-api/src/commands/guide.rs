@@ -912,6 +912,11 @@ pub const TOPICS: &[Topic] = &[
                 "teapot jobs lookup guide-crawl",
             ),
             step("What it found", "teapot sitemap show app.example.test"),
+            // bn-35go: crawl start --from-api.
+            step(
+                "Given an API description (`teapot api import`), request its GET, HEAD and OPTIONS operations, values from its examples, never its credentials; --api-methods all adds POST, PUT, PATCH and DELETE after a confirmation that counts them per method and origin",
+                "teapot crawl start --from-api all --session alice --dry-run",
+            ),
             // bn-3572, bn-2jcp: the mode guess.
             step(
                 "Give no --mode and the crawl guesses from the first page (a JavaScript shell and a Chromium found: browser, in the same job; else http) and says which and why; --mode http or --mode browser forces one, and mode_guess in the result shows the reason, what the page held and the override commands",

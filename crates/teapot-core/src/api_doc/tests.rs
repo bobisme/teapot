@@ -1472,3 +1472,176 @@ fn url_parts_paths_and_labels_are_bounded_as_they_are_read() {
     ));
     assert_eq!(doc.title.as_deref().map(str::len), Some(MAX_LABEL));
 }
+
+/// The raw texts and languages a Postman body can declare a body with
+/// whatever it holds (review cr-nxbzl8, th-1y8lys), and the media type
+/// each stores: (path, `body` object, media).
+const DECLARED_POSTMAN_BODIES: [(&str, &str, &str); 20] = [
+    (
+        "/raw-xml",
+        r#"{"mode": "raw", "raw": "<charge/>", "options": {"raw": {"language": "xml"}}}"#,
+        "application/xml",
+    ),
+    (
+        "/raw-text",
+        r#"{"mode": "raw", "raw": "amount 5"}"#,
+        "text/plain",
+    ),
+    (
+        "/space-xml",
+        r#"{"mode": "raw", "raw": " ", "options": {"raw": {"language": "xml"}}}"#,
+        "application/xml",
+    ),
+    (
+        "/space-json",
+        r#"{"mode": "raw", "raw": " ", "options": {"raw": {"language": "json"}}}"#,
+        "application/json",
+    ),
+    (
+        "/space-none",
+        r#"{"mode": "raw", "raw": " "}"#,
+        "text/plain",
+    ),
+    (
+        "/empty-xml",
+        r#"{"mode": "raw", "raw": "", "options": {"raw": {"language": "xml"}}}"#,
+        "application/xml",
+    ),
+    (
+        "/empty-json",
+        r#"{"mode": "raw", "raw": "", "options": {"raw": {"language": "json"}}}"#,
+        "application/json",
+    ),
+    ("/empty-none", r#"{"mode": "raw", "raw": ""}"#, "text/plain"),
+    (
+        "/missing-xml",
+        r#"{"mode": "raw", "options": {"raw": {"language": "xml"}}}"#,
+        "application/xml",
+    ),
+    (
+        "/missing-json",
+        r#"{"mode": "raw", "options": {"raw": {"language": "json"}}}"#,
+        "application/json",
+    ),
+    ("/missing-none", r#"{"mode": "raw"}"#, "text/plain"),
+    (
+        "/no-pairs",
+        r#"{"mode": "urlencoded", "urlencoded": []}"#,
+        "application/x-www-form-urlencoded",
+    ),
+    (
+        "/no-parts",
+        r#"{"mode": "formdata", "formdata": []}"#,
+        "multipart/form-data",
+    ),
+    ("/file", r#"{"mode": "file", "file": {}}"#, UNNAMED_MEDIA),
+    // Round 3 (the lead's rule): presence alone declares a body.
+    ("/modeless-raw", r#"{"raw": " "}"#, UNNAMED_MEDIA),
+    ("/empty-object", "{}", UNNAMED_MEDIA),
+    (
+        "/modeless-pairs",
+        r#"{"urlencoded": [{"key": "a", "value": "1"}]}"#,
+        UNNAMED_MEDIA,
+    ),
+    (
+        "/modeless-parts",
+        r#"{"formdata": [{"key": "a", "value": "1"}]}"#,
+        UNNAMED_MEDIA,
+    ),
+    ("/bogus-mode", r#"{"mode": "bogus"}"#, UNNAMED_MEDIA),
+    (
+        "/disabled",
+        r#"{"disabled": true, "mode": "raw", "raw": "x"}"#,
+        "text/plain",
+    ),
+];
+
+/// A collection of one POST per [`DECLARED_POSTMAN_BODIES`] row on `base`.
+fn declared_postman_bodies(base: &str) -> String {
+    let items: Vec<String> = DECLARED_POSTMAN_BODIES
+        .iter()
+        .map(|(path, body, _)| {
+            format!(r#"{{"request": {{"method": "POST", "url": "{base}{path}", "body": {body}}}}}"#)
+        })
+        .collect();
+    format!(
+        r#"{{"info": {{"name": "declared", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"}}, "item": [{}]}}"#,
+        items.join(",")
+    )
+}
+
+#[test]
+fn a_postman_body_with_a_mode_always_stores_its_media_type() {
+    // bn-35go (review cr-nxbzl8): the body is declared whatever its text,
+    // so a crawl that cannot build it skips the request rather than
+    // sending it bodyless. No field is made from an empty or blank body.
+    let doc = read(&declared_postman_bodies("https://a.test"));
+    for (path, _, media) in DECLARED_POSTMAN_BODIES {
+        let op = op(&doc, "POST", path);
+        assert_eq!(op.content_type.as_deref(), Some(media), "{path}");
+        assert!(
+            op.params.iter().all(|p| p.location != Location::Body),
+            "{path}: {:?}",
+            op.params
+        );
+    }
+    // The Content-Type header comes first; only a missing `body` member,
+    // or a null one, declares none.
+    let doc = read(
+        r#"{
+  "info": {"name": "c", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+  "item": [
+    {"request": {"method": "POST", "url": "https://a.test/header",
+                 "header": [{"key": "Content-Type", "value": "application/soap+xml"}],
+                 "body": {"mode": "raw", "raw": "", "options": {"raw": {"language": "json"}}}}},
+    {"request": {"method": "POST", "url": "https://a.test/null", "body": null}},
+    {"request": {"method": "POST", "url": "https://a.test/none"}}
+  ]
+}"#,
+    );
+    let media = |path: &str| op(&doc, "POST", path).content_type.clone();
+    assert_eq!(media("/header").as_deref(), Some("application/soap+xml"));
+    assert_eq!(media("/null"), None);
+    assert_eq!(media("/none"), None);
+}
+
+#[test]
+fn an_openapi_or_swagger_body_with_nothing_in_it_is_still_declared() {
+    // bn-35go (review cr-nxbzl8): an empty `content`, no `content`, a body
+    // behind an external reference, a Swagger body with no schema.
+    let doc = read(
+        r#"{
+  "openapi": "3.0.3", "info": {"title": "t", "version": "1"},
+  "servers": [{"url": "https://a.test"}],
+  "paths": {
+    "/empty-content": {"post": {"requestBody": {"required": true, "content": {}}}},
+    "/no-content": {"put": {"requestBody": {"required": true}}},
+    "/external": {"patch": {"requestBody": {"$ref": "other.yaml#/components/requestBodies/X"}}},
+    "/none": {"post": {}},
+    "/null": {"post": {"requestBody": null}},
+    "/bare": {"post": {"requestBody": {}}}
+  }
+}"#,
+    );
+    let media = |method: &str, path: &str| op(&doc, method, path).content_type.clone();
+    assert_eq!(
+        media("POST", "/empty-content").as_deref(),
+        Some(UNNAMED_MEDIA)
+    );
+    assert_eq!(media("PUT", "/no-content").as_deref(), Some(UNNAMED_MEDIA));
+    assert_eq!(media("PATCH", "/external").as_deref(), Some(UNNAMED_MEDIA));
+    assert_eq!(media("POST", "/none"), None);
+    assert_eq!(media("POST", "/null"), None);
+    assert_eq!(media("POST", "/bare").as_deref(), Some(UNNAMED_MEDIA));
+    let doc = read(
+        r#"{
+  "swagger": "2.0", "info": {"title": "t", "version": "1"},
+  "host": "a.test", "schemes": ["https"],
+  "paths": {"/body": {"post": {"parameters": [{"name": "b", "in": "body"}]}}}
+}"#,
+    );
+    assert_eq!(
+        op(&doc, "POST", "/body").content_type.as_deref(),
+        Some("application/json")
+    );
+}

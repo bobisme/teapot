@@ -15,6 +15,10 @@
 //! - **Body.** `urlencoded` and `formdata` fields; a `raw` JSON object's
 //!   top-level keys (read under the document's own budget: a body that is
 //!   not JSON gives no fields, a body over a limit refuses the document).
+//!   A `body` member that is present and not null always declares a body
+//!   and stores its media type, whatever it holds: the `Content-Type`
+//!   header, else the raw language (none: `text/plain`), else the mode's
+//!   own, else [`UNNAMED_MEDIA`] (`file`, no mode, an unknown mode).
 //! - **Budget.** Each request is counted before it is read, each query pair,
 //!   header, field and path placeholder before it is read, and each
 //!   variable's value before it is copied into a value or a URL. The raw
@@ -32,7 +36,7 @@ use super::normal::{self, Keep, Params, label};
 use super::tree;
 use super::{
     ApiDoc, DocError, ExampleSource, Format, Location, Operation, Options, Origin, ParamType,
-    Server,
+    Server, UNNAMED_MEDIA,
 };
 
 /// Reads a Postman collection, charging `budget` as it goes.
@@ -300,18 +304,22 @@ impl Reader<'_> {
                 )?;
             }
         }
-        // Body.
-        if let Some(body) = request.get("body") {
-            let mode = body.get("mode").and_then(Value::as_str).unwrap_or("");
+        // Body. A `body` member that is present and not null declares a
+        // body, whatever it holds (bn-35go, review cr-nxbzl8): `{}`, no
+        // mode, an unknown mode, `disabled`, empty or unreadable text. Its
+        // media type is always stored, so a crawl that cannot build it
+        // skips the request instead of sending none.
+        if let Some(body) = request.get("body").filter(|b| !b.is_null()) {
+            let mode = body.get("mode").and_then(Value::as_str).unwrap_or_default();
+            let language = body
+                .get("options")
+                .and_then(|o| o.get("raw"))
+                .and_then(|r| r.get("language"))
+                .and_then(Value::as_str);
+            // The Content-Type header, else the language, else the mode's.
+            content_type.get_or_insert_with(|| body_media(mode, language).to_owned());
             match mode {
                 "urlencoded" | "formdata" => {
-                    content_type.get_or_insert_with(|| {
-                        if mode == "urlencoded" {
-                            "application/x-www-form-urlencoded".to_owned()
-                        } else {
-                            "multipart/form-data".to_owned()
-                        }
-                    });
                     for field in body
                         .get(mode)
                         .and_then(Value::as_array)
@@ -334,36 +342,22 @@ impl Reader<'_> {
                         }
                     }
                 }
-                "raw" => {
+                "raw" if content_type.as_deref().is_some_and(|t| t.contains("json")) => {
                     let raw = body.get("raw").and_then(Value::as_str).unwrap_or("");
-                    let language = body
-                        .get("options")
-                        .and_then(|o| o.get("raw"))
-                        .and_then(|r| r.get("language"))
-                        .and_then(Value::as_str);
-                    let json = language == Some("json")
-                        || content_type.as_deref().is_some_and(|t| t.contains("json"))
-                        || raw.trim_start().starts_with('{');
-                    if json {
-                        content_type.get_or_insert_with(|| "application/json".to_owned());
-                        // Read under the document's budget. A body that is not
-                        // JSON, or not an object, gives no fields; one over a
-                        // limit refuses the document.
-                        let fields = match tree::json(raw, self.budget) {
-                            Ok(Value::Object(fields)) => fields,
-                            Ok(_) | Err(DocError::Syntax { .. }) => serde_json::Map::new(),
-                            Err(refused) => return Err(refused),
-                        };
-                        for (key, value) in &fields {
-                            params.entry()?;
-                            let example =
-                                normal::example_text(value).map(|t| (t, ExampleSource::Recorded));
-                            push(&mut params, Location::Body, key, json_type(value), example)?;
-                        }
+                    // Read under the document's budget. A body that is not
+                    // JSON, or not an object, gives no fields; one over a
+                    // limit refuses the document.
+                    let fields = match tree::json(raw, self.budget) {
+                        Ok(Value::Object(fields)) => fields,
+                        Ok(_) | Err(DocError::Syntax { .. }) => serde_json::Map::new(),
+                        Err(refused) => return Err(refused),
+                    };
+                    for (key, value) in &fields {
+                        params.entry()?;
+                        let example =
+                            normal::example_text(value).map(|t| (t, ExampleSource::Recorded));
+                        push(&mut params, Location::Body, key, json_type(value), example)?;
                     }
-                }
-                "graphql" => {
-                    content_type.get_or_insert_with(|| "application/json".to_owned());
                 }
                 _ => {}
             }
@@ -532,6 +526,23 @@ fn placeholders(path: &str) -> Option<String> {
 }
 
 /// A pair, header or field marked `disabled`.
+/// The media type of a body of `mode` with no `Content-Type` header: a raw
+/// body's language (none is `text/plain`, as Postman sends it), a form's
+/// encoding, JSON for GraphQL, and [`UNNAMED_MEDIA`] for a file, no mode
+/// (`""`) or a mode this reader does not know.
+fn body_media(mode: &str, language: Option<&str>) -> &'static str {
+    match (mode, language) {
+        ("raw", Some("json")) | ("graphql", _) => "application/json",
+        ("raw", Some("xml")) => "application/xml",
+        ("raw", Some("html")) => "text/html",
+        ("raw", Some("javascript")) => "application/javascript",
+        ("raw", _) => "text/plain",
+        ("urlencoded", _) => "application/x-www-form-urlencoded",
+        ("formdata", _) => "multipart/form-data",
+        _ => UNNAMED_MEDIA,
+    }
+}
+
 fn disabled(value: &Value) -> bool {
     value
         .get("disabled")

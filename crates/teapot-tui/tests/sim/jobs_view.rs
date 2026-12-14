@@ -639,6 +639,7 @@ fn crawl_report(job: u64) -> CrawlReport {
         mode_guess: None,
         evidence_version: 2,
         legacy_evidence_withheld: 0,
+        api: None,
     }
 }
 

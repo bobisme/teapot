@@ -10,6 +10,11 @@ Arguments:
   [URL]  The URL to start from (`http` or `https`, in scope).
 
 Options:
+      --api-methods <safe|all>
+          With --from-api: `safe` (default) sends only GET, HEAD and OPTIONS
+          operations; `all` sends POST, PUT, PATCH and DELETE ones too, which
+          change state (needs `--yes` off a terminal; the count per method and
+          host is shown first). [possible values: safe, all]
       --depth <N>
           Links followed from a seed (default `[crawl] max-depth`).
       --forms <get|all>
@@ -19,6 +24,12 @@ Options:
           Start from the URLs of the captured flows this filter matches (the
           filter language of `flows list`), instead of one URL. teapot's own
           scan, fuzz, race and minimise flows are never seeds.
+      --from-api <DOC|all>
+          Start from the operations of imported API descriptions (`api
+          import`) instead of a URL: `all`, or one document's ID. Each
+          operation in scope becomes one request, its path and query filled
+          from the description's examples; links in the answers are crawled
+          as usual. HTTP mode only.
       --headed
           Show browser windows, including a contained challenge solve during an
           HTTP crawl.
@@ -177,7 +188,29 @@ the frontier and nested sitemaps are bounded, and the result says what was cut.
 Units are the requests sent that count against a pass `requests` ceiling,
 whether or not the pass has one; without one units_left is null. --dry-run shows
 the seeds, the settings, how the session will authenticate and the units (and
-the browser's flags), and sends and launches nothing. Needs a running engine.
+the browser's flags), and sends and launches nothing.
+
+--from-api all (or a document ID from `api import`) starts from imported API
+operations instead of a URL, in HTTP mode: each method on a path of an origin is
+one request, however many documents name it.
+
+Path and query values come from the description's examples (a stored example,
+never one masked as a credential); a required value with none, or an example
+that is not of its type, leaves the operation out (missing-value,
+malformed-example).
+
+Values are percent-encoded, so an example never changes the origin or the path's
+segments; header and cookie parameters are never sent: the session alone
+supplies credentials.
+
+Only GET, HEAD and OPTIONS operations are sent unless --api-methods all, which
+sends POST, PUT, PATCH and DELETE ones too, with a JSON or form body from the
+examples; it changes state on the target, so it needs --yes off a terminal, and
+the confirmation and --dry-run give the count per method and origin.
+
+An operation whose origin is out of scope sends nothing; GraphQL fields are not
+requested. The result's api lists the operations, the URL each requests and what
+became of each; its flows carry the tag from-api. Needs a running engine.
 
 Examples:
   # What a crawl would do and cost
@@ -191,6 +224,9 @@ Examples:
 
   # Crawl a single-page app in a headless browser as alice
   teapot crawl start https://app.example.test/ --mode browser --session alice --max-actions 200 --wait
+
+  # Request the safe operations of every imported API description
+  teapot crawl start --from-api all --session alice --dry-run
 
 Agent workflow:
   # Put the site in scope

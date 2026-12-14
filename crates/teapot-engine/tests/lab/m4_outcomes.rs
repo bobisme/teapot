@@ -1321,6 +1321,7 @@ fn a_crawl_with_forms_all_submits_act_then_drop_once() {
                     ..Options::default()
                 },
                 session: None,
+                api: None,
             };
             let (report, failure) =
                 Box::pin(crawl_in_job(&cx, &env, &job.job_ref(), plan, &live)).await;

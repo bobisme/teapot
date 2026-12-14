@@ -148,6 +148,9 @@ mod lua_trust;
 mod m4_jobs;
 #[path = "lab/m4_outcomes.rs"]
 mod m4_outcomes;
+// bn-35go (notes/m6-5-layout.md): crawl start --from-api.
+#[path = "lab/m6_5_api_crawl.rs"]
+mod m6_5_api_crawl;
 #[path = "lab/m6_ws_intercept.rs"]
 mod m6_ws_intercept;
 #[path = "lab/pass_watch.rs"]

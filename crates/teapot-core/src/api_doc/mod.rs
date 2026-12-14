@@ -409,6 +409,11 @@ impl ExampleSource {
     }
 }
 
+/// The media type stored for a declared body whose document names none (an
+/// `OpenAPI` `requestBody` with an empty `content`, one behind an external
+/// reference, a Postman `file` body): arbitrary bytes.
+pub const UNNAMED_MEDIA: &str = "application/octet-stream";
+
 /// Scheme, canonical host and port.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Origin {
@@ -487,7 +492,11 @@ pub struct Operation {
     pub operation_id: Option<String>,
     /// The document's summary.
     pub summary: Option<String>,
-    /// The request body's media type, when it has one.
+    /// The request body's media type: set for every body the document
+    /// declares, whatever the body holds (empty, whitespace, unreadable),
+    /// and [`UNNAMED_MEDIA`] when the document names none. `None` only when
+    /// it declares no body (bn-35go, review cr-nxbzl8: a crawl must never
+    /// take a declared body for no body).
     pub content_type: Option<String>,
     /// The parameters, ordered by location and name.
     pub params: Vec<Param>,

@@ -62,7 +62,16 @@
 //!
 //! Level 1, or level 2 with `--forms all` (off a terminal it needs
 //! `--yes`): a `POST` form is an action on the target. `--dry-run` is
-//! level 1 and sends nothing.
+//! level 1 and sends nothing. `--api-methods all` is level 2 too, and its
+//! confirmation names the requests per method and origin (bn-35go).
+//!
+//! # From an API description (bn-35go)
+//!
+//! `--from-api all|DOC` seeds the crawl with imported operations
+//! (`teapot-engine::crawl::from_api`) instead of URLs; the result's
+//! [`CrawlReport::api`] says what became of each. `--from-api` takes a
+//! value (`all` or a document ID) because the command line has no flags
+//! with an optional value.
 //!
 //! Owner: bn-32p3, who writes every argument above, including `--mode` and
 //! `--headed`; bn-11yf (browser mode) and bn-3572 (the guess) change only
@@ -160,6 +169,33 @@ impl RobotsChoice {
     }
 }
 
+/// Which methods of imported API operations a crawl from `--from-api`
+/// sends (bn-35go).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApiMethods {
+    /// `GET`, `HEAD` and `OPTIONS` only (the default).
+    #[default]
+    Safe,
+    /// `POST`, `PUT`, `PATCH` and `DELETE` too: they change state (level
+    /// 2, the count per method and host shown before anything is sent).
+    All,
+}
+
+impl ApiMethods {
+    /// The word on the command line and in the result.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::All => "all",
+        }
+    }
+}
+
+/// `--from-api all`: every imported document.
+pub const FROM_API_ALL: &str = "all";
+
 /// Arguments of `teapot crawl start`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[allow(
@@ -183,6 +219,19 @@ pub struct CrawlStartArgs {
     /// scan, fuzz, race and minimise flows are never seeds.
     #[serde(default)]
     pub from: Option<String>,
+    /// Start from the operations of imported API descriptions (`api
+    /// import`) instead of a URL: `all`, or one document's ID. Each
+    /// operation in scope becomes one request, its path and query filled
+    /// from the description's examples; links in the answers are crawled
+    /// as usual. HTTP mode only.
+    #[serde(default)]
+    pub from_api: Option<String>,
+    /// With --from-api: `safe` (default) sends only GET, HEAD and OPTIONS
+    /// operations; `all` sends POST, PUT, PATCH and DELETE ones too, which
+    /// change state (needs `--yes` off a terminal; the count per method and
+    /// host is shown first).
+    #[serde(default)]
+    pub api_methods: Option<ApiMethods>,
     /// `http` or `browser`. Without it the crawl guesses from the seed page
     /// (a JavaScript shell and a Chromium found: browser; else http) and
     /// says what it guessed.
@@ -492,6 +541,90 @@ pub struct CrawlReport {
     /// recorded). Absent when none was.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub legacy_evidence_withheld: u64,
+    /// bn-35go: a crawl from `--from-api`: the documents, the method
+    /// policy, the operations and what became of each, and the requests
+    /// planned per method and host. Absent for any other crawl.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ApiCrawl>,
+}
+
+/// Most operations [`ApiCrawl::operations`] lists; the counts beside them
+/// are exact.
+pub const API_LISTED: usize = 200;
+
+/// The API side of a crawl from `--from-api` (bn-35go).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApiCrawl {
+    /// The documents read (`api import` IDs), ascending.
+    pub documents: Vec<u64>,
+    /// `safe` or `all` (`--api-methods`).
+    pub methods: String,
+    /// The methods sent: `GET`, `HEAD`, `OPTIONS`, and with `all` `POST`,
+    /// `PUT`, `PATCH`, `DELETE`.
+    pub allowed: Vec<String>,
+    /// Operations read: each method on a path of an origin once, however
+    /// many documents name it.
+    pub read: u64,
+    /// Operations queued as requests.
+    pub planned: u64,
+    /// Of those, the state-changing ones (not GET, HEAD or OPTIONS).
+    pub state_changing: u64,
+    /// The requests queued, per method and origin, ordered by origin and
+    /// method. The crawl sends no other request of these methods; the links
+    /// of the answers are crawled as usual (GET).
+    pub estimate: Vec<ApiEstimate>,
+    /// Operations not requested, by reason (`out-of-scope`, `unplaced`,
+    /// `missing-value`, `malformed-example`, `method-not-allowed`,
+    /// `method-not-crawled`, `graphql`, `unsupported-body`, `too-large`, or
+    /// one of the frontier's: `duplicate`, `destructive`, `page-limit`,
+    /// ...).
+    pub skipped: Vec<ReasonCount>,
+    /// Header and cookie parameters the descriptions name, never sent: the
+    /// crawl's session alone supplies credentials.
+    pub headers_left_out: u64,
+    /// The first [`API_LISTED`] operations in the crawl's order.
+    pub operations: Vec<ApiOperation>,
+    /// More operations were read than are listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub operations_cut: bool,
+}
+
+/// Requests of one method to one origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApiEstimate {
+    /// The method.
+    pub method: String,
+    /// The origin (`http://127.0.0.1:8080`).
+    pub origin: String,
+    /// Requests.
+    pub count: u64,
+}
+
+/// One imported operation and what the crawl does with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApiOperation {
+    /// The method.
+    pub method: String,
+    /// The origin, when the document places it on one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// The path as the description spells it (`/teas/{id}`), or the GraphQL
+    /// field. Target text.
+    pub operation: RecordedText,
+    /// The URL requested, its values filled from the description's examples,
+    /// recorded as the audit log records a URL (sensitive query values
+    /// masked). Absent when it is not requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<RecordedUrl>,
+    /// Bytes of the body sent, when it has one (the body is never shown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_bytes: Option<u64>,
+    /// `queued`, or the reason it is not requested ([`ApiCrawl::skipped`]).
+    pub outcome: String,
+    /// What is missing or malformed, for `missing-value` and
+    /// `malformed-example` (`path id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[allow(
@@ -904,8 +1037,23 @@ impl Command for CrawlStart {
          what was cut. Units are the requests sent that count against a pass `requests` \
          ceiling, whether or not the pass has one; without one units_left is null. \
          --dry-run shows the seeds, the settings, how the session will authenticate \
-         and the units (and the browser's flags), and sends and launches nothing. Needs a \
-         running engine.",
+         and the units (and the browser's flags), and sends and launches nothing. \
+         --from-api all (or a document ID from `api import`) starts from imported API \
+         operations instead of a URL, in HTTP mode: each method on a path of an origin \
+         is one request, however many documents name it. Path and query values come \
+         from the description's examples (a stored example, never one masked as a \
+         credential); a required value with none, or an example that is not of its \
+         type, leaves the operation out (missing-value, malformed-example). Values are \
+         percent-encoded, so an example never changes the origin or the path's segments; \
+         header and cookie parameters are never sent: the session alone supplies \
+         credentials. Only GET, HEAD and OPTIONS operations are sent unless \
+         --api-methods all, which sends POST, PUT, PATCH and DELETE ones too, with a JSON \
+         or form body from the examples; it changes state on the target, so it needs \
+         --yes off a terminal, and the confirmation and --dry-run give the count per \
+         method and origin. An operation whose origin is out of scope sends nothing; \
+         GraphQL fields are not requested. The result's api lists the operations, the \
+         URL each requests and what became of each; its flows carry the tag from-api. \
+         Needs a running engine.",
     )
     .mutating()
     .sends()
@@ -938,6 +1086,8 @@ impl Command for CrawlStart {
         "browser",
         // bn-2jcp: shown only when there was no --mode.
         "mode_guess",
+        // bn-35go: shown only for --from-api.
+        "api",
         "sitemap",
     ])
     .ascii_text()
@@ -947,6 +1097,9 @@ impl Command for CrawlStart {
         ArgHint::positional("url")
                 .redact(Redaction::Url).value_name("URL"),
         ArgHint::flag("from").value_name("FILTER").redact(Redaction::Filter),
+        // bn-35go: --from-api, --api-methods.
+        ArgHint::flag("from_api").value_name("DOC|all").words(&[FROM_API_ALL]),
+        ArgHint::flag("api_methods").value_name("safe|all"),
         ArgHint::flag("mode").value_name("http|browser"),
         ArgHint::flag("session").value_name("NAME|anon|none").words(&["anon", "none"]),
         ArgHint::flag("max_requests").value_name("N"),
@@ -975,6 +1128,10 @@ impl Command for CrawlStart {
             "Crawl a single-page app in a headless browser as alice",
             "teapot crawl start https://app.example.test/ --mode browser --session alice --max-actions 200 --wait",
         ),
+        Example::new(
+            "Request the safe operations of every imported API description",
+            "teapot crawl start --from-api all --session alice --dry-run",
+        ),
     ])
     .workflow(&[
         Example::new("Put the site in scope", "teapot scope add app.example.test"),
@@ -990,7 +1147,11 @@ impl Command for CrawlStart {
     ]);
 
     fn destructive(args: &CrawlStartArgs) -> Destructive {
-        if !args.dry_run && (args.forms == Some(FormsChoice::All) || args.include_destructive) {
+        if !args.dry_run
+            && (args.forms == Some(FormsChoice::All)
+                || args.include_destructive
+                || args.api_methods == Some(ApiMethods::All))
+        {
             Destructive::Confirm
         } else {
             Destructive::Reversible
@@ -1193,6 +1354,9 @@ mod record_tests {
     /// recorded whole where it was made; read back, kept only with its
     /// provenance.
     const RECORDED: &[&str] = &[
+        // bn-35go: a RecordedText and a RecordedUrl, recorded where made.
+        "api.operations[].operation",
+        "api.operations[].target",
         "avoided[].found_on",
         "avoided[].url",
         "browser.avoided_actions[].label",
@@ -1210,6 +1374,22 @@ mod record_tests {
     /// Strings that hold no URL taken from the target or the operator, with
     /// the reason.
     const NOT_A_URL: &[(&str, &str)] = &[
+        // bn-35go: the API side of `--from-api`.
+        ("api.allowed[]", "HTTP methods"),
+        ("api.estimate[].method", "HTTP method"),
+        (
+            "api.estimate[].origin",
+            "an origin (scheme, canonical host, port) as `api import` stored it: no user information, path or query",
+        ),
+        ("api.methods", "a word"),
+        ("api.operations[].detail", "a parameter location and name"),
+        ("api.operations[].method", "HTTP method"),
+        (
+            "api.operations[].origin",
+            "an origin (scheme, canonical host, port) as `api import` stored it: no user information, path or query",
+        ),
+        ("api.operations[].outcome", "a reason word"),
+        ("api.skipped[].reason", "a reason word"),
         ("auth.headers[]", "header names, never values"),
         ("auth.how", "a sentence of names"),
         (
@@ -1341,6 +1521,7 @@ mod record_tests {
             mode_guess: None,
             evidence_version: 0,
             legacy_evidence_withheld: 0,
+            api: None,
             logged_out: None,
             logged_out_detection: None,
         }

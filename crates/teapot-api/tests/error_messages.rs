@@ -392,6 +392,8 @@ const FILE: &str = "the `truncate` option of a file it opens, not a text";
 /// Crawl judgement cuts must stay data cuts; `cut_for_message` there fails
 /// open (the avoid matcher would read a mask, not the page's text).
 const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
+    // bn-35go: splits a path template at the `{` and `}` it found.
+    ("teapot-engine/src/crawl/from_api.rs", "fill_segment", SLICE),
     ("teapot-core/src/points/provenance.rs", "pair_name", SLICE),
     (
         "teapot-core/src/points/provenance.rs",

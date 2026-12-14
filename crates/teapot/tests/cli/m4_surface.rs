@@ -623,6 +623,12 @@ const CRAWL_WALK: &[(&str, i32)] = &[
     ("teapot crawl stop", 0),
     ("teapot jobs lookup guide-crawl", 0),
     ("teapot sitemap show app.example.test", 0),
+    // bn-35go: no API description is imported here (`no-api-document`);
+    // m6_5_api_crawl.rs runs it where one is.
+    (
+        "teapot crawl start --from-api all --session alice --dry-run",
+        1,
+    ),
     (
         "teapot crawl start https://app.example.test/ --session alice --wait",
         0,
@@ -852,6 +858,13 @@ const CRAWL_EXAMPLES: &[(&str, &str, i32)] = &[
         "crawl.start",
         "teapot crawl start https://app.example.test/ --mode browser --session alice --max-actions 200 --wait",
         SKIPPED,
+    ),
+    // bn-35go: this project has imported no API description
+    // (`no-api-document`); m6_5_api_crawl.rs runs it where one is.
+    (
+        "crawl.start",
+        "teapot crawl start --from-api all --session alice --dry-run",
+        1,
     ),
     // The background crawl just above, if it still runs, or none (exit 0
     // either way: a stop that finds nothing running says so).
@@ -1139,6 +1152,11 @@ const PRINTED_AS_IS: &[(&str, i32)] = &[
     ("teapot config path", 0),
     ("teapot config set authz.same-similarity 0.95", 0),
     ("teapot crawl start --help", 0),
+    // bn-35go: the fixes of `crawl start --from-api`; this world imported
+    // no API description, so the dry runs refuse with no-api-document.
+    ("teapot api import --help", 0),
+    ("teapot crawl start --from-api all --dry-run", 1),
+    ("teapot crawl start --from-api all --dry-run --json", 1),
     ("teapot doctor", 0),
     ("teapot flows list", 0),
     // bn-y9m6: `sessions capture` of a flow that is not a login, with no

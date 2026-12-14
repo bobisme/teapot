@@ -1364,6 +1364,7 @@ async fn crawl(cx: &Cx, ctl: &Ctl, seed: &str, spec: JobSpec) -> Crawled {
         seeds: vec![(Url::parse(seed).expect("seed"), None)],
         options: Options::default(),
         session: None,
+        api: None,
     };
     let (report, failure): (CrawlReport, Option<CrawlFailure>) =
         Box::pin(run_in_job(cx, &env, &job.job_ref(), plan, &live)).await;

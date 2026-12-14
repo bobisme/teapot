@@ -41,18 +41,20 @@ use asupersync::time::sleep;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use teapot_api::commands::crawl::{
-    BrowserCrawl, CrawlAuth, CrawlMode, CrawlReport, CrawlSettings, CrawlStart, CrawlStartArgs,
-    CrawlStatus, CrawlStatusArgs, CrawlStop, CrawlStopArgs, DEFAULT_MAX_ACTIONS, FormsChoice,
-    JOB_KIND, MAX_MAX_ACTIONS, ModeGuess, RobotsChoice,
+    ApiCrawl, ApiMethods, BrowserCrawl, CrawlAuth, CrawlMode, CrawlReport, CrawlSettings,
+    CrawlStart, CrawlStartArgs, CrawlStatus, CrawlStatusArgs, CrawlStop, CrawlStopArgs,
+    DEFAULT_MAX_ACTIONS, FROM_API_ALL, FormsChoice, JOB_KIND, MAX_MAX_ACTIONS, ModeGuess,
+    RobotsChoice,
 };
 use teapot_api::commands::sessions::SessionUsed;
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
 };
-use teapot_core::crawl::{FormsMode, Options, RobotsMode};
+use teapot_core::crawl::{FormsMode, Frontier, Options, RobotsMode};
 use teapot_core::filter::Filter;
 use teapot_core::flow::Origin;
 use teapot_core::html::Url;
+use teapot_store::api_docs;
 use teapot_store::config::Config;
 use teapot_store::config::crawl::Crawl as CrawlConfig;
 use teapot_store::jobs::{self as store, ENGINE_CRASHED, JobFilter, JobRow, JobState};
@@ -77,6 +79,7 @@ use crate::crawl::browser::explore::{ExploreConfig, Forms};
 use crate::crawl::browser::{
     self, BrowserEnv, BrowserPlan, Chromium, OPEN_TIMEOUT, WATCHDOG, cookies_for,
 };
+use crate::crawl::from_api::{self, ApiPlan, PlanError, Selection};
 use crate::crawl::guess;
 use crate::crawl::http::{
     Auto, CrawlEnv, CrawlFailure, CrawlPlan, Live, blank, host_in_scope, run_in_job,
@@ -120,6 +123,19 @@ struct Stored {
     /// (`CrawlReport::logged_out_detection`).
     #[serde(default)]
     logged_out_detection: Option<String>,
+    /// bn-35go: `--from-api` and `--api-methods`, as given (the opt-in to
+    /// state-changing methods is on the job's row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from_api: Option<StoredApi>,
+}
+
+/// bn-35go: a crawl from an API description, on the job's row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredApi {
+    /// `all` or a document ID.
+    from: String,
+    /// `safe` or `all`.
+    methods: String,
 }
 
 fn clip(text: &str) -> String {
@@ -308,6 +324,8 @@ struct Prepared {
     browser: Option<BrowserPrep>,
     /// No `--mode`: the guess (bn-2jcp).
     auto: Option<AutoPrep>,
+    /// bn-35go: `--from-api`: what the frontier made of the operations.
+    api: Option<ApiCrawl>,
 }
 
 /// What a crawl with no `--mode` carries (bn-2jcp).
@@ -392,6 +410,9 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
             "--max-actions bounds a browser crawl's clicks and fills, and an HTTP crawl has none",
         ));
     }
+    // bn-35go: --from-api seeds the crawl with imported operations; its
+    // checks (`api-needs-http` among them) come before the browser's.
+    let api = api_prep(ctx, args)?;
     // bn-11yf: crawl start --mode browser.
     let mut browser = if browser_mode {
         Some(browser_prep(ctx, args)?)
@@ -400,6 +421,7 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
     };
     let mut advice = Vec::new();
     let seeds: Vec<(Url, Option<u64>)> = match (args.url.as_deref(), args.from.as_deref()) {
+        _ if api.is_some() => Vec::new(),
         (Some(_), Some(_)) => {
             return Err(usage("seed-and-from", "give a URL or --from, not both"));
         }
@@ -435,7 +457,7 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
     let (inside, outside): (Vec<_>, Vec<_>) = seeds
         .into_iter()
         .partition(|(url, _)| host_in_scope(&ctx.scope, url));
-    if inside.is_empty() {
+    if inside.is_empty() && api.is_none() {
         let host = outside
             .first()
             .and_then(|(u, _)| u.host_str().map(str::to_owned))
@@ -473,8 +495,17 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
     let budget = ctx
         .jobs
         .budget(args.max_requests, args.max_time.map(Duration::from_secs));
-    // bn-2jcp: no `--mode`: the probe for a Chromium and the guess.
-    let mut auto = if args.mode.is_none() {
+    let api = match api {
+        Some(plan) => {
+            let report = api_report(ctx, &plan, &options)?;
+            check_api(&report, args.dry_run)?;
+            Some((plan, report))
+        }
+        None => None,
+    };
+    // bn-2jcp: no `--mode`: the probe for a Chromium and the guess. A crawl
+    // from an API description is HTTP (bn-35go).
+    let mut auto = if args.mode.is_none() && api.is_none() {
         Some(auto_prep(ctx, args)?)
     } else {
         None
@@ -515,8 +546,28 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
         .to_owned(),
         include_destructive: args.include_destructive,
     };
-    // bn-3pp4: how the session authenticates in this mode.
-    let authenticates = session_auth(ctx.sessions.sessions(), &chosen, &inside, args, &mut advice)?;
+    // bn-3pp4: how the session authenticates in this mode. bn-35go: a crawl
+    // from an API description, at the origins of its requests.
+    let origins: Seeds = api.as_ref().map_or_else(Vec::new, |(plan, _)| {
+        let mut seen: Vec<Url> = Vec::new();
+        for entry in plan.entries() {
+            let mut origin = entry.url.clone();
+            origin.set_path("/");
+            origin.set_query(None);
+            if !seen.contains(&origin) {
+                seen.push(origin);
+            }
+        }
+        seen.into_iter().map(|u| (u, None)).collect()
+    });
+    let auth_seeds = if api.is_some() { &origins } else { &inside };
+    let authenticates = session_auth(
+        ctx.sessions.sessions(),
+        &chosen,
+        auth_seeds,
+        args,
+        &mut advice,
+    )?;
     // bn-2ted: whether a logged-out answer can be told, said up front.
     let detection = logged_out::detection(ctx.sessions.sessions(), chosen.reference.as_ref());
     if let Some(note) = logged_out::undetected(chosen.used.name.as_deref(), detection) {
@@ -537,6 +588,10 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
         mode_guess: auto.as_ref().map(|a| a.pending.clone()),
         auth: Some(authenticates),
         logged_out_detection: Some(detection.to_owned()),
+        from_api: args.from_api.as_ref().map(|from| StoredApi {
+            from: from.clone(),
+            methods: args.api_methods.unwrap_or_default().as_str().to_owned(),
+        }),
     };
     let mut spec = JobSpec::new(
         JOB_KIND,
@@ -560,18 +615,185 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
     if let Some(run) = &args.run {
         spec = spec.run(run);
     }
+    let (api_plan, api_report) = api.map_or((None, None), |(p, r)| (Some(p), Some(r)));
     Ok(Prepared {
         stored,
         plan: CrawlPlan {
             seeds: inside,
             options,
             session: chosen.reference,
+            api: api_plan,
         },
         spec,
         advice,
         browser,
         auto,
+        api: api_report,
     })
+}
+
+// ---- --from-api (bn-35go) --------------------------------------------------------------
+
+/// The operations of `--from-api` (`crate::crawl::from_api`), or `None`
+/// without it. Checks the flags that go with it first.
+fn api_prep(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Option<ApiPlan>, CommandError> {
+    let Some(from) = args.from_api.as_deref() else {
+        if args.api_methods.is_some() {
+            return Err(usage(
+                "api-methods-without-from-api",
+                "--api-methods picks the methods of imported API operations; give it with \
+                 --from-api",
+            ));
+        }
+        return Ok(None);
+    };
+    if args.url.is_some() || args.from.is_some() {
+        return Err(usage(
+            "seed-and-from",
+            "give a URL, --from or --from-api, not more than one",
+        ));
+    }
+    if args.mode == Some(CrawlMode::Browser) {
+        return Err(usage(
+            "api-needs-http",
+            "a crawl from an API description sends its operations as plain requests: use \
+             --mode http or no --mode",
+        ));
+    }
+    let selection = if from == FROM_API_ALL {
+        Selection::All
+    } else {
+        match from.parse::<i64>() {
+            Ok(id) if id > 0 => Selection::Document(id),
+            _ => {
+                return Err(usage(
+                    "bad-from-api",
+                    format!(
+                        "--from-api takes `all` or an imported document's ID, not `{}`",
+                        clip(from)
+                    ),
+                ));
+            }
+        }
+    };
+    let dir: ProjectDir = existing(ctx)?;
+    let conn = open::open_read(&dir).map_err(|e| {
+        CommandError::system("store-unreadable", e.to_string()).with_fix("teapot projects verify")
+    })?;
+    let scope = ctx.scope.clone();
+    let in_scope = move |url: &Url| host_in_scope(&scope, url);
+    from_api::read(
+        &conn,
+        selection,
+        args.api_methods.unwrap_or_default(),
+        &in_scope,
+    )
+    .map_err(|e| match e {
+        PlanError::NoDocument => CommandError::usage(
+            "no-api-document",
+            "no API description is imported, so --from-api has nothing to crawl",
+        )
+        .with_fix("teapot api import --help"),
+        PlanError::UnknownDocument(id) => CommandError::usage(
+            "unknown-api-document",
+            format!("no imported API description has ID {id}; nothing was sent"),
+        )
+        .with_fix("teapot crawl start --from-api all --dry-run"),
+        PlanError::Read(api_docs::CrawlReadError::TooLarge { what, limit }) => CommandError::usage(
+            "api-too-large",
+            format!(
+                "the imported operations are over the crawl's limit of {limit} {what}; \
+                     nothing was sent; crawl one document at a time (--from-api ID)"
+            ),
+        ),
+        PlanError::Read(api_docs::CrawlReadError::Sqlite(e)) => {
+            CommandError::system("store-unreadable", e.to_string())
+                .with_fix("teapot projects verify")
+        }
+    })
+    .map(Some)
+}
+
+/// What the frontier makes of `plan` under `options` and the scope in force:
+/// the same pushes, in the same order, as the crawl makes first.
+///
+/// # Errors
+///
+/// `bad-option` when the frontier refuses `options` ([`options`] checks
+/// them first, so this does not happen): nothing is sent.
+fn api_report(
+    ctx: &EngineCtx,
+    plan: &ApiPlan,
+    options: &Options,
+) -> Result<ApiCrawl, CommandError> {
+    let scope = ctx.scope.clone();
+    let in_scope = move |url: &Url| host_in_scope(&scope, url);
+    let mut frontier = Frontier::new(options.clone(), in_scope).map_err(|e| {
+        usage(
+            "bad-option",
+            format!("{} must be {} to {}, not {}", e.key, e.min, e.max, e.value),
+        )
+    })?;
+    let verdicts = from_api::queue(&mut frontier, plan);
+    Ok(from_api::report(plan, &verdicts))
+}
+
+/// A crawl from an API description that would queue nothing: refused
+/// before a job (a dry run shows the plan). Every operation out of scope:
+/// `out-of-scope` (exit 4), as for seeds.
+fn check_api(report: &ApiCrawl, dry_run: bool) -> Result<(), CommandError> {
+    if report.planned > 0 || dry_run {
+        return Ok(());
+    }
+    let out = report
+        .skipped
+        .iter()
+        .find(|s| s.reason == from_api::skip::OUT_OF_SCOPE)
+        .map_or(0, |s| s.count);
+    if out > 0 && out == report.read {
+        let origin = report
+            .operations
+            .iter()
+            .find_map(|o| o.origin.clone())
+            .unwrap_or_default();
+        let host = Url::parse(&origin)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        return Err(CommandError::refused(
+            "out-of-scope",
+            format!(
+                "the imported operations are on {} and none is in scope, so the crawl would send \
+                 nothing; nothing was sent; adding it to the scope (the fix) is right only if {} \
+                 belongs to the engagement",
+                clip(host),
+                clip(host)
+            ),
+        )
+        .with_fix(CommandLine::with_classed(
+            "teapot scope add {}",
+            &[(ArgClass::Filter, &host)],
+        )));
+    }
+    let reasons: Vec<String> = report
+        .skipped
+        .iter()
+        .map(|s| format!("{} {}", s.count, s.reason))
+        .collect();
+    Err(CommandError::usage(
+        "no-operation",
+        format!(
+            "none of the {} imported operation(s) can be requested ({}); nothing was sent",
+            report.read,
+            if reasons.is_empty() {
+                "none read".to_owned()
+            } else {
+                reasons.join(", ")
+            }
+        ),
+    )
+    .with_fix("teapot crawl start --from-api all --dry-run --json"))
 }
 
 /// bn-3pp4: how the chosen session authenticates the crawl from `seeds` in
@@ -718,7 +940,36 @@ fn dry_run(ctx: &EngineCtx, prepared: Prepared) -> Reply<CrawlReport> {
     // may be a POST form, so the most is the whole budget.
     report.state_changing = if all { most } else { 0 };
     report.browser = prepared.browser.as_ref().map(BrowserPrep::shown);
+    // bn-35go: the operations, as the frontier queues them; the
+    // state-changing ones are counted exactly.
+    let api_note = prepared.api.as_ref().map(|api| {
+        if !all {
+            report.state_changing = api.state_changing;
+        }
+        let per: Vec<String> = api
+            .estimate
+            .iter()
+            .map(|e| format!("{} {} to {}", e.count, e.method, e.origin))
+            .collect();
+        format!(
+            "from the API descriptions: {} of {} operation(s) queued ({}), {} state-changing \
+             (--api-methods {}); the operations not requested are in api.skipped",
+            api.planned,
+            api.read,
+            if per.is_empty() {
+                "none".to_owned()
+            } else {
+                per.join(", ")
+            },
+            api.state_changing,
+            api.methods
+        )
+    });
+    report.api.clone_from(&prepared.api);
     let mut reply = Reply::new(report.clone());
+    if let Some(note) = api_note {
+        reply = reply.advise(Advice::new(AdviceLevel::Info, "from-api", note));
+    }
     if prepared.browser.is_some() {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,
@@ -1231,6 +1482,7 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>, known: &Known) -> Crawl
             mode_guess: None,
             auth: None,
             logged_out_detection: None,
+            from_api: None,
         });
         let mut r = base(&stored);
         r.pages = counters.sent;
@@ -1412,6 +1664,17 @@ impl Handler<EngineCtx> for CrawlStart {
                 .max_requests
         };
         let mut parts = Vec::new();
+        // bn-35go: the exact requests per method and origin, as the frontier
+        // queues them, before anything is sent.
+        if args.api_methods == Some(ApiMethods::All)
+            && let Ok(Some(plan)) = api_prep(ctx, args)
+            && let Ok(options) = options(ctx, args)
+            && let Ok(report) = api_report(ctx, &plan, &options)
+        {
+            // When any of these fails, `prepare` refuses with the same
+            // error after the prompt, and nothing is sent.
+            parts.push(from_api::will_send(&report));
+        }
         if args.forms == Some(FormsChoice::All) {
             parts.push(format!(
                 "POST forms found on crawled pages are submitted with dummy values, up to the \

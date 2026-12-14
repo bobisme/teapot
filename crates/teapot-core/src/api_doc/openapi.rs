@@ -28,6 +28,7 @@ use super::normal::{self, Keep, Params, example_text, label, made_example};
 use super::refs::Resolver;
 use super::{
     ApiDoc, DocError, ExampleSource, Format, Location, Operation, Options, ParamType, Server,
+    UNNAMED_MEDIA,
 };
 
 /// The methods a path item may hold.
@@ -127,7 +128,9 @@ pub(super) fn read(
                 op,
                 &mut doc.skipped,
             )?;
-            if !swagger && let Some(body) = op.get("requestBody") {
+            // A `requestBody` that is present and not null declares a body
+            // (the same rule as a Postman `body`, review cr-nxbzl8).
+            if !swagger && let Some(body) = op.get("requestBody").filter(|b| !b.is_null()) {
                 read.request_body(body, &mut params, &mut content_type)?;
             }
             let op = Operation {
@@ -470,8 +473,9 @@ impl<'a> Reader<'a> {
                 "header" => Location::Header,
                 "cookie" if !self.swagger => Location::Cookie,
                 "body" if self.swagger => {
+                    // A body parameter declares a body, with a schema or not.
+                    *content_type = Some(self.consumes(op, &["application/json"])?);
                     if let Some(schema) = p.get("schema") {
-                        *content_type = Some(self.consumes(op, &["application/json"])?);
                         self.body_fields(schema, required, None, params)?;
                     }
                     continue;
@@ -572,6 +576,10 @@ impl<'a> Reader<'a> {
         params: &mut Params<'_>,
         content_type: &mut Option<String>,
     ) -> Result<(), DocError> {
+        // A `requestBody` declares a body, whatever it holds (bn-35go,
+        // review cr-nxbzl8): one behind an external reference, with no
+        // `content` or an empty one, is stored as [`UNNAMED_MEDIA`].
+        *content_type = Some(UNNAMED_MEDIA.to_owned());
         let Some(body) = self.resolver.local(body)? else {
             return Ok(());
         };

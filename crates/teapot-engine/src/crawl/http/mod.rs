@@ -172,6 +172,9 @@ pub struct CrawlPlan {
     pub options: Options,
     /// The session the crawl sends as.
     pub session: Option<SessionRef>,
+    /// bn-35go: `--from-api`: the operations queued before the seeds (a
+    /// crawl from an API description has no seeds).
+    pub api: Option<crate::crawl::from_api::ApiPlan>,
 }
 
 /// How a crawl ended, besides the job's own end.
@@ -279,6 +282,8 @@ pub fn blank(
         mode_guess: None,
         evidence_version: teapot_core::redact::EVIDENCE_VERSION,
         legacy_evidence_withheld: 0,
+        // bn-35go: set by a crawl from `--from-api`.
+        api: None,
     }
 }
 
@@ -667,6 +672,12 @@ async fn run_loop<R: Resolve + 'static, D: Dial>(
         }
     };
     seed(&mut frontier, &plan.seeds);
+    if let Some(api) = &plan.api {
+        // bn-35go: the operations, each through the frontier's rules.
+        let verdicts = crate::crawl::from_api::queue(&mut frontier, api);
+        report.api = Some(crate::crawl::from_api::report(api, &verdicts));
+        live.set(&report);
+    }
     let mut tally = Tally::default();
     let mut failure = None;
     let mut switch = false;
@@ -798,7 +809,13 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
         env.sender.sessions().now(),
     );
     request.headers.push("Accept", "*/*");
-    let body = if item.method == Method::Post {
+    let body = if let Some(api) = &item.api_body {
+        // bn-35go: an API operation's body, built from its examples.
+        request
+            .headers
+            .push("Content-Type", api.content_type.clone());
+        Some(api.bytes.clone())
+    } else if item.method == Method::Post {
         form_body(item).map(|(bytes, content_type)| {
             request.headers.push("Content-Type", content_type);
             bytes
@@ -825,6 +842,13 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
     request.follow = 0;
     request.keep_answer = true;
     request.job = Some(job.id());
+    if let Source::Api { document, .. } = &item.why.source {
+        // bn-35go: the flows of an API crawl can be told apart.
+        request.tags = vec![
+            crate::crawl::from_api::TAG.to_owned(),
+            format!("{}{document}", crate::crawl::from_api::DOC_TAG),
+        ];
+    }
     let mut options = SendOptions::default().in_job(job.clone());
     if item.method == Method::Get {
         // An unknown outcome is sent once more, admitted in this job; a
