@@ -257,7 +257,7 @@ fn a_key_buffered_after_a_capability_reply_is_acted_on() {
     let _ = child.kill();
     let _ = child.wait();
     if let Some(reader) = reader {
-        let _ = reader.join();
+        join_within(reader, DRAIN_BOUND, "the pty reader");
     }
     let output = String::from_utf8_lossy(&seen);
     assert!(sent_probe, "sync-output probe was not observed: {output:?}");

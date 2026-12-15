@@ -168,7 +168,7 @@ fn mouse_reports_on_a_pty_reach_update_with_the_region() {
     let _ = child.kill();
     let _ = child.wait();
     if let Some(reader) = reader {
-        let _ = reader.join();
+        join_within(reader, DRAIN_BOUND, "the pty reader");
     }
     assert!(result.is_ok(), "{result:?}; pty output: {seen:?}");
 }

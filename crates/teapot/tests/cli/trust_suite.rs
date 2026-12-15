@@ -36,6 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -372,7 +373,7 @@ fn tui_starts_and_stops(w: &World, project: &Path, loaded: &Path) -> bool {
         std::thread::sleep(Duration::from_millis(25));
     }
     drop(stdin);
-    let _ = reader.join();
+    join_within(reader, DRAIN_BOUND, "the pty reader");
     true
 }
 

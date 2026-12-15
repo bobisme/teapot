@@ -21,6 +21,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
 
 use serde_json::Value;
 
@@ -239,7 +240,7 @@ impl World {
             .expect("answer");
         drop(stdin);
         let status = child.wait().expect("script ran");
-        reader.join().expect("reader");
+        join_within(reader, DRAIN_BOUND, "the pty reader");
         let text = seen.lock().expect("lock").clone();
         Some((text, status))
     }

@@ -16,6 +16,7 @@ use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+use teapot_test_support::pipe::read_all;
 
 use asupersync::Cx;
 use asupersync::runtime::RuntimeBuilder;
@@ -496,10 +497,7 @@ impl Foreground {
             Ok(line) => line,
             Err(e) => {
                 let _ = self.child.kill();
-                let mut err = String::new();
-                if let Some(s) = self.stderr.as_mut() {
-                    let _ = s.read_to_string(&mut err);
-                }
+                let err = self.stderr.take().map_or_else(String::new, read_all);
                 panic!("no line from the foreground engine ({e}): {err}");
             }
         }
@@ -539,10 +537,7 @@ impl Foreground {
             );
             std::thread::sleep(Duration::from_millis(25));
         };
-        let mut err = String::new();
-        if let Some(mut s) = self.stderr.take() {
-            let _ = s.read_to_string(&mut err);
-        }
+        let err = self.stderr.take().map_or_else(String::new, read_all);
         // Everything until stdout closes, with a hang guard.
         let mut rest = Vec::new();
         loop {

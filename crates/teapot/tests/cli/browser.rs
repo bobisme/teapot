@@ -15,6 +15,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use teapot_test_support::pipe::read_all;
 
 use serde_json::Value;
 use teapot_store::lock::EngineLock;
@@ -818,10 +819,7 @@ fn run_reports_signals_as_128_plus_and_passes_sigterm_on() {
         assert!(began.elapsed() < GUARD, "teapot run did not end");
         std::thread::sleep(Duration::from_millis(25));
     };
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut err);
-    }
+    let err = child.stderr.take().map_or_else(String::new, read_all);
     assert_eq!(status.code(), Some(143), "{err}");
     assert!(err.contains("\"signal\":15"), "{err}");
     world.engine_gone();

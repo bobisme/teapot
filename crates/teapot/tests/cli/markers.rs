@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
 
 use serde_json::Value;
 
@@ -299,7 +300,7 @@ pub fn observe_stream(
     }
     let _ = child.kill();
     let _ = child.wait();
-    let _ = reader.join();
+    join_within(reader, DRAIN_BOUND, "the stdout reader");
     // What was already queued when the stop came.
     while let Ok(line) = rx.try_recv() {
         stdout_text.push_str(&line);

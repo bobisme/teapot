@@ -14,6 +14,8 @@
 //!
 //! - [`PipeReader`]: the reader and its collected text. [`PipeReader::drain`]
 //!   after the child exits.
+//! - [`read_all`]: the whole of a pipe read once after the child exits (a
+//!   child's stderr).
 //! - [`join_within`]: the same bounded wait for a reader a test wrote itself
 //!   (one that sends chunks down a channel): join it before draining the
 //!   channel with `try_recv`, which does not wait for the thread.
@@ -126,6 +128,22 @@ impl PipeReader {
         }
         thread.join().expect("the pipe reader panicked");
     }
+}
+
+/// Everything `pipe` delivers until end of file, in at most [`DRAIN_BOUND`].
+///
+/// For a child's stderr (or any pipe) read once after the child exits.
+/// `read_to_string` on the pipe would wait for as long as a grandchild
+/// holds it.
+///
+/// # Panics
+///
+/// When the pipe is still open after the bound.
+#[must_use]
+pub fn read_all(pipe: impl Read + Send + 'static) -> String {
+    let mut reader = PipeReader::spawn(pipe);
+    reader.drain();
+    reader.text()
 }
 
 /// Joins `thread`, waiting at most `bound`; its result.

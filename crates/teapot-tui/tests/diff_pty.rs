@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use teapot_api::registry::{CommandError, Envelope, Exit, ItemSink};
+use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
 use teapot_tui::app::client::{Call, CommandClient, SharedClient};
 use teapot_tui::app::{App, Msg};
 use teapot_tui::overlays::diff;
@@ -106,7 +107,7 @@ fn u_switches_request_form_on_a_real_pty() {
     drop(input);
     let _ = child.kill();
     let _ = child.wait();
-    let _ = reader.join();
+    join_within(reader, DRAIN_BOUND, "the pty reader");
     assert!(
         sent && seen.contains("client-original-witness"),
         "PTY did not switch forms: {seen:?}"

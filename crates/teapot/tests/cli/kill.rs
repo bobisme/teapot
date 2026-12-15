@@ -39,6 +39,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use teapot_test_support::pipe::read_all;
 
 use serde_json::Value;
 use teapot_core::dirs::Env;
@@ -167,10 +168,7 @@ impl Scratch {
                 return text;
             }
             if let Some(status) = child.try_wait().expect("wait") {
-                let mut err = String::new();
-                if let Some(mut e) = child.stderr.take() {
-                    let _ = e.read_to_string(&mut err);
-                }
+                let err = child.stderr.take().map_or_else(String::new, read_all);
                 panic!("the role ended ({status}) before writing {name}: {err}");
             }
             assert!(Instant::now() < deadline, "no {name} within {GUARD:?}");
@@ -653,10 +651,7 @@ fn playpen_sequence(stall_the_drain: bool) {
     let status = wait_exit(&mut child);
     drop(stall);
     traffic.stop();
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut err);
-    }
+    let err = child.stderr.take().map_or_else(String::new, read_all);
     assert!(
         err.contains("SIGTERM received, shutting down"),
         "the engine saw the SIGTERM: {err}"

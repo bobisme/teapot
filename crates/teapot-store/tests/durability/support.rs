@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use teapot_test_support::pipe::read_all;
 
 use rusqlite::Connection;
 use teapot_core::flow::{
@@ -476,10 +477,7 @@ pub fn reap(mut child: Child) -> (std::process::ExitStatus, String) {
     let deadline = Instant::now() + CHILD_GUARD;
     loop {
         if let Some(status) = child.try_wait().expect("wait") {
-            let mut err = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err);
-            }
+            let err = child.stderr.take().map_or_else(String::new, read_all);
             return (status, err);
         }
         if Instant::now() > deadline {

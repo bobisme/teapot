@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use teapot_api::registry::ArgClass;
+use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
 
 use serde_json::{Value, json};
 use teapot_api::commands::crawl::{CrawlAuth, CrawlCut, CrawlReport, CrawlSettings, ReasonCount};
@@ -1840,7 +1841,7 @@ fn race_grid_accepts_keyboard_and_mouse_on_a_pty() {
         drop(input);
         let _ = child.kill();
         let _ = child.wait();
-        let _ = reader.join();
+        join_within(reader, DRAIN_BOUND, "the pty reader");
         assert_eq!(stage, 3, "{width} columns: {seen:?}");
     }
 }

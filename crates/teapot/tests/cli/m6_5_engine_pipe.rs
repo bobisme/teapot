@@ -22,6 +22,7 @@ use teapot_api::socket::protocol::{
 };
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::pipe::{DRAIN_BOUND, join_within, read_all};
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::interop::processes_mentioning;
@@ -184,6 +185,7 @@ struct Pipe {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Option<mpsc::Receiver<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Pipe {
@@ -197,7 +199,7 @@ impl Pipe {
         let stdin = child.stdin.take();
         let out = child.stdout.take().expect("stdout");
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             for line in BufReader::new(out).lines() {
                 let Ok(line) = line else { return };
                 if tx.send(line).is_err() {
@@ -209,6 +211,7 @@ impl Pipe {
             child,
             stdin,
             lines: Some(rx),
+            reader: Some(reader),
         }
     }
 
@@ -266,7 +269,13 @@ impl Pipe {
 
     /// Waits for the pipe to exit: its exit code, the rest of stdout (whole
     /// lines) and stderr.
-    fn finish(mut self) -> (i32, Vec<String>, String) {
+    fn finish(self) -> (i32, Vec<String>, String) {
+        self.finish_within(DRAIN_BOUND)
+    }
+
+    /// [`Pipe::finish`] with a bound of the caller's choice on the wait for
+    /// the pipe's output to end.
+    fn finish_within(mut self, bound: Duration) -> (i32, Vec<String>, String) {
         self.stdin = None;
         let deadline = Instant::now() + GUARD;
         let status = loop {
@@ -279,14 +288,17 @@ impl Pipe {
             );
             std::thread::sleep(Duration::from_millis(10));
         };
+        // The child is gone, but a grandchild may still hold its stdout:
+        // wait for the reader with a bound, then take what it queued
+        // (`rx.iter()` would wait for ever; bn-v0tg).
+        if let Some(reader) = self.reader.take() {
+            join_within(reader, bound, "the pipe's stdout reader");
+        }
         let rest = self
             .lines
             .take()
-            .map_or_else(Vec::new, |rx| rx.iter().collect());
-        let mut err = String::new();
-        if let Some(mut e) = self.child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
-        }
+            .map_or_else(Vec::new, |rx| rx.try_iter().collect());
+        let err = self.child.stderr.take().map_or_else(String::new, read_all);
         (status.code().expect("exited, not killed"), rest, err)
     }
 }
@@ -296,6 +308,35 @@ impl Drop for Pipe {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// bn-v0tg: a pipe that exits but leaves a grandchild holding its stdout
+/// fails `finish` within the bound. `finish` used to collect the reader's
+/// channel with `rx.iter()`, which waits until the grandchild lets go: the
+/// test hung for the life of the grandchild (here 3 s; in a real run, for
+/// ever).
+#[test]
+fn finish_fails_in_bounded_time_when_a_grandchild_holds_the_pipes_stdout() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "echo first; sleep 3 & exit 0"]);
+    let pipe = Pipe::spawn(command);
+    let began = Instant::now();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = pipe.finish_within(Duration::from_millis(300));
+    }));
+    let message = failed
+        .expect_err("a stdout that stays open must fail finish")
+        .downcast::<String>()
+        .expect("a formatted message");
+    assert!(
+        message.contains("the pipe's stdout reader did not end within"),
+        "{message}"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "failed at the bound, not when the grandchild ended: {:?}",
+        began.elapsed()
+    );
 }
 
 /// The done frame of request `id`: its exit and body.
@@ -590,13 +631,7 @@ fn a_slow_reader_holds_the_pipe_to_its_buffers() {
     };
     line.clear();
     assert_eq!(out.read_line(&mut line).expect("end"), 0, "{line}");
-    let mut err = String::new();
-    child
-        .stderr
-        .take()
-        .expect("stderr")
-        .read_to_string(&mut err)
-        .expect("stderr");
+    let err = read_all(child.stderr.take().expect("stderr"));
     assert_eq!((status.code(), err.as_str()), (Some(0), ""));
     world.stop();
 }
@@ -663,13 +698,7 @@ fn a_reader_that_goes_away_ends_the_pipe_cleanly() {
         assert!(Instant::now() < deadline, "the pipe did not end on EPIPE");
         std::thread::sleep(Duration::from_millis(10));
     };
-    let mut err = String::new();
-    child
-        .stderr
-        .take()
-        .expect("stderr")
-        .read_to_string(&mut err)
-        .expect("stderr");
+    let err = read_all(child.stderr.take().expect("stderr"));
     assert_eq!((status.code(), err.as_str()), (Some(0), ""));
     let (exit, value) = world.json(&["proxy", "status"]);
     assert_eq!(exit, 0, "{value:#}");
