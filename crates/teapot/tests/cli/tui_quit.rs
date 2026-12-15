@@ -356,8 +356,15 @@ fn attached_pass_starts_an_owned_engine_through_playpen() {
     assert_eq!(tui.exit_code(), Some(0));
     assert!(!alive(&world), "quitting the owner stopped its engine");
     no_leftovers(&world);
+    // `no_leftovers` scans command lines, and an ending process reads an
+    // empty one while it is still there (bn-7v4mk): wait for each to be
+    // reaped, the real event, instead of asserting at once.
     for (name, path) in &process_paths {
-        assert!(!Path::new(path).exists(), "{name} reaped at {path}");
+        let began = Instant::now();
+        while Path::new(path).exists() {
+            assert!(began.elapsed() < GUARD, "{name} not reaped at {path}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 }
 

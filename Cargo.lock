@@ -3752,6 +3752,7 @@ name = "teapot-test-support"
 version = "0.1.0"
 dependencies = [
  "rustix",
+ "tempfile",
 ]
 
 [[package]]

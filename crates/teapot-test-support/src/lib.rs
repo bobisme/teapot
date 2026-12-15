@@ -45,6 +45,13 @@
 //! yet. [`pipe::join_within`] is the same wait for a reader a test wrote
 //! itself. See the module docs.
 //!
+//! # A holder that exits (bn-7v4mk)
+//!
+//! A test that asserts on a lock, socket or file after it stops a product
+//! waits for the holder's exit with [`procs::wait_gone`], never for a scan of
+//! `/proc/*/cmdline` to come up empty: an ending process reads an empty
+//! command line while it still holds its locks. See the module docs.
+//!
 //! # A port that refuses
 //!
 //! [`refused::RefusedPort`]: a loopback port nothing listens on and nothing
@@ -73,6 +80,7 @@
 pub mod pair;
 pub mod pipe;
 pub mod printed;
+pub mod procs;
 pub mod refused;
 
 use std::ffi::{OsStr, OsString};

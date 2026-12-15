@@ -987,7 +987,15 @@ fn an_enforced_engines_lock_is_held_by_the_wrapper_and_liveness_stop_and_prune_w
     assert_eq!(stopped["stopped"], true);
     world.assert_gone(&engine);
     world.assert_no_leftovers();
-    assert!(!lock_is_held(&lock), "the lock outlived the engine");
+    // The wrapper holds the lock and is not the engine: it ends after the
+    // engine, when it has written its report. A scan for command lines is
+    // not the event to wait for: an ending process reads an empty command
+    // line while it still holds its lock. Wait for each holder's exit; its
+    // files are closed by then (bn-7v4mk).
+    let holder_pids: Vec<u32> = holders.iter().map(|(pid, _)| *pid).collect();
+    teapot_test_support::procs::wait_all_gone(&holder_pids, GUARD)
+        .expect("the holders of the lock end with the engine");
+    assert!(!lock_is_held(&lock), "the lock outlived its holders");
     assert_eq!(holders_of(&lock).len(), 0);
     assert!(log.exists(), "the log outlives its engine");
     let names = engine_files(&world);
