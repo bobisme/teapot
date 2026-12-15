@@ -418,8 +418,9 @@ pub enum ConnectErrorKind {
         route.hint()
     )]
     BackendRefused {
-        /// Why the backend cannot carry the request.
-        reason: &'static str,
+        /// Why the backend cannot carry the request (bn-zpj2: the refusal's
+        /// own words, never a generic one).
+        reason: std::borrow::Cow<'static, str>,
         /// The host and why it selects this backend.
         route: Route,
     },
@@ -881,11 +882,15 @@ impl<'a> CheckedRequest<'a> {
     /// Turns a pre-dial backend refusal into a connect error with this
     /// checked request's audit record.
     #[must_use]
-    pub fn refused(self, cx: &Cx, reason: &'static str) -> ConnectError {
+    pub fn refused(
+        self,
+        cx: &Cx,
+        reason: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> ConnectError {
         let elapsed = since(self.start, cx.now());
         fail(
             ConnectErrorKind::BackendRefused {
-                reason,
+                reason: reason.into(),
                 route: self.route,
             },
             self.record,

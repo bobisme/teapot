@@ -157,6 +157,7 @@
 //! `listener.rs` (the per-job proxy listener) is bn-241n's. M4,
 //! notes/m4-layout.md.
 
+pub mod backend_refusals;
 pub mod boundary;
 pub mod budget;
 pub mod lanes;
@@ -700,6 +701,9 @@ struct Shared {
     /// these back for their CLI/TUI envelope instead of relying on a hop a
     /// crawl, fuzz or scan consumer has already reduced.
     challenge_notices: Mutex<ChallengeNotices>,
+    /// bn-zpj2: requests of this job the selected backend refused before
+    /// sending, by host.
+    backend_refusals: Mutex<backend_refusals::BackendRefusalLog>,
     /// Config plus the job's `--no-solve` control.
     challenge_solve: bool,
     /// Whether the solve browser is visible.
@@ -1122,6 +1126,7 @@ impl Jobs {
             units: Mutex::new(UnitSource::Shared),
             listeners: Mutex::new(Vec::new()),
             challenge_notices: Mutex::new(ChallengeNotices::default()),
+            backend_refusals: Mutex::new(backend_refusals::BackendRefusalLog::default()),
             challenge_solve: parts.challenge_solve && spec.challenge_solve,
             challenge_headed: spec.challenge_headed,
             challenge_solve_errors: Mutex::new(Vec::new()),
@@ -2121,6 +2126,26 @@ impl JobRef {
             notices.dropped = notices.dropped.saturating_add(1);
             notices.dropped_switched |= notice.switched();
         }
+    }
+
+    /// bn-zpj2: keeps one request the selected backend refused before
+    /// sending: counted under its host, with the refusal's own message and
+    /// the command that returns the host to native.
+    pub fn record_backend_refusal(
+        &self,
+        host: &str,
+        code: &str,
+        example: backend_refusals::RefusedExample,
+        message: &str,
+        fix: Option<&CommandLine>,
+    ) {
+        locked(&self.shared.backend_refusals).record(host, code, example, message, fix);
+    }
+
+    /// bn-zpj2: this job's backend refusals so far.
+    #[must_use]
+    pub fn backend_refusals(&self) -> backend_refusals::BackendRefusalLog {
+        locked(&self.shared.backend_refusals).clone()
     }
 
     /// Its budgets.

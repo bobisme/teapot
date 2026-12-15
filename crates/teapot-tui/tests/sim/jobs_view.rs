@@ -614,6 +614,7 @@ fn crawl_report(job: u64) -> CrawlReport {
             count: 14,
         }],
         refused_total: 14,
+        backend_refused: Vec::new(),
         avoided: Vec::new(),
         avoided_count: 0,
         skipped: Vec::new(),

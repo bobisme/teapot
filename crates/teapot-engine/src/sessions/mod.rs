@@ -449,6 +449,38 @@ pub struct SessionSent {
     pub(crate) applied_clearance: Option<(String, teapot_core::session::ClearanceRecordId)>,
 }
 
+/// bn-zpj2: the host, method and URL of a request a job sends, for the
+/// job's record of what its backend refused. The URL is recorded and cut
+/// like every refused request the job lists.
+fn refused_example(send: &Send) -> (String, crate::jobs::backend_refusals::RefusedExample) {
+    use crate::jobs::backend_refusals::{BACKEND_REFUSAL_URL_MAX, RefusedExample};
+    let destination = &send.destination;
+    let (method, target) = match &send.message {
+        Message::Request { request, .. } => request.line.as_ref().map_or_else(
+            || (String::new(), String::new()),
+            |line| {
+                (
+                    String::from_utf8_lossy(line.method.as_bytes()).into_owned(),
+                    String::from_utf8_lossy(line.target.as_bytes()).into_owned(),
+                )
+            },
+        ),
+        Message::Raw(_) => (String::new(), String::new()),
+    };
+    let scheme = registry::scheme_word(destination.scheme);
+    let url = format!(
+        "{scheme}://{}:{}{target}",
+        destination.host, destination.port
+    );
+    (
+        destination.host.clone(),
+        RefusedExample {
+            method,
+            url: teapot_core::redact::RecordedText::record_cut(&url, BACKEND_REFUSAL_URL_MAX),
+        },
+    )
+}
+
 /// `--times N` through a session: each send gets the jar as it is then.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionBatch {
@@ -1466,13 +1498,30 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             ready,
             applied,
             session,
-            options: _,
+            options,
             csrf,
             again: _,
         } = prepared;
         let job = ready.send().job;
+        // bn-zpj2: what a job's request was, in case its backend refuses it.
+        let refusable = options
+            .job
+            .as_ref()
+            .map(|admit| (admit.0.clone(), refused_example(ready.send())));
         // Boxed: clippy large_futures (callers embed this future in theirs).
-        let replayed = Box::pin(self.replay.send_ready(cx, ready)).await?;
+        let replayed = match Box::pin(self.replay.send_ready(cx, ready)).await {
+            Ok(replayed) => replayed,
+            Err(error) => {
+                if let (
+                    Some((job, (host, example))),
+                    SendError::BackendRefused { code, message, fix },
+                ) = (refusable, &error)
+                {
+                    job.record_backend_refusal(&host, code, example, message, fix.as_ref());
+                }
+                return Err(error.into());
+            }
+        };
         let report = csrf.report(applied.as_ref().map(|a| &a.csrf));
         // bn-1143: the turn ends once every hop was read.
         drop(csrf);

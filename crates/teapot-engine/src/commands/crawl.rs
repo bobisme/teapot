@@ -1370,6 +1370,12 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
             guess::describe(guess),
         ));
     }
+    notes.extend(
+        report
+            .backend_refused
+            .iter()
+            .map(crate::challenge::backend_refusal_advice),
+    );
     if args.wait {
         notes.extend(logged_out::advice(&report));
     } else {
@@ -1497,6 +1503,13 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>, known: &Known) -> Crawl
     if let Some(guess) = &mut report.mode_guess {
         guess.settle(known);
     }
+    // bn-zpj2: the same for the command back to native a refusal kept.
+    for refused in &mut report.backend_refused {
+        refused.fix = refused
+            .fix
+            .take()
+            .and_then(|fix| fix.runnable_known(known).0);
+    }
     // bn-1fva: the sitemap line is made again from the recorded seeds, not
     // taken from the row (a stored line is unverified until checked).
     if report
@@ -1589,6 +1602,9 @@ fn status(ctx: &impl JobsCtx, args: &CrawlStatusArgs) -> Result<Reply<CrawlRepor
     for note in logged_out::advice(&report) {
         reply = reply.advise(note);
     }
+    for refused in &report.backend_refused {
+        reply = reply.advise(crate::challenge::backend_refusal_advice(refused));
+    }
     Ok(challenge_advice(ctx, row.id, reply).next_opt(report.sitemap))
 }
 
@@ -1606,7 +1622,7 @@ async fn stop(ctx: &EngineCtx, args: CrawlStopArgs) -> Result<Reply<CrawlReport>
     let id = row.id;
     if row.state != JobState::Running.as_str() {
         let report = shown(&row, ctx.live().as_ref(), &ctx.known_names());
-        let reply = Reply::new(report.clone()).advise(Advice::new(
+        let mut reply = Reply::new(report.clone()).advise(Advice::new(
             AdviceLevel::Info,
             "already-ended",
             format!(
@@ -1614,6 +1630,9 @@ async fn stop(ctx: &EngineCtx, args: CrawlStopArgs) -> Result<Reply<CrawlReport>
                 report.state
             ),
         ));
+        for refused in &report.backend_refused {
+            reply = reply.advise(crate::challenge::backend_refusal_advice(refused));
+        }
         return Ok(challenge_advice(ctx, id, reply).next_opt(report.sitemap));
     }
     let stopped = ctx.jobs.stop_job(JobId(id), "teapot crawl stop").is_some();
@@ -1636,6 +1655,9 @@ async fn stop(ctx: &EngineCtx, args: CrawlStopArgs) -> Result<Reply<CrawlReport>
     }
     for note in logged_out::advice(&report) {
         reply = reply.advise(note);
+    }
+    for refused in &report.backend_refused {
+        reply = reply.advise(crate::challenge::backend_refusal_advice(refused));
     }
     Ok(challenge_advice(ctx, id, reply).next_opt(report.sitemap))
 }

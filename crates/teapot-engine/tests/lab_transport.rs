@@ -12,6 +12,10 @@ mod m6_5_api_url;
 #[cfg(feature = "impersonate")]
 #[path = "lab/m6_5_override.rs"]
 mod m6_5_override;
+// bn-zpj2: a crawl after a challenge switch: what it refuses and says.
+#[cfg(feature = "impersonate")]
+#[path = "lab/m6_5_crawl_refusals.rs"]
+mod m6_5_crawl_refusals;
 // bn-1wcr (M6.5): the setup listener of `proxy setup`.
 #[path = "lab/m6_5_setup.rs"]
 mod m6_5_setup;

@@ -67,28 +67,56 @@ mod live {
 
     use crate::macros_run::{World, nothing_connected, serve};
 
-    const HOST: &str = "127.0.0.1";
+    /// bn-zpj2: a name, pinned to loopback with `hosts add`. The impersonate
+    /// backend carries a DNS name only (its TLS server name), so a challenge
+    /// switches a name and leaves an address on native.
+    const HOST: &str = "profile.example.test";
+    /// An address the testbed answers on.
+    const ADDRESS: &str = "127.0.0.1";
     /// A request secret: it must reach the native peer after the clear and
     /// never the audit log or the engine log.
     const SECRET: &str = "override-secret-7f3a";
-    const CLEAR: &str = "teapot upstream override clear 127.0.0.1";
+    const CLEAR: &str = "teapot upstream override clear profile.example.test";
     /// Hang guard for one wait.
     const GUARD: Duration = Duration::from_secs(45);
 
     fn world() -> World {
-        World::with_config(
+        let w = World::with_config(
             &[],
             &[
                 ("challenge.auto-impersonate", "true"),
                 ("challenge.solve", "false"),
             ],
-        )
+        );
+        let (exit, value) = w.json(&["hosts", "add", &format!("{HOST}={ADDRESS}")]);
+        assert_eq!(exit, 0, "{value:#}");
+        let (exit, value) = w.json(&["scope", "add", HOST]);
+        assert_eq!(exit, 0, "{value:#}");
+        // A running engine reads pins at start.
+        let (exit, value) = w.json(&["proxy", "stop", "--timeout", "10"]);
+        assert_eq!(exit, 0, "{value:#}");
+        let (exit, value) = w.json(&[
+            "proxy",
+            "start",
+            "--detach",
+            "--listen",
+            "127.0.0.1:0",
+            "--pass",
+            &w.pass_path().to_string_lossy(),
+        ]);
+        assert_eq!(exit, 0, "{value:#}");
+        w
+    }
+
+    /// `127.0.0.1:PORT` as the pinned name on the same port.
+    fn named(address_origin: &str) -> String {
+        address_origin.replace(ADDRESS, HOST)
     }
 
     /// One HTTP crawl of the testbed's Cloudflare-shaped fixture: its first
     /// job request meets the challenge on the native backend.
     fn scan_challenge(w: &World) -> Value {
-        let target = format!("{}/app/challenge/clearance", w.tb_origin());
+        let target = format!("{}/app/challenge/clearance", named(&w.tb_origin()));
         let (exit, value) = w.json(&["crawl", "start", &target, "--session", "none", "--wait"]);
         assert!(matches!(exit, 0 | 3), "crawl: exit {exit}: {value:#}");
         value
@@ -126,7 +154,7 @@ mod live {
         assert_eq!(error["reason"], "backend-refused", "{value:#}");
         let message = error["message"].as_str().expect("message");
         for needle in [
-            "the impersonate backend refused the request to 127.0.0.1",
+            "the impersonate backend refused the request to profile.example.test",
             "nothing was sent",
             "because a challenge switched it",
             CLEAR,
@@ -185,8 +213,8 @@ mod live {
     )]
     fn a_challenge_switch_refuses_a_post_on_every_port_until_the_override_is_cleared() {
         let w = world();
-        let tb = w.tb_origin();
-        let other = format!("http://{}", w.authority_a());
+        let tb = named(&w.tb_origin());
+        let other = named(&format!("http://{}", w.authority_a()));
 
         // 1. A job request meets the challenge: the host switches.
         let scanned = scan_challenge(&w);
@@ -216,7 +244,7 @@ mod live {
         assert!(nothing_connected(&w.a), "the second port was reached");
 
         // 3. The clear: native on every port, automatic switching off.
-        let (exit, cleared) = w.json(&["upstream", "override", "clear", "127.0.0.1"]);
+        let (exit, cleared) = w.json(&["upstream", "override", "clear", HOST]);
         assert_eq!(exit, 0, "{cleared:#}");
         let result = &cleared["override"];
         assert_eq!(result["host"], HOST, "{cleared:#}");
@@ -251,7 +279,7 @@ mod live {
 
         // 5. A second clear changes nothing; a later challenge is reported,
         // never switched back.
-        let (exit, again) = w.json(&["upstream", "override", "clear", "127.0.0.1"]);
+        let (exit, again) = w.json(&["upstream", "override", "clear", HOST]);
         assert_eq!(exit, 1, "{again:#}");
         assert_eq!(again["error"]["reason"], "no-runtime-override", "{again:#}");
         let rescanned = scan_challenge(&w);
@@ -259,7 +287,7 @@ mod live {
             .unwrap_or_else(|| panic!("no cleared notice: {rescanned:#}"));
         assert_eq!(
             line(&told["command"]),
-            "teapot upstream backend set 127.0.0.1 impersonate",
+            "teapot upstream backend set profile.example.test impersonate",
             "{told:#}"
         );
         assert!(advice_with(&rescanned, "now presents a browser fingerprint").is_none());
@@ -312,10 +340,50 @@ mod live {
         let (exit, value) = w.json(&["upstream", "override", "clear", HOST]);
         assert_eq!(exit, 0, "{value:#}");
         let unlisted = TcpListener::bind("127.0.0.1:0").expect("unlisted port");
-        let origin = format!("http://{}", unlisted.local_addr().expect("addr"));
+        let origin = named(&format!("http://{}", unlisted.local_addr().expect("addr")));
         let (exit, value) = post(&w, &origin);
         assert_eq!(exit, 4, "{value:#}");
         assert_ne!(value["error"]["reason"], "backend-refused", "{value:#}");
         assert!(nothing_connected(&unlisted));
+    }
+
+    /// bn-zpj2: a crawl of the testbed by its address meets the challenge and
+    /// is not switched (the impersonate backend carries a DNS name only), so
+    /// robots.txt and sitemap.xml are fetched natively: it reported
+    /// `backend-refused 2`, the two GETs, with no reason beyond "the checked
+    /// request scope is invalid". The summary says why nothing switched and
+    /// refuses nothing.
+    #[test]
+    fn a_crawl_of_an_address_behind_a_challenge_stays_native_and_refuses_nothing() {
+        let w = world();
+        let target = format!("{}/app/challenge/clearance", w.tb_origin());
+        let (exit, value) = w.json(&["crawl", "start", &target, "--session", "none", "--wait"]);
+        assert!(matches!(exit, 0 | 3), "crawl: exit {exit}: {value:#}");
+        let crawl = &value["crawl"];
+        assert_eq!(
+            crawl["refused_by_reason"],
+            serde_json::json!([]),
+            "{value:#}"
+        );
+        assert!(crawl.get("backend_refused").is_none(), "{value:#}");
+        let told = advice_with(&value, "IP address").unwrap_or_else(|| panic!("{value:#}"));
+        let message = told["message"].as_str().expect("message");
+        for needle in [
+            "127.0.0.1 is behind cloudflare",
+            "stayed on native",
+            "DNS name",
+            "flow ",
+        ] {
+            assert!(message.contains(needle), "{needle:?} in {message}");
+        }
+        assert!(advice_with(&value, "now presents a browser fingerprint").is_none());
+        assert!(overrides(&w).is_empty(), "an address is never switched");
+        let seen = w.testbed_targets();
+        for want in ["/robots.txt", "/sitemap.xml"] {
+            assert!(
+                seen.iter().any(|t| t.ends_with(want)),
+                "{want} was not fetched: {seen:?}"
+            );
+        }
     }
 }

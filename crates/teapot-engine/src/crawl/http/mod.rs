@@ -90,8 +90,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use asupersync::Cx;
 use teapot_api::commands::crawl::{
-    Avoided, CrawlCut, CrawlReport, CrawlRetries, CrawlSettings, LISTED, LoggedOutSeen,
-    LoginRedirect, ModeGuess, ReasonCount,
+    Avoided, BackendRefused, BackendRefusedRequest, CrawlCut, CrawlReport, CrawlRetries,
+    CrawlSettings, LISTED, LoggedOutSeen, LoginRedirect, ModeGuess, ReasonCount,
 };
 use teapot_api::commands::sessions::{SessionUsed, WithheldHeaders};
 use teapot_api::registry::CommandError;
@@ -259,6 +259,7 @@ pub fn blank(
         state_changing: 0,
         refused_by_reason: Vec::new(),
         refused_total: 0,
+        backend_refused: Vec::new(),
         avoided: Vec::new(),
         avoided_count: 0,
         skipped: Vec::new(),
@@ -509,6 +510,10 @@ pub(crate) fn summary_fields(report: &mut CrawlReport, summary: &Summary) {
     report.cut.routes_dropped = summary.routes_dropped;
 }
 
+/// bn-zpj2: the refusal codes the job's backend record counts (the
+/// upstream backend refused the request before sending it).
+const BACKEND_CODES: [&str; 2] = ["backend-refused", "native-required"];
+
 fn tally_fields(report: &mut CrawlReport, tally: &Tally, job: &JobRef) {
     let counters = job.counters();
     report.pages = tally.pages;
@@ -517,13 +522,43 @@ fn tally_fields(report: &mut CrawlReport, tally: &Tally, job: &JobRef) {
     report.shapes = tally.shapes.len() as u64;
     report.state_changing = tally.state_changing;
     report.refused_total = counters.refused;
-    report.refused_by_reason = tally
-        .refused
+    // bn-zpj2: what the selected backend refused is the job's own record
+    // (every send of the job: a page, a form, the one retry after a switch),
+    // so the count and the list below cannot differ.
+    let backend = job.backend_refusals();
+    let mut refused = tally.refused.clone();
+    for code in BACKEND_CODES {
+        refused.remove(code);
+        let total = backend.total(code);
+        if total > 0 {
+            refused.insert(code.to_owned(), total);
+        }
+    }
+    report.refused_by_reason = refused
         .iter()
         .take(LISTED)
         .map(|(reason, count)| ReasonCount {
             reason: reason.clone(),
             count: *count,
+        })
+        .collect();
+    report.backend_refused = backend
+        .groups()
+        .iter()
+        .map(|group| BackendRefused {
+            host: group.host.clone(),
+            reason: group.code.clone(),
+            count: group.count,
+            requests: group
+                .examples
+                .iter()
+                .map(|e| BackendRefusedRequest {
+                    method: e.method.clone(),
+                    url: e.url.clone(),
+                })
+                .collect(),
+            message: group.message.clone(),
+            fix: group.fix.clone(),
         })
         .collect();
     report.redirects = tally.redirects;

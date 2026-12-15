@@ -233,6 +233,7 @@ fn crawl_report() -> CrawlReport {
         state_changing: 0,
         refused_by_reason: Vec::new(),
         refused_total: 2,
+        backend_refused: Vec::new(),
         avoided: Vec::new(),
         avoided_count: 0,
         skipped: Vec::new(),

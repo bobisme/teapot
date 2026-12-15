@@ -61,6 +61,13 @@
 //!   cleared host is reported once ([`SwitchOutcome::Cleared`]) and switches
 //!   and retries nothing; the opt back in is `teapot upstream backend set
 //!   HOST impersonate` and a restart.
+//! - bn-zpj2: a host that is an IP address is never switched
+//!   ([`SwitchOutcome::AddressHost`]): the impersonate backend carries a DNS
+//!   name only, so a switch would refuse every later request to it (it
+//!   showed as `backend-refused 2` in a crawl of the testbed's address). What
+//!   a job's backend refuses is kept per host by `SessionSend`
+//!   ([`crate::jobs::backend_refusals`]) and shown by
+//!   [`backend_refusal_advice`].
 //! - A job keeps one [`HostBlocks`] and records every verdict with
 //!   [`HostBlocks::record`]; [`HostVerdict::Stopped`] says the job stops
 //!   work on that host, with the reason for its result.
@@ -161,6 +168,10 @@ pub enum SwitchOutcome {
     OutOfScope,
     /// The audit row could not be accepted, so the mutation was refused.
     AuditUnavailable,
+    /// bn-zpj2: the host is an IP address, which the impersonate backend
+    /// cannot carry (its TLS server name must be a DNS name), so a switch
+    /// would only make every later request to the host fail.
+    AddressHost,
     /// bn-2zg9: an operator cleared this host's override with `upstream
     /// override clear`, so automatic switching stays off for it until the
     /// engine stops. Reported once, on the first challenge after the clear.
@@ -222,6 +233,13 @@ impl SwitchNotice {
                 "{} is behind {} bot protection; the host stayed on native because this build lacks the impersonate backend",
                 self.host, self.vendor
             ),
+            SwitchOutcome::AddressHost => format!(
+                "{} is behind {} bot protection; the host stayed on native because it is an IP address and the impersonate backend carries only a DNS name (the name is its TLS server name), so a switch would refuse every request to it. The challenge is recorded{}. Reach the host by a name to use the impersonate backend",
+                self.host,
+                self.vendor,
+                self.flow
+                    .map_or_else(String::new, |id| format!(" (flow {id}, tag `challenge`)")),
+            ),
             SwitchOutcome::OutOfScope => format!(
                 "{} is behind {} bot protection; the host stayed on native because it is no longer in scope",
                 self.host, self.vendor
@@ -245,6 +263,56 @@ pub fn switch_advice(notice: &SwitchNotice) -> Advice {
         SwitchOutcome::Disabled | SwitchOutcome::Cleared
     ) {
         advice = advice.with_command(impersonate_command(&notice.host));
+    }
+    advice
+}
+
+/// bn-zpj2: the advice for the requests of one host that the selected
+/// upstream backend refused before sending.
+///
+/// It says how many, which (the examples the job kept, already recorded and
+/// bounded), and the refusal's own message and command back to native. The
+/// message and the command are the ones the send path gives for the same
+/// refusal ([`crate::upstream::backend::Route::hint`] and
+/// [`crate::upstream::backend::Route::recovery_line`]); nothing is rebuilt
+/// here, so a crawl's summary and `requests send` never differ.
+#[must_use]
+pub fn backend_refusal_advice(refused: &teapot_api::commands::crawl::BackendRefused) -> Advice {
+    // A control character never reaches a terminal.
+    let plain = |text: &str| -> String {
+        text.chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect()
+    };
+    let mut which: Vec<String> = refused
+        .requests
+        .iter()
+        .map(|r| {
+            let url = plain(r.url.as_str());
+            if r.method.is_empty() {
+                url
+            } else {
+                format!("{} {url}", plain(&r.method))
+            }
+        })
+        .collect();
+    let more = refused.count.saturating_sub(refused.requests.len() as u64);
+    if more > 0 {
+        which.push(format!("and {more} more"));
+    }
+    let mut advice = Advice::new(
+        AdviceLevel::Warn,
+        "backend-refused",
+        format!(
+            "{} request(s) to {} were refused by the selected upstream backend and not sent; the requests: {}; {}",
+            refused.count,
+            plain(&refused.host),
+            which.join(", "),
+            plain(&refused.message),
+        ),
+    );
+    if let Some(fix) = &refused.fix {
+        advice = advice.with_command(fix.clone());
     }
     advice
 }
@@ -360,6 +428,14 @@ impl ChallengeSwitcher {
 
         if !self.scope.current().covers_host(&canonical) {
             return Some(notice(SwitchOutcome::OutOfScope));
+        }
+        // bn-zpj2: before the config check: neither the switch nor the
+        // `upstream backend set` it would advise can work for an address.
+        if matches!(
+            canonical,
+            teapot_core::names::canonical::WireHost::Address(_)
+        ) {
+            return Some(notice(SwitchOutcome::AddressHost));
         }
         if !self.config.auto_impersonate {
             return Some(notice(SwitchOutcome::Disabled));

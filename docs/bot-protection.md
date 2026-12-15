@@ -120,7 +120,13 @@ The impersonate backend is a reachability aid. It sends GET and HEAD only, with
 no request bodies, over HTTP/1, one request at a time per engine. It rejects
 `Content-Length`, `Transfer-Encoding`, duplicate header names and upgrades, and
 limits one exchange to 10 seconds. Its TLS handshake follows the browser
-profile, but it does not speak HTTP/2.
+profile, but it does not speak HTTP/2. It carries a DNS name only: the name is
+the TLS server name, so a host that is an IP address (`127.0.0.1`,
+`192.0.2.10`) cannot use it. A challenge from an address is reported and
+recorded, and the host stays on native (the notice says it is an IP address;
+reach the host by a name to use the impersonate backend). A request the backend
+refuses names the check that failed, for example "the checked request scope is
+invalid: DNS name must not be an IP literal or alternate numeric IP spelling".
 
 Teapot does not switch a host on its own. `[challenge] auto-impersonate`
 defaults to `false`. On the first challenge from a host on the native backend,
@@ -158,6 +164,17 @@ same clear (through the same command) when a send is refused this way. The
 refused request is not sent again: send it again after the clear. It then goes
 through scope, the pass, the allocator and the audit as usual, and the JSON
 result of `requests send` and `flows replay` names the backend in each hop.
+
+A crawl that meets this says so in its result. `refused_by_reason` counts the
+requests the backend refused (`backend-refused`), counted once whichever send
+they came from (a page, a form, the one retry after a switch). `backend_refused`
+lists them by host: how many, the first few (method and URL), the refusal's own
+message and the command that returns the host to native, and the crawl's advice
+(type `backend-refused`) repeats that message and command, the same ones
+`requests send` prints for the same refusal. For example, after a switch a
+`--forms all` crawl refuses its POST form, never sends it, and advises
+`teapot upstream override clear app.example.test`; clear the host and crawl
+again to submit the form natively.
 
 After a clear, automatic switching stays off for that host until the engine
 stops. A later challenge from the host is reported, once, and recorded as

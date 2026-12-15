@@ -88,7 +88,9 @@ use teapot_core::redact::{
 pub const ROUTE_SELECTOR: &str = "route ";
 
 use crate::commands::sessions::{SessionUsed, WithheldHeaders};
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
+use crate::registry::{
+    ArgHint, Command, CommandLine, CommandSpec, Destructive, Example, Redaction,
+};
 
 /// The kind of a crawl's job (`jobs.kind`).
 pub const JOB_KIND: &str = "crawl";
@@ -319,6 +321,41 @@ pub struct ReasonCount {
     pub count: u64,
 }
 
+/// bn-zpj2: one request the selected upstream backend refused before
+/// sending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackendRefusedRequest {
+    /// Its method.
+    pub method: String,
+    /// Its URL, recorded whole and then cut. Text from the target: escaped
+    /// before it reaches a terminal.
+    pub url: RecordedText,
+}
+
+/// bn-zpj2: the requests of one host that the selected upstream backend
+/// refused before sending (`refused_by_reason`: `backend-refused` or
+/// `native-required`). Nothing was sent and nothing fell back to native.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackendRefused {
+    /// The host the requests went to.
+    pub host: String,
+    /// `backend-refused` (the backend cannot carry the request) or
+    /// `native-required` (this kind of send stays native).
+    pub reason: String,
+    /// How many requests of this host, exactly.
+    pub count: u64,
+    /// The first few.
+    pub requests: Vec<BackendRefusedRequest>,
+    /// The first refusal's own message: the backend, the host, why, and the
+    /// way back to native; the send path's text.
+    pub message: String,
+    /// The command that returns the host to native (`teapot upstream
+    /// override clear HOST` for a runtime override, `teapot upstream
+    /// backend unset KEY` for a config entry); null when none applies, or
+    /// when this result was read back from storage (the message has it).
+    pub fix: Option<CommandLine>,
+}
+
 /// A link or form the avoid rule matched: never requested.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Avoided {
@@ -466,6 +503,11 @@ pub struct CrawlReport {
     pub refused_by_reason: Vec<ReasonCount>,
     /// Refused requests in all.
     pub refused_total: u64,
+    /// bn-zpj2: the requests refused by the selected upstream backend
+    /// (`backend-refused` in `refused_by_reason`), by host: which, why, and
+    /// the command that returns the host to native.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backend_refused: Vec<BackendRefused>,
     /// Links and forms the avoid rule matched, never requested (the first
     /// [`LISTED`]).
     pub avoided: Vec<Avoided>,
@@ -1359,6 +1401,8 @@ mod record_tests {
         "api.operations[].target",
         "avoided[].found_on",
         "avoided[].url",
+        // bn-zpj2: a RecordedText, recorded where the job made it.
+        "backend_refused[].requests[].url",
         "browser.avoided_actions[].label",
         "browser.avoided_actions[].page",
         "browser.avoided_actions[].selector",
@@ -1399,6 +1443,17 @@ mod record_tests {
         ("auth.using", "a session name or mode word"),
         ("avoided[].method", "HTTP method"),
         ("avoided[].rule", "the avoid word"),
+        (
+            "backend_refused[].fix",
+            "a CommandLine, recorded by its own type",
+        ),
+        ("backend_refused[].host", "a host"),
+        (
+            "backend_refused[].message",
+            "the send path's refusal text: the backend, the host, a fixed reason and the command back to native",
+        ),
+        ("backend_refused[].reason", "a reason word"),
+        ("backend_refused[].requests[].method", "HTTP method"),
         ("blocked_hosts[]", "hosts"),
         (
             "browser.args[]",
@@ -1508,6 +1563,7 @@ mod record_tests {
             blocked_hosts: vec![],
             cut: CrawlCut::default(),
             refused_total: 0,
+            backend_refused: Vec::new(),
             refused_by_reason: vec![],
             units: 0,
             units_left: None,

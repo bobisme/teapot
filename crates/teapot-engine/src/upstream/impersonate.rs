@@ -238,8 +238,16 @@ impl<S> Backend<S> for ImpersonateBackend {
                 Err(reason) => return Err(checked.refused(cx, reason)),
             };
             let profile = scope.profile.label();
-            let Ok(authorization) = self.gate.authorize_for(checked.remaining(cx), &scope) else {
-                return Err(checked.refused(cx, "the checked request scope is invalid"));
+            let authorization = match self.gate.authorize_for(checked.remaining(cx), &scope) {
+                Ok(authorization) => authorization,
+                // bn-zpj2: the reason is the scope check's own (an IP-literal
+                // host, a header the backend cannot rebuild), so a refusal
+                // says what it is about.
+                Err(why) => {
+                    return Err(
+                        checked.refused(cx, format!("the checked request scope is invalid: {why}"))
+                    );
+                }
             };
             let request = teapot_impersonate::Request {
                 authorization,

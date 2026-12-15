@@ -671,6 +671,73 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "BackendRefused": {
+        "description": "bn-zpj2: the requests of one host that the selected upstream backend\nrefused before sending (`refused_by_reason`: `backend-refused` or\n`native-required`). Nothing was sent and nothing fell back to native.",
+        "properties": {
+          "count": {
+            "description": "How many requests of this host, exactly.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that returns the host to native (`teapot upstream\noverride clear HOST` for a runtime override, `teapot upstream\nbackend unset KEY` for a config entry); null when none applies, or\nwhen this result was read back from storage (the message has it)."
+          },
+          "host": {
+            "description": "The host the requests went to.",
+            "type": "string"
+          },
+          "message": {
+            "description": "The first refusal's own message: the backend, the host, why, and the\nway back to native; the send path's text.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "`backend-refused` (the backend cannot carry the request) or\n`native-required` (this kind of send stays native).",
+            "type": "string"
+          },
+          "requests": {
+            "description": "The first few.",
+            "items": {
+              "$ref": "#/$defs/BackendRefusedRequest"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "host",
+          "reason",
+          "count",
+          "requests",
+          "message"
+        ],
+        "type": "object"
+      },
+      "BackendRefusedRequest": {
+        "description": "bn-zpj2: one request the selected upstream backend refused before\nsending.",
+        "properties": {
+          "method": {
+            "description": "Its method.",
+            "type": "string"
+          },
+          "url": {
+            "description": "Its URL, recorded whole and then cut. Text from the target: escaped\nbefore it reaches a terminal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "url"
+        ],
+        "type": "object"
+      },
       "BrowserCrawl": {
         "description": "What only a browser crawl has (module docs, \"Browser mode\").",
         "properties": {
@@ -1041,6 +1108,13 @@ expression: pretty(schema)
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "backend_refused": {
+            "description": "bn-zpj2: the requests refused by the selected upstream backend\n(`backend-refused` in `refused_by_reason`), by host: which, why, and\nthe command that returns the host to native.",
+            "items": {
+              "$ref": "#/$defs/BackendRefused"
+            },
+            "type": "array"
           },
           "blocked": {
             "description": "Answers that were challenges or egress blocks.",
