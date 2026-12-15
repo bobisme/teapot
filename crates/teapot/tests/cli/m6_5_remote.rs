@@ -37,6 +37,7 @@ use serde_json::Value;
 use teapot_api::shell;
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::pipe::PipeReader;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::fake_ssh::FakeSsh;
@@ -715,7 +716,7 @@ fn write_script(path: &Path, text: &str) {
 struct Tui {
     child: Child,
     stdin: ChildStdin,
-    output: Arc<Mutex<String>>,
+    output: PipeReader,
 }
 
 impl Tui {
@@ -752,20 +753,7 @@ impl Tui {
             .spawn()
             .expect("script(1) runs");
         let stdin = child.stdin.take().expect("stdin");
-        let mut out = child.stdout.take().expect("stdout");
-        let output = Arc::new(Mutex::new(String::new()));
-        let sink = Arc::clone(&output);
-        std::thread::spawn(move || {
-            let mut buf = [0_u8; 4096];
-            while let Ok(n) = out.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                sink.lock()
-                    .expect("lock")
-                    .push_str(&String::from_utf8_lossy(&buf[..n]));
-            }
-        });
+        let output = PipeReader::spawn(child.stdout.take().expect("stdout"));
         Self {
             child,
             stdin,
@@ -774,7 +762,7 @@ impl Tui {
     }
 
     fn seen(&self) -> String {
-        self.output.lock().expect("lock").clone()
+        self.output.text()
     }
 
     /// bn-1j78: until `text` is on the screen, compared without blanks or
@@ -793,11 +781,14 @@ impl Tui {
         }
     }
 
-    /// Until the TUI has exited; its exit code.
+    /// Until the TUI has exited and its output has been read to the end
+    /// (bn-16vk: the exit alone does not mean the reader thread has taken
+    /// the last bytes from the pipe); its exit code.
     fn wait_exit(&mut self) -> Option<i32> {
         let deadline = Instant::now() + GUARD;
         loop {
             if let Some(status) = self.child.try_wait().expect("wait") {
+                self.output.drain();
                 return status.code();
             }
             assert!(

@@ -16,6 +16,7 @@ use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
 use teapot_tui::render_backend::hit::{Wheel, wheel_over};
 use teapot_tui::render_backend::{
     Cmd, Event, Model, MouseButton, MouseKind, Rect, Style, Surface, run,
@@ -116,14 +117,14 @@ fn mouse_reports_on_a_pty_reach_update_with_the_region() {
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut stdout = child.stdout.take().expect("piped stdout");
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let reader = std::thread::spawn(move || {
+    let mut reader = Some(std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok(n) = stdout.read(&mut buf) {
             if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
                 break;
             }
         }
-    });
+    }));
 
     let deadline = Instant::now() + GUARD;
     let mut seen = String::new();
@@ -147,6 +148,11 @@ fn mouse_reports_on_a_pty_reach_update_with_the_region() {
             break;
         }
         if sent && child.try_wait().ok().flatten().is_some() {
+            // The child is gone; the reader may not have sent its last
+            // chunk yet. Wait for it before the last drain (bn-16vk).
+            if let Some(reader) = reader.take() {
+                join_within(reader, DRAIN_BOUND, "the pty reader");
+            }
             while let Ok(chunk) = rx.try_recv() {
                 seen.push_str(&String::from_utf8_lossy(&chunk));
             }
@@ -161,6 +167,8 @@ fn mouse_reports_on_a_pty_reach_update_with_the_region() {
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    let _ = reader.join();
+    if let Some(reader) = reader {
+        let _ = reader.join();
+    }
     assert!(result.is_ok(), "{result:?}; pty output: {seen:?}");
 }

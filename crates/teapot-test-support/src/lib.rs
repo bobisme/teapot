@@ -37,6 +37,14 @@
 //! no poll interval and no wakeups. It needs Linux 5.3 or later; elsewhere
 //! a bound role refuses to run.
 //!
+//! # A child's output after it exits (bn-16vk)
+//!
+//! [`pipe::PipeReader`] reads a child's piped stdout on a thread. After the
+//! child exits, call [`pipe::PipeReader::drain`] before the last read of the
+//! text: the child is gone, but the thread may not have taken its last bytes
+//! yet. [`pipe::join_within`] is the same wait for a reader a test wrote
+//! itself. See the module docs.
+//!
 //! # A port that refuses
 //!
 //! [`refused::RefusedPort`]: a loopback port nothing listens on and nothing
@@ -63,6 +71,7 @@
 //!   bound socket (`sshd -i`).
 
 pub mod pair;
+pub mod pipe;
 pub mod printed;
 pub mod refused;
 

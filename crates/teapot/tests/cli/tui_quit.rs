@@ -16,10 +16,10 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use teapot_test_support::pipe::PipeReader;
 use teapot_testbed::server::Testbed;
 
 use crate::exit_codes::{code, stderr, stdout};
@@ -35,7 +35,7 @@ struct World {
 struct Tui {
     child: Child,
     stdin: ChildStdin,
-    output: Arc<Mutex<String>>,
+    output: PipeReader,
 }
 
 impl World {
@@ -152,20 +152,7 @@ exec "$TEAPOT_TEST_TUI_BIN" --project "$TEAPOT_TEST_TUI_PROJECT" "$@"
             .spawn()
             .expect("script(1) is needed for the pty test");
         let stdin = child.stdin.take().expect("piped stdin");
-        let mut stdout = child.stdout.take().expect("piped stdout");
-        let output = Arc::new(Mutex::new(String::new()));
-        let sink = Arc::clone(&output);
-        std::thread::spawn(move || {
-            let mut buf = [0_u8; 4096];
-            while let Ok(n) = stdout.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                sink.lock()
-                    .expect("lock")
-                    .push_str(&String::from_utf8_lossy(&buf[..n]));
-            }
-        });
+        let output = PipeReader::spawn(child.stdout.take().expect("piped stdout"));
         Tui {
             child,
             stdin,
@@ -534,7 +521,7 @@ impl Drop for World {
 
 impl Tui {
     fn seen(&self) -> String {
-        self.output.lock().expect("lock").clone()
+        self.output.text()
     }
 
     fn wait_for(&self, text: &str) {
@@ -554,6 +541,13 @@ impl Tui {
         self.stdin.flush().expect("flush");
     }
 
+    /// The exit code of a TUI that has exited, once the reader has the whole
+    /// screen.
+    fn exited(&mut self, status: std::process::ExitStatus) -> Option<i32> {
+        self.output.drain();
+        status.code()
+    }
+
     /// Sends `q` and, when the quit dialog opens (a session that started
     /// its own engine), confirms it with `y`; returns the exit code.
     fn quit(&mut self) -> Option<i32> {
@@ -562,7 +556,7 @@ impl Tui {
         let began = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait().expect("wait") {
-                return status.code();
+                return self.exited(status);
             }
             if self.seen()[before..].contains("Quit and stop") {
                 self.send(b"y");
@@ -577,12 +571,14 @@ impl Tui {
         }
     }
 
-    /// The exit code once the process is gone.
+    /// The exit code once the process is gone and its output has been read
+    /// to the end (bn-16vk: the exit alone does not mean the reader thread
+    /// has taken the last bytes from the pipe).
     fn exit_code(&mut self) -> Option<i32> {
         let began = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait().expect("wait") {
-                return status.code();
+                return self.exited(status);
             }
             assert!(
                 began.elapsed() < GUARD,

@@ -17,6 +17,7 @@ use ftui_render::frame::Frame;
 use ftui_runtime::{App, Cmd, Model, ScreenMode};
 use ftui_widgets::Widget;
 use ftui_widgets::paragraph::Paragraph;
+use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
 
 /// Env var that tells the re-executed test binary to run the app.
 const CHILD_ENV: &str = "TEAPOT_TUI_PTY_CHILD";
@@ -209,14 +210,14 @@ fn a_key_buffered_after_a_capability_reply_is_acted_on() {
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut stdout = child.stdout.take().expect("piped stdout");
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let reader = std::thread::spawn(move || {
+    let mut reader = Some(std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok(n) = stdout.read(&mut buf) {
             if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
                 break;
             }
         }
-    });
+    }));
 
     let deadline = Instant::now() + GUARD;
     let mut seen = Vec::new();
@@ -240,6 +241,11 @@ fn a_key_buffered_after_a_capability_reply_is_acted_on() {
             break;
         }
         if child.try_wait().ok().flatten().is_some() {
+            // The child is gone; the reader may not have sent its last
+            // chunk yet. Wait for it before the last drain (bn-16vk).
+            if let Some(reader) = reader.take() {
+                join_within(reader, DRAIN_BOUND, "the pty reader");
+            }
             while let Ok(chunk) = rx.try_recv() {
                 seen.extend_from_slice(&chunk);
             }
@@ -250,7 +256,9 @@ fn a_key_buffered_after_a_capability_reply_is_acted_on() {
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    let _ = reader.join();
+    if let Some(reader) = reader {
+        let _ = reader.join();
+    }
     let output = String::from_utf8_lossy(&seen);
     assert!(sent_probe, "sync-output probe was not observed: {output:?}");
     assert!(

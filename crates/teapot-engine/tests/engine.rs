@@ -18,6 +18,7 @@ use teapot_core::dirs::Env;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
 
 const CHILD_VAR: &str = "TEAPOT_ENGINE_TEST_CHILD";
 const LINGER_VAR: &str = "TEAPOT_ENGINE_TEST_LINGER";
@@ -321,6 +322,8 @@ struct ChildEngine {
     listener: SocketAddr,
     socket: PathBuf,
     lines: mpsc::Receiver<String>,
+    /// The thread that forwards the child's stdout lines to `lines`.
+    reader: Option<JoinHandle<()>>,
 }
 
 impl ChildEngine {
@@ -338,7 +341,7 @@ impl ChildEngine {
         let mut child = command.spawn().expect("spawn child");
         let stdout = child.stdout.take().expect("stdout");
         let (tx, lines) = mpsc::channel();
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             use std::io::BufRead;
             for line in std::io::BufReader::new(stdout)
                 .lines()
@@ -366,6 +369,7 @@ impl ChildEngine {
             listener: listener.parse().expect("listener"),
             socket: PathBuf::from(socket),
             lines,
+            reader: Some(reader),
         }
     }
 
@@ -379,6 +383,12 @@ impl ChildEngine {
         let deadline = Instant::now() + within;
         loop {
             if let Some(status) = self.child.try_wait().expect("try_wait") {
+                // The child is gone; the reader may not have forwarded its
+                // last lines yet. A test reads `lines` with `try_iter` after
+                // this, which does not wait for it (bn-16vk).
+                if let Some(reader) = self.reader.take() {
+                    join_within(reader, DRAIN_BOUND, "the child engine's stdout reader");
+                }
                 return status;
             }
             if Instant::now() > deadline {
