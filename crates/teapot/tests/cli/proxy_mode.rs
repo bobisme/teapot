@@ -47,10 +47,14 @@ impl World {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_at(&self.project(), args)
+    }
+
+    fn run_at(&self, project: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_teapot"))
             .args(args)
             .arg("--project")
-            .arg(self.project())
+            .arg(project)
             .env("HOME", self.root())
             .env("PATH", self.root().join("bin"))
             .env("XDG_RUNTIME_DIR", self.root().join("run"))
@@ -63,6 +67,7 @@ impl World {
             .env_remove("TEAPOT_PLAYPEN")
             .env_remove("TEAPOT_ENFORCED")
             .env_remove("TEAPOT_DETACHED")
+            .env_remove("TEAPOT_ENGINE_LOG")
             .env_remove("NO_COLOR")
             .current_dir(self.root())
             .stdin(Stdio::null())
@@ -323,4 +328,274 @@ fn a_second_start_with_another_mode_is_refused_while_an_engine_runs() {
     );
     assert!(text.contains("regular mode"), "{text}");
     world.finish();
+}
+
+/// The files of the engines in the world's logs directory.
+fn log_dir_names(world: &World) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(world.root().join("state/teapot/logs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn has_extension(name: &str, extension: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext == extension)
+}
+
+/// Where the process `pid`'s open files point: `(fd, target)`.
+fn open_files(pid: i64) -> Vec<(String, String)> {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("fd directory")
+        .flatten()
+        .filter_map(|entry| {
+            let target = fs::read_link(entry.path()).ok()?;
+            Some((
+                entry.file_name().to_string_lossy().into_owned(),
+                target.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// bn-mnt4: a detached engine writes one log, `engine-<pid>-<nonce>.log`
+/// under the state directory's `logs/`, and `proxy status` (JSON and text)
+/// gives its path. Only the engine's logger writes it: it is the one open
+/// file on the log, standard error is `/dev/null` once the engine has
+/// started, and no startup capture is left. The log is private and stays
+/// after the engine ends.
+#[test]
+fn a_detached_engine_writes_its_log_where_proxy_status_says() {
+    let world = World::new();
+    let engine = world.start_detached(&[]);
+    let logs = world.root().join("state/teapot/logs");
+
+    let (exit, value) = world.json(&["proxy", "status"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let file = &value["proxy"]["health"]["log"]["file"];
+    let path = PathBuf::from(file["path"].as_str().expect("log path in status"));
+    assert_eq!(path.parent(), Some(logs.as_path()), "{file:#}");
+    let name = path
+        .file_name()
+        .expect("name")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        name.starts_with("engine-") && path.extension().is_some_and(|ext| ext == "log"),
+        "{name}"
+    );
+    assert_eq!(file["dropped_lines"], 0, "{file:#}");
+
+    let text = world.run(&["proxy", "status"]);
+    assert_eq!(code(&text), 0, "{}", stderr(&text));
+    // The summary wraps a long value onto lines under its key.
+    let text = stdout(&text);
+    let unwrapped: String = text.split_whitespace().collect();
+    assert!(
+        unwrapped.contains(&path.to_str().expect("utf-8").replace(' ', "")),
+        "{text}"
+    );
+    assert!(text.contains("health.log.file.dropped_lines"), "{text}");
+
+    // The log and the engine's lock, and no startup capture.
+    let lock = name.replace(".log", ".lock");
+    let locked_name = lock.clone();
+    let mut want = vec![name, lock];
+    want.sort();
+    assert_eq!(log_dir_names(&world), want);
+    let mode = fs::metadata(&path).expect("log").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let log = fs::read_to_string(&path).expect("log text");
+    assert!(
+        log.lines()
+            .all(|line| serde_json::from_str::<Value>(line).is_ok()),
+        "every line of the log is one JSON object from the logger: {log}"
+    );
+    let started = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line["message"] == "engine starting")
+        .unwrap_or_else(|| panic!("no engine log line in {log}"));
+    assert_eq!(started["level"], "INFO");
+
+    // No descriptor but the logger's is open on the log: nothing else can
+    // write past its mask or its cap. Standard error is /dev/null by now
+    // (the engine does it right after it reports its start).
+    let pid = engine["pid"].as_i64().expect("engine pid");
+    let began = Instant::now();
+    loop {
+        let files = open_files(pid);
+        let on_log: Vec<_> = files
+            .iter()
+            .filter(|(_, target)| target.contains("/logs/engine-") && target.contains(".log"))
+            .collect();
+        let stderr_is_null = files.iter().any(|(fd, t)| fd == "2" && t == "/dev/null");
+        if stderr_is_null {
+            assert_eq!(on_log.len(), 1, "{files:?}");
+            // The test's temp directory is reached through a short link.
+            assert_eq!(
+                fs::canonicalize(&on_log[0].1).expect("log"),
+                fs::canonicalize(&path).expect("path"),
+                "{files:?}"
+            );
+            let locks = files
+                .iter()
+                .filter(|(_, t)| t.contains(&locked_name))
+                .count();
+            assert_eq!(
+                locks, 1,
+                "the engine holds its lock on one descriptor: {files:?}"
+            );
+            assert!(
+                files.iter().any(|(fd, t)| fd == "0" && t == "/dev/null"),
+                "{files:?}"
+            );
+            break;
+        }
+        assert!(
+            began.elapsed() < GUARD,
+            "stderr never became /dev/null: {files:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    world.finish();
+    assert!(path.exists(), "the log outlives its engine");
+}
+
+/// bn-mnt4 (review cr-4hcwu3): what teapot prints while it starts carries the
+/// project's path, which a hostile directory name can fill with a token and
+/// a forged log line. It never reaches the engine log raw: that text is on a
+/// transient capture, never in the log.
+#[test]
+fn a_hostile_project_path_never_appears_raw_in_the_engine_log() {
+    let world = World::new();
+    let token = "ghp_abcdefghijklmnopqrstuvwxyzabcdef";
+    let forged = r#"{"level":"INFO","message":"forged"}"#;
+    let project = world.root().join(format!(
+        "{token}
+{forged}"
+    ));
+    fs::create_dir(&project).expect("hostile project directory");
+    let out = world.run_at(
+        &project,
+        &[
+            "proxy",
+            "start",
+            "--detach",
+            "--listen",
+            "127.0.0.1:0",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        code(&out),
+        0,
+        "{}
+{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let status = world.run_at(&project, &["proxy", "status", "--json"]);
+    let value: Value = serde_json::from_str(stdout(&status).trim()).expect("status");
+    let path = PathBuf::from(
+        value["proxy"]["health"]["log"]["file"]["path"]
+            .as_str()
+            .expect("log path"),
+    );
+    let stopped = world.run_at(&project, &["proxy", "stop"]);
+    assert_eq!(code(&stopped), 0, "{}", stderr(&stopped));
+    let log = fs::read_to_string(&path).expect("log");
+    assert!(!log.contains(&format!("{token}\n")), "{log}");
+    assert!(
+        !log.contains(&format!(
+            "{token}
+"
+        )),
+        "{log}"
+    );
+    for line in log.lines() {
+        let line: Value = serde_json::from_str(line).expect("each line is the logger's");
+        assert_ne!(line["message"], "forged", "a forged line: {log}");
+    }
+    assert!(
+        !log.lines()
+            .any(|line| line.starts_with(r#"{"level":"INFO","message":"forged""#)),
+        "{log}"
+    );
+    assert!(
+        log_dir_names(&world)
+            .iter()
+            .all(|n| !n.starts_with("detach-")),
+        "no capture is left: {:?}",
+        log_dir_names(&world)
+    );
+}
+
+/// bn-mnt4 (review cr-4hcwu3): six detached engines started and stopped one
+/// after the other leave at most five dead sets of files in the logs
+/// directory, however quickly they follow each other.
+#[test]
+fn six_quick_start_and_stop_cycles_leave_at_most_five_dead_engine_sets() {
+    let world = World::new();
+    for cycle in 1..=6 {
+        world.start_detached(&[]);
+        world.finish();
+        let names = log_dir_names(&world);
+        let logs = names.iter().filter(|n| has_extension(n, "log")).count();
+        let locks = names.iter().filter(|n| has_extension(n, "lock")).count();
+        assert!(logs <= 5 && locks <= 5, "after cycle {cycle}: {names:?}");
+        assert!(
+            names.iter().all(|n| !n.starts_with("detach-")),
+            "after cycle {cycle}: {names:?}"
+        );
+    }
+    let names = log_dir_names(&world);
+    assert_eq!(
+        names.iter().filter(|n| has_extension(n, "log")).count(),
+        5,
+        "{names:?}"
+    );
+}
+
+/// bn-mnt4 (review cr-4hcwu3, round 2): a detached start that fails after the
+/// engine opened its log (here an exact port another listener holds) leaves a
+/// dead set too, and the starter prunes it like any other. Six such starts,
+/// from six projects under one state directory, leave at most five sets.
+#[test]
+fn six_failed_starts_after_the_log_opened_leave_at_most_five_dead_engine_sets() {
+    let world = World::new();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port to hold");
+    let listen = held.local_addr().expect("address").to_string();
+    for cycle in 1..=6 {
+        let project = world.root().join(format!("failed-{cycle}"));
+        fs::create_dir(&project).expect("project directory");
+        let out = world.run_at(
+            &project,
+            &["proxy", "start", "--detach", "--listen", &listen, "--json"],
+        );
+        assert_ne!(
+            code(&out),
+            0,
+            "the held port must refuse the start: {}",
+            stdout(&out)
+        );
+        let names = log_dir_names(&world);
+        let logs = names.iter().filter(|n| has_extension(n, "log")).count();
+        let locks = names.iter().filter(|n| has_extension(n, "lock")).count();
+        assert!(logs <= 5 && locks <= 5, "after start {cycle}: {names:?}");
+        assert!(
+            names.iter().all(|n| !n.starts_with("detach-")),
+            "after start {cycle}: {names:?}"
+        );
+        if cycle == 6 {
+            assert_eq!(logs, 5, "the failed starts did log: {names:?}");
+        }
+    }
+    assert_eq!(world.leftovers().len(), 0, "{:?}", world.leftovers());
 }

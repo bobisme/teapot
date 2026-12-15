@@ -787,3 +787,58 @@ fn detach_forwards_the_childs_refusal_unchanged() {
     assert!(!text.contains("detach-failed"), "{text}");
     assert!(!text.trim_start().starts_with('{'), "{text}");
 }
+
+/// bn-mnt4: `demo --detach` writes an engine log like `proxy start
+/// --detach`: `proxy status` names it, it is private, and a line of the
+/// engine is in it.
+#[test]
+fn a_detached_demo_writes_its_log_where_proxy_status_says() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let (exit, started, guard) = start_detached(home, &[]);
+    assert_eq!(exit, 0, "{started}");
+    let _guard = guard.expect("guard");
+    let project = started["demo"]["project"].as_str().expect("project");
+
+    let status = run(home, &["proxy", "status", "--json", "--project", project]);
+    assert_eq!(code(&status), 0, "{}", stderr(&status));
+    let status: Value = serde_json::from_str(stdout(&status).trim()).expect("status");
+    let path = std::path::PathBuf::from(
+        status["proxy"]["health"]["log"]["file"]["path"]
+            .as_str()
+            .expect("log path in status"),
+    );
+    let logs = home.join("state/teapot/logs");
+    assert_eq!(path.parent(), Some(logs.as_path()), "{path:?}");
+    let name = path
+        .file_name()
+        .expect("name")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        name.starts_with("engine-") && path.extension().is_some_and(|ext| ext == "log"),
+        "{name}"
+    );
+    assert_eq!(
+        fs::metadata(&path).expect("log").permissions().mode() & 0o777,
+        0o600
+    );
+    let log = fs::read_to_string(&path).expect("log text");
+    assert!(
+        log.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|line| line["message"] == "engine starting"),
+        "{log}"
+    );
+    let captures: Vec<_> = fs::read_dir(&logs)
+        .expect("logs dir")
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("detach-"))
+        .collect();
+    assert!(
+        captures.is_empty(),
+        "a startup capture is left: {captures:?}"
+    );
+    stop_and_wait(home, &started);
+    assert!(path.exists(), "the log outlives the demo");
+}

@@ -2053,6 +2053,9 @@ pub fn run(
         })
     });
     tracing::info!("engine stopped");
+    // bn-mnt4: a detached engine that stops cleanly counts its own files
+    // among the dead engines' and removes the older ones past the bound.
+    crate::obs::log::prune_after_stop(&env);
     // The runtime stops before the lock is released: nothing of this engine
     // runs once another may start.
     drop(rt);
@@ -2159,14 +2162,15 @@ async fn watch_signals(
         };
         seen += 1;
         if seen == 1 {
+            // Through the log (and, in the foreground, standard error): a
+            // detached engine has no standard error to speak of (bn-mnt4).
             tracing::info!(
                 signal = name,
-                "shutting down; send it again to exit at once"
+                "{name} received, shutting down (send it again to exit at once)"
             );
-            eprintln!("teapot: {name} received, shutting down (send it again to exit at once)");
             shutdown.request();
         } else {
-            eprintln!("teapot: second {name}, exiting now");
+            tracing::warn!(signal = name, "second signal, exiting now");
             std::process::exit(FORCED_EXIT_STATUS);
         }
     }

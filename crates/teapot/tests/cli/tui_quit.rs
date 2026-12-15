@@ -1121,7 +1121,7 @@ fn startup_failure_returns_an_error_without_an_engine() {
 }
 
 #[test]
-fn detached_child_failure_reports_its_startup_log_and_is_reaped() {
+fn detached_child_failure_reports_its_engine_log_and_is_reaped() {
     let world = World::new();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
     let port = listener.local_addr().expect("address").port().to_string();
@@ -1129,17 +1129,19 @@ fn detached_child_failure_reports_its_startup_log_and_is_reaped() {
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     let mut tui = world.open_tui();
     tui.wait_for("Engine startup failed");
-    // The absolute startup-log path may wrap the message across terminal
+    // The absolute engine-log path may wrap the message across terminal
     // rows. Strip terminal controls and whitespace before checking the label.
+    // The engine got as far as its log (bn-mnt4), and the startup capture is
+    // gone, so the log is what the failure points at.
     tui.wait_for("log:");
     let screen = tui.seen();
     assert!(
-        compact_terminal_text(&screen).contains("startuplog:"),
-        "startup log is reported in order on the TUI screen"
+        compact_terminal_text(&screen).contains("enginelog:"),
+        "the engine log is reported in order on the TUI screen"
     );
     assert!(
         screen.contains("\x1b[?1049h"),
-        "startup log is on the TUI screen"
+        "the engine log is on the TUI screen"
     );
     tui.send(b"q");
     assert_ne!(tui.exit_code(), Some(0));

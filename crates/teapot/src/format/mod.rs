@@ -172,6 +172,10 @@ fn summary_fields(command: &str) -> Option<&'static [&'static str]> {
             "health.pending.active_jobs",
             "health.capture.warning",
             "health.unavailable",
+            // bn-mnt4: the engine's log file, and the lines it could not
+            // write.
+            "health.log.file.path",
+            "health.log.file.dropped_lines",
             // bn-1wcr: the setup listener (`proxy setup`); never its URL.
             "setup.active",
             "setup.address",

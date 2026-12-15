@@ -44,9 +44,16 @@ impl RunningEngine {
         options.policy.pass = pass;
         options.handle_signals = false;
         options.listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-        // The launcher owns diagnostics and the TUI's terminal. A demo engine
-        // is short-lived, so it does not install a process-global log sink.
-        options.log = None;
+        // The launcher owns diagnostics and the TUI's terminal, so a demo
+        // engine installs no process-global log sink, except the one that
+        // `demo --detach` starts: its own process names its log file, and
+        // it writes it like every detached engine (bn-mnt4).
+        options.log = env.get(teapot_engine::obs::log::ENGINE_LOG_ENV).map(|_| {
+            teapot_engine::obs::log::LogOptions {
+                level: None,
+                stderr: false,
+            }
+        });
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let (done_tx, done) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
@@ -74,6 +81,11 @@ impl RunningEngine {
             drop(thread);
             return Err(error);
         };
+        // Started: the start-up capture that was this process's standard
+        // error is no longer wanted; whatever it says goes through the log.
+        if env.get(teapot_engine::obs::log::ENGINE_LOG_ENV).is_some() {
+            let _ = teapot_engine::obs::log::silence_stderr();
+        }
         Ok(Self {
             started,
             done,
@@ -179,24 +191,36 @@ fn detach(
         Ok(command) => command,
         Err(e) => return fail(stderr, style, &e),
     };
-    let (log_path, log) = match teapot_engine::commands::proxy::detach_stderr(&env.vars) {
-        Ok(pair) => pair,
+    let detach_log = match teapot_engine::commands::proxy::detach_log(&env.vars) {
+        Ok(log) => log,
         Err(e) => return fail(stderr, style, &e),
     };
+    let capture_path = detach_log.capture_path.clone();
+    let log_path = detach_log.log_path.clone();
     let mut process = std::process::Command::new(&command[0]);
     // bn-1zne: under the tests, the background demo ends with the test.
     teapot_engine::test_owner::bind(&mut process, &env.vars);
-    let mut child = match process
+    // The background demo logs like any detached engine: its own log file,
+    // its start-up on a transient capture, a lock on its standard input.
+    if let Err(e) = detach_log.apply(&mut process) {
+        detach_log.finish(true);
+        return fail(stderr, style, &e);
+    }
+    let spawned = process
         .args(&command[1..])
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(log)
         // Its own process group: the terminal's ^C does not reach it.
         .process_group(0)
-        .spawn()
-    {
+        .spawn();
+    // The command holds copies of the capture and the lock; the demo has its
+    // own now, and the lock must be free the moment the demo is gone.
+    drop(process);
+    let mut child = match spawned {
         Ok(child) => child,
-        Err(e) => return fail_start(stderr, format!("cannot start the background demo: {e}")),
+        Err(e) => {
+            detach_log.finish(true);
+            return fail_start(stderr, format!("cannot start the background demo: {e}"));
+        }
     };
     let pipe = child.stdout.take().expect("piped stdout");
     let (line_tx, line_rx) = mpsc::channel();
@@ -214,7 +238,9 @@ fn detach(
             }
             let status = child.wait();
             let _ = reader.join();
-            let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let log_text = std::fs::read_to_string(&capture_path).unwrap_or_default();
+            // It has exited (or was killed and waited for): nothing runs.
+            detach_log.finish(true);
             // The child refused on its own (demo-running, not-a-demo-project,
             // pass-not-found, ...): its error is the answer, in the format it
             // printed it, with its exit code.
@@ -227,7 +253,6 @@ fn detach(
             if let Some(exit) = child_exit
                 && !log_text.trim().is_empty()
             {
-                let _ = std::fs::remove_file(&log_path);
                 let _ = stderr.write_all(log_text.as_bytes());
                 let _ = stderr.flush();
                 return exit;
@@ -239,15 +264,17 @@ fn detach(
             return fail_start(
                 stderr,
                 format!(
-                    "the background demo did not start: {detail}; log {}",
-                    log_path.display()
+                    "the background demo did not start: {detail}{}",
+                    teapot_engine::commands::proxy::log_hint(&log_path)
                 ),
             );
         }
     };
-    // The demo prints nothing more; closing our end cannot disturb it.
+    // The demo prints nothing more; closing our end cannot disturb it. The
+    // capture has done its work. The demo's log stays: `teapot proxy status
+    // --project PROJECT` shows where.
     drop(reader);
-    let _ = std::fs::remove_file(&log_path);
+    detach_log.finish(false);
     if stdout
         .write_all(line.as_bytes())
         .and_then(|()| stdout.flush())

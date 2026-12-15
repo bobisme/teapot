@@ -26,8 +26,11 @@
 //! # `proxy start` without an engine ([`start`])
 //!
 //! `--detach` re-runs this binary with the same arguments in the
-//! background (marked by [`DETACHED_ENV`]), its standard error in a file
-//! until it answers, and returns once the engine answers on its socket.
+//! background (marked by [`DETACHED_ENV`]) and returns once the engine
+//! answers on its socket. Its standard error is a transient capture of the
+//! start-up, read for a failure and removed; the engine's log is its own file,
+//! `<state>/logs/engine-<pid>-<nonce>.log`, written only by the one logger
+//! ([`detach_log`], bn-mnt4). `proxy status` shows the path.
 //! Otherwise [`launcher::decide`] chooses: under playpen, the launcher runs
 //! this binary's same command line inside the sandbox, and this process
 //! never opens the store; else the engine runs in this process until it
@@ -97,6 +100,7 @@ use crate::enforce::launcher::{
 };
 use crate::enforce::shutdown::{Enforced, PASS_WINDOW_ENDED, window_end_exit};
 use crate::engine::{self, EngineCtx, EngineError, EngineOptions, Started};
+use crate::obs::engine_logs;
 use crate::obs::log::LogOptions;
 use crate::policy_lock::{StartPolicy, pass_in_force};
 
@@ -1298,6 +1302,14 @@ fn run_here(
         }
         emit(&shown);
         info = Some(shown);
+        // Started: a detached engine's standard error was a capture of the
+        // start-up (bn-mnt4). From here nothing it says may land anywhere
+        // but through the log.
+        if env.get(crate::obs::log::ENGINE_LOG_ENV).is_some()
+            && let Err(error) = crate::obs::log::silence_stderr()
+        {
+            tracing::warn!(%error, "cannot point standard error at /dev/null");
+        }
     })
     .map_err(engine_error)?;
     if let Some(exit) = window_end_exit(stopped.self_stop.as_ref()) {
@@ -1500,34 +1512,165 @@ fn run_enforced(
     }
 }
 
-/// Where a background start's standard error goes until it answers.
+/// What the process that starts a background engine makes for it (bn-mnt4).
+///
+/// - `capture`: the engine's standard error while it starts
+///   (`detach-<key>.stderr`, mode 0600). The starter reads a bounded tail to
+///   show a failure and removes the file ([`DetachLog::remove_capture`]),
+///   success or failure; the engine points its standard error at `/dev/null`
+///   once it has started. No durable byte comes from it.
+/// - `lock`: `engine-<key>.lock`, locked before the engine exists and given to
+///   it as standard input; the lock tells [`engine_logs::prune_dead`] the
+///   engine is alive. The starter lets go of its copy when it is dropped.
+/// - the engine's log, `engine-<key>.log`, which the engine's logger makes and
+///   alone writes; `proxy status` gives its path. Dead engines' files past
+///   [`engine_logs::MAX_DEAD_ENGINE_SETS`] are removed when this is made,
+///   when an engine stops, and when a start fails ([`DetachLog::finish`]).
+#[derive(Debug)]
+pub struct DetachLog {
+    /// The engine's log (made by the engine, not by the starter).
+    pub log_path: PathBuf,
+    /// The startup capture.
+    pub capture_path: PathBuf,
+    name: String,
+    capture: File,
+    lock: engine_logs::EngineLock,
+}
+
+impl DetachLog {
+    /// Gives the child its three things: the capture as standard error, the
+    /// lock as standard input, and the log's name.
+    ///
+    /// # Errors
+    ///
+    /// A system error when a file cannot be duplicated.
+    pub fn apply(&self, command: &mut std::process::Command) -> Result<(), CommandError> {
+        let fail = |e: std::io::Error| {
+            CommandError::system(
+                "detach-failed",
+                format!("cannot set up the background engine: {e}"),
+            )
+        };
+        command
+            .env(crate::obs::log::ENGINE_LOG_ENV, &self.name)
+            .stdin(Stdio::from(self.lock.file.try_clone().map_err(fail)?))
+            .stderr(Stdio::from(self.capture.try_clone().map_err(fail)?));
+        Ok(())
+    }
+
+    /// A handle to read the capture with (the file may be removed already).
+    ///
+    /// # Errors
+    ///
+    /// A system error when the file cannot be duplicated.
+    pub fn reader(&self) -> Result<File, CommandError> {
+        self.capture.try_clone().map_err(|e| {
+            CommandError::system(
+                "detach-failed",
+                format!("cannot read the startup capture: {e}"),
+            )
+        })
+    }
+
+    /// Removes the capture file; the handle from [`DetachLog::reader`] still
+    /// reads it.
+    pub fn remove_capture(&self) {
+        let _ = std::fs::remove_file(&self.capture_path);
+    }
+
+    /// The start is over: removes the capture. When the engine is gone
+    /// (`child_gone`: it failed to start, or exited before it answered, and
+    /// has been waited for) it also
+    ///
+    /// - removes the lock, if the engine never made its log, so a start that
+    ///   came to nothing leaves no set to count;
+    /// - lets go of the starter's copy of the lock, so the failed set is
+    ///   dead like any other; and
+    /// - runs [`engine_logs::prune_dead`], the same function the start and
+    ///   the clean stop run, so a failed start leaves at most
+    ///   [`engine_logs::MAX_DEAD_ENGINE_SETS`] dead sets too.
+    ///
+    /// A child that still runs keeps its set whole and nothing is pruned for
+    /// it: its lock stays held through the copy it has, and its end prunes.
+    pub fn finish(self, child_gone: bool) {
+        let Self {
+            log_path,
+            capture_path,
+            lock,
+            ..
+        } = self;
+        let _ = std::fs::remove_file(&capture_path);
+        if !child_gone {
+            return;
+        }
+        if !log_path.exists() {
+            let _ = std::fs::remove_file(&lock.path);
+        }
+        let dir = lock.path.parent().map(Path::to_path_buf);
+        // The child's copy died with it; this was the last one.
+        drop(lock);
+        if let Some(dir) = dir {
+            let _ = engine_logs::prune_dead(&dir, engine_logs::MAX_DEAD_ENGINE_SETS, None);
+        }
+    }
+
+    /// The engine's log as a phrase for a message: the path when the engine
+    /// got as far as making it, else nothing.
+    #[must_use]
+    pub fn log_hint(&self) -> String {
+        log_hint(&self.log_path)
+    }
+}
+
+/// `; engine log: PATH` when `path` exists, else nothing.
+#[must_use]
+pub fn log_hint(path: &Path) -> String {
+    if path.exists() {
+        format!("; engine log: {}", path.display())
+    } else {
+        String::new()
+    }
+}
+
+/// Makes what a background engine about to start needs; see [`DetachLog`].
 ///
 /// # Errors
 ///
-/// A system error when the private log file cannot be created.
-pub fn detach_stderr(env: &Env) -> Result<(PathBuf, File), CommandError> {
+/// A system error when a file cannot be created.
+pub fn detach_log(env: &Env) -> Result<DetachLog, CommandError> {
     let fail = |e: &dyn std::fmt::Display| {
         CommandError::system(
             "detach-failed",
             format!("cannot set up the background engine: {e}"),
         )
     };
-    let logs = dirs::state_dir(env).map_err(|e| fail(&e))?.join("logs");
+    let logs = crate::obs::log::logs_dir(env).map_err(|e| fail(&e))?;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&logs)
         .map_err(|e| fail(&e))?;
+    // Old files of dead engines go first, so the directory stays bounded.
+    let _ = engine_logs::prune_dead(&logs, engine_logs::MAX_DEAD_ENGINE_SETS, None);
     let nonce = getrandom::u64().map_err(|e| fail(&e))?;
-    let path = logs.join(format!("detach-{}-{nonce:016x}.stderr", std::process::id()));
-    let file = File::options()
+    let key = engine_logs::key(std::process::id(), nonce);
+    // The lock first, so no file of this engine is ever seen unlocked.
+    let lock = engine_logs::create_lock(&logs, &key).map_err(|e| fail(&e))?;
+    let capture_path = logs.join(engine_logs::capture_name(&key));
+    let capture = File::options()
         .read(true)
-        .write(true)
+        .append(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)
+        .open(&capture_path)
         .map_err(|e| fail(&e))?;
-    Ok((path, file))
+    Ok(DetachLog {
+        log_path: logs.join(engine_logs::log_name(&key)),
+        capture_path,
+        name: engine_logs::log_name(&key),
+        capture,
+        lock,
+    })
 }
 
 /// The startup error the detached engine printed in JSON mode. TUI starts
@@ -1615,13 +1758,14 @@ fn detach(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Reply<ProxyStarted>, Option<DetachedEngine>), CommandError> {
     let command = own_command(argv)?;
-    let (stderr_path, stderr) = detach_stderr(env)?;
-    let diagnostics = stderr.try_clone().map_err(|error| {
-        CommandError::system(
-            "detach-failed",
-            format!("cannot read the startup log: {error}"),
-        )
-    })?;
+    let log = detach_log(env)?;
+    let diagnostics = match log.reader() {
+        Ok(reader) => reader,
+        Err(error) => {
+            log.finish(true);
+            return Err(error);
+        }
+    };
     let mut process = std::process::Command::new(&command[0]);
     let tui = env.get(TUI_STARTED_ENV).is_some();
     if tui {
@@ -1632,33 +1776,44 @@ fn detach(
     // bn-1zne: under the tests, the engine leaves this process group, so it
     // gets the test as a process id and ends with it (crate::test_owner).
     crate::test_owner::bind(&mut process, env);
-    let mut child = process
+    if let Err(error) = log.apply(&mut process) {
+        log.finish(true);
+        return Err(error);
+    }
+    let spawned = process
         .args(&command[1..])
         .env(DETACHED_ENV, "1")
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(stderr)
         // Its own process group: the terminal's ^C does not reach it.
         .process_group(0)
-        .spawn()
-        .map_err(|e| {
-            CommandError::system(
+        .spawn();
+    // The command holds copies of the capture and the lock; the engine has
+    // its own now, and the lock must be free the moment the engine is gone.
+    drop(process);
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            log.finish(true);
+            return Err(CommandError::system(
                 "detach-failed",
                 format!("cannot start the background engine: {e}"),
-            )
-        })?;
+            ));
+        }
+    };
     let result = wait_up(
         &mut child,
         LaunchWatch {
             dir,
             env,
-            stderr_path: &stderr_path,
+            log_path: &log.log_path,
             stderr: &diagnostics,
             tui,
             deadline,
             cancelled,
         },
     );
+    // The capture has said what it can; the engine's log is the record.
+    log.remove_capture();
     if tui
         && result
             .as_ref()
@@ -1682,12 +1837,11 @@ fn detach(
             return Err(CommandError::system(
                 "detach-failed",
                 format!(
-                    "cannot watch the background engine: {error}; startup log: {}",
-                    stderr_path.display()
+                    "cannot watch the background engine: {error}{}",
+                    log.log_hint()
                 ),
             ));
         }
-        let _ = std::fs::remove_file(&stderr_path);
         return result.map(|ready| {
             (
                 ready.reply,
@@ -1709,11 +1863,8 @@ fn detach(
         let _ = child.kill();
         let _ = child.wait();
     }
-    // Keep the private startup log on failure so the reported path remains
-    // useful; successful engines have their own persistent log.
-    if result.is_ok() {
-        let _ = std::fs::remove_file(&stderr_path);
-    }
+    // A child that is gone and never made its log leaves nothing to keep.
+    log.finish(child.try_wait().ok().flatten().is_some());
     result.map(|ready| (ready.reply, None))
 }
 
@@ -1758,7 +1909,7 @@ fn terminate_tui_child(child: &mut Child) {
 struct LaunchWatch<'a> {
     dir: &'a ProjectDir,
     env: &'a Env,
-    stderr_path: &'a Path,
+    log_path: &'a Path,
     stderr: &'a File,
     tui: bool,
     deadline: Instant,
@@ -1774,7 +1925,7 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
     let LaunchWatch {
         dir,
         env,
-        stderr_path,
+        log_path,
         stderr,
         tui,
         deadline,
@@ -1794,8 +1945,12 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
         if remaining_until(deadline).is_zero() {
             return Err(CommandError::system(
                 "engine-start-timeout",
-                format!("the background engine did not answer before its startup deadline; startup log: {}", stderr_path.display()),
-            ).with_fix("teapot proxy start (in the foreground, to see why)"));
+                format!(
+                    "the background engine did not answer before its startup deadline{}",
+                    log_hint(log_path)
+                ),
+            )
+            .with_fix("teapot proxy start (in the foreground, to see why)"));
         }
         let exited = child
             .try_wait()
@@ -1824,22 +1979,26 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
         if let Some(status) = exited {
             let tail = tail_of(stderr);
             if let Some(refusal) = startup_error(&tail, tui) {
-                return Err(refusal.with_advice(Advice::new(
-                    AdviceLevel::Info,
-                    "startup-log",
-                    format!("startup log: {}", stderr_path.display()),
-                )));
+                return Err(if log_path.exists() {
+                    refusal.with_advice(Advice::new(
+                        AdviceLevel::Info,
+                        "engine-log",
+                        format!("engine log: {}", log_path.display()),
+                    ))
+                } else {
+                    refusal
+                });
             }
             return Err(CommandError::system(
                 "engine-start-failed",
                 format!(
-                    "the background engine exited ({status}) before it answered{}; startup log: {}",
+                    "the background engine exited ({status}) before it answered{}{}",
                     if tail.is_empty() {
                         String::new()
                     } else {
                         format!(": {tail}")
                     },
-                    stderr_path.display()
+                    log_hint(log_path)
                 ),
             )
             .with_fix("teapot proxy start (in the foreground, to see why)"));

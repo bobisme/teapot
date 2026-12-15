@@ -459,7 +459,13 @@ fn role_engine() {
     let Some(scratch) = Scratch::of_role() else {
         return;
     };
-    let options = EngineOptions::new(scratch.project(), scratch.env());
+    let mut options = EngineOptions::new(scratch.project(), scratch.env());
+    // Like a foreground `proxy start`: what the engine says on a signal goes
+    // to standard error through the log (bn-mnt4).
+    options.log = Some(teapot_engine::obs::log::LogOptions {
+        level: None,
+        stderr: true,
+    });
     let result = engine::run(options, |started| {
         publish(
             &scratch.root,

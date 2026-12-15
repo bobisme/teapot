@@ -15,6 +15,66 @@ status`. The `waiting` field gives the idle time and what its requests wait
 on, for example a timing hold that drains the host. `scan start --wait`
 adds "nothing sent for N s" to its progress line.
 
+## The engine log
+
+An engine started with `teapot proxy start --detach` or `teapot demo
+--detach` has no terminal, so it writes a log file. `teapot proxy status`
+shows the path as `health.log.file.path` (in `--json`, and in the text
+summary), and the number of lines it could not write as
+`health.log.file.dropped_lines`.
+
+```sh
+teapot proxy status
+```
+
+In the JSON record the path is `proxy.health.log.file.path`.
+
+The file is `engine-<pid>-<nonce>.log` in `$XDG_STATE_HOME/teapot/logs/`
+(`~/.local/state/teapot/logs/` by default), one file for each detached
+engine. It is private (mode 0600). It holds one JSON object for each log
+line the engine writes (`timestamp`, `level`, `target`, `message` and
+fields), and nothing else: the engine's logger is the only writer. Every
+line is cleaned first: control characters are escaped, and a secret the
+engine registered (the `proxy setup` secret, for example) is masked. A panic
+is logged too. The file stays after the engine stops. A foreground `teapot
+proxy start` writes `<project-id>.log` in the same directory and to standard
+error.
+
+What teapot prints while a detached engine starts (the listener, the
+project path) is not in the log. It goes to a capture file that the start
+reads, shows in the error if the start fails, and removes. Once the engine
+has started, its standard error is `/dev/null`. If a start fails, run `teapot
+proxy start` in the foreground to see everything.
+
+The log is bounded. One file holds at most `[log] max-file-kib` (10 MiB by
+default). When it is full, it becomes `.1`, `.1` becomes `.2`, and so on, up
+to `[log] keep-files` rotated files (3 by default), and the oldest is
+removed. If a line cannot be written (disk full, no permission), the line is
+dropped and counted in `dropped_lines`; the engine goes on. Next to the log
+is `engine-<pid>-<nonce>.lock`, which the engine holds locked for as long as
+it lives. A set of files whose lock is not held belongs to a dead engine.
+The sets of the 5 newest dead engines are kept; a detached start (also one
+that fails, such as a port another program holds), and a detached engine that
+stops cleanly, remove the older ones. Files from older
+builds (no lock) count as dead. See [limits](limits.md).
+
+When a request waits for a turn on a host for more than 30 seconds, the
+engine logs one `WARN` line for that wait, for example:
+
+```json
+{"level":"WARN","target":"teapot_engine::jobs::lanes","job":"3","lane":"turn","waited_secs":30,"cause":"its slots are all in use (4 in flight)","message":"a request of job 3 has waited 30 s for a turn: its slots are all in use (4 in flight) (this is logged once for this wait; another line says when it ends)"}
+```
+
+`job` is the job's id, `lane` is `turn`, `probe` or `hold`, and `cause` is
+what it waits on: the host's slots, `[jobs] max-concurrency`, its rate, a
+timing hold that drains the host, or a timing probe still in flight. It is
+the same text as `waiting` in `teapot scan status`, which also names the
+host. The log does not: a host name is logged only at `debug`, in a line
+beside each of these. The line is not repeated for the same wait. When the
+wait ends later, one `INFO` line says how long it took and how it ended (the
+turn was granted, it gave up, or it was cancelled). A wait that ends before
+30 seconds logs nothing.
+
 Doctor runs the browser and playpen programs it finds (`--version`, and for a
 browser a headless sandbox probe of up to 30 s) on a thread of its own, so the
 engine keeps serving. Each call has a time bound and is cancelled with its

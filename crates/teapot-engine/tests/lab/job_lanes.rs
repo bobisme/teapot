@@ -883,6 +883,281 @@ fn a_slot_holder_that_never_ends_stalls_the_host_no_longer_than_the_drain_bound(
     );
 }
 
+/// bn-mnt4: the lines the engine's tracing wrote while a lab ran, one per
+/// event, in a buffer.
+#[derive(Clone, Default)]
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+impl LogSink {
+    /// The limiter's lines (other parts of the engine log here too).
+    fn lines(&self) -> Vec<serde_json::Value> {
+        let bytes = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a JSON log line"))
+            .filter(|line| line["target"] == "teapot_engine::jobs::lanes")
+            .collect()
+    }
+}
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+/// What a lab run of a long wait wrote: the limiter's lines at 29 s, at 31 s,
+/// and in all.
+struct WaitLog {
+    at_29: usize,
+    at_31: Vec<serde_json::Value>,
+    all: Vec<serde_json::Value>,
+    went: bool,
+}
+
+fn json_subscriber(
+    sink: &LogSink,
+    level: tracing::Level,
+) -> impl tracing::Subscriber + Send + Sync + 'static {
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_ansi(false)
+        .with_max_level(level)
+        .with_writer(sink.clone())
+        .finish()
+}
+
+/// A request waits for the host's one slot while another holds it: 29 s, 31 s
+/// and 50 s of virtual time, then the slot is let go.
+fn slot_wait(level: tracing::Level) -> WaitLog {
+    let sink = LogSink::default();
+    let seen = sink.clone();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let run = tracing::subscriber::with_default(json_subscriber(&sink, level), || {
+        Lab::new("lanes wait warning")
+            .max_steps(MAX_STEPS)
+            .trace_capacity(TRACE)
+            .run(33, move |cx| async move {
+                let limits = JobLimits {
+                    concurrency: 1,
+                    ..JobLimits::default()
+                };
+                let w = world(&path, &pass_text(OPEN, None), limits, false);
+                let job = w
+                    .jobs
+                    .start(&cx, JobSpec::new("scan", json!({})))
+                    .await
+                    .expect("start");
+                // Takes the host's one slot and keeps it.
+                let stuck = job.admit(&cx, "stuck", &target()).await.expect("admit");
+                let r = job.job_ref();
+                let mut next = cx
+                    .spawn(move |tcx| async move {
+                        r.admit(&tcx, "next", &target()).await.map(drop).is_ok()
+                    })
+                    .expect("spawn");
+                sleep(cx.now(), 29 * SECOND).await;
+                let at_29 = seen.lines().len();
+                sleep(cx.now(), 2 * SECOND).await;
+                let at_31 = seen.lines();
+                sleep(cx.now(), 19 * SECOND).await;
+                assert_eq!(seen.lines().len(), at_31.len(), "no second warning");
+                stuck.sent();
+                let went = next.join(&cx).await.unwrap_or(false);
+                let id = job.id().0;
+                let _ = job.finish(json!({}));
+                (at_29, at_31, went, id)
+            })
+    });
+    let (at_29, at_31, went, id) = run.output;
+    let all = sink.lines();
+    // Every line of the wait names its job.
+    for line in &all {
+        assert_eq!(line["job"], id.to_string(), "{line}");
+    }
+    WaitLog {
+        at_29,
+        at_31,
+        all,
+        went,
+    }
+}
+
+/// bn-mnt4: a request that waits for a turn past `WAIT_WARN_AFTER` (30 s)
+/// logs one warning naming the job, the kind of turn and the cause, never a
+/// second for the same wait; when the wait ends later, one info line says
+/// so. On virtual time: the lab clock runs 50 s in no real time. At the
+/// default level (INFO) no line names the host.
+#[test]
+fn a_waiter_past_thirty_seconds_logs_one_warning_and_one_end_line_without_the_host() {
+    let log = slot_wait(tracing::Level::INFO);
+    assert_eq!(log.at_29, 0, "nothing is logged before 30 s");
+    assert_eq!(log.at_31.len(), 1, "one warning at 31 s: {:?}", log.at_31);
+    assert!(log.went, "the waiter got its turn once the slot was free");
+    let warning = &log.at_31[0];
+    assert_eq!(warning["level"], "WARN");
+    assert_eq!(warning["lane"], "turn");
+    assert_eq!(warning["waited_secs"], 30);
+    assert_eq!(warning["cause"], "its slots are all in use (1 in flight)");
+    assert_eq!(
+        log.all.len(),
+        2,
+        "one warning and one end line: {:?}",
+        log.all
+    );
+    assert_eq!(log.all[1]["level"], "INFO");
+    assert_eq!(log.all[1]["outcome"], "the turn was granted");
+    assert_eq!(log.all[1]["waited_secs"], 50);
+    let text = serde_json::to_string(&log.all).expect("json");
+    assert!(
+        !text.contains("app.example") && !text.contains("http://"),
+        "a host or a URL at INFO: {text}"
+    );
+}
+
+/// bn-mnt4: at DEBUG the host is there, in a line beside each of the two.
+#[test]
+fn the_host_of_a_long_wait_is_logged_at_debug_only() {
+    let log = slot_wait(tracing::Level::DEBUG);
+    let host = teapot_engine::jobs::HostKey::new("http", "app.example", 80).to_string();
+    let debug: Vec<_> = log.all.iter().filter(|l| l["level"] == "DEBUG").collect();
+    assert_eq!(
+        debug.len(),
+        2,
+        "one at the warning, one at the end: {:?}",
+        log.all
+    );
+    for line in &debug {
+        assert_eq!(line["host"], host.as_str(), "{line}");
+    }
+    for line in log.all.iter().filter(|l| l["level"] != "DEBUG") {
+        assert!(
+            !serde_json::to_string(line)
+                .expect("json")
+                .contains("app.example"),
+            "{line}"
+        );
+    }
+    assert_eq!(log.at_31.len(), 2, "the warning and its debug line");
+}
+
+/// A timing hold queues behind another hold of the host for 29 s, 34 s, then
+/// until the first is released.
+fn hold_wait(level: tracing::Level) -> WaitLog {
+    let sink = LogSink::default();
+    let seen = sink.clone();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let run = tracing::subscriber::with_default(json_subscriber(&sink, level), || {
+        Lab::new("lanes hold warning")
+            .max_steps(MAX_STEPS)
+            .trace_capacity(TRACE)
+            .run(34, move |cx| async move {
+                let w = world(&path, &pass_text(OPEN, None), JobLimits::default(), false);
+                let job = w
+                    .jobs
+                    .start(
+                        &cx,
+                        JobSpec::new("scan", json!({})).max_time(Duration::from_secs(600)),
+                    )
+                    .await
+                    .expect("start");
+                // The first hold takes the host for its whole 60 s.
+                let first = job
+                    .job_ref()
+                    .timing_lane(&cx, "first", &target(), MAX_HOLD)
+                    .await
+                    .expect("first hold");
+                let r = job.job_ref();
+                let mut second = cx
+                    .spawn(move |tcx| async move {
+                        r.timing_lane(&tcx, "second", &target(), SECOND)
+                            .await
+                            .map(drop)
+                            .is_ok()
+                    })
+                    .expect("spawn");
+                sleep(cx.now(), 29 * SECOND).await;
+                let at_29 = seen.lines().len();
+                sleep(cx.now(), 5 * SECOND).await;
+                let at_34 = seen.lines();
+                first.release();
+                let went = second.join(&cx).await.unwrap_or(false);
+                let id = job.id().0;
+                let _ = job.finish(json!({}));
+                (at_29, at_34, went, id)
+            })
+    });
+    let (at_29, at_31, went, id) = run.output;
+    let all = sink.lines();
+    for line in &all {
+        assert_eq!(line["job"], id.to_string(), "{line}");
+    }
+    WaitLog {
+        at_29,
+        at_31,
+        all,
+        went,
+    }
+}
+
+/// bn-mnt4: the same one warning for a wait for a hold of the host (a timing
+/// hold queued behind another hold), with its own cause, and no host at
+/// INFO; the host at DEBUG.
+#[test]
+fn a_hold_waiting_past_thirty_seconds_logs_one_warning_too() {
+    let log = hold_wait(tracing::Level::INFO);
+    assert_eq!(log.at_29, 0, "nothing is logged before 30 s");
+    assert_eq!(log.at_31.len(), 1, "one warning: {:?}", log.at_31);
+    assert!(log.went, "the second hold came once the first was released");
+    assert_eq!(log.at_31[0]["level"], "WARN");
+    assert_eq!(log.at_31[0]["lane"], "hold");
+    assert_eq!(
+        log.at_31[0]["cause"],
+        "another timing hold of the host comes first"
+    );
+    assert_eq!(
+        log.all.len(),
+        2,
+        "one warning and one end line: {:?}",
+        log.all
+    );
+    assert_eq!(log.all[1]["outcome"], "the hold was granted");
+    let text = serde_json::to_string(&log.all).expect("json");
+    assert!(!text.contains("app.example"), "a host at INFO: {text}");
+
+    let log = hold_wait(tracing::Level::DEBUG);
+    let debug: Vec<_> = log.all.iter().filter(|l| l["level"] == "DEBUG").collect();
+    assert_eq!(debug.len(), 2, "{:?}", log.all);
+    let host = teapot_engine::jobs::HostKey::new("http", "app.example", 80).to_string();
+    assert!(
+        debug.iter().all(|l| l["host"] == host.as_str()),
+        "{debug:?}"
+    );
+}
+
 #[test]
 fn ten_thousand_distinct_hosts_leave_bounded_memory() {
     let dir = tempfile::tempdir().expect("tempdir");

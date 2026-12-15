@@ -40,6 +40,11 @@
 //! stop`, the time budget and engine stop release every waiter at once, and
 //! a waiter whose future is dropped leaves the queue.
 //!
+//! A wait for a turn or a hold that lasts past [`WAIT_WARN_AFTER`] (30 s)
+//! logs one warning with the host and the cause (bn-mnt4), never a second
+//! for the same wait, and one info line when it ends; both are in the
+//! engine's log (`docs/troubleshooting.md`).
+//!
 //! A turn that is not used (the request was refused after `admit`, or the
 //! admission was dropped unsettled) is given back when nothing was granted
 //! on that host since, so a refused request costs no rate.
@@ -215,6 +220,14 @@ pub const WAITING_LISTED: usize = 16;
 /// The longest one wait sleeps before it looks again (a task cancelled
 /// without a stop still leaves within this).
 const RECHECK: Duration = Duration::from_secs(1);
+
+/// bn-mnt4: how long a request waits for a turn before it logs a warning.
+///
+/// The warning names the host and the cause ([`Lanes::waits_of`]'s words),
+/// once for that wait; when the wait ends later, one info line says so. The
+/// scan stall of bn-29t8 took hours to find because nothing said a request
+/// was waiting.
+pub const WAIT_WARN_AFTER: Duration = Duration::from_secs(30);
 
 /// The engine's limits, from `[jobs]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -741,6 +754,50 @@ impl State {
         "its rate".to_owned()
     }
 
+    /// bn-29t8: [`State::wait_cause`] for the requests of `job` on `key`
+    /// ("its turn" when the host is no longer tracked).
+    fn cause_of(
+        &self,
+        key: &HostKey,
+        job: JobId,
+        lane: JobLane,
+        limits: LaneLimits,
+        now: Duration,
+    ) -> String {
+        self.hosts.get(key).map_or_else(
+            || "its turn".to_owned(),
+            |host| self.wait_cause(host, job, lane, limits, now),
+        )
+    }
+
+    /// bn-mnt4: why the waiter `id` waits now, in words.
+    fn waiter_cause(&self, id: u64, limits: LaneLimits, now: Duration) -> String {
+        self.waiters.get(&id).map_or_else(
+            || "its turn".to_owned(),
+            |w| self.cause_of(&w.key, w.job, w.lane, limits, now),
+        )
+    }
+
+    /// bn-mnt4: why hold `id` is not granted yet, in words.
+    fn hold_cause(&self, id: u64, now: Duration) -> String {
+        let Some(hold) = self.holds.get(&id) else {
+            return "its hold".to_owned();
+        };
+        let Some(host) = self.hosts.get(&hold.key) else {
+            return "its hold".to_owned();
+        };
+        if host.holds.front() != Some(&id) {
+            return "another timing hold of the host comes first".to_owned();
+        }
+        let left = hold.end().map_or(MAX_DRAIN, |end| end.saturating_sub(now));
+        format!(
+            "it waits for {} request{} in flight to the host to end, for at most {} s more",
+            host.in_flight,
+            if host.in_flight == 1 { "" } else { "s" },
+            secs_up(left)
+        )
+    }
+
     /// bn-2umc: why probe `hold` may not go any more, if it may not.
     fn probe_lapsed(&self, key: &HostKey, hold: u64, now: Duration) -> Option<LaneLapsed> {
         let Some(h) = self.holds.get(&hold) else {
@@ -1252,12 +1309,13 @@ impl Lanes {
             );
             id
         };
-        let mut guard = WaitGuard {
-            lanes: self,
+        let mut guard = WaitGuard::new(
+            self,
             id,
-            hold: false,
-            done: false,
-        };
+            false,
+            Some(job),
+            if ask.probe.is_some() { "probe" } else { "turn" },
+        );
         loop {
             let mut notified = pin!(self.inner.notify.notified());
             notified.as_mut().enable();
@@ -1266,6 +1324,7 @@ impl Lanes {
             let mut wait = match step {
                 Step::Granted(grant) => {
                     guard.done = true;
+                    guard.outcome = "the turn was granted";
                     self.inner.notify.notify_waiters();
                     return Turn::Slot(LaneSlot {
                         lanes: self.clone(),
@@ -1277,16 +1336,25 @@ impl Lanes {
                 }
                 Step::Lapsed(lapsed) => {
                     guard.done = true;
+                    guard.outcome = "the lane lapsed";
                     self.inner.notify.notify_waiters();
                     return Turn::Lapsed(lapsed);
                 }
                 Step::Wait(Some(d)) => d.min(RECHECK),
                 Step::Wait(None) => RECHECK,
             };
+            // bn-mnt4: past `WAIT_WARN_AFTER`, one warning with the cause.
+            guard.warn_if_due(&key, start, now, || {
+                self.state().waiter_cause(id, self.inner.limits, now)
+            });
+            if let Some(due) = guard.warn_in(start, now) {
+                wait = wait.min(due);
+            }
             // bn-30ze: a bounded wait ends at its bound; the guard leaves
             // the queue.
             if let Some(deadline) = deadline {
                 if now >= deadline {
+                    guard.outcome = "it gave up (its bound ran out)";
                     return Turn::Expired;
                 }
                 wait = wait.min(deadline.saturating_sub(now));
@@ -1294,6 +1362,7 @@ impl Lanes {
             // A sleep ends early when the task is cancelled.
             let _ = asupersync::time::timeout(cx.now(), wait, notified).await;
             if cx.is_cancel_requested() {
+                guard.outcome = "it was cancelled";
                 return Turn::Cancelled;
             }
         }
@@ -1313,6 +1382,18 @@ impl Lanes {
     /// wait for it while holding an admission to the same host: the drain
     /// would wait for that admission until it lapses.
     pub async fn exclusive(&self, cx: &Cx, key: HostKey, hold: Duration) -> Exclusive {
+        self.exclusive_as(cx, key, hold, None).await
+    }
+
+    /// [`Lanes::exclusive`] for `job` (bn-mnt4: named in the log when the
+    /// wait is long).
+    pub(super) async fn exclusive_as(
+        &self,
+        cx: &Cx,
+        key: HostKey,
+        hold: Duration,
+        job: Option<JobId>,
+    ) -> Exclusive {
         let id = {
             let mut state = self.state();
             state.next_waiter += 1;
@@ -1331,20 +1412,17 @@ impl Lanes {
             );
             id
         };
-        let mut guard = WaitGuard {
-            lanes: self,
-            id,
-            hold: true,
-            done: false,
-        };
+        let mut guard = WaitGuard::new(self, id, true, job, "hold");
+        let start = self.inner.clock.monotonic();
         loop {
             let mut notified = pin!(self.inner.notify.notified());
             notified.as_mut().enable();
             let now = self.inner.clock.monotonic();
             let step = self.state().try_hold(id, now);
-            let wait = match step {
+            let mut wait = match step {
                 HoldStep::Granted(until) => {
                     guard.done = true;
+                    guard.outcome = "the hold was granted";
                     // The requests it held see it now holds the host.
                     self.inner.notify.notify_waiters();
                     return Exclusive::Held(HostHold {
@@ -1357,6 +1435,7 @@ impl Lanes {
                 HoldStep::Lapsed(lapsed) => {
                     // The guard forgets the hold; the requests it held see
                     // the host open.
+                    guard.outcome = "the hold lapsed";
                     drop(guard);
                     self.inner.notify.notify_waiters();
                     return Exclusive::Lapsed(lapsed);
@@ -1364,8 +1443,14 @@ impl Lanes {
                 HoldStep::Wait(Some(d)) => d.min(RECHECK),
                 HoldStep::Wait(None) => RECHECK,
             };
+            // bn-mnt4: the same one warning for a wait for a hold.
+            guard.warn_if_due(&key, start, now, || self.state().hold_cause(id, now));
+            if let Some(due) = guard.warn_in(start, now) {
+                wait = wait.min(due);
+            }
             let _ = asupersync::time::timeout(cx.now(), wait, notified).await;
             if cx.is_cancel_requested() {
+                guard.outcome = "it was cancelled";
                 return Exclusive::Cancelled;
             }
         }
@@ -1481,10 +1566,7 @@ impl Lanes {
         let waits = by_host
             .into_iter()
             .map(|(key, (n, lane, bounded, soonest))| {
-                let cause = state.hosts.get(key).map_or_else(
-                    || "its turn".to_owned(),
-                    |host| state.wait_cause(host, job, lane, limits, now),
-                );
+                let cause = state.cause_of(key, job, lane, limits, now);
                 let (s, verb) = if n == 1 { ("", "waits") } else { ("s", "wait") };
                 let bound = soonest.map_or_else(String::new, |deadline| {
                     let left = secs_up(deadline.saturating_sub(now));
@@ -1562,10 +1644,102 @@ struct WaitGuard<'a> {
     id: u64,
     hold: bool,
     done: bool,
+    /// bn-mnt4: the job that waits (`None` for a hold asked for with no job).
+    job: Option<JobId>,
+    /// bn-mnt4: what it waits for, for the log: `turn`, `probe` or `hold`.
+    lane: &'static str,
+    /// bn-mnt4: the host and the start of a wait that logged its warning;
+    /// the end of that wait is logged once, when the guard goes.
+    warned: Option<(HostKey, Duration)>,
+    /// bn-mnt4: how the wait ended, for that line.
+    outcome: &'static str,
+}
+
+impl<'a> WaitGuard<'a> {
+    const fn new(
+        lanes: &'a Lanes,
+        id: u64,
+        hold: bool,
+        job: Option<JobId>,
+        lane: &'static str,
+    ) -> Self {
+        Self {
+            lanes,
+            id,
+            hold,
+            done: false,
+            job,
+            lane,
+            warned: None,
+            outcome: "left the queue",
+        }
+    }
+
+    /// bn-mnt4: the job's id for a log line (`none` for no job).
+    fn job_text(&self) -> String {
+        self.job
+            .map_or_else(|| "none".to_owned(), |job| job.0.to_string())
+    }
+
+    /// bn-mnt4: how long until this wait must log its warning (zero when it
+    /// is due now), `None` once it has. A sleep never runs past it, so the
+    /// line comes at [`WAIT_WARN_AFTER`], not up to a recheck later.
+    fn warn_in(&self, start: Duration, now: Duration) -> Option<Duration> {
+        self.warned
+            .is_none()
+            .then(|| WAIT_WARN_AFTER.saturating_sub(now.saturating_sub(start)))
+    }
+
+    /// bn-mnt4: logs the one warning of this wait when it is due; `cause` is
+    /// only built then.
+    ///
+    /// The warning and the line that ends the wait name the job, the kind of
+    /// turn and the cause, never the host: a host name is for DEBUG
+    /// (`mask`, `[log] level`). The host is in a DEBUG event beside each, and
+    /// `waits_of` (`scan status`) names it for the operator.
+    fn warn_if_due(
+        &mut self,
+        key: &HostKey,
+        start: Duration,
+        now: Duration,
+        cause: impl FnOnce() -> String,
+    ) {
+        if self.warn_in(start, now) != Some(Duration::ZERO) {
+            return;
+        }
+        let cause = cause();
+        let job = self.job_text();
+        let lane = self.lane;
+        tracing::warn!(
+            job = %job,
+            lane,
+            waited_secs = now.saturating_sub(start).as_secs(),
+            %cause,
+            "a request of job {job} has waited {} s for a {lane}: {cause} (this is logged once for this wait; another line says when it ends)",
+            WAIT_WARN_AFTER.as_secs()
+        );
+        tracing::debug!(job = %job, lane, host = %key, "the host of the wait logged as long");
+        self.warned = Some((key.clone(), start));
+    }
 }
 
 impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
+        if let Some((key, start)) = self.warned.take() {
+            let now = self.lanes.inner.clock.monotonic();
+            let waited = now.saturating_sub(start).as_secs();
+            let job = self.job_text();
+            let lane = self.lane;
+            tracing::info!(
+                job = %job,
+                lane,
+                waited_secs = waited,
+                outcome = self.outcome,
+                "the wait of job {job} for a {lane} that was logged as long ended after {waited} s: {}",
+                self.outcome
+            );
+            tracing::debug!(job = %job, lane, host = %key, "the host of the wait that ended");
+        }
         if self.done {
             return;
         }
@@ -1717,7 +1891,10 @@ impl JobRef {
         let ticket = self.window_ticket(label)?;
         let lanes = &self.jobs.inner.lanes;
         let host = key.host.clone();
-        match ticket.cut(cx, lanes.exclusive(cx, key, hold)).await {
+        match ticket
+            .cut(cx, lanes.exclusive_as(cx, key, hold, Some(self.id())))
+            .await
+        {
             Ok(Exclusive::Held(hold)) => {
                 // Any stop of the job from now on ends the lane at once (the
                 // callback runs after the stop's own locks are released).

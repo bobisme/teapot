@@ -11,7 +11,13 @@
 //! - A single line longer than `max_bytes` is cut to fit.
 //! - Every line goes through [`super::mask::sanitize_line`] first.
 //! - Writing never fails upwards: a line that cannot be written is counted
-//!   ([`LogFileStats::dropped_lines`]) and the logger carries on.
+//!   ([`LogFileStats::dropped_lines`]) and the logger carries on. A rotation
+//!   that fails (the directory went read-only) never lets the file grow past
+//!   its cap: the lines are dropped and counted until a rotation works.
+//! - This is the only writer of a durable engine log (bn-mnt4): nothing else
+//!   holds the file open for writing, so no byte reaches it unmasked or past
+//!   the cap. A detached engine's files are named and pruned by
+//!   [`super::engine_logs`].
 //!
 //! [`LogFile`] is shared (`Arc`) by the tracing layer's [`MakeWriter`]. One
 //! line is one `write` call from tracing-subscriber's formatter, made under a
@@ -199,7 +205,14 @@ impl LogFile {
         if state.size + len > self.config.max_bytes || state.file.is_none() {
             self.rotate(&mut state);
         }
-        let written = state.file.as_mut().map(|file| file.write_all(&clean));
+        // A rotation that failed leaves the full file in place: the line is
+        // dropped (and counted), never added past the cap.
+        let room = state.size + len <= self.config.max_bytes;
+        let written = state
+            .file
+            .as_mut()
+            .filter(|_| room)
+            .map(|file| file.write_all(&clean));
         match written {
             Some(Ok(())) => state.size += len,
             _ => {
@@ -368,5 +381,51 @@ mod tests {
         })
         .expect_err("link");
         assert!(matches!(err, LogFileError::Symlink(_)), "{err}");
+    }
+
+    fn config_of(path: PathBuf) -> LogFileConfig {
+        LogFileConfig {
+            path,
+            max_bytes: 4096,
+            keep: 2,
+        }
+    }
+
+    #[test]
+    fn a_failed_rotation_drops_lines_it_never_grows_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs = dir.path().join("logs");
+        let config = config_of(logs.join("p.log"));
+        let log = LogFile::open(config.clone()).expect("open");
+        let line = format!("{}\n", "x".repeat(255));
+        for _ in 0..16 {
+            log.write_line(line.as_bytes());
+        }
+        // The directory goes read-only: the rename of the full file fails.
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o500)).expect("chmod");
+        let before = fs::metadata(&config.path).expect("meta").len();
+        for _ in 0..100 {
+            log.write_line(line.as_bytes());
+        }
+        let after = fs::metadata(&config.path).expect("meta").len();
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).expect("chmod back");
+        assert!(after <= config.max_bytes, "{before} -> {after}");
+        assert!(log.stats().dropped_lines >= 90, "{:?}", log.stats());
+        // The next line, once the directory is writable, rotates and goes.
+        log.write_line(line.as_bytes());
+        assert!(config.rotated(1).exists());
+    }
+
+    #[test]
+    fn a_registered_secret_never_reaches_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = config_of(dir.path().join("logs/p.log"));
+        let log = LogFile::open(config.clone()).expect("open");
+        let secret = b"bn-mnt4-setup-secret-value-0123456789";
+        teapot_core::redact::literal::register(secret).expect("register");
+        log.write_line(b"{\"message\":\"setup bn-mnt4-setup-secret-value-0123456789 seen\"}\n");
+        let text = fs::read_to_string(&config.path).expect("read");
+        assert!(text.contains("setup "), "{text}");
+        assert!(!text.contains("bn-mnt4-setup-secret"), "{text}");
     }
 }

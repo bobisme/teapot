@@ -20,6 +20,16 @@
 //!   `warn` at most, so a dependency's `debug` output cannot leak peer data.
 //! - **Size.** `[log] max-file-kib` and `keep-files`; see
 //!   [`super::log_file`].
+//! - **A detached engine** (bn-mnt4: `proxy start --detach`, `demo --detach`)
+//!   writes its own file, `<state>/logs/engine-<pid>-<nonce>.log`, one per
+//!   engine, and only [`super::log_file::LogFile::write_line`] writes it: its
+//!   standard error is a separate, transient capture of the start-up (see
+//!   [`super::engine_logs`]), which the engine points at `/dev/null` once it
+//!   has started ([`silence_stderr`]). The process that starts it names the
+//!   file in [`ENGINE_LOG_ENV`] and gives it a locked file as standard
+//!   input; the engine keeps that lock for its life ([`claim_engine_lock`]),
+//!   which is what tells [`super::engine_logs::prune_dead`] it is alive. A
+//!   panic is sent through the log.
 //!
 //! asupersync's `tracing-integration` feature is not enabled: its only event
 //! that matters to teapot (`runtime_builder_platform_reactor_unavailable`)
@@ -45,8 +55,18 @@ use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::layer::SubscriberExt as _;
 
+use super::engine_logs;
 use super::log_file::{FileSink, LogFile, LogFileConfig, LogFileError, LogFileStats, StderrSink};
 use crate::clock::SharedClock;
+
+/// The environment variable that names a detached engine's own log.
+///
+/// Its value is the file name ([`engine_logs::log_name`]) in the state
+/// directory's `logs/`; the engine writes there instead of
+/// `<project-id>.log`. Only that exact shape is accepted: anything else stops
+/// the engine at start. With it, standard input is the engine's liveness lock
+/// ([`claim_engine_lock`]).
+pub const ENGINE_LOG_ENV: &str = "TEAPOT_ENGINE_LOG";
 
 /// How the engine logs, from the caller (`teapot proxy start` flags).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -97,6 +117,13 @@ pub enum LogError {
     /// one process, or a test harness).
     #[error("logging is already set up in this process")]
     AlreadyInstalled,
+    /// [`ENGINE_LOG_ENV`] is not an engine log's file name.
+    #[error("{ENGINE_LOG_ENV} is not the name of an engine log")]
+    BadEngineLogName,
+    /// The engine was not given its liveness lock, or it is not the lock of
+    /// its log.
+    #[error("the engine's liveness lock is not standard input: {0}")]
+    BadEngineLock(String),
 }
 
 /// The log file of project `project_id`: `<state>/logs/<project_id>.log`.
@@ -108,6 +135,98 @@ pub fn log_path(env: &Env, project_id: &str) -> Result<PathBuf, DirsError> {
     Ok(dirs::state_dir(env)?
         .join("logs")
         .join(format!("{project_id}.log")))
+}
+
+/// The directory the engine logs are in: `<state>/logs`.
+///
+/// # Errors
+///
+/// [`DirsError`] when there is no state directory.
+pub fn logs_dir(env: &Env) -> Result<PathBuf, DirsError> {
+    Ok(dirs::state_dir(env)?.join("logs"))
+}
+
+/// Where this engine logs, and, for a detached engine, its key
+/// ([`engine_logs::key`]): the file [`ENGINE_LOG_ENV`] names when it is set,
+/// else [`log_path`].
+///
+/// # Errors
+///
+/// [`LogError`]: no state directory, or a name that is not an engine log's.
+pub fn engine_log_path(env: &Env, project_id: &str) -> Result<(PathBuf, Option<String>), LogError> {
+    match env.get(ENGINE_LOG_ENV) {
+        Some(name) => {
+            let key = name
+                .to_str()
+                .and_then(engine_logs::log_key)
+                .ok_or(LogError::BadEngineLogName)?;
+            Ok((
+                logs_dir(env)?.join(engine_logs::log_name(key)),
+                Some(key.to_owned()),
+            ))
+        }
+        None => Ok((log_path(env, project_id)?, None)),
+    }
+}
+
+/// The liveness lock of this detached engine, held until the process ends.
+static ENGINE_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+/// Takes over the liveness lock the starting process gave this engine.
+///
+/// The lock is standard input (bn-mnt4): this checks that it is the
+/// `engine-<key>.lock` of this engine, locks it again (the same open file description, so that
+/// succeeds, and proves it is a lock file we can lock), keeps it on a
+/// descriptor no child process inherits, and points standard input at
+/// `/dev/null`. It fails closed.
+///
+/// # Errors
+///
+/// [`LogError::BadEngineLock`] when standard input is not that file.
+pub fn claim_engine_lock(env: &Env, key: &str) -> Result<(), LogError> {
+    let bad = |why: &dyn std::fmt::Display| LogError::BadEngineLock(why.to_string());
+    let path = logs_dir(env)?.join(engine_logs::lock_name(key));
+    let duplicate = rustix::io::fcntl_dupfd_cloexec(std::io::stdin(), 3).map_err(|e| bad(&e))?;
+    let file = std::fs::File::from(duplicate);
+    if !engine_logs::is_same_file(&file, &path).map_err(|e| bad(&e))? {
+        return Err(bad(&"it is not the lock file of this engine"));
+    }
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|e| bad(&e))?;
+    let null = std::fs::File::open("/dev/null").map_err(|e| bad(&e))?;
+    rustix::stdio::dup2_stdin(&null).map_err(|e| bad(&e))?;
+    ENGINE_LOCK
+        .set(file)
+        .map_err(|_| bad(&"the engine already has its lock"))
+}
+
+/// Points standard error at `/dev/null`: after a detached engine has started,
+/// no unmasked byte can land anywhere durable (bn-mnt4). Everything it says
+/// from then on goes through the log.
+///
+/// # Errors
+///
+/// `/dev/null` cannot be opened or standard error cannot be replaced.
+pub fn silence_stderr() -> std::io::Result<()> {
+    let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+    rustix::stdio::dup2_stderr(&null).map_err(std::io::Error::from)
+}
+
+/// Removes dead engines' files as a detached engine stops cleanly.
+///
+/// The sets past [`engine_logs::MAX_DEAD_ENGINE_SETS`] go, counting this
+/// engine's own; nothing for an engine that is not detached. Never fails: a file it cannot remove stays.
+pub fn prune_after_stop(env: &Env) {
+    let Some(key) = env
+        .get(ENGINE_LOG_ENV)
+        .and_then(|name| name.to_str())
+        .and_then(engine_logs::log_key)
+    else {
+        return;
+    };
+    if let Ok(dir) = logs_dir(env) {
+        let _ = engine_logs::prune_dead(&dir, engine_logs::MAX_DEAD_ENGINE_SETS, Some(key));
+    }
 }
 
 /// The tracing level of a configured level.
@@ -263,13 +382,32 @@ pub fn install_with(
     clock: &SharedClock,
     installer: Option<&Installer>,
 ) -> Result<LogHandle, LogError> {
-    let (subscriber, handle) = build(log_path(env, project_id)?, config, options, clock)?;
+    let (path, own) = engine_log_path(env, project_id)?;
+    if let Some(key) = &own {
+        // Inside playpen (a launcher runs this engine) the launcher holds
+        // the lock and lives as long as the engine does.
+        if env.get(crate::enforce::shutdown::ENFORCED_ENV).is_none() {
+            claim_engine_lock(env, key)?;
+        }
+    }
+    let (subscriber, handle) = build(path, config, options, clock)?;
     match installer {
         Some(Installer(f)) => f(Box::new(subscriber))?,
         None => tracing::subscriber::set_global_default(subscriber)
             .map_err(|_| LogError::AlreadyInstalled)?,
     }
+    if own.is_some() {
+        route_panics_to_log();
+    }
     Ok(handle)
+}
+
+/// A panic of a detached engine goes to its log, through the same masking as
+/// every line, and not raw to standard error (the same file).
+fn route_panics_to_log() {
+    std::panic::set_hook(Box::new(|info| {
+        tracing::error!(target: "teapot_engine::panic", "{info}");
+    }));
 }
 
 #[cfg(test)]
@@ -398,5 +536,53 @@ regex = true
             log_path(&env, "abc").expect("path"),
             PathBuf::from("/s/teapot/logs/abc.log")
         );
+    }
+
+    #[test]
+    fn a_detached_engine_names_its_own_file_and_a_bad_name_stops_it() {
+        let key = engine_logs::key(77, 5);
+        let name = engine_logs::log_name(&key);
+        let env = Env::new()
+            .with("XDG_STATE_HOME", "/s")
+            .with(ENGINE_LOG_ENV, name.as_str());
+        let (path, own) = engine_log_path(&env, "abc").expect("path");
+        assert_eq!(own.as_deref(), Some(key.as_str()));
+        assert_eq!(path, PathBuf::from("/s/teapot/logs").join(&name));
+        let plain = Env::new().with("XDG_STATE_HOME", "/s");
+        let (path, own) = engine_log_path(&plain, "abc").expect("path");
+        assert_eq!(own, None);
+        assert_eq!(path, PathBuf::from("/s/teapot/logs/abc.log"));
+        for bad in ["../x.log", "abc.log", "/etc/passwd", ""] {
+            let env = plain.clone().with(ENGINE_LOG_ENV, bad);
+            assert!(
+                matches!(
+                    engine_log_path(&env, "abc"),
+                    Err(LogError::BadEngineLogName)
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_registered_secret_stays_out_of_every_field_and_the_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("logs/p.log");
+        let clock: SharedClock = Arc::new(Fixed);
+        let secret = "mnt4-registered-secret-0123456789abcdef";
+        teapot_core::redact::literal::register(secret.as_bytes()).expect("register");
+        let (subscriber, _) = build(
+            path.clone(),
+            &LogConfig::default(),
+            LogOptions::default(),
+            &clock,
+        )
+        .expect("build");
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "teapot_engine::x", header = secret, "saw {secret} in a message");
+        });
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("saw "), "{text}");
+        assert!(!text.contains(secret), "{text}");
     }
 }
