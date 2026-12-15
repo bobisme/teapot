@@ -575,6 +575,31 @@ fn other_refusals_and_an_unknown_outcome_are_shown_inline_with_their_fix_and_not
     );
 }
 
+/// bn-2zg9: a send refused because a challenge switched the host to the
+/// impersonate backend offers the clear of that override from the editor;
+/// yes clears the host and does not send the request again.
+#[test]
+fn a_backend_refusal_in_the_editor_offers_the_override_clear_and_sends_nothing_again() {
+    let fake = Fake::default();
+    let (mut sim, _feed) = fake_app(&fake);
+    fake.replay(Err(CommandError::refused(
+        "backend-refused",
+        "the impersonate backend refused the request to shop.example.test: a request body; nothing was sent",
+    )
+    .with_fix("teapot upstream override clear shop.example.test")));
+    sim.key(Key::char('e'));
+    sim.key(ctrl('s'));
+    assert_eq!(top(&sim), Some("confirm"));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(text.contains("Clear the override?"), "{text}");
+    sim.key(Key::char('y'));
+    let clears = fake.calls("upstream.override.clear");
+    assert_eq!(clears.len(), 1, "{clears:#?}");
+    assert_eq!(clears[0].args, json!({ "host": "shop.example.test" }));
+    assert_eq!(fake.calls("flows.replay").len(), 1, "not sent again");
+    assert_eq!(top(&sim), Some("editor"));
+}
+
 #[test]
 fn the_stop_key_works_while_the_editor_is_open() {
     let fake = Fake::default();

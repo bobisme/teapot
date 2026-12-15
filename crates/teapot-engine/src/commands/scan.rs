@@ -2572,6 +2572,7 @@ mod tests {
             undo: Some(teapot_api::registry::CommandLine::fixed(
                 crate::challenge::AUTO_IMPERSONATE_OFF,
             )),
+            flow: None,
         };
         let advice = crate::challenge::switch_advice(&notice);
         assert_eq!(advice.kind, "challenge-backend");

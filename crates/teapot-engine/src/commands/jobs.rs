@@ -226,9 +226,10 @@ fn stored_challenge_summary(ctx: &impl JobsCtx, id: u64) -> ChallengeNotices {
         .and_then(|value| serde_json::from_value(value).ok())
         .unwrap_or_default();
     for notice in &mut notices {
+        // bn-2zg9: the undo is rebuilt from the host, never read back.
         notice.undo = notice
             .switched()
-            .then(|| CommandLine::fixed(crate::challenge::AUTO_IMPERSONATE_OFF));
+            .then(|| crate::challenge::override_clear_command(&notice.host));
     }
     ChallengeNotices {
         notices,
@@ -247,7 +248,7 @@ fn challenge_overflow_advice(dropped: u64, dropped_switched: bool) -> Option<Adv
     (dropped > 0).then(|| {
         let message = if dropped_switched {
             format!(
-                "{dropped} additional challenge backend decision(s) were omitted from this bounded result; at least one omitted decision switched a backend and every successful switch remains in the audit log. Undo all automatic fingerprint changes: `{}`, then restart the engine",
+                "{dropped} additional challenge backend decision(s) were omitted from this bounded result; at least one omitted decision switched a backend and every successful switch remains in the audit log. `teapot upstream override list` shows every switched host and `teapot upstream override clear HOST` returns one to native. Undo all automatic fingerprint changes: `{}`, then restart the engine",
                 crate::challenge::AUTO_IMPERSONATE_OFF
             )
         } else {

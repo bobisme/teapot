@@ -485,12 +485,14 @@ fn automatic_switch_is_scoped_once_and_audited_before_mutation() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].command, "challenge.auto-impersonate");
         assert_eq!(rows[0].args["flow"], 42);
-        assert_eq!(rows[0].args["undo"], AUTO_IMPERSONATE_OFF);
-        assert!(
-            notice
-                .message()
-                .contains("live override remains until restart")
-        );
+        let clear = "teapot upstream override clear app.example.test";
+        assert_eq!(rows[0].args["undo"], clear);
+        assert_eq!(notice.undo.as_ref().map(CommandLine::as_str), Some(clear));
+        assert_eq!(notice.flow, Some(42));
+        let message = notice.message();
+        assert!(message.contains(clear), "{message}");
+        assert!(message.contains(AUTO_IMPERSONATE_OFF), "{message}");
+        assert_eq!(switch_advice(&notice).command.as_deref(), Some(clear));
     }
     #[cfg(not(feature = "impersonate"))]
     {
@@ -607,6 +609,194 @@ fn a_challenge_observed_on_impersonate_never_oscillates_the_backend() {
     assert_eq!(
         backends.for_host(&host),
         teapot_core::flow::connection::UpstreamBackend::Impersonate
+    );
+}
+
+/// bn-2zg9: a clear returns exactly one host to native on every port and
+/// turns automatic switching off for it; the next challenge is reported
+/// once and switches nothing; other hosts keep their overrides.
+#[cfg(feature = "impersonate")]
+#[test]
+fn a_cleared_host_stays_native_and_is_told_once_while_others_keep_their_override() {
+    use teapot_core::flow::connection::UpstreamBackend::{Impersonate, Native};
+
+    let audit = Arc::new(MemorySink::new());
+    let (switch, backends) = switcher(
+        ChallengeConfig {
+            auto_impersonate: true,
+            ..ChallengeConfig::default()
+        },
+        true,
+        immediate(audit.clone()),
+    );
+    let host = canonicalize_server_name(b"app.example.test").expect("host");
+    let other = canonicalize_server_name(b"other.example.test").expect("host");
+    backends.set_override(other.clone(), Some(Impersonate));
+    let switched = ready(switch.consider(
+        "app.example.test",
+        "cloudflare",
+        Some(Native),
+        Some(teapot_core::flow::FlowId(7)),
+    ))
+    .expect("switch");
+    assert_eq!(switched.outcome, SwitchOutcome::Switched);
+    let listed = backends.runtime_overrides();
+    let (_, live) = listed
+        .iter()
+        .find(|(h, _)| *h == host)
+        .expect("listed override");
+    let cause = live.cause.as_ref().expect("its cause");
+    assert_eq!(
+        (cause.vendor.as_str(), cause.flow),
+        ("cloudflare", Some(teapot_core::flow::FlowId(7)))
+    );
+
+    let at = datetime!(2030-01-01 00:00 UTC);
+    let removed = backends.clear_override(&host, at).expect("cleared");
+    assert_eq!(removed.backend, Impersonate);
+    assert_eq!(backends.for_host(&host), Native);
+    assert_eq!(
+        backends.for_host(&other),
+        Impersonate,
+        "another host is kept"
+    );
+    assert!(backends.auto_switch_off(&host));
+    assert!(!backends.auto_switch_off(&other));
+    let cleared = backends.cleared_overrides();
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(cleared[0].1.at, at);
+    assert_eq!(cleared[0].1.previous, removed, "the evidence is kept");
+    assert_eq!(
+        backends.clear_override(&host, at),
+        Err(crate::upstream::backend::ClearRefused::NoOverride { already: true })
+    );
+
+    let rows = audit.records().len();
+    let told = ready(switch.consider(
+        "app.example.test",
+        "cloudflare",
+        Some(Native),
+        Some(teapot_core::flow::FlowId(9)),
+    ))
+    .expect("the first challenge after the clear is reported");
+    assert_eq!(told.outcome, SwitchOutcome::Cleared);
+    assert!(!told.switched());
+    assert_eq!(told.flow, Some(9));
+    let advice = switch_advice(&told);
+    assert_eq!(
+        advice.command.as_deref(),
+        Some("teapot upstream backend set app.example.test impersonate")
+    );
+    assert!(advice.message.contains("flow 9"), "{}", advice.message);
+    for _ in 0..3 {
+        assert!(
+            ready(switch.consider("app.example.test", "cloudflare", Some(Native), None)).is_none(),
+            "told once, then only recorded"
+        );
+    }
+    assert_eq!(backends.for_host(&host), Native, "no oscillation");
+    assert_eq!(audit.records().len(), rows, "no switch was audited again");
+    // The switch's own install path refuses too, under the clear's lock.
+    let cause = crate::upstream::backend::OverrideCause {
+        vendor: "cloudflare".to_owned(),
+        flow: None,
+        at,
+    };
+    assert_eq!(
+        backends.impersonate_if_native(host.clone(), cause, || Ok::<(), ()>(())),
+        Ok(crate::upstream::backend::Install::AutoOff)
+    );
+    assert_eq!(backends.for_host(&host), Native);
+}
+
+/// bn-2zg9: a host config.toml sets has no runtime override to clear; the
+/// refusal names the config key `upstream backend unset` takes.
+#[test]
+fn a_configured_backend_is_not_a_runtime_override() {
+    use teapot_core::flow::connection::UpstreamBackend::{Impersonate, Native};
+    use teapot_core::scope::HostPattern;
+
+    let pattern = |text: &str| ScopeEntry::parse(text).expect("entry").host().clone();
+    let backends = crate::upstream::backend::BackendChoice::new(
+        [
+            (pattern("*.cdn.example.test"), Impersonate),
+            (pattern("app.example.test"), Impersonate),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<HostPattern, _>>(),
+    );
+    let at = datetime!(2030-01-01 00:00 UTC);
+    for (host, key) in [
+        ("app.example.test", "app.example.test"),
+        ("img.cdn.example.test", "*.cdn.example.test"),
+    ] {
+        let wire = canonicalize_server_name(host.as_bytes()).expect("host");
+        assert_eq!(
+            backends.clear_override(&wire, at),
+            Err(crate::upstream::backend::ClearRefused::Configured {
+                key: key.to_owned(),
+                backend: Impersonate,
+            })
+        );
+        assert_eq!(backends.for_host(&wire), Impersonate);
+        let route = backends.route(&wire);
+        assert_eq!(
+            route.recovery().as_deref(),
+            Some(
+                format!(
+                    "teapot upstream backend unset {}",
+                    teapot_api::shell::word(key)
+                )
+                .as_str()
+            )
+        );
+        assert!(
+            route.hint().contains("restart the engine"),
+            "{}",
+            route.hint()
+        );
+    }
+    let native = canonicalize_server_name(b"native.example.test").expect("host");
+    assert_eq!(
+        backends.clear_override(&native, at),
+        Err(crate::upstream::backend::ClearRefused::NoOverride { already: false })
+    );
+    assert_eq!(backends.route(&native).recovery(), None);
+    assert_eq!(backends.route(&native).hint(), "");
+    assert_eq!(backends.for_host(&native), Native);
+}
+
+/// bn-2zg9: the refusal of an overridden host names the exact clear.
+#[test]
+fn an_override_route_names_the_clear_command() {
+    use teapot_core::flow::connection::UpstreamBackend::Impersonate;
+
+    let backends = crate::upstream::backend::BackendChoice::default();
+    let host = canonicalize_server_name(b"app.example.test").expect("host");
+    backends.set_override(host.clone(), Some(Impersonate));
+    let route = backends.route(&host);
+    let clear = "teapot upstream override clear app.example.test";
+    assert_eq!(route.recovery().as_deref(), Some(clear));
+    assert_eq!(
+        route.recovery_line().as_ref().map(CommandLine::as_str),
+        Some(clear)
+    );
+    let hint = route.hint();
+    assert!(hint.contains(clear), "{hint}");
+    assert!(hint.contains("nothing falls back to native"), "{hint}");
+    let address = canonicalize_server_name(b"::ffff:127.0.0.1").expect("mapped");
+    backends.set_override(address, Some(Impersonate));
+    let plain = canonicalize_server_name(b"127.0.0.1").expect("address");
+    assert_eq!(
+        backends.for_host(&plain),
+        Impersonate,
+        "one key per address"
+    );
+    assert_eq!(
+        backends
+            .clear_override(&plain, datetime!(2030-01-01 00:00 UTC))
+            .map(|o| o.backend),
+        Ok(Impersonate)
     );
 }
 

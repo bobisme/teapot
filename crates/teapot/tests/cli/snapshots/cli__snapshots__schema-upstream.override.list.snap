@@ -1,0 +1,288 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "NoArgs": {
+        "additionalProperties": false,
+        "description": "Arguments of a command that takes none.",
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/NoArgs"
+  },
+  "command": "upstream override list",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "upstream.override.list",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "OverrideRow": {
+        "description": "One exact host's runtime override, as `upstream override list` shows it.",
+        "properties": {
+          "backend": {
+            "description": "The backend the host selects now: `impersonate` while active,\n`native` once cleared.",
+            "type": "string"
+          },
+          "cleared_at": {
+            "description": "When an operator cleared it (RFC 3339); null while active.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flow": {
+            "description": "The challenged flow, kept as evidence.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "host": {
+            "description": "The exact host (a canonical name or an address).",
+            "type": "string"
+          },
+          "ports": {
+            "description": "The ports it covers: always `all`.",
+            "type": "string"
+          },
+          "state": {
+            "description": "`active` (the override selects the backend now) or `cleared` (an\noperator cleared it: the host is native and automatic switching is\noff for it until the engine stops).",
+            "type": "string"
+          },
+          "switched_at": {
+            "description": "When the challenge switched the host (RFC 3339).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vendor": {
+            "description": "The challenge vendor that caused the switch.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "host",
+          "state",
+          "backend",
+          "ports"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "overrides": {
+        "items": {
+          "$ref": "#/$defs/OverrideRow"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "overrides",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "List the runtime upstream backend overrides"
+}

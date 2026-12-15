@@ -137,8 +137,36 @@ HEAD, on every port, until you remove the entry and restart.
 
 To get the old behaviour, set `teapot config set challenge.auto-impersonate true`
 and restart. The first challenge then switches the exact host for the engine's
-lifetime, across its ports, and audits the change. A later edited POST or
-replay to that host is refused before sending. The switch notice includes the
-recovery command `teapot config set challenge.auto-impersonate false`. Run it
-in the project, then restart the engine to use native transport again. Configs
-that already set this key keep their value.
+lifetime, across its ports, and audits the change. Configs that already set
+this key keep their value.
+
+### Recover a host that a challenge switched
+
+A switched host sends GET and HEAD only, so a later edited POST, a replay with
+a body, a raw send or a race to that host is refused before anything is sent.
+Nothing falls back to native on its own. The refusal (exit 4,
+`backend-refused` or `native-required`) names the backend, the host and the
+command that returns the host to native, for example
+`teapot upstream override clear app.example.test`.
+
+`teapot upstream override list` shows every runtime override with its cause: the
+bot-protection vendor, the flow of the challenge and the time of the switch.
+An override applies to every port of the host. `upstream override clear HOST`
+returns that exact host to native on every port, at once and without a restart.
+Other hosts keep their overrides. The clear is audited, and the TUI offers the
+same clear (through the same command) when a send is refused this way. The
+refused request is not sent again: send it again after the clear. It then goes
+through scope, the pass, the allocator and the audit as usual, and the JSON
+result of `requests send` and `flows replay` names the backend in each hop.
+
+After a clear, automatic switching stays off for that host until the engine
+stops. A later challenge from the host is reported, once, and recorded as
+evidence (tag `challenge`), but the host stays on native and the request is not
+retried. To present a browser fingerprint for the host again, opt in through
+config: `teapot upstream backend set app.example.test impersonate`, then restart
+the engine. A host that config.toml sets to impersonate is not a runtime
+override: `upstream override clear` refuses it and names
+`teapot upstream backend unset HOST`, which applies after a restart.
+
+To stop automatic switching for every host, run
+`teapot config set challenge.auto-impersonate false` and restart the engine.

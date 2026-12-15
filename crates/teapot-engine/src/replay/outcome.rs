@@ -21,7 +21,7 @@
 use std::time::Duration;
 
 use serde::Serialize;
-use teapot_api::registry::{Advice, CommandError, ErrorClass};
+use teapot_api::registry::{Advice, CommandError, CommandLine, ErrorClass};
 use teapot_core::codec::serialize::ForwardError;
 use teapot_core::flow::{Completeness, Destination, FlowId, FlowState, Request, Response};
 
@@ -336,6 +336,20 @@ pub enum SendError {
         /// The recorded flow, when capture was available.
         flow: Option<FlowId>,
     },
+    /// bn-2zg9: the host's selected upstream backend cannot carry this
+    /// request (`backend-refused`) or this kind of send must stay native
+    /// (`native-required`). Nothing was sent and nothing fell back to native;
+    /// `fix` returns the host to native.
+    #[error("{message}")]
+    BackendRefused {
+        /// `backend-refused` or `native-required`.
+        code: &'static str,
+        /// What was refused, the host, and the way back to native.
+        message: String,
+        /// `teapot upstream override clear HOST` for a runtime override,
+        /// `teapot upstream backend unset KEY` for a config entry.
+        fix: Option<CommandLine>,
+    },
     /// The connection could not be made (nothing refused it: unreachable,
     /// unresolved, timed out, TLS failed). Nothing was written.
     #[error("{0}")]
@@ -364,9 +378,15 @@ impl SendError {
                     .map_or(ADDRESS_REFUSED, |(code, _)| static_code(code));
                 Self::AddressRefused { code, message }
             }
-            ConnectErrorKind::NativeRequired { .. } => Self::AddressRefused {
+            ConnectErrorKind::NativeRequired { route, .. } => Self::BackendRefused {
                 code: "native-required",
                 message,
+                fix: route.recovery_line(),
+            },
+            ConnectErrorKind::BackendRefused { route, .. } => Self::BackendRefused {
+                code: BACKEND_REFUSED,
+                message,
+                fix: route.recovery_line(),
             },
             ConnectErrorKind::EgressBlocked { .. } => Self::AddressRefused {
                 code: EGRESS_BLOCKED,
@@ -396,6 +416,10 @@ impl SendError {
         CommandError::from(self).class() == ErrorClass::Refused
     }
 }
+
+/// bn-2zg9: the `reason` of a request the selected backend cannot carry,
+/// the same code the relay answers with.
+pub const BACKEND_REFUSED: &str = "backend-refused";
 
 /// The `reason` of an address refusal whose code teapot does not know.
 const ADDRESS_REFUSED: &str = "address-refused";
@@ -457,6 +481,13 @@ impl From<&SendError> for CommandError {
             SendError::RaceAborted { .. } => Self::system("race-aborted", error.to_string()),
             SendError::AddressRefused { code, message } => {
                 Self::refused(code, message.clone()).with_fix("teapot pass show")
+            }
+            SendError::BackendRefused { code, message, fix } => {
+                let refused = Self::refused(code, message.clone());
+                match fix {
+                    Some(fix) => refused.with_fix(fix.clone()),
+                    None => refused,
+                }
             }
             SendError::H2Unprocessed { .. } => Self::system("h2-unprocessed", error.to_string()),
             SendError::Connect(_) => Self::system("connect-failed", error.to_string()),

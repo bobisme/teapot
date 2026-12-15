@@ -480,6 +480,7 @@ fn challenge_notice_bound_preserves_a_dropped_switch_and_error_undo() {
                 vendor: "cloudflare".to_owned(),
                 outcome: crate::challenge::SwitchOutcome::Disabled,
                 undo: None,
+                flow: None,
             });
         }
         job_ref.record_challenge_notice(crate::challenge::SwitchNotice {
@@ -489,6 +490,7 @@ fn challenge_notice_bound_preserves_a_dropped_switch_and_error_undo() {
             undo: Some(teapot_api::registry::CommandLine::fixed(
                 crate::challenge::AUTO_IMPERSONATE_OFF,
             )),
+            flow: None,
         });
         let live = jobs.challenge_notice_summary(id);
         assert_eq!(live.notices.len(), CHALLENGE_NOTICES_LISTED);

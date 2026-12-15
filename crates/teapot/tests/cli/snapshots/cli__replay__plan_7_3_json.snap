@@ -26,6 +26,7 @@ expression: "ports_as_text(&steady(replayed.clone()), port)"
     ],
     "flows": [
       {
+        "backend": "native",
         "destination": "http://127.0.0.1:PORT",
         "id": 2,
         "kind": "replay",

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use teapot_core::flow::connection::UpstreamBackend;
+use teapot_core::names::canonical::WireHost;
 use teapot_core::scope::{HostPattern, ScopeEntry};
 
 use toml_edit::{Item, Table, Value};
@@ -130,6 +131,25 @@ pub fn backend_key(raw: &str) -> Result<String, String> {
     Ok(key)
 }
 
+/// The exact host of a runtime override (`upstream override clear`).
+///
+/// It is normalised like every other upstream host, through
+/// [`backend_key`]. An override is for one exact host, so a `*.example.com`
+/// pattern is refused (bn-2zg9).
+///
+/// # Errors
+///
+/// As [`backend_key`], or `raw` is a pattern. The text is not echoed.
+pub fn override_host(raw: &str) -> Result<WireHost, String> {
+    let key = backend_key(raw)?;
+    let pattern =
+        || "an override is for one exact host; a *.example.com pattern is not one".to_owned();
+    match ScopeEntry::parse(&key).map_err(|_| pattern())?.host() {
+        HostPattern::Exact(host) => Ok(host.clone()),
+        _ => Err(pattern()),
+    }
+}
+
 fn upstream_error(config: &Config, message: &str) -> ConfigError {
     ConfigError::Section {
         path: config.path().to_owned(),
@@ -246,6 +266,26 @@ mod tests {
 
     fn parse(text: &str) -> Result<Upstream, crate::config::ConfigError> {
         Config::parse_with(Path::new("config.toml"), text, SECTIONS)?.section::<Upstream>()
+    }
+
+    #[test]
+    fn an_override_host_is_one_exact_host_spelled_like_a_backend_key() {
+        let host = override_host("App.Example.TEST.").expect("a name");
+        assert_eq!(
+            teapot_core::scope::entry::host_text(&host),
+            "app.example.test"
+        );
+        let address = override_host("127.0.0.1").expect("an address");
+        assert_eq!(teapot_core::scope::entry::host_text(&address), "127.0.0.1");
+        for bad in [
+            "*.example.test",
+            "https://app.example.test",
+            "app.example.test:8443",
+            "app.example.test/login",
+            "",
+        ] {
+            assert!(override_host(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

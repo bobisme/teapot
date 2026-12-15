@@ -343,6 +343,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-3rkk: baselines diff.
     Registry::register::<teapot_api::commands::baselines_diff::BaselinesDiff>,
     // bn-2zg9: upstream override list.
+    Registry::register::<teapot_api::commands::upstream_override::UpstreamOverrideList>,
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2m4t: exact-host clearance revocation.
     Registry::register::<teapot_api::commands::clearances::ClearancesDrop>,
@@ -605,6 +606,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-2id7: proxy qr.
     Registry::register::<teapot_api::commands::proxy_qr::ProxyQrCommand>,
     // bn-2zg9: upstream override list|clear.
+    Registry::register::<teapot_api::commands::upstream_override::UpstreamOverrideList>,
+    Registry::register::<teapot_api::commands::upstream_override::UpstreamOverrideClear>,
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2m4t: exact-host clearance revocation.
     Registry::register::<teapot_api::commands::clearances::ClearancesDrop>,
@@ -729,3 +732,5 @@ mod params_discover_leads;
 pub mod proxy_setup;
 // bn-2id7: proxy qr.
 pub mod proxy_qr;
+// bn-2zg9: upstream override list|clear.
+pub mod upstream_override;

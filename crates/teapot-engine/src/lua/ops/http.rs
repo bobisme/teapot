@@ -209,7 +209,10 @@ pub async fn send_recorded<R: Resolve + 'static, D: Dial>(
 /// the request or at connect): what [`Refusals`] records. A stop, the
 /// window, the allocator and a failed connect are not.
 const fn refused_by_gate(error: &SendError) -> bool {
-    matches!(error, SendError::Gate(_) | SendError::AddressRefused { .. })
+    matches!(
+        error,
+        SendError::Gate(_) | SendError::AddressRefused { .. } | SendError::BackendRefused { .. }
+    )
 }
 
 async fn send_with<R: Resolve + 'static, D: Dial>(

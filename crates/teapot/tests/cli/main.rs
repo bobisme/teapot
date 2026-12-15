@@ -163,6 +163,8 @@ mod m6_5_params_discovered;
 mod m6_5_proxy_setup;
 // bn-2id7: proxy qr.
 mod m6_5_proxy_qr;
+// bn-2zg9: upstream override list|clear.
+mod m6_5_override;
 // bn-1n7m: --remote over ssh.
 mod fake_ssh;
 mod m6_5_remote;

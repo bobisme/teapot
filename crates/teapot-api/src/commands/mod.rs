@@ -323,6 +323,8 @@ pub const ALL: &[Describe] = &[
     // bn-2id7: proxy qr.
     CommandInfo::of::<proxy_qr::ProxyQrCommand>,
     // bn-2zg9: upstream override list|clear.
+    CommandInfo::of::<upstream_override::UpstreamOverrideList>,
+    CommandInfo::of::<upstream_override::UpstreamOverrideClear>,
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2m4t: exact-host clearance revocation.
     CommandInfo::of::<clearances::ClearancesDrop>,
@@ -1122,3 +1124,5 @@ pub mod params_discover;
 pub mod proxy_setup;
 // bn-2id7: proxy qr.
 pub mod proxy_qr;
+// bn-2zg9: upstream override list|clear.
+pub mod upstream_override;

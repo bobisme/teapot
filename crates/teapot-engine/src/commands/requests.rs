@@ -343,6 +343,7 @@ fn hop_of(hop: &crate::replay::Hop) -> SentHop {
         elapsed_ms: u64::try_from(hop.elapsed.as_millis()).unwrap_or(u64::MAX),
         location: hop.location.clone(),
         tags: hop.tags.clone(),
+        backend: hop.upstream_backend.map(|b| b.to_string()),
     }
 }
 

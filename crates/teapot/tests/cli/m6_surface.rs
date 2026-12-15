@@ -46,6 +46,7 @@ pub const SURFACES: &[&Surface] = &[
     // bn-2id7: proxy qr (`m6_5_proxy_qr.rs`).
     &crate::m6_5_proxy_qr::SURFACE,
     // bn-2zg9: upstream override list|clear.
+    &crate::m6_5_override::SURFACE,
     // M6 (notes/m6-layout.md): one surface per owning bone.
     // bn-2m4t: clearance revocation.
     CLEARANCES,

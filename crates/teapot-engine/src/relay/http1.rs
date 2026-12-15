@@ -1656,10 +1656,13 @@ where
                         reported_connect_refusal(&e),
                     )))
                 }
-                ConnectErrorKind::BackendRefused(_) => {
+                ConnectErrorKind::BackendRefused { .. } => {
                     fl.cause = Cause::Refused;
                     Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
-                        PipelineRefusal::new("backend-refused", e.to_string()),
+                        PipelineRefusal::new(
+                            crate::replay::outcome::BACKEND_REFUSED,
+                            e.to_string(),
+                        ),
                     )))
                 }
                 ConnectErrorKind::TimedOut { .. } => {

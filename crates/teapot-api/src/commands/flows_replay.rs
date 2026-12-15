@@ -219,6 +219,11 @@ pub struct ReplayedFlow {
     pub tags: Vec<String>,
     /// A redirect's `Location`, as the server sent it. Server data.
     pub location: Option<String>,
+    /// The upstream backend that carried it (`native` or `impersonate`);
+    /// null when nothing was connected or an older engine answered.
+    // bn-2zg9.
+    #[serde(default)]
+    pub backend: Option<String>,
 }
 
 /// Why scope would refuse a send, as `--dry-run` reports it.
@@ -683,6 +688,7 @@ mod tests {
             sent_bytes_known: false,
             tags: vec!["request-sent-wire-unknown".to_owned()],
             location: None,
+            backend: Some("impersonate".to_owned()),
         })
         .expect("serialize replayed flow");
         assert_eq!(value["sent_bytes"], 0);
@@ -716,6 +722,7 @@ mod tests {
             sent_bytes_known: true,
             tags: Vec::new(),
             location: None,
+            backend: None,
         };
         assert_eq!(replayed_flow_ids(&[]), [] as [u64; 0]);
         assert_eq!(

@@ -1055,7 +1055,8 @@ fn item_of(
                         item.sent_bytes = *written;
                     }
                     SendError::Stopped(_) => item.state = ItemState::Stopped,
-                    SendError::AddressRefused { code, .. } => {
+                    SendError::AddressRefused { code, .. }
+                    | SendError::BackendRefused { code, .. } => {
                         item.state = ItemState::Refused;
                         if let Some(blocked) = send.blocked() {
                             job.record_block(&host.host, Some(&blocked));

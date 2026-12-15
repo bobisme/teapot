@@ -709,6 +709,14 @@ expression: pretty(schema)
       "SentHop": {
         "description": "One request of a send: the first, or a followed redirect.",
         "properties": {
+          "backend": {
+            "default": null,
+            "description": "The upstream backend that carried it (`native` or `impersonate`);\nnull when nothing was connected or an older engine answered.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "destination": {
             "description": "Where it went: `scheme://host:port`.",
             "type": "string"

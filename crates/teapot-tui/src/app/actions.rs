@@ -1810,7 +1810,11 @@ fn on_done(app: &mut App, done: CommandDone) -> Cmd<Msg> {
                 });
                 run
             });
-        crate::overlays::scope::offer_retry(app, error, retry);
+        // bn-2zg9: a send its host's runtime override refused asks "Clear
+        // the override?"; yes runs `upstream.override.clear` and nothing else.
+        if !crate::overlays::scope::offer_retry(app, error, retry) {
+            crate::overlays::override_offer::offer(app, error);
+        }
     }
     match &done.result {
         Ok(_) => tracing::info!("{}: done", done.call.command),

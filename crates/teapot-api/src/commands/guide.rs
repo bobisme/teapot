@@ -1705,6 +1705,15 @@ pub const TOPICS: &[Topic] = &[
                 "Return one host to native, again with a restart",
                 "teapot upstream backend unset app.example.test",
             ),
+            // bn-2zg9: recover from a host-wide runtime override.
+            step(
+                "With [challenge] auto-impersonate on, a challenge switches its host to impersonate on every port until the engine stops, and a later send with a body to it is refused before anything is sent. See each switched host and what switched it",
+                "teapot upstream override list",
+            ),
+            step(
+                "Return one switched host to native on every port, now and without a restart; other hosts keep theirs. Automatic switching then stays off for it until the engine stops, and the refused request is not sent again: send it again after",
+                "teapot upstream override clear app.example.test",
+            ),
             step(
                 "Inspect the recorded challenge evidence. Active scan payloads can still be blocked after a successful preflight; the target owner must allowlist the authorized test source when that happens",
                 "teapot flows list tag:challenge --json",

@@ -36,3 +36,7 @@ pub use crate::render_backend::{Confirm, Handled, Modal};
 // M6 (notes/m6-layout.md): ownership in each module.
 pub mod tour;
 pub mod websocket_intercept;
+
+// M6.5 (notes/m6-5-layout.md): ownership in each module.
+// bn-2zg9: the runtime override offer on a refused send.
+pub mod override_offer;

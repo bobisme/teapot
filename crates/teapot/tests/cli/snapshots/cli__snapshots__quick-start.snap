@@ -190,4 +190,6 @@ Commands:
   teapot upstream backend list      List the per-host upstream backends
   teapot upstream backend set       Set the upstream backend of one host
   teapot upstream backend unset     Remove the upstream backend entry of one host
+  teapot upstream override clear    Return one host from its runtime override to native
+  teapot upstream override list     List the runtime upstream backend overrides
   teapot version                    Show the version and build details for bug reports

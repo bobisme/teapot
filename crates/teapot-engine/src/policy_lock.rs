@@ -636,6 +636,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "shows the URL of the setup listener the operator already opened and confirmed; it opens, changes and sends nothing, and it is refused under enforcement",
     ),
     // bn-2zg9: upstream override clear.
+    (
+        "upstream.override.clear",
+        "returns one exact host from a runtime impersonate override to native transport in the running engine and keeps automatic switching off for it; scope, the pass and the allocator still decide every request, and it changes no pass, scope or config",
+    ),
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-yzb1: doctor --target.
     (

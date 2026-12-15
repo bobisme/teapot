@@ -21,6 +21,7 @@ expression: value
     ],
     "hops": [
       {
+        "backend": "native",
         "destination": "http://127.0.0.1:PORT",
         "elapsed_ms": 0,
         "flow": 2,

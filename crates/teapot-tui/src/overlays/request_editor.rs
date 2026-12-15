@@ -714,6 +714,9 @@ struct Session {
     sending: bool,
     /// A refused text waiting on the scope dialog.
     pending: Option<String>,
+    /// bn-2zg9: the host of a send refused by its runtime override, for the
+    /// "Clear the override?" offer.
+    clear_offer: Option<String>,
     /// Which editor this is (bn-e3up).
     id: u64,
     history: Vec<Sent>,
@@ -1099,6 +1102,8 @@ impl Session {
                 if host.is_some() && resend {
                     self.pending = Some(text);
                 }
+                // bn-2zg9: a runtime override refused it; offer the clear.
+                self.clear_offer = crate::overlays::override_offer::clear_host(&e);
                 (Cmd::None, host.map(|host| Offer { host, resend }))
             }
         }
@@ -1590,6 +1595,7 @@ pub fn open(app: &mut App) -> Cmd<Msg> {
         banner: Vec::new(),
         sending: false,
         pending: None,
+        clear_offer: None,
         id: NEXT_ID.with(|n| n.replace(n.get() + 1)),
         history: Vec::new(),
         shown: None,
@@ -1626,6 +1632,7 @@ pub fn refresh(app: &mut App) -> Cmd<Msg> {
     };
     let mut cmds = Vec::new();
     let mut offer = None;
+    let clear;
     {
         let mut s = session.borrow_mut();
         for arrival in arrivals {
@@ -1633,6 +1640,10 @@ pub fn refresh(app: &mut App) -> Cmd<Msg> {
             cmds.push(cmd);
             offer = offer.or(host);
         }
+        clear = s.clear_offer.take();
+    }
+    if let Some(host) = clear {
+        crate::overlays::override_offer::offer_host(app, host);
     }
     if let Some(Offer { host, resend }) = offer
         && let Err(e) = if resend {

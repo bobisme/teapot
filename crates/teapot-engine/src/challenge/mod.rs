@@ -54,6 +54,13 @@
 //!   [`ChallengeSwitcher`] the actual transport backend witness. A successful
 //!   switch retries once through ordinary admission; an audit failure refuses
 //!   the mutation.
+//! - bn-2zg9: the switch's undo is `teapot upstream override clear HOST`
+//!   ([`override_clear_command`]), which `BackendChoice::clear_override`
+//!   applies to every port of the host and which turns automatic switching
+//!   off for that host until the engine stops. A later challenge from a
+//!   cleared host is reported once ([`SwitchOutcome::Cleared`]) and switches
+//!   and retries nothing; the opt back in is `teapot upstream backend set
+//!   HOST impersonate` and a restart.
 //! - A job keeps one [`HostBlocks`] and records every verdict with
 //!   [`HostBlocks::record`]; [`HostVerdict::Stopped`] says the job stops
 //!   work on that host, with the reason for its result.
@@ -62,7 +69,7 @@
 //!   [`Challenges::replace`]; every stage and sender sees the new matcher on
 //!   its next response.
 //!
-//! Owner: bn-175c and bn-1mm4. `signatures.rs` (signatures from config and Lua
+//! Owner: bn-175c and bn-1mm4; the override recovery is bn-2zg9's. `signatures.rs` (signatures from config and Lua
 //! merged into the matcher) is bn-1jao's. M4/M6, notes/m4-layout.md.
 
 pub mod signatures;
@@ -91,7 +98,7 @@ use teapot_store::config::challenge::{BadChallengeConfig, ChallengeConfig};
 use crate::clock::SharedClock;
 use crate::gate::scope::ScopeSnapshot;
 use crate::pipeline::stage::{PrefixWant, ResponseEdit, Stage, StageOutcome};
-use crate::upstream::backend::BackendChoice;
+use crate::upstream::backend::{BackendChoice, Install};
 use crate::upstream::egress::EGRESS_BLOCKED;
 
 /// Extra content-coded bytes held beyond the decoded bytes the signatures
@@ -115,6 +122,19 @@ pub const AUTO_IMPERSONATE_OFF: &str = "teapot config set challenge.auto-imperso
 /// What the impersonate backend can and cannot do, for the first-challenge
 /// advice on a host that stayed native.
 pub const IMPERSONATE_LIMITS: &str = "The impersonate backend is a reachability aid: GET and HEAD only, no request bodies, HTTP/1 only, one request at a time per engine";
+
+/// The command that returns one host from its runtime override to native.
+///
+/// It applies to every port, for the rest of the engine's life. The refusal
+/// of a request the override cannot carry prints the same command
+/// ([`crate::upstream::backend::Route::recovery`]; bn-2zg9).
+#[must_use]
+pub fn override_clear_command(host: &str) -> CommandLine {
+    CommandLine::with_classed(
+        "teapot upstream override clear {}",
+        &[(ArgClass::Filter, &host)],
+    )
+}
 
 /// The exact command that switches one host to the impersonate backend. It
 /// sets that host's entry only and keeps the other `upstream.backend`
@@ -141,6 +161,10 @@ pub enum SwitchOutcome {
     OutOfScope,
     /// The audit row could not be accepted, so the mutation was refused.
     AuditUnavailable,
+    /// bn-2zg9: an operator cleared this host's override with `upstream
+    /// override clear`, so automatic switching stays off for it until the
+    /// engine stops. Reported once, on the first challenge after the clear.
+    Cleared,
 }
 
 /// Operator-visible result of the first challenged native response.
@@ -152,9 +176,13 @@ pub struct SwitchNotice {
     pub vendor: String,
     /// The action (or fail-closed reason).
     pub outcome: SwitchOutcome,
-    /// Exact persistent undo command when a switch occurred.
+    /// The exact undo command when a switch occurred: `teapot upstream
+    /// override clear HOST` (bn-2zg9).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo: Option<CommandLine>,
+    /// bn-2zg9: the challenged flow, kept as evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<u64>,
 }
 
 impl SwitchNotice {
@@ -169,8 +197,19 @@ impl SwitchNotice {
     pub fn message(&self) -> String {
         match self.outcome {
             SwitchOutcome::Switched => format!(
-                "{} is behind {} bot protection; teapot now presents a browser fingerprint with the impersonate backend. Undo: `{AUTO_IMPERSONATE_OFF}`, then restart the engine (the live override remains until restart)",
-                self.host, self.vendor
+                "{} is behind {} bot protection; teapot now presents a browser fingerprint with the impersonate backend for this host on every port until the engine stops. {IMPERSONATE_LIMITS}, so a request with a body is refused. To send it with native again, run `{}`; to stop automatic switching for every host, run `{AUTO_IMPERSONATE_OFF}` and restart the engine",
+                self.host,
+                self.vendor,
+                override_clear_command(&self.host),
+            ),
+            SwitchOutcome::Cleared => format!(
+                "{} is behind {} bot protection; the host stays on native because `{}` turned automatic switching off for it until the engine stops. The challenge is recorded{}. To present a browser fingerprint for this host again, run `{}` and restart the engine",
+                self.host,
+                self.vendor,
+                override_clear_command(&self.host),
+                self.flow
+                    .map_or_else(String::new, |id| format!(" (flow {id}, tag `challenge`)")),
+                impersonate_command(&self.host),
             ),
             SwitchOutcome::Disabled => format!(
                 "{} is behind {} bot protection; the host stayed on native because `challenge.auto-impersonate` is off (the default). To present a browser fingerprint for this host, run `{}` (other hosts' backends are kept) and restart the engine. {}",
@@ -201,7 +240,10 @@ pub fn switch_advice(notice: &SwitchNotice) -> Advice {
     let mut advice = Advice::new(AdviceLevel::Warn, "challenge-backend", notice.message());
     if let Some(undo) = &notice.undo {
         advice = advice.with_command(undo.clone());
-    } else if notice.outcome == SwitchOutcome::Disabled {
+    } else if matches!(
+        notice.outcome,
+        SwitchOutcome::Disabled | SwitchOutcome::Cleared
+    ) {
         advice = advice.with_command(impersonate_command(&notice.host));
     }
     advice
@@ -231,6 +273,8 @@ pub struct ChallengeSwitcher {
     pass: Arc<PassNow>,
     clock: SharedClock,
     attempted: Arc<Mutex<HashSet<String>>>,
+    /// bn-2zg9: cleared hosts already told that they stay native.
+    told_cleared: Arc<Mutex<HashSet<String>>>,
 }
 
 impl std::fmt::Debug for ChallengeSwitcher {
@@ -261,6 +305,7 @@ impl ChallengeSwitcher {
             pass,
             clock,
             attempted: Arc::default(),
+            told_cleared: Arc::default(),
         }
     }
 
@@ -287,6 +332,21 @@ impl ChallengeSwitcher {
             }
             _ => return None,
         };
+        let notice = |outcome| SwitchNotice {
+            host: key.clone(),
+            vendor: vendor.to_owned(),
+            outcome,
+            undo: matches!(outcome, SwitchOutcome::Switched).then(|| override_clear_command(&key)),
+            flow: flow.map(|id| id.0),
+        };
+        // bn-2zg9: an operator cleared this host's override. Automatic
+        // switching stays off for it; the first challenge after the clear
+        // says so, once, and later ones are only recorded.
+        if self.backends.auto_switch_off(&canonical) {
+            return self
+                .tell_cleared(&key)
+                .then(|| notice(SwitchOutcome::Cleared));
+        }
         {
             let mut attempted = self
                 .attempted
@@ -298,13 +358,6 @@ impl ChallengeSwitcher {
             attempted.insert(key.clone());
         }
 
-        let notice = |outcome| SwitchNotice {
-            host: key.clone(),
-            vendor: vendor.to_owned(),
-            outcome,
-            undo: matches!(outcome, SwitchOutcome::Switched)
-                .then(|| CommandLine::fixed(AUTO_IMPERSONATE_OFF)),
-        };
         if !self.scope.current().covers_host(&canonical) {
             return Some(notice(SwitchOutcome::OutOfScope));
         }
@@ -327,7 +380,7 @@ impl ChallengeSwitcher {
                 "phase": "durable-switch-request",
                 "requires": "live-scope-and-native-revalidation",
                 "flow": flow.map(|id| id.0),
-                "undo": AUTO_IMPERSONATE_OFF,
+                "undo": override_clear_command(&key).as_str(),
             }),
             destructive: Destructive::Reversible,
             confirmation: Confirmation::None,
@@ -346,7 +399,12 @@ impl ChallengeSwitcher {
         // that guard through insertion, so a concurrent scope removal must be
         // wholly before the check (and refuse) or after the override exists.
         let scope_host = canonical.clone();
-        match self.backends.impersonate_if_native(canonical, || {
+        let cause = crate::upstream::backend::OverrideCause {
+            vendor: vendor.to_owned(),
+            flow,
+            at: self.clock.now_utc(),
+        };
+        match self.backends.impersonate_if_native(canonical, cause, || {
             let scope = self.scope.lock_current();
             if scope.covers_host(&scope_host) {
                 Ok(scope)
@@ -354,10 +412,26 @@ impl ChallengeSwitcher {
                 Err(())
             }
         }) {
-            Ok(true) => Some(notice(SwitchOutcome::Switched)),
-            Ok(false) => None,
+            Ok(Install::Installed) => Some(notice(SwitchOutcome::Switched)),
+            Ok(Install::NotNative) => None,
+            // bn-2zg9: cleared while the audit row was written.
+            Ok(Install::AutoOff) => self
+                .tell_cleared(&key)
+                .then(|| notice(SwitchOutcome::Cleared)),
             Err(()) => Some(notice(SwitchOutcome::OutOfScope)),
         }
+    }
+
+    /// bn-2zg9: true the first time a cleared `key` is reported.
+    fn tell_cleared(&self, key: &str) -> bool {
+        let mut told = self
+            .told_cleared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if told.len() >= MAX_ADVISED_HOSTS {
+            return false;
+        }
+        told.insert(key.to_owned())
     }
 }
 

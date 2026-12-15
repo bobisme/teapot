@@ -911,6 +911,14 @@ expression: pretty(schema)
       "ReplayedFlow": {
         "description": "One flow a replay created: the replay itself, a further copy of\n`--times`, or a redirect hop of `--follow`.",
         "properties": {
+          "backend": {
+            "default": null,
+            "description": "The upstream backend that carried it (`native` or `impersonate`);\nnull when nothing was connected or an older engine answered.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "destination": {
             "description": "Where it went: `scheme://host:port`.",
             "type": "string"

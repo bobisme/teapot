@@ -40,5 +40,11 @@ Diagnose bot protection without widening the test
 12. Return one host to native, again with a restart
    teapot upstream backend unset app.example.test
 
-13. Inspect the recorded challenge evidence. Active scan payloads can still be blocked after a successful preflight; the target owner must allowlist the authorized test source when that happens
+13. With [challenge] auto-impersonate on, a challenge switches its host to impersonate on every port until the engine stops, and a later send with a body to it is refused before anything is sent. See each switched host and what switched it
+   teapot upstream override list
+
+14. Return one switched host to native on every port, now and without a restart; other hosts keep theirs. Automatic switching then stays off for it until the engine stops, and the refused request is not sent again: send it again after
+   teapot upstream override clear app.example.test
+
+15. Inspect the recorded challenge evidence. Active scan payloads can still be blocked after a successful preflight; the target owner must allowlist the authorized test source when that happens
    teapot flows list tag:challenge --json

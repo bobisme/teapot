@@ -233,6 +233,11 @@ pub struct SentHop {
     /// Tags the flow carries (`outcome-unknown`, `host-noncanonical`,
     /// `request-sent-wire-unknown`).
     pub tags: Vec<String>,
+    /// The upstream backend that carried it (`native` or `impersonate`);
+    /// null when nothing was connected or an older engine answered.
+    // bn-2zg9.
+    #[serde(default)]
+    pub backend: Option<String>,
 }
 
 /// What scope would say to a request: the refusal a send would meet first.
@@ -816,6 +821,7 @@ mod tests {
             elapsed_ms: 3,
             location: None,
             tags: vec!["request-sent-wire-unknown".to_owned()],
+            backend: Some("impersonate".to_owned()),
         })
         .expect("serialize sent hop");
         assert_eq!(value["sent_bytes"], 0);
@@ -876,6 +882,7 @@ mod tests {
             elapsed_ms: 1,
             location: None,
             tags: Vec::new(),
+            backend: None,
         };
         assert_eq!(hop_flow_ids(&[]), [] as [u64; 0]);
         assert_eq!(

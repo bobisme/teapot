@@ -1262,6 +1262,22 @@ expression: pretty(&listing)
       "summary": "Show the setup URL of `proxy setup` as a QR code for a phone"
     },
     {
+      "command": "upstream override list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "upstream.override.list",
+      "streaming": false,
+      "summary": "List the runtime upstream backend overrides"
+    },
+    {
+      "command": "upstream override clear",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "upstream.override.clear",
+      "streaming": false,
+      "summary": "Return one host from its runtime override to native"
+    },
+    {
       "command": "clearances drop",
       "destructive": 1,
       "effect": "mutating",

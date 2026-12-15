@@ -79,7 +79,7 @@ use teapot_core::flow::connection::{
 use teapot_core::flow::{HttpVersion, Request, WireBytes};
 use teapot_core::names::canonical::{CanonicalName, WireHost};
 
-use super::backend::{Backend, BackendChoice, BackendOpen, Purpose};
+use super::backend::{Backend, BackendChoice, BackendOpen, Purpose, Route, RouteSource};
 use super::dial::{Dial, DialError};
 use super::egress::{Egress, classify_dial, resolve_message};
 use super::gate_hook::{Admission, Admit, Candidate, CandidateSource};
@@ -409,21 +409,40 @@ pub enum ConnectErrorKind {
     #[error("the HTTP request head cannot be forwarded")]
     BackendRequest,
     /// The alternate backend refused the final checked request before sending.
-    #[error("the impersonate backend refused the request: {0}")]
-    BackendRefused(&'static str),
+    /// bn-2zg9: the message names the host, says nothing was sent and ends
+    /// with the exact way back to native ([`Route::hint`]).
+    #[error(
+        "the {} backend refused the request to {}: {reason}; nothing was sent{}",
+        route.backend,
+        route.host,
+        route.hint()
+    )]
+    BackendRefused {
+        /// Why the backend cannot carry the request.
+        reason: &'static str,
+        /// The host and why it selects this backend.
+        route: Route,
+    },
     /// The negotiated HTTP/2 connection owner could not start.
     #[error("cannot start HTTP/2 upstream driver: {0}")]
     H2Driver(String),
-    /// The selected transport is absent in this build or mode.
-    #[error("{}", backend_unavailable_message(*.0))]
-    BackendUnavailable(UpstreamBackend),
+    /// The selected transport is absent in this build or mode. bn-2zg9: the
+    /// route says how to return the host to native.
+    #[error("{}{}", backend_unavailable_message(*.0), .1.hint())]
+    BackendUnavailable(UpstreamBackend, Route),
     /// This send must stay on the native wire.
-    #[error("{purpose} requires the native upstream backend; this host selects '{selected}'")]
+    #[error(
+        "{purpose} requires the native upstream backend; {} selects '{selected}'; nothing was sent{}",
+        route.host,
+        route.hint()
+    )]
     NativeRequired {
         /// The kind of send.
         purpose: Purpose,
         /// The configured transport.
         selected: UpstreamBackend,
+        /// bn-2zg9: the host and why it selects this backend.
+        route: Route,
     },
     /// The TLS handshake failed (the record has the chain and verdict).
     #[error("TLS to {target} failed: {reason}")]
@@ -762,6 +781,7 @@ pub struct CheckedRequest<'a> {
     start: Time,
     limit: Duration,
     backend: UpstreamBackend,
+    route: Route,
     record: ConnectRecord,
 }
 
@@ -864,7 +884,10 @@ impl<'a> CheckedRequest<'a> {
     pub fn refused(self, cx: &Cx, reason: &'static str) -> ConnectError {
         let elapsed = since(self.start, cx.now());
         fail(
-            ConnectErrorKind::BackendRefused(reason),
+            ConnectErrorKind::BackendRefused {
+                reason,
+                route: self.route,
+            },
             self.record,
             elapsed,
         )
@@ -1654,14 +1677,21 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             return Err(fail(kind, record, elapsed()));
         };
 
-        let selected = if purpose == Purpose::Doctor {
+        // bn-2zg9: the route says why the host selects its backend, so a
+        // refusal below names the way back to native.
+        let route = if purpose == Purpose::Doctor {
             let Some(requested) = expected_backend else {
                 return Err(fail(ConnectErrorKind::BackendRequest, record, elapsed()));
             };
-            requested
+            Route {
+                host: teapot_core::scope::entry::host_text(&target.host),
+                backend: requested,
+                source: RouteSource::Requested,
+            }
         } else {
-            self.choice.for_host(&target.host)
+            self.choice.route(&target.host)
         };
+        let selected = route.backend;
         if self.native.settings.demo_egress.is_loopback_only()
             && selected != UpstreamBackend::Native
         {
@@ -1687,7 +1717,11 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         if selected != UpstreamBackend::Native
             && (!matches!(purpose, Purpose::Http | Purpose::Doctor) || h2_authority.is_some())
         {
-            let kind = ConnectErrorKind::NativeRequired { purpose, selected };
+            let kind = ConnectErrorKind::NativeRequired {
+                purpose,
+                selected,
+                route,
+            };
             return Err(fail(kind, record, elapsed()));
         }
         let backend: &dyn Backend<D::Stream> = match selected {
@@ -1695,7 +1729,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             UpstreamBackend::Impersonate if self.native.proxy.is_none() => {
                 let Some(backend) = self.alternate.as_deref() else {
                     return Err(fail(
-                        ConnectErrorKind::BackendUnavailable(selected),
+                        ConnectErrorKind::BackendUnavailable(selected, route),
                         record,
                         elapsed(),
                     ));
@@ -1704,7 +1738,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             }
             _ => {
                 return Err(fail(
-                    ConnectErrorKind::BackendUnavailable(selected),
+                    ConnectErrorKind::BackendUnavailable(selected, route),
                     record,
                     elapsed(),
                 ));
@@ -1799,6 +1833,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             start,
             limit: overall,
             backend: selected,
+            route,
             record,
         };
         if selected == UpstreamBackend::Native {

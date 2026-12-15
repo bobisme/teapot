@@ -831,15 +831,22 @@ fn first_native_challenge_switches_and_retries_one_job_request_on_loopback() {
     let rows = audit.events();
     assert_eq!(rows.len(), 1, "one switch audit row");
     assert_eq!(rows[0].command, "challenge.auto-impersonate");
+    // bn-2zg9: the undo is the live clear of exactly this host.
+    let clear = format!("teapot upstream override clear {HOST}");
     assert!(
-        rows[0].args.contains(AUTO_IMPERSONATE_OFF),
+        rows[0].args.contains(&clear),
         "durable row carries undo: {:?}",
         rows[0]
     );
     assert_eq!(notices.len(), 1, "crawl command notice source");
     let advice = teapot_engine::challenge::switch_advice(&notices[0]);
     assert_eq!(advice.kind, "challenge-backend");
-    assert_eq!(advice.command.as_deref(), Some(AUTO_IMPERSONATE_OFF));
+    assert_eq!(advice.command.as_deref(), Some(clear.as_str()));
+    assert!(
+        advice.message.contains(AUTO_IMPERSONATE_OFF),
+        "{}",
+        advice.message
+    );
     assert!(
         result
             .get("challenge_notices")

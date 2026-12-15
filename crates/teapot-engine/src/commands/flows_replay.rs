@@ -492,6 +492,7 @@ fn row(hop: &Hop, parent: Option<FlowId>, kind: &str) -> ReplayedFlow {
         sent_bytes_known: hop.sent_bytes_known,
         tags: hop.tags.clone(),
         location: hop.location.clone(),
+        backend: hop.upstream_backend.map(|b| b.to_string()),
     }
 }
 
