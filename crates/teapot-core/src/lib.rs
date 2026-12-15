@@ -54,6 +54,8 @@ pub mod scan;
 pub mod scope;
 pub mod session;
 pub mod shape;
+// bn-12nr: the one shell quoting rule for every printed command.
+pub mod shell;
 pub mod sniff;
 
 // M6 (notes/m6-layout.md): ownership in each module.

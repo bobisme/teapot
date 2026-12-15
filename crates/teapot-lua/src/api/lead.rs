@@ -553,25 +553,13 @@ fn check_template(api: &str, template: &str) -> Result<(), String> {
     pieces(template).map(|_| ()).map_err(at)
 }
 
-/// Single-quotes `word` for a POSIX shell unless it needs no quotes. A
-/// control character is refused.
-fn shell_word(word: &str) -> Result<String, String> {
+/// `word` as one shell word ([`teapot_core::shell::word`], the one quoting
+/// rule). A control character is refused.
+fn checked_word(word: &str) -> Result<String, String> {
     if word.chars().any(char::is_control) {
         return Err("a value with a control character".to_owned());
     }
-    let plain = !word.is_empty()
-        && word.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b',' | b'=' | b'+' | b'%'
-                )
-        });
-    Ok(if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    })
+    Ok(teapot_core::shell::word(word))
 }
 
 /// Fills `template` for a lead raised on `ctx` at `point`.
@@ -594,12 +582,12 @@ pub fn expand(
         }
         match piece {
             "flow" => out.push_str(&ctx.flow.0.to_string()),
-            "host" => out.push_str(&shell_word(&ctx.host)?),
+            "host" => out.push_str(&checked_word(&ctx.host)?),
             _ => {
                 let point = point.ok_or_else(|| {
                     "the follow-up uses {point} but the lead names no point".to_owned()
                 })?;
-                out.push_str(&shell_word(&point.to_string())?);
+                out.push_str(&checked_word(&point.to_string())?);
             }
         }
     }

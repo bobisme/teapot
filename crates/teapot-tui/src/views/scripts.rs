@@ -65,7 +65,7 @@ use std::time::Duration;
 use serde_json::json;
 use teapot_api::commands::script_commands::{LIST, ScriptCommand, infos};
 use teapot_api::commands::scripts::{ScriptRow, state};
-use teapot_api::registry::argv::{Catalog, shell_quote};
+use teapot_api::registry::argv::Catalog;
 
 use crate::app::actions::{ActionId, CommandDone};
 use crate::app::client::Call;
@@ -136,7 +136,12 @@ pub fn trust_command(row: &ScriptRow, flag: Option<&PrintedFlag>) -> String {
         .as_deref()
         .filter(|f| f.starts_with("teapot scripts "))
         .map_or_else(
-            || format!("teapot scripts trust {}", shell_quote(&row.name)),
+            || {
+                format!(
+                    "teapot scripts trust {}",
+                    teapot_api::shell::word(&row.name)
+                )
+            },
             str::to_owned,
         );
     if let Some(flag) = flag

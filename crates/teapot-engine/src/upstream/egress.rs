@@ -88,7 +88,12 @@ pub fn classify_dial(error: &DialError, enforced: bool) -> Egress {
 /// The hint for a name that does not resolve.
 #[must_use]
 pub fn pin_hint(name: &str) -> String {
-    format!("pin it: teapot hosts add {name}=ADDR")
+    // `NAME=ADDR` is one word; quoted whole, so an empty name cannot leave a
+    // bare `=ADDR` that zsh reads as a command path.
+    format!(
+        "pin it: teapot hosts add {}",
+        teapot_api::shell::word(&format!("{name}=ADDR"))
+    )
 }
 
 /// One line for the operator about a failed lookup. A name that does not

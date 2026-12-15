@@ -5,8 +5,8 @@ expression: body
 # finding 7 xss.reflected: the reproduction (flow <flow-1>), one stored request with any credentials from the recording left intact
 teapot requests send \
   GET \
-  'http://TESTBED' \
-  --session 'none'
+  http://TESTBED \
+  --session none
 
 # teapot flow <flow-1>: curl, complete (not redacted), contains the credentials that were sent
 curl \
@@ -14,12 +14,12 @@ curl \
   --globoff \
   --path-as-is \
   --http1.1 \
-  -X 'GET' \
-  --url 'http://TESTBED' \
+  -X GET \
+  --url http://TESTBED \
   --request-target '/app/vuln/xss/html?q=<tpxssa>' \
   -H 'host: TESTBED' \
-  -H 'User-Agent:' \
-  -H 'Accept:'
+  -H User-Agent: \
+  -H Accept:
 # verify: reproduces (the answer still matches the condition the finding recorded; status 200, flow <flow-2>)
 --- standard error ---
 Warn: this export is complete, not redacted: it contains captured credentials and says when a physical upstream request or origin response is unavailable, so that it can be used without a false wire-evidence claim; a file is written with mode 0600

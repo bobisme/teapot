@@ -11,7 +11,13 @@
 
 use teapot_api::commands::ca::{RemovalGroup, RemovalTarget};
 
-use super::{FIREFOX_PROFILE_GLOBS, LEGACY_NICKNAMES, Root, shell_quote};
+use teapot_core::shell::Literal;
+
+use super::{FIREFOX_PROFILE_GLOBS, LEGACY_NICKNAMES, Root};
+
+/// The user's NSS database, as the person's own shell expands it: a word
+/// written here, never built from a captured value (see [`Literal`]).
+pub(super) const NSSDB: Literal = Literal::new(r#""$HOME/.pki/nssdb""#);
 
 /// `teapot_file_fp FILE`: `PRESENT:<colon SHA-256>` for a file that is exactly
 /// one certificate, proved by a round trip. A PEM file must equal what
@@ -74,15 +80,15 @@ pub(super) fn mutated(act: &str, helper: &str, call: &str, name: &str, present: 
 /// database is the user's own store, so a process of the same user can still
 /// race the delete: that is the same trust boundary, and no stronger promise
 /// is made.
-fn nss_body(db: &str, nick: &str, root: &Root) -> String {
-    let q = shell_quote(nick);
+fn nss_body(db: Literal, nick: &str, root: &Root) -> String {
+    let q = teapot_api::shell::word(nick);
     let c = &root.sha256;
     format!(
         "st=\"$(teapot_nss_fp {db} {q})\"; case \"$st\" in PRESENT:{c}) certutil -d sql:{db} -D -n {q}; st=\"$(teapot_nss_fp {db} {q})\"; case \"$st\" in ABSENT) echo 'removed: {nick}';; PRESENT:{c}) echo 'STILL TRUSTED, deletion failed: {nick}';; *) echo \"UNKNOWN after deletion: {nick} ($st)\";; esac;; PRESENT:*) echo 'skipped, holds another certificate: {nick}';; ABSENT) echo 'not present: {nick}';; *) echo \"UNKNOWN: {nick} ($st)\";; esac"
     )
 }
 
-fn nss_remove(db: &str, nick: &str, root: &Root) -> String {
+fn nss_remove(db: Literal, nick: &str, root: &Root) -> String {
     format!("{NSS_FN}; {}", nss_body(db, nick, root))
 }
 
@@ -93,11 +99,11 @@ fn nss_remove(db: &str, nick: &str, root: &Root) -> String {
 pub(super) fn remove_files(files: &[String], root: &Root) -> String {
     let list = files
         .iter()
-        .map(|f| shell_quote(f))
+        .map(|f| teapot_api::shell::word(f))
         .collect::<Vec<_>>()
         .join(" ");
     let c = &root.sha256;
-    let script = shell_quote(&format!(
+    let script = teapot_api::shell::word(&format!(
         "{FILE_FN}; st=\"$(teapot_file_fp \"$1\")\"; if [ \"$st\" = 'PRESENT:{c}' ]; then rm -f -- \"$1\"; echo DELETED; else echo \"$st\"; fi"
     ));
     format!(
@@ -107,7 +113,7 @@ pub(super) fn remove_files(files: &[String], root: &Root) -> String {
 
 /// Reports whether the rebuilt bundle `bundle` still holds this root.
 pub(super) fn bundle_check(bundle: &str, root: &Root) -> String {
-    let c = shell_quote(&root.sha256);
+    let c = teapot_api::shell::word(&root.sha256);
     format!(
         "{BUNDLE_FN}; {}",
         report(
@@ -124,7 +130,7 @@ pub(super) fn bundle_check(bundle: &str, root: &Root) -> String {
 /// If neither exists the check reads an unreadable bundle and says UNKNOWN.
 /// `present` and `absent` are the two result words.
 pub(super) fn fedora_bundle_check(root: &Root, present: &str, absent: &str) -> String {
-    let c = shell_quote(&root.sha256);
+    let c = teapot_api::shell::word(&root.sha256);
     format!(
         "{BUNDLE_FN}; b=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem; [ -e \"$b\" ] || b=/etc/pki/tls/certs/ca-bundle.crt; {}",
         report(
@@ -158,7 +164,7 @@ pub(super) const SRC: &str = "\"$src\"";
 
 /// A pinned system install of the Arch root, checked in the bundle.
 pub(super) fn arch_install(cert: &str, root: &Root) -> String {
-    let c = shell_quote(&root.sha256);
+    let c = teapot_api::shell::word(&root.sha256);
     let bundle = "/etc/ssl/certs/ca-certificates.crt";
     let body = format!(
         "sudo trust anchor --store {SRC}; {BUNDLE_FN}; {}",
@@ -189,15 +195,15 @@ pub(super) fn mac_install(cert: &str, root: &Root, add: &str, keychain: &str) ->
 /// NSS install: adds `cert` under `nick` only when the name is free. The same
 /// certificate already there is skipped; anything else (another certificate,
 /// an unreadable answer) is refused and left as it is. The add is verified.
-pub(super) fn nss_install_body(db: &str, nick: &str, cert: &str, root: &Root) -> String {
-    let q = shell_quote(nick);
+pub(super) fn nss_install_body(db: Literal, nick: &str, cert: &str, root: &Root) -> String {
+    let q = teapot_api::shell::word(nick);
     let c = &root.sha256;
     format!(
         "st=\"$(teapot_nss_fp {db} {q})\"; case \"$st\" in ABSENT) certutil -d sql:{db} -A -t 'C,,' -n {q} -i {cert}; st=\"$(teapot_nss_fp {db} {q})\"; case \"$st\" in PRESENT:{c}) echo 'installed: {nick}';; *) echo \"FAILED: {nick} ($st)\";; esac;; PRESENT:{c}) echo 'already installed: {nick}';; PRESENT:*) echo 'REFUSED, the name holds another certificate, left unchanged: {nick}';; *) echo \"REFUSED, could not read {nick} ($st)\";; esac"
     )
 }
 
-pub(super) fn nss_install(db: &str, nick: &str, cert: &str, root: &Root) -> String {
+pub(super) fn nss_install(db: Literal, nick: &str, cert: &str, root: &Root) -> String {
     format!("{NSS_FN}; {}", nss_install_body(db, nick, cert, root))
 }
 
@@ -205,7 +211,7 @@ pub(super) fn nss_install(db: &str, nick: &str, cert: &str, root: &Root) -> Stri
 pub(super) fn firefox_install(cert: &str, root: &Root) -> String {
     format!(
         "{NSS_FN}; n=0; for db in {FIREFOX_PROFILE_GLOBS}; do [ -f \"$db\" ] || continue; n=$((n+1)); d=\"$(dirname \"$db\")\"; echo \"profile: $d\"; {}; done; [ \"$n\" -gt 0 ] || echo 'no cert9.db found in the native, Snap or Flatpak Firefox locations'",
-        nss_install_body("\"$d\"", &root.nick, cert, root)
+        nss_install_body(Literal::new("\"$d\""), &root.nick, cert, root)
     )
 }
 
@@ -216,7 +222,7 @@ pub(super) fn file_install(cert: &str, file: &str, root: &Root) -> String {
     let c = &root.sha256;
     format!(
         "{FILE_FN}; f={f}; if [ ! -e \"$f\" ]; then sudo install -m 644 {cert} \"$f\"; st=\"$(teapot_file_fp \"$f\")\"; case \"$st\" in PRESENT:{c}) echo \"installed: $f\";; *) echo \"FAILED: $f ($st)\";; esac; else st=\"$(teapot_file_fp \"$f\")\"; case \"$st\" in PRESENT:{c}) echo \"already installed: $f\";; PRESENT:*) echo \"REFUSED, the file holds another certificate, left unchanged: $f\";; *) echo \"REFUSED, could not read $f ($st)\";; esac; fi",
-        f = shell_quote(file)
+        f = teapot_api::shell::word(file)
     )
 }
 
@@ -243,7 +249,7 @@ fn nicknames(root: &Root) -> Vec<&str> {
 const FIREFOX_MANUAL: &str = "A root imported through Firefox Settings (any profile: native, Snap, Flatpak or elsewhere) has another name and must be removed through Firefox: Settings, Privacy & Security, Certificates, View Certificates, Authorities. Find the teapot root, compare its SHA-256 fingerprint, and delete it. There is no command.";
 
 pub(super) fn linux_removal(cert: &str, root: &Root) -> Vec<RemovalTarget> {
-    let nssdb = r#""$HOME/.pki/nssdb""#;
+    let nssdb = NSSDB;
     let chromium: Vec<String> = nicknames(root)
         .into_iter()
         .map(|nick| nss_remove(nssdb, nick, root))
@@ -253,7 +259,7 @@ pub(super) fn linux_removal(cert: &str, root: &Root) -> Vec<RemovalTarget> {
         .map(|nick| {
             format!(
                 "{NSS_FN}; n=0; for db in {FIREFOX_PROFILE_GLOBS}; do [ -f \"$db\" ] || continue; n=$((n+1)); d=\"$(dirname \"$db\")\"; echo \"profile: $d\"; {}; done; [ \"$n\" -gt 0 ] || echo 'UNKNOWN: no cert9.db in the native, Snap or Flatpak Firefox locations'",
-                nss_body("\"$d\"", nick, root)
+                nss_body(Literal::new("\"$d\""), nick, root)
             )
         })
         .collect();
@@ -264,7 +270,10 @@ pub(super) fn linux_removal(cert: &str, root: &Root) -> Vec<RemovalTarget> {
         &mutated(
             "sudo trust anchor --remove \"$src\"",
             BUNDLE_FN,
-            &format!("teapot_bundle {arch_bundle} {}", shell_quote(&root.sha256)),
+            &format!(
+                "teapot_bundle {arch_bundle} {}",
+                teapot_api::shell::word(&root.sha256)
+            ),
             arch_bundle,
             &format!("STILL TRUSTED in {arch_bundle}"),
         ),

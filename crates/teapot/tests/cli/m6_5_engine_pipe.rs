@@ -704,7 +704,7 @@ fn with_no_engine_the_pipe_refuses_before_reading_and_starts_nothing() {
     // given through a real shell as `teapot --remote` quotes it (bn-1n7m),
     // arrives whole.
     let dir = world.root().join("it's a project");
-    let quoted = format!("'{}'", dir.to_str().expect("utf-8").replace('\'', r"'\''"));
+    let quoted = teapot_api::shell::word(dir.to_str().expect("utf-8"));
     let out = world
         .prepared("sh")
         .arg("-c")

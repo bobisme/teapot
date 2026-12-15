@@ -6,7 +6,8 @@
 //! or fish. Every value that goes into such a command (the destination, the
 //! remote directory, and every word of a command an engine on another host
 //! sent) is written by [`word`], which all four read back unchanged. No
-//! value is pasted into shell text any other way.
+//! value is pasted into shell text any other way (bn-12nr: this holds for
+//! every command teapot prints, not only the remote ones).
 //!
 //! A command from the remote engine is never taken as text: [`remote_command`]
 //! splits it into its words with teapot's own grammar and writes each one
@@ -14,41 +15,11 @@
 
 use crate::registry::argv;
 
-/// The characters a word may hold unquoted, besides ASCII letters and
-/// digits. None of them means anything to sh, bash, zsh or fish inside a
-/// word.
-const BARE: &str = "/._-+,:@%=";
-
 /// `text` as one word that sh, bash, zsh and fish all read back as `text`.
 ///
-/// It is bare when it uses only ASCII letters, digits and [`BARE`] and does
-/// not start with `=` (zsh expands `=name` to a path) or `%` (job and
-/// process expansion in older shells). Otherwise it is single-quoted: a `'`
-/// is written `'\''` and a `\` is written `'\\'`, both outside the quotes,
-/// because fish reads `\\` and `\'` inside single quotes as escapes and the
-/// others do not; outside quotes all four read them alike.
-#[must_use]
-pub fn word(text: &str) -> String {
-    let bare = !text.is_empty()
-        && !text.starts_with(['=', '%'])
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || BARE.contains(c));
-    if bare {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('\'');
-    for c in text.chars() {
-        match c {
-            '\'' => out.push_str(r"'\''"),
-            '\\' => out.push_str(r"'\\'"),
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
-    out
-}
+/// The one quoting rule of teapot, defined in `teapot_core::shell` so the
+/// crates below this one reach it too (bn-12nr).
+pub use teapot_core::shell::word;
 
 /// Text another host sent, shown as data inside a message teapot writes.
 ///

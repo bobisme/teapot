@@ -6,11 +6,11 @@ curl \
   --globoff \
   --path-as-is \
   --http1.1 \
-  -X 'GET' \
-  --url 'http://bad.test:8081' \
+  -X GET \
+  --url http://bad.test:8081 \
   --request-target '/a b#c' \
   -H 'Host: bad.test' \
-  -H 'X-Evil: it'\''s "q" $(id) `id` \ %s ;' \
+  -H 'X-Evil: it'\''s "q" $(id) `id` '\\' %s ;' \
   -H 'X-Bin: ÿþ' \
-  -H 'User-Agent:' \
-  -H 'Accept:'
+  -H User-Agent: \
+  -H Accept:

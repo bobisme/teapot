@@ -60,6 +60,9 @@ pub mod runtime;
 pub mod scan;
 // bn-1wd5: the scope suggestion.
 mod plain_text;
+// bn-12nr: every printed command, read by real shells.
+#[cfg(test)]
+mod printed_quoting;
 pub mod scope_suggest;
 pub mod sessions;
 pub mod setup_listener;

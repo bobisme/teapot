@@ -5,8 +5,8 @@ curl \
   --globoff \
   --path-as-is \
   --http1.0 \
-  -X 'GET' \
-  --url 'http://old.test/old' \
-  -H 'Host:' \
-  -H 'User-Agent:' \
-  -H 'Accept:'
+  -X GET \
+  --url http://old.test/old \
+  -H Host: \
+  -H User-Agent: \
+  -H Accept:

@@ -150,13 +150,13 @@ impl World {
         let script = ["/usr/bin/script", "/bin/script"]
             .into_iter()
             .find(|p| Path::new(p).exists())?;
-        let mut line = shell_word(env!("CARGO_BIN_EXE_teapot"));
+        let mut line = teapot_api::shell::word(env!("CARGO_BIN_EXE_teapot"));
         for a in args.iter().copied().chain(["--project"]) {
             line.push(' ');
-            line.push_str(&shell_word(a));
+            line.push_str(&teapot_api::shell::word(a));
         }
         line.push(' ');
-        line.push_str(&shell_word(&self.project.to_string_lossy()));
+        line.push_str(&teapot_api::shell::word(&self.project.to_string_lossy()));
         let mut cmd = Command::new(script);
         cmd.args(["-qec", &line, "/dev/null"]);
         self.env(&mut cmd);
@@ -191,13 +191,13 @@ impl World {
         let script = ["/usr/bin/script", "/bin/script"]
             .into_iter()
             .find(|p| Path::new(p).exists())?;
-        let mut line = shell_word(env!("CARGO_BIN_EXE_teapot"));
+        let mut line = teapot_api::shell::word(env!("CARGO_BIN_EXE_teapot"));
         for a in args.iter().copied().chain(["--project"]) {
             line.push(' ');
-            line.push_str(&shell_word(a));
+            line.push_str(&teapot_api::shell::word(a));
         }
         line.push(' ');
-        line.push_str(&shell_word(&self.project.to_string_lossy()));
+        line.push_str(&teapot_api::shell::word(&self.project.to_string_lossy()));
         let mut cmd = Command::new(script);
         cmd.args(["-qec", &line, "/dev/null"]);
         self.env(&mut cmd);
@@ -337,10 +337,6 @@ pub fn trust_audit(project: &Path) -> Vec<AuditRow> {
     .expect("query")
     .collect::<Result<_, _>>()
     .expect("rows")
-}
-
-pub fn shell_word(word: &str) -> String {
-    format!("'{}'", word.replace('\'', r"'\''"))
 }
 
 /// A script whose top level writes `marker`.

@@ -2,12 +2,12 @@
 http \
   --ignore-stdin \
   --path-as-is \
-  'GET' \
+  GET \
   'https://api.example.com/api/items?page=2&access_token=tok-abc-123' \
-  'Host:api.example.com' \
+  Host:api.example.com \
   'Authorization:Bearer abc.def.ghi-123456' \
   'Cookie:sid=abc123; theme=dark' \
-  'User-Agent:test/1.0' \
-  'Accept:application/json' \
-  'Accept-Encoding:' \
-  'Connection:'
+  User-Agent:test/1.0 \
+  Accept:application/json \
+  Accept-Encoding: \
+  Connection:

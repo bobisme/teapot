@@ -238,6 +238,14 @@ pub struct Notice {
 }
 
 impl Notice {
+    /// A notice for `host`, for the tests of what it prints.
+    #[cfg(test)]
+    pub(crate) fn for_host(host: &str) -> Self {
+        Self {
+            host: host.to_owned(),
+        }
+    }
+
     /// Exact canonical host whose clearance was stored.
     #[must_use]
     pub fn host(&self) -> &str {
@@ -249,7 +257,8 @@ impl Notice {
     pub fn line(&self) -> String {
         format!(
             "Stored browser clearance for {}. Drop it with: teapot clearances drop {}",
-            self.host, self.host
+            self.host,
+            teapot_api::shell::word(&self.host)
         )
     }
 }

@@ -8,7 +8,7 @@ teapot requests send \
   'https://api.example.com/search?q=%3Cb%3E&page=2' \
   --header 'cookie: sid=MARK-cookie-7c1e9a' \
   --header 'x-api-key: MARK-apikey-4d2b8f' \
-  --session 'none'
+  --session none
 
 # teapot flow 1: curl, complete (not redacted), contains the credentials that were sent
 curl \
@@ -16,10 +16,10 @@ curl \
   --globoff \
   --path-as-is \
   --http1.1 \
-  -X 'GET' \
+  -X GET \
   --url 'https://api.example.com/search?q=%3Cb%3E&page=2' \
   -H 'host: api.example.com' \
   -H 'cookie: sid=MARK-cookie-7c1e9a' \
   -H 'x-api-key: MARK-apikey-4d2b8f' \
-  -H 'User-Agent:' \
-  -H 'Accept:'
+  -H User-Agent: \
+  -H Accept:

@@ -397,6 +397,19 @@ fn point_name(s: &str) -> bool {
         })
 }
 
+/// The follow-up that compares `endpoint` as the sessions `which`
+/// (`a,b`): `teapot authz compare host:H path:P --sessions a,b`, each word
+/// quoted by `shell::word`.
+fn compare_follow_up(endpoint: &Endpoint, which: &str) -> String {
+    let mut filter = vec![format!("host:{}", endpoint.host)];
+    filter.extend(words_prefix(&endpoint.template).map(|p| format!("path:{p}")));
+    format!(
+        "teapot authz compare {} --sessions {}",
+        teapot_api::shell::line(&filter),
+        teapot_api::shell::word(which)
+    )
+}
+
 /// The leading segments of `path` that are plain words (letters, `_`, `-`,
 /// or a version like `v2`): never an id, a token or a name taken from a
 /// page. At most 8 segments; `None` when the first is not one.
@@ -1035,13 +1048,7 @@ fn raise_sessions(
             "anon".to_owned()
         };
         let endpoint = tracked.endpoint.clone();
-        let follow_up = safe_host(&endpoint.host).then(|| {
-            let filter = words_prefix(&endpoint.template).map_or_else(
-                || format!("host:{}", endpoint.host),
-                |p| format!("host:{} path:{p}", endpoint.host),
-            );
-            format!("teapot authz compare {filter} --sessions {which}")
-        });
+        let follow_up = safe_host(&endpoint.host).then(|| compare_follow_up(&endpoint, &which));
         let lead = LeadOut {
             title: format!("`{name}` takes different values in different sessions"),
             detail: format!(
@@ -1145,8 +1152,11 @@ fn judge_bundles(
                         format!("{host}:{port}")
                     };
                     format!(
-                        "teapot requests send GET {}://{authority}{p}",
-                        bundle.endpoint.scheme
+                        "teapot requests send GET {}",
+                        teapot_api::shell::word(&format!(
+                            "{}://{authority}{p}",
+                            bundle.endpoint.scheme
+                        ))
                     )
                 })
             } else {

@@ -44,6 +44,7 @@
 //! [`refused::refusable_listener`] and [`refused::RefusedPort::replacing`] for
 //! a peer that serves for a while and then dies (bn-2wsm).
 
+pub mod printed;
 pub mod refused;
 
 use std::ffi::{OsStr, OsString};

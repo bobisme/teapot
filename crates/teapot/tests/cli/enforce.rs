@@ -434,7 +434,7 @@ impl Lab {
         let exe = std::env::current_exe().expect("exe");
         let quote = |args: Vec<OsString>| {
             args.iter()
-                .map(|a| format!("'{}'", a.to_string_lossy().replace('\'', "'\\''")))
+                .map(|a| teapot_api::shell::word(&a.to_string_lossy()))
                 .collect::<Vec<_>>()
                 .join(" ")
         };

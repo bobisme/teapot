@@ -493,7 +493,7 @@ fn real_playpen_spend_writes_the_ledger_and_the_witness() {
     let exe = std::env::current_exe().expect("exe");
     let launcher = role_command(&exe, "role_spend_launcher", &dir)
         .iter()
-        .map(|a| format!("'{}'", a.to_string_lossy().replace('\'', "'\\''")))
+        .map(|a| teapot_api::shell::word(&a.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(" ");
     let script = format!(

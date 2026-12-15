@@ -323,7 +323,7 @@ fn keep_until(error: CommandError, mac: &Macro, until: Option<u32>) -> CommandEr
     let (Some(until), Some(fix)) = (until, error.fix_line()) else {
         return error;
     };
-    let head = format!("teapot macros run {}", mac.name);
+    let head = format!("teapot macros run {}", teapot_api::shell::word(&mac.name));
     let text = fix.as_str();
     if text.starts_with(&format!("{head} ")) && !text.contains(" --until ") {
         return error.with_fix(fix.with_tail_ids("--until {}", &[&until]));

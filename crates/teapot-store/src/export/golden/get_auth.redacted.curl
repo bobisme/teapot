@@ -5,7 +5,7 @@ curl \
   --globoff \
   --path-as-is \
   --http1.1 \
-  -X 'GET' \
+  -X GET \
   --url 'https://api.example.com/api/items?page=2&access_token=[REDACTED]' \
   -H 'Host: api.example.com' \
   -H 'Authorization: Bearer [REDACTED]' \

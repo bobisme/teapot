@@ -719,17 +719,7 @@ fn command_line(info: &CommandInfo, args: &Value, preview: bool) -> String {
     let Value::Object(map) = args else {
         return line;
     };
-    let quote = |text: &str| {
-        if !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./:=@,+%".contains(c))
-        {
-            text.to_owned()
-        } else {
-            format!("'{}'", text.replace('\'', "'\\''"))
-        }
-    };
+    let quote = crate::shell::word;
     let words = |value: &Value| -> Vec<String> {
         match value {
             Value::String(s) => vec![quote(s)],

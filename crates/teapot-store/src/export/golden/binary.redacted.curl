@@ -5,11 +5,11 @@ curl \
   --globoff \
   --path-as-is \
   --http1.1 \
-  -X 'PUT' \
-  --url 'http://files.test/blob' \
+  -X PUT \
+  --url http://files.test/blob \
   -H 'Host: files.test' \
   -H 'Content-Type: application/octet-stream' \
-  -H 'User-Agent:' \
-  -H 'Accept:' \
-  -H 'Expect:' \
+  -H User-Agent: \
+  -H Accept: \
+  -H Expect: \
   --data-binary '[REDACTED]'

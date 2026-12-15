@@ -4,7 +4,7 @@ curl \
   --globoff \
   --path-as-is \
   --http1.1 \
-  -X 'GET' \
+  -X GET \
   --url 'https://api.example.com/api/items?page=2&access_token=tok-abc-123' \
   -H 'Host: api.example.com' \
   -H 'Authorization: Bearer abc.def.ghi-123456' \

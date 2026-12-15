@@ -587,11 +587,10 @@ fn untrusted_advice(row: &ScriptRow) -> Advice {
         AdviceLevel::Warn,
         "script-untrusted",
         format!(
-            "{}: {}; check it with `teapot scripts trust {} --dry-run`, then run `teapot scripts trust {}`",
+            "{}: {}; check it with `teapot scripts trust {name} --dry-run`, then run `teapot scripts trust {name}`",
             row.name,
             row.note.as_deref().unwrap_or("not trusted"),
-            row.name,
-            row.name
+            name = teapot_api::shell::word(&row.name),
         ),
     )
 }

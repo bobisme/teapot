@@ -144,7 +144,7 @@ pub const SURFACE: Surface = Surface {
             "teapot-engine/tests/lab/leads.rs",
         ),
         (
-            "teapot requests send GET {}://{}{}",
+            "teapot requests send GET {}",
             "teapot-engine/tests/lab/leads.rs",
         ),
     ],

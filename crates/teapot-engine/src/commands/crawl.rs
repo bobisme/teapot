@@ -65,7 +65,7 @@ use time::OffsetDateTime;
 
 use super::Offline;
 use super::browser::{CrawlBrowser, crawl_browser};
-use super::flows::{filter_error, open_reader, query_error, shell_word};
+use super::flows::{filter_error, open_reader, query_error};
 use super::jobs::{
     JobsCtx, Live as LiveJobs, challenge_advice, challenge_error, challenge_result, counters_shown,
 };
@@ -1732,18 +1732,17 @@ impl Handler<Offline> for CrawlStatus {
 /// login restores it. A redirect to a sign-in page on its own is weaker
 /// evidence (a link to the sign-in page answers the same): with no rule it
 /// is reported as a warning and nothing is marked.
-mod logged_out {
+pub(crate) mod logged_out {
     use teapot_api::commands::crawl::CrawlReport;
     use teapot_api::registry::{Advice, AdviceLevel, ArgClass, CommandLine};
     use teapot_core::session::SessionRef;
 
-    use super::shell_word;
     use crate::sessions::Sessions;
 
     /// The session's rule judges every answer.
     pub(super) const RULE: &str = "rule";
     /// The session has no logged-out rule.
-    pub(super) const NOT_CONFIGURED: &str = "not-configured";
+    pub const NOT_CONFIGURED: &str = "not-configured";
     /// No session, or `anon`: no login to lose.
     pub(super) const NO_SESSION: &str = "no-session";
 
@@ -1765,9 +1764,9 @@ mod logged_out {
     }
 
     /// The note a crawl as a session with no logged-out rule starts with.
-    pub(super) fn undetected(session: Option<&str>, detection: &str) -> Option<Advice> {
+    pub fn undetected(session: Option<&str>, detection: &str) -> Option<Advice> {
         let name = session.filter(|_| detection == NOT_CONFIGURED)?;
-        let word = shell_word(name);
+        let word = teapot_api::shell::word(name);
         Some(
             Advice::new(
                 AdviceLevel::Info,
@@ -1780,7 +1779,7 @@ mod logged_out {
             )
             .with_command(CommandLine::with_classed(
                 "teapot sessions check {} --save",
-                &[(ArgClass::Filter, &word)],
+                &[(ArgClass::Filter, &name)],
             )),
         )
     }

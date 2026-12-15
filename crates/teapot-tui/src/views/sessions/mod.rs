@@ -1127,7 +1127,7 @@ fn check_line(name: &str, envelope: &Envelope) -> String {
         let _ = write!(
             line,
             " · proposed rule: {proposed} (teapot sessions check {} --save writes it)",
-            c.name
+            teapot_api::shell::word(&c.name)
         );
     }
     line

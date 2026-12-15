@@ -111,7 +111,7 @@ impl Disabled {
             DisabledWhy::Off => "switched off".to_owned(),
             DisabledWhy::Unapproved => format!(
                 "not approved for this project, so its file is not read; approve it with `teapot rules approve {}`",
-                self.name
+                teapot_api::shell::word(&self.name)
             ),
             DisabledWhy::Invalid(e) => format!("does not compile: {e}"),
         };

@@ -166,3 +166,4 @@ mod m6_5_proxy_qr;
 // bn-1n7m: --remote over ssh.
 mod fake_ssh;
 mod m6_5_remote;
+mod quoting;

@@ -589,12 +589,13 @@ fn undeclared_notice(
     let advice: Vec<Advice> = named
         .iter()
         .map(|name| {
+            let word = teapot_api::shell::word(name);
             let message = macro_fields
                 .get(*name)
                 .and_then(fields_words)
                 .map_or_else(
                     || format!(
-                        "own-data needs a declared identity for {name}: `teapot sessions set {name} --identity NAME,EMAIL,ID` (until then such a page keeps its class)"
+                        "own-data needs a declared identity for {name}: `teapot sessions set {word} --identity NAME,EMAIL,ID` (until then such a page keeps its class)"
                     ),
                     |(fields, one)| {
                         let (it, values) = if one {
@@ -603,7 +604,7 @@ fn undeclared_notice(
                             ("them", "<value>,<value>")
                         };
                         format!(
-                            "own-data needs a declared identity for {name}: the login macro sends {fields}: declare {it} with `teapot sessions set {name} --identity {values}` (until then such a page keeps its class)"
+                            "own-data needs a declared identity for {name}: the login macro sends {fields}: declare {it} with `teapot sessions set {word} --identity {values}` (until then such a page keeps its class)"
                         )
                     },
                 );

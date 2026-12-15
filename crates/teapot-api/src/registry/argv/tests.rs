@@ -43,8 +43,11 @@ fn words_split_like_a_shell() {
         (LineErrorKind::Unclosed('\''), 2..4)
     );
     assert_eq!(split("").expect("empty").len(), 0);
-    for word in ["", "a b", "it's", r#"x"y\z"#, "plain"] {
-        assert_eq!(texts(&shell_quote(word)), [word], "{word:?}");
+    // The one quoting rule (`shell::word`) is read back by the `:` line.
+    for word in [
+        "", "a b", "it's", r#"x"y\z"#, "plain", "a;id", "$(id)", "a\nb", "'", "\\", "=x", "a\\'b",
+    ] {
+        assert_eq!(texts(&crate::shell::word(word)), [word], "{word:?}");
     }
 }
 
@@ -395,7 +398,7 @@ fn a_line_error_withholds_a_credential_header_pair_in_any_shape() {
         r#"{"Authorization": "Digest realm=\"L2r\\\" nonce=L3n\", response=\"L4p\""}"#,
         r#"{"Authorization": "Digest username=L1u, realm=L2r, nonce=L3n, response=L4p"#,
     ] {
-        let line = format!("flows show 1 {}", super::shell_quote(word));
+        let line = format!("flows show 1 {}", crate::shell::word(word));
         let e = c.parse_line(&line).expect_err("refused");
         assert!(matches!(e.kind, LineErrorKind::Extra(_)), "{line}: {e:?}");
         let shown = format!("{e} {:?}", e.kind);
@@ -424,7 +427,7 @@ fn a_line_error_withholds_an_escaped_header_name_and_bare_digest_parameters() {
         r#"{"Auth\qrization": "Digest username=L1u, realm=L2r, nonce=L3n, response=L4p"}"#,
         r#"Digest username="L1u", realm="L2r", nonce="L3n", response="L4p""#,
     ] {
-        let line = format!("flows show 1 {}", super::shell_quote(word));
+        let line = format!("flows show 1 {}", crate::shell::word(word));
         let e = c.parse_line(&line).expect_err("refused");
         assert!(matches!(e.kind, LineErrorKind::Extra(_)), "{line}: {e:?}");
         let shown = format!("{e} {:?}", e.kind);
@@ -447,7 +450,7 @@ fn a_line_error_withholds_a_bare_colon_pair_of_any_sensitive_name() {
             // `_csrf` with a dash would be a flag.
             format!("{}: L9val", name.trim_start_matches('_').replace('_', "-")),
         ] {
-            let line = format!("flows show 1 {}", super::shell_quote(&word));
+            let line = format!("flows show 1 {}", crate::shell::word(&word));
             let e = c.parse_line(&line).expect_err("refused");
             assert!(matches!(e.kind, LineErrorKind::Extra(_)), "{line}: {e:?}");
             let shown = format!("{e} {:?}", e.kind);
@@ -470,7 +473,7 @@ fn a_line_error_withholds_a_key_across_lines_or_over_the_cap() {
         format!("{{\"password{}\": \"L8val\"}}", "x".repeat(300)),
         format!("{{\"{long_plain}\": \"L8val\"}}"),
     ] {
-        let line = format!("flows show 1 {}", super::shell_quote(&word));
+        let line = format!("flows show 1 {}", crate::shell::word(&word));
         let e = c.parse_line(&line).expect_err("refused");
         assert!(matches!(e.kind, LineErrorKind::Extra(_)), "{line}: {e:?}");
         let shown = format!("{e} {:?}", e.kind);
@@ -494,7 +497,7 @@ fn a_line_error_withholds_a_header_value_on_the_next_line() {
         "Cookie:\nsid=Z10tok",
         "Authorization: Digest username=\"u\",\n  response=\"Z10tok\"",
     ] {
-        let line = format!("flows show 1 {}", super::shell_quote(word));
+        let line = format!("flows show 1 {}", crate::shell::word(word));
         let e = c.parse_line(&line).expect_err("refused");
         let shown = format!("{e} {:?}", e.kind);
         assert!(!shown.contains("Z10tok"), "{line}: {shown}");
@@ -513,7 +516,7 @@ fn a_line_error_never_repeats_a_userinfo_secret() {
     let c = catalog();
     eprintln!("sample offset {}", scan::sample_offset());
     let parsed = scan::userinfo_failures(false, |text| {
-        let line = format!("flows show 1 {}", super::shell_quote(text));
+        let line = format!("flows show 1 {}", crate::shell::word(text));
         let e = c.parse_line(&line).expect_err("refused");
         format!("{e} {:?}", e.kind)
     });

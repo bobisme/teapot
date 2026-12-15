@@ -530,6 +530,17 @@ pub(super) fn mark_followed(ctx: &EngineCtx, rows: &mut [ScriptRow]) {
     }
 }
 
+/// The fix that shows what trusting `wanted` would do: `teapot scripts trust
+/// NAME... --dry-run`, each name one quoted word.
+fn dry_run_fix(wanted: &[String]) -> CommandLine {
+    wanted
+        .iter()
+        .fold(CommandLine::fixed("teapot scripts trust"), |line, name| {
+            line.with_tail_classed("{}", &[(ArgClass::Filter, name)])
+        })
+        .with_tail("--dry-run")
+}
+
 async fn trust<C: TrustCtx>(
     ctx: &C,
     args: ScriptsTrustArgs,
@@ -546,6 +557,7 @@ async fn trust<C: TrustCtx>(
         )
         .with_fix("teapot scripts trust --help"));
     }
+
     let wanted = names(&args.names)?;
     let pinned = pins(&args.digest)?;
     if args.changed && !args.dry_run && pinned.is_empty() {
@@ -553,7 +565,7 @@ async fn trust<C: TrustCtx>(
             "digest-required",
             "--changed re-trusts exactly the revision whose diff you read: give its --digest from --dry-run; nothing was trusted",
         )
-        .with_fix(CommandLine::with_classed("teapot scripts trust {} --dry-run", &[(ArgClass::Filter, &wanted.join(" "))])));
+        .with_fix(dry_run_fix(&wanted)));
     }
     let (store, dir) = ctx.script_trust()?;
     let kept = Texts::new(&store.state_dir());
@@ -577,10 +589,10 @@ async fn trust<C: TrustCtx>(
                 "give one --digest per script name, in the order of the names ({} names, {} digests); `teapot scripts trust {}{form}`; nothing was trusted",
                 wanted.len(),
                 pinned.len(),
-                wanted.join(" "),
+                teapot_api::shell::line(&wanted),
             ),
         )
-        .with_fix(CommandLine::with_classed("teapot scripts trust {} --dry-run", &[(ArgClass::Filter, &wanted.join(" "))])));
+        .with_fix(dry_run_fix(&wanted)));
     }
     for (at, name) in wanted.iter().enumerate() {
         let file = find(&found, name)?;

@@ -2581,7 +2581,7 @@ where
         match observed {
             Ok(Some(notice)) => {
                 let line = notice.line();
-                tracing::info!(host = notice.host(), command = %format!("teapot clearances drop {}", notice.host()), "stored browser clearance");
+                tracing::info!(host = notice.host(), command = %format!("teapot clearances drop {}", teapot_api::shell::word(notice.host())), "stored browser clearance");
                 Self::capture(
                     self.cx,
                     self.ctx.relay.capture_give_up,

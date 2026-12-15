@@ -288,19 +288,23 @@ fn shown(mac: &Macro, loaded: &Loaded, file: String, last: Option<LastRun>) -> M
         .map(|(session, _)| session)
         .collect();
     named.dedup();
+    let macro_word = teapot_api::shell::word(&mac.name);
     let (verify, why) = match named.as_slice() {
         [] => (
-            format!("`teapot macros verify {}`", mac.name),
+            format!("`teapot macros verify {macro_word}`"),
             String::new(),
         ),
         [one] => (
-            format!("`teapot macros verify {} --session {one}`", mac.name),
+            format!(
+                "`teapot macros verify {macro_word} --session {}`",
+                teapot_api::shell::word(one)
+            ),
             format!(
                 "; the macro names the secrets of session {one}, so it runs only as that session"
             ),
         ),
         many => (
-            format!("`teapot macros verify {} --session SESSION`", mac.name),
+            format!("`teapot macros verify {macro_word} --session SESSION`"),
             format!(
                 "; the macro names the secrets of sessions {}: select the session it was made for",
                 many.join(", ")

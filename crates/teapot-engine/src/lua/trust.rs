@@ -75,7 +75,7 @@ pub enum Verdict {
 /// Why a project script does not run, with the command that fixes it.
 #[must_use]
 pub fn untrusted_message(name: &str, changed: bool) -> String {
-    let name = name.escape_debug();
+    let name = teapot_api::shell::word(name);
     if changed {
         format!(
             "it changed since it was trusted, so it is not loaded; to run the new revision, check it and trust it: teapot scripts trust {name} --dry-run, then teapot scripts trust {name} (and teapot scripts reload in a running engine)"

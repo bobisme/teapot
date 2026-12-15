@@ -4,8 +4,8 @@ curl \
   --globoff \
   --path-as-is \
   --http1.1 \
-  -X 'GET' \
-  --url 'http://dup.test/dup' \
+  -X GET \
+  --url http://dup.test/dup \
   -H 'Host: dup.test' \
   -H 'X-Dup: 1' \
   -H 'Accept: text/html' \
@@ -14,4 +14,4 @@ curl \
   -H 'Cookie: a=1' \
   -H 'Cookie: b=2' \
   -H 'X-Empty;' \
-  -H 'User-Agent:'
+  -H User-Agent:

@@ -690,11 +690,6 @@ fn export(host: &impl CaHost, args: &CaExportArgs) -> Result<Reply<CaExported>, 
 
 // ---- ca install ----------------------------------------------------------
 
-/// `text` as one shell word in single quotes.
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
-
 /// Said with every set of install steps: the risk of the trust, and the way out.
 const TRUST_WARNING: &str = "Anyone who holds the teapot CA private key can forge TLS certificates for every site, wherever this root is trusted. Install it only where you need it, keep the teapot data directory private, and remove the root when you are done (each target lists its removal commands, which act only on this exact certificate: Linux and NSS stores are matched by full SHA-256, macOS by the certificate's exact SHA-1 hash, and Windows is manual; `teapot ca removal` prints them for every platform). `teapot browser` needs no install: it trusts the CA by key pin in a throwaway profile.";
 
@@ -764,7 +759,7 @@ fn fedora_file(root: &Root) -> String {
 }
 
 fn linux_steps(cert: &str, root: &Root) -> Vec<Step> {
-    let nssdb = r#""$HOME/.pki/nssdb""#;
+    let nssdb = removal::NSSDB;
     let chromium = vec![
         r#"mkdir -p "$HOME/.pki/nssdb""#.to_owned(),
         format!("[ -f {nssdb}/cert9.db ] || certutil -d sql:{nssdb} -N --empty-password"),
@@ -877,7 +872,7 @@ fn install(
     let store = host.ca_store()?;
     let ca = load(&store)?;
     let cert_path = store.cert_path();
-    let cert = shell_quote(&cert_path.to_string_lossy());
+    let cert = teapot_api::shell::word(&cert_path.to_string_lossy());
     let root = Root::from_der(ca.cert_der().as_ref());
     let (name, steps) = steps_for(args.platform, &cert, &root);
     let removal = removal_groups(&cert, &root);
@@ -945,7 +940,7 @@ fn removal(
     })?;
     CertFacts::from_der(&path, &der)?;
     let root = Root::from_der(&der);
-    let cert = shell_quote(&path.to_string_lossy());
+    let cert = teapot_api::shell::word(&path.to_string_lossy());
     let steps = CaRemovalSteps {
         certificate_path: path.display().to_string(),
         fingerprint_sha256: fingerprint(&der),
@@ -1062,7 +1057,9 @@ fn regenerate(
     let engine_updated = host.adopt(&Arc::new(ca));
     let mut warning = REGENERATE_WARNING.to_owned();
     let removal = match (&retired, &old) {
-        (Some((path, root)), _) => removal_groups(&shell_quote(&path.to_string_lossy()), root),
+        (Some((path, root)), _) => {
+            removal_groups(&teapot_api::shell::word(&path.to_string_lossy()), root)
+        }
         (None, Err(why)) => {
             let _ = write!(
                 warning,

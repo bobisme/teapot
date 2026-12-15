@@ -405,7 +405,7 @@ fn the_reproduction_prints_as_text_and_as_json_complete_with_a_notice_on_stderr(
         text.contains("teapot requests send \\\n  GET \\\n"),
         "{text}"
     );
-    assert!(text.contains("--session 'none'"), "{text}");
+    assert!(text.contains("--session none"), "{text}");
     assert!(text.contains("curl "), "{text}");
     // The notice is on standard error, and not in the result.
     let notice = stderr(&out);
@@ -460,7 +460,7 @@ fn a_finding_that_was_not_minimised_reproduces_from_its_evidence_and_says_so() {
         r["teapot"]
             .as_str()
             .expect("teapot")
-            .contains("--session 'alice'")
+            .contains("--session alice")
     );
     let notice = advice(&value, "not-minimised").expect("not-minimised");
     assert!(

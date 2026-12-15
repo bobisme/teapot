@@ -179,7 +179,7 @@ impl World {
 
     /// The `--project` word the remote shell is given.
     fn quoted_project(&self) -> String {
-        format!("'{}'", self.project_text())
+        shell::word(&self.project_text())
     }
 }
 
@@ -540,7 +540,7 @@ fn write_fixture(world: &World, dir: &Path, port: u16) {
     fs::copy(dir.join("user_key.pub"), dir.join("authorized_keys")).expect("authorized keys");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_teapot"), dir.join("remote-bin/teapot"))
         .expect("link teapot");
-    let quote = |p: &Path| format!("'{}'", p.display());
+    let quote = |p: &Path| shell::word(&p.to_string_lossy());
     let session = format!(
         "#!/bin/sh\nexport PATH={}:/usr/bin:/bin\nexport HOME={}\nexport XDG_RUNTIME_DIR={}\nexport XDG_DATA_HOME={}\nexport XDG_STATE_HOME={}\nunset XDG_CACHE_HOME TEAPOT_FORMAT\nexec /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
         quote(&dir.join("remote-bin")),

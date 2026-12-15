@@ -4,9 +4,9 @@
 http \
   --ignore-stdin \
   --path-as-is \
-  'GET' \
-  'http://old.test/old' \
-  'User-Agent:' \
-  'Accept:' \
-  'Accept-Encoding:' \
-  'Connection:'
+  GET \
+  http://old.test/old \
+  User-Agent: \
+  Accept: \
+  Accept-Encoding: \
+  Connection:

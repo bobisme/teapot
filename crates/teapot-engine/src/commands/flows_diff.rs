@@ -282,7 +282,7 @@ fn warnings(diff: &FlowDiff, a: FlowId, b: FlowId) -> Vec<Advice> {
 
 /// The one label for an edited flow: which form of the request was
 /// compared and how to see the other. `None` when neither was edited.
-fn request_note(
+pub(crate) fn request_note(
     args: &FlowsDiffArgs,
     flows: [(FlowId, bool, RequestRepresentation); 2],
 ) -> Option<String> {
@@ -296,8 +296,8 @@ fn request_note(
     }
     let edited_flows = format!("flow {}", edited.join(" and "));
     let (a, b) = (
-        super::flows::shell_word(&args.a),
-        super::flows::shell_word(&args.b),
+        teapot_api::shell::word(&args.a),
+        teapot_api::shell::word(&args.b),
     );
     let sent_label = |representation| match representation {
         RequestRepresentation::PhysicalUpstream => "physical upstream request",

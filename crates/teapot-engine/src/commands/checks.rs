@@ -115,6 +115,7 @@ fn registry_advice<T>(mut reply: Reply<T>, registry: &Registry) -> Reply<T> {
     }
     for u in registry.unregistered() {
         let name = u.id.name.escape_debug();
+        let word = teapot_api::shell::word(&u.id.name);
         let file =
             u.id.path
                 .as_ref()
@@ -124,7 +125,7 @@ fn registry_advice<T>(mut reply: Reply<T>, registry: &Registry) -> Reply<T> {
                 AdviceLevel::Warn,
                 "checks-untrusted",
                 format!(
-                    "project script `{name}`{file} is {}: it is not loaded, so none of its checks is registered; check it with `teapot scripts trust {name} --dry-run`",
+                    "project script `{name}`{file} is {}: it is not loaded, so none of its checks is registered; check it with `teapot scripts trust {word} --dry-run`",
                     if *changed {
                         "changed since it was trusted"
                     } else {

@@ -546,8 +546,9 @@ pub enum SessionSendError {
     Send(#[from] SendError),
     /// The session is paused (logged out again straight after a login).
     #[error(
-        "session {name} is paused ({reason}){}; nothing was sent; `teapot sessions show {name}` has the evidence",
-        evidence_text(.evidence)
+        "session {name} is paused ({reason}){}; nothing was sent; `teapot sessions show {}` has the evidence",
+        evidence_text(.evidence),
+        teapot_api::shell::word(.name)
     )]
     Paused {
         /// The session.

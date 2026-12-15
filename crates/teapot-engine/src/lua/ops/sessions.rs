@@ -372,7 +372,8 @@ async fn probe(
             if let Some(rule) = &checked.proposed {
                 let _ = write!(
                     text,
-                    "; proposed rule `{rule}` (`teapot sessions check {session} --save` writes it)"
+                    "; proposed rule `{rule}` (`teapot sessions check {} --save` writes it)",
+                    teapot_api::shell::word(session.as_str())
                 );
             } else if let Some(why) = &checked.why {
                 let _ = write!(text, "; {why}");

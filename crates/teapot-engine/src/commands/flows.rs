@@ -201,23 +201,6 @@ pub(crate) fn open_reader(ctx: &impl ProjectCtx) -> Result<FlowReader, CommandEr
     Ok(reader)
 }
 
-/// Single-quotes `word` for a POSIX shell, unless it needs no quotes.
-pub(super) fn shell_word(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b',' | b'=' | b'+' | b'%'
-                )
-        });
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
-}
-
 /// Parses the filter words. A parse error is a usage error that names the
 /// column, the offending text, the nearest valid name, and shows the filter
 /// with the offending text marked `»…«` (error messages are one line).

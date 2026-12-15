@@ -490,13 +490,16 @@ impl ScopeEntry {
     #[must_use]
     pub fn add_command(&self) -> String {
         // (the parts: `add_parts`)
-        let mut out = format!("teapot scope add {}", shell_word(&self.target_text()));
+        let mut out = format!(
+            "teapot scope add {}",
+            crate::shell::word(&self.target_text())
+        );
         if matches!(self.host, HostPattern::WithSubdomains(_)) {
             out.push_str(" --subdomains");
         }
         if self.path.as_str() != DEFAULT_PATH {
             out.push_str(" --path ");
-            out.push_str(&shell_word(self.path.as_str()));
+            out.push_str(&crate::shell::word(self.path.as_str()));
         }
         out
     }
@@ -521,20 +524,6 @@ const fn default_port(scheme: Scheme) -> Option<u16> {
     match scheme {
         Scheme::Http => Some(80),
         Scheme::Https => Some(443),
-    }
-}
-
-/// `word` as one shell word: as is when it holds only characters no shell
-/// treats specially, else single-quoted with `'` escaped.
-fn shell_word(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-:/@%+=,".contains(&b));
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 

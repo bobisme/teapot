@@ -643,11 +643,6 @@ fn install_prints_steps_and_changes_nothing() {
 }
 
 #[test]
-fn install_quotes_a_hostile_path() {
-    assert_eq!(super::shell_quote("/a b/it's"), r"'/a b/it'\''s'");
-}
-
-#[test]
 fn install_without_a_ca_says_so() {
     let host = TestHost::new();
     let sink = Arc::new(MemorySink::new());
@@ -1279,7 +1274,7 @@ fn nss_removal_acts_only_on_the_matching_certificate_under_every_name() {
     ]);
 
     let removal = super::removal::linux_removal(
-        &super::shell_quote(&ours.display().to_string()),
+        &teapot_api::shell::word(&ours.display().to_string()),
         &super::Root::from_der(root.cert_der().as_ref()),
     );
     let chromium = removal
@@ -1998,7 +1993,7 @@ fn install_never_overwrites_another_certificate_in_nss() {
     fs::write(&theirs, other.cert_pem()).expect("theirs");
     let steps = super::steps_for(
         teapot_api::commands::ca::Platform::Linux,
-        &super::shell_quote(&ours.display().to_string()),
+        &teapot_api::shell::word(&ours.display().to_string()),
         &model,
     )
     .1;
@@ -2037,7 +2032,11 @@ fn install_never_overwrites_another_certificate_in_nss() {
     nss_new(&fresh);
     let out = bash_with(
         &super::removal::nss_install(
-            &format!("\"{}\"", fresh.display()),
+            // A literal word must be written in the source; this test's
+            // directory is known only now, so it is leaked once.
+            teapot_core::shell::Literal::new(Box::leak(
+                format!("\"{}\"", fresh.display()).into_boxed_str(),
+            )),
             &model.nick,
             &format!("\"{}\"", ours.display()),
             &model,
@@ -2071,7 +2070,7 @@ fn install_never_overwrites_an_anchor_file() {
     let sudo = bin.join("sudo");
     fs::write(&sudo, "#!/bin/sh\nexec \"$@\"\n").expect("sudo");
     fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).expect("mode");
-    let quoted = super::shell_quote(&ours.display().to_string());
+    let quoted = teapot_api::shell::word(&ours.display().to_string());
     let target = dir.join("teapot-ca-x.crt");
     let command = super::removal::file_install(&quoted, &target.display().to_string(), &model);
     let run = || bash_with(&command, "", &dir, Some(&bin));
@@ -2127,7 +2126,7 @@ fn install_refuses_every_target_when_the_certificate_file_changed() {
     }
     let file = home.join("teapot-ca.pem");
     fs::write(&file, root.cert_pem()).expect("ours");
-    let quoted = super::shell_quote(&file.display().to_string());
+    let quoted = teapot_api::shell::word(&file.display().to_string());
     let linux = super::steps_for(teapot_api::commands::ca::Platform::Linux, &quoted, &model).1;
     let mac = super::steps_for(teapot_api::commands::ca::Platform::Macos, &quoted, &model).1;
     // The commands were printed for our root; the file is now another one.
@@ -2233,7 +2232,7 @@ fn removal_refuses_a_swapped_certificate_file_for_arch_and_macos() {
     }
     let file = home.join("old.pem");
     fs::write(&file, root.cert_pem()).expect("old");
-    let quoted = super::shell_quote(&file.display().to_string());
+    let quoted = teapot_api::shell::word(&file.display().to_string());
     let groups = super::removal::removal_groups(&quoted, &model);
     fs::write(&file, other.cert_pem()).expect("swap");
     let mut ran = 0;
@@ -2324,7 +2323,7 @@ fn a_mutation_that_exits_zero_never_prints_removed_unless_the_reread_says_absent
     fs::write(&file, root.cert_pem()).expect("old");
     let bundle = dir.join("bundle.pem");
     fs::write(&bundle, root.cert_pem()).expect("bundle");
-    let quoted = super::shell_quote(&file.display().to_string());
+    let quoted = teapot_api::shell::word(&file.display().to_string());
     let groups = super::removal::removal_groups(&quoted, &model);
     let commands = |platform: &str, target: &str| -> Vec<String> {
         groups
@@ -2393,5 +2392,28 @@ fn a_mutation_that_exits_zero_never_prints_removed_unless_the_reread_says_absent
                 }
             }
         }
+    }
+}
+
+/// bn-12nr: the removal script names a file the way the shell here reads it.
+/// A file path with each shell metacharacter in it is one word in sh, bash and
+/// zsh, and nothing but the script's own commands runs (the `printed_quoting`
+/// table has the other sites; this one needs the engine's private `Root`).
+#[test]
+fn removal_reads_a_hostile_file_path_as_one_word_in_every_posix_shell() {
+    let der = [0x30_u8, 0x03, 0x02, 0x01, 0x01];
+    let root = super::Root::from_der(&der);
+    for &path in teapot_test_support::printed::HOSTILE {
+        // The script's own `echo` reads a backslash as an escape in some
+        // shells; that is the script's business, not the quoting's.
+        if path.contains('\\') {
+            continue;
+        }
+        let script = super::removal::remove_files(&[path.to_owned()], &root);
+        teapot_test_support::printed::assert_output(
+            &script,
+            format!("not present: {path}\n").as_bytes(),
+            true,
+        );
     }
 }

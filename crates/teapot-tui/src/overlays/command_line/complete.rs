@@ -10,7 +10,8 @@
 
 use teapot_api::registry::ArgSpec;
 use teapot_api::registry::ValueType;
-use teapot_api::registry::argv::{Catalog, Slot, shell_quote};
+use teapot_api::registry::argv::{Catalog, Slot};
+use teapot_api::shell::word as shell_word;
 
 use crate::overlays::completion::{self, Candidate, Completion, SeenValues};
 
@@ -90,7 +91,7 @@ fn values(spec: &ArgSpec, current: &str, seen: &SeenValues) -> Option<Vec<Candid
     let simple = |list: Vec<&str>| {
         list.into_iter()
             .filter(|v| v.starts_with(current) && *v != current)
-            .map(|v| Candidate::new(v, format!("{} ", shell_quote(v))))
+            .map(|v| Candidate::new(v, format!("{} ", shell_word(v))))
             .collect::<Vec<_>>()
     };
     match &spec.value {
@@ -115,9 +116,9 @@ fn values(spec: &ArgSpec, current: &str, seen: &SeenValues) -> Option<Vec<Candid
                     let word = word.trim_end();
                     let label = cand.label.clone();
                     let insert = if cand.insert.ends_with(' ') {
-                        format!("{} ", shell_quote(word))
+                        format!("{} ", shell_word(word))
                     } else {
-                        shell_quote(word)
+                        shell_word(word)
                     };
                     Candidate::new(label, insert).detail(cand.detail.clone())
                 })

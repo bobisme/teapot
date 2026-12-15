@@ -768,3 +768,16 @@ fn the_hooks_column_tells_a_bundled_check_from_a_verified_zero() {
         "{text}"
     );
 }
+
+/// bn-12nr: the trust command the view prints for a script is quoted by the
+/// one shell rule. A script name with each shell metacharacter in it comes
+/// back from sh, bash, zsh and fish as one word, and nothing else runs.
+#[test]
+fn the_trust_command_reads_a_hostile_script_name_as_one_word_in_every_shell() {
+    for &name in teapot_test_support::printed::HOSTILE {
+        let row: teapot_api::commands::scripts::ScriptRow =
+            serde_json::from_value(script(name, "project", "untrusted")).expect("a script row");
+        let line = teapot_tui::views::scripts::trust_command(&row, None);
+        teapot_test_support::printed::assert_words(&line, &["scripts", "trust", name]);
+    }
+}

@@ -195,13 +195,13 @@ fn colon_hex(bytes: &[u8]) -> String {
 fn on_a_terminal(w: &World, args: &[&str]) -> Output {
     let template = w.command(args);
     let mut words = vec![format!(
-        "exec timeout --kill-after=1s 20s '{}'",
-        env!("CARGO_BIN_EXE_teapot")
+        "exec timeout --kill-after=1s 20s {}",
+        teapot_api::shell::word(env!("CARGO_BIN_EXE_teapot"))
     )];
     words.extend(
         template
             .get_args()
-            .map(|a| format!("'{}'", a.to_string_lossy())),
+            .map(|a| teapot_api::shell::word(&a.to_string_lossy())),
     );
     let mut run = Command::new("script");
     run.args(["-qec", &words.join(" "), "/dev/null"])

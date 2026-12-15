@@ -545,23 +545,6 @@ pub fn split(line: &str) -> Result<Vec<Word>, LineError> {
     Ok(words)
 }
 
-/// `word` as one shell word: single-quoted when it has a blank, a quote or a
-/// backslash in it. [`split`] gives `word` back.
-#[must_use]
-pub fn shell_quote(word: &str) -> String {
-    if word.is_empty() {
-        return "''".to_owned();
-    }
-    if word
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\'))
-    {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    } else {
-        word.to_owned()
-    }
-}
-
 /// A command list the grammar cannot use. A programming error in a
 /// declaration, caught by the tests.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

@@ -570,7 +570,7 @@ impl SessionsView {
             SessionLine::MoreEvidence(_, n) => (
                 format!(
                     "    … and {n} more evidence flows (teapot sessions show {})",
-                    row.name
+                    teapot_api::shell::word(&row.name)
                 ),
                 Role::Muted,
             ),

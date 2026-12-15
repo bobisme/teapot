@@ -151,7 +151,7 @@ fn id_of(flag: &str) -> String {
 
 fn quote(args: &[OsString]) -> String {
     args.iter()
-        .map(|a| format!("'{}'", a.to_string_lossy().replace('\'', "'\\''")))
+        .map(|a| teapot_api::shell::word(&a.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(" ")
 }

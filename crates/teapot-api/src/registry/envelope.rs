@@ -155,23 +155,6 @@ fn fill(template: &'static str, values: &[String]) -> String {
     out
 }
 
-/// Single-quotes `word` for a POSIX shell, unless it needs no quotes.
-fn quote(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b',' | b'=' | b'+' | b'%'
-                )
-        });
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
-}
-
 /// A `String` is not a command line (compile-time guard; hidden, since the
 /// docs of [`CommandLine`] are the schema's description):
 ///
@@ -316,7 +299,7 @@ impl CommandLine {
                 let v = v.to_string();
                 let recorded = super::redaction::text_for_line(*class, &v);
                 redacted |= recorded != v;
-                quote(&recorded)
+                crate::shell::word(&recorded)
             })
             .collect();
         Self {
