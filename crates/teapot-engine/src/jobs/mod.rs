@@ -109,7 +109,12 @@
 //! sender attaches it to that solve
 //! (`clearance::jobs::CoalescingSolver::attach`). The one retry of a solve
 //! that recorded a clearance is admitted past a count stop
-//! ([`JobRef::admit_cleared_retry`]), never past any other.
+//! ([`JobRef::admit_cleared_retry`]), never past any other. So are
+//! (bn-14ag) the solve browser's own requests to the host of the job's
+//! running solve: the engine marks the reference the solve's listener
+//! admits them with ([`JobRef::in_clearance_solve`]), and that mark, never
+//! a host, header or URL, is what lets them past. The solve's own budget
+//! bounds them (`docs/limits.md`).
 //!
 //! # Work a job runs elsewhere carries its id
 //!
@@ -703,6 +708,10 @@ struct Shared {
     challenge_solve_errors: Mutex<Vec<(String, String)>>,
     /// One contained solve generation per canonical host for this job.
     clearance_solves: Mutex<BTreeMap<String, ClearanceSolveUse>>,
+    /// bn-14ag: the number of the job's next solve generation
+    /// ([`SolveGeneration`]). A host whose generation found no browser can
+    /// open a new one; the new one never has the old one's number.
+    next_solve_generation: AtomicU64,
     /// bn-dmw5: challenged hosts not cleared, and why; its failed solves
     /// close the host to later solves in this job.
     not_cleared: crate::clearance::jobs::NotCleared,
@@ -710,8 +719,27 @@ struct Shared {
 
 #[derive(Debug, Clone, Copy)]
 enum ClearanceSolveUse {
-    Active(u32),
+    /// Open: the participants that hold a permit, and the generation's
+    /// number.
+    Active {
+        participants: u32,
+        generation: u64,
+    },
     Done,
+}
+
+/// bn-14ag: the identity the engine gives the traffic of one solve
+/// browser: the owner job, the canonical host the solve is for, and the
+/// number of that job's solve generation for it. The owner of a solve gets
+/// it from its permit ([`ClearanceSolvePermit::generation`]); the solve's
+/// listener admits the browser's requests with a [`JobRef`] that carries it
+/// ([`JobRef::in_clearance_solve`]). It is never read from a request: no
+/// host, header or URL makes a request the solve's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SolveGeneration {
+    job: JobId,
+    host: String,
+    number: u64,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1098,6 +1126,7 @@ impl Jobs {
             challenge_headed: spec.challenge_headed,
             challenge_solve_errors: Mutex::new(Vec::new()),
             clearance_solves: Mutex::new(BTreeMap::new()),
+            next_solve_generation: AtomicU64::new(1),
             not_cleared: crate::clearance::jobs::NotCleared::default(),
         });
         let scope = serde_json::to_value(&*parts.scope.current())
@@ -1178,6 +1207,7 @@ impl Jobs {
                 nested_host: None,
                 tag: None,
                 scope: None,
+                solve: None,
             },
             life: Some(life),
         })
@@ -1682,6 +1712,9 @@ pub struct JobRef {
     /// bn-30ze: the mark its waits for a turn carry ([`JobRef::tagged`]).
     tag: Option<WaitTag>,
     scope: Option<Arc<RequestScope>>,
+    /// bn-14ag: set only on the reference a solve browser's requests are
+    /// admitted with ([`JobRef::in_clearance_solve`]).
+    solve: Option<SolveGeneration>,
 }
 
 /// One participant in the job's single solve generation for a canonical
@@ -1690,10 +1723,23 @@ pub struct JobRef {
 pub(crate) struct ClearanceSolvePermit {
     shared: Arc<Shared>,
     host: String,
+    /// The number of the generation it is part of.
+    generation: u64,
     settled: bool,
 }
 
 impl ClearanceSolvePermit {
+    /// bn-14ag: the identity of the generation this permit is part of, for
+    /// the solve browser's traffic. Only the owner of a solve runs a
+    /// browser, so only it gives this to one.
+    pub(crate) fn generation(&self) -> SolveGeneration {
+        SolveGeneration {
+            job: self.shared.id,
+            host: self.host.clone(),
+            number: self.generation,
+        }
+    }
+
     pub(crate) fn complete(mut self) {
         locked(&self.shared.clearance_solves).insert(self.host.clone(), ClearanceSolveUse::Done);
         self.settled = true;
@@ -1704,12 +1750,13 @@ impl ClearanceSolvePermit {
     /// solve future owns a permit, dropping it consumes the host lifetime.
     pub(crate) fn unavailable(mut self) {
         let mut solves = locked(&self.shared.clearance_solves);
-        let Some(ClearanceSolveUse::Active(active)) = solves.get_mut(&self.host) else {
+        let Some(ClearanceSolveUse::Active { participants, .. }) = solves.get_mut(&self.host)
+        else {
             self.settled = true;
             return;
         };
-        *active = active.saturating_sub(1);
-        if *active == 0 {
+        *participants = participants.saturating_sub(1);
+        if *participants == 0 {
             solves.remove(&self.host);
         }
         drop(solves);
@@ -1828,13 +1875,27 @@ impl JobRef {
         if solves.contains_key(&host) {
             return None;
         }
-        solves.insert(host.clone(), ClearanceSolveUse::Active(1));
+        let generation = self.next_solve_generation();
+        solves.insert(
+            host.clone(),
+            ClearanceSolveUse::Active {
+                participants: 1,
+                generation,
+            },
+        );
         drop(solves);
         Some(ClearanceSolvePermit {
             shared: Arc::clone(&self.shared),
             host,
+            generation,
             settled: false,
         })
+    }
+
+    fn next_solve_generation(&self) -> u64 {
+        self.shared
+            .next_solve_generation
+            .fetch_add(1, Ordering::Relaxed)
     }
 
     /// Joins an already active generation, or joins a concurrent generation
@@ -1842,17 +1903,32 @@ impl JobRef {
     pub(crate) fn join_clearance_solve(&self, host: &str) -> Option<ClearanceSolvePermit> {
         let host = lanes::canonical_host(host);
         let mut solves = locked(&self.shared.clearance_solves);
-        match solves.get_mut(&host) {
+        let generation = match solves.get_mut(&host) {
             Some(ClearanceSolveUse::Done) => return None,
-            Some(ClearanceSolveUse::Active(active)) => *active = active.saturating_add(1),
-            None => {
-                solves.insert(host.clone(), ClearanceSolveUse::Active(1));
+            Some(ClearanceSolveUse::Active {
+                participants,
+                generation,
+            }) => {
+                *participants = participants.saturating_add(1);
+                *generation
             }
-        }
+            None => {
+                let generation = self.next_solve_generation();
+                solves.insert(
+                    host.clone(),
+                    ClearanceSolveUse::Active {
+                        participants: 1,
+                        generation,
+                    },
+                );
+                generation
+            }
+        };
         drop(solves);
         Some(ClearanceSolvePermit {
             shared: Arc::clone(&self.shared),
             host,
+            generation,
             settled: false,
         })
     }
@@ -1882,7 +1958,46 @@ impl JobRef {
             nested_host: Some(host.clone()),
             tag: self.tag,
             scope: self.scope.clone(),
+            solve: self.solve.clone(),
         }
+    }
+
+    /// bn-14ag: the same job, for the requests of the solve browser that
+    /// runs `generation`. A host that only the blocked-answer count
+    /// (`host-limit`) stopped does not skip them while `generation` is this
+    /// job's open generation for the host the solve is for, and the request
+    /// goes to that host: the count may have been reached by answers that
+    /// came while the solve ran, and the solve is what decides the host, as
+    /// its cleared retry does ([`JobRef::admit_cleared_retry`]). Every other
+    /// admit rule applies to them: the job's end and stop, the budgets, the
+    /// scope and the pass, the per-host limiter, a host stopped any other
+    /// way. The solve's own budget (`clearance::jobs::MAX_REQUESTS` and
+    /// `MAX_TIME`, `JobCapture::admit`) bounds them, so a job sends a
+    /// count-stopped host at most one solve's budget more, and the retry.
+    /// A generation of another job, or one that has closed (its solve
+    /// ended), is no exemption.
+    #[must_use]
+    pub(crate) fn in_clearance_solve(&self, generation: SolveGeneration) -> Self {
+        Self {
+            solve: Some(generation),
+            ..self.clone()
+        }
+    }
+
+    /// bn-14ag: whether a count stop of `host` lets this request through
+    /// because it is the solve browser's for this job's open generation
+    /// for `host` ([`JobRef::in_clearance_solve`]).
+    fn in_open_solve_for(&self, host: &str) -> bool {
+        let Some(solve) = &self.solve else {
+            return false;
+        };
+        if solve.job != self.shared.id || solve.host != lanes::canonical_host(host) {
+            return false;
+        }
+        matches!(
+            locked(&self.shared.clearance_solves).get(&solve.host),
+            Some(ClearanceSolveUse::Active { generation, .. }) if *generation == solve.number
+        )
     }
 
     /// bn-30ze: the same job, its waits for a turn marked `tag`, so another
@@ -2176,7 +2291,8 @@ impl JobRef {
     /// [`JobRef::admit`], or with `probe` a timing probe's turn on that
     /// held lane (bn-2umc, [`lanes::TimingLane::admit`]); waiting at most
     /// `within` for the turn (bn-30ze). `cleared_retry`: the host check of
-    /// [`JobRef::admit_cleared_retry`].
+    /// [`JobRef::admit_cleared_retry`]; a solve browser's reference has its
+    /// own ([`JobRef::in_clearance_solve`]).
     async fn admit_as(
         &self,
         cx: &Cx,
@@ -2187,7 +2303,7 @@ impl JobRef {
         cleared_retry: bool,
     ) -> Result<Admission, ProbeError> {
         let key = HostKey::new(&target.scheme, &target.host, target.port);
-        self.host_check_as(&key, cleared_retry)?;
+        self.host_check_as(&key, self.count_stop_passes(&key, cleared_retry))?;
         let scope = match &self.scope {
             Some(scope) => Some(scope.reserve().ok_or_else(|| {
                 AdmitError::Skipped(Skipped {
@@ -2232,7 +2348,9 @@ impl JobRef {
                 // waited for its turn. It is skipped then, as if it had
                 // asked after the stop, so a stop ends the host's traffic
                 // at once and not after every queued request.
-                if let Err(skipped) = self.host_check_as(&key, cleared_retry) {
+                if let Err(skipped) =
+                    self.host_check_as(&key, self.count_stop_passes(&key, cleared_retry))
+                {
                     drop(admission);
                     return Err(skipped.into());
                 }
@@ -2280,15 +2398,24 @@ impl JobRef {
         self.host_check_as(key, false)
     }
 
-    /// [`Self::host_check`]; with `cleared_retry`, a host stopped by the
-    /// blocked-answer count passes ([`JobRef::admit_cleared_retry`]).
-    fn host_check_as(&self, key: &HostKey, cleared_retry: bool) -> Result<(), AdmitError> {
+    /// Whether a host stopped by the blocked-answer count lets this request
+    /// to `key` through: the cleared retry ([`JobRef::admit_cleared_retry`])
+    /// and (bn-14ag) the solve browser's requests to the host of the job's
+    /// open generation ([`JobRef::in_clearance_solve`]). Asked anew at
+    /// each check, so a generation that closed meanwhile passes nothing.
+    fn count_stop_passes(&self, key: &HostKey, cleared_retry: bool) -> bool {
+        cleared_retry || self.in_open_solve_for(&key.host)
+    }
+
+    /// [`Self::host_check`]; with `count_stop_passes`, a host stopped by the
+    /// blocked-answer count passes ([`Self::count_stop_passes`]).
+    fn host_check_as(&self, key: &HostKey, count_stop_passes: bool) -> Result<(), AdmitError> {
         if let Some(ended) = self.shared.ended_error() {
             return Err(ended.into());
         }
         let stopped = locked(&self.shared.blocks)
             .stop_of(&key.host)
-            .is_some_and(|stop| !(cleared_retry && stop.by_count()));
+            .is_some_and(|stop| !(count_stop_passes && stop.by_count()));
         if stopped {
             self.shared.skipped.fetch_add(1, Ordering::Relaxed);
             return Err(Skipped {
@@ -2707,6 +2834,9 @@ mod wait_owner_tests;
 
 #[cfg(test)]
 mod reservation_stop_tests;
+
+#[cfg(test)]
+mod solve_generation_tests;
 
 #[cfg(test)]
 mod solve_controls_tests {

@@ -25,6 +25,9 @@ mod m6_clearance_capture;
 mod m6_clearance_containment;
 #[path = "lab/m6_clearance_jobs.rs"]
 mod m6_clearance_jobs;
+// bn-14ag: a count stop mid-solve does not stop the solve browser.
+#[path = "lab/m6_clearance_solve_stop.rs"]
+mod m6_clearance_solve_stop;
 #[path = "lab/m6_demo_containment.rs"]
 mod m6_demo_containment;
 #[path = "lab/m6_impersonate.rs"]

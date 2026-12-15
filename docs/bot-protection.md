@@ -39,9 +39,16 @@ wait. Then the host is stopped, and a request that was waiting for a turn
 is skipped too. Each other port the job uses adds at most C: the requests
 already in flight there when the host stops.
 If the count reaches L while the solve runs, for example from requests for
-other URLs, the host is stopped, but the retry of a solve that recorded a
-clearance is still sent. A host stopped any other way gets no retry, and
-neither does a stopped job.
+other URLs, the host is stopped, but the solve goes on. The solve browser's
+own requests to the host still pass, and the retry of a solve that recorded
+a clearance is still sent. Every other rule still applies to them: scope,
+the pass, the per-host limit, a stop and the job's budgets. Teapot knows
+the browser's requests by the solve that the job runs, never by their host,
+headers or URL. A request of another job's solve, or of a solve that has
+ended, gets no such pass. So past a count stop the job sends the host at
+most the rest of the solve's budget (64 browser requests in 90 seconds, the
+challenged page included) and the one retry. A host stopped any other way
+gets none of them, and neither does a stopped job.
 
 Macro replay solving requires `--solve`. Pair it with `--headed` to show the
 solve browser for operator interaction.

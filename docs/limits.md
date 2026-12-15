@@ -219,7 +219,16 @@ first challenge prints the command that does. See
   flow replay and `doctor --target` never solve. The job solver handles
   supported JavaScript clearance challenges only: it does not solve image
   CAPTCHAs or guarantee success. Use manual authorized clearance or ask the
-  target owner to allowlist the test source when needed. Diagnostic or solver
+  target owner to allowlist the test source when needed. A solve has its own
+  budget: 64 browser requests (the challenged page included) and 90 seconds.
+  When the job's blocked answers reach `[challenge] host-limit` while a solve
+  runs, the host is stopped for the job's work, but not for that solve
+  (`bn-14ag`): its browser's requests to the host it solves, and its one
+  retry, still go. Teapot knows them by the job's running solve, never by
+  host, header or URL; every other rule (scope, pass, per-host limit, stop,
+  the job's budgets) still applies. So a count stop is passed by at most one
+  solve's budget and one retry. A host stopped after a challenged retry gets
+  none. Diagnostic or solver
   success gives no guarantee that later traffic will pass. Manual clearance
   is scoped to its exact host and bound to its recorded identity, which
   includes the TLS ALPN offer it was earned with (`bn-inr9`). The

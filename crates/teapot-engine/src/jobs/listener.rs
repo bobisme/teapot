@@ -134,7 +134,11 @@
 //! any unit is reserved; they are counted in the result as the crawl's are
 //! (`skipped_host_blocked`, with the host in `hosts_stopped`), not in
 //! `refused`, which counts toward `[jobs] max-refused` and would end the
-//! job. Other hosts go on.
+//! job. Other hosts go on. The one exception (bn-14ag): on a solve
+//! listener the job reference carries the identity of the job's running
+//! solve (`JobRef::in_clearance_solve`), so a stop that only the count made
+//! does not skip the browser's requests to the host it solves while that
+//! solve runs. Its own budget (step 3) bounds them.
 //!
 //! # Why deferring the pipeline's gate is safe
 //!

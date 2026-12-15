@@ -287,6 +287,18 @@ impl CoalescingSolver {
                 if shared.compatibility != *compatibility {
                     return Err(SolveError::IncompatibleActive);
                 }
+                // bn-14ag: a caller of another job joins too, on purpose.
+                // Its answer was counted toward its own job's `host-limit`
+                // before it came here (`CoalescingSolver::attach` attaches
+                // only the owner job's sends), and that is right: this
+                // solve sends no retry for it (`SharedRetryClaimed`), so
+                // nothing else settles that blocked answer. It still waits,
+                // so one host gets one solve browser at a time for the same
+                // parameters, and the clearance the solve records is the
+                // engine's, which that job's later sends present. Joining
+                // uses the job's one generation for the host, as a solve of
+                // its own would. It runs no browser, so its traffic never
+                // carries the owner's solve identity (`JobRef::in_clearance_solve`).
                 let permit = request
                     .job
                     .join_clearance_solve(host)
@@ -443,6 +455,13 @@ impl CoalescingSolver {
             SolveRole::Owner(shared, permit) => {
                 let owner = SolveOwner::new(shared);
                 let job = request.job.clone();
+                // bn-14ag: the browser's requests are admitted as this
+                // generation's, so a count stop that came while it runs
+                // does not skip them (`JobRef::in_clearance_solve`).
+                let request = SolveRequest {
+                    job: request.job.in_clearance_solve(permit.generation()),
+                    ..request
+                };
                 let result = self.inner.solve(cx, request).await;
                 // bn-dmw5: remembered before the permit closes the host, so
                 // a later caller that finds it closed also finds why.
