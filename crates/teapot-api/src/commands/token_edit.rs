@@ -79,8 +79,9 @@ pub mod reasons {
     /// Too many changes, too many bytes of new values, or a part or the
     /// token past its cap.
     pub const EDIT_TOO_LARGE: &str = "edit-too-large";
-    /// The token's header or claims hold a key twice.
-    pub const DUPLICATE_KEY: &str = "duplicate-key";
+    /// The token's header or claims hold a key twice (one reason for every
+    /// `token` command: [`token::reasons::DUPLICATE_KEY`]).
+    pub use super::token::reasons::DUPLICATE_KEY;
     /// `none`, an algorithm not signed here, no `alg`, or a change to `alg`
     /// that disagrees with the signing algorithm.
     pub const ALG_REFUSED: &str = "alg-refused";

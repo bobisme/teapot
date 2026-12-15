@@ -23,6 +23,15 @@
 //! segments (an encrypted token, five segments, is refused with its own
 //! error), and each segment decodes to at most [`MAX_SEGMENT`] bytes (the
 //! cap of `codec_text::jwt` for tokens found in headers).
+//!
+//! # One JSON reader
+//!
+//! The header and the claims are read by [`sign::json`], the bounded reader
+//! `token edit` and `token sign` use, so every `token` command agrees on
+//! what a token says. A key twice in any object, at any depth, is refused
+//! ([`TokenError::Json`], `duplicate-key`): parsers disagree on which one
+//! wins (`{"b64":false,"b64":true}`), so no value of such a token is shown
+//! or trusted. So is nesting past [`sign::json::MAX_DEPTH`].
 
 pub mod attack;
 pub mod crack;
@@ -31,6 +40,7 @@ pub mod sign;
 
 use thiserror::Error;
 
+use self::sign::json::{self, JsonError, Node};
 use crate::codec_text::CodecError;
 use crate::codec_text::jwt::{self, Jwt};
 
@@ -119,6 +129,16 @@ pub enum TokenError {
         /// Which segment.
         part: Part,
     },
+    /// The header or payload is a JSON object that [`sign::json`] refuses:
+    /// a key twice, or nesting too deep. The same refusal `token edit` and
+    /// `token sign` make.
+    #[error("the token's {} {error}", .part.name())]
+    Json {
+        /// Which segment.
+        part: Part,
+        /// What is wrong.
+        error: JsonError,
+    },
 }
 
 impl TokenError {
@@ -133,7 +153,19 @@ impl TokenError {
             Self::Encrypted => "encrypted",
             Self::Base64 { .. } => "base64",
             Self::SegmentTooLarge { .. } => "segment-too-large",
-            Self::NotObject { .. } => "not-json",
+            Self::NotObject { .. }
+            | Self::Json {
+                error: JsonError::NotJson,
+                ..
+            } => "not-json",
+            Self::Json {
+                error: JsonError::Duplicate,
+                ..
+            } => "duplicate-key",
+            Self::Json {
+                error: JsonError::TooDeep,
+                ..
+            } => "too-deep",
         }
     }
 }
@@ -155,6 +187,25 @@ fn object(
     text: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>, TokenError> {
     let bytes = segment(part, text)?;
+    // The shared reader decides first: a duplicate key anywhere, or nesting
+    // past its bound, is refused as `token edit` and `token sign` refuse it.
+    // Only then is the object built, from bytes it has accepted.
+    let json = std::str::from_utf8(&bytes).map_err(|_| TokenError::NotObject { part })?;
+    match json::parse(json, 0) {
+        Ok(Node::Object(_)) => {}
+        Ok(_) | Err(JsonError::NotJson) => return Err(TokenError::NotObject { part }),
+        // The reader refuses a duplicate key or depth anywhere inside a
+        // value whose syntax it has already checked whole. Only an object is
+        // a header or claims: a list of objects with a key twice is not one.
+        Err(error)
+            if json
+                .trim_start_matches([' ', '\t', '\n', '\r'])
+                .starts_with('{') =>
+        {
+            return Err(TokenError::Json { part, error });
+        }
+        Err(_) => return Err(TokenError::NotObject { part }),
+    }
     jwt::object(&bytes, "not an object").map_err(|_| TokenError::NotObject { part })
 }
 
@@ -207,9 +258,26 @@ pub fn decode(text: &str) -> Result<Jwt, TokenError> {
     else {
         return Err(TokenError::Segments { found });
     };
-    let header = object(Part::Header, header)?;
-    let payload = object(Part::Payload, payload)?;
+    // A JSON refusal (a duplicate key, nesting too deep) is only said once
+    // the whole token is otherwise valid: every segment decoded, both parts
+    // whole JSON objects, the signature of the right shape. Anything that
+    // fails earlier is not a token at all, and says what is wrong with it
+    // as it did before the shared reader. So a search never counts junk that
+    // happens to decode part way as a token it could not read.
+    let mut refused = None;
+    let mut keep = |read: Result<_, TokenError>| match read {
+        Err(e @ TokenError::Json { .. }) => {
+            refused.get_or_insert(e);
+            Ok(serde_json::Map::new())
+        }
+        other => other,
+    };
+    let header = keep(object(Part::Header, header))?;
+    let payload = keep(object(Part::Payload, payload))?;
     let signature_len = segment(Part::Signature, signature)?.len();
+    if let Some(error) = refused {
+        return Err(error);
+    }
     Ok(Jwt {
         header,
         payload,
@@ -301,6 +369,163 @@ mod tests {
             assert_eq!(got, want, "{}", &text[..text.len().min(80)]);
             assert!(!got.to_string().contains(marker), "{got}");
         }
+    }
+
+    /// bn-7tob: a key twice is refused by decode, as edit and sign refuse
+    /// it, with one refusal that names the part and holds no byte of the
+    /// token. The last of two `b64` or `crit` or `alg` used to win here.
+    #[test]
+    fn a_duplicate_key_is_refused_in_the_header_and_the_claims() {
+        let marker = "TESTMARKER7tob";
+        let cases = [
+            (
+                r#"{"alg":"HS256","b64":false,"b64":true}"#,
+                r#"{"a":1}"#,
+                Part::Header,
+            ),
+            (
+                r#"{"alg":"HS256","crit":["exp"],"crit":[]}"#,
+                r#"{"a":1}"#,
+                Part::Header,
+            ),
+            (
+                r#"{"alg":"none","alg":"HS256"}"#,
+                r#"{"a":1}"#,
+                Part::Header,
+            ),
+            // Deep, and spelled with an escape.
+            (
+                r#"{"alg":"HS256","x":{"y":[{"b64":1,"\u0062\u0036\u0034":2}]}}"#,
+                r#"{"a":1}"#,
+                Part::Header,
+            ),
+            (
+                r#"{"alg":"HS256"}"#,
+                r#"{"sub":"alice","sub":"admin"}"#,
+                Part::Payload,
+            ),
+            (
+                r#"{"alg":"HS256"}"#,
+                r#"{"roles":[{"id":1,"id":2}]}"#,
+                Part::Payload,
+            ),
+        ];
+        for (header, claims, part) in cases {
+            // A marker in the claims, so an echo would show.
+            let claims = format!(r#"{{"m":"{marker}",{}"#, &claims[1..]);
+            let text = token(header, &claims, marker.as_bytes());
+            let got = decode(&text).expect_err(header);
+            assert_eq!(
+                got,
+                TokenError::Json {
+                    part,
+                    error: JsonError::Duplicate
+                },
+                "{header} {claims}"
+            );
+            assert_eq!(got.kind(), "duplicate-key");
+            assert_eq!(
+                got.to_string(),
+                format!(
+                    "the token's {} has a duplicate key in an object",
+                    part.name()
+                )
+            );
+            assert!(!got.to_string().contains(marker), "{got}");
+        }
+        // The same keys once each decode.
+        let ok = token(
+            r#"{"alg":"HS256","b64":true}"#,
+            r#"{"a":1,"b":{"a":2}}"#,
+            b"s",
+        );
+        assert!(decode(&ok).is_ok());
+    }
+
+    /// th-c0pee9: a JSON refusal is only said of a whole token. Junk that
+    /// decodes part way is not a token, and is told as before.
+    #[test]
+    fn a_json_refusal_needs_every_other_segment_valid() {
+        let e = |text: &str| b64::encode(text.as_bytes(), true, 1 << 20).expect("small");
+        let dup = e(r#"{"alg":"HS256","alg":"HS256"}"#);
+        let dup_claims = e(r#"{"a":1,"a":2}"#);
+        let ok_header = e(r#"{"alg":"HS256"}"#);
+        let ok_claims = e("{}");
+        let part = |part, reason| TokenError::Base64 { part, reason };
+        let alphabet = "a character outside the alphabet";
+        let cases: Vec<(String, TokenError)> = vec![
+            // A refused header, then a later segment that is not valid.
+            (
+                format!("{dup}.!!.{}", e("s")),
+                part(Part::Payload, alphabet),
+            ),
+            (
+                format!("{dup}.{}.{}", e("not json"), e("s")),
+                TokenError::NotObject {
+                    part: Part::Payload,
+                },
+            ),
+            (
+                format!("{dup}.{ok_claims}.a"),
+                part(Part::Signature, "a segment has a length no base64 text has"),
+            ),
+            (
+                format!("{dup}.{ok_claims}.{}", "A".repeat(40_000)),
+                TokenError::SegmentTooLarge {
+                    part: Part::Signature,
+                    max: MAX_SEGMENT,
+                },
+            ),
+            // A refused payload, then a signature that is not valid.
+            (
+                format!("{ok_header}.{dup_claims}.a"),
+                part(Part::Signature, "a segment has a length no base64 text has"),
+            ),
+            // A list is not a header, whatever it holds.
+            (
+                format!("{}.{ok_claims}.{}", e(r#"[{"a":1,"a":2}]"#), e("s")),
+                TokenError::NotObject { part: Part::Header },
+            ),
+            (
+                format!("{ok_header}.{}.{}", e(r#"[{"a":1,"a":2}]"#), e("s")),
+                TokenError::NotObject {
+                    part: Part::Payload,
+                },
+            ),
+        ];
+        for (text, want) in cases {
+            let got = decode(&text).expect_err("not a token");
+            // The wording of a base64 reason is the codec's: only the kind
+            // and the part matter here.
+            assert_eq!(got.kind(), want.kind(), "{got}");
+            assert!(!matches!(got, TokenError::Json { .. }), "{got}");
+        }
+        // Whole, with both parts refused: the header is named first.
+        let both = format!("{dup}.{dup_claims}.{}", e("s"));
+        assert_eq!(
+            decode(&both),
+            Err(TokenError::Json {
+                part: Part::Header,
+                error: JsonError::Duplicate
+            })
+        );
+    }
+
+    #[test]
+    fn nesting_past_the_shared_bound_is_refused() {
+        let deep = |n: usize| format!("{}1{}", r#"{"a":"#.repeat(n), "}".repeat(n));
+        let fits = token(r#"{"alg":"HS256"}"#, &deep(sign::json::MAX_DEPTH), b"s");
+        assert!(decode(&fits).is_ok());
+        let past = token(r#"{"alg":"HS256"}"#, &deep(sign::json::MAX_DEPTH + 1), b"s");
+        let got = decode(&past).expect_err("too deep");
+        assert_eq!(
+            got,
+            TokenError::Json {
+                part: Part::Payload,
+                error: JsonError::TooDeep
+            }
+        );
+        assert_eq!(got.kind(), "too-deep");
     }
 
     proptest! {

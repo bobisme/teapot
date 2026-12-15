@@ -22,7 +22,8 @@ use teapot_api::commands::token::{
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, CommandLine, Handler, Reply};
 use teapot_core::codec_text::jwt::Jwt;
 use teapot_core::flow::{Completeness, FlowId};
-use teapot_core::token::select::{self, Found, MAX_BODY_SCAN, Message, SelectError};
+use teapot_core::token::select::{self, Found, Gap, MAX_BODY_SCAN, Message, SelectError};
+use teapot_core::token::sign::json::JsonError;
 use teapot_core::token::{self, TokenError};
 use teapot_store::query::{BodyRead, Decoding, FlowReader};
 use teapot_store::record::MessageKind;
@@ -75,13 +76,53 @@ pub(crate) fn unsupported_header() -> CommandError {
         .with_fix("teapot guide tokens")
 }
 
+/// The reason for a header or claims the shared JSON reader refuses: one
+/// word for decode, edit and sign, and for a token a search found.
+pub(crate) const fn json_reason(error: JsonError) -> &'static str {
+    match error {
+        JsonError::Duplicate => reasons::DUPLICATE_KEY,
+        JsonError::NotJson | JsonError::TooDeep => reasons::BAD_TOKEN,
+    }
+}
+
 pub(crate) fn token_error(error: &TokenError) -> CommandError {
+    if let TokenError::Json { error: json, .. } = error {
+        return CommandError::usage(json_reason(*json), error.to_string())
+            .with_fix("teapot guide tokens");
+    }
     let reason = match error {
         TokenError::TooLarge { .. } => reasons::TOKEN_TOO_LARGE,
         _ => reasons::BAD_TOKEN,
     };
     CommandError::usage(reason, format!("not a signed JWT: {error}"))
         .with_fix("teapot guide tokens")
+}
+
+/// What a search found only refused tokens of (and nothing else went
+/// wrong): the refusal, with the reason decode gives for the text of such a
+/// token. `None` when anything else is in the way, or a token was found.
+fn refusal(found: &Found, id: FlowId) -> Option<CommandError> {
+    if !found.occurrences.is_empty() {
+        return None;
+    }
+    let mut refused = None;
+    for gap in found.gaps() {
+        let Gap::Refused(error) = gap else {
+            return None;
+        };
+        // A duplicate key outranks a bound: it is the one to fix first.
+        if refused != Some(JsonError::Duplicate) {
+            refused = Some(*error);
+        }
+    }
+    let error = refused?;
+    Some(
+        CommandError::usage(
+            json_reason(error),
+            format!("flow {id}: {}", Gap::Refused(error).describe()),
+        )
+        .with_fix(CommandLine::with_ids("teapot flows show {}", &[&id])),
+    )
 }
 
 /// The candidates of `found`, the picked one marked.
@@ -128,6 +169,15 @@ fn gaps(found: &Found) -> Vec<String> {
 }
 
 fn select_error(error: SelectError, id: FlowId, found: &Found) -> CommandError {
+    // A flow whose only token is one the decoder refuses is that refusal,
+    // not "no token" or "incomplete".
+    if matches!(
+        error,
+        SelectError::None | SelectError::Incomplete { count: 0 }
+    ) && let Some(refused) = refusal(found, id)
+    {
+        return refused;
+    }
     let pick_first =
         || CommandLine::with_ids("teapot token decode --from {} --occurrence 1", &[&id]);
     match error {
@@ -141,6 +191,15 @@ fn select_error(error: SelectError, id: FlowId, found: &Found) -> CommandError {
                     gaps(found).join("; ")
                 )
             },
+        )
+        .with_fix(CommandLine::with_ids("teapot flows show {}", &[&id])),
+        SelectError::TooMany { .. } => CommandError::usage(
+            reasons::TOKEN_SEARCH_INCOMPLETE,
+            format!(
+                "flow {id} holds more than {} tokens (or tokens the decoder refuses): too many tokens to withhold safely, \
+                 so no token of it is decoded, edited or signed, with or without --occurrence",
+                select::MAX_OCCURRENCES
+            ),
         )
         .with_fix(CommandLine::with_ids("teapot flows show {}", &[&id])),
         SelectError::Ambiguous { count } => CommandError::usage(
@@ -236,14 +295,9 @@ async fn from_flow(
         }),
     );
     let picked = select::pick(&found, occurrence).map_err(|e| select_error(e, id, &found))?;
-    let mut others: Vec<String> = found
-        .occurrences
-        .iter()
-        .map(|o| o.text().to_owned())
-        .filter(|t| t != picked.text())
-        .collect();
-    others.sort_unstable();
-    others.dedup();
+    // Every other token of the flow is withheld from the output, the ones
+    // the decoder refused as well: each is a credential.
+    let others = found.other_texts(picked.text());
     Ok(Taken {
         token: picked.token.clone(),
         text: picked.text().to_owned(),

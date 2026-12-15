@@ -48,14 +48,25 @@
 //! than [`MAX_OCCURRENCES`] tokens, a body not read whole (past
 //! [`MAX_BODY_SCAN`], cut when captured, or a content coding not undone:
 //! the caller says so in [`Message::body_whole`]), a body that starts like
-//! JSON and does not parse, or a flow still open or with a body not stored
-//! yet ([`Message::pending`], from the flow's own state). [`Found::gaps`]
-//! says what.
+//! JSON and does not parse, a token the decoder refuses for its JSON (a
+//! duplicate key, nesting too deep: [`Gap::Refused`]), or a flow still open
+//! or with a body not stored yet ([`Message::pending`], from the flow's own
+//! state). [`Found::gaps`] says what.
+//!
+//! A token that the decoder refuses for its JSON is neither listed (it
+//! cannot be decoded, so no command may work on it) nor dropped without a
+//! word: the search is incomplete, and says why.
 //!
 //! # Picking one ([`pick`])
 //!
-//! - `--occurrence N` takes the N-th, complete or not; past the end is an
-//!   error.
+//! - A search that passed a cap ([`Gap::TooMany`]: more than
+//!   [`MAX_OCCURRENCES`] tokens, or more than that many refused ones) takes
+//!   nothing, with or without `--occurrence`: [`SelectError::TooMany`]. Every
+//!   token of a flow is withheld from a chosen token's decoded fields
+//!   ([`Found::other_texts`]), and a list cut at a cap cannot withhold the
+//!   ones it cut, so it fails closed instead.
+//! - `--occurrence N` takes the N-th, complete or not (but see above); past
+//!   the end is an error.
 //! - Without it, a token is taken only when the search was complete and
 //!   every token found has the same text. Otherwise the call is refused:
 //!   [`SelectError::Incomplete`], [`SelectError::Ambiguous`] or
@@ -68,7 +79,8 @@ use std::ops::ControlFlow;
 
 use serde_json::Value;
 
-use super::{MAX_TOKEN_TEXT, decode};
+use super::sign::json::JsonError;
+use super::{MAX_TOKEN_TEXT, TokenError, decode};
 use crate::codec_text::jwt::{self, Jwt};
 use crate::codec_text::percent;
 use crate::flow::Headers;
@@ -126,6 +138,11 @@ pub enum Gap {
     JsonUnreadable(&'static str),
     /// The flow is not finished, or a body it has is not stored yet.
     BodyPending,
+    /// A token the decoder refuses because its header or claims are JSON the
+    /// workbench does not read (a duplicate key, nesting too deep). It is
+    /// not an occurrence, and it is not nothing: no token can be taken by
+    /// itself while one is refused.
+    Refused(JsonError),
 }
 
 impl Gap {
@@ -144,6 +161,15 @@ impl Gap {
             Self::BodyPending => {
                 "the flow is still open, or a body of it is not stored yet".to_owned()
             }
+            Self::Refused(JsonError::Duplicate) => {
+                "a token in the flow is not decodable: its header or claims have a duplicate key (duplicate-key)".to_owned()
+            }
+            Self::Refused(JsonError::TooDeep) => {
+                "a token in the flow is not decodable: its header or claims are nested too deep".to_owned()
+            }
+            Self::Refused(JsonError::NotJson) => {
+                "a token in the flow is not decodable: its header or claims are not JSON".to_owned()
+            }
         }
     }
 }
@@ -154,6 +180,20 @@ pub struct Found {
     /// In order, numbered from 1.
     pub occurrences: Vec<Occurrence>,
     gaps: Vec<Gap>,
+    /// The text of each token the decoder refused ([`Gap::Refused`]), once
+    /// each, at most [`MAX_OCCURRENCES`]. A credential like any other: kept
+    /// only to be withheld from output ([`Found::other_texts`]).
+    refused: Vec<Withheld>,
+}
+
+/// The text of a token that is only ever withheld. `Debug` shows none of it.
+#[derive(Clone, PartialEq, Eq)]
+struct Withheld(String);
+
+impl fmt::Debug for Withheld {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 impl Found {
@@ -176,7 +216,43 @@ impl Found {
         }
     }
 
-    /// Whether the cap was passed: the search stops there.
+    /// The texts of every token found, picked or not, except `picked`'s
+    /// own: the refused ones too, which cannot be picked but are credentials
+    /// all the same. Sorted, once each. What `withhold_tokens` takes as
+    /// `others`: no text of them may show in a chosen token's decoded
+    /// fields.
+    #[must_use]
+    pub fn other_texts(&self, picked: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .occurrences
+            .iter()
+            .map(|o| o.text.as_str())
+            .chain(self.refused.iter().map(|w| w.0.as_str()))
+            .filter(|t| *t != picked)
+            .map(str::to_owned)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Records a token the decoder refused: the gap, and its text for
+    /// withholding. The 33rd distinct one records [`Gap::TooMany`] and
+    /// breaks, so the scan stops there as it does for occurrences.
+    fn refuse(&mut self, error: JsonError, text: &str) -> ControlFlow<()> {
+        self.gap(Gap::Refused(error));
+        if self.refused.iter().any(|w| w.0 == text) {
+            return ControlFlow::Continue(());
+        }
+        if self.refused.len() == MAX_OCCURRENCES {
+            self.gap(Gap::TooMany);
+            return ControlFlow::Break(());
+        }
+        self.refused.push(Withheld(text.to_owned()));
+        ControlFlow::Continue(())
+    }
+
+    /// Whether a cap was passed: the search stops there.
     fn stopped(&self) -> bool {
         self.gaps.contains(&Gap::TooMany)
     }
@@ -356,7 +432,11 @@ fn field(found: &mut Found, base: &str, bytes: &[u8], names: Names) {
     let mut added: HashMap<String, usize> = HashMap::new();
     for view in views(bytes) {
         let mut seen: HashMap<String, usize> = HashMap::new();
-        let flow = scan_text(&view, |start, text, token| {
+        let flow = scan_text(&view, |start, text, hit| {
+            let token = match hit {
+                Seen::Token(token) => token,
+                Seen::Refused(error) => return found.refuse(error, text),
+            };
             let nth = seen.entry(text.to_owned()).or_default();
             *nth += 1;
             let have = added.entry(text.to_owned()).or_default();
@@ -479,6 +559,13 @@ pub fn find(request: Message<'_>, response: Option<Message<'_>>) -> Found {
 /// Why no one token was picked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectError {
+    /// The search passed a cap ([`Gap::TooMany`]), so some token of the flow
+    /// is not in the list to withhold: nothing is taken, `--occurrence`
+    /// or not.
+    TooMany {
+        /// How many were found before the cap.
+        count: usize,
+    },
     /// The search was complete and found no token.
     None,
     /// The search was not complete ([`Found::gaps`]) and no `--occurrence`
@@ -508,6 +595,11 @@ pub enum SelectError {
 /// [`SelectError`].
 pub fn pick(found: &Found, occurrence: Option<u32>) -> Result<&Occurrence, SelectError> {
     let all = &found.occurrences;
+    // Fail closed: the texts to withhold ([`Found::other_texts`]) stop at the
+    // cap, so a token past it would show in a chosen token's fields.
+    if found.stopped() {
+        return Err(SelectError::TooMany { count: all.len() });
+    }
     let Some(given) = occurrence else {
         if !found.complete() {
             return Err(SelectError::Incomplete { count: all.len() });
@@ -542,13 +634,22 @@ const fn in_token(b: u8) -> bool {
     is_b64url(b) || b == b'.' || b == b'='
 }
 
-/// Calls `visit(start, text, token)` for each token in `bytes` (see the
-/// module docs): maximal runs of token characters, split at each `=` that
-/// cannot be padding, and each three consecutive segments the decoder
-/// accepts.
+/// What the decoder made of a window of three segments.
+enum Seen {
+    /// A token.
+    Token(Jwt),
+    /// Three segments the decoder refuses for their JSON: well formed
+    /// otherwise, so the window is a token that cannot be decoded.
+    Refused(JsonError),
+}
+
+/// Calls `visit(start, text, seen)` for each token in `bytes` (see the
+/// module docs), and for each window the decoder refuses for its JSON:
+/// maximal runs of token characters, split at each `=` that cannot be
+/// padding, and each three consecutive segments the decoder accepts.
 fn scan_text(
     bytes: &[u8],
-    mut visit: impl FnMut(usize, &str, Jwt) -> ControlFlow<()>,
+    mut visit: impl FnMut(usize, &str, Seen) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
     let mut i = 0;
     while i < bytes.len() {
@@ -580,7 +681,7 @@ fn windows(
     bytes: &[u8],
     start: usize,
     end: usize,
-    visit: &mut impl FnMut(usize, &str, Jwt) -> ControlFlow<()>,
+    visit: &mut impl FnMut(usize, &str, Seen) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
     // The starts of the last segments seen, at most three.
     let mut starts: Vec<usize> = Vec::with_capacity(3);
@@ -601,20 +702,36 @@ fn windows(
             } else {
                 None
             };
-            let accepted = [Some(text), bare]
+            let mut accepted = None;
+            let mut refused = None;
+            for text in [Some(text), bare]
                 .into_iter()
                 .flatten()
                 .filter(|text| text.len() <= MAX_TOKEN_TEXT)
-                .find_map(|text| {
-                    let t = std::str::from_utf8(text).ok()?;
-                    decode(t).ok().map(|token| (t, token))
-                });
+            {
+                let Ok(t) = std::str::from_utf8(text) else {
+                    continue;
+                };
+                match decode(t) {
+                    Ok(token) => {
+                        accepted = Some((t, token));
+                        break;
+                    }
+                    // Its segments are fine and its JSON is refused: a
+                    // token, not decodable. Never silently not a token.
+                    Err(TokenError::Json { error, .. }) => refused = refused.or(Some((t, error))),
+                    Err(_) => {}
+                }
+            }
             if let Some((t, token)) = accepted {
                 #[cfg(test)]
                 tests::DECODED.with(|n| n.set(n.get() + 1));
-                visit(from, t, token)?;
+                visit(from, t, Seen::Token(token))?;
                 starts.clear();
             } else {
+                if let Some((t, error)) = refused {
+                    visit(from, t, Seen::Refused(error))?;
+                }
                 starts.remove(0);
             }
         }
@@ -730,7 +847,7 @@ mod tests {
         assert_eq!(found.gaps(), [Gap::TooMany]);
         assert!(matches!(
             pick(&found, None),
-            Err(SelectError::Incomplete { count: 32 })
+            Err(SelectError::TooMany { count: 32 })
         ));
         assert!(DECODED.with(std::cell::Cell::get) <= MAX_OCCURRENCES + 1);
         assert!(took < std::time::Duration::from_secs(1), "{took:?}");
@@ -928,11 +1045,12 @@ mod tests {
         let found = find(request(&h, None, None), None);
         assert_eq!(found.occurrences.len(), MAX_OCCURRENCES);
         assert_eq!(found.gaps(), [Gap::TooMany]);
-        assert_eq!(
-            pick(&found, None).map(|o| o.index),
-            Err(SelectError::Incomplete { count: 32 })
-        );
-        assert_eq!(pick(&found, Some(1)).map(|o| o.index), Ok(1));
+        for given in [None, Some(1)] {
+            assert_eq!(
+                pick(&found, given).map(|o| o.index),
+                Err(SelectError::TooMany { count: 32 })
+            );
+        }
         // A body not read whole, on either side.
         let h = headers(&[("Authorization", &format!("Bearer {a}"))]);
         let cut = Message {
@@ -1196,6 +1314,223 @@ mod tests {
             label(&token(r#"{"alg":"hs256"}"#, "{}", b"")),
             Some("other")
         );
+    }
+
+    /// bn-7tob: a token the decoder refuses for a duplicate key is neither
+    /// an occurrence nor silently gone: the search says it is incomplete,
+    /// and why, in every place a token is looked for.
+    #[test]
+    fn a_token_with_a_duplicate_key_is_reported_not_dropped() {
+        let good = token(r#"{"alg":"HS256"}"#, r#"{"n":"good"}"#, b"1");
+        let bad = [
+            token(r#"{"alg":"HS256","b64":false,"b64":true}"#, "{}", b"1"),
+            token(r#"{"alg":"HS256","crit":["x"],"crit":[]}"#, "{}", b"1"),
+            token(r#"{"alg":"none","alg":"HS256"}"#, "{}", b"1"),
+            token(r#"{"alg":"HS256"}"#, r#"{"sub":"a","sub":"b"}"#, b"1"),
+        ];
+        let refused = [Gap::Refused(JsonError::Duplicate)];
+        for bad in &bad {
+            let none = Headers::default();
+            let only = |h: &Headers, target: Option<&[u8]>, body: Option<&[u8]>| {
+                find(request(h, target, body), None)
+            };
+            let cookie = headers(&[("Cookie", &format!("sid={bad}"))]);
+            let bearer = headers(&[("Authorization", &format!("Bearer {bad}"))]);
+            let target = format!("/x?access_token={bad}");
+            let form = format!("assertion={bad}");
+            let json = format!(r#"{{"id_token":"{bad}"}}"#);
+            let padded = format!("{bad}=");
+            for found in [
+                only(&cookie, None, None),
+                only(&bearer, None, None),
+                only(&none, Some(target.as_bytes()), None),
+                only(&none, None, Some(form.as_bytes())),
+                only(&none, None, Some(json.as_bytes())),
+                only(&none, None, Some(padded.as_bytes())),
+            ] {
+                assert!(found.occurrences.is_empty(), "{:?}", found.occurrences);
+                assert_eq!(found.gaps(), refused);
+                assert!(!found.complete());
+                assert!(matches!(
+                    pick(&found, None),
+                    Err(SelectError::Incomplete { count: 0 })
+                ));
+                let said = found.gaps()[0].describe();
+                assert!(said.contains("duplicate-key") && said.contains("not decodable"));
+                assert!(!said.contains(bad.as_str()), "{said}");
+            }
+            // Beside a good token: that one is listed, the search is not
+            // complete, and none is taken by itself.
+            let both = headers(&[
+                ("Authorization", &format!("Bearer {good}")),
+                ("Cookie", &format!("sid={bad}")),
+            ]);
+            let found = only(&both, None, None);
+            assert_eq!(at(&found), ["request header authorization"]);
+            assert_eq!(found.gaps(), refused);
+            assert!(matches!(
+                pick(&found, None),
+                Err(SelectError::Incomplete { count: 1 })
+            ));
+            assert!(pick(&found, Some(1)).is_ok());
+        }
+        // A good token alone is complete, as before.
+        let ok = headers(&[("Authorization", &format!("Bearer {good}"))]);
+        let found = find(request(&ok, None, None), None);
+        assert!(found.complete() && found.occurrences.len() == 1);
+    }
+
+    /// th-c0pee9: text that decodes only part way is not a token, so it
+    /// never makes the search incomplete: a valid token beside it is still
+    /// taken by itself, in every place a token is looked for.
+    #[test]
+    fn junk_that_decodes_part_way_never_blocks_a_valid_token() {
+        let e = |text: &str| b64::encode(text.as_bytes(), true, 1 << 20).expect("small");
+        let good = token(r#"{"alg":"HS256"}"#, r#"{"n":"good"}"#, b"1");
+        let dup = e(r#"{"alg":"HS256","alg":"HS256"}"#);
+        let dup_claims = e(r#"{"a":1,"a":2}"#);
+        let deep = e(&format!("{}1{}", r#"{"a":"#.repeat(40), "}".repeat(40)));
+        let junk = [
+            // Refused header, then a signature that is not base64.
+            format!("{dup}.{}.a", e("{}")),
+            // Refused header, then a payload that is not JSON, or not base64.
+            format!("{dup}.{}.{}", e("nope"), e("s")),
+            format!("{dup}.!!.{}", e("s")),
+            // Refused claims, then a signature too long or not base64.
+            format!(
+                "{}.{dup_claims}.{}",
+                e(r#"{"alg":"HS256"}"#),
+                "A".repeat(40_000)
+            ),
+            format!("{}.{dup_claims}.a", e(r#"{"alg":"HS256"}"#)),
+            // Too deep, then a bad signature.
+            format!("{deep}.{}.a", e("{}")),
+            // A list holding a duplicate is not a header.
+            format!("{}.{}.{}", e(r#"[{"a":1,"a":2}]"#), e("{}"), e("s")),
+        ];
+        for junk in &junk {
+            let bearer = headers(&[("Authorization", &format!("Bearer {good}"))]);
+            let with =
+                |name: &str| headers(&[("Authorization", &format!("Bearer {good}")), (name, junk)]);
+            let cookie = headers(&[
+                ("Authorization", &format!("Bearer {good}")),
+                ("Cookie", &format!("sid={junk}")),
+            ]);
+            let target = format!("/x?access_token={junk}");
+            let form = format!("assertion={junk}");
+            let json = format!(r#"{{"id_token":"{junk}"}}"#);
+            let other = with("X-Other");
+            let found = [
+                find(request(&cookie, None, None), None),
+                find(request(&bearer, Some(target.as_bytes()), None), None),
+                find(request(&bearer, None, Some(form.as_bytes())), None),
+                find(request(&bearer, None, Some(json.as_bytes())), None),
+                find(request(&other, None, None), None),
+                find(
+                    request(&bearer, None, None),
+                    Some(request(&with("X-Answer"), None, None)),
+                ),
+            ];
+            for (i, found) in found.iter().enumerate() {
+                assert!(found.gaps().is_empty(), "carrier {i}: {:?}", found.gaps());
+                assert!(found.complete());
+                assert_eq!(
+                    pick(found, None).ok().map(Occurrence::text),
+                    Some(good.as_str()),
+                    "carrier {i}"
+                );
+            }
+        }
+    }
+
+    /// th-3gd0gh: a refused token is a credential: its text is in the set
+    /// of other tokens' texts, so it is withheld from a chosen token's
+    /// decoded fields, and `Debug` of the search shows none of it.
+    #[test]
+    fn a_refused_token_is_withheld_like_any_other() {
+        let bad = token(r#"{"alg":"HS256","alg":"HS256"}"#, "{}", b"sig");
+        let deep = token(
+            r#"{"alg":"HS256"}"#,
+            &format!("{}1{}", r#"{"a":"#.repeat(40), "}".repeat(40)),
+            b"sig",
+        );
+        let claims = format!(r#"{{"act":"{bad}","nest":["{deep}"],"{bad}":1}}"#);
+        let a = token(r#"{"alg":"HS256"}"#, &claims, b"A");
+        let h = headers(&[
+            ("Authorization", &format!("Bearer {a}")),
+            ("Cookie", &format!("sid={bad}; other={deep}; again={bad}")),
+        ]);
+        let found = find(request(&h, None, None), None);
+        assert_eq!(found.occurrences.len(), 1);
+        assert_eq!(
+            found.gaps(),
+            [
+                Gap::Refused(JsonError::Duplicate),
+                Gap::Refused(JsonError::TooDeep)
+            ]
+        );
+        let picked = pick(&found, Some(1)).expect("one");
+        let others = found.other_texts(picked.text());
+        let mut want = vec![bad.clone(), deep.clone()];
+        want.sort_unstable();
+        assert_eq!(others, want);
+        let refs: Vec<&str> = others.iter().map(String::as_str).collect();
+        let shown = withhold_tokens(&picked.token.payload, &refs).to_string();
+        assert!(!shown.contains(&bad) && !shown.contains(&deep), "{shown}");
+        assert!(shown.contains(WITHHELD), "{shown}");
+        let debug = format!("{found:?}");
+        assert!(!debug.contains(&bad) && !debug.contains(&deep), "{debug}");
+        // Without the refused ones, the old set let them through.
+        let alone = withhold_tokens(&picked.token.payload, &[]).to_string();
+        assert!(alone.contains(&bad));
+    }
+
+    /// th-3gd0gh round 2: the withhold list is kept to a cap, so past it
+    /// nothing is taken (fail closed); exactly at the cap every text is kept.
+    #[test]
+    fn a_search_past_the_cap_takes_nothing() {
+        let refused = |i: usize| {
+            token(
+                &format!(r#"{{"alg":"HS256","alg":"HS256","kid":"{i}"}}"#),
+                "{}",
+                b"s",
+            )
+        };
+        let valid = |i: usize| token(r#"{"alg":"HS256"}"#, &format!(r#"{{"n":{i}}}"#), b"s");
+        let find_in = |texts: &[String]| {
+            let pairs: Vec<(String, &str)> = texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (format!("x-{i}"), t.as_str()))
+                .collect();
+            let refs: Vec<(&str, &str)> = pairs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            find(request(&headers(&refs), None, None), None)
+        };
+        // Refused: 33 distinct stops the search; 32 are all kept.
+        let many: Vec<String> = (0..33).map(refused).collect();
+        let found = find_in(&many);
+        assert!(found.gaps().contains(&Gap::TooMany));
+        for given in [None, Some(1)] {
+            assert_eq!(
+                pick(&found, given).map(|o| o.index),
+                Err(SelectError::TooMany { count: 0 })
+            );
+        }
+        let fits = find_in(&many[..32]);
+        assert!(!fits.gaps().contains(&Gap::TooMany));
+        assert_eq!(fits.other_texts("").len(), 32);
+        // Valid: 33 stops, 32 does not.
+        let many: Vec<String> = (0..33).map(valid).collect();
+        let found = find_in(&many);
+        for given in [None, Some(1)] {
+            assert_eq!(
+                pick(&found, given).map(|o| o.index),
+                Err(SelectError::TooMany { count: 32 })
+            );
+        }
+        let fits = find_in(&many[..32]);
+        assert_eq!(pick(&fits, Some(1)).map(|o| o.index), Ok(1));
+        assert_eq!(fits.other_texts(&many[0]).len(), 31);
     }
 
     #[test]

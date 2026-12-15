@@ -928,6 +928,15 @@ fn header_alg(alg: Option<&Node>) -> Result<Alg, MakeError> {
     Alg::parse(&name).map_err(MakeError::HeaderAlg)
 }
 
+/// [`super::decode`], with the JSON refusals as [`MakeError::Json`]: the one
+/// error for a part [`json`] refuses, whichever read finds it.
+fn decoded(text: &str) -> Result<crate::codec_text::jwt::Jwt, MakeError> {
+    super::decode(text).map_err(|e| match e {
+        TokenError::Json { part, error } => MakeError::Json { part, error },
+        e => MakeError::Token(e),
+    })
+}
+
 /// A part read for editing: its segment text, its tree, whether it changed.
 struct Editable<'a> {
     segment: &'a str,
@@ -1069,8 +1078,10 @@ pub fn make(
         }
         .into());
     }
-    // Checks the token whole (size, segments, base64url, objects).
-    if super::unsupported_header(&super::decode(text)?.header) {
+    // Checks the token whole (size, segments, base64url, objects, and the
+    // JSON of header and claims by `json`: a duplicate key is refused here,
+    // before any value of the token is read).
+    if super::unsupported_header(&decoded(text)?.header) {
         return Err(MakeError::UnsupportedHeader);
     }
     let mut segments = text.trim().split('.');
@@ -1126,7 +1137,7 @@ pub fn make(
         });
     }
     let text = format!("{header_text}.{claims_text}.{signature}");
-    let token = super::decode(&text)?;
+    let token = decoded(&text)?;
     if super::unsupported_header(&token.header) {
         return Err(MakeError::UnsupportedHeader);
     }

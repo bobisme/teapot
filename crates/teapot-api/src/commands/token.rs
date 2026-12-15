@@ -57,7 +57,8 @@ pub const UNVERIFIED: &str = "UNVERIFIED: decoded only; the signature was not ch
 
 /// Reasons the token commands fail with (kebab-case, stable).
 pub mod reasons {
-    /// The text is not a signed JWT (segments, base64url or JSON).
+    /// The text is not a signed JWT (segments, base64url or JSON), or its
+    /// header or claims are nested past 32 levels.
     pub const BAD_TOKEN: &str = "bad-token";
     /// The token is longer than 64 KiB.
     pub const TOKEN_TOO_LARGE: &str = "token-too-large";
@@ -76,6 +77,10 @@ pub mod reasons {
     pub const INPUT_NOT_UTF8: &str = "input-not-utf8";
     /// `@FILE` cannot be read.
     pub const INPUT_UNREADABLE: &str = "input-unreadable";
+    /// The token's header or claims hold a key twice (at any depth): the
+    /// last one would win in one parser and the first in another, so the
+    /// token is refused, by `token decode`, `edit` and `sign` alike.
+    pub const DUPLICATE_KEY: &str = "duplicate-key";
     /// The header has `crit`, or `b64` other than `true`: a JWS extension
     /// that is refused, not misread (`token decode`, `edit` and `sign`).
     pub const UNSUPPORTED_HEADER: &str = "unsupported-header";
@@ -226,12 +231,19 @@ impl Command for TokenDecode {
          accepts, padded, percent-encoded or JSON-escaped too. --occurrence N picks one; \
          without it a token is taken only when the search was complete and every token found \
          is the same, else the call fails and lists them by number and place, never by their \
-         text. The same token in two fields counts twice. The search is incomplete past 32 \
-         tokens, when a body was not read whole, or while the flow is still open. \
+         text. The same token in two fields counts twice. The search is incomplete when a \
+         body was not read whole or while the flow is still open. A flow with more than 32 \
+         tokens (refused ones count) is refused whole, with or without --occurrence, because \
+         the text of every other token is withheld from the output and a longer list cannot \
+         be kept. \
          Limits: 64 KiB of token text, three \
          segments (an encrypted JWT is refused), 16 KiB per decoded segment. A header with \
          crit, or b64 other than true, uses a JWS extension that is not implemented and is \
-         refused (unsupported-header) rather than misread. The token is kept \
+         refused (unsupported-header) rather than misread. A header or claims with a key twice \
+         (parsers disagree on which wins) is refused (duplicate-key, as `token edit` and \
+         `token sign` refuse it), and so is nesting past 32 levels (bad-token). In a flow, \
+         such a token is not a candidate: the search is incomplete and says so, and its text \
+         is withheld like any other token of the flow. The token is kept \
          out of the audit log, every log line and every error. A name or `typ` with a dot \
          between base64url characters (or a % or \\ escape) may hold a token and is shown as \
          withheld, a host name too. The header and claims are shown as decoded, except a \

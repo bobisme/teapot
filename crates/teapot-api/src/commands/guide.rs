@@ -1325,7 +1325,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot token decode --from @last",
             ),
             step(
-                "Several different tokens in one flow, or a flow whose every token could not be checked (more than 32, a body past 1 MiB or cut when captured, a flow still open): the call fails and lists them by number and place, never by their text. Pick one",
+                "Several different tokens in one flow, or a flow whose every token could not be checked (a body past 1 MiB or cut when captured, a flow still open): the call fails and lists them by number and place, never by their text. Pick one. A flow with more than 32 tokens is refused whole, with or without --occurrence: no other token's text could be withheld safely",
                 "teapot token decode --from @last --occurrence 2 --json",
             ),
             // bn-2znx: token edit|sign steps.

@@ -707,8 +707,8 @@ fn an_incomplete_search_never_picks_a_token_by_itself() {
         cut,
         carrying(&[("Authorization", &bearer)], "/", None, "ok"),
     ]);
+    // Flow 1 (33 tokens) is refused whole: `a_flow_past_the_cap_is_refused_whole`.
     for (id, why) in [
-        ("1", "more than 32 tokens"),
         ("2", "the response body was not read whole"),
         ("3", "the response body was not read whole"),
     ] {
@@ -736,6 +736,344 @@ fn an_incomplete_search_never_picks_a_token_by_itself() {
     let v = ok_json(&project_run(&root, &["token", "decode", "--from", "4"]));
     assert_eq!(v["token"]["search_complete"], true);
     assert!(v["token"].get("search_gaps").is_none() && advice(&v, "search-incomplete").is_none());
+}
+
+/// A token whose header and claims are the JSON text given, as written (a
+/// key twice stays twice), and whose signature is `sig`.
+fn raw_token(header: &str, claims: &str, sig: &[u8]) -> String {
+    format!(
+        "{}.{}.{}",
+        b64(header.as_bytes()),
+        b64(claims.as_bytes()),
+        b64(sig)
+    )
+}
+
+const DUP_MARKER: &str = "TESTMARKER7tob";
+
+/// The refused tokens: a name, and the token (a key twice in the header's
+/// `b64`, `crit` or `alg`, or in the claims; a marker in the claims and the
+/// signature, so an echo would show).
+fn duplicate_tokens() -> Vec<(&'static str, String)> {
+    let sig = format!("{DUP_MARKER}-sig");
+    let claims = format!(r#"{{"m":"{DUP_MARKER}","sub":"a"}}"#);
+    let twice = format!(r#"{{"m":"{DUP_MARKER}","sub":"a","sub":"admin"}}"#);
+    [
+        ("b64", r#"{"alg":"HS256","b64":false,"b64":true}"#, &claims),
+        (
+            "crit",
+            r#"{"alg":"HS256","crit":["exp"],"crit":[]}"#,
+            &claims,
+        ),
+        ("alg", r#"{"alg":"none","alg":"HS256"}"#, &claims),
+        ("claim", r#"{"alg":"HS256"}"#, &twice),
+    ]
+    .into_iter()
+    .map(|(name, header, claims)| (name, raw_token(header, claims, sig.as_bytes())))
+    .collect()
+}
+
+/// A failed run that refused `text` for a duplicate key, said so and held
+/// no byte of the token.
+fn assert_refused(out: &Output, what: &str, text: &str) {
+    let e = error_json(out, 1);
+    assert_eq!(e["reason"], "duplicate-key", "{what}: {e}");
+    let message = e["message"].as_str().expect("message");
+    assert!(message.contains("a duplicate key"), "{what}: {message}");
+    assert!(
+        e["fix"].as_str().is_some_and(|f| f.starts_with("teapot ")),
+        "{what}: {e}"
+    );
+    let all = format!("{}{}", stdout(out), stderr(out));
+    let sig_text = b64(format!("{DUP_MARKER}-sig").as_bytes());
+    for secret in [DUP_MARKER, text, sig_text.as_str()] {
+        assert!(!all.contains(secret), "{what}: echoed {all}");
+    }
+}
+
+/// bn-7tob: a key twice in the header or the claims is refused by `token
+/// decode` as `token edit` and `token sign` refuse it: one reason,
+/// `duplicate-key`, whether the token is given as text or on standard
+/// input, and no byte of the token in the error. Before, the last of two
+/// `b64`, `crit` or `alg` won and a header with `b64` false then true
+/// passed the unsupported-header check.
+#[test]
+fn a_duplicate_key_refuses_decode_of_a_supplied_token() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for (name, text) in duplicate_tokens() {
+        let by_text = run_in(tmp.path(), &["token", "decode", &text, "--json"], b"");
+        assert_refused(&by_text, name, &text);
+        let args = ["token", "decode", "-", "--json"];
+        assert_refused(&run_in(tmp.path(), &args, text.as_bytes()), name, &text);
+    }
+}
+
+/// bn-7tob: the same tokens found in a flow (a bearer token, a JSON
+/// response body) are refused for the same reason; beside a good token the
+/// search is incomplete and says why.
+#[test]
+fn a_duplicate_key_refuses_decode_from_a_flow() {
+    let bad = duplicate_tokens();
+    let good = hs256(&json!({"sub": "good"}), b"G");
+    let bearer = |t: &str| format!("Bearer {t}");
+    let mut flows: Vec<Flow> = bad
+        .iter()
+        .map(|(_, t)| carrying(&[("Authorization", &bearer(t))], "/", None, "ok"))
+        .collect();
+    let body = format!(r#"{{"id_token":"{}"}}"#, bad[0].1);
+    flows.push(carrying(&[], "/", None, &body));
+    let cookie = format!("sid={}", bad[2].1);
+    flows.push(carrying(
+        &[("Authorization", &bearer(&good)), ("Cookie", &cookie)],
+        "/",
+        None,
+        "ok",
+    ));
+    let (_tmp, root) = store_flows(&flows);
+    for (i, (name, text)) in bad.iter().enumerate() {
+        let id = (i + 1).to_string();
+        for extra in [&[][..], &["--occurrence", "1"][..]] {
+            let mut args = vec!["token", "decode", "--from", id.as_str()];
+            args.extend(extra);
+            let out = project_run(&root, &args);
+            assert_refused(&out, &format!("{name} from flow {id} {extra:?}"), text);
+            let said = e_message(&out);
+            assert!(said.contains("not decodable"), "{name}: {said}");
+        }
+    }
+    let out = project_run(&root, &["token", "decode", "--from", "5"]);
+    assert_refused(&out, "a response body", &bad[0].1);
+
+    // Beside a good token: none is taken by itself; `--occurrence 1` is
+    // the good one, and the output says the search was not complete.
+    let e = error_json(&project_run(&root, &["token", "decode", "--from", "6"]), 1);
+    assert_eq!(e["reason"], "token-search-incomplete", "{e}");
+    let message = e["message"].as_str().expect("message");
+    for says in ["not decodable", "duplicate-key", "--occurrence N"] {
+        assert!(message.contains(says), "{says}: {message}");
+    }
+    assert!(!e.to_string().contains(DUP_MARKER) && !e.to_string().contains(&good));
+    let args = ["token", "decode", "--from", "6", "--occurrence", "1"];
+    let v = ok_json(&project_run(&root, &args));
+    assert_eq!(v["token"]["claims"]["sub"], "good");
+    assert_eq!(v["token"]["search_complete"], false);
+    let gaps = v["token"]["search_gaps"].to_string();
+    assert!(gaps.contains("duplicate-key"), "{v}");
+    assert!(advice(&v, "search-incomplete").is_some(), "{v}");
+}
+
+const WITHHELD: &str = "(withheld: may hold a token)";
+
+/// th-c0pee9 and th-3gd0gh (bn-7tob round 1): text that decodes only part
+/// way is no token and never blocks a valid one; a token the decoder
+/// refuses is still a credential, withheld from the chosen token's decoded
+/// fields by `decode` and by `edit`.
+#[test]
+fn a_refused_token_neither_blocks_a_good_one_nor_leaks() {
+    let good = hs256(&json!({"sub": "good"}), b"G");
+    // Duplicate header, then a signature that is not base64.
+    let junk = format!(
+        "{}.{}.a",
+        b64(br#"{"alg":"HS256","alg":"HS256"}"#),
+        b64(b"{}")
+    );
+    // A whole token that is refused (duplicate header), and one that
+    // holds its text in a claim and as a key.
+    let refused = raw_token(r#"{"alg":"HS256","alg":"HS256"}"#, "{}", b"sig");
+    let holder = hs256(&json!({"act": refused, refused.clone(): 1}), b"A");
+    let bearer = |t: &str| format!("Bearer {t}");
+    let cookie = format!("sid={junk}");
+    let both = format!("sid={refused}");
+    let (_tmp, root) = store_flows(&[
+        carrying(
+            &[("Authorization", &bearer(&good)), ("Cookie", &cookie)],
+            "/",
+            None,
+            "ok",
+        ),
+        carrying(
+            &[("Authorization", &bearer(&holder)), ("Cookie", &both)],
+            "/",
+            None,
+            "ok",
+        ),
+    ]);
+    // Junk is not a token: the good one is taken by itself, search complete.
+    let v = ok_json(&project_run(&root, &["token", "decode", "--from", "1"]));
+    assert_eq!(v["token"]["claims"]["sub"], "good");
+    assert_eq!(v["token"]["search_complete"], true, "{v}");
+    assert!(advice(&v, "search-incomplete").is_none(), "{v}");
+
+    // The refused token is not taken by itself, nor listed, and its text
+    // never shows in the chosen token's fields.
+    let e = error_json(&project_run(&root, &["token", "decode", "--from", "2"]), 1);
+    assert_eq!(e["reason"], "token-search-incomplete", "{e}");
+    assert!(!e.to_string().contains(&refused), "{e}");
+    let out = project_run(
+        &root,
+        &["token", "decode", "--from", "2", "--occurrence", "1"],
+    );
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    let v = ok_json(&out);
+    assert_eq!(v["token"]["claims"]["act"], WITHHELD, "{v}");
+    assert!(v["token"]["claims"].get(refused.as_str()).is_none(), "{v}");
+    assert!(!said.contains(&refused), "decode leaked the refused token");
+    let args = [
+        "token",
+        "edit",
+        "--from",
+        "2",
+        "--occurrence",
+        "1",
+        "--set",
+        "/x=1",
+    ];
+    let out = project_run(&root, &args);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    let v = ok_json(&out);
+    assert_eq!(v["token"]["claims"]["act"], WITHHELD, "{v}");
+    assert!(!said.contains(&refused), "edit leaked the refused token");
+}
+
+/// th-x4dw2z: nesting past 32 levels is `bad-token` (not `duplicate-key`)
+/// as text and in a flow.
+#[test]
+fn nesting_past_the_bound_is_a_bad_token() {
+    let deep = |n: usize| format!("{}1{}", r#"{"a":"#.repeat(n), "}".repeat(n));
+    let fits = raw_token(r#"{"alg":"HS256"}"#, &deep(32), b"s");
+    let past = raw_token(r#"{"alg":"HS256"}"#, &deep(33), b"s");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ok = run_in(tmp.path(), &["token", "decode", &fits, "--json"], b"");
+    assert_eq!(code(&ok), 0, "{}", stderr(&ok));
+    let e = error_json(
+        &run_in(tmp.path(), &["token", "decode", &past, "--json"], b""),
+        1,
+    );
+    assert_eq!(e["reason"], "bad-token", "{e}");
+    assert!(!e.to_string().contains(&past), "{e}");
+    let flow = carrying(
+        &[("Authorization", &format!("Bearer {past}"))],
+        "/",
+        None,
+        "ok",
+    );
+    let (_tmp, root) = store_flows(&[flow]);
+    let e = error_json(&project_run(&root, &["token", "decode", "--from", "1"]), 1);
+    assert_eq!(e["reason"], "bad-token", "{e}");
+    assert!(
+        e["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("nested too deep"))
+    );
+    assert!(!e.to_string().contains(&past), "{e}");
+}
+
+/// A refused token (a duplicate `alg`), distinct for each `n`.
+fn refused_n(n: usize) -> String {
+    raw_token(
+        &format!(r#"{{"alg":"HS256","alg":"HS256","kid":"{n}"}}"#),
+        "{}",
+        b"sig",
+    )
+}
+
+/// th-3gd0gh (bn-7tob round 2): a list of texts to withhold that is cut at
+/// a cap must fail closed. A flow with more than 32 tokens, valid or
+/// refused, is refused whole (decode, with or without `--occurrence`, and
+/// edit) so the 33rd cannot show in a chosen token's fields; exactly 32
+/// still works, and withholds every one.
+#[test]
+fn a_flow_past_the_cap_is_refused_whole() {
+    let distinct = |n: usize| hs256(&json!({"sub": n}), b"s");
+    let names: Vec<String> = (0..33).map(|i| format!("X-T-{i}")).collect();
+    let valid: Vec<String> = (0..33).map(distinct).collect();
+    let pairs = |count: usize| -> Vec<(&str, &str)> {
+        names
+            .iter()
+            .zip(&valid)
+            .take(count)
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect()
+    };
+    let cookies = |from: usize, to: usize| {
+        (from..to)
+            .map(|i| format!("c{i}={}", refused_n(i)))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    // The holder's claims hold the text of the last refused token.
+    let holder = |last: usize| hs256(&json!({"act": refused_n(last)}), b"A");
+    let bearer = |t: &str| format!("Bearer {t}");
+    let (h33, h32) = (holder(32), holder(31));
+    let (c33, c32) = (cookies(0, 33), cookies(0, 32));
+    let (_tmp, root) = store_flows(&[
+        carrying(&pairs(33), "/", None, "ok"),
+        carrying(&pairs(32), "/", None, "ok"),
+        carrying(
+            &[("Authorization", &bearer(&h33)), ("Cookie", &c33)],
+            "/",
+            None,
+            "ok",
+        ),
+        carrying(
+            &[("Authorization", &bearer(&h32)), ("Cookie", &c32)],
+            "/",
+            None,
+            "ok",
+        ),
+    ]);
+    let refused_whole = |id: &str, extra: &[&str], leak: &str| {
+        for command in ["decode", "edit"] {
+            let mut args = vec!["token", command, "--from", id];
+            args.extend(extra);
+            if command == "edit" {
+                args.extend(["--set", "/x=1"]);
+            }
+            let out = project_run(&root, &args);
+            let e = error_json(&out, 1);
+            assert_eq!(e["reason"], "token-search-incomplete", "{id} {args:?}: {e}");
+            let message = e["message"].as_str().expect("message");
+            assert!(
+                message.contains("too many tokens to withhold safely"),
+                "{message}"
+            );
+            let said = format!("{}{}", stdout(&out), stderr(&out));
+            assert!(!said.contains(leak), "{id} {args:?}: leaked");
+        }
+    };
+    // 33 valid tokens, 33 refused ones: refused whole, picked or not.
+    refused_whole("1", &[], &valid[0]);
+    refused_whole("1", &["--occurrence", "1"], &valid[32]);
+    refused_whole("3", &["--occurrence", "1"], &refused_n(32));
+    refused_whole("3", &[], &refused_n(32));
+
+    // Exactly 32 of each: still works, every other token withheld.
+    let v = ok_json(&project_run(
+        &root,
+        &["token", "decode", "--from", "2", "--occurrence", "1"],
+    ));
+    assert_eq!(v["token"]["claims"]["sub"], 0);
+    assert_eq!(v["token"]["search_complete"], true, "{v}");
+    let out = project_run(
+        &root,
+        &["token", "decode", "--from", "4", "--occurrence", "1"],
+    );
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    let v = ok_json(&out);
+    assert_eq!(v["token"]["claims"]["act"], WITHHELD, "{v}");
+    assert!(
+        !said.contains(&refused_n(31)),
+        "leaked the 32nd refused token"
+    );
+}
+
+/// The message of a failed run's JSON error.
+fn e_message(out: &Output) -> String {
+    let v: Value = serde_json::from_str(stderr(out).trim()).expect("JSON error");
+    v["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// `header.claims.signature` with each segment padded to a whole group.

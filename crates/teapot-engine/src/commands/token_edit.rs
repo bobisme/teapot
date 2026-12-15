@@ -26,7 +26,6 @@ use teapot_api::registry::{
     reason as registry_reason,
 };
 use teapot_core::token::select;
-use teapot_core::token::sign::json::JsonError;
 use teapot_core::token::sign::{
     self, Alg, Change, EditError, KeyError, Made, MakeError, Signing, Target,
 };
@@ -35,7 +34,7 @@ use teapot_store::export::write_private_file;
 use super::Offline;
 use super::flows::Settle;
 use super::projects::ProjectCtx;
-use super::token::{Origin, Taken, take, token_error, unsupported_header};
+use super::token::{Origin, Taken, json_reason, take, token_error, unsupported_header};
 use crate::engine::EngineCtx;
 
 const EDIT_FIX: &str = "teapot token edit --help";
@@ -48,11 +47,7 @@ fn make_error(error: &MakeError, fix: &'static str) -> CommandError {
             return CommandError::system("signing-failed", error.to_string());
         }
         MakeError::UnsupportedHeader => return unsupported_header(),
-        MakeError::Json {
-            error: JsonError::Duplicate,
-            ..
-        } => reasons::DUPLICATE_KEY,
-        MakeError::Json { .. } => token_reasons::BAD_TOKEN,
+        MakeError::Json { error, .. } => json_reason(*error),
         MakeError::TooLarge { what: "token", .. } => token_reasons::TOKEN_TOO_LARGE,
         MakeError::Edit(EditError::TooMany { .. } | EditError::ValuesTooLarge)
         | MakeError::TooLarge { .. } => reasons::EDIT_TOO_LARGE,
