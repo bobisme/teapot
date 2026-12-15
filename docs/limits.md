@@ -571,7 +571,8 @@ first challenge prints the command that does. See
   [Plan §2 and §3](../notes/plan.md#2-what-teapot-is).
 - Release 1.1 (`bn-373d`) tracks API import from a URL, inference and
   comparison, hidden-parameter discovery, the JWT workbench, run diffing,
-  and phone setup by QR. Remote attach over SSH ships (`teapot guide remote`). Use the local control socket
+  and run diffing. Remote attach over SSH (`teapot guide remote`) and phone
+  setup by QR (`teapot guide phone`) ship. Use the local control socket
   and captured history for current workflows. See [Plan §11](../notes/plan.md#11-milestones).
 - M7 tracks blind out-of-band checks and their interaction service, request
   smuggling and cache-poisoning tooling, HTTP-only Nuclei templates, and the

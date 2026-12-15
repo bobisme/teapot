@@ -951,6 +951,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     // bn-1wcr: the setup listener reads one request head and splits its line.
     ("teapot-engine/src/setup_listener.rs", "read_head", SLICE),
     ("teapot-engine/src/setup_listener.rs", "request_line", SLICE),
+    // bn-2id7: `proxy qr` splits the setup URL into address and secret to
+    // check it; the error names the part, never the URL.
+    ("teapot/src/qr.rs", "check_url", SLICE),
     // bn-1wcr: the mask of a literal secret is written over the match it found.
     ("teapot-core/src/redact/literal.rs", "fill", SLICE),
     (

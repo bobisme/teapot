@@ -21,6 +21,8 @@ mod globals;
 mod guide;
 mod printed;
 mod progress;
+// bn-2id7: proxy qr.
+mod qr;
 mod quickstart;
 // bn-1n7m: --remote.
 mod remote;
@@ -556,6 +558,13 @@ fn run(
     if let Err(e) = read_inputs(info.name(), &mut parsed.args) {
         return errors::report(stderr, &fixed(e), &style);
     }
+    // bn-2id7: `--invert` changes only how `proxy qr` is drawn here.
+    let invert = info.name() == teapot_api::commands::proxy_qr::NAME
+        && parsed
+            .args
+            .get("invert")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
     let call = Call {
         command: info.name().to_owned(),
         args: parsed.args,
@@ -597,6 +606,16 @@ fn run(
         Ok(envelope) if info.name() == teapot_api::commands::run::NAME => {
             if style.format == format::Format::Json {
                 let _ = format::write_envelope(stderr, &envelope, &style);
+            }
+            envelope.exit
+        }
+        // bn-2id7: the setup URL encoded and drawn here (`qr`).
+        Ok(mut envelope) if info.name() == teapot_api::commands::proxy_qr::NAME => {
+            if let Err(e) = qr::attach(&mut envelope) {
+                return errors::report(stderr, &e, &style);
+            }
+            if qr::write(stdout, &envelope, &style, invert).is_err() {
+                return Exit::System;
             }
             envelope.exit
         }

@@ -157,6 +157,8 @@ mod m6_5_engine_pipe;
 mod m6_5_params_discover;
 // bn-1wcr: proxy setup.
 mod m6_5_proxy_setup;
+// bn-2id7: proxy qr.
+mod m6_5_proxy_qr;
 // bn-1n7m: --remote over ssh.
 mod fake_ssh;
 mod m6_5_remote;

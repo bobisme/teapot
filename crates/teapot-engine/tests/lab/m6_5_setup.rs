@@ -19,7 +19,12 @@
 //! - `--stop`, the expiry and the engine's shutdown close the socket;
 //! - under enforcement it is refused (exit 4) and the port is never bound;
 //!   under the policy lock it is allowed;
-//! - a call without confirmation is refused before anything is bound.
+//! - a call without confirmation is refused before anything is bound;
+//! - bn-2id7: `proxy qr` reports the open session as it was opened, fails
+//!   `setup-not-running` with none, is allowed while locked and is refused
+//!   under enforcement like `proxy setup`, also for an explicit non-loopback
+//!   address that an engine without enforcement serves (in a private network
+//!   namespace).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -649,6 +654,8 @@ fn an_expired_path_is_refused_and_the_expiry_closes_the_listener() {
     let (addr, path) = split_url(&opened.url);
     assert_eq!(status_of(&get(addr, &path)), 503, "served (no CA here)");
     assert_eq!(setup.status().map(|s| s.addr), Some(addr));
+    // bn-2id7: `proxy qr` reads the session exactly as it was opened.
+    assert_eq!(setup.session().as_ref(), Some(&opened));
     // Past the expiry on the engine clock, before the timer: the bare 404,
     // and the status no longer shows it.
     clock.advance(Duration::from_secs(600));
@@ -656,7 +663,7 @@ fn an_expired_path_is_refused_and_the_expiry_closes_the_listener() {
     assert_eq!(status_of(&expired), 404);
     assert_eq!(body_of(&expired), b"");
     assert_eq!(setup.status(), None);
-    assert_eq!(setup.url(), None);
+    assert_eq!(setup.session(), None);
     assert_eq!(rt.runtime.block_on(setup.close()), Some(addr));
     assert!(TcpStream::connect(addr).is_err());
 
@@ -724,4 +731,203 @@ fn an_enforced_listener_binds_nothing_whatever_the_address() {
     }
     assert_eq!(used.load(Ordering::Relaxed), 1);
     assert_eq!(setup.status(), None);
+}
+
+// ---- bn-2id7: `proxy qr` -----------------------------------------------------------
+
+/// `proxy qr` under enforcement: refused like `proxy setup`, with or without
+/// confirmation, and with nothing bound by either.
+fn qr_and_setup_are_refused_under_enforcement(running: &Running, address: SocketAddr) {
+    for confirmation in [Confirmation::Yes, Confirmation::None] {
+        let setup = running
+            .call_as(
+                "proxy.setup",
+                &json!({"address": address.to_string()}),
+                confirmation,
+            )
+            .expect_err("setup is refused under enforcement");
+        let qr = running
+            .call_as("proxy.qr", &json!({}), confirmation)
+            .expect_err("qr is refused under enforcement");
+        for error in [&setup, &qr] {
+            assert_eq!(error.reason(), "setup-enforced", "{}", error.message());
+            assert_eq!(error.exit().code(), 4);
+            assert!(
+                error.message().contains("nothing was bound"),
+                "{}",
+                error.message()
+            );
+            assert_eq!(
+                error.fix_line().map(|f| f.as_str().to_owned()).as_deref(),
+                Some("teapot ca export ./teapot-ca.pem")
+            );
+        }
+        assert_eq!(qr.message(), setup.message(), "the same refusal");
+    }
+    TcpListener::bind(address).expect("the address and port are free");
+    assert_eq!(running.status()["setup"]["active"], false);
+}
+
+#[test]
+fn proxy_qr_is_refused_under_enforcement_like_setup() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let running = Running::start(
+        root.path(),
+        &Start {
+            pass: true,
+            enforce: true,
+            ..Start::default()
+        },
+    );
+    let port = free_port("127.0.0.1");
+    qr_and_setup_are_refused_under_enforcement(&running, SocketAddr::from(([127, 0, 0, 1], port)));
+    running.stop();
+}
+
+#[test]
+fn proxy_qr_shows_the_open_session_and_the_policy_lock_lets_it_through() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let running = Running::start(
+        root.path(),
+        &Start {
+            lock_policy: true,
+            ..Start::default()
+        },
+    );
+    let error = running
+        .call_as("proxy.qr", &json!({}), Confirmation::None)
+        .expect_err("nothing open");
+    assert_eq!(error.reason(), "setup-not-running", "{}", error.message());
+    assert_eq!(error.exit().code(), 2);
+    let opened = running.setup_ok(&json!({"address": "127.0.0.1"}));
+    let qr = running
+        .call_as("proxy.qr", &json!({}), Confirmation::None)
+        .expect("qr while locked");
+    for field in [
+        "url",
+        "address",
+        "expires_at",
+        "ca_sha256",
+        "proxy_listener",
+    ] {
+        assert_eq!(qr[field], opened[field], "{field}: {qr:#}");
+    }
+    assert_eq!(qr["proxy"], opened["proxy_listener"], "{qr:#}");
+    assert!(qr.get("code").is_none(), "the engine draws nothing: {qr:#}");
+    running.setup_ok(&json!({"stop": true}));
+    let error = running
+        .call_as("proxy.qr", &json!({}), Confirmation::None)
+        .expect_err("closed");
+    assert_eq!(error.reason(), "setup-not-running");
+    running.stop();
+}
+
+/// The role's lab directory, when this process is the role.
+const QR_ROLE_DIR_ENV: &str = "TEAPOT_QR_ENFORCE_LAB_DIR";
+
+/// Why the namespace lab cannot run here.
+fn namespace_unavailable() -> Option<String> {
+    let ok = std::process::Command::new("unshare")
+        .args(["-Urn", "ip", "link", "add", "d0", "type", "dummy"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    (!ok).then(|| {
+        "unshare, ip, or unprivileged user and network namespaces with a dummy link are not available"
+            .to_owned()
+    })
+}
+
+/// The refusal holds for an explicitly chosen, otherwise reachable
+/// non-loopback address: in a private network namespace (nothing reaches the
+/// real network), an engine without enforcement serves the page on
+/// `10.77.0.2:PORT` and `proxy qr` shows it; an enforced engine refuses both
+/// commands for that same address and port and binds nothing.
+#[test]
+fn proxy_qr_and_setup_are_refused_under_enforcement_for_a_reachable_lan_address() {
+    if let Some(why) = namespace_unavailable() {
+        eprintln!(
+            "SKIP proxy_qr_and_setup_are_refused_under_enforcement_for_a_reachable_lan_address: {why}"
+        );
+        return;
+    }
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("qr-enforce-lab");
+    std::fs::create_dir_all(&base).expect("mkdir");
+    let dir = tempfile::Builder::new()
+        .prefix("netns-")
+        .tempdir_in(&base)
+        .expect("tempdir");
+    let exe = std::env::current_exe().expect("test binary");
+    let id = |flag: &str| {
+        let out = std::process::Command::new("id")
+            .arg(flag)
+            .output()
+            .expect("id");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let (uid, gid) = (id("-u"), id("-g"));
+    let script = format!(
+        "set -eu\n\
+         ip link set lo up\n\
+         ip link add d0 type dummy\n\
+         ip addr add 10.77.0.2/24 dev d0\n\
+         ip link set d0 up\n\
+         exec unshare -U --map-user={uid} --map-group={gid} '{}' --exact \
+         m6_5_setup::qr_enforce_netns_role --ignored --nocapture --test-threads=1\n",
+        exe.display()
+    );
+    let out = std::process::Command::new("unshare")
+        .args(["-Urn", "sh", "-c", &script])
+        .env(QR_ROLE_DIR_ENV, dir.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("unshare");
+    assert!(
+        dir.path().join("done").exists(),
+        "the role did not finish ({}):\n{}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The role of
+/// [`proxy_qr_and_setup_are_refused_under_enforcement_for_a_reachable_lan_address`],
+/// inside the namespace.
+#[test]
+#[ignore = "a role of m6_5_setup::proxy_qr_and_setup_are_refused_under_enforcement_for_a_reachable_lan_address, run by it"]
+fn qr_enforce_netns_role() {
+    let Some(dir) = std::env::var_os(QR_ROLE_DIR_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let address = SocketAddr::from(([10, 77, 0, 2], free_port("10.77.0.2")));
+    // Reachable: without enforcement the same address serves, and `proxy
+    // qr` shows the URL of it.
+    let root = tempfile::tempdir().expect("tempdir");
+    let open = Running::start(root.path(), &Start::default());
+    let opened = open.setup_ok(&json!({"address": address.to_string()}));
+    let url = opened["url"].as_str().expect("url").to_owned();
+    let (addr, path) = split_url(&url);
+    assert_eq!(addr, address);
+    assert_eq!(status_of(&get(addr, &path)), 200);
+    let qr = open
+        .call_as("proxy.qr", &json!({}), Confirmation::None)
+        .expect("qr");
+    assert_eq!(qr["url"], url);
+    open.stop();
+    assert!(refused_soon(address), "closed with its engine");
+    // Enforced: the same explicit address is refused, and nothing binds it.
+    let root = tempfile::tempdir().expect("tempdir");
+    let enforced = Running::start(
+        root.path(),
+        &Start {
+            pass: true,
+            enforce: true,
+            ..Start::default()
+        },
+    );
+    qr_and_setup_are_refused_under_enforcement(&enforced, address);
+    enforced.stop();
+    std::fs::write(dir.join("done"), b"ok").expect("done");
 }

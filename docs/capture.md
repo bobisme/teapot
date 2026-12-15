@@ -36,7 +36,8 @@ root when you are done.
 
 For a phone or another device, `teapot proxy setup --address ADDR` serves the
 setup page and the certificate on one address you choose, for a few minutes.
-See [Phone setup](phone-setup.md).
+`teapot proxy qr` shows its URL as a QR code for the phone's camera. See
+[Phone setup](phone-setup.md).
 
 ### Removing the CA
 

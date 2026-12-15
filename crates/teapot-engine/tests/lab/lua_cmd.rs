@@ -308,6 +308,8 @@ fn a_script_command_replays_a_flow_and_both_commands_are_audited() {
             "browser.approve",
             json!({"path": "/usr/bin/chromium", "digest": "0".repeat(64), "yes": true}),
         ),
+        // bn-2id7: the secret setup URL is for a person to scan.
+        ("proxy.qr", json!({})),
     ] {
         let r = engine.script_call(name, &args);
         assert_eq!(

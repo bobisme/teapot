@@ -139,6 +139,7 @@ Commands:
   teapot projects show              Show the project in use and its size
   teapot projects verify            Check every reference and hash in the project
   teapot proxy capture resume       Capture to the store again after capture failed
+  teapot proxy qr                   Show the setup URL of `proxy setup` as a QR code for a phone
   teapot proxy setup                Serve the setup page and the CA certificate on an address you choose, for a phone
   teapot proxy start                Run the engine headless; returns the running one if there is one
   teapot proxy status               Show the running engine and its health counters

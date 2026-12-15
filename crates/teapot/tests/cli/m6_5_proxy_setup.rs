@@ -54,25 +54,31 @@ pub const SURFACE: Surface = Surface {
 };
 
 /// A hang guard, not a performance bound.
-const GUARD: Duration = Duration::from_secs(60);
+pub const GUARD: Duration = Duration::from_secs(60);
 
-struct World {
+/// A project with a detached engine (bn-2id7 reuses it for `proxy qr`).
+pub struct World {
     tmp: tempfile::TempDir,
 }
 
 impl World {
     /// A project with a detached engine on loopback.
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self::in_dir(tempfile::tempdir().expect("tempdir"))
     }
 
-    fn in_dir(tmp: tempfile::TempDir) -> Self {
+    pub fn in_dir(tmp: tempfile::TempDir) -> Self {
         Self::configured(tmp, None)
     }
 
     /// [`World::in_dir`] with `config` appended to the project's
     /// `config.toml` before the engine starts.
-    fn configured(tmp: tempfile::TempDir, config: Option<&str>) -> Self {
+    pub fn configured(tmp: tempfile::TempDir, config: Option<&str>) -> Self {
+        Self::listening(tmp, config, "127.0.0.1:0")
+    }
+
+    /// [`World::configured`] with the proxy listening on `listen`.
+    pub fn listening(tmp: tempfile::TempDir, config: Option<&str>, listen: &str) -> Self {
         for dir in ["bin", "run"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
         }
@@ -87,29 +93,29 @@ impl World {
             text.push_str(config);
             fs::write(&path, text).expect("config");
         }
-        let out = w.run(&["proxy", "start", "--detach", "--listen", "127.0.0.1:0"]);
+        let out = w.run(&["proxy", "start", "--detach", "--listen", listen]);
         assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
         w
     }
 
-    fn root(&self) -> &Path {
+    pub fn root(&self) -> &Path {
         self.tmp.path()
     }
 
-    fn project(&self) -> PathBuf {
+    pub fn project(&self) -> PathBuf {
         self.root().join("p")
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[&str]) -> Command {
         teapot_command(self.root(), &self.project(), args)
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    pub fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().expect("teapot runs")
     }
 
     /// `--json`: the exit code and the envelope (stdout, or stderr on error).
-    fn json(&self, args: &[&str]) -> (i32, Value) {
+    pub fn json(&self, args: &[&str]) -> (i32, Value) {
         let mut all = args.to_vec();
         all.push("--json");
         let out = self.run(&all);
@@ -128,13 +134,13 @@ impl World {
         (code(&out), value)
     }
 
-    fn status(&self) -> Value {
+    pub fn status(&self) -> Value {
         let (exit, value) = self.json(&["proxy", "status"]);
         assert_eq!(exit, 0, "{value:#}");
         value["proxy"].clone()
     }
 
-    fn stop(&self) {
+    pub fn stop(&self) {
         let out = self.run(&["proxy", "stop", "--timeout", "10"]);
         assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
     }
@@ -177,7 +183,7 @@ impl World {
     }
 }
 
-fn free_port(ip: &str) -> u16 {
+pub fn free_port(ip: &str) -> u16 {
     TcpListener::bind((ip, 0))
         .expect("bind")
         .local_addr()
@@ -186,7 +192,7 @@ fn free_port(ip: &str) -> u16 {
 }
 
 /// `GET path` on a fresh connection: status and body.
-fn get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
+pub fn get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
     let mut stream = TcpStream::connect_timeout(&addr, GUARD).expect("connect");
     stream.set_read_timeout(Some(GUARD)).expect("timeout");
     stream
@@ -206,7 +212,7 @@ fn get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
     (status, reply[at + 4..].to_vec())
 }
 
-fn split_url(url: &str) -> (SocketAddr, String) {
+pub fn split_url(url: &str) -> (SocketAddr, String) {
     let rest = url.strip_prefix("http://").expect("http URL");
     let (authority, path) = rest.split_at(rest.find('/').expect("path"));
     (authority.parse().expect("socket address"), path.to_owned())
@@ -313,7 +319,7 @@ fn yes_prints_the_url_once_and_status_shows_only_the_address() {
 }
 
 /// Every file under `dir` that holds `needle`.
-fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+pub fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_owned()];
     while let Some(dir) = stack.pop() {
@@ -430,7 +436,7 @@ fn proxied_requests_for_the_setup_url_store_and_log_no_secret() {
 const ROLE_DIR_ENV: &str = "TEAPOT_SETUP_LAB_DIR";
 
 /// Why the namespace lab cannot run here.
-fn namespace_unavailable() -> Option<String> {
+pub fn namespace_unavailable() -> Option<String> {
     for tool in ["unshare", "ip"] {
         if Command::new(tool)
             .arg("-V")

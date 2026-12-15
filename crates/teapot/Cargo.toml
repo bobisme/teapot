@@ -38,8 +38,12 @@ thiserror.workspace = true
 # bn-1cq: the lost-terminal and stop notes go to the engine's log.
 tracing.workspace = true
 time.workspace = true
+# bn-2id7: `proxy qr` draws the setup URL as a QR code.
+qrcodegen.workspace = true
 
 [dev-dependencies]
+# bn-2id7: the QR code `proxy qr` prints is decoded independently.
+rqrr.workspace = true
 # bn-6vy: a stub engine on a control socket for the `proxy stop` timeout test.
 asupersync.workspace = true
 # bn-2bvs: a gzip request body that decodes only in part (params discover).

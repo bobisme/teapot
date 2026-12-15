@@ -31,6 +31,7 @@ api             import a description, see what the flows show that it does not d
 tokens          read a token's header and claims, unverified, pick one when a flow holds several, change it, sign it with your own key and look for its HMAC secret in your word list
 baselines       save a finished scan as a named, redacted baseline, carry it to CI as a file, and fail the build on anything new or unjudged
 remote          run commands and the TUI here against the engine on a jump box, through ssh
+phone           get teapot's CA onto a phone by a QR code, then point its proxy at teapot
 http2           filter recorded traffic by protocol, inspect stream IDs, and export HAR
 websocket       read captured messages, pause and decide live messages, and safely inject into an existing connection
 socks           SOCKS5 CONNECT with proxy-side name resolution

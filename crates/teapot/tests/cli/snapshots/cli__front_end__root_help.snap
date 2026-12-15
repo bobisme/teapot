@@ -41,7 +41,7 @@ Commands:
   params      discover, list
   pass        attach, check, detach, show
   projects    backup, init, list, remove, show, verify
-  proxy       capture, setup, start, status, stop
+  proxy       capture, qr, setup, start, status, stop
   requests    lookup, send
   resume      Lift a pass stop once the pass file is valid again
   rules       add, approve, list, remove, revoke, toggle

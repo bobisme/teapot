@@ -1,0 +1,330 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "ProxyQrArgs": {
+        "description": "Arguments of `teapot proxy qr`.",
+        "properties": {
+          "invert": {
+            "default": false,
+            "description": "Swap dark and light in text without colour, for a terminal with a\nlight background. Colour output and JSON ignore it.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/ProxyQrArgs"
+  },
+  "command": "proxy qr",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "proxy.qr",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ProxyQr": {
+        "description": "The result of `teapot proxy qr`.",
+        "properties": {
+          "address": {
+            "description": "The address the setup listener is bound to, `address:port`.",
+            "type": "string"
+          },
+          "ca_sha256": {
+            "default": null,
+            "description": "The SHA-256 fingerprint of the CA certificate the page serves, as\n`teapot ca show` prints it; absent when no CA is loaded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "code": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/QrModules"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The code itself. The CLI fills it from `url`; the engine leaves it\nout."
+          },
+          "expires_at": {
+            "description": "When it closes by itself, RFC 3339.",
+            "type": "string"
+          },
+          "proxy": {
+            "description": "The proxy address the setup page names, `address:port`: set it as\nthe device's HTTP proxy. The proxy listener as bound, except that a\nlistener on every interface is named by the setup address with the\nproxy's port.",
+            "type": "string"
+          },
+          "proxy_listener": {
+            "description": "The proxy listener as bound, `address:port`.",
+            "type": "string"
+          },
+          "url": {
+            "description": "The setup URL, `http://ADDR:PORT/<secret>/` (IPv6 in brackets): what\nthe code holds.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "address",
+          "expires_at",
+          "proxy",
+          "proxy_listener"
+        ],
+        "type": "object"
+      },
+      "QrModules": {
+        "description": "The QR code of the URL, as modules.",
+        "properties": {
+          "ecc": {
+            "description": "The error correction level: `low`, `medium`, `quartile` or `high`.",
+            "type": "string"
+          },
+          "quiet_zone": {
+            "description": "The light margin to keep on each side, in modules.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows": {
+            "description": "One string per row, top first, without the quiet zone: `1` is a dark\nmodule, `0` a light one.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "size": {
+            "description": "Modules on each side, without the quiet zone: `17 + 4 * version`.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "description": "The QR version, 1 to 40.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "size",
+          "ecc",
+          "quiet_zone",
+          "rows"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "qr": {
+        "$ref": "#/$defs/ProxyQr"
+      }
+    },
+    "required": [
+      "qr",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Show the setup URL of `proxy setup` as a QR code for a phone"
+}

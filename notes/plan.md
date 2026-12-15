@@ -267,7 +267,7 @@ Concrete behaviours, each a testable requirement.
 - If port 8080 is taken, teapot uses the next free port and says so.
 - `teapot demo` starts the bundled vulnerable app on loopback and opens the TUI with a checklist tour ("intercept this login", "replay it with `qty=-1`", "scan this form"). Each item ticks off when you do it. This replaces the tutorial video.
 - `teapot proxy setup --address ADDR` (1.1, bn-1wcr) serves the setup page and the public CA certificate on one address of this machine that the operator chose and confirmed (a prompt, or `--yes` without a terminal), under a random path, for at most an hour. It relays nothing, does not widen the proxy listener and is refused under enforcement.
-- `teapot proxy qr` (1.1) prints a QR code a phone can scan to reach the setup page that `proxy setup` serves (proxy address, CA download, per-platform steps).
+- `teapot proxy qr` (1.1, bn-2id7) prints the URL of the running setup listener of `proxy setup` as a QR code a phone can scan to reach the setup page (proxy address, CA fingerprint and download, per-platform steps). With none running it says to run `proxy setup`; under enforcement it is refused like `proxy setup`.
 - One stop key, and `teapot stop`, halts every job and every send teapot originates. It is one-shot: the browser keeps working, and new commands are accepted at once. A stop by the pass (revoked, window ended, pass unreadable) holds until the pass is valid again and the operator runs `teapot resume` (9.5).
 
 **Intelligent**
@@ -359,7 +359,7 @@ Versions current on crates.io on 2026-11-18. Pin the two pre-1.0 libraries exact
 | Engagement rules | `hallpass` 0.2.0, `default-features = false` | crates.io, pinned `=0.2.0` (bn-2pp; vendored under `vendor/hallpass` before, 1.5, 12). Brings `time`, `toml`, `sha2`, `serde`, `serde_json`, `thiserror`, `rustix` |
 | Misc | `serde`, `serde_json`, `url` (M4, above), `regex`, `publicsuffix`, `blake3`, `toml` | `publicsuffix` is not added before a bone needs it (M4 scope matches hosts) |
 | Logging | `tracing`, `tracing-subscriber` | Structured, to a size-capped rotating file; credential headers masked |
-| After the first release (M6.5, M7) | A QR encoder; a YAML parser for OpenAPI and Nuclei templates (`serde_yaml` is unmaintained); RSA and ECDSA signing for the JWT workbench (`ring` is already in the tree through rustls) | Chosen and compile-tested at the start of the milestone that needs them |
+| After the first release (M6.5, M7) | A QR encoder (`qrcodegen` 1.8.0, bn-2id7); a YAML parser for OpenAPI and Nuclei templates (`serde_yaml` is unmaintained); RSA and ECDSA signing for the JWT workbench (`ring` is already in the tree through rustls) | Chosen and compile-tested at the start of the milestone that needs them |
 | Tests | `insta`, `proptest`, `cargo-fuzz` | |
 
 Explicitly not used in the default build: `tokio`, `hyper`, `h2`, `reqwest`, `asupersync-tokio-compat`, `crossterm`. `tokio` appears in `Cargo.lock` as an optional dependency of asupersync but is not in the build graph (`cargo tree -i tokio` is empty).

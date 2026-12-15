@@ -2,12 +2,13 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-capture, setup, start, status, stop
+capture, qr, setup, start, status, stop
 
 Usage: teapot proxy [OPTIONS] <COMMAND>
 
 Commands:
   capture  resume
+  qr       Show the setup URL of `proxy setup` as a QR code for a phone
   setup    Serve the setup page and the CA certificate on an address you choose,
            for a phone
   start    Run the engine headless; returns the running one if there is one

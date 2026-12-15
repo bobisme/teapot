@@ -112,6 +112,16 @@ It was chosen over the alternatives for these reasons:
   enforces its own limits on size, nesting, values, string length and alias
   expansion (`core::api_doc`). It does not rely on the parser's defaults.
 
+## QR codes (M6.5)
+
+`teapot proxy qr` draws the setup URL with `qrcodegen` 1.8.0 (bn-2id7), the
+reference encoder by Project Nayuki. It is `MIT`, one source file with
+`#![forbid(unsafe_code)]` and no dependencies. `THIRD-PARTY-NOTICES` lists
+it. The tests decode the code with `rqrr` 0.11.0 (`(MIT OR Apache-2.0) AND
+ISC`), a dev-dependency with default features off, which pulls in `g2p`,
+`g2gen` and `g2poly` (`MIT/Apache-2.0`). It is not shipped. All are on the
+allow-list, so `deny.toml` needs no entry.
+
 ## Optional impersonate backend (M6)
 
 The `impersonate` feature uses exact release-candidate versions of `wreq` and

@@ -32,6 +32,10 @@ unnecessary_wraps = "allow"
 # its event parser is used: teapot builds the tree itself, under its own size,
 # depth, node and alias-expansion limits.
 saphyr-parser = "=0.4.1"
+# bn-2id7: the QR encoder of `proxy qr` (bin/qr.rs). Nayuki's reference
+# encoder: MIT, no dependencies, no unsafe code. rqrr decodes it in tests only.
+qrcodegen = "=1.8.0"
+rqrr = { version = "=0.11.0", default-features = false }
 # M6 (notes/m6-layout.md): workspace dependency rows.
 # bn-2z5j: parser for the bundled Public Suffix List (docs/licensing.md).
 publicsuffix = "=2.3.0"

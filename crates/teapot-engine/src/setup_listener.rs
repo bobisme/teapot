@@ -184,6 +184,9 @@ pub struct Opened {
     pub addr: SocketAddr,
     /// When it closes by itself.
     pub expires_at: OffsetDateTime,
+    /// The proxy address the page tells the device to use
+    /// ([`device_proxy`]).
+    pub proxy: SocketAddr,
 }
 
 /// The session as `proxy status` shows it.
@@ -198,6 +201,7 @@ pub struct Status {
 struct Session {
     id: u64,
     addr: SocketAddr,
+    proxy: SocketAddr,
     url: String,
     expires_at: OffsetDateTime,
     deadline: Duration,
@@ -283,6 +287,23 @@ fn listen(addr: SocketAddr) -> Result<TcpListener, SetupError> {
     TcpListener::from_std(socket.into()).map_err(fail)
 }
 
+/// The proxy address for a device that reached the setup listener on
+/// `setup` (bn-2id7).
+///
+/// It is the proxy listener as bound, except that a proxy on every
+/// interface of the setup address's family is named by the setup address
+/// with the proxy's port: of the two, that is the address the device is
+/// known to reach.
+#[must_use]
+pub const fn device_proxy(proxy: SocketAddr, setup: SocketAddr) -> SocketAddr {
+    let ip = proxy.ip().to_canonical();
+    if ip.is_unspecified() && ip.is_ipv4() == setup.ip().is_ipv4() {
+        SocketAddr::new(setup.ip(), proxy.port())
+    } else {
+        SocketAddr::new(ip, proxy.port())
+    }
+}
+
 /// The URL of a session: `http://ADDR:PORT/<secret>/`, IPv6 in brackets.
 #[must_use]
 pub fn url_of(addr: SocketAddr, secret: &str) -> String {
@@ -319,17 +340,23 @@ impl SetupListener {
             })
     }
 
-    /// The open session's URL, for a front end that shows it to the
-    /// operator again (bn-2id7, `proxy qr`). Never put it in status, logs or
-    /// audit rows.
+    /// The open session as it was opened: its URL, address and expiry, read
+    /// together under one lock; `None` once its expiry has passed. For a
+    /// front end that shows the URL to the operator again (bn-2id7, `proxy
+    /// qr`). Never put the URL in status, logs or audit rows.
     #[must_use]
-    pub fn url(&self) -> Option<String> {
+    pub fn session(&self) -> Option<Opened> {
         let now = self.env.clock.monotonic();
         locked(&self.state)
             .session
             .as_ref()
             .filter(|s| now < s.deadline)
-            .map(|s| s.url.clone())
+            .map(|s| Opened {
+                url: s.url.clone(),
+                addr: s.addr,
+                expires_at: s.expires_at,
+                proxy: s.proxy,
+            })
     }
 
     /// Opens a session on `request.addr` and starts its accept loop on
@@ -370,6 +397,7 @@ impl SetupListener {
             source,
         })?;
         let url = url_of(addr, &secret);
+        let proxy = device_proxy(self.env.proxy, addr);
         let expires_at = self.env.clock.now_utc() + request.ttl;
         let deadline = now + request.ttl;
         let stop = Arc::new(ShutdownController::new());
@@ -383,8 +411,8 @@ impl SetupListener {
             ttl: request.ttl,
             intro: Intro::Direct {
                 closes_at: rfc3339(expires_at),
-                proxy: (!self.env.proxy.ip().to_canonical().is_loopback())
-                    .then(|| self.env.proxy.to_string()),
+                proxy: proxy.to_string(),
+                proxy_loopback: proxy.ip().is_loopback(),
             },
             env: self.env.clone(),
             joined: self.env.listeners.join(addr),
@@ -407,6 +435,7 @@ impl SetupListener {
         state.session = Some(Session {
             id,
             addr,
+            proxy,
             url: url.clone(),
             expires_at,
             deadline,
@@ -417,6 +446,7 @@ impl SetupListener {
             url,
             addr,
             expires_at,
+            proxy,
         })
     }
 
@@ -796,6 +826,22 @@ mod tests {
             Duration::from_secs(2),
         );
         assert!(v6.is_ok(), "the IPv6 client is served: {v6:?}");
+    }
+
+    #[test]
+    fn the_device_proxy_is_the_bound_proxy_unless_it_is_every_interface() {
+        let at = |proxy: &str, setup: &str| {
+            device_proxy(proxy.parse().expect("proxy"), setup.parse().expect("setup")).to_string()
+        };
+        assert_eq!(at("10.0.0.2:8080", "10.0.0.2:41234"), "10.0.0.2:8080");
+        assert_eq!(at("127.0.0.1:8080", "10.0.0.2:41234"), "127.0.0.1:8080");
+        assert_eq!(at("[::ffff:10.0.0.3]:8080", "10.0.0.2:1"), "10.0.0.3:8080");
+        // Every interface: the address the device reached, the proxy's port.
+        assert_eq!(at("0.0.0.0:8080", "10.0.0.2:41234"), "10.0.0.2:8080");
+        assert_eq!(at("[::]:8080", "[fd77::1]:41234"), "[fd77::1]:8080");
+        // Another family is not known to reach it: named as bound.
+        assert_eq!(at("0.0.0.0:8080", "[fd77::1]:41234"), "0.0.0.0:8080");
+        assert_eq!(at("[::]:8080", "10.0.0.2:41234"), "[::]:8080");
     }
 
     #[test]

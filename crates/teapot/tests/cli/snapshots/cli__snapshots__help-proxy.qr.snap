@@ -1,0 +1,102 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show the setup URL of `proxy setup` as a QR code for a phone
+
+Usage: teapot proxy qr [OPTIONS]
+
+Options:
+      --invert  Swap dark and light in text without colour, for a terminal with
+                a light background. Colour output and JSON ignore it.
+  -h, --help    Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
+
+Prints the URL of the running setup listener as a QR code. Scan it with the
+phone's camera to open the setup page. The page has the CA certificate, its
+SHA-256 fingerprint and the proxy address. Run `proxy setup --address ADDR`
+first. With no setup listener open this fails (setup-not-running).
+
+The URL holds a secret path. Only this command and `proxy setup` print it. The
+audit log records the command, never the URL.
+
+On the device, after the scan:
+- Android: download teapot-ca.crt. Install it in Settings, Security, Encryption
+  & credentials, Install a certificate, CA certificate. Set the proxy in the
+  Wi-Fi network's settings (Advanced, Proxy, Manual). Most apps ignore user
+  certificates; browsers that use them still work.
+- iOS: download the profile and install it in Settings. Switch the root on in
+  Settings, General, About, Certificate Trust Settings. Set the proxy in
+  Settings, Wi-Fi, the network, Configure Proxy, Manual.
+- A desktop: install teapot-ca.pem in the browser or the system store
+  (`teapot ca install` prints the steps on this machine). Set the HTTP and HTTPS
+  proxy to the proxy address.
+- Everywhere: compare the fingerprint on the page with `teapot ca show` before
+  you trust the certificate. Remove it when the test is over
+  (`teapot ca removal`).
+
+Under enforcement (playpen, --enforce) it is refused with exit 4
+(setup-enforced), like `proxy setup`, whatever address you mean: the sandbox
+admits no inbound connection. Copy the certificate with `teapot ca export`
+instead.
+
+In colour the code is black on white, so it scans on a dark and on a light
+terminal. Without colour (--no-color, NO_COLOR, --format text) the light modules
+are drawn and the dark ones left blank, for a dark background. Add --invert on a
+light one. --json gives the URL, the proxy address, the fingerprint and the
+modules. Scripts cannot call it.
+
+Examples:
+  # Show the code of the running setup listener
+  teapot proxy qr
+
+  # The same on a light terminal without colour
+  teapot proxy qr --no-color --invert
+
+  # The URL, the proxy, the fingerprint and the modules
+  teapot proxy qr --json
+
+Agent workflow:
+  # Start the proxy on the LAN address
+  teapot proxy start --detach --listen 192.168.1.20:8080
+
+  # Open the setup listener on the same address
+  teapot proxy setup --address 192.168.1.20 --yes
+
+  # Scan the code with the phone
+  teapot proxy qr
+  (a QR code)
+  url: http://192.168.1.20:41234/<secret>/
+  proxy: 192.168.1.20:8080
+  ca_sha256: 3A:1F:...
+
+  # Close it once the phone has the certificate
+  teapot proxy setup --stop
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

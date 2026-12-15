@@ -348,32 +348,36 @@ pub enum Intro {
     Direct {
         /// When the setup listener closes, RFC 3339.
         closes_at: String,
-        /// The proxy listener's `address:port`, when a device on the network
-        /// can reach it; `None` when it listens on loopback only.
-        proxy: Option<String>,
+        /// The proxy listener's `address:port`. The page always names it
+        /// (bn-2id7).
+        proxy: String,
+        /// The proxy listens on loopback only: no other device can use it.
+        proxy_loopback: bool,
     },
 }
 
 fn intro_html(intro: &Intro) -> String {
     match intro {
         Intro::Proxied => "<p>You reached this page through teapot.</p>\n".to_owned(),
-        Intro::Direct { closes_at, proxy } => {
+        Intro::Direct {
+            closes_at,
+            proxy,
+            proxy_loopback,
+        } => {
             let closes = html_escape(closes_at);
-            let proxy = proxy.as_ref().map_or_else(
-                || {
-                    "<p>teapot&rsquo;s proxy listens on this machine&rsquo;s loopback \
-address only, so this device cannot use it yet. Ask the person running teapot to start \
-it on an address this device can reach.</p>\n"
-                        .to_owned()
-                },
-                |proxy| {
-                    format!(
-                        "<p>Once the root is trusted, set this device&rsquo;s HTTP proxy to \
-<code>{}</code>.</p>\n",
-                        html_escape(proxy)
-                    )
-                },
-            );
+            let at = html_escape(proxy);
+            let proxy = if *proxy_loopback {
+                format!(
+                    "<p>teapot&rsquo;s proxy listens on <code>{at}</code>, this machine&rsquo;s \
+loopback address only, so this device cannot use it yet. Ask the person running teapot to \
+start it on an address this device can reach.</p>\n"
+                )
+            } else {
+                format!(
+                    "<p>Once the root is trusted, set this device&rsquo;s HTTP proxy to \
+<code>{at}</code>.</p>\n"
+                )
+            };
             format!(
                 "<p>This page comes straight from teapot&rsquo;s setup listener, which \
 serves only this page and the public root certificate (never its key), and closes at \
@@ -850,7 +854,8 @@ mod tests {
     fn the_direct_path_answers_only_under_the_secret() {
         let intro = Intro::Direct {
             closes_at: "2030-01-01T00:00:00Z".to_owned(),
-            proxy: None,
+            proxy: "127.0.0.1:8080".to_owned(),
+            proxy_loopback: true,
         };
         let secret = "s3cretS3cretS3cret";
         let env = direct_env(secret, true, &intro);
@@ -916,7 +921,8 @@ mod tests {
     fn the_direct_page_links_relatively_and_says_when_it_closes() {
         let intro = Intro::Direct {
             closes_at: "2030-01-01T00:00:00Z".to_owned(),
-            proxy: Some("192.0.2.7:8080".to_owned()),
+            proxy: "192.0.2.7:8080".to_owned(),
+            proxy_loopback: false,
         };
         let page = html("AA:BB", "AABB", &intro);
         assert!(page.contains("<a href=\"ca.pem\">"), "{page}");
@@ -924,6 +930,20 @@ mod tests {
         assert!(!page.contains("href=\"/"), "{page}");
         assert!(page.contains("closes at 2030-01-01T00:00:00Z"), "{page}");
         assert!(page.contains("<code>192.0.2.7:8080</code>"), "{page}");
+        assert!(
+            page.contains("set this device&rsquo;s HTTP proxy"),
+            "{page}"
+        );
+        // bn-2id7: on loopback too, the page names the proxy address.
+        let loopback = Intro::Direct {
+            closes_at: "2030-01-01T00:00:00Z".to_owned(),
+            proxy: "127.0.0.1:8080".to_owned(),
+            proxy_loopback: true,
+        };
+        let page = html("AA:BB", "AABB", &loopback);
+        assert!(page.contains("<code>127.0.0.1:8080</code>"), "{page}");
+        assert!(page.contains("cannot use it yet"), "{page}");
+        assert!(page.contains("<pre class=\"fp\">AA:BB</pre>"), "{page}");
         let proxied = html("AA:BB", "AABB", &Intro::Proxied);
         assert!(proxied.contains("<a href=\"/ca.pem\">"), "{proxied}");
         assert!(proxied.contains("You reached this page through teapot."));

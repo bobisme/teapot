@@ -219,6 +219,11 @@ pub const TOPICS: &[Topic] = &[
                 "A phone or another device: serve the setup page and the certificate on one address of this machine it can reach, for a few minutes, under a random path (you confirm the address; --yes without a terminal; refused under enforcement). Open the printed URL on the device, then point its proxy at the proxy listener",
                 "teapot proxy setup --address 192.168.1.20 --yes",
             ),
+            // bn-2id7: proxy qr.
+            step(
+                "Then show that URL as a QR code for the phone's camera (`teapot guide phone` has the steps for Android, iOS and a desktop)",
+                "teapot proxy qr",
+            ),
             // bn-3rgp: browser approve.
             step(
                 "A browser.path in config.toml runs only once approved. `teapot doctor` shows it as not approved with this exact command (its path and digest), which works with no terminal; at a terminal, `teapot browser --approve-config` does the same",
@@ -1430,6 +1435,53 @@ pub const TOPICS: &[Topic] = &[
         ],
     },
     // bn-2id7: `phone`.
+    Topic {
+        name: "phone",
+        title: "Set up a phone or another device",
+        summary: "get teapot's CA onto a phone by a QR code, then point its proxy at teapot",
+        steps: &[
+            step(
+                "Start the proxy on this machine's LAN address, the one the phone reaches (`ip -br addr` lists them)",
+                "teapot proxy start --detach --listen 192.168.1.20:8080",
+            ),
+            step(
+                "Open the setup listener on the same address, for a few minutes. It serves only the setup page and the public CA certificate, under a random path. You confirm the address; without a terminal add --yes",
+                "teapot proxy setup --address 192.168.1.20 --minutes 5",
+            ),
+            step(
+                "Show its URL as a QR code and scan it with the phone's camera. In colour it is black on white and scans on any terminal; without colour add --invert on a light background. With no setup listener open it fails (setup-not-running)",
+                "teapot proxy qr",
+            ),
+            step(
+                "The page shows the SHA-256 fingerprint of the certificate and the proxy address. Check the fingerprint against this machine before you trust the certificate",
+                "teapot ca show",
+            ),
+            step(
+                "Android: download teapot-ca.crt, then Settings, Security, Encryption & credentials, Install a certificate, CA certificate. Set the proxy in the Wi-Fi network's settings (Advanced, Proxy, Manual). Most apps ignore user certificates; browsers that use them still work. This prints the proxy address to type in",
+                "teapot proxy qr --fields proxy",
+            ),
+            step(
+                "iOS: download the profile and install it in Settings, then switch it on in Settings, General, About, Certificate Trust Settings. Set the proxy in Settings, Wi-Fi, the network, Configure Proxy, Manual, with the same proxy address",
+                "teapot proxy qr --fields proxy",
+            ),
+            step(
+                "A desktop: install teapot-ca.pem in the browser or the system store (this machine prints the steps), then set the HTTP and HTTPS proxy to the proxy address",
+                "teapot ca install",
+            ),
+            step(
+                "Close the setup listener once the device has the certificate. It also closes by itself at its expiry and with the engine",
+                "teapot proxy setup --stop",
+            ),
+            step(
+                "Under enforcement (playpen, --enforce) proxy setup and proxy qr are refused (setup-enforced, exit 4) whatever the address: the sandbox admits no inbound connection. Copy the certificate to the device another way",
+                "teapot ca export ./teapot-ca.pem",
+            ),
+            step(
+                "When the test is over, remove the root from the device (compare the fingerprint first) and from this machine",
+                "teapot ca removal",
+            ),
+        ],
+    },
     // M6 (notes/m6-layout.md): one topic under its owner’s slot.
     // bn-2ytv: `http2`.
     Topic {

@@ -17,7 +17,7 @@ OVERVIEW
 ================================================================================
 Section 1: MIT License (with OpenAI/Anthropic Rider), LicenseRef-MIT-OpenAI-Anthropic-Rider
 Section 2: all other licences:
-  MIT License (MIT): 310 crates
+  MIT License (MIT): 311 crates
   ISC License (ISC): 26 crates
   Unicode License v3 (Unicode-3.0): 20 crates
   BSD 3-Clause "New" or "Revised" License (BSD-3-Clause): 17 crates
@@ -7233,6 +7233,7 @@ Used by:
   brotli-decompressor 6.3.2 (https://github.com/dropbox/rust-brotli-decompressor)
   lua-src 551.0.2 (https://github.com/mlua-rs/lua-src-rs)
   mlua-sys 0.13.0 (https://github.com/mlua-rs/mlua)
+  qrcodegen 1.8.0 (https://github.com/nayuki/QR-Code-generator)
   rcgen 0.14.10 (https://github.com/rustls/rcgen)
   saphyr-parser 0.4.1 (https://github.com/saphyr-rs/saphyr)
   unicode-display-width 0.3.0 (https://github.com/jameslanska/unicode-display-width/)

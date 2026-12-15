@@ -629,7 +629,12 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "proxy.setup",
         "opens a listener on one operator-chosen address that serves only the setup page and the public CA certificate, after the operator confirms it; it relays nothing and changes no pass, scope or what the proxy may reach, and it is refused under enforcement",
     ),
-    // bn-2id7: proxy qr.
+    // bn-2id7: proxy qr. Mutating only so that every showing of the secret
+    // URL is audited; allowed while locked, refused under enforcement.
+    (
+        "proxy.qr",
+        "shows the URL of the setup listener the operator already opened and confirmed; it opens, changes and sends nothing, and it is refused under enforcement",
+    ),
     // bn-2zg9: upstream override clear.
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-yzb1: doctor --target.

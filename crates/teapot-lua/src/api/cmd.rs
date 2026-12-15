@@ -127,6 +127,11 @@ pub const SCRIPT_REFUSED: &[Refused] = &[
         command: "proxy.setup",
         why: "it opens a listener on a network address: a person chooses and confirms that",
     },
+    // bn-2id7: the setup URL holds a secret, for a person to scan.
+    Refused {
+        command: "proxy.qr",
+        why: "it shows the secret setup URL, which is for a person to scan",
+    },
 ];
 
 /// Arguments whose value `-` means "read standard input" in the CLI. A

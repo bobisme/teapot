@@ -8,6 +8,8 @@ certificate onto it.
   `http://teapot.invalid/`. teapot answers that name itself.
 - **Directly.** `teapot proxy setup` serves the same page on an address of
   this machine, for a device that does not use the proxy yet.
+  `teapot proxy qr` shows its URL as a QR code, so the phone's camera can
+  open it.
 
 ## `teapot proxy setup`
 
@@ -29,9 +31,9 @@ terminal (a script or an agent), the command needs `--yes`. Without it, the
 command is refused and binds nothing. Scripts (`t.cmd`) cannot call it.
 
 The command prints a URL such as `http://192.168.1.20:41234/<secret>/`.
-Open it on the device. The path holds 256 random bits. The URL is shown
-only in this reply. It is not in `teapot proxy status`, the log or the audit
-log. teapot masks the secret (`[REDACTED---]`, same length) in everything it
+Open it on the device, or scan it with `teapot proxy qr`. The path holds 256
+random bits. The URL is shown only in this reply and by `teapot proxy qr`.
+It is not in `teapot proxy status`, the log or the audit log. teapot masks the secret (`[REDACTED---]`, same length) in everything it
 stores or logs, from before the listener is bound until the engine stops.
 
 What the setup listener does:
@@ -49,6 +51,10 @@ What the setup listener does:
 
 `teapot proxy status` shows `setup.active`, `setup.address` and
 `setup.expires_at`.
+
+The page names the proxy address and the SHA-256 fingerprint of the
+certificate. If the proxy listens on every interface (`0.0.0.0` or `::`),
+the page names the setup address with the proxy's port.
 
 The setup listener does not change the proxy listener. If the proxy listens
 on loopback, the device can get the certificate but cannot use the proxy.
@@ -72,17 +78,68 @@ A locked policy (`--pass`, `--lock-policy`) does not refuse it. It changes
 no pass, scope or destination the proxy may reach (decided for bn-1wcr,
 owner question 9 of `notes/m6-5-layout.md`).
 
+## `teapot proxy qr`
+
+`teapot proxy qr` prints the URL of the running setup listener as a QR code.
+Scan it with the phone's camera. The engine gives the URL, the proxy
+address and the fingerprint of the listener that is bound now. Nothing is
+worked out again in the CLI.
+
+- With no setup listener open, it fails with exit 2 (`setup-not-running`).
+  The fix is `teapot proxy setup --address ...`.
+- In colour, the code is black on white with a margin of 4 modules, so it
+  scans on a dark and on a light terminal.
+- Without colour (`--no-color`, `NO_COLOR`, `--format text`), teapot cannot
+  know the background. It draws the light modules and leaves the dark ones
+  blank, which is right on a dark terminal. Add `--invert` on a light one.
+- `--json` gives the URL, the address, the expiry, the proxy address, the
+  fingerprint and the modules (`code.rows`: one string of `1` for dark and
+  `0` for light per row, without the margin).
+- It prints the secret URL on standard output. That is its purpose. The
+  audit log records the command, never the URL. Scripts (`t.cmd`) cannot
+  call it.
+
+### On the device
+
+After the scan, the page offers the certificate. Then:
+
+- **Android.** Download `teapot-ca.crt`. Install it in Settings, Security,
+  Encryption & credentials, Install a certificate, CA certificate. Set the
+  proxy in the Wi-Fi network's settings: Advanced, Proxy, Manual. Most apps
+  ignore user certificates. Browsers that use them still work.
+- **iOS.** Download the profile and install it in Settings. Then switch the
+  root on in Settings, General, About, Certificate Trust Settings. Set the
+  proxy in Settings, Wi-Fi, the network, Configure Proxy, Manual.
+- **A desktop.** Install `teapot-ca.pem` in the browser or the system store.
+  On the machine with teapot, `teapot ca install` prints the steps. Set the
+  HTTP and HTTPS proxy to the proxy address.
+
+On every device, compare the fingerprint on the page with `teapot ca show`
+before you trust the certificate. Remove it when the test is over
+(`teapot ca removal` lists how).
+
+### Under enforcement
+
+Under enforcement, `teapot proxy qr` is refused like `teapot proxy setup`:
+exit 4, `setup-enforced`. This is so whatever address you mean, also a LAN
+address the device could reach. No setup listener can run in the sandbox.
+Copy the certificate with `teapot ca export ./teapot-ca.pem` instead.
+
 ## Checking it on a real network
 
 The test suite checks a non-loopback address only inside a private network
-namespace on one machine (`crates/teapot/tests/cli/m6_5_proxy_setup.rs`).
+namespace on one machine (`crates/teapot/tests/cli/m6_5_proxy_setup.rs` and
+`m6_5_proxy_qr.rs`). The QR code is decoded there by an independent decoder,
+and `curl` fetches the decoded URL. A scan by a real phone on the release
+platform is part of release qualification (bn-23n5).
 To check it from a second device on an isolated LAN:
 
 1. On the teapot machine, find its LAN address: `ip -br addr`.
 2. `teapot proxy start --detach --listen <LAN address>:8080`.
 3. `teapot proxy setup --address <LAN address> --minutes 5`, and confirm.
-4. On the second device, open the printed URL. The page shows the same
-   SHA-256 fingerprint as `teapot ca show`. `ca.pem` downloads.
+4. `teapot proxy qr`. Scan the code with the second device's camera, or
+   open the printed URL. The page shows the same SHA-256 fingerprint as
+   `teapot ca show` and the proxy address. `ca.pem` downloads.
 5. On the second device, open `http://<LAN address>:<port>/` and a URL with
    one character of the secret changed. Both give an empty `404`.
 6. On the second device, set the proxy to `<LAN address>:8080` and open a
