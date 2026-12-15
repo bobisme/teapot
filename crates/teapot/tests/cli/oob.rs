@@ -278,6 +278,214 @@ fn client_add_serve_mint_callback_poll_and_raw_export() {
     assert_eq!(status.code(), Some(0), "{status:?}");
 }
 
+/// bn-2gse: `teapot oob unmatched` reads the store while `serve` runs, and
+/// shows each kept source with its listener, verification, time and first
+/// bytes, escaped and bounded.
+#[test]
+fn unmatched_shows_the_kept_requests_while_serve_runs() {
+    let w = World::new();
+    let secret = w.json(&["--json", "oob", "client", "add", "verifier"])["secret"]
+        .as_str()
+        .expect("secret")
+        .to_owned();
+    // Nothing is kept yet.
+    let out = w.run(&["oob", "unmatched"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).contains("No request"), "{}", stdout(&out));
+
+    let serving = Serving::start(&w);
+    // A request with no label, from a second loopback address, whose bytes
+    // would reach a terminal as controls if they were printed as they are.
+    let sent = b"GET /nothing HTTP/1.1\r\nHost: x\r\nX-Evil: \x1b[31mred\x1b]0;title\x07\r\n\r\n";
+    let socket =
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).expect("socket");
+    socket
+        .bind(&"127.0.0.2:0".parse::<SocketAddr>().expect("addr").into())
+        .expect("bind");
+    socket.connect(&serving.http.into()).expect("connect");
+    let mut target: TcpStream = socket.into();
+    target.set_read_timeout(Some(GUARD)).expect("timeout");
+    target.write_all(sent).expect("send");
+    let mut reply = [0_u8; 256];
+    assert!(target.read(&mut reply).expect("reply") > 0);
+    // It is written before it is answered: read at once.
+    let shown = w.json(&["--json", "oob", "unmatched"]);
+    assert_eq!(shown["sources"], 1);
+    assert_eq!(shown["shown"], 1);
+    let row = &shown["unmatched"][0];
+    assert_eq!(row["source"], "127.0.0.2");
+    assert_eq!(row["protocol"], "http");
+    assert_eq!(row["source_verified"], true);
+    assert_eq!(row["requests"], 1);
+    assert_eq!(row["kept_bytes"], sent.len());
+    assert_eq!(row["first_bytes_cut"], false);
+    let first = row["first_bytes"].as_str().expect("first bytes");
+    assert!(
+        first.starts_with(r"GET /nothing HTTP/1.1\r\nHost: x\r\nX-Evil: \x1b[31mred"),
+        "{first}"
+    );
+    assert!(first.is_ascii() && !first.contains('\u{1b}'), "{first}");
+    assert!(row["first_at"].as_str().expect("time").ends_with('Z'));
+
+    // Text: one block per source; no control character reaches stdout.
+    let out = w.run(&["oob", "unmatched"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("127.0.0.2  http  verified  first at "),
+        "{text}"
+    );
+    assert!(text.contains(r"\x1b[31mred"), "{text}");
+    assert!(
+        text.chars().all(|c| c == '\n' || !c.is_control()),
+        "{text:?}"
+    );
+
+    // Bounded: 10 bytes shown, the rest said to be kept.
+    let cut = w.json(&["--json", "oob", "unmatched", "--bytes", "10"]);
+    assert_eq!(cut["unmatched"][0]["first_bytes"], "GET /nothi");
+    assert_eq!(cut["unmatched"][0]["first_bytes_cut"], true);
+    let out = w.run(&["oob", "unmatched", "--bytes", "10"]);
+    assert!(
+        stdout(&out).contains(&format!("({} more bytes kept, not shown)", sent.len() - 10)),
+        "{}",
+        stdout(&out)
+    );
+    for bad in [
+        &["--bytes", "0"][..],
+        &["--limit", "0"],
+        &["--bytes", "4097"],
+    ] {
+        let mut args = vec!["oob", "unmatched"];
+        args.extend_from_slice(bad);
+        assert_eq!(code(&w.run(&args)), 1, "{bad:?}");
+    }
+
+    // Serve is untouched and still answers.
+    assert_eq!(serving.api(&secret, "GET", "/v1/health", "").0, 200);
+    let status = serving.interrupt();
+    assert_eq!(status.code(), Some(0), "{status:?}");
+}
+
+/// bn-2gse: the read-only commands (`unmatched`, `client list`) open the
+/// store read-only. On a version 4 store, also held open by another
+/// connection as an older `serve` would, they read it as it is and leave
+/// the file's bytes and `user_version` unchanged; a newer store is refused.
+#[test]
+fn read_only_commands_do_not_migrate_an_older_store() {
+    let w = World::new();
+    w.json(&["--json", "oob", "client", "add", "verifier"]);
+    let db = std::path::Path::new(&w.data()).join("oob.db");
+    // A kept unmatched source, then the store as version 4 made it.
+    let conn = rusqlite::Connection::open(&db).expect("db");
+    conn.execute(
+        "INSERT INTO unmatched (source, count, first_at, first_raw, size, protocol, source_verified)
+         VALUES ('192.0.2.7', 3, 1700000000000000, x'474554202f', 133, 'http', 1)",
+        [],
+    )
+    .expect("row");
+    conn.execute_batch(
+        "ALTER TABLE unmatched DROP COLUMN protocol;
+         ALTER TABLE unmatched DROP COLUMN source_verified;
+         PRAGMA user_version = 4;",
+    )
+    .expect("version 4");
+    let version = |conn: &rusqlite::Connection| -> i64 {
+        conn.pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("version")
+    };
+    // `conn` stays open, in WAL mode, as a running server's would.
+    assert_eq!(
+        conn.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .expect("mode"),
+        "wal"
+    );
+    // The main file as the writer leaves it: a checkpoint, so the reads
+    // below cannot find a reason to move frames into it.
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("checkpoint");
+    let before = std::fs::read(&db).expect("bytes");
+    let files = |dir: &str| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let listing = files(&w.data());
+
+    let shown = w.json(&["--json", "oob", "unmatched"]);
+    assert_eq!(shown["sources"], 1);
+    let row = &shown["unmatched"][0];
+    assert_eq!(row["source"], "192.0.2.7");
+    assert_eq!(row["requests"], 3);
+    assert_eq!(row["first_bytes"], "GET /");
+    // An older store did not record these.
+    assert!(row["protocol"].is_null(), "{row}");
+    assert!(row["source_verified"].is_null(), "{row}");
+    let text = stdout(&w.run(&["oob", "unmatched"]));
+    assert!(
+        text.contains("192.0.2.7  unknown  unknown  first at "),
+        "{text}"
+    );
+    let listed = w.json(&["--json", "oob", "client", "list"]);
+    assert_eq!(listed["clients"][0]["name"], "verifier");
+
+    assert_eq!(version(&conn), 4);
+    assert_eq!(std::fs::read(&db).expect("bytes"), before);
+    assert_eq!(files(&w.data()), listing);
+    drop(conn);
+    // With nothing holding it, too.
+    w.json(&["--json", "oob", "unmatched"]);
+    w.json(&["--json", "oob", "client", "list"]);
+    let conn = rusqlite::Connection::open(&db).expect("db");
+    assert_eq!(version(&conn), 4);
+    drop(conn);
+    assert_eq!(std::fs::read(&db).expect("bytes"), before);
+
+    // A store of a newer version is refused, and left alone.
+    let conn = rusqlite::Connection::open(&db).expect("db");
+    conn.pragma_update(None, "user_version", 99)
+        .expect("version");
+    drop(conn);
+    let before = std::fs::read(&db).expect("bytes");
+    for args in [&["oob", "unmatched"][..], &["oob", "client", "list"]] {
+        let out = w.run(args);
+        assert_eq!(code(&out), 2, "{args:?}");
+        assert!(
+            stderr(&out).contains("store version 99, newer than this teapot reads"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    assert_eq!(std::fs::read(&db).expect("bytes"), before);
+}
+
+/// Review th-3on0yf: the read-only commands run the same private-store
+/// guard as the writing ones: a store left 0755/0644 (it holds the API
+/// private key) is tightened to 0700/0600 by `client list` and by
+/// `unmatched`, which then work.
+#[test]
+fn read_only_commands_tighten_a_loose_store() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let w = World::new();
+    w.json(&["--json", "oob", "client", "add", "verifier"]);
+    let dir = std::path::PathBuf::from(w.data());
+    let db = dir.join("oob.db");
+    let mode =
+        |p: &std::path::Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+    for args in [&["oob", "client", "list"][..], &["oob", "unmatched"]] {
+        for (path, loose) in [(&dir, 0o755), (&db, 0o644)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(loose)).expect("chmod");
+        }
+        let out = w.run(args);
+        assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+        assert_eq!(mode(&dir), 0o700, "{args:?}");
+        assert_eq!(mode(&db), 0o600, "{args:?}");
+    }
+}
+
 #[test]
 fn bad_flags_and_names_are_usage_errors() {
     let w = World::new();
@@ -318,6 +526,20 @@ fn bad_flags_and_names_are_usage_errors() {
         let out = w.run(args);
         assert_eq!(code(&out), 1, "{args:?}: {}", stderr(&out));
     }
+    // bn-2gse: one `--http` address, so one family. Two (one IPv4, one
+    // IPv6) are refused, not read as the last one.
+    let out = w.run(&[
+        "oob",
+        "serve",
+        "--http",
+        "127.0.0.1:0",
+        "--http",
+        "[::1]:0",
+        "--api",
+        "127.0.0.1:0",
+    ]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(stderr(&out).contains("--http"), "{}", stderr(&out));
     // Nothing to list before a client exists.
     let out = w.run(&["oob", "client", "list"]);
     assert_eq!(code(&out), 2);

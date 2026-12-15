@@ -123,6 +123,7 @@ impl Default for Limits {
                 start_line_bytes: DEFAULT_MAX_START_LINE_BYTES,
                 body_bytes: crate::wire::MAX_BODY,
                 chunk_extension_bytes: DEFAULT_MAX_CHUNK_EXTENSION_BYTES,
+                trailer_bytes: crate::wire::MAX_HEAD,
                 read_timeout: Duration::from_secs(10),
                 idle_timeout: Duration::from_secs(30),
             },
@@ -131,7 +132,11 @@ impl Default for Limits {
                 header_lines: DEFAULT_MAX_HEADER_LINES,
                 start_line_bytes: DEFAULT_MAX_START_LINE_BYTES,
                 body_bytes: 4 * 1024,
-                chunk_extension_bytes: DEFAULT_MAX_CHUNK_EXTENSION_BYTES,
+                // Both lie inside the 4 KiB body, so each is smaller than
+                // it: a limit at or over the body's would never be reached
+                // (bn-20gbn, `ReadLimits::unreachable`).
+                chunk_extension_bytes: 1024,
+                trailer_bytes: 2 * 1024,
                 read_timeout: Duration::from_secs(10),
                 idle_timeout: Duration::from_secs(10),
             },
@@ -1245,6 +1250,7 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
             None => Err(Unmatched {
                 raw: request.raw,
                 source: peer.ip(),
+                protocol: origin.protocol,
                 // HTTP and HTTPS come over TCP.
                 source_verified: true,
             }),
@@ -1277,6 +1283,8 @@ pub struct Unmatched {
     pub raw: Vec<u8>,
     /// The source address.
     pub source: IpAddr,
+    /// The listener it came to.
+    pub protocol: Protocol,
     /// It came over TCP (the rule of [`Record::source_verified`]).
     pub source_verified: bool,
 }
@@ -1300,6 +1308,7 @@ pub async fn save(shared: Arc<Shared>, pending: Result<Record, Unmatched>) {
             Ok(record) => match store.record(&record, bounds) {
                 Ok(Recorded::UnknownLabel) => Err(Unmatched {
                     source: record.source.ip(),
+                    protocol: record.protocol,
                     source_verified: record.source_verified(),
                     raw: record.raw,
                 }),
@@ -1313,7 +1322,14 @@ pub async fn save(shared: Arc<Shared>, pending: Result<Record, Unmatched>) {
         };
         if let Err(u) = outcome {
             counters.unmatched.fetch_add(1, Ordering::Relaxed);
-            match store.unmatched(u.source, u.source_verified, &u.raw, now, bounds.cap) {
+            match store.unmatched(
+                u.source,
+                u.protocol,
+                u.source_verified,
+                &u.raw,
+                now,
+                bounds.cap,
+            ) {
                 // The store counts a refusal at its cap itself.
                 Ok(Tallied::Counted | Tallied::StoreFull) => {}
                 Ok(Tallied::Unverified) => {

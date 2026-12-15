@@ -84,6 +84,19 @@ impl Fixture {
         self.api_raw(&bytes)
     }
 
+    /// A `POST /v1/labels` with `body`, authenticated as client A.
+    fn api_body_request(&self, body: &[u8]) -> Vec<u8> {
+        let mut request = format!(
+            "POST /v1/labels HTTP/1.1\r\nHost: oob\r\nAuthorization: Bearer {}\r\n\
+             Content-Length: {}\r\n\r\n",
+            self.a,
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        request
+    }
+
     fn api_raw(&self, request: &[u8]) -> Reply {
         api_with_pin(self.server().api(), self.server().pin(), request).expect("api reply")
     }
@@ -844,6 +857,8 @@ fn health_shows_the_listeners_and_every_limit() {
         ("body-bytes", 64 * 1024),
         ("chunk-extension-bytes", 4 * 1024),
         ("trailer-bytes", 32 * 1024),
+        ("api-chunk-extension-bytes", 1024),
+        ("api-trailer-bytes", 2 * 1024),
         ("read-timeout-ms", 10_000),
         ("idle-timeout-ms", 30_000),
         ("api-connections", 32),
@@ -882,6 +897,80 @@ fn an_api_body_past_its_limit_is_counted() {
     let h = f.health();
     assert_eq!(limit(&h, "api-body-bytes"), (4096, 1));
     assert_eq!(limit(&h, "body-bytes").1, 0);
+}
+
+/// bn-20gbn (review cr-1u6ubd th-zsr20x): under the default limits every
+/// way an authenticated API request can be cut counts under its own entry,
+/// and under no other. Before, the 4 KiB body limit stopped a request
+/// before its 4 KiB chunk extension or its 16 KiB trailers, so those two
+/// entries could never count.
+#[test]
+fn every_api_cut_counts_under_its_own_entry_with_the_defaults() {
+    let f = fixture(Limits::default());
+    let chunked = |inner: &str| {
+        format!(
+            "POST /v1/labels HTTP/1.1\r\nHost: oob\r\nAuthorization: Bearer {}\r\n\
+             Transfer-Encoding: chunked\r\n\r\n{inner}",
+            f.a
+        )
+    };
+    let counted = |h: &wire::Health| -> Vec<(String, u64)> {
+        h.limits
+            .iter()
+            .filter(|l| l.name.starts_with("api-") && l.reached > 0)
+            .map(|l| (l.name.clone(), l.reached))
+            .collect()
+    };
+    // (the request, the one entry it reaches)
+    let long_start = format!(
+        "GET /v1/{} HTTP/1.1\r\nHost: oob\r\nAuthorization: Bearer {}\r\n\r\n",
+        "a".repeat(17 * 1024),
+        f.a
+    );
+    let cases: Vec<(&str, Vec<u8>, u16, &str)> = vec![
+        (
+            "a body over 4 KiB",
+            f.api_body_request(&vec![b' '; 4097]),
+            413,
+            "api-body-bytes",
+        ),
+        (
+            "a chunk extension over its limit",
+            chunked(&format!("1;{}\r\na\r\n0\r\n\r\n", "e".repeat(1100))).into_bytes(),
+            413,
+            "api-chunk-extension-bytes",
+        ),
+        (
+            "trailers over their limit",
+            chunked(&format!("1\r\na\r\n0\r\nX: {}\r\n\r\n", "t".repeat(2100))).into_bytes(),
+            413,
+            "api-trailer-bytes",
+        ),
+        (
+            "a start line over its limit",
+            long_start.into_bytes(),
+            400,
+            "api-start-line-bytes",
+        ),
+    ];
+    let mut total = 0;
+    for (what, request, status, entry) in cases {
+        let reply = f.api_raw(&request);
+        assert_eq!(reply.status, status, "{what}: {}", reply.text());
+        total += 1;
+        let h = f.health();
+        assert_eq!(limit(&h, entry).1, 1, "{what}: {entry}");
+        assert_eq!(
+            counted(&h).len(),
+            total,
+            "{what}: only the entries reached so far count: {:?}",
+            counted(&h)
+        );
+        // The listener's own entries are not the API's.
+        for own in ["body-bytes", "chunk-extension-bytes", "trailer-bytes"] {
+            assert_eq!(limit(&h, own).1, 0, "{what}: {own}");
+        }
+    }
 }
 
 /// th-3uwrjw: a head over 256 lines counts under the line limit, not the
@@ -955,6 +1044,36 @@ fn a_chunk_extension_and_a_cut_unmatched_request_are_counted() {
     let h = f.health();
     assert_eq!(limit(&h, "unmatched-keep-bytes"), (4096, 1));
     assert_eq!(h.unmatched.requests, 2);
+}
+
+/// Trailers over the interaction listener's limits count under
+/// `trailer-bytes`, by bytes and by lines, and not under `body-bytes`.
+#[test]
+fn interaction_trailers_over_their_limits_are_counted() {
+    let f = fixture(Limits::default());
+    let label = f.mint(&f.a, None).label;
+    let head = format!(
+        "POST /{label}/ HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n"
+    );
+    let by_bytes = format!("{head}X: {}\r\n\r\n", "t".repeat(33 * 1024));
+    assert_eq!(
+        interact(f.server().http(), by_bytes.as_bytes(), usize::MAX),
+        OK_CLOSE
+    );
+    assert_eq!(f.reached("trailer-bytes"), 1);
+    let mut by_lines = head;
+    for i in 0..300 {
+        let _ = write!(by_lines, "T{i}: y\r\n");
+    }
+    by_lines.push_str("\r\n");
+    assert_eq!(
+        interact(f.server().http(), by_lines.as_bytes(), usize::MAX),
+        OK_CLOSE
+    );
+    let h = f.health();
+    assert_eq!(limit(&h, "trailer-bytes"), (32 * 1024, 2));
+    assert_eq!(limit(&h, "body-bytes").1, 0);
+    assert_eq!(limit(&h, "api-trailer-bytes").1, 0);
 }
 
 /// bn-2gse item 3: a store error is counted in health, from the

@@ -14,9 +14,12 @@
 //!   the connection closed.
 //! - The body is at most `body_bytes` on the wire; past it the body is cut
 //!   (`body_truncated`) and the connection closed. Chunk extensions are at
-//!   most `chunk_extension_bytes` a line, and trailers are bounded by the
-//!   head limits. A body whose framing is ambiguous is not read at all and
-//!   is marked cut.
+//!   most `chunk_extension_bytes` a line, and the trailers at most
+//!   `trailer_bytes` and `header_lines` lines. Both lie inside the body's
+//!   `body_bytes`, so a limit set at or over `body_bytes` could never be
+//!   reached: [`ReadLimits::unreachable`] names such a field, and the
+//!   defaults are checked against it. A body whose framing is ambiguous is
+//!   not read at all and is marked cut.
 //! - A request must arrive whole within `read_timeout` of its first byte;
 //!   the first byte must arrive within `idle_timeout`. A request cut by the
 //!   timeout or by the peer closing is still returned, with what arrived.
@@ -62,6 +65,8 @@ pub struct ReadLimits {
     pub body_bytes: usize,
     /// Most bytes of chunk extensions on one chunk-size line.
     pub chunk_extension_bytes: usize,
+    /// Most bytes of trailers.
+    pub trailer_bytes: usize,
     /// Time from a request's first byte to its end.
     pub read_timeout: Duration,
     /// Time to wait for a request's first byte.
@@ -69,13 +74,41 @@ pub struct ReadLimits {
 }
 
 impl ReadLimits {
-    /// The codec's limits for these: the head's, also bounding trailers.
-    fn codec(&self) -> CodecLimits {
+    /// The codec's limits for the head: its bytes, lines and start line.
+    fn head_codec(&self) -> CodecLimits {
         CodecLimits::default()
             .with_max_head_bytes(self.head_bytes)
             .with_max_header_lines(self.header_lines)
             .with_max_start_line_bytes(self.start_line_bytes)
+    }
+
+    /// The codec's limits for the body: its chunk extensions, and its
+    /// trailers (the codec bounds them by its head limits).
+    fn body_codec(&self) -> CodecLimits {
+        CodecLimits::default()
+            .with_max_head_bytes(self.trailer_bytes)
+            .with_max_header_lines(self.header_lines)
             .with_max_chunk_extension_bytes(self.chunk_extension_bytes)
+    }
+
+    /// The name of a limit that input can never reach, because the body
+    /// limit stops the request first: a chunk extension or the trailers
+    /// are inside the body's `body_bytes` on the wire. `None` when every
+    /// limit can be reached (bn-20gbn).
+    #[must_use]
+    pub const fn unreachable(&self) -> Option<&'static str> {
+        // A chunk-size line with the least framing: a one-digit size, `;`,
+        // then the extension and the byte past the limit.
+        if self.chunk_extension_bytes.saturating_add(4) > self.body_bytes {
+            return Some("chunk_extension_bytes");
+        }
+        // One chunk of one byte (`1\r\na\r\n`) and the last chunk's size
+        // line (`0\r\n`) come before the trailers, then the byte past the
+        // limit.
+        if self.trailer_bytes.saturating_add(10) > self.body_bytes {
+            return Some("trailer_bytes");
+        }
+        None
     }
 }
 
@@ -93,7 +126,7 @@ pub enum Cut {
     /// A chunk-size line had more than `chunk_extension_bytes` of
     /// extensions.
     ChunkExtensionBytes,
-    /// The trailers were over the head limits.
+    /// The trailers were over `trailer_bytes` or `header_lines`.
     TrailerBytes,
     /// The request was not whole within `read_timeout`.
     ReadTimeout,
@@ -290,7 +323,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
 
     /// Reads the next request (module docs).
     pub async fn next(&mut self, cx: &Cx, limits: &ReadLimits) -> Next {
-        let mut parser = HeadParser::new(MessageKind::Request, limits.codec());
+        let mut parser = HeadParser::new(MessageKind::Request, limits.head_codec());
         let mut raw = Vec::new();
         let mut started = None;
         let mut deadline = None;
@@ -392,7 +425,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         let reader = match &framing {
             Framing::Empty => None,
             Framing::FixedLength(_) | Framing::Chunked => {
-                BodyReader::for_framing(&framing, limits.codec())
+                BodyReader::for_framing(&framing, limits.body_codec())
             }
             // No single end: nothing after the head is read.
             Framing::Ambiguous(_) | Framing::Tunnel | Framing::UntilClose => {

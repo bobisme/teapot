@@ -43,7 +43,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use rusqlite::types::Value;
 use rusqlite::{
-    Connection, OptionalExtension as _, Params, Transaction, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension as _, Params, Transaction, TransactionBehavior, params,
 };
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -82,6 +82,9 @@ pub const PER_LABEL: &str = "per-label";
 /// The persistent counter of writes refused at the store cap: interactions,
 /// mints and new unmatched sources alike.
 pub const STORE_BYTES: &str = "store-bytes";
+
+/// The schema version this build writes (`PRAGMA user_version`).
+pub const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -135,10 +138,12 @@ CREATE TABLE unmatched (
     count INTEGER NOT NULL,
     first_at INTEGER NOT NULL,
     first_raw BLOB NOT NULL,
-    size INTEGER NOT NULL
+    size INTEGER NOT NULL,
+    protocol TEXT,
+    source_verified INTEGER
 );
 CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
 ";
 
 /// From version 1 (bn-gwy8) to 2 (bn-bze7): the HTTPS and DNS fields of an
@@ -171,6 +176,17 @@ ALTER TABLE interactions ADD COLUMN source_verified INTEGER NOT NULL DEFAULT 0;
 UPDATE interactions SET source_verified = 1
     WHERE protocol IN ('http', 'https') OR (protocol = 'dns' AND dns_transport = 'tcp');
 PRAGMA user_version = 4;
+";
+
+/// From version 4 to 5 (bn-2gse): which listener a kept unmatched request
+/// came to and whether its source is verified, for `teapot oob unmatched`.
+/// The rows already there hold neither (NULL, shown as unknown): they were
+/// kept before the protocol was recorded, and a version 3 store kept
+/// unverified sources too.
+const MIGRATE_V5: &str = "
+ALTER TABLE unmatched ADD COLUMN protocol TEXT;
+ALTER TABLE unmatched ADD COLUMN source_verified INTEGER;
+PRAGMA user_version = 5;
 ";
 
 /// Why the store could not do something.
@@ -215,6 +231,18 @@ pub enum StoreError {
     /// The database is of another version or not ours.
     #[error("{0} is not a teapot out-of-band store of this version")]
     Version(PathBuf),
+    /// The database was made by a newer teapot than this one.
+    #[error(
+        "{path} is store version {version}, newer than this teapot reads (version {}); \
+         use the teapot that made it",
+        SCHEMA_VERSION
+    )]
+    Newer {
+        /// The database file.
+        path: PathBuf,
+        /// Its schema version.
+        version: i64,
+    },
     /// The stored certificate is unreadable.
     #[error("the API certificate in the store is unreadable")]
     Certificate,
@@ -283,6 +311,47 @@ impl ServeLock {
             Err(std::fs::TryLockError::Error(e)) => Err(io_error(&path, e)),
         }
     }
+}
+
+/// The one guard of the data directory, run by every open of the store
+/// ([`Store::open`] and [`Store::open_read_only`]) before SQLite sees the
+/// database (review th-3on0yf): the directory is a real directory of this
+/// user and 0700 ([`private_dir`], made first when `create`), and the
+/// database and its `-wal` and `-shm` files, where they exist, are regular
+/// files of this user and 0600 ([`check_file`]). A mode is tightened, a
+/// stranger's ownership or a link is refused, and a failure ends the open.
+/// Tightening a mode is no write to the store.
+///
+/// # Errors
+///
+/// [`StoreError::Missing`] when the directory or, without `create`, the
+/// database is not there; the errors of [`private_dir`] and [`check_file`].
+fn private_store(dir: &Path, create: bool) -> Result<(), StoreError> {
+    if create {
+        private_dir(dir)?;
+    } else {
+        match dir.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::Missing(dir.to_owned()));
+            }
+            Err(e) => return Err(io_error(dir, e)),
+            Ok(_) => private_dir(dir)?,
+        }
+        if dir.join(DB_FILE).symlink_metadata().is_err() {
+            return Err(StoreError::Missing(dir.to_owned()));
+        }
+    }
+    for name in [
+        DB_FILE.to_owned(),
+        format!("{DB_FILE}-wal"),
+        format!("{DB_FILE}-shm"),
+    ] {
+        let path = dir.join(name);
+        if path.symlink_metadata().is_ok() {
+            check_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Makes `dir` 0700 (or tightens it) and checks it is a real directory of
@@ -582,6 +651,25 @@ pub struct ClientRow {
     pub labels: u64,
 }
 
+/// One kept unmatched source, as `teapot oob unmatched` shows it (bn-2gse).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmatchedRow {
+    /// The source address.
+    pub source: String,
+    /// The listener the first request came to (`http`, `https`, `dns`);
+    /// `None` for a row kept before the store recorded it.
+    pub protocol: Option<String>,
+    /// Whether the source is verified (it came over TCP); `None` for a row
+    /// kept before the store recorded it.
+    pub source_verified: Option<bool>,
+    /// When the first request arrived (RFC 3339).
+    pub first_at: String,
+    /// Requests counted from this source, the first included.
+    pub count: u64,
+    /// The first bytes of the first request, at most [`UNMATCHED_KEEP`].
+    pub first_raw: Vec<u8>,
+}
+
 /// What `GET /v1/interactions` asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Query {
@@ -603,6 +691,9 @@ pub type RawExport = (Vec<u8>, Vec<u8>);
 /// The out-of-band store.
 pub struct Store {
     conn: Connection,
+    /// The schema version of the database: [`SCHEMA_VERSION`] unless the
+    /// store was opened by [`Store::open_read_only`].
+    version: i64,
     dir: PathBuf,
     ids: Monotonic,
     bytes: u64,
@@ -662,20 +753,7 @@ impl Store {
     /// not ours, SQLite failed, or no certificate could be made.
     pub fn open(dir: &Path, create: bool) -> Result<Self, StoreError> {
         let db = dir.join(DB_FILE);
-        if create {
-            private_dir(dir)?;
-        } else {
-            match dir.symlink_metadata() {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Err(StoreError::Missing(dir.to_owned()));
-                }
-                Err(e) => return Err(io_error(dir, e)),
-                Ok(_) => private_dir(dir)?,
-            }
-            if !db.exists() {
-                return Err(StoreError::Missing(dir.to_owned()));
-            }
-        }
+        private_store(dir, create)?;
         let fresh = match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -704,7 +782,7 @@ impl Store {
                 }
                 conn.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} COMMIT;"))?;
             }
-            1..=3 => {
+            1..=4 => {
                 // Again inside the write lock: another process may have
                 // migrated meanwhile.
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -718,13 +796,17 @@ impl Store {
                 if (1..=3).contains(&now) {
                     tx.execute_batch(MIGRATE_V4)?;
                 }
+                if (1..=4).contains(&now) {
+                    tx.execute_batch(MIGRATE_V5)?;
+                }
                 tx.commit()?;
             }
-            4 => {}
+            5 => {}
             _ => return Err(StoreError::Version(db)),
         }
         let mut store = Self {
             conn,
+            version: SCHEMA_VERSION,
             dir: dir.to_owned(),
             ids: Monotonic::default(),
             bytes: 0,
@@ -733,14 +815,57 @@ impl Store {
         };
         store.ensure_cert()?;
         store.load_totals()?;
-        // The -wal and -shm files take the database's mode; check them.
-        for extra in ["-wal", "-shm"] {
-            let path = dir.join(format!("{DB_FILE}{extra}"));
-            if path.exists() {
-                check_file(&path)?;
-            }
-        }
+        // The -wal and -shm files, made by the open, take the database's
+        // mode; the same guard looks at them again.
+        private_store(dir, false)?;
         Ok(store)
+    }
+
+    /// Opens the store in `dir` for reading and nothing else (bn-2gse): the
+    /// database is opened with `SQLITE_OPEN_READ_ONLY`, so no statement can
+    /// write, and nothing is made, migrated, tightened or checkpointed. It
+    /// works while `serve` holds the store (WAL readers do not block it; a
+    /// lock wait is [`BUSY_TIMEOUT`]).
+    ///
+    /// A store of an older schema (1 to 4) is read as it is: a reader
+    /// ([`Store::clients`], [`Store::unmatched_rows`]) tolerates a column
+    /// the schema lacks. A store of a newer schema, or one that is not ours,
+    /// is refused ([`StoreError::Newer`], [`StoreError::Version`]). The
+    /// directory and files go through the same guard as [`Store::open`]
+    /// ([`private_store`]) first: a stranger's ownership is refused and a
+    /// loose mode is tightened (review th-3on0yf); that is no write to the
+    /// store. Only the readers above are for this handle; the others need a
+    /// store from [`Store::open`].
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`]: the directory or the database is missing or not
+    /// ours, SQLite failed, or the schema is not one this build reads.
+    pub fn open_read_only(dir: &Path) -> Result<Self, StoreError> {
+        private_store(dir, false)?;
+        let db = dir.join(DB_FILE);
+        let conn = Connection::open_with_flags(
+            &db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "query_only", true)?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::Newer { path: db, version });
+        }
+        if version < 1 {
+            return Err(StoreError::Version(db));
+        }
+        Ok(Self {
+            conn,
+            version,
+            dir: dir.to_owned(),
+            ids: Monotonic::default(),
+            bytes: 0,
+            interactions: 0,
+            unmatched_sources: 0,
+        })
     }
 
     /// The data directory.
@@ -850,6 +975,39 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The newest `limit` kept unmatched sources, and how many sources are
+    /// kept in all. A read: it writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// SQLite's error.
+    pub fn unmatched_rows(&self, limit: usize) -> Result<(Vec<UnmatchedRow>, u64), StoreError> {
+        let total: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM unmatched", [], |r| r.get(0))?;
+        // A store of version 4 or older has neither column: unknown.
+        let columns = if self.version >= 5 {
+            "protocol, source_verified"
+        } else {
+            "NULL, NULL"
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT source, {columns}, first_at, count, first_raw
+             FROM unmatched ORDER BY first_at DESC, source LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map([to_i64(u64::try_from(limit).unwrap_or(u64::MAX))], |r| {
+            Ok(UnmatchedRow {
+                source: r.get(0)?,
+                protocol: r.get(1)?,
+                source_verified: r.get::<_, Option<i64>>(2)?.map(|v| v != 0),
+                first_at: rfc3339(from_micros(r.get(3)?)),
+                count: to_u64(r.get(4)?),
+                first_raw: r.get(5)?,
+            })
+        })?;
+        Ok((rows.collect::<Result<_, _>>()?, to_u64(total)))
     }
 
     /// Removes a client; false when there was none of that name. Its labels
@@ -1036,6 +1194,7 @@ impl Store {
     pub fn unmatched(
         &mut self,
         source: IpAddr,
+        protocol: Protocol,
         verified: bool,
         raw: &[u8],
         now: OffsetDateTime,
@@ -1063,8 +1222,9 @@ impl Store {
             .saturating_add(ROW_OVERHEAD);
         let added = ledger.insert(
             size,
-            "INSERT INTO unmatched (source, count, first_at, first_raw, size) VALUES (?1, 1, ?2, ?3, ?4)",
-            params![source, micros(now), first, to_i64(size)],
+            "INSERT INTO unmatched (source, count, first_at, first_raw, size, protocol, source_verified)
+             VALUES (?1, 1, ?2, ?3, ?4, ?5, 1)",
+            params![source, micros(now), first, to_i64(size), protocol.as_str()],
         )?;
         ledger.commit()?;
         if !added {
@@ -1277,14 +1437,29 @@ mod tests {
         }
     }
 
-    /// A bn-gwy8 (version 1), bn-bze7 (version 2) or bn-qmt1 (version 3)
-    /// store opens as version 4, its rows kept: a row from before reads as
-    /// a request (`no_request` false), its source verified unless it is a
-    /// DNS query over UDP (bn-1at0), and a handshake-only row can be stored.
+    /// The columns version 5 added, taken out again.
+    const UNDO_V5: &str = "ALTER TABLE unmatched DROP COLUMN protocol;
+                           ALTER TABLE unmatched DROP COLUMN source_verified;";
+
+    /// The columns version 2 added to `interactions`.
+    const V2_COLUMNS: [&str; 6] = [
+        "sni",
+        "dns_name",
+        "dns_type",
+        "dns_class",
+        "dns_transport",
+        "note",
+    ];
+
+    /// A bn-gwy8 (version 1), bn-bze7 (version 2), bn-qmt1 (version 3) or
+    /// bn-1at0 (version 4) store opens as version 5, its rows kept: a row
+    /// from before reads as a request (`no_request` false), its source
+    /// verified unless it is a DNS query over UDP (bn-1at0), and a
+    /// handshake-only row can be stored.
     #[test]
-    fn version_1_2_and_3_stores_are_migrated() {
+    fn version_1_to_4_stores_are_migrated() {
         use crate::dns::Transport;
-        for from in [1_i64, 2, 3] {
+        for from in [1_i64, 2, 3, 4] {
             let dir = tempfile::tempdir().expect("tempdir");
             let data = dir.path().join("oob");
             let now = OffsetDateTime::now_utc();
@@ -1311,19 +1486,16 @@ mod tests {
             }
             drop(store);
             let conn = Connection::open(data.join(DB_FILE)).expect("db");
-            let mut dropped = vec!["source_verified"];
+            conn.execute_batch(UNDO_V5).expect("drop");
+            let mut dropped = Vec::new();
+            if from <= 3 {
+                dropped.push("source_verified");
+            }
             if from <= 2 {
                 dropped.push("no_request");
             }
             if from == 1 {
-                dropped.extend([
-                    "sni",
-                    "dns_name",
-                    "dns_type",
-                    "dns_class",
-                    "dns_transport",
-                    "note",
-                ]);
+                dropped.extend(V2_COLUMNS);
             }
             for column in dropped {
                 conn.execute_batch(&format!("ALTER TABLE interactions DROP COLUMN {column}"))
@@ -1337,7 +1509,7 @@ mod tests {
                 .conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .expect("version");
-            assert_eq!(version, 4, "from {from}");
+            assert_eq!(version, 5, "from {from}");
             let record = Record {
                 local: "127.0.0.1:443".parse().expect("addr"),
                 method: Vec::new(),
@@ -1384,6 +1556,183 @@ mod tests {
         }
     }
 
+    /// bn-2gse: an unmatched source kept before version 5 has no protocol
+    /// and no verification, and a new one has both; `unmatched_rows` reads
+    /// both, newest first, and writes nothing.
+    #[test]
+    fn unmatched_rows_before_version_5_have_no_protocol() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("oob");
+        let now = OffsetDateTime::now_utc();
+        let mut store = Store::open(&data, true).expect("store");
+        let old: IpAddr = "192.0.2.7".parse().expect("ip");
+        let raw = b"GET / HTTP/1.1\r\n\r\n";
+        assert_eq!(
+            store
+                .unmatched(old, Protocol::Http, true, raw, now, u64::MAX)
+                .ok(),
+            Some(Tallied::Counted)
+        );
+        drop(store);
+        let conn = Connection::open(data.join(DB_FILE)).expect("db");
+        conn.execute_batch(UNDO_V5).expect("an older store");
+        conn.pragma_update(None, "user_version", 4)
+            .expect("version");
+        drop(conn);
+        let mut store = Store::open(&data, false).expect("migrated");
+        let later = now + time::Duration::seconds(5);
+        let new: IpAddr = "2001:db8::9".parse().expect("ip");
+        assert_eq!(
+            store
+                .unmatched(new, Protocol::Https, true, b"\x16\x03\x01", later, u64::MAX)
+                .ok(),
+            Some(Tallied::Counted)
+        );
+        let (rows, total) = store.unmatched_rows(10).expect("rows");
+        assert_eq!(total, 2);
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.source.as_str(),
+                    r.protocol.as_deref(),
+                    r.source_verified,
+                    r.count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("2001:db8::9", Some("https"), Some(true), 1),
+                ("192.0.2.7", None, None, 1)
+            ]
+        );
+        assert_eq!(rows[1].first_raw, raw);
+        // Bounded: one row, though two are kept.
+        let (rows, total) = store.unmatched_rows(1).expect("rows");
+        assert_eq!((rows.len(), total), (1, 2));
+    }
+
+    /// bn-2gse: a read-only handle cannot write, reads every older schema,
+    /// and refuses a newer one or none.
+    #[test]
+    fn a_read_only_store_reads_older_schemas_and_cannot_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("oob");
+        let now = OffsetDateTime::now_utc();
+        let mut store = Store::open(&data, true).expect("store");
+        store.add_client("a", now).expect("client");
+        drop(store);
+        let db = data.join(DB_FILE);
+        let version = |v: i64| {
+            let conn = Connection::open(&db).expect("db");
+            conn.pragma_update(None, "user_version", v)
+                .expect("version");
+        };
+        let store = Store::open_read_only(&data).expect("version 5");
+        assert_eq!(store.clients().expect("clients").len(), 1);
+        assert!(
+            store.conn.execute("DELETE FROM clients", []).is_err(),
+            "a read-only handle writes nothing"
+        );
+        drop(store);
+        for older in 1..=4 {
+            version(older);
+            let store = Store::open_read_only(&data).expect("older");
+            assert_eq!(store.clients().expect("clients").len(), 1);
+            assert_eq!(store.unmatched_rows(5).expect("rows").1, 0);
+        }
+        version(6);
+        assert!(matches!(
+            Store::open_read_only(&data),
+            Err(StoreError::Newer { version: 6, .. })
+        ));
+        version(0);
+        assert!(matches!(
+            Store::open_read_only(&data),
+            Err(StoreError::Version(_))
+        ));
+        assert!(matches!(
+            Store::open_read_only(&dir.path().join("none")),
+            Err(StoreError::Missing(_))
+        ));
+    }
+
+    /// Review th-3on0yf: every open runs the one guard, so a read-only open
+    /// tightens a loose directory and database (and WAL files) as the
+    /// writable open does, and refuses a directory of another user, before
+    /// SQLite opens anything.
+    #[test]
+    fn a_read_only_open_runs_the_same_private_store_guard() {
+        let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("oob");
+        let now = OffsetDateTime::now_utc();
+        let mut store = Store::open(&data, true).expect("store");
+        store.add_client("a", now).expect("client");
+        let db = data.join(DB_FILE);
+        for read_only in [true, false] {
+            for (path, loose) in [(&data, 0o755), (&db, 0o644)] {
+                std::fs::set_permissions(path, Permissions::from_mode(loose)).expect("chmod");
+            }
+            let opened = if read_only {
+                Store::open_read_only(&data).map(drop)
+            } else {
+                Store::open(&data, false).map(drop)
+            };
+            opened.expect("opens");
+            assert_eq!(mode(&data), 0o700, "read-only: {read_only}");
+            assert_eq!(mode(&db), 0o600, "read-only: {read_only}");
+        }
+        // A WAL file left loose is tightened too (the writer is still open).
+        let wal = data.join(format!("{DB_FILE}-wal"));
+        assert!(wal.exists(), "the open writer has a WAL file");
+        std::fs::set_permissions(&wal, Permissions::from_mode(0o644)).expect("chmod");
+        Store::open_read_only(&data).expect("opens");
+        assert_eq!(mode(&wal), 0o600);
+        // A link is no database.
+        drop(store);
+        let target = dir.path().join("elsewhere.db");
+        std::fs::rename(&db, &target).expect("move");
+        std::os::unix::fs::symlink(&target, &db).expect("link");
+        assert!(matches!(
+            Store::open_read_only(&data),
+            Err(StoreError::NotAFile(_))
+        ));
+        assert!(matches!(
+            Store::open(&data, false),
+            Err(StoreError::NotAFile(_))
+        ));
+    }
+
+    /// Review th-3on0yf: a directory of another user (`/usr` is root's) is
+    /// refused by both opens, unchanged. Skipped as root, which owns it.
+    #[test]
+    fn a_store_of_another_user_is_refused_by_every_open() {
+        if rustix::process::getuid().is_root() {
+            return;
+        }
+        let usr = Path::new("/usr");
+        let before = std::fs::metadata(usr).expect("meta").permissions().mode();
+        assert!(matches!(
+            Store::open_read_only(usr),
+            Err(StoreError::NotOwned { .. })
+        ));
+        assert!(matches!(
+            Store::open(usr, false),
+            Err(StoreError::NotOwned { .. })
+        ));
+        assert!(matches!(
+            Store::open(usr, true),
+            Err(StoreError::NotOwned { .. })
+        ));
+        assert_eq!(
+            std::fs::metadata(usr).expect("meta").permissions().mode(),
+            before
+        );
+    }
+
     /// Review th-3ducdw: forged UDP sources cannot take the unmatched
     /// table. Any number of unverified sources make no row; a genuine (TCP)
     /// source's first request is still kept after them, and counted again
@@ -1397,7 +1746,7 @@ mod tests {
             let forged = IpAddr::from(u32::try_from(0xc633_6400 + i).expect("ip").to_be_bytes());
             assert_eq!(
                 store
-                    .unmatched(forged, false, b"forged", now, u64::MAX)
+                    .unmatched(forged, Protocol::Dns, false, b"forged", now, u64::MAX)
                     .ok(),
                 Some(Tallied::Unverified)
             );
@@ -1412,7 +1761,14 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(
                 store
-                    .unmatched(genuine, true, b"GET / HTTP/1.1\r\n\r\n", now, u64::MAX)
+                    .unmatched(
+                        genuine,
+                        Protocol::Http,
+                        true,
+                        b"GET / HTTP/1.1\r\n\r\n",
+                        now,
+                        u64::MAX
+                    )
                     .ok(),
                 Some(Tallied::Counted)
             );
@@ -1420,7 +1776,7 @@ mod tests {
         // The same address over UDP still makes nothing, not even a count.
         assert_eq!(
             store
-                .unmatched(genuine, false, b"forged", now, u64::MAX)
+                .unmatched(genuine, Protocol::Dns, false, b"forged", now, u64::MAX)
                 .ok(),
             Some(Tallied::Unverified)
         );
@@ -1468,15 +1824,16 @@ mod tests {
         }
         writers.sort_unstable();
         let mut known = [
-            "open",          // operator: the schema
-            "ensure_cert",   // operator: the API certificate
-            "add_client",    // operator: client add
-            "clients",       // read only (a prepared SELECT)
-            "remove_client", // operator: client remove
-            "insert",        // Ledger: the one charged row write
-            "update",        // Ledger: fixed-size fields
-            "count",         // Ledger: counters
-            "page",          // read only (a prepared SELECT)
+            "open",           // operator: the schema
+            "ensure_cert",    // operator: the API certificate
+            "add_client",     // operator: client add
+            "clients",        // read only (a prepared SELECT)
+            "remove_client",  // operator: client remove
+            "insert",         // Ledger: the one charged row write
+            "update",         // Ledger: fixed-size fields
+            "count",          // Ledger: counters
+            "page",           // read only (a prepared SELECT)
+            "unmatched_rows", // read only (a prepared SELECT)
         ];
         known.sort_unstable();
         assert_eq!(writers, known);

@@ -12,7 +12,8 @@ control.
 What ships now: the HTTP interaction listener, the store, the clients and
 labels, and the pinned API (bn-gwy8); with `--domain`, label host names, a
 DNS listener, an HTTPS interaction listener with your certificate, and the
-NS delegation check (bn-bze7); and the engine binding: `[oob]` in a project
+NS delegation check (bn-bze7); `teapot oob unmatched`, a local view of the
+requests that carried no known label (bn-2gse); and the engine binding: `[oob]` in a project
 and `teapot oob status`, `mint`, `poll`, `show` and `export` (bn-a4rr,
 [Use it from a project](#use-it-from-a-project)), where `status` also shows
 the delegation check. The design is
@@ -47,14 +48,15 @@ directory, both listeners with their address class (`loopback`, `private`,
 `public` or `wildcard`), the API pin and the callback URL shape. Add `--json`
 for one JSON object instead.
 
-`serve` and `client` never start or reach an engine, and need no project.
+`serve`, `client` and `unmatched` never start or reach an engine, and need no
+project.
 
 ## Flags
 
 | Flag | Meaning |
 | --- | --- |
 | `--data DIR` | The data directory. Default: the state directory's `oob/` (`$XDG_STATE_HOME/teapot/oob`). It is made mode 0700, and its files are 0600. |
-| `--http ADDR:PORT` | The interaction listener, plain HTTP. Required, no default. A wildcard is taken only when written out (`0.0.0.0:80`, `[::]:80`). An IPv6 address listens on IPv6 only. |
+| `--http ADDR:PORT` | The interaction listener, plain HTTP. Required, no default. A wildcard is taken only when written out (`0.0.0.0:80`, `[::]:80`). One address, so one IP family: an IPv6 address listens on IPv6 only, and the flag cannot be given twice, so one `serve` cannot take IPv4 and IPv6 targets at once ([One address per family](#one-address-per-family)). |
 | `--api ADDR:PORT` | The API listener, HTTPS only. Required. It must differ from `--http`. |
 | `--public-http URL` | The base of the callback URLs, `http://HOST[:PORT]` with no path. Without it the bound `--http` address is used and `serve` and `/v1/health` warn: behind NAT the server cannot know its public address. |
 | `--max-store SIZE` | The most bytes stored, e.g. `512MiB`. Default `1GiB`. |
@@ -68,6 +70,19 @@ for one JSON object instead.
 
 One `serve` per data directory: it holds an exclusive lock, and a second one
 exits 2 (`oob-in-use`).
+
+### One address per family
+
+Every listener is one address and one family. An IPv6 socket is
+`IPV6_V6ONLY`, so `[::]:80` does not take IPv4, and `0.0.0.0:80` does not
+take IPv6. Giving `--http` twice (one IPv4, one IPv6) is refused (exit 1),
+and so is the same for `--api`, `--dns` and `--https`: the listeners, their
+connection caps, their health entries and the callback URL are built for one
+address each, and one `serve` per data directory is the rule. So pick the
+family your targets use. A target that can reach only the other family
+cannot call back; `--public-ip` may list both families, since an A or AAAA
+answer only names an address. Serving both at once is a follow-up if a
+real target needs it.
 
 ## Clients
 
@@ -407,6 +422,38 @@ is kept, for the operator, for at most 4096 addresses. No client sees it.
 A DNS query over UDP with no known label is only counted, since its source
 is unverified (see [Sources](#sources)).
 
+### Unmatched requests
+
+`teapot oob unmatched [--limit N] [--bytes N] --data DIR` shows what the
+server kept of them. It reads the data directory's store directly (not the
+API, so there is no secret and no client), starts no engine, needs no
+project, changes nothing and works while `serve` runs (SQLite waits up to 5 s
+for its lock). It shows the newest `--limit` sources (default 20, at most
+4096), each with:
+
+- the source address;
+- the listener its first request came to (`http`, `https` or `dns`);
+- whether the source is verified. Only a source that came over TCP is kept
+  ([Sources](#sources)), so it reads `verified`; `unverified` or `unknown`
+  stands for a row kept by an older store, which did not record it;
+- when the first request arrived, and how many came from the source;
+- the first bytes of the first request, at most `--bytes` of them (default
+  256, at most the 4096 kept), escaped: `\r`, `\n`, `\xNN` for anything
+  else that is not printable ASCII, so that a hostile request cannot send
+  control sequences to your terminal. What is left out is counted.
+
+`--json` gives the same as one object: `sources` (how many are kept),
+`shown`, and `unmatched[]` with `source`, `protocol`, `source_verified`,
+`first_at`, `requests`, `kept_bytes`, `first_bytes` (escaped) and
+`first_bytes_cut`. `protocol` and `source_verified` are `null` for a row an
+older store kept. `unmatched` and `client list` open the database read-only
+(`SQLITE_OPEN_READ_ONLY`): they never migrate or write a row. Like every open of the store they first run its private-store guard: a directory or file of another user, or a link, is refused, and a loose mode is tightened to 0700 and 0600 (the database holds the API private key).
+A store of an older version is read as it is (only `serve`, `client add` and
+`client remove` migrate it, so an older `serve` still running is not touched);
+a store of a newer version is refused (exit 2) with its version. No client can
+see these rows;
+`/v1/health` still counts them (`unmatched`).
+
 ## The API
 
 Every request carries `Authorization: Bearer <secret>`. Without a valid one
@@ -429,7 +476,11 @@ The JSON types are `teapot_oob::wire`.
 (`limits[]`: `name`, `value`, `reached`). A name ending in `-bytes` is in
 bytes, one ending in `-ms` in milliseconds; the others are counts. `reached`
 counts since this `serve` started, except `per-label` and `store-bytes`,
-which count since the data directory was made. Each cause has its own
+which count since the data directory was made. A limit inside
+another is smaller than it, so that input the outer one stops is not hidden
+from the inner one: a chunk extension and the trailers lie inside the body, so
+on the API (body 4 KiB) they are 1 KiB and 2 KiB, and under the defaults every
+entry can count (`ReadLimits::unreachable`, tested). Each cause has its own
 entry: a head cut at its byte limit, at its line limit and at its start-line
 limit are three entries, and a request that stopped arriving is counted only
 under the timeout that ended it. The `https-` entries show with `--https`,
@@ -446,7 +497,7 @@ The interaction listener (`--http`, and `--https` after its handshake):
 | `start-line-bytes` | 16 KiB | as `head-bytes` |
 | `body-bytes` | 64 KiB on the wire | the body is cut, recorded with `body_truncated`, answered, closed |
 | `chunk-extension-bytes` | 4 KiB on one chunk-size line | as `body-bytes` |
-| `trailer-bytes` | the head limits (32 KiB, 256 lines) for trailers | as `body-bytes`; the value is the byte limit |
+| `trailer-bytes` | 32 KiB of trailers, or the header-line limit's 256 lines | as `body-bytes`; the value is the byte limit |
 | `read-timeout-ms` | 10 s from a request's first byte | what arrived is recorded as cut; no answer |
 | `idle-timeout-ms` | 30 s for the next request | closed |
 
@@ -457,8 +508,8 @@ The API (`--api`), one request per connection:
 | `api-connections` | 32 at once | closed unread |
 | `api-handshake-ms` | 10 s for the TLS handshake | closed |
 | `api-head-bytes`, `api-header-lines`, `api-start-line-bytes` | 16 KiB, 256 lines, 16 KiB | `400` |
-| `api-body-bytes` | 4 KiB | `413` (`401` without a valid secret) |
-| `api-chunk-extension-bytes`, `api-trailer-bytes` | 4 KiB, the API head limits | `413` (`401` without a valid secret) |
+| `api-body-bytes` | 4 KiB on the wire | `413` (`401` without a valid secret) |
+| `api-chunk-extension-bytes`, `api-trailer-bytes` | 1 KiB on one chunk-size line, 2 KiB of trailers | `413` (`401` without a valid secret) |
 | `api-read-timeout-ms` | 10 s from the first byte | closed, no answer |
 | `api-idle-timeout-ms` | 10 s for the request to start | closed |
 | `api-purpose-bytes` | 128 bytes of `purpose` | `400` |

@@ -765,7 +765,10 @@ impl<'a> Reader<'a> {
 
     /// th-2cwf26: counts `n` bytes compared, apart from the work charged
     /// ([`steps`]).
-    #[allow(clippy::unused_self)]
+    // `count_steps` is a no-op without the `count-steps` feature, and then
+    // this could be `const`; with it, it cannot (bn-2gse: `cargo clippy -p
+    // teapot-oob` builds this crate with the feature off).
+    #[allow(clippy::unused_self, clippy::missing_const_for_fn)]
     fn step(&self, n: usize) {
         count_steps(n);
     }

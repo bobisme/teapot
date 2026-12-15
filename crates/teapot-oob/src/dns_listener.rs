@@ -276,6 +276,7 @@ async fn answer(
         None => Err(Unmatched {
             raw,
             source: peer.ip(),
+            protocol: Protocol::Dns,
             // The rule a record's `source_verified` follows (module docs).
             source_verified: transport.verifies_source(),
         }),

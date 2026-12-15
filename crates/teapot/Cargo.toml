@@ -46,6 +46,8 @@ time.workspace = true
 qrcodegen.workspace = true
 
 [dev-dependencies]
+# bn-2gse: an older oob store is made, and its bytes compared, in the oob tests.
+rusqlite.workspace = true
 # bn-2id7: the QR code `proxy qr` prints is decoded independently.
 rqrr.workspace = true
 # bn-6vy: a stub engine on a control socket for the `proxy stop` timeout test.

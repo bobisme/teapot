@@ -91,8 +91,9 @@ bounds! {
     BodyBytes = "body-bytes", Always;
     /// An interaction chunk-size line whose extensions are over the limit.
     ChunkExtensionBytes = "chunk-extension-bytes", Always;
-    /// An interaction trailer section over the head limits (bytes or
-    /// lines; the codec does not say which). The value is the byte limit.
+    /// An interaction trailer section over its byte limit or the
+    /// header-line limit (the codec does not say which). The value is the
+    /// byte limit.
     TrailerBytes = "trailer-bytes", Always;
     /// An interaction request not whole within the time from its first
     /// byte.
@@ -111,7 +112,7 @@ bounds! {
     ApiBodyBytes = "api-body-bytes", Always;
     /// An API chunk-size line whose extensions are over the limit.
     ApiChunkExtensionBytes = "api-chunk-extension-bytes", Always;
-    /// An API trailer section over the head limits (as `trailer-bytes`).
+    /// An API trailer section over its limit (as `trailer-bytes`).
     ApiTrailerBytes = "api-trailer-bytes", Always;
     /// An API request not whole in time.
     ApiReadTimeout = "api-read-timeout-ms", Always;
@@ -199,6 +200,7 @@ impl Bound {
             start_line_bytes,
             body_bytes,
             chunk_extension_bytes,
+            trailer_bytes,
             read_timeout,
             idle_timeout,
         } = http;
@@ -208,6 +210,7 @@ impl Bound {
             start_line_bytes: api_start_line_bytes,
             body_bytes: api_body_bytes,
             chunk_extension_bytes: api_chunk_extension_bytes,
+            trailer_bytes: api_trailer_bytes,
             read_timeout: api_read_timeout,
             idle_timeout: api_idle_timeout,
         } = api;
@@ -223,7 +226,8 @@ impl Bound {
         match self {
             Self::Connections | Self::HttpsConnections => n(max_connections),
             Self::RequestsPerConnection => n(requests_per_connection),
-            Self::HeadBytes | Self::TrailerBytes => n(head_bytes),
+            Self::HeadBytes => n(head_bytes),
+            Self::TrailerBytes => n(trailer_bytes),
             Self::HeaderLines => n(header_lines),
             Self::StartLineBytes => n(start_line_bytes),
             Self::BodyBytes => n(body_bytes),
@@ -231,7 +235,8 @@ impl Bound {
             Self::ReadTimeout => ms(read_timeout),
             Self::IdleTimeout => ms(idle_timeout),
             Self::ApiConnections => n(max_api_connections),
-            Self::ApiHeadBytes | Self::ApiTrailerBytes => n(api_head_bytes),
+            Self::ApiHeadBytes => n(api_head_bytes),
+            Self::ApiTrailerBytes => n(api_trailer_bytes),
             Self::ApiHeaderLines => n(api_header_lines),
             Self::ApiStartLineBytes => n(api_start_line_bytes),
             Self::ApiBodyBytes => n(api_body_bytes),
@@ -451,6 +456,10 @@ mod tests {
         ("store.rs::UNMATCHED_SOURCES", B(Bound::UnmatchedSources)),
         ("store.rs::MAX_CLIENT_NAME", Not(START)),
         (
+            "store.rs::SCHEMA_VERSION",
+            Not("the version of the database schema, not a limit"),
+        ),
+        (
             "store.rs::ROW_OVERHEAD",
             Not("what a row is charged beside its bytes, part of store-bytes"),
         ),
@@ -605,5 +614,27 @@ mod tests {
         reached.add(Bound::ApiBodyBytes);
         assert_eq!(reached.get(Bound::ApiBodyBytes), 1);
         assert_eq!(reached.get(Bound::BodyBytes), 0);
+    }
+
+    /// bn-20gbn (review cr-1u6ubd th-zsr20x): a limit inside another one
+    /// must be smaller than it, or input stopped by the outer one is
+    /// never counted under the inner. The defaults of both listeners.
+    #[test]
+    fn every_default_limit_can_be_reached_before_the_one_around_it() {
+        let limits = Limits::default();
+        assert_eq!(limits.http.unreachable(), None);
+        assert_eq!(limits.api.unreachable(), None);
+        // The check itself: the values before the fix are named.
+        let before = crate::http::ReadLimits {
+            chunk_extension_bytes: 4 * 1024,
+            trailer_bytes: 16 * 1024,
+            ..limits.api
+        };
+        assert_eq!(before.unreachable(), Some("chunk_extension_bytes"));
+        let before = crate::http::ReadLimits {
+            trailer_bytes: 16 * 1024,
+            ..limits.api
+        };
+        assert_eq!(before.unreachable(), Some("trailer_bytes"));
     }
 }

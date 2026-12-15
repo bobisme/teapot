@@ -627,3 +627,82 @@ limits), and bn-2gse item 3 (store errors in health).
   `MAX_CLIENT_NAME`); the kernel's listen backlog; the socket read size.
   The API's one request per connection is its design (`Connection: close`),
   not a counted bound.
+
+## 15. As built (bn-2gse)
+
+The follow-ups of bn-gwy8's worker (items 1, 2, 4, 5; item 3 is section 14)
+and review cr-1u6ubd thread th-zsr20x (bn-20gbn).
+
+- **`teapot oob unmatched`** (item 1). A front-end command like `client
+  list`: `Store::open(dir, false)` and `Store::unmatched_rows`, no API, no
+  secret, no engine, nothing written (the test
+  `only_the_ledger_and_operator_paths_write` lists it as read only). It
+  works while `serve` runs: SQLite is in WAL mode, a reader is not blocked
+  by the server's writes, and a lock wait is the 5 s busy timeout. Newest
+  first, `--limit` (default 20, 1 to 4096) and `--bytes` (default 256, 1 to
+  4096). The first bytes are `slice::escape_ascii`, then bounded: the
+  request is the attacker's, and a terminal must never see its control
+  bytes. Schema version 5 adds `unmatched.protocol` and
+  `unmatched.source_verified`, set by `Store::unmatched` (which now takes the
+  `Protocol`; `server::Unmatched` carries it). The table only ever holds
+  verified (TCP) sources since version 4, so a new row says `verified`;
+  rows kept earlier have both `NULL`, shown as `unknown`, because a version 3
+  store kept unverified sources too and nothing says which these were.
+- **`--http` and IPv6** (item 2). The lead's call: one address per family.
+  Not done: two listeners per role. `Config::http`, the health `listeners`
+  entry, the callback URL default, `Shared::http` (the local address of a
+  record), the connection cap and the same-address checks all assume one
+  address; several would change the pinned health shape. `--http` given
+  twice is a usage error (clap refuses a repeated single-value flag), and
+  `docs/oob.md` says so. A dual-stack server is a follow-up if a target needs
+  it.
+- **`teapot oob --help`** (item 4). The noun's summary is now `Catch the
+  callbacks of blind payloads`: one short line, as the other nouns have, with
+  the verbs on the next line; the rest is in the verbs' own helps.
+- **Lint alone** (item 5). `cargo clippy -p teapot-oob` failed in
+  `teapot-core`, not in this crate: `Reader::step` calls `count_steps`, a
+  no-op without the `count-steps` feature, so `missing_const_for_fn` fired
+  when no other crate in the build turned the feature on (a workspace build
+  does). The method has an `allow` with the reason. `cargo clippy -p
+  teapot-oob --all-targets -- -D warnings` is clean on its own now; the
+  `teapot-engine/test-hooks` feature was not needed. Other crates (`teapot`,
+  `teapot-engine`) still do not lint clean with `-p` alone; the workspace
+  run does.
+- **Nested limits** (bn-20gbn, th-zsr20x). The API's body limit (4 KiB on the
+  wire) stopped a request before its chunk extension (4 KiB) or its trailers
+  (the head's 16 KiB) could pass theirs, so `api-chunk-extension-bytes` and
+  `api-trailer-bytes` could never count. Chosen: set the defaults so each cap
+  is reachable, not reorder the checks. Reordering would count a cut as the
+  inner cause when the body limit ended it, and the entry would not mean
+  "this limit was reached". `ReadLimits` has its own `trailer_bytes` (before,
+  trailers were bounded by `head_bytes`, through the codec's head limits);
+  the body reader gets it as its trailer bound, the head parser keeps
+  `head_bytes`. API defaults: extension 1 KiB, trailers 2 KiB, body 4 KiB.
+  The interaction listener keeps 4 KiB, 32 KiB and 64 KiB. `ReadLimits::
+  unreachable` names a limit that a body limit stops first, and a unit test
+  checks both listeners' defaults; the integration tests send one request per
+  cause under the defaults and assert that only its own entry counts.
+  Checked the same pattern in the other nested pairs: a start line (16 KiB)
+  inside the API head (16 KiB) is reached first (tested, 17 KiB start line),
+  header lines (256, at least 4 bytes each) are far under both heads,
+  `api-purpose-bytes` (128) is far under the body's 4 KiB, `api-page-size`
+  is a query value inside the 16 KiB head, and the handshake, read and idle
+  timeouts follow one another, not nested.
+- **Read-only means read-only** (lead's call, after review). `Store::open`
+  migrates, tightens modes and sets WAL, which is right for `serve` and the
+  writing client commands but not for a command that only reads. `Store::
+  open_read_only` opens with `SQLITE_OPEN_READ_ONLY` and `query_only`,
+  runs the same private-store guard as `open` (`private_store`, review th-3on0yf: ownership, links, tightening to 0700 and 0600, the `-wal` and `-shm` files, all before SQLite opens the file; a chmod is no store write), and has no migration path: a
+  schema of version 1 to 4 is read as it is (`unmatched_rows` selects NULL for
+  the two version 5 columns), a newer one is `StoreError::Newer` (exit 2,
+  names the version), version 0 or not ours is `StoreError::Version`. `teapot
+  oob unmatched` and `client list` use it; `client add`, `client remove` and
+  `serve` keep `open`. The CLI test `read_only_commands_do_not_migrate_an_older_store`
+  runs both on a version 4 store that another connection holds open and
+  compares the file's bytes, its directory listing and `user_version` before
+  and after; it fails with `Store::open`.
+  The one guard is `private_store`; `open` and `open_read_only` are the only
+  places that call `Connection::open*`, and both call it first. Tests:
+  `read_only_commands_tighten_a_loose_store` (CLI),
+  `a_read_only_open_runs_the_same_private_store_guard` and
+  `a_store_of_another_user_is_refused_by_every_open`.

@@ -1,6 +1,7 @@
-//! `teapot oob serve|client add|client list|client remove`: the out-of-band
-//! interaction server and its clients (bn-gwy8, plan 9.12,
-//! `notes/oob-layout.md`, `docs/oob.md`).
+//! `teapot oob serve|client add|client list|client remove|unmatched`: the
+//! out-of-band interaction server, its clients and the requests it could
+//! not match (bn-gwy8, bn-2gse, plan 9.12, `notes/oob-layout.md`,
+//! `docs/oob.md`).
 //!
 //! Front-end commands, not registry commands, like `engine pipe`: these
 //! never start, find or talk to an engine, and need no project. They work
@@ -33,9 +34,9 @@ use crate::globals::{self, Env};
 pub const NOUN: &str = "oob";
 
 /// The verbs this module runs; the noun's others are registry commands.
-const VERBS: [&str; 2] = ["client", "serve"];
+const VERBS: [&str; 3] = ["client", "serve", "unmatched"];
 
-const SUMMARY: &str = "Run the out-of-band interaction server, manage its clients, and catch interactions in a project";
+const SUMMARY: &str = "Catch the callbacks of blind payloads";
 
 const HELP: &str = "\
 The out-of-band interaction server catches the requests a target makes \
@@ -52,7 +53,8 @@ fingerprint). With --domain, a label is also matched as the leftmost label \
 of the Host (LABEL.DOMAIN), --dns answers DNS for the domain and records \
 queries for LABEL.DOMAIN, and --https serves the interaction listener over \
 TLS with your certificate. `client add` makes a client and prints its \
-secret once. `serve` and `client` never start or reach an engine.
+secret once. `unmatched` shows the requests that carried no known label. \
+`serve`, `client` and `unmatched` never start or reach an engine.
 
 A project uses one server, named by oob.server, oob.pin and oob.client \
 (a session secret that holds the client secret). `status`, `mint` and \
@@ -86,7 +88,21 @@ Exit codes: 0 stopped by a signal, 1 a bad flag, 2 the data directory is \
 in use or unsafe, the HTTPS key or certificate is refused, or an address \
 cannot be bound.";
 
-/// The `oob` noun as this module parses it: `serve` and `client`.
+const UNMATCHED_HELP: &str = "\
+Reads the data directory's store directly, not the API: it needs no secret, \
+no engine and no project, opens the database read-only (it migrates nothing, \
+and reads a store of an older version as it is), and works while `serve` runs. A \
+request with no known label is counted per source address; for the first \
+4096 addresses the first 4 KiB of the first request is kept. This shows \
+them, newest first: the source, the listener it came to, whether the source \
+is verified (it came over TCP; a UDP source is a claim, and none is kept), \
+when, how many requests came from it, and the first bytes, escaped (`\\r`, \
+`\\n`, `\\x1b`) so that nothing in them reaches your terminal as a \
+control character. A row kept before the store recorded the listener shows \
+`unknown`.";
+
+/// The `oob` noun as this module parses it: `serve`, `client` and
+/// `unmatched`.
 fn command() -> Command {
     // As every noun in the root help: its verbs. The summary heads the
     // noun's own help.
@@ -157,7 +173,7 @@ fn verbs() -> Vec<Command> {
                         .value_name("ADDR:PORT")
                         .required(true)
                         .value_parser(clap::value_parser!(SocketAddr))
-                        .help("The interaction listener (plain HTTP)"),
+                        .help("The interaction listener (plain HTTP): one address, so one IP family"),
                 )
                 .arg(
                     Arg::new("api")
@@ -195,6 +211,25 @@ fn verbs() -> Vec<Command> {
                     Command::new("remove")
                         .about("Remove a client; its secret is refused at once")
                         .arg(name()),
+                ),
+            Command::new("unmatched")
+                .about("Show the requests that carried no known label")
+                .after_help(UNMATCHED_HELP)
+                .arg(
+                    Arg::new("limit")
+                        .long("limit")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(usize))
+                        .default_value("20")
+                        .help("Most sources shown, newest first (at most 4096)"),
+                )
+                .arg(
+                    Arg::new("bytes")
+                        .long("bytes")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(usize))
+                        .default_value("256")
+                        .help("Most bytes shown of each first request (at most 4096)"),
                 ),
     ]
 }
@@ -291,9 +326,9 @@ fn parser() -> Command {
         .subcommand(command())
 }
 
-/// Whether `args` run `teapot oob serve|client ...`: the first word that is
-/// neither a flag nor a flag's value is `oob`, and the next is `serve` or
-/// `client`. `teapot oob` alone, its help and its other verbs are the
+/// Whether `args` run `teapot oob serve|client|unmatched ...`: the first
+/// word that is neither a flag nor a flag's value is `oob`, and the next is
+/// `serve`, `client` or `unmatched`. `teapot oob` alone, its help and its other verbs are the
 /// registry's.
 #[must_use]
 pub fn wanted(args: &[OsString]) -> bool {
@@ -361,6 +396,7 @@ pub fn run(args: &[OsString], env: &Env, stdout: &mut dyn Write, stderr: &mut dy
     };
     let result = data_dir(oob, env).and_then(|data| match oob.subcommand() {
         Some(("serve", m)) => serve(m, &data, &style, stdout),
+        Some(("unmatched", m)) => unmatched(m, &data, &style, stdout),
         Some(("client", m)) => match m.subcommand() {
             Some(("add", m)) => client_add(m, &data, &style, stdout),
             Some(("list", _)) => client_list(&data, &style, stdout),
@@ -372,7 +408,7 @@ pub fn run(args: &[OsString], env: &Env, stdout: &mut dyn Write, stderr: &mut dy
         },
         _ => Err(CommandError::usage(
             teapot_api::registry::reason::INVALID_ARGUMENTS,
-            "teapot oob takes serve or client",
+            "teapot oob takes serve, client or unmatched",
         )),
     });
     match result {
@@ -578,6 +614,95 @@ fn domain_config(m: &ArgMatches) -> Option<DomainConfig> {
     })
 }
 
+/// Most sources `unmatched --limit` shows: the store keeps no more.
+const UNMATCHED_MAX_LIMIT: usize = 4096;
+
+/// Most bytes `unmatched --bytes` shows of a request: the store keeps no
+/// more.
+const UNMATCHED_MAX_BYTES: usize = 4096;
+
+/// `bytes` escaped by [`slice::escape_ascii`] (`\r`, `\n`, `\xNN`, so no
+/// control character or byte over 0x7e reaches a terminal), the first
+/// `most` of them; whether any were left out.
+fn escaped(bytes: &[u8], most: usize) -> (String, bool) {
+    let shown = bytes.get(..most).unwrap_or(bytes);
+    (shown.escape_ascii().to_string(), shown.len() < bytes.len())
+}
+
+fn unmatched(
+    m: &ArgMatches,
+    data: &std::path::Path,
+    style: &Style,
+    stdout: &mut dyn Write,
+) -> Result<(), CommandError> {
+    let bound = |name: &str, most: usize| -> Result<usize, CommandError> {
+        let value = m.get_one::<usize>(name).copied().unwrap_or(most);
+        if (1..=most).contains(&value) {
+            Ok(value)
+        } else {
+            Err(CommandError::usage(
+                teapot_api::registry::reason::INVALID_ARGUMENTS,
+                format!("--{name} is 1 to {most}"),
+            ))
+        }
+    };
+    let limit = bound("limit", UNMATCHED_MAX_LIMIT)?;
+    let most = bound("bytes", UNMATCHED_MAX_BYTES)?;
+    let store = Store::open_read_only(data).map_err(|e| store_error(&e))?;
+    let (rows, total) = store.unmatched_rows(limit).map_err(|e| store_error(&e))?;
+    let verified = |v: Option<bool>| match v {
+        Some(true) => "verified",
+        Some(false) => "unverified",
+        None => "unknown",
+    };
+    let text = if json(style) {
+        let rows: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|r| {
+                let (first, cut) = escaped(&r.first_raw, most);
+                serde_json::json!({
+                    "source": r.source,
+                    "protocol": r.protocol,
+                    "source_verified": r.source_verified,
+                    "first_at": r.first_at,
+                    "requests": r.count,
+                    "kept_bytes": r.first_raw.len(),
+                    "first_bytes": first,
+                    "first_bytes_cut": cut,
+                })
+            })
+            .collect();
+        format!(
+            "{}\n",
+            serde_json::json!({"sources": total, "shown": rows.len(), "unmatched": rows})
+        )
+    } else if rows.is_empty() {
+        "No request without a known label is kept.\n".to_owned()
+    } else {
+        let mut text = format!("{} of {total} sources, newest first\n", rows.len());
+        for r in &rows {
+            let (first, cut) = escaped(&r.first_raw, most);
+            let _ = writeln!(
+                text,
+                "\n{}  {}  {}  first at {}  {} request{}",
+                r.source,
+                r.protocol.as_deref().unwrap_or("unknown"),
+                verified(r.source_verified),
+                r.first_at,
+                r.count,
+                if r.count == 1 { "" } else { "s" },
+            );
+            let _ = writeln!(text, "  {first}");
+            let left = r.first_raw.len().saturating_sub(most);
+            if cut {
+                let _ = writeln!(text, "  ({left} more bytes kept, not shown)");
+            }
+        }
+        text
+    };
+    emit(stdout, &text)
+}
+
 fn client_add(
     m: &ArgMatches,
     data: &std::path::Path,
@@ -610,7 +735,7 @@ fn client_list(
     style: &Style,
     stdout: &mut dyn Write,
 ) -> Result<(), CommandError> {
-    let store = Store::open(data, false).map_err(|e| store_error(&e))?;
+    let store = Store::open_read_only(data).map_err(|e| store_error(&e))?;
     let clients = store.clients().map_err(|e| store_error(&e))?;
     let text = if json(style) {
         format!("{}\n", serde_json::json!({ "clients": clients }))
