@@ -1246,6 +1246,14 @@ expression: pretty(&listing)
       "summary": "Compare two baselines: what is new, gone and unevaluated"
     },
     {
+      "command": "proxy setup",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "proxy.setup",
+      "streaming": false,
+      "summary": "Serve the setup page and the CA certificate on an address you choose, for a phone"
+    },
+    {
       "command": "clearances drop",
       "destructive": 1,
       "effect": "mutating",

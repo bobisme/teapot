@@ -217,6 +217,7 @@
 mod apply;
 pub mod blob_store;
 mod live;
+mod mask;
 // bn-272e: noise classes in the writer.
 pub mod noise;
 pub mod sink;

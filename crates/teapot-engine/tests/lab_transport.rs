@@ -8,6 +8,9 @@ mod m5_false_positives;
 // bn-1r35 (M6.5): `api import URL` and `--graphql` against loopback fixtures.
 #[path = "lab/m6_5_api_url.rs"]
 mod m6_5_api_url;
+// bn-1wcr (M6.5): the setup listener of `proxy setup`.
+#[path = "lab/m6_5_setup.rs"]
+mod m6_5_setup;
 #[path = "lab/m6_backend.rs"]
 mod m6_backend;
 #[path = "lab/m6_challenge_switch.rs"]

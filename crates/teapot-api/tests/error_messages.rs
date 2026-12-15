@@ -942,6 +942,16 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("teapot-engine/src/setup_page.rs", "split_absolute", SLICE),
     ("teapot-engine/src/setup_page.rs", "clean_path", SLICE),
+    // bn-1wcr: the setup listener reads one request head and splits its line.
+    ("teapot-engine/src/setup_listener.rs", "read_head", SLICE),
+    ("teapot-engine/src/setup_listener.rs", "request_line", SLICE),
+    // bn-1wcr: the mask of a literal secret is written over the match it found.
+    ("teapot-core/src/redact/literal.rs", "fill", SLICE),
+    (
+        "teapot-core/src/redact/literal.rs",
+        "pending_prefix",
+        COMPARE,
+    ),
     ("teapot-engine/src/crawl/http/mod.rs", "step", SLICE),
     ("teapot-engine/src/crawl/browser/explore.rs", "clip", DATA),
     ("teapot-engine/src/crawl/browser/explore.rs", "link", CAP),

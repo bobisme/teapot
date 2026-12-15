@@ -68,6 +68,7 @@ every site wherever that root is trusted. See
 ## Guides
 
 - [Capture and intercept](docs/capture.md)
+- [Phone setup](docs/phone-setup.md)
 - [Scope, hallpass and playpen](docs/scope.md)
 - [Sessions, macros and authorization](docs/sessions.md)
 - [Crawl](docs/crawl.md)

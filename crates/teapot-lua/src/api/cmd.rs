@@ -122,6 +122,11 @@ pub const SCRIPT_REFUSED: &[Refused] = &[
         command: "proxy.start",
         why: "it starts an engine from a terminal; the script's engine is already running",
     },
+    // bn-1wcr: exposing a listener on the network is the operator's consent.
+    Refused {
+        command: "proxy.setup",
+        why: "it opens a listener on a network address: a person chooses and confirms that",
+    },
 ];
 
 /// Arguments whose value `-` means "read standard input" in the CLI. A

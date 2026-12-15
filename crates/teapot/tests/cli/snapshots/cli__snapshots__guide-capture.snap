@@ -22,26 +22,29 @@ Capture traffic through the proxy
 6. Start the engine in the background
    teapot proxy start --detach --listen 127.0.0.1:8080
 
-7. A browser.path in config.toml runs only once approved. `teapot doctor` shows it as not approved with this exact command (its path and digest), which works with no terminal; at a terminal, `teapot browser --approve-config` does the same
+7. A phone or another device: serve the setup page and the certificate on one address of this machine it can reach, for a few minutes, under a random path (you confirm the address; --yes without a terminal; refused under enforcement). Open the printed URL on the device, then point its proxy at the proxy listener
+   teapot proxy setup --address 192.168.1.20 --yes
+
+8. A browser.path in config.toml runs only once approved. `teapot doctor` shows it as not approved with this exact command (its path and digest), which works with no terminal; at a terminal, `teapot browser --approve-config` does the same
    teapot browser approve /opt/chrome/chrome --digest 3f1c... --yes
 
-8. Or run one command through it. A flow that a script hook or a rule edited is a request teapot changed, so it is sent only to a destination in scope (the refusal you meet first): `teapot scope suggest` lists what to add
+9. Or run one command through it. A flow that a script hook or a rule edited is a request teapot changed, so it is sent only to a destination in scope (the refusal you meet first): `teapot scope suggest` lists what to add
    teapot run -- curl -s https://app.example.test/
 
-9. The listener mode is regular unless you choose one (`--mode`, or `teapot config set proxy.mode`); a mode change needs a restart, and `proxy status` shows the mode it runs in
+10. The listener mode is regular unless you choose one (`--mode`, or `teapot config set proxy.mode`); a mode change needs a restart, and `proxy status` shows the mode it runs in
    teapot proxy start --detach --mode regular
 
-10. Or put teapot in front of one target: every request on the listener (TLS or plain) goes there with the target's Host (`--keep-host` sends the client's); CONNECT and absolute-form requests get 400, redirects are not rewritten, and a target the pass does not permit stops the start
+11. Or put teapot in front of one target: every request on the listener (TLS or plain) goes there with the target's Host (`--keep-host` sends the client's); CONNECT and absolute-form requests get 400, redirects are not rewritten, and a target the pass does not permit stops the start
    teapot proxy start --detach --mode reverse:https://app.example.test
 
-11. Behind a corporate proxy, send everything through it (credentials only from TEAPOT_UPSTREAM_PROXY_AUTH=user:password, never in the URL); with a pass attached the proxy's own address must be on it, and `pass show` says what playpen can still see
+12. Behind a corporate proxy, send everything through it (credentials only from TEAPOT_UPSTREAM_PROXY_AUTH=user:password, never in the URL); with a pass attached the proxy's own address must be on it, and `pass show` says what playpen can still see
    teapot proxy start --detach --mode upstream:http://corp-proxy.example.test:3128
 
-12. Is it healthy
+13. Is it healthy
    teapot proxy status --json
 
-13. After a disk or writer failure, restart capture
+14. After a disk or writer failure, restart capture
    teapot proxy capture resume
 
-14. Stop it
+15. Stop it
    teapot proxy stop

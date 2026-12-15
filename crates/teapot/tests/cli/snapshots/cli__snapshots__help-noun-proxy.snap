@@ -2,12 +2,14 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-capture, start, status, stop
+capture, setup, start, status, stop
 
 Usage: teapot proxy [OPTIONS] <COMMAND>
 
 Commands:
   capture  resume
+  setup    Serve the setup page and the CA certificate on an address you choose,
+           for a phone
   start    Run the engine headless; returns the running one if there is one
   status   Show the running engine and its health counters
   stop     Stop the running engine gracefully and wait until it is gone

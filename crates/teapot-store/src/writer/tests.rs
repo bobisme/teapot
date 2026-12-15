@@ -2535,3 +2535,452 @@ fn a_kill_keeps_every_waited_send_and_loses_only_the_open_batch() {
         10
     );
 }
+
+/// bn-1wcr: a literal secret the engine registered reaches no stored byte,
+/// whatever record carries it, and every mask keeps the length.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one record of each kind, then one scan of every file"
+)]
+fn a_registered_literal_secret_is_masked_in_every_record() {
+    const SECRET: &str = "writer-literal-test-0123456789abcdefABCDEF";
+    teapot_core::redact::literal::register(SECRET.as_bytes()).expect("register");
+    let (tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("start");
+    let target = format!("http://10.0.0.2:8090/{SECRET}/ca.pem?x={SECRET}");
+    let mut headers = Headers::default();
+    headers.push("Host", "10.0.0.2:8090");
+    headers.push("Referer", format!("http://10.0.0.2:8090/{SECRET}/"));
+    headers.push(format!("X-{SECRET}"), "name");
+    let raw_head = format!(
+        "GET {target} HTTP/1.1\r\nHost: 10.0.0.2:8090\r\nReferer: http://10.0.0.2:8090/{SECRET}/\r\n\r\n"
+    )
+    .into_bytes();
+    let head_len = raw_head.len();
+    tx.send_blocking(Record::Head(Box::new(MessageHead {
+        flow: id,
+        kind: MessageKind::Request,
+        line: StartLine::Request(RequestLine {
+            method: WireBytes::from("GET"),
+            target: WireBytes::from(target.as_str()),
+            version: HttpVersion::Http11,
+        }),
+        headers,
+        raw_head,
+        anomalies: Vec::new(),
+        started_at: at(0),
+        headers_done_at: Some(at(1)),
+    })))
+    .expect("head");
+    tx.send_blocking(Record::BodyChunk(BodyChunk {
+        flow: id,
+        kind: MessageKind::Request,
+        bytes: format!("chunk {SECRET} chunk").into_bytes(),
+    }))
+    .expect("chunk");
+    tx.send_blocking(Record::Body(Box::new(BodyEnd {
+        flow: id,
+        kind: MessageKind::Request,
+        content: BodyContent::Chunks,
+        observed_len: None,
+        completeness: Completeness::Complete,
+        delivery: Delivery::Buffered,
+        done_at: Some(at(2)),
+        trailers: None,
+    })))
+    .expect("request body");
+    tx.send_blocking(response_head(id, 200))
+        .expect("response head");
+    tx.send_blocking(body(
+        id,
+        MessageKind::Response,
+        format!("<a href=\"/{SECRET}/\">").into_bytes(),
+    ))
+    .expect("response body");
+    tx.send_blocking(Record::Annotate(Annotation {
+        flow: id,
+        change: AnnotationChange::Note(Some(format!("see {SECRET}"))),
+    }))
+    .expect("note");
+    tx.send_blocking(Record::FlowEnd(FlowEnd {
+        flow: id,
+        state: FlowState::Error,
+        ended_at: at(3),
+        error: Some(format!("loop-detected: {SECRET}")),
+        tunnel: None,
+    }))
+    .expect("end");
+    tx.send_blocking(Record::Audit(Box::new(AuditEvent {
+        at: at(4),
+        command: "proxy.setup".to_owned(),
+        client: "cli".to_owned(),
+        client_id: None,
+        args: format!("{{\"url\":\"http://10.0.0.2/{SECRET}/\"}}"),
+        destructive: 2,
+        confirmation: "yes".to_owned(),
+        pass: None,
+        exit_code: 0,
+        reason: Some(SECRET.to_owned()),
+    })))
+    .expect("audit");
+    writer.shutdown().expect("shutdown");
+
+    let reader = open_read(&dir).expect("reader");
+    let (stored_target, stored_head): (Vec<u8>, Vec<u8>) = reader
+        .query_row(
+            "SELECT target, raw_head FROM messages WHERE kind = 'request'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("request row");
+    assert_eq!(stored_target.len(), target.len());
+    assert_eq!(stored_head.len(), head_len);
+    assert!(String::from_utf8_lossy(&stored_target).contains("/[REDACTED-"));
+    drop(reader);
+
+    let mut stack = vec![tmp.path().to_owned()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("read");
+                assert!(
+                    !bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()),
+                    "the secret is stored in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+// ---- bn-1wcr: literal secrets split across body chunks ------------------------------
+
+/// No file under `root` holds `secret`.
+fn assert_no_file_holds(root: &std::path::Path, secret: &[u8]) {
+    let mut stack = vec![root.to_owned()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("read");
+                assert!(
+                    !bytes.windows(secret.len()).any(|w| w == secret),
+                    "a secret is stored in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+/// One flow per body, each request body sent in its chunks then ended;
+/// after shutdown, the stored request body lengths, flow by flow.
+fn store_chunked(bodies: &[Vec<Vec<u8>>]) -> (tempfile::TempDir, Vec<i64>) {
+    let (tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    for chunks in bodies {
+        let id = tx.start_flow_blocking(start()).expect("start");
+        tx.send_blocking(request_head(id)).expect("head");
+        for bytes in chunks {
+            tx.send_blocking(Record::BodyChunk(BodyChunk {
+                flow: id,
+                kind: MessageKind::Request,
+                bytes: bytes.clone(),
+            }))
+            .expect("chunk");
+        }
+        let len = chunks.iter().map(Vec::len).sum::<usize>() as u64;
+        tx.send_blocking(Record::Body(Box::new(BodyEnd {
+            flow: id,
+            kind: MessageKind::Request,
+            content: BodyContent::Chunks,
+            observed_len: Some(len),
+            completeness: Completeness::Complete,
+            delivery: Delivery::Streamed { from: 0 },
+            done_at: Some(at(2)),
+            trailers: None,
+        })))
+        .expect("body");
+        tx.send_blocking(end(id, FlowState::Complete)).expect("end");
+    }
+    writer.shutdown().expect("shutdown");
+    let reader = open_read(&dir).expect("reader");
+    let lengths = reader
+        .prepare("SELECT body_captured FROM messages WHERE kind = 'request' ORDER BY flow_id")
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<Vec<i64>, _>>()
+        .expect("lengths");
+    (tmp, lengths)
+}
+
+fn body_around(secret: &[u8]) -> Vec<u8> {
+    let mut body = b"field=before&token=".to_vec();
+    body.extend_from_slice(secret);
+    body.extend_from_slice(b"&after=1");
+    body
+}
+
+#[test]
+fn a_literal_split_across_two_chunks_at_every_byte_is_masked() {
+    const SECRET: &[u8] = b"split-two-0123456789abcdefABCDEFGHIJ_-xyz12";
+    teapot_core::redact::literal::register(SECRET).expect("register");
+    let body = body_around(SECRET);
+    let start = body.len() - SECRET.len() - 8;
+    let bodies: Vec<Vec<Vec<u8>>> = (start..=start + SECRET.len())
+        .map(|cut| vec![body[..cut].to_vec(), body[cut..].to_vec()])
+        .collect();
+    let (tmp, lengths) = store_chunked(&bodies);
+    assert_eq!(
+        lengths,
+        vec![i64::try_from(body.len()).expect("len"); bodies.len()]
+    );
+    assert_no_file_holds(tmp.path(), SECRET);
+}
+
+#[test]
+fn a_literal_split_across_three_chunks_is_masked() {
+    const SECRET: &[u8] = b"split-three-0123456789abcdefABCDEFGHIJ_-xyz";
+    teapot_core::redact::literal::register(SECRET).expect("register");
+    let body = body_around(SECRET);
+    let first = body.len() - SECRET.len() - 8;
+    let mut bodies = Vec::new();
+    for a in (first + 1..first + SECRET.len()).step_by(7) {
+        for b in (a + 1..first + SECRET.len()).step_by(5) {
+            bodies.push(vec![
+                body[..a].to_vec(),
+                body[a..b].to_vec(),
+                body[b..].to_vec(),
+            ]);
+        }
+    }
+    assert!(bodies.len() > 10);
+    let (tmp, lengths) = store_chunked(&bodies);
+    assert_eq!(
+        lengths,
+        vec![i64::try_from(body.len()).expect("len"); bodies.len()]
+    );
+    assert_no_file_holds(tmp.path(), SECRET);
+}
+
+#[test]
+fn a_literal_longer_than_one_chunk_is_masked() {
+    const SECRET: &[u8] = b"longer-than-a-chunk-0123456789abcdefABCDEF_";
+    teapot_core::redact::literal::register(SECRET).expect("register");
+    let body = body_around(SECRET);
+    let bodies: Vec<Vec<Vec<u8>>> = [1, 3, 8, 16]
+        .iter()
+        .map(|size| body.chunks(*size).map(<[u8]>::to_vec).collect())
+        .collect();
+    let (tmp, lengths) = store_chunked(&bodies);
+    assert_eq!(
+        lengths,
+        vec![i64::try_from(body.len()).expect("len"); bodies.len()]
+    );
+    assert_no_file_holds(tmp.path(), SECRET);
+}
+
+#[test]
+fn two_literals_of_different_lengths_split_across_chunks_are_masked() {
+    const SHORT: &[u8] = b"short-literal-0123";
+    const LONG: &[u8] = b"long-literal-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN";
+    teapot_core::redact::literal::register(SHORT).expect("register");
+    teapot_core::redact::literal::register(LONG).expect("register");
+    let mut body = b"a=".to_vec();
+    body.extend_from_slice(SHORT);
+    body.extend_from_slice(b"&b=");
+    body.extend_from_slice(LONG);
+    body.extend_from_slice(b"&c=");
+    body.extend_from_slice(SHORT);
+    // Every cut point in the body, two chunks each: each value is split by
+    // some of them, and the short one is whole in a chunk while the long
+    // one is split by others.
+    let bodies: Vec<Vec<Vec<u8>>> = (1..body.len())
+        .map(|cut| vec![body[..cut].to_vec(), body[cut..].to_vec()])
+        .collect();
+    let (tmp, lengths) = store_chunked(&bodies);
+    assert_eq!(
+        lengths,
+        vec![i64::try_from(body.len()).expect("len"); bodies.len()]
+    );
+    assert_no_file_holds(tmp.path(), SHORT);
+    assert_no_file_holds(tmp.path(), LONG);
+}
+
+/// A body still open when its pieces are kept (bn-2xer), then closed as
+/// interrupted by its flow's end: neither the pieces nor the stored body
+/// hold a split value, and the lengths are the bytes sent.
+#[test]
+fn a_split_literal_reaches_neither_live_pieces_nor_an_interrupted_body() {
+    const SECRET: &[u8] = b"live-pieces-0123456789abcdefABCDEFGHIJ_-xyz";
+    teapot_core::redact::literal::register(SECRET).expect("register");
+    let (tmp, dir, acquired) = project();
+    let writer = Writer::start(
+        &dir,
+        &acquired.lock,
+        WriterConfig {
+            live_body_after: Duration::ZERO,
+            ..config()
+        },
+        BlobConfig::default(),
+    )
+    .expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("start");
+    tx.send_blocking(request_head(id)).expect("head");
+    let body = body_around(SECRET);
+    let cut = body.len() - 20;
+    let reader = open_read(&dir).expect("reader");
+    for (n, piece) in [&body[..cut], &body[cut..]].into_iter().enumerate() {
+        tx.send_blocking(Record::BodyChunk(BodyChunk {
+            flow: id,
+            kind: MessageKind::Request,
+            bytes: piece.to_vec(),
+        }))
+        .expect("chunk");
+        wait_until("a live piece", || {
+            count(&reader, "SELECT count(*) FROM body_pieces") > i64::try_from(n).expect("n")
+        });
+        assert_no_file_holds(tmp.path(), SECRET);
+    }
+    tx.send_blocking(end(id, FlowState::Interrupted))
+        .expect("end");
+    writer.shutdown().expect("shutdown");
+    let captured: i64 = reader
+        .query_row(
+            "SELECT body_captured FROM messages WHERE kind = 'request'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("captured");
+    assert_eq!(captured, i64::try_from(body.len()).expect("len"));
+    drop(reader);
+    assert_no_file_holds(tmp.path(), SECRET);
+}
+
+/// The live body and observed length of `kind`, as a reader sees them.
+fn live_seen(dir: &ProjectDir, id: FlowId, kind: MessageKind) -> (Vec<u8>, Option<u64>) {
+    let reader = crate::query::FlowReader::open(dir).expect("reader");
+    let bytes = reader
+        .read_body(
+            id,
+            kind,
+            crate::query::BodyRead {
+                decode: false,
+                max_bytes: 1 << 20,
+            },
+        )
+        .expect("read")
+        .expect("a live body")
+        .bytes;
+    let flow = reader.get(id).expect("get").expect("flow");
+    let observed = match kind {
+        MessageKind::Request => flow.request.body,
+        _ => flow.response.expect("response").body,
+    }
+    .expect("body")
+    .observed_len;
+    (bytes, observed)
+}
+
+/// th-wtop9j: with a literal registered, a small live chunk (a server-sent
+/// event) is readable at the next commit, request and response, with its
+/// observed length.
+#[test]
+fn a_live_chunk_stays_readable_while_a_literal_is_registered() {
+    const SECRET: &[u8] = b"live-sse-test-0123456789abcdefABCDEFGHIJ_-x";
+    teapot_core::redact::literal::register(SECRET).expect("register");
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, live_config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("start");
+    tx.send_blocking(request_head(id)).expect("head");
+    tx.send_blocking(response_head(id, 200)).expect("head");
+    for kind in [MessageKind::Request, MessageKind::Response] {
+        tx.send_blocking(chunk(id, kind, b"data: one\n\n"))
+            .expect("chunk");
+    }
+    committed(&tx);
+    for kind in [MessageKind::Request, MessageKind::Response] {
+        let (bytes, observed) = live_seen(&dir, id, kind);
+        assert_eq!(bytes, b"data: one\n\n", "{kind}");
+        assert_eq!(observed, Some(11), "{kind}");
+    }
+    writer.shutdown().expect("shutdown");
+}
+
+/// th-wtop9j: a live chunk that ends in the first k bytes of a literal
+/// holds back exactly those k bytes, for every k; the observed length
+/// counts them; the rest of the value then completes it, masked.
+#[test]
+fn a_live_chunk_ending_in_the_start_of_a_literal_holds_back_only_that() {
+    const SECRET: &[u8] = b"live-prefix-0123456789abcdefABCDEFGHIJ_-xyz";
+    teapot_core::redact::literal::register(SECRET).expect("register");
+    let (tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, live_config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let lead = b"data: x\n\n";
+    let mut flows = Vec::new();
+    for k in 1..SECRET.len() {
+        let id = tx.start_flow_blocking(start()).expect("start");
+        tx.send_blocking(request_head(id)).expect("head");
+        tx.send_blocking(response_head(id, 200)).expect("head");
+        let mut first = lead.to_vec();
+        first.extend_from_slice(&SECRET[..k]);
+        tx.send_blocking(chunk(id, MessageKind::Response, &first))
+            .expect("chunk");
+        flows.push((k, id));
+    }
+    committed(&tx);
+    for &(k, id) in &flows {
+        let (bytes, observed) = live_seen(&dir, id, MessageKind::Response);
+        assert_eq!(bytes, lead, "k {k}: all but the k bytes");
+        assert_eq!(observed, Some((lead.len() + k) as u64), "k {k}");
+    }
+    let total = lead.len() + SECRET.len() + 2;
+    for &(k, id) in &flows {
+        let mut rest = SECRET[k..].to_vec();
+        rest.extend_from_slice(b"\n\n");
+        tx.send_blocking(chunk(id, MessageKind::Response, &rest))
+            .expect("chunk");
+        tx.send_blocking(Record::Body(Box::new(BodyEnd {
+            flow: id,
+            kind: MessageKind::Response,
+            content: BodyContent::Chunks,
+            observed_len: Some(total as u64),
+            completeness: Completeness::Complete,
+            delivery: Delivery::Streamed { from: 0 },
+            done_at: Some(at(30)),
+            trailers: None,
+        })))
+        .expect("end");
+        tx.send_blocking(end(id, FlowState::Complete)).expect("end");
+    }
+    writer.shutdown().expect("shutdown");
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(
+        count(
+            &reader,
+            &format!(
+                "SELECT count(*) FROM messages WHERE kind = 'response' AND body_captured = {total}"
+            )
+        ),
+        i64::try_from(flows.len()).expect("n")
+    );
+    drop(reader);
+    assert_no_file_holds(tmp.path(), SECRET);
+}

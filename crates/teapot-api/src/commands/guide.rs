@@ -214,6 +214,11 @@ pub const TOPICS: &[Topic] = &[
                 "Start the engine in the background",
                 "teapot proxy start --detach --listen 127.0.0.1:8080",
             ),
+            // bn-1wcr: proxy setup.
+            step(
+                "A phone or another device: serve the setup page and the certificate on one address of this machine it can reach, for a few minutes, under a random path (you confirm the address; --yes without a terminal; refused under enforcement). Open the printed URL on the device, then point its proxy at the proxy listener",
+                "teapot proxy setup --address 192.168.1.20 --yes",
+            ),
             // bn-3rgp: browser approve.
             step(
                 "A browser.path in config.toml runs only once approved. `teapot doctor` shows it as not approved with this exact command (its path and digest), which works with no terminal; at a terminal, `teapot browser --approve-config` does the same",

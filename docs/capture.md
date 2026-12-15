@@ -34,6 +34,10 @@ certificates for every site wherever that root is trusted. Install the root
 only where you need it, keep the teapot data directory private, and remove the
 root when you are done.
 
+For a phone or another device, `teapot proxy setup --address ADDR` serves the
+setup page and the certificate on one address you choose, for a few minutes.
+See [Phone setup](phone-setup.md).
+
 ### Removing the CA
 
 `teapot ca install` prints a removal list for each target, and

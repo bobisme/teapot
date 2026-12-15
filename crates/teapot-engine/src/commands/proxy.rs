@@ -532,6 +532,8 @@ impl Handler<EngineCtx> for ProxyStatusCommand {
                 tracing::warn!(%error, "the health snapshot did not serialize");
                 serde_json::json!({ "unavailable": error.to_string() })
             })),
+            // bn-1wcr: whether `proxy setup` serves, where and until when.
+            setup: Some(super::proxy_setup::status(ctx)),
         });
         if let Some(w) = health.capture.writer.as_ref().filter(|w| w.wal_over_cap()) {
             // bn-1ppn: only a reader holding an old snapshot keeps it there.
@@ -646,6 +648,7 @@ impl Handler<Offline> for ProxyStatusCommand {
                 project: found.dir.root().display().to_string(),
                 engine: None,
                 health: None,
+                setup: None,
             })
             .next("teapot proxy start")
         }))

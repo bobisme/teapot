@@ -234,7 +234,8 @@ pub const LOCKED: &[Locked] = &[
     // scope or policy. A bone that decides otherwise adds its line here and
     // says why in its report.
     // M6.5 (notes/m6-5-layout.md): the same rule.
-    // bn-1wcr: proxy setup, if a LAN setup listener counts as a policy change.
+    // bn-1wcr: proxy setup is not locked (decided: owner question 9); see
+    // its line in NOT_LOCKED.
 ];
 
 /// Mutating commands in the policy nouns that the lock deliberately lets
@@ -622,7 +623,12 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "baselines.export",
         "reads a stored baseline, appends only a redacted action-audit row and writes an operator-chosen file; changes no pass, scope or policy",
     ),
-    // bn-1wcr: proxy setup, unless it is locked (see LOCKED).
+    // bn-1wcr: proxy setup. Owner question 9 (notes/m6-5-layout.md),
+    // decided yes: allowed while locked, always refused under enforcement.
+    (
+        "proxy.setup",
+        "opens a listener on one operator-chosen address that serves only the setup page and the public CA certificate, after the operator confirms it; it relays nothing and changes no pass, scope or what the proxy may reach, and it is refused under enforcement",
+    ),
     // bn-2id7: proxy qr.
     // bn-2zg9: upstream override clear.
     // M6 (notes/m6-layout.md): register each command under its own slot.

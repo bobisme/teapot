@@ -52,7 +52,24 @@
 //! interpolate (the fingerprint, the file names) pass through
 //! [`html_escape`] regardless. The connection is closed after each reply.
 //!
-//! Owner: bn-ra2.
+//! # The direct path (bn-1wcr)
+//!
+//! `teapot proxy setup` serves the same page and certificate on a listener
+//! of its own (`crate::setup_listener`), for a device that cannot use the
+//! proxy yet. [`direct`] answers there. Everything is under one random
+//! segment, `/<secret>/`, compared in constant time ([`secret_matches`]):
+//!
+//! | Request | Answer |
+//! |---|---|
+//! | `GET` or `HEAD` `/<secret>/` | the page, with relative links |
+//! | `GET` or `HEAD` `/<secret>/ca.pem`, `ca.der`, `ca.crt` | the root certificate |
+//! | anything else (another path, another method, a bad request line, an expired session) | the same bare `404` ([`not_found_bare`]) |
+//!
+//! The bare `404` has no body and says nothing about why, so a guessed or an
+//! expired path learns nothing. The query and fragment are cut before the
+//! match, as on the reserved name.
+//!
+//! Owner: bn-ra2. The direct path: bn-1wcr.
 
 use std::fmt::Write as _;
 
@@ -204,7 +221,7 @@ pub fn answer(head: &Head, env: &PageEnv<'_>) -> Option<Answer> {
                 });
             }
             return Some(Answer {
-                reply: route(&path, env.ca),
+                reply: route(&path, env.ca, &Intro::Proxied),
                 head_only: head_request,
             });
         }
@@ -320,9 +337,133 @@ fn clean_path(raw: &[u8]) -> String {
     }
 }
 
+// ----- the direct path (bn-1wcr) -------------------------------------------
+
+/// How the page introduces itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Intro {
+    /// Reached through the proxy, at the reserved name.
+    Proxied,
+    /// Served by the setup listener (`teapot proxy setup`).
+    Direct {
+        /// When the setup listener closes, RFC 3339.
+        closes_at: String,
+        /// The proxy listener's `address:port`, when a device on the network
+        /// can reach it; `None` when it listens on loopback only.
+        proxy: Option<String>,
+    },
+}
+
+fn intro_html(intro: &Intro) -> String {
+    match intro {
+        Intro::Proxied => "<p>You reached this page through teapot.</p>\n".to_owned(),
+        Intro::Direct { closes_at, proxy } => {
+            let closes = html_escape(closes_at);
+            let proxy = proxy.as_ref().map_or_else(
+                || {
+                    "<p>teapot&rsquo;s proxy listens on this machine&rsquo;s loopback \
+address only, so this device cannot use it yet. Ask the person running teapot to start \
+it on an address this device can reach.</p>\n"
+                        .to_owned()
+                },
+                |proxy| {
+                    format!(
+                        "<p>Once the root is trusted, set this device&rsquo;s HTTP proxy to \
+<code>{}</code>.</p>\n",
+                        html_escape(proxy)
+                    )
+                },
+            );
+            format!(
+                "<p>This page comes straight from teapot&rsquo;s setup listener, which \
+serves only this page and the public root certificate (never its key), and closes at \
+{closes}.</p>\n{proxy}"
+            )
+        }
+    }
+}
+
+/// What the setup listener knows when it asks [`direct`].
+#[derive(Debug, Clone, Copy)]
+pub struct DirectEnv<'a> {
+    /// The session's secret path segment (no slashes).
+    pub secret: &'a str,
+    /// False once the session has expired: every request gets the bare `404`.
+    pub live: bool,
+    /// The current root; `None` when the engine runs without a CA.
+    pub ca: Option<&'a CertificateAuthority>,
+    /// How the page introduces itself.
+    pub intro: &'a Intro,
+}
+
+/// The setup listener's answer to a request line (module docs, "The direct
+/// path"). `method` and `target` are as read; nothing from them is put in
+/// the answer.
+#[must_use]
+pub fn direct(method: &[u8], target: &[u8], env: &DirectEnv<'_>) -> Answer {
+    let head_request = method == b"HEAD";
+    if !env.live || (method != b"GET" && !head_request) {
+        return not_found_bare();
+    }
+    let path = clean_path(target);
+    let Some(rest) = path.strip_prefix('/') else {
+        return not_found_bare();
+    };
+    let (segment, file) = rest.split_once('/').unwrap_or((rest, ""));
+    // The slash after the secret is required: the page's links are relative.
+    if !rest.contains('/') || !secret_matches(segment.as_bytes(), env.secret.as_bytes()) {
+        return not_found_bare();
+    }
+    let route_path = match file {
+        "" => "/",
+        "ca.pem" => PEM_PATH,
+        "ca.der" => DER_PATH,
+        "ca.crt" => CRT_PATH,
+        _ => return not_found_bare(),
+    };
+    Answer {
+        reply: route(route_path, env.ca, env.intro),
+        head_only: head_request,
+    }
+}
+
+/// True when `given` is `secret`, compared in constant time.
+///
+/// The length is public (every secret has the same length); for an equal
+/// length every byte is compared, whatever differs, so the time does not say
+/// how much of a guess was right.
+#[must_use]
+pub fn secret_matches(given: &[u8], secret: &[u8]) -> bool {
+    if given.len() != secret.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (a, b) in given.iter().zip(secret) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// The setup listener's one refusal: `404` with no body and no detail.
+#[must_use]
+pub fn not_found_bare() -> Answer {
+    let mut headers = Headers::default();
+    headers.push("Cache-Control", "no-store");
+    harden(&mut headers, CSP_TEXT);
+    Answer {
+        reply: LocalReply {
+            status: 404,
+            reason: "Not Found".to_owned(),
+            headers,
+            body: Vec::new(),
+        },
+        head_only: false,
+    }
+}
+
 // ----- routes ----------------------------------------------------------------
 
-fn route(path: &str, ca: Option<&CertificateAuthority>) -> LocalReply {
+fn route(path: &str, ca: Option<&CertificateAuthority>, intro: &Intro) -> LocalReply {
     let found = matches!(path, "/" | PEM_PATH | DER_PATH | CRT_PATH);
     if !found {
         return not_found();
@@ -352,7 +493,7 @@ fn route(path: &str, ca: Option<&CertificateAuthority>) -> LocalReply {
             "teapot-ca.crt",
             ca.cert_der().as_ref().to_vec(),
         ),
-        _ => page(ca),
+        _ => page(ca, intro),
     }
 }
 
@@ -398,13 +539,13 @@ fn download(content_type: &str, file: &str, body: Vec<u8>) -> LocalReply {
 
 // ----- the page --------------------------------------------------------------
 
-fn page(ca: &CertificateAuthority) -> LocalReply {
-    let fingerprint = colon_hex(&Sha256::digest(ca.cert_der().as_ref()));
+fn page(ca: &CertificateAuthority, intro: &Intro) -> LocalReply {
+    let fingerprint = ca_sha256(ca);
     let mut sha1 = String::new();
     for byte in sha1::Sha1::digest(ca.cert_der().as_ref()) {
         let _ = write!(sha1, "{byte:02X}");
     }
-    let body = html(&fingerprint, &sha1);
+    let body = html(&fingerprint, &sha1, intro);
     let csp = format!(
         "default-src 'none'; style-src 'sha256-{}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         STANDARD.encode(Sha256::digest(STYLE.as_bytes()))
@@ -421,14 +562,25 @@ fn page(ca: &CertificateAuthority) -> LocalReply {
     }
 }
 
-fn html(fingerprint: &str, sha1: &str) -> String {
+fn html(fingerprint: &str, sha1: &str, intro: &Intro) -> String {
     let fp = html_escape(fingerprint);
     // The root's name in a trust store carries the start of its fingerprint, so
     // a later root is never mistaken for this one.
     let sha1 = html_escape(sha1);
-    let pem = html_escape(PEM_PATH);
-    let der = html_escape(DER_PATH);
-    let crt = html_escape(CRT_PATH);
+    // The direct page lives under `/<secret>/`: its links are relative.
+    let (pem, der, crt) = match intro {
+        Intro::Proxied => (
+            html_escape(PEM_PATH),
+            html_escape(DER_PATH),
+            html_escape(CRT_PATH),
+        ),
+        Intro::Direct { .. } => (
+            html_escape(&PEM_PATH[1..]),
+            html_escape(&DER_PATH[1..]),
+            html_escape(&CRT_PATH[1..]),
+        ),
+    };
+    let intro = intro_html(intro);
     let mut out = String::new();
     let _ = write!(
         out,
@@ -436,7 +588,8 @@ fn html(fingerprint: &str, sha1: &str) -> String {
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <title>teapot setup</title>\n<style>{STYLE}</style>\n</head>\n<body>\n\
 <h1>teapot setup</h1>\n\
-<p>You reached this page through teapot. To read HTTPS traffic, teapot signs \
+{intro}\
+<p>To read HTTPS traffic, teapot signs \
 certificates with its own root certificate, and your browser or system must \
 trust that root first. Trust it only for testing you are allowed to do, and \
 remove it afterwards.</p>\n\
@@ -554,6 +707,13 @@ pub fn html_escape(text: &str) -> String {
         }
     }
     out
+}
+
+/// The SHA-256 fingerprint of `ca`'s certificate as `teapot ca show` prints
+/// it (and the page shows it).
+#[must_use]
+pub fn ca_sha256(ca: &CertificateAuthority) -> String {
+    colon_hex(&Sha256::digest(ca.cert_der().as_ref()))
 }
 
 /// Upper-case hex pairs joined by colons: what `teapot ca show` prints.
@@ -675,5 +835,97 @@ mod tests {
             html_escape("<a href=\"x\">&'</a>"),
             "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;"
         );
+    }
+
+    fn direct_env<'a>(secret: &'a str, live: bool, intro: &'a Intro) -> DirectEnv<'a> {
+        DirectEnv {
+            secret,
+            live,
+            ca: None,
+            intro,
+        }
+    }
+
+    #[test]
+    fn the_direct_path_answers_only_under_the_secret() {
+        let intro = Intro::Direct {
+            closes_at: "2030-01-01T00:00:00Z".to_owned(),
+            proxy: None,
+        };
+        let secret = "s3cretS3cretS3cret";
+        let env = direct_env(secret, true, &intro);
+        // No CA in this test: a served route is the `503 no-ca`, a refused one
+        // the bare `404`.
+        for target in [
+            "/s3cretS3cretS3cret/",
+            "/s3cretS3cretS3cret/?x=1",
+            "/s3cretS3cretS3cret/ca.pem",
+            "/s3cretS3cretS3cret/ca.der",
+            "/s3cretS3cretS3cret/ca.crt",
+        ] {
+            assert_eq!(
+                direct(b"GET", target.as_bytes(), &env).status(),
+                503,
+                "{target}"
+            );
+            assert_eq!(
+                direct(b"HEAD", target.as_bytes(), &env).status(),
+                503,
+                "{target}"
+            );
+        }
+        let bare = not_found_bare().to_bytes();
+        for (method, target) in [
+            ("GET", "/"),
+            ("GET", "/ca.pem"),
+            ("GET", "/s3cretS3cretS3cret"),
+            ("GET", "/s3cretS3cretS3creT/"),
+            ("GET", "/s3cretS3cretS3cre/"),
+            ("GET", "/s3cretS3cretS3cret/ca.key"),
+            ("GET", "/s3cretS3cretS3cret/x/ca.pem"),
+            ("GET", "http://host/s3cretS3cretS3cret/"),
+            ("GET", "*"),
+            ("POST", "/s3cretS3cretS3cret/"),
+            ("PUT", "/s3cretS3cretS3cret/ca.pem"),
+        ] {
+            let answer = direct(method.as_bytes(), target.as_bytes(), &env);
+            assert_eq!(answer.to_bytes(), bare, "{method} {target}");
+        }
+        let expired = direct_env(secret, false, &intro);
+        assert_eq!(
+            direct(b"GET", b"/s3cretS3cretS3cret/", &expired).to_bytes(),
+            bare
+        );
+        let text = String::from_utf8(bare).expect("ascii");
+        assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "{text}");
+        assert!(
+            text.ends_with("Content-Length: 0\r\nConnection: close\r\n\r\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn secrets_compare_whole() {
+        assert!(secret_matches(b"abc", b"abc"));
+        assert!(!secret_matches(b"abd", b"abc"));
+        assert!(!secret_matches(b"ab", b"abc"));
+        assert!(!secret_matches(b"", b"abc"));
+    }
+
+    #[test]
+    fn the_direct_page_links_relatively_and_says_when_it_closes() {
+        let intro = Intro::Direct {
+            closes_at: "2030-01-01T00:00:00Z".to_owned(),
+            proxy: Some("192.0.2.7:8080".to_owned()),
+        };
+        let page = html("AA:BB", "AABB", &intro);
+        assert!(page.contains("<a href=\"ca.pem\">"), "{page}");
+        assert!(page.contains("<a href=\"ca.crt\">"), "{page}");
+        assert!(!page.contains("href=\"/"), "{page}");
+        assert!(page.contains("closes at 2030-01-01T00:00:00Z"), "{page}");
+        assert!(page.contains("<code>192.0.2.7:8080</code>"), "{page}");
+        let proxied = html("AA:BB", "AABB", &Intro::Proxied);
+        assert!(proxied.contains("<a href=\"/ca.pem\">"), "{proxied}");
+        assert!(proxied.contains("You reached this page through teapot."));
     }
 }

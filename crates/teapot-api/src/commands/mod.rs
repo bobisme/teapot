@@ -319,6 +319,7 @@ pub const ALL: &[Describe] = &[
     // bn-3rkk: baselines diff.
     CommandInfo::of::<baselines_diff::BaselinesDiff>,
     // bn-1wcr: proxy setup.
+    CommandInfo::of::<proxy_setup::ProxySetupCommand>,
     // bn-2id7: proxy qr.
     // bn-2zg9: upstream override list|clear.
     // M6 (notes/m6-layout.md): register each command under its own slot.
@@ -1116,3 +1117,5 @@ pub mod baselines;
 pub mod baselines_diff;
 // bn-2bvs: params discover.
 pub mod params_discover;
+// bn-1wcr: proxy setup.
+pub mod proxy_setup;

@@ -62,6 +62,7 @@ pub mod scan;
 mod plain_text;
 pub mod scope_suggest;
 pub mod sessions;
+pub mod setup_listener;
 pub mod setup_page;
 mod spawn_retry;
 pub mod stop;

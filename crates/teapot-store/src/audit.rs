@@ -56,6 +56,30 @@ pub enum AuditError {
 ///
 /// [`AuditError`] when SQLite refuses the row.
 pub fn insert(conn: &Connection, event: &Event) -> Result<i64, AuditError> {
+    // The engine's literal secrets never reach the table (bn-1wcr).
+    let masked;
+    let event = if teapot_core::redact::literal::active() {
+        let mut e = event.clone();
+        for text in [
+            &mut e.command,
+            &mut e.client,
+            &mut e.args,
+            &mut e.confirmation,
+        ] {
+            teapot_core::redact::literal::mask_string(text);
+        }
+        for text in [&mut e.client_id, &mut e.reason].into_iter().flatten() {
+            teapot_core::redact::literal::mask_string(text);
+        }
+        if let Some((id, digest)) = &mut e.pass {
+            teapot_core::redact::literal::mask_string(id);
+            teapot_core::redact::literal::mask_string(digest);
+        }
+        masked = e;
+        &masked
+    } else {
+        event
+    };
     let (pass_id, pass_digest) = event
         .pass
         .as_ref()

@@ -1,0 +1,91 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Serve the setup page and the CA certificate on an address you choose, for a
+phone
+
+Usage: teapot proxy setup [OPTIONS]
+
+Options:
+      --address <ADDR[:PORT]>  The one local address to serve on, with an
+                               optional port: `192.168.1.20`,
+                               `192.168.1.20:8090`, `fd00::20` or
+                               `[fd00::20]:8090`. No port, or port 0, takes a
+                               free one. `0.0.0.0` and `::` are refused.
+      --minutes <N>            Minutes until the listener closes by itself, 1 to
+                               60. [default: 15]
+      --stop                   Close the running setup listener instead.
+  -h, --help                   Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+
+Opens the setup listener on exactly --address: one address of this machine, such
+as its LAN address, never 0.0.0.0 or ::. It serves the setup page and teapot's
+public CA certificate (never the key) under a random path, and nothing else: any
+other request gets a bare 404.
+
+It relays nothing, does not touch the control socket and does not change the
+proxy listener. It is a person's choice: at a terminal it asks to confirm the
+address, and without one it needs --yes. The URL is printed once, by this
+command; `proxy status` shows only the address and when it closes.
+
+It closes by itself after --minutes (15 by default, 60 at most), at
+`proxy setup --stop`, and when the engine stops. One runs at a time. Under
+enforcement it is always refused (exit 4), before anything is bound: playpen
+admits no inbound connection; copy the certificate with `teapot ca export`
+instead.
+
+A locked policy does not refuse it: it changes no pass, scope or what the proxy
+may reach. Scripts cannot call it. Point the device's proxy at the proxy
+listener: if that is on loopback, start the engine on a reachable address
+(`proxy start --listen`).
+
+Examples:
+  # Serve the setup page on the LAN address, after confirming it
+  teapot proxy setup --address 192.168.1.20
+
+  # The same without a terminal, for 5 minutes on a fixed port
+  teapot proxy setup --address 192.168.1.20:8090 --minutes 5 --yes
+
+  # Close it early
+  teapot proxy setup --stop
+
+Agent workflow:
+  # Start the proxy on the LAN address
+  teapot proxy start --detach --listen 192.168.1.20:8080
+
+  # Open the setup listener; open its URL on the phone
+  teapot proxy setup --address 192.168.1.20 --yes --json
+  {"setup":{"state":"serving","url":"http://192.168.1.20:41234/<secret>/","expires_at":"...",...},"advice":[...]}
+
+  # See that it runs, and until when
+  teapot proxy status --json
+
+  # Close it once the phone has the certificate
+  teapot proxy setup --stop
+
+Changes state; needs a running engine.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

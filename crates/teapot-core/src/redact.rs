@@ -3,7 +3,9 @@
 //!
 //! A [`Redactor`] edits the working copy of a message ([`Msg`]) before any
 //! format reads it, so the same rules hold in HAR, curl, `HTTPie` and raw.
-//! The stored flow is never changed.
+//! The stored flow is never changed. The one exception is the literal
+//! secrets the engine itself makes ([`literal`]): the writers mask those
+//! before anything is stored.
 //!
 //! # The rules
 //!
@@ -68,6 +70,7 @@ use regex::bytes::{Captures, Regex};
 use crate::flow::Headers;
 
 mod html;
+pub mod literal;
 pub mod markup;
 pub mod message;
 pub(crate) mod record;

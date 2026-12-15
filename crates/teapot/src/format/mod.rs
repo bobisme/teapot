@@ -172,6 +172,10 @@ fn summary_fields(command: &str) -> Option<&'static [&'static str]> {
             "health.pending.active_jobs",
             "health.capture.warning",
             "health.unavailable",
+            // bn-1wcr: the setup listener (`proxy setup`); never its URL.
+            "setup.active",
+            "setup.address",
+            "setup.expires_at",
         ],
         "scan.start" | "scan.status" => &[
             "job",

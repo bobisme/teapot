@@ -51,7 +51,8 @@
 //! runtime, release the lock.
 //!
 //! Owner: bn-1kw. Wiring calls added by bn-32s, bn-1du, bn-2rt, bn-3p1, bn-wzw,
-//! bn-2bfz (the browser sessions' listeners).
+//! bn-2bfz (the browser sessions' listeners), bn-1wcr (the setup listener:
+//! closed in the teardown, before the proxy connections are cancelled).
 
 use std::future::poll_fn;
 use std::io;
@@ -621,6 +622,11 @@ pub struct EngineCtx {
     pub(crate) socks: SocksDispatch,
     // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
     // bn-1mm9: Optional backend lifecycle is owned by `impersonate` above.
+    // M6.5 (notes/m6-5-layout.md): engine context fields.
+    // bn-1wcr: the setup listener of `proxy setup` (`crate::setup_listener`).
+    /// The setup listener (bn-1wcr): at most one session; `proxy status`
+    /// shows it, engine shutdown closes it.
+    pub setup: Arc<crate::setup_listener::SetupListener>,
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -1600,6 +1606,16 @@ pub fn run(
         socks: socks_dispatch,
         // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
         // bn-1mm9: Optional backend lifecycle is held by relay and replay connectors.
+        // bn-1wcr: the setup listener; refused under enforcement, asked for or in force.
+        setup: Arc::new(crate::setup_listener::SetupListener::new(
+            crate::setup_listener::SetupEnv {
+                enforced: enforced.is_some() || policy_enforce,
+                clock: clock.clone(),
+                minter: Arc::clone(&minter),
+                listeners: own_listeners.clone(),
+                proxy: bound.addr,
+            },
+        )),
         // M5 fields (notes/m5-layout.md), as in the struct.
         // bn-2324: the check registry.
         checks: crate::checks::Checks::new(),
@@ -1953,6 +1969,11 @@ pub fn run(
                 // bn-rii2: SOCKS listener lifecycle.
                 // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
                 // bn-1mm9: Optional backend lifecycle, pending the product decision.
+                // M6.5 (notes/m6-5-layout.md): teardown before listener cancellation.
+                // bn-1wcr: close the setup listener and its connections.
+                if let Some(addr) = stop_ctx.setup.close().await {
+                    tracing::info!(listener = %addr, "the setup listener was closed with the engine");
+                }
                 // M5 (notes/m5-layout.md): teardown steps, one slot per bone.
                 // bn-hga0: stop the passive follower (it resumes from its watermark).
                 stop_ctx.passive.shutdown();

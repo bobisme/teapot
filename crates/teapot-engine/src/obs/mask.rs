@@ -313,7 +313,10 @@ pub const fn is_unsafe_char(c: char) -> bool {
 
 /// `line` with every [`is_unsafe_char`] replaced by `\uXXXX` (valid in a
 /// JSON string, and inert in a text line); one trailing newline is kept.
-/// Invalid UTF-8 is replaced. The log writers apply this to every line.
+///
+/// Invalid UTF-8 is replaced, and every literal secret the engine registered
+/// is masked (`teapot_core::redact::literal`). The log writers apply this to
+/// every line.
 #[must_use]
 pub fn sanitize_line(line: &[u8]) -> Vec<u8> {
     let (body, newline) = line
@@ -331,6 +334,8 @@ pub fn sanitize_line(line: &[u8]) -> Vec<u8> {
     if newline {
         out.push('\n');
     }
+    // The engine's literal secrets never reach a log (bn-1wcr).
+    teapot_core::redact::literal::mask_string(&mut out);
     out.into_bytes()
 }
 

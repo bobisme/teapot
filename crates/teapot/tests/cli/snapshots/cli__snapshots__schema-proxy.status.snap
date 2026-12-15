@@ -315,11 +315,52 @@ expression: pretty(schema)
           "running": {
             "description": "Whether an engine runs for the project.",
             "type": "boolean"
+          },
+          "setup": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SetupStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The setup listener of `proxy setup`: whether it is open, its address\nand when it closes; never its URL. Null when no engine runs."
           }
         },
         "required": [
           "running",
           "project"
+        ],
+        "type": "object"
+      },
+      "SetupStatus": {
+        "description": "The setup listener as `proxy status` shows it (`setup`). Never the URL.",
+        "properties": {
+          "active": {
+            "description": "Whether the setup listener is open.",
+            "type": "boolean"
+          },
+          "address": {
+            "default": null,
+            "description": "Its address, `address:port`, while open.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "default": null,
+            "description": "When it closes by itself, RFC 3339, while open.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "active"
         ],
         "type": "object"
       }

@@ -142,7 +142,9 @@ struct StoredWsPayload {
 }
 
 impl<S: BlobSink> Run<S> {
-    pub(super) fn apply(&mut self, item: Item) -> Result<(), Fault> {
+    pub(super) fn apply(&mut self, mut item: Item) -> Result<(), Fault> {
+        // The engine's literal secrets never reach storage (bn-1wcr).
+        super::mask::item(&mut item);
         match item {
             Item::Start(id, start) => self.start(id, *start),
             Item::Record(record) => match record {
@@ -175,7 +177,9 @@ impl<S: BlobSink> Run<S> {
             let bytes: Vec<u8> = chain.iter().flat_map(|c| c.0.iter().copied()).collect();
             Some(self.sink.put(&bytes)?.hash)
         };
-        let json = serde_json::to_string(&facts).map_err(|e| RecordError::Json(e.to_string()))?;
+        let mut json =
+            serde_json::to_string(&facts).map_err(|e| RecordError::Json(e.to_string()))?;
+        teapot_core::redact::literal::mask_string(&mut json);
         Ok((json, hash))
     }
 
@@ -420,10 +424,30 @@ impl<S: BlobSink> Run<S> {
         if chunk.kind.is_received() && !self.pending.contains_key(&key) {
             self.refuse_if_final(chunk.flow, "body_chunk")?;
         }
-        self.sink.append(key, &chunk.bytes)?;
-        self.pending
+        let open = self
+            .pending
             .entry(key)
             .or_insert_with(|| super::live::Streaming::new(std::time::Instant::now()));
+        // Masked as one stream: the sink, and the live pieces read back from
+        // it, get only bytes no split secret can still reach (bn-1wcr).
+        let bytes = open.mask.push(&chunk.bytes);
+        self.sink.append(key, &bytes)?;
+        Ok(())
+    }
+
+    /// Hands the sink the tail a body's masker still holds, before the body
+    /// is finished.
+    fn flush_masked(
+        &mut self,
+        key: BodyKey,
+        live: Option<&mut super::live::Streaming>,
+    ) -> Result<(), Fault> {
+        if let Some(open) = live {
+            let tail = open.mask.finish();
+            if !tail.is_empty() {
+                self.sink.append(key, &tail)?;
+            }
+        }
         Ok(())
     }
 
@@ -434,6 +458,7 @@ impl<S: BlobSink> Run<S> {
         let stored = match end.content {
             BodyContent::Chunks => {
                 live = self.pending.remove(&key);
+                self.flush_masked(key, live.as_mut())?;
                 self.sink.finish(key, interrupted)?
             }
             BodyContent::Bytes(bytes) => {
@@ -457,7 +482,7 @@ impl<S: BlobSink> Run<S> {
             end.done_at.map(to_nanos),
             end.trailers.as_ref(),
         )?;
-        self.drop_pieces(live)
+        self.drop_pieces(live.as_ref())
     }
 
     fn check_stored(&self, hash: BodyHash, len: u64) -> Result<super::StoredBlob, Fault> {
@@ -568,7 +593,8 @@ impl<S: BlobSink> Run<S> {
         key: BodyKey,
         ended_at: Option<i64>,
     ) -> Result<(), Fault> {
-        let live = self.pending.remove(&key);
+        let mut live = self.pending.remove(&key);
+        self.flush_masked(key, live.as_mut())?;
         let stored = self.sink.finish(key, true)?;
         match self
             .set_body(
@@ -580,7 +606,7 @@ impl<S: BlobSink> Run<S> {
                 ended_at,
                 None,
             )
-            .and_then(|()| self.drop_pieces(live))
+            .and_then(|()| self.drop_pieces(live.as_ref()))
         {
             Err(Fault::Reject(reason)) => {
                 self.reject(&reason);

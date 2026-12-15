@@ -154,3 +154,5 @@ mod m6_5_ci_exit;
 mod m6_5_engine_pipe;
 // bn-2bvs: params discover.
 mod m6_5_params_discover;
+// bn-1wcr: proxy setup.
+mod m6_5_proxy_setup;

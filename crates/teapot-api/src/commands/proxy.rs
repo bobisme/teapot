@@ -338,6 +338,10 @@ pub struct ProxyStatus {
     /// `{"unavailable": "<why>"}`, never left out.
     #[serde(default)]
     pub health: Option<Value>,
+    /// The setup listener of `proxy setup`: whether it is open, its address
+    /// and when it closes; never its URL. Null when no engine runs.
+    #[serde(default)]
+    pub setup: Option<crate::commands::proxy_setup::SetupStatus>,
 }
 
 /// `teapot proxy status`: the engine and its health.

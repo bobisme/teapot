@@ -74,9 +74,12 @@ pub enum Exposure {
 }
 
 impl Exposure {
-    /// The exposure of `address`.
+    /// The exposure of `address`, read from its canonical form: an
+    /// IPv4-mapped IPv6 address is its IPv4 address (`::ffff:127.0.0.1` is
+    /// loopback, `::ffff:0.0.0.0` every interface).
     #[must_use]
     pub const fn of(address: IpAddr) -> Self {
+        let address = address.to_canonical();
         if address.is_loopback() {
             Self::Loopback
         } else if address.is_unspecified() {

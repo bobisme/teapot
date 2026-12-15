@@ -9,7 +9,7 @@ use super::{BlobSink, BodyKey, Fault, LIVE_BYTES_PER_COMMIT, Run, WriteError};
 use crate::record::MessageKind;
 
 /// One open streamed body, as the writer tracks it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Streaming {
     /// When its first chunk was applied (monotonic; see "Time" in the
     /// module docs).
@@ -22,9 +22,34 @@ pub(super) struct Streaming {
     observed: u64,
     /// `messages.id`, once looked up.
     message: Option<i64>,
+    /// The body's literal-secret masker: a value split across chunks is
+    /// masked before any of it reaches the sink (bn-1wcr).
+    pub(super) mask: teapot_core::redact::literal::Stream,
+}
+
+/// What [`Streaming`] records of a body's pieces so far.
+#[derive(Debug, Clone, Copy)]
+struct Progress {
+    kept: u64,
+    pieces: i64,
+    observed: u64,
+    message: Option<i64>,
+    /// Bytes the literal-secret masker holds back: received, not yet in
+    /// the sink, so counted as observed.
+    held: u64,
 }
 
 impl Streaming {
+    const fn progress(&self) -> Progress {
+        Progress {
+            kept: self.kept,
+            pieces: self.pieces,
+            observed: self.observed,
+            message: self.message,
+            held: self.mask.held() as u64,
+        }
+    }
+
     pub(super) const fn new(opened: Instant) -> Self {
         Self {
             opened,
@@ -32,6 +57,7 @@ impl Streaming {
             pieces: 0,
             observed: 0,
             message: None,
+            mask: teapot_core::redact::literal::Stream::new(),
         }
     }
 }
@@ -70,14 +96,16 @@ impl<S: BlobSink> Run<S> {
     /// One body's piece: the bytes captured since its last piece (the first
     /// piece even when empty), and the length seen so far.
     fn keep_piece(&mut self, key: BodyKey, budget: &mut usize) -> Result<bool, Fault> {
-        let Some(state) = self.pending.get(&key).copied() else {
+        let Some(state) = self.pending.get(&key).map(Streaming::progress) else {
             return Ok(false);
         };
         let Some(open) = self.sink.open_body(key, state.kept, *budget)? else {
             return Ok(false);
         };
         let first = state.pieces == 0;
-        if open.bytes.is_empty() && !first && open.observed_len == state.observed {
+        // What was received: the sink's bytes and the tail the masker holds.
+        let seen = open.observed_len + state.held;
+        if open.bytes.is_empty() && !first && seen == state.observed {
             return Ok(false);
         }
         let (flow, kind) = key;
@@ -104,7 +132,7 @@ impl<S: BlobSink> Run<S> {
                 .execute((message, pieces, &open.bytes[..]))?;
             pieces += 1;
         }
-        let observed = open.observed_len.max(open.captured_len);
+        let observed = seen.max(open.captured_len);
         let size = super::apply::int(observed)?;
         self.conn
             .prepare_cached(
@@ -125,7 +153,7 @@ impl<S: BlobSink> Run<S> {
         if let Some(entry) = self.pending.get_mut(&key) {
             entry.kept += len as u64;
             entry.pieces = pieces;
-            entry.observed = open.observed_len;
+            entry.observed = seen;
             entry.message = Some(message);
         }
         Ok(true)
@@ -133,7 +161,7 @@ impl<S: BlobSink> Run<S> {
 
     /// Deletes the pieces of a body that has just been stored whole (same
     /// savepoint). Nothing to do for a body that never had one.
-    pub(super) fn drop_pieces(&self, state: Option<Streaming>) -> Result<(), Fault> {
+    pub(super) fn drop_pieces(&self, state: Option<&Streaming>) -> Result<(), Fault> {
         if let Some(Streaming {
             message: Some(message),
             pieces: 1..,
@@ -142,7 +170,7 @@ impl<S: BlobSink> Run<S> {
         {
             self.conn
                 .prepare_cached("DELETE FROM body_pieces WHERE message_id = ?1")?
-                .execute([message])?;
+                .execute([*message])?;
         }
         Ok(())
     }
