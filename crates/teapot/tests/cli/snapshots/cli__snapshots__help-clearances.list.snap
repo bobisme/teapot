@@ -31,6 +31,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 One row per stored browser clearance: its exact host, the ALPN offer it was
 earned with (`h2,http/1.1` or `http/1.1`, which every send that carries it

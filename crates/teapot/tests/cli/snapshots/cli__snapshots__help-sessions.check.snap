@@ -40,6 +40,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Sends one GET of the probe URL as the session and one as anon (2 units; both are
 admitted before either is written, so a refusal spends nothing) and reports

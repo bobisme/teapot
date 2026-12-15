@@ -47,6 +47,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Shows the rows of a fuzz run (the latest when no job id is given), one per
 request: the payload at each position, the status, the body length, the time to

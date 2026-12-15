@@ -660,6 +660,7 @@ fn attach_tui_from_outside(
         socket: socket.to_owned(),
         project,
         instance,
+        via: None,
     };
     let tui = teapot_tui::app::attach::Attachment::start(endpoint, feed)
         .unwrap_or_else(|e| lab.fail(&format!("TUI attach from outside: {e}")));

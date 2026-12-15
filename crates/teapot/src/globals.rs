@@ -9,8 +9,11 @@
 //! output: `--raw` (no terminal escaping), `--no-header` (bn-20av: tables
 //! without their header row) and `--fields` (columns). `--no-header` has no
 //! environment variable: of the output flags only `--format` has one
-//! (`TEAPOT_FORMAT`). `--remote`
-//! is a later release (10.4) and is not here.
+//! (`TEAPOT_FORMAT`).
+//!
+//! bn-1n7m: `--remote DEST` runs the command, or the TUI, on the engine of
+//! another host over SSH (plan 10.4, [`crate::remote`]); `--project` then
+//! names the remote directory.
 //!
 //! `--json` is a documented flag, shown in every command's help, as plan 7
 //! decided ("you asked for `--json` everywhere"). The CLI conventions file
@@ -149,6 +152,15 @@ pub fn add(root: Command) -> Command {
         )
         .value_name("CLIENT"),
     )
+    // bn-1n7m: the engine on another host, over SSH.
+    .arg(
+        value(
+            "remote",
+            "remote",
+            "Use the engine on DEST over SSH (ssh DEST teapot engine pipe); --project is then the remote directory (teapot guide remote)",
+        )
+        .value_name("DEST"),
+    )
 }
 
 /// Facts about the process that change the defaults.
@@ -238,6 +250,8 @@ pub struct Globals {
     pub fields: Vec<String>,
     /// bn-1nb: `--client`.
     pub client: Option<String>,
+    /// bn-1n7m: `--remote`.
+    pub remote: Option<String>,
 }
 
 impl Globals {
@@ -264,6 +278,7 @@ impl Globals {
             no_header: flags.no_header,
             fields: flags.fields.clone(),
             client: flags.client.clone(),
+            remote: flags.remote.clone(),
         }
     }
 

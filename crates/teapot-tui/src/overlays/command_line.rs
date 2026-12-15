@@ -141,7 +141,7 @@ pub fn catalog_with(
 ///
 /// # Errors
 ///
-/// What the grammar rejects; `--project` and `--client`.
+/// What the grammar rejects; `--project`, `--client` and `--remote`.
 pub fn parse_line<'c>(catalog: &'c Catalog, line: &str) -> Result<Parsed<'c>, LineError> {
     let mut parsed = catalog.parse_line(line)?;
     let refusals = [
@@ -152,6 +152,11 @@ pub fn parse_line<'c>(catalog: &'c Catalog, line: &str) -> Result<Parsed<'c>, Li
         (
             "client",
             "--client: on the : line, @sel is this TUI's selection",
+        ),
+        // bn-1n7m.
+        (
+            "remote",
+            "--remote: the TUI works on the engine it attached to",
         ),
     ];
     for (id, why) in refusals {
@@ -178,13 +183,14 @@ pub fn open_with(app: &mut App, text: &str) -> Cmd<Msg> {
         }
     }
     let history = app.command_history.clone();
-    let line = CommandLine::new(
+    let mut line = CommandLine::new(
         text,
         seen,
         app.shell().pass().has_row(),
         history,
         app.catalog(),
     );
+    line.remote = app.shell().header().remote().map(str::to_owned);
     app.open(line);
     Cmd::None
 }
@@ -232,6 +238,21 @@ pub fn on_request(app: &mut App, request: Request) -> Cmd<Msg> {
 ///
 /// A filter that does not parse, or a streaming command.
 pub fn outgoing(parsed: &Parsed<'_>, line_len: usize) -> Result<Request, LineError> {
+    outgoing_to(parsed, line_len, None)
+}
+
+/// [`outgoing`] for an engine on `remote` (`teapot --remote DEST`), when
+/// given: a file argument names a file there, so a relative one is refused
+/// instead of being made absolute here.
+///
+/// # Errors
+///
+/// As [`outgoing`]; a relative file argument under `remote`.
+pub fn outgoing_to(
+    parsed: &Parsed<'_>,
+    line_len: usize,
+    remote: Option<&str>,
+) -> Result<Request, LineError> {
     let name = parsed.info.name();
     let only_filter = parsed
         .args
@@ -271,7 +292,19 @@ pub fn outgoing(parsed: &Parsed<'_>, line_len: usize) -> Result<Request, LineErr
     // so a file argument is made absolute against this one, by the rule the
     // CLI uses (the registry's `ArgHint::path`).
     let mut args = parsed.args.clone();
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(dest) = remote {
+        if let Some((name, _)) =
+            teapot_api::registry::paths::first_relative(parsed.info.spec(), &args, &[])
+        {
+            return Err(LineError::new(
+                LineErrorKind::NotHere(format!(
+                    "{}: under --remote it names a file on {dest}, so it must be absolute",
+                    name.replace('_', "-")
+                )),
+                0..line_len,
+            ));
+        }
+    } else if let Ok(cwd) = std::env::current_dir() {
         teapot_api::registry::resolve_paths(parsed.info.spec(), &mut args, &cwd);
     }
     Ok(Request::Run(Call::new(name, args)))
@@ -301,6 +334,8 @@ struct CommandLine {
     selected: usize,
     pass_row: bool,
     history: History,
+    /// bn-1n7m: the SSH destination of the engine, under `--remote`.
+    remote: Option<String>,
 }
 
 impl CommandLine {
@@ -327,6 +362,7 @@ impl CommandLine {
             selected: 0,
             pass_row,
             history,
+            remote: None,
         };
         if !text.is_empty() {
             line.changed();
@@ -373,8 +409,8 @@ impl CommandLine {
         if text.trim().is_empty() {
             return Handled::Close;
         }
-        let result =
-            parse_line(&self.catalog, &text).and_then(|parsed| outgoing(&parsed, text.len()));
+        let result = parse_line(&self.catalog, &text)
+            .and_then(|parsed| outgoing_to(&parsed, text.len(), self.remote.as_deref()));
         match result {
             Ok(out) => {
                 self.input.push_history();
@@ -543,5 +579,34 @@ impl Modal<Msg> for CommandLine {
             ("Enter".to_owned(), "run"),
             ("Esc".to_owned(), "cancel"),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// bn-1n7m th-3q7vr1: under `--remote` a relative `@FILE` the engine
+    /// reads names a file on DEST, so the `:` line refuses it; an absolute
+    /// one goes as it is.
+    #[test]
+    fn under_remote_a_relative_file_the_engine_reads_is_refused() {
+        for line in [
+            "flows replay 1 --body @rel.txt",
+            "flows replay 1 --set json:a=@rel.txt",
+            "intercept queue resume 1 --body @rel.txt",
+            "intercept queue resume 1 --set json:a=@rel.txt",
+            "requests send GET http://a.test/ --body @rel.txt",
+        ] {
+            let parsed = parse_line(catalog(), line).expect(line);
+            let refused = outgoing_to(&parsed, line.len(), Some("me@h")).expect_err(line);
+            assert!(matches!(refused.kind, LineErrorKind::NotHere(_)), "{line}");
+        }
+        let line = "flows replay 1 --body @/srv/body.bin";
+        let parsed = parse_line(catalog(), line).expect(line);
+        let Ok(Request::Run(call)) = outgoing_to(&parsed, line.len(), Some("me@h")) else {
+            panic!("{line} is not sent");
+        };
+        assert_eq!(call.args["body"], "@/srv/body.bin");
     }
 }

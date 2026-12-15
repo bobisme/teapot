@@ -37,6 +37,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Records that you allow this project's browser.path and browser.args, so teapot
 browser and the browser crawl may run them.

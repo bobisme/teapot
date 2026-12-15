@@ -31,6 +31,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Text and pretty show a short summary. --json has the full record, and
 `--fields engine,health` shows it in text, one fact per line. Shows the engine

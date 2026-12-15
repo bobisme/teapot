@@ -45,6 +45,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Starts the first stock Chromium, Chrome, Brave or Edge found (on PATH, then
 Playwright's under ~/.cache/ms-playwright), or browser.path, with a throwaway

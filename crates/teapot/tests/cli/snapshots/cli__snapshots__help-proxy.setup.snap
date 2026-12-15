@@ -40,6 +40,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Opens the setup listener on exactly --address: one address of this machine, such
 as its LAN address, never 0.0.0.0 or ::. It serves the setup page and teapot's

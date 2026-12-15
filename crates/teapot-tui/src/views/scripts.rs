@@ -95,14 +95,42 @@ const MAX_ROWS: usize = 500;
 /// Rows of the detail pane under the table.
 const DETAIL_ROWS: u16 = 8;
 
+/// What the commands the Scripts view prints carry to reach the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrintedFlag {
+    /// ` --project <dir>`, as the one printed-command rule
+    /// (`teapot::printed::project_flag`, bn-20av) decided for this run.
+    Project(String),
+    /// bn-1n7m: the engine is on `dest` (`teapot --remote`), its project in
+    /// `dir`.
+    Remote {
+        /// The SSH destination.
+        dest: String,
+        /// The remote `--project`, if one was given.
+        dir: Option<String>,
+    },
+}
+
 /// The command that trusts `row`, to type in a terminal.
 ///
-/// It is the engine's `fix` (else built from the name), as given. `flag` is
-/// what the one printed-command rule (`teapot::printed::project_flag`, bn-20av)
-/// decided for this run, ` --project <dir>` or nothing; it is added unless the
-/// command already names a project.
+/// It is the engine's `fix` (else built from the name), as given, with
+/// `flag`'s ` --project <dir>` unless the command already names a project.
+/// bn-1n7m: under [`PrintedFlag::Remote`] the engine's `fix` is the remote
+/// host's text and is not used: the command is built from the row's name,
+/// every word quoted by `teapot_api::shell`.
 #[must_use]
-pub fn trust_command(row: &ScriptRow, flag: Option<&str>) -> String {
+pub fn trust_command(row: &ScriptRow, flag: Option<&PrintedFlag>) -> String {
+    let flag = match flag {
+        Some(PrintedFlag::Remote { dest, dir }) => {
+            return teapot_api::shell::remote_line(
+                &["scripts", "trust", &row.name],
+                dest,
+                dir.as_deref(),
+            );
+        }
+        Some(PrintedFlag::Project(flag)) => Some(flag.as_str()),
+        None => None,
+    };
     let mut text = row
         .fix
         .as_deref()
@@ -148,9 +176,10 @@ struct State {
     /// Whether a read has finished.
     read: bool,
     commands: Vec<ScriptCommand>,
-    /// The ` --project <dir>` text the printed commands carry, if any
-    /// (decided by `teapot::printed::project_flag`, bn-20av and bn-2e30).
-    project: Option<String>,
+    /// What the printed commands carry, if anything (decided by
+    /// `teapot::printed::project_flag`, bn-20av and bn-2e30; bn-1n7m
+    /// `--remote`).
+    project: Option<PrintedFlag>,
     /// The catalog with the script commands; `None` means the built-ins.
     catalog: Option<Arc<Catalog>>,
     /// The generation of the set `commands` come from; the outer `None` is
@@ -196,7 +225,13 @@ impl ScriptsHandle {
 
     /// Sets the directory printed commands name with `--project` (bn-2e30).
     pub fn set_project(&self, project: Option<String>) {
-        self.lock().project = project;
+        self.lock().project = project.map(PrintedFlag::Project);
+    }
+
+    /// bn-1n7m: the engine is on `dest` (`teapot --remote`): printed
+    /// commands carry `--remote DEST [--project DIR]`.
+    pub fn set_remote(&self, dest: String, dir: Option<String>) {
+        self.lock().project = Some(PrintedFlag::Remote { dest, dir });
     }
 
     /// The selected row's index.
@@ -362,7 +397,7 @@ fn apply(s: &mut State, arrival: Arrival, toasts: &mut Vec<(String, Option<Strin
                     if let Some(before) = s.rows.iter().find(|b| b.name == row.name)
                         && was_disabled(before, row)
                     {
-                        toasts.push((disabled_text(row, s.project.as_deref()), row.file.clone()));
+                        toasts.push((disabled_text(row, s.project.as_ref()), row.file.clone()));
                     }
                 }
             }
@@ -444,7 +479,7 @@ fn error_reason(row: &ScriptRow) -> String {
     }
 }
 
-fn disabled_text(row: &ScriptRow, project: Option<&str>) -> String {
+fn disabled_text(row: &ScriptRow, project: Option<&PrintedFlag>) -> String {
     let why = if row.state == state::UNTRUSTED {
         "its file changed since it was trusted".to_owned()
     } else {
@@ -526,7 +561,7 @@ pub fn show_trust(app: &mut App) -> Cmd<Msg> {
     match row {
         None => app.toast(Level::Info, "There is no script to trust"),
         Some(row) if row.state == state::UNTRUSTED => {
-            app.open(TrustInfo::new(&row, project.as_deref()));
+            app.open(TrustInfo::new(&row, project.as_ref()));
         }
         Some(row) => app.toast(
             Level::Info,
@@ -542,7 +577,7 @@ struct TrustInfo {
 }
 
 impl TrustInfo {
-    fn new(row: &ScriptRow, project: Option<&str>) -> Self {
+    fn new(row: &ScriptRow, project: Option<&PrintedFlag>) -> Self {
         let mut lines = vec![
             (
                 format!("{} is not approved, so none of it runs.", escape(&row.name)),
@@ -726,7 +761,7 @@ impl App {
         if detail_rows > 0 {
             let at = Rect::new(area.x, table.bottom(), area.width, detail_rows);
             if let Some(row) = rows.get(selected) {
-                draw_detail(surface, at, row, project.as_deref());
+                draw_detail(surface, at, row, project.as_ref());
             }
         }
     }
@@ -839,7 +874,12 @@ fn short_error(row: &ScriptRow) -> Option<String> {
     Some(short)
 }
 
-fn draw_detail(surface: &mut Surface<'_, '_>, area: Rect, row: &ScriptRow, project: Option<&str>) {
+fn draw_detail(
+    surface: &mut Surface<'_, '_>,
+    area: Rect,
+    row: &ScriptRow,
+    project: Option<&PrintedFlag>,
+) {
     let mut lines: Vec<Line<'_>> = Vec::new();
     let muted = |text: String| Line::from_spans([Span::role(text, Role::Muted)]);
     let plain = |label: &str, text: String| {

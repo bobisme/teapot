@@ -1239,6 +1239,8 @@ The TUI talks to the engine only through the command registry and event stream, 
 
 **Remote attach (1.1).** `teapot --remote user@jumpbox` (TUI or any CLI command) runs `ssh user@jumpbox teapot engine pipe` and speaks the control protocol over that process's standard input and output. `engine pipe` is a small command that connects its two ends to the engine's Unix socket. Authentication and encryption are SSH's; teapot opens no network control port, which keeps the rule in section 13. The engine, the pass and the egress address all stay on the jump box, which is where an engagement usually requires them to be.
 
+As built (bn-1n7m): the command is exactly `ssh -T -- DEST teapot engine pipe [--project '<DIR>']`, with the `ssh` on `PATH` and no option for another program or weaker host-key checks. DEST and `--project` (the remote directory) are limited to fixed character sets, and every value in a command teapot prints is written by one shell quoting, so no shell here or there reads it differently. Commands the remote engine sends are rebuilt from their words, and text from the remote side is never a command. With `--remote` the CLI never opens a local store, starts an engine or runs an offline handler; each failure has its own reason (`ssh-failed`, `remote-pipe-missing`, `remote-engine-not-running`, `remote-identity-mismatch`, `protocol-mismatch`). SSH owns the terminal for its prompts, and the TUI's first connection finishes before raw mode; later connections cannot prompt. Each connection is one ssh session; a multiplexed transport is later work.
+
 ---
 
 ## 11. Milestones

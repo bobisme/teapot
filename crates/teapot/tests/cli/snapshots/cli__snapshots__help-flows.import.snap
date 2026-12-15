@@ -36,6 +36,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Reads a HAR 1.2 file (from a browser's developer tools, another proxy or
 `flows export`) and stores each entry as a flow with origin `import`. Nothing is

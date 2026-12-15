@@ -40,6 +40,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Decodes base64 (standard or URL-safe, padded or not), URL percent-encoding, hex,
 HTML entities and JWTs. Without --as it tries every format and lists the

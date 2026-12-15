@@ -247,6 +247,8 @@ pub const GLOBALS: &[GlobalFlag] = &[
     global("fields", "fields", true),
     // bn-1nb: which attached TUI's selection `@sel` is.
     global("client", "client", true),
+    // bn-1n7m: the engine on another host, over SSH.
+    global("remote", "remote", true),
 ];
 
 /// Global flag ids that may also be a command's argument of the same name:
@@ -302,6 +304,8 @@ pub struct GlobalFlags {
     pub fields: Vec<String>,
     /// `--client`.
     pub client: Option<String>,
+    /// bn-1n7m: `--remote`.
+    pub remote: Option<String>,
     /// Each flag given, by id, with the bytes of the line it came from.
     pub given: Vec<(&'static str, Range<usize>)>,
 }
@@ -373,6 +377,7 @@ impl GlobalFlags {
                     .map(str::to_owned),
             ),
             "client" => self.client = Some(value),
+            "remote" => self.remote = Some(value),
             _ => {}
         }
         self.given.push((flag.id, span));

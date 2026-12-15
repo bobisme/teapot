@@ -43,6 +43,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Exports the public CA certificate as PEM (default) or DER, to a file or in the
 result. `--with-key` also exports the PRIVATE KEY, which lets its holder

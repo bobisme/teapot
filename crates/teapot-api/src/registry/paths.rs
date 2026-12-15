@@ -98,6 +98,36 @@ fn resolve_arg(
     }
 }
 
+/// bn-1n7m: the first relative file argument of `spec` in `args`.
+///
+/// It is `(argument, value)`, leaving out the arguments named in `skip`.
+/// Under `teapot --remote` a file argument names a file on the remote host,
+/// so such a value is refused rather than made absolute here.
+#[must_use]
+pub fn first_relative<'a>(
+    spec: &CommandSpec,
+    args: &'a Value,
+    skip: &[&str],
+) -> Option<(&'static str, &'a str)> {
+    let map = args.as_object()?;
+    let root = Path::new("/");
+    spec.args
+        .iter()
+        .filter(|hint| !skip.contains(&hint.name))
+        .find_map(|hint| {
+            let form = hint.path?;
+            let values: Vec<&str> = match map.get(hint.name)? {
+                Value::String(text) => vec![text.as_str()],
+                Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+                _ => return None,
+            };
+            values
+                .into_iter()
+                .find(|text| resolve_value(form, text, root).is_some())
+                .map(|text| (hint.name, text))
+        })
+}
+
 /// Makes every file argument of `spec` in `args` absolute against `cwd`.
 pub fn resolve_paths(spec: &CommandSpec, args: &mut Value, cwd: &Path) {
     let Some(map) = args.as_object_mut() else {

@@ -134,6 +134,7 @@ pub(super) fn reach(
             socket: info.control_socket.into(),
             project: super::key_of(&info.project_id)?,
             instance: info.instance.clone(),
+            via: None,
         };
         let reached = Reached {
             dir: dir.clone(),
@@ -158,6 +159,7 @@ pub(super) fn reach(
         socket: found.socket.clone(),
         project: super::key_of(&found.connection.welcome().project)?,
         instance: found.holder.instance.clone(),
+        via: None,
     };
     Ok(Reached {
         dir: dir.clone(),

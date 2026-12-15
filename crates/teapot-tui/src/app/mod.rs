@@ -296,6 +296,14 @@ impl App {
         self
     }
 
+    /// bn-1n7m: the engine is on `dest`, over SSH (`teapot --remote`): the
+    /// header shows it before the project.
+    #[must_use]
+    pub fn with_remote(mut self, dest: String) -> Self {
+        self.shell.header_mut().set_remote(dest);
+        self
+    }
+
     /// The text the commands the TUI prints for a person (the trust command)
     /// carry for the project, ` --project <dir>`; `None` for no flag. The
     /// caller takes the decision from the CLI's one rule
@@ -303,6 +311,15 @@ impl App {
     #[must_use]
     pub fn with_printed_project(self, project: Option<String>) -> Self {
         self.scripts.set_project(project);
+        self
+    }
+
+    /// bn-1n7m: the engine is on `dest` (`teapot --remote`): the commands
+    /// the TUI prints for a person carry `--remote DEST [--project DIR]`,
+    /// built from known words (`teapot_api::shell`).
+    #[must_use]
+    pub fn with_printed_remote(self, dest: String, dir: Option<String>) -> Self {
+        self.scripts.set_remote(dest, dir);
         self
     }
 

@@ -15,7 +15,7 @@ expression: pretty(schema)
           },
           "body": {
             "default": null,
-            "description": "A new body: text, `@FILE` (an absolute path) or `-` (standard input).",
+            "description": "A new body: text, `@FILE` (a file) or `-` (standard input).",
             "type": [
               "string",
               "null"

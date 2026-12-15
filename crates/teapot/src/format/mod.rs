@@ -176,6 +176,11 @@ fn summary_fields(command: &str) -> Option<&'static [&'static str]> {
             "setup.active",
             "setup.address",
             "setup.expires_at",
+            // bn-1n7m: under --remote, the engine reached over ssh.
+            "remote.dest",
+            "remote.project",
+            "remote.instance",
+            "remote.build",
         ],
         "scan.start" | "scan.status" => &[
             "job",

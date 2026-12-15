@@ -33,6 +33,11 @@
 //! The flow table (bn-3gx) calls [`App::publish_selection`] when its cursor
 //! moves.
 //!
+//! bn-1n7m: an [`Endpoint`] with a [`Dial`] reaches the engine another way
+//! than its socket (`teapot --remote`: ssh to `teapot engine pipe`). Every
+//! connection above then goes through it, with the same handshake and
+//! welcome check.
+//!
 //! Owner: bn-1nb.
 
 use std::collections::{BTreeSet, HashMap};
@@ -53,7 +58,7 @@ use teapot_api::commands::flows::{ATTACH_BATCH_CAPABILITY, FlowRow, FlowsListed,
 use teapot_api::registry::{
     ClientKind, CommandError, Confirmation, Envelope, ItemSink, NoItems, StreamClosed,
 };
-use teapot_api::socket::client::{ClientConfig, ClientError, Connection};
+use teapot_api::socket::client::{ClientConfig, ClientError, Connection, StreamHandle};
 use teapot_api::socket::dir::ProjectKey;
 use teapot_api::socket::handshake::check_welcome;
 use teapot_api::socket::protocol::Hello;
@@ -82,44 +87,80 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// bn-1n7m: opens a connection to the engine another way than its socket.
+pub trait Dial: Send + Sync + std::fmt::Debug {
+    /// A new connection as the TUI, handshaken with `config`'s request and
+    /// write timeouts. `opened` gets a handle on the stream before the
+    /// handshake, so another thread can shut it down while it waits. The
+    /// welcome's project and instance are checked by the caller.
+    ///
+    /// # Errors
+    ///
+    /// The connection's error, as the CLI reports it.
+    fn dial(
+        &self,
+        config: &ClientConfig,
+        opened: &mut dyn FnMut(StreamHandle),
+    ) -> Result<Connection, CommandError>;
+}
+
 /// The engine to attach to: its socket and who must answer there.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
-    /// The control socket.
+    /// The control socket (with [`Endpoint::via`], only a name for logs).
     pub socket: PathBuf,
     /// The project the engine must serve.
     pub project: ProjectKey,
     /// The engine instance (from the lock or the in-process start); a
     /// different instance answering is refused (`wrong-engine`).
     pub instance: String,
+    /// bn-1n7m: how to reach it when not through `socket` (`teapot
+    /// --remote`); `None` for the socket.
+    pub via: Option<Arc<dyn Dial>>,
 }
 
 impl Endpoint {
+    /// A handshaken connection checked against this endpoint; `opened` gets
+    /// a handle on its stream first.
+    fn open(
+        &self,
+        config: &ClientConfig,
+        opened: &mut dyn FnMut(StreamHandle),
+    ) -> Result<Connection, CommandError> {
+        let conn = if let Some(via) = &self.via {
+            via.dial(config, opened)?
+        } else {
+            let stream = UnixStream::connect(&self.socket).map_err(|source| {
+                CommandError::from(ClientError::Connect {
+                    path: self.socket.clone(),
+                    source,
+                })
+            })?;
+            let handle = stream
+                .try_clone()
+                .map_err(|e| CommandError::from(ClientError::Io(e)))?;
+            opened(StreamHandle::Unix(handle));
+            let hello = Hello::new(ClientKind::Tui, Some(self.project.to_string()));
+            Connection::handshake(stream, &self.socket, &hello, config)
+                .map_err(CommandError::from)?
+        };
+        check_welcome(conn.welcome(), &self.project, Some(&self.instance))
+            .map_err(|e| CommandError::from(ClientError::Handshake(e)))?;
+        Ok(conn)
+    }
+
     /// Register the stream before the handshake so detach can interrupt it.
     fn dial_registered(
         &self,
         plug: &Plug,
         restart: &AtomicBool,
     ) -> Result<Connection, CommandError> {
-        let stream = UnixStream::connect(&self.socket).map_err(|source| {
-            CommandError::from(ClientError::Connect {
-                path: self.socket.clone(),
-                source,
-            })
-        })?;
-        let handle = stream
-            .try_clone()
-            .map_err(|e| CommandError::from(ClientError::Io(e)))?;
-        plug.set(handle);
-        if restart.load(Ordering::Relaxed) {
-            plug.kick();
-        }
-        let hello = Hello::new(ClientKind::Tui, Some(self.project.to_string()));
-        let conn = Connection::handshake(stream, &self.socket, &hello, &ClientConfig::default())
-            .map_err(CommandError::from)?;
-        check_welcome(conn.welcome(), &self.project, Some(&self.instance))
-            .map_err(|e| CommandError::from(ClientError::Handshake(e)))?;
-        Ok(conn)
+        self.open(&ClientConfig::default(), &mut |handle| {
+            plug.set(handle);
+            if restart.load(Ordering::Relaxed) {
+                plug.kick();
+            }
+        })
     }
 
     /// A new handshaken connection as the TUI, and a second handle on its
@@ -129,21 +170,15 @@ impl Endpoint {
     ///
     /// Exit 2 when the engine cannot be reached, is busy, or is not the one
     /// this endpoint names.
-    pub fn dial(&self) -> Result<(Connection, UnixStream), CommandError> {
-        let stream = UnixStream::connect(&self.socket).map_err(|source| {
-            CommandError::from(ClientError::Connect {
-                path: self.socket.clone(),
-                source,
-            })
-        })?;
-        let handle = stream
-            .try_clone()
-            .map_err(|e| CommandError::from(ClientError::Io(e)))?;
-        let hello = Hello::new(ClientKind::Tui, Some(self.project.to_string()));
-        let conn = Connection::handshake(stream, &self.socket, &hello, &ClientConfig::default())
-            .map_err(CommandError::from)?;
-        check_welcome(conn.welcome(), &self.project, Some(&self.instance))
-            .map_err(|e| CommandError::from(ClientError::Handshake(e)))?;
+    pub fn dial(&self) -> Result<(Connection, StreamHandle), CommandError> {
+        let mut handle = None;
+        let conn = self.open(&ClientConfig::default(), &mut |h| handle = Some(h))?;
+        let handle = match handle {
+            Some(handle) => handle,
+            None => conn
+                .handle()
+                .map_err(|e| CommandError::from(ClientError::Io(e)))?,
+        };
         Ok((conn, handle))
     }
 
@@ -169,22 +204,12 @@ impl Endpoint {
         args: &Value,
         timeout: Duration,
     ) -> Result<Envelope, CommandError> {
-        let stream = UnixStream::connect(&self.socket).map_err(|source| {
-            CommandError::from(ClientError::Connect {
-                path: self.socket.clone(),
-                source,
-            })
-        })?;
         let config = ClientConfig {
             handshake_timeout: timeout,
             request_timeout: Some(timeout),
             write_timeout: timeout,
         };
-        let hello = Hello::new(ClientKind::Tui, Some(self.project.to_string()));
-        let mut conn = Connection::handshake(stream, &self.socket, &hello, &config)
-            .map_err(CommandError::from)?;
-        check_welcome(conn.welcome(), &self.project, Some(&self.instance))
-            .map_err(|e| CommandError::from(ClientError::Handshake(e)))?;
+        let mut conn = self.open(&config, &mut |_| {})?;
         conn.call(command, args, Confirmation::None, &mut NoItems)
     }
 }
@@ -370,10 +395,15 @@ pub const ENGINE_STOPPED: &str = "the engine has stopped";
 /// not gone.
 #[must_use]
 pub fn is_gone(error: &CommandError) -> bool {
+    use teapot_api::socket::client::remote_reason;
     use teapot_api::socket::protocol::reason;
     matches!(
         error.reason(),
-        reason::ENGINE_UNREACHABLE | reason::CONNECTION_LOST | reason::ENGINE_STOPPING
+        reason::ENGINE_UNREACHABLE
+            | reason::CONNECTION_LOST
+            | reason::ENGINE_STOPPING
+            // bn-1n7m: the remote pipe found no engine.
+            | remote_reason::ENGINE_NOT_RUNNING
     )
 }
 
@@ -492,10 +522,10 @@ impl Selection {
 /// blocked reading it returns. Once pulled, a stream set later is shut down
 /// at once.
 #[derive(Debug, Default)]
-struct Plug(Mutex<(Option<UnixStream>, bool)>);
+struct Plug(Mutex<(Option<StreamHandle>, bool)>);
 
 impl Plug {
-    fn set(&self, stream: UnixStream) {
+    fn set(&self, stream: StreamHandle) {
         let mut plug = lock(&self.0);
         if plug.1 {
             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -2081,6 +2111,7 @@ mod tests {
             socket: path,
             project: ProjectKey::parse(TEST_PROJECT).expect("key"),
             instance: "test".into(),
+            via: None,
         }
     }
 
@@ -2123,6 +2154,7 @@ mod tests {
                 socket: PathBuf::from("/unused"),
                 project: ProjectKey::parse("0123456789abcdef0123456789abcdef").expect("key"),
                 instance: "test".to_owned(),
+                via: None,
             },
             filter: TailFilter {
                 text: Arc::default(),
@@ -2880,6 +2912,7 @@ mod tests {
             socket: PathBuf::from("/nonexistent/teapot-bn-1mdh.sock"),
             project: ProjectKey::parse("0123456789abcdef0123456789abcdef").expect("key"),
             instance: "test".to_owned(),
+            via: None,
         };
         let selection = Selection::default();
         let client =

@@ -17,12 +17,30 @@
 //! command's own words end: before a ` -- ` (the words after it are another
 //! program's) or before prose that follows it (`, or ...`), else at the end.
 //! JSON carries the same commands as text.
+//!
+//! bn-1n7m: under `--remote` a printed command must reach the engine on
+//! DEST: it gets ` --remote DEST [--project DIR]`, each value written by the
+//! one shell quoting (`teapot_api::shell`) ([`Printed::remote`]). A command
+//! that already names `--remote` is left alone.
+//!
+//! What the engine on DEST sends is that host's text, and a person runs its
+//! commands here: the connection's filter ([`Printed::from_remote`], a
+//! [`ReplyFilter`]) writes each one again before anything else sees it, in
+//! every frame the connection reads, the handshake's and an error read after
+//! a failed write included (`Connection::handshake_remote`). A
+//! command is split into its words by teapot's grammar and written with
+//! `--remote DEST [--project DIR]`, every word by the shell quoting, and
+//! prose after it is left out. A command that does not split is not
+//! printed, and a command field that is no `teapot` command is shown as the
+//! remote's words, labelled, never as a command.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use teapot_api::registry::{CommandError, Envelope, Recorded, redacted_note};
+use teapot_api::shell;
+use teapot_api::socket::client::ReplyFilter;
 use teapot_store::project::{Found, locate};
 
 /// The text to add to a printed command: ` --project <dir>`, the directory
@@ -33,13 +51,90 @@ use teapot_store::project::{Found, locate};
 pub struct Flag {
     part: Recorded,
     text: String,
+    /// bn-1n7m: `--remote DEST`: the text is ` --remote DEST [--project
+    /// DIR]`.
+    dest: Option<String>,
+    /// bn-1n7m: rebuild every command, as from the engine on another host
+    /// ([`Printed::from_remote`]).
+    remote: Option<Target>,
+}
+
+/// bn-1n7m: `--remote DEST [--project DIR]`, which every printed command
+/// gets, rebuilt from its words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    dest: String,
+    dir: Option<String>,
+}
+
+/// What stands for a command from the remote engine that teapot cannot
+/// print safely.
+const NOT_PRINTED: &str = "(a command from the remote engine that teapot cannot print safely)";
+
+impl Target {
+    /// A `teapot` command from the remote engine, rebuilt to run here.
+    fn command(&self, line: &str) -> Option<String> {
+        shell::remote_command(line, &self.dest, self.dir.as_deref())
+    }
+
+    /// The value of a command field: a rebuilt `teapot` command (null if it
+    /// cannot be); any other text is the remote's words, labelled.
+    fn field(&self, text: &str) -> Value {
+        if text.starts_with("teapot ") {
+            self.command(text).map_or(Value::Null, Value::String)
+        } else {
+            Value::String(format!(
+                "on {}, the engine suggests: {}",
+                self.dest,
+                shell::data(text)
+            ))
+        }
+    }
+
+    /// `text` with each `teapot` command quoted in backticks rebuilt.
+    fn message(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut parts = text.split('`');
+        if let Some(first) = parts.next() {
+            out.push_str(first);
+        }
+        let rest: Vec<&str> = parts.collect();
+        let closed = rest.len() - rest.len() % 2;
+        for (i, part) in rest.iter().enumerate() {
+            out.push('`');
+            if i % 2 == 0 && i < closed && part.starts_with("teapot ") {
+                out.push_str(&self.command(part).unwrap_or_else(|| NOT_PRINTED.to_owned()));
+            } else {
+                out.push_str(part);
+            }
+        }
+        out
+    }
 }
 
 impl Flag {
     fn of(root: &Path) -> Self {
         let part = Recorded::path(&root.to_string_lossy());
-        let text = format!(" --project {}", shell_quote(part.as_str()));
-        Self { part, text }
+        let text = format!(" --project {}", shell::word(part.as_str()));
+        Self {
+            part,
+            text,
+            dest: None,
+            remote: None,
+        }
+    }
+
+    /// The text to add with the directory recorded as `part`.
+    fn text_for(&self, part: &str) -> String {
+        match &self.dest {
+            None => format!(" --project {}", shell::word(part)),
+            Some(dest) if part.is_empty() => format!(" --remote {}", shell::word(dest)),
+            Some(dest) => format!(
+                " --remote {} --project {}",
+                shell::word(dest),
+                shell::word(part)
+            ),
+        }
     }
 
     /// The text to add: ` --project <dir>`, the recorded directory.
@@ -89,6 +184,39 @@ impl Printed {
         }
     }
 
+    /// bn-1n7m: under `--remote`, every printed command carries `--remote
+    /// DEST` and the remote `--project`: typed here without them, it would
+    /// reach a local project. Each value is written by the shell quoting.
+    #[must_use]
+    pub fn remote(remote: &crate::remote::Remote) -> Self {
+        let part = Recorded::path(remote.dir().unwrap_or_default());
+        let mut flag = Flag {
+            part,
+            text: String::new(),
+            dest: Some(remote.dest().to_owned()),
+            remote: None,
+        };
+        flag.text = flag.text_for(flag.part.as_str());
+        Self { flag: Some(flag) }
+    }
+
+    /// bn-1n7m: the filter of what the engine on DEST sends: every command
+    /// in it rebuilt from its words (the module docs).
+    #[must_use]
+    pub fn from_remote(remote: &crate::remote::Remote) -> Self {
+        Self {
+            flag: Some(Flag {
+                part: Recorded::path(remote.dir().unwrap_or_default()),
+                text: String::new(),
+                dest: Some(remote.dest().to_owned()),
+                remote: Some(Target {
+                    dest: remote.dest().to_owned(),
+                    dir: remote.dir().map(str::to_owned),
+                }),
+            }),
+        }
+    }
+
     /// `err` with the flag in its printed commands.
     #[must_use]
     pub fn error(&self, err: CommandError) -> CommandError {
@@ -116,26 +244,49 @@ impl Printed {
     }
 }
 
+/// bn-1n7m: a connection to the engine on DEST runs what it sends through
+/// [`Printed::from_remote`].
+impl ReplyFilter for Printed {
+    fn reply(&self, mut reply: Envelope) -> Envelope {
+        if let Some(flag) = &self.flag {
+            envelope(&mut reply, flag);
+        }
+        reply
+    }
+
+    fn error(&self, err: CommandError) -> CommandError {
+        match &self.flag {
+            Some(flag) => error(&err, flag),
+            None => err,
+        }
+    }
+
+    fn item(&self, mut item: Value) -> Value {
+        match &self.flag {
+            Some(
+                flag @ Flag {
+                    remote: Some(target),
+                    ..
+                },
+            ) => remote_value(&mut item, flag, target),
+            Some(flag) => value(&mut item, flag),
+            None => {}
+        }
+        item
+    }
+}
+
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// A word for a shell: bare when it is plain, else in single quotes.
-fn shell_quote(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-+=,:@%".contains(c));
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
-}
-
-/// `command` with `flag`, if it is a `teapot` command that names no project.
+/// `command` with `flag`, if it is a `teapot` command that names no project
+/// and no remote (bn-1n7m).
 fn command<'a>(command: &'a str, flag: &str) -> Cow<'a, str> {
-    if !command.starts_with("teapot ") || command.contains("--project") {
+    if !command.starts_with("teapot ")
+        || command.contains("--project")
+        || command.contains("--remote")
+    {
         return Cow::Borrowed(command);
     }
     let at = end(command);
@@ -252,6 +403,13 @@ fn value(value: &mut Value, flag: &Flag) {
 /// A message with `flag` in its commands; with the note when the flag's
 /// directory was changed by recording (the command it names is not runnable).
 fn message_with(text: &str, flag: &Flag) -> String {
+    if let Some(target) = &flag.remote {
+        return if flag.redacted() && target.message(text) != text {
+            format!("{}{}", target.message(text), redacted_note(true))
+        } else {
+            target.message(text)
+        };
+    }
     let printed = message(text, flag.text());
     if flag.redacted() && printed != text {
         format!("{printed}{}", redacted_note(true))
@@ -262,12 +420,16 @@ fn message_with(text: &str, flag: &Flag) -> String {
 
 /// Adds `flag` to every command a result prints.
 pub fn envelope(env: &mut Envelope, flag: &Flag) {
+    if let Some(target) = &flag.remote {
+        remote_envelope(env, flag, target);
+        return;
+    }
     for advice in &mut env.advice {
         // `Next:` advice: the message is the command itself.
         let next = advice.command.as_deref() == Some(advice.message.as_str());
         if let Some(cmd) = advice.command.take() {
             let cmd = cmd.reworded(&flag.part, |line, part| {
-                command(line, &format!(" --project {}", shell_quote(part))).into_owned()
+                command(line, &flag.text_for(part)).into_owned()
             });
             // A line the recording changed is not a command field: the
             // message keeps the guidance, the field is null.
@@ -285,6 +447,61 @@ pub fn envelope(env: &mut Envelope, flag: &Flag) {
         };
     }
     value(&mut env.value, flag);
+}
+
+/// bn-1n7m: [`envelope`] under `--remote`: every command rebuilt from its
+/// words (the module docs); one that cannot be is not printed.
+fn remote_envelope(env: &mut Envelope, flag: &Flag, target: &Target) {
+    for advice in &mut env.advice {
+        let next = advice.command.as_deref() == Some(advice.message.as_str());
+        if let Some(cmd) = advice.command.take() {
+            advice.command = target
+                .command(cmd.as_str())
+                .map(|line| cmd.reworded(&flag.part, |_, _| line))
+                .filter(|cmd| !cmd.is_redacted());
+        }
+        advice.message = if next {
+            target
+                .command(&advice.message)
+                .unwrap_or_else(|| NOT_PRINTED.to_owned())
+        } else {
+            message_with(&advice.message, flag)
+        };
+    }
+    remote_value(&mut env.value, flag, target);
+}
+
+/// [`value`] under `--remote`.
+fn remote_value(value: &mut Value, flag: &Flag, target: &Target) {
+    match value {
+        Value::Object(map) => {
+            for (key, field) in map.iter_mut() {
+                match field {
+                    Value::String(s) if COMMAND_FIELDS.contains(&key.as_str()) => {
+                        *field = if flag.redacted() {
+                            Value::Null
+                        } else {
+                            target.field(s)
+                        };
+                    }
+                    Value::Array(items) if COMMAND_LISTS.contains(&key.as_str()) => {
+                        for item in items {
+                            if let Value::String(s) = item {
+                                *item = if flag.redacted() {
+                                    Value::Null
+                                } else {
+                                    target.field(s)
+                                };
+                            }
+                        }
+                    }
+                    other => remote_value(other, flag, target),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| remote_value(v, flag, target)),
+        _ => {}
+    }
 }
 
 /// Adds `flag` to an error's fix, the commands its message quotes and its

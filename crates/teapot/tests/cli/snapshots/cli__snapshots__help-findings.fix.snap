@@ -36,6 +36,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Marks the open finding (id or fingerprint) fixed, with your reason: you read the
 change, or a retest (`findings repro --verify`) was not conclusive and you judge

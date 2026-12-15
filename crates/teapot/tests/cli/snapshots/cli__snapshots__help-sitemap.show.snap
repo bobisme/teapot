@@ -62,6 +62,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Shows the endpoints the proxy, the crawler and replays have seen, as a tree of
 host, then path, then method. A path is a template: `/orders/{id}` is every

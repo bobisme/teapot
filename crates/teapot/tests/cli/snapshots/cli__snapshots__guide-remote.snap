@@ -1,0 +1,20 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Use an engine on another host over SSH
+
+1. On the jump box (ssh user@jumpbox), start its engine in the background: --remote attaches to a running engine and never starts one
+   teapot proxy start --detach
+
+2. From here: the remote engine's status, with the destination, its project ID, engine instance and build. teapot runs ssh -T -- user@jumpbox teapot engine pipe --project /srv/shop; your ssh config, keys and known hosts apply, and SSH asks for any password itself
+   teapot --remote user@jumpbox --project /srv/shop proxy status
+
+3. --project names the directory on the jump box: absolute, with letters, digits, blanks and / . _ - + @ % , : = only. The destination uses letters, digits and . _ - @ : [ ] % only; put a port or other options under a Host alias in ~/.ssh/config. Without it the remote teapot finds the project from the login directory, as there
+   teapot --remote user@jumpbox --project /srv/shop flows list
+
+4. Every command runs on the remote engine. A file argument the engine reads (--output, --body @FILE, --set ...=@FILE) names a file there and must be absolute; standard input (-) and the inputs teapot reads itself (flows replay --request, intercept queue resume --request and --response, sessions and token @FILE values) are read here
+   teapot --remote user@jumpbox --project /srv/shop findings export --output /srv/shop/report.md
+
+5. teapot --remote user@jumpbox --project /srv/shop with no command opens the TUI on that engine; quitting it leaves the engine running. Both sides must speak the same control protocol: a mismatch names both builds, and the fix is to install matching versions
+   teapot --remote user@jumpbox --project /srv/shop proxy status --json

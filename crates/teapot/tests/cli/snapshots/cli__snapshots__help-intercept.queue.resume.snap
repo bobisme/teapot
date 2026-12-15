@@ -11,7 +11,7 @@ Arguments:
 
 Options:
       --body <TEXT|@FILE|->
-          A new body: text, `@FILE` (an absolute path) or `-` (standard input).
+          A new body: text, `@FILE` (a file) or `-` (standard input).
       --header <'NAME: VALUE'>
           A header, `'Name: value'`; replaces every header of that name,
           `'Name:'` removes it. Repeatable.
@@ -55,6 +55,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Lets paused flow ID go on. With no edit it goes on unchanged and stays a relayed
 request.

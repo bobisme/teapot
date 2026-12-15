@@ -366,6 +366,7 @@ impl Engine {
             socket: self.socket(),
             project: ProjectKey::parse(&self.project_id()).expect("key"),
             instance: self.info["instance"].as_str().expect("instance").to_owned(),
+            via: None,
         }
     }
 

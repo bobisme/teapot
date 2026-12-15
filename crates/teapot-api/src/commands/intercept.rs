@@ -22,7 +22,8 @@
 //! directory nor its standard input. The CLI resolves them first
 //! ([`resolve_input`]): `--request FILE|-` becomes the request's text,
 //! `--response FILE|-` the response's text and `--body -` the text read from standard input. `@FILE` values of `--body`
-//! and `--set` are read by the engine and must be absolute paths. A client of
+//! and `--set` are read by the engine, so the CLI and the TUI make a relative
+//! one absolute (their `PathForm`, bn-1n7m); the engine refuses a relative one. A client of
 //! the control socket (the TUI's intercept editor, bn-317) puts the request
 //! text in `request` itself, or the response text in `response` for a paused
 //! response.
@@ -41,7 +42,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::registry::{ArgHint, Command, CommandError, CommandSpec, Example, NoArgs, Redaction};
+use crate::registry::{
+    ArgHint, Command, CommandError, CommandSpec, Example, NoArgs, PathForm, Redaction,
+};
 
 /// The dotted name of `intercept queue resume`.
 pub const QUEUE_RESUME: &str = "intercept.queue.resume";
@@ -527,7 +530,7 @@ pub struct QueueResumeArgs {
     /// `'Name:'` removes it. Repeatable.
     #[serde(default)]
     pub header: Vec<String>,
-    /// A new body: text, `@FILE` (an absolute path) or `-` (standard input).
+    /// A new body: text, `@FILE` (a file) or `-` (standard input).
     #[serde(default)]
     pub body: Option<String>,
     /// The whole edited request, start line, headers and body: a file or
@@ -653,11 +656,13 @@ impl Command for QueueResume {
     .args(&[
         ArgHint::positional("id").value_name("ID"),
         ArgHint::flag("set")
-                .redact(Redaction::Set).value_name("LOCATION:PATH=VALUE"),
+                .redact(Redaction::Set).value_name("LOCATION:PATH=VALUE")
+                .path(PathForm::SetAtFile),
         ArgHint::flag("header")
                 .redact(Redaction::Header).value_name("'NAME: VALUE'"),
         ArgHint::flag("body")
-                .redact(Redaction::Body).value_name("TEXT|@FILE|-"),
+                .redact(Redaction::Body).value_name("TEXT|@FILE|-")
+                .path(PathForm::AtFile),
         ArgHint::flag("request")
                 .redact(Redaction::Body).value_name("FILE|-"),
         ArgHint::flag("response")

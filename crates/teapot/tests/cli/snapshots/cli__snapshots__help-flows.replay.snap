@@ -15,7 +15,7 @@ Options:
           Send the stored upstream bytes, or the received bytes if unavailable.
           Requires an exact stored request and takes no edits.
       --body <TEXT|@FILE|->
-          A new body: text, `@FILE` (an absolute path) or `-` (standard input).
+          A new body: text, `@FILE` (a file) or `-` (standard input).
       --follow <N>
           Follow up to this many redirects (0: none, at most 20). Each hop is
           checked like the first request and spends a unit. [default: 0]
@@ -88,6 +88,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Sends a flow's request again, as it was or edited, and records the answer as a
 new flow whose parent is the original; the result ends with the diff summary

@@ -1253,6 +1253,7 @@ impl Running {
             socket: self.started.control_socket.clone(),
             project: ProjectKey::parse(&self.started.project_id.to_string()).expect("key"),
             instance: self.started.instance.clone(),
+            via: None,
         }
     }
 

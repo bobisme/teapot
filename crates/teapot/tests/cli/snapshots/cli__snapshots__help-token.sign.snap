@@ -59,6 +59,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Signs a JWT given as TOKEN (text, `-` or @FILE) or taken from a flow with
 --from, with the key given as --key @FILE (best), `-` for standard input, or

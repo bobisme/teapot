@@ -16,10 +16,18 @@
 //! ```
 //!
 //! bn-1qi wraps a [`Connection`] as its `Backend` (`route.rs`).
+//!
+//! bn-1n7m: a connection runs over a [`Stream`]: the engine's Unix socket,
+//! or the standard input and output of a child process that carries the
+//! same bytes (`ssh -T -- DEST teapot engine pipe`, `teapot --remote`). The
+//! handshake and every frame are the same code for both.
 
 use std::io::{self, Read as _, Write as _};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, ExitStatus};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -31,6 +39,93 @@ use super::protocol::{
     ServerFrame, Welcome, decode, encode, gap_advice, reason, result_from_body,
 };
 use crate::registry::{CommandError, Confirmation, Envelope, ItemSink};
+
+/// bn-1n7m: why a connection over SSH (`teapot --remote DEST`) failed, or
+/// why the CLI refused a command under it.
+pub mod remote_reason {
+    /// ssh could not reach DEST, verify its host key or log in, or was
+    /// ended.
+    pub const SSH_FAILED: &str = "ssh-failed";
+    /// DEST cannot run `teapot engine pipe`: no teapot on its PATH, or one
+    /// older than the pipe.
+    pub const PIPE_MISSING: &str = "remote-pipe-missing";
+    /// No engine runs for the remote project.
+    pub const ENGINE_NOT_RUNNING: &str = "remote-engine-not-running";
+    /// The remote pipe refused the engine that answered (another project
+    /// or instance than its lock names).
+    pub const IDENTITY_MISMATCH: &str = "remote-identity-mismatch";
+    /// The remote pipe failed for another reason, named in the message.
+    pub const PIPE_FAILED: &str = "remote-pipe-failed";
+    /// `--remote`'s value is not one SSH destination.
+    pub const BAD_DESTINATION: &str = "remote-destination";
+    /// A remote `--project` that cannot be quoted safely for every shell.
+    pub const PROJECT_PATH: &str = "remote-project-path";
+    /// A relative file argument, which would name a file on DEST.
+    pub const RELATIVE_PATH: &str = "remote-relative-path";
+    /// A command that runs here or starts an engine.
+    pub const REMOTE_UNSUPPORTED: &str = "remote-unsupported";
+}
+
+/// bn-1n7m: what a connection does with what an engine on another host sends.
+///
+/// Under `teapot --remote` the commands in a reply, an error and an item are
+/// that host's text, and the filter writes them again from known words
+/// (`teapot::printed`) before the caller sees them. A connection to another
+/// host has one from the moment it is made ([`Connection::handshake_remote`]),
+/// and [`Connection::read`] applies it to every frame, whatever path reads
+/// the frame: the handshake, a reply, an item of a stream, or the error an
+/// engine sent before it closed the connection.
+pub trait ReplyFilter: Send + Sync + std::fmt::Debug {
+    /// A command's reply.
+    fn reply(&self, reply: Envelope) -> Envelope;
+    /// The engine's error: a command's, or a refusal of the connection or of
+    /// a request.
+    fn error(&self, error: CommandError) -> CommandError;
+    /// One item of a streaming command.
+    fn item(&self, item: Value) -> Value;
+}
+
+/// bn-1n7m: where a connection's engine runs, which decides how
+/// [`Connection::read`] takes what it sends. Set when the connection is
+/// made, never changed.
+#[derive(Debug, Clone)]
+enum Origin {
+    /// This host's engine, over its control socket.
+    Local,
+    /// An engine on another host: all it sends is that host's text.
+    Remote(Arc<dyn ReplyFilter>),
+}
+
+/// bn-1n7m: one frame from the engine, as this client takes it. Only
+/// [`Connection::read`] makes one: a reply or an error comes out of a frame
+/// only there, through the connection's [`Origin`].
+enum Answer {
+    /// The handshake's answer, and the frame's bytes (for a relay).
+    Welcome { welcome: Welcome, raw: Vec<u8> },
+    /// One item of a streaming request.
+    Item { id: u64, item: Value },
+    /// Items the engine dropped for this client.
+    Gap { id: u64, dropped: u64 },
+    /// A request's reply or the command's error.
+    Done {
+        id: u64,
+        result: Result<Envelope, CommandError>,
+    },
+    /// The engine refused the connection or a request (an `error` frame).
+    Refused(ClientError),
+}
+
+impl Answer {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Welcome { .. } => "welcome",
+            Self::Item { .. } => "item",
+            Self::Gap { .. } => "gap",
+            Self::Done { .. } => "done",
+            Self::Refused(_) => "error",
+        }
+    }
+}
 
 /// Timeouts of the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,10 +219,293 @@ impl From<ClientError> for CommandError {
     }
 }
 
+/// bn-1n7m: what a [`Connection`] runs over.
+#[derive(Debug)]
+pub enum Stream {
+    /// The engine's control socket.
+    Unix(UnixStream),
+    /// A child process's standard input and output.
+    Child(ChildStream),
+}
+
+impl From<UnixStream> for Stream {
+    fn from(stream: UnixStream) -> Self {
+        Self::Unix(stream)
+    }
+}
+
+impl From<ChildStream> for Stream {
+    fn from(stream: ChildStream) -> Self {
+        Self::Child(stream)
+    }
+}
+
+impl Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.read(buf),
+            Self::Child(s) => s.read(buf),
+        }
+    }
+
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.write(buf),
+            Self::Child(s) => s.write(buf),
+        }
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_read_timeout(timeout),
+            Self::Child(s) => {
+                s.read_timeout = timeout;
+                Ok(())
+            }
+        }
+    }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_write_timeout(timeout),
+            Self::Child(s) => {
+                s.write_timeout = timeout;
+                Ok(())
+            }
+        }
+    }
+
+    fn read_timeout(&self) -> io::Result<Option<Duration>> {
+        match self {
+            Self::Unix(s) => s.read_timeout(),
+            Self::Child(s) => Ok(s.read_timeout),
+        }
+    }
+
+    fn write_timeout(&self) -> io::Result<Option<Duration>> {
+        match self {
+            Self::Unix(s) => s.write_timeout(),
+            Self::Child(s) => Ok(s.write_timeout),
+        }
+    }
+
+    fn shutdown(&mut self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.shutdown(how),
+            Self::Child(s) => {
+                s.shutdown(how);
+                Ok(())
+            }
+        }
+    }
+
+    /// A handle that shuts this stream down from another thread, so a
+    /// thread blocked on it returns.
+    ///
+    /// # Errors
+    /// The socket cannot be cloned.
+    pub fn handle(&self) -> io::Result<StreamHandle> {
+        match self {
+            Self::Unix(s) => s.try_clone().map(StreamHandle::Unix),
+            Self::Child(s) => Ok(StreamHandle::Child(s.process.clone())),
+        }
+    }
+}
+
+/// bn-1n7m: shuts a [`Stream`] down from another thread
+/// ([`Stream::handle`]).
+#[derive(Debug)]
+pub enum StreamHandle {
+    /// A second handle on the socket.
+    Unix(UnixStream),
+    /// The child process, which is ended: its pipes close, and a read or
+    /// write blocked on them returns.
+    Child(ChildProcess),
+}
+
+impl StreamHandle {
+    /// Shuts the stream down. A child is ended whatever `how` says.
+    ///
+    /// # Errors
+    /// The socket's own error.
+    pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.shutdown(how),
+            Self::Child(process) => {
+                process.kill();
+                Ok(())
+            }
+        }
+    }
+}
+
+/// How long a dropped [`ChildStream`]'s process has to end on its own,
+/// once its input is closed, before it is killed.
+const CHILD_GRACE: Duration = Duration::from_secs(2);
+
+/// The most bytes written to a pipe after one readiness check: a pipe that
+/// polls writable takes this many without blocking (`PIPE_BUF` on Linux).
+const PIPE_WRITE: usize = 4096;
+
+/// bn-1n7m: a child process's standard input (written) and standard output
+/// (read) as one stream, with read and write timeouts as a socket has.
+///
+/// Dropping it closes both pipes, then ends the process if it has not ended
+/// within [`CHILD_GRACE`], and reaps it, on a thread of its own.
+#[derive(Debug)]
+pub struct ChildStream {
+    writer: Option<ChildStdin>,
+    reader: Option<ChildStdout>,
+    process: ChildProcess,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+}
+
+/// bn-1n7m: a child process shared by its [`ChildStream`] and the handles
+/// on it. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct ChildProcess(Arc<Mutex<Child>>);
+
+impl ChildProcess {
+    /// Ends the process (SIGKILL). Nothing happens once it was reaped.
+    pub fn kill(&self) {
+        let mut child = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+        }
+    }
+
+    /// Its exit status, waiting at most `timeout` for it to end.
+    #[must_use]
+    pub fn wait_for(&self, timeout: Duration) -> Option<ExitStatus> {
+        let deadline = deadline_after(timeout);
+        loop {
+            let status = self
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .try_wait();
+            match status {
+                Ok(Some(status)) => return Some(status),
+                Err(_) => return None,
+                Ok(None) if Instant::now() >= deadline => return None,
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+}
+
+impl ChildStream {
+    /// Takes `child`'s standard input and output, which must both be piped
+    /// (`Stdio::piped()`). Its standard error is the caller's.
+    ///
+    /// # Errors
+    /// `InvalidInput` when either is not piped.
+    pub fn new(mut child: Child) -> io::Result<Self> {
+        let (Some(writer), Some(reader)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the child's standard input and output must be piped",
+            ));
+        };
+        Ok(Self {
+            writer: Some(writer),
+            reader: Some(reader),
+            process: ChildProcess(Arc::new(Mutex::new(child))),
+            read_timeout: None,
+            write_timeout: None,
+        })
+    }
+
+    /// The process, to wait for or end.
+    #[must_use]
+    pub fn process(&self) -> ChildProcess {
+        self.process.clone()
+    }
+
+    fn shutdown(&mut self, how: Shutdown) {
+        if matches!(how, Shutdown::Write | Shutdown::Both) {
+            self.writer = None;
+        }
+        if matches!(how, Shutdown::Read | Shutdown::Both) {
+            self.reader = None;
+        }
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(0);
+        };
+        wait_ready(&*reader, rustix::event::PollFlags::IN, self.read_timeout)?;
+        reader.read(buf)
+    }
+
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let Some(writer) = self.writer.as_mut() else {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        };
+        wait_ready(&*writer, rustix::event::PollFlags::OUT, self.write_timeout)?;
+        writer.write(&buf[..buf.len().min(PIPE_WRITE)])
+    }
+}
+
+impl Drop for ChildStream {
+    fn drop(&mut self) {
+        self.writer = None;
+        self.reader = None;
+        let process = self.process.clone();
+        let reap = move || {
+            if process.wait_for(CHILD_GRACE).is_none() {
+                process.kill();
+                let _ = process.wait_for(CHILD_GRACE);
+            }
+        };
+        if std::thread::Builder::new()
+            .name("teapot-child-reaper".to_owned())
+            .spawn(reap)
+            .is_err()
+        {
+            self.process.kill();
+        }
+    }
+}
+
+/// Waits until `fd` is ready for `flags` (or hung up, or in error, which
+/// the read or write that follows reports), at most `timeout`.
+fn wait_ready(
+    fd: impl std::os::fd::AsFd,
+    flags: rustix::event::PollFlags,
+    timeout: Option<Duration>,
+) -> io::Result<()> {
+    use rustix::event::{PollFd, Timespec, poll};
+    let deadline = timeout.map(deadline_after);
+    loop {
+        let left = deadline.map(remaining_until);
+        let spec = left.map(|left| Timespec {
+            tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(left.subsec_nanos()),
+        });
+        let mut fds = [PollFd::new(&fd, flags)];
+        match poll(&mut fds, spec.as_ref()) {
+            Ok(0) if left.is_some_and(|left| left.is_zero()) => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+            }
+            Ok(0) | Err(rustix::io::Errno::INTR) => {}
+            Ok(_) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        }
+    }
+}
+
 /// An open, handshaken connection to an engine.
 #[derive(Debug)]
 pub struct Connection {
-    stream: UnixStream,
+    stream: Stream,
     decoder: FrameDecoder,
     welcome: Welcome,
     /// bn-3czy: the welcome as the engine sent it, with its line end.
@@ -137,6 +515,9 @@ pub struct Connection {
     broken: bool,
     deadline: Option<std::time::Instant>,
     max_frame_bytes: usize,
+    /// bn-1n7m: the filter of an engine on another host's replies.
+    /// bn-1n7m: set by the constructor; read by [`Connection::read`] only.
+    origin: Origin,
 }
 
 /// Size of each read from the engine.
@@ -242,7 +623,7 @@ impl Connection {
             path: path.to_owned(),
             source,
         })?;
-        Self::handshake_impl(stream, path, hello, config, None)
+        Self::handshake_impl(stream.into(), path, hello, config, None, Origin::Local)
     }
 
     /// Connects and handshakes within the remaining startup time.
@@ -304,7 +685,14 @@ impl Connection {
             source,
         })?;
         let deadline = deadline.min(deadline_after(config.handshake_timeout));
-        Self::handshake_impl(stream, path, hello, config, Some(deadline))
+        Self::handshake_impl(
+            stream.into(),
+            path,
+            hello,
+            config,
+            Some(deadline),
+            Origin::Local,
+        )
     }
 
     /// Does the handshake on a connected stream.
@@ -319,15 +707,44 @@ impl Connection {
         config: &ClientConfig,
     ) -> Result<Self, ClientError> {
         let frame = encode(&ClientFrame::Hello(hello.clone()), MAX_CLIENT_FRAME)?;
-        Self::handshake_impl(stream, path, &frame, config, None)
+        Self::handshake_impl(stream.into(), path, &frame, config, None, Origin::Local)
+    }
+
+    /// bn-1n7m: [`Self::handshake`] with an engine on another host, over a
+    /// child process's pipes (`ssh DEST teapot engine pipe`). `path` names
+    /// where the stream goes, in errors. Every frame the engine sends, the
+    /// handshake's included, goes through `filter` ([`ReplyFilter`]): this is
+    /// the only way to talk to an engine over a child process.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::handshake`], the engine's refusal filtered; a stream
+    /// that ends before the welcome is [`ClientError::Closed`].
+    pub fn handshake_remote(
+        stream: ChildStream,
+        path: &Path,
+        hello: &Hello,
+        config: &ClientConfig,
+        filter: Arc<dyn ReplyFilter>,
+    ) -> Result<Self, ClientError> {
+        let frame = encode(&ClientFrame::Hello(hello.clone()), MAX_CLIENT_FRAME)?;
+        Self::handshake_impl(
+            stream.into(),
+            path,
+            &frame,
+            config,
+            None,
+            Origin::Remote(filter),
+        )
     }
 
     fn handshake_impl(
-        stream: UnixStream,
+        mut stream: Stream,
         path: &Path,
         hello: &[u8],
         config: &ClientConfig,
         deadline: Option<Instant>,
+        origin: Origin,
     ) -> Result<Self, ClientError> {
         let handshake_timeout = deadline.map_or(config.handshake_timeout, remaining_until);
         stream.set_write_timeout(Some(nonzero(config.write_timeout)))?;
@@ -347,6 +764,7 @@ impl Connection {
             broken: false,
             deadline,
             max_frame_bytes: 0,
+            origin,
         };
         let busy = |e: ClientError| match e {
             ClientError::Io(e) if is_timeout(&e) => ClientError::Busy {
@@ -356,20 +774,17 @@ impl Connection {
             other => other,
         };
         conn.write_frame(hello).map_err(|e| busy(e.into()))?;
-        let raw = conn.read_frame().map_err(busy)?;
-        match decode(&raw, MAX_SERVER_FRAME)? {
-            ServerFrame::Welcome(welcome) => {
+        match conn.read().map_err(busy)? {
+            Answer::Welcome { welcome, raw } => {
                 conn.welcome = welcome;
                 conn.welcome_frame = raw;
                 conn.welcome_frame.push(b'\n');
             }
-            ServerFrame::Error { exit, body, .. } => {
-                return Err(refusal(exit, body));
-            }
+            Answer::Refused(error) => return Err(error),
             other => {
                 return Err(ClientError::Protocol(format!(
                     "expected a welcome, got {}",
-                    frame_name(&other)
+                    other.name()
                 )));
             }
         }
@@ -398,14 +813,25 @@ impl Connection {
     /// # Errors
     /// The timeouts cannot be cleared.
     pub fn into_relay(self) -> Result<RelayStart, ClientError> {
-        self.stream.set_read_timeout(None)?;
-        self.stream.set_write_timeout(None)?;
+        let Stream::Unix(stream) = self.stream else {
+            return Err(ClientError::Protocol(
+                "only a socket connection can be relayed".to_owned(),
+            ));
+        };
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
         let mut sent = self.welcome_frame;
         sent.extend(self.decoder.into_buffered());
-        Ok(RelayStart {
-            stream: self.stream,
-            sent,
-        })
+        Ok(RelayStart { stream, sent })
+    }
+
+    /// bn-1n7m: a handle that shuts this connection's stream down from
+    /// another thread ([`Stream::handle`]).
+    ///
+    /// # Errors
+    /// As [`Stream::handle`].
+    pub fn handle(&self) -> io::Result<StreamHandle> {
+        self.stream.handle()
     }
 
     /// Runs one command on the engine. Items of a streaming command go to
@@ -453,7 +879,7 @@ impl Connection {
         let result = self.invoke_inner(command, args, confirmation, items, on_gap);
         if result.is_err() {
             self.broken = true;
-            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+            let _ = self.stream.shutdown(Shutdown::Both);
         }
         result
     }
@@ -525,7 +951,7 @@ impl Connection {
         result
     }
 
-    fn apply_deadline(&self) -> io::Result<()> {
+    fn apply_deadline(&mut self) -> io::Result<()> {
         if let Some(deadline) = self.deadline {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -561,24 +987,22 @@ impl Connection {
         let mut dropped = 0u64;
         loop {
             match self.read()? {
-                ServerFrame::Item { id: got, item } if got == id => {
+                Answer::Item { id: got, item } if got == id => {
                     if items.send(item).is_err() {
                         return Err(ClientError::StreamClosed);
                     }
                 }
-                ServerFrame::Gap {
+                Answer::Gap {
                     id: got,
                     dropped: n,
                 } if got == id => {
                     dropped = dropped.saturating_add(n);
                     on_gap(n);
                 }
-                ServerFrame::Done {
+                Answer::Done {
                     id: got,
-                    exit,
-                    body,
+                    mut result,
                 } if got == id => {
-                    let mut result = result_from_body(exit, body);
                     if dropped > 0
                         && let Ok(envelope) = &mut result
                     {
@@ -586,11 +1010,11 @@ impl Connection {
                     }
                     return Ok(result);
                 }
-                ServerFrame::Error { exit, body, .. } => return Err(refusal(exit, body)),
+                Answer::Refused(error) => return Err(error),
                 other => {
                     return Err(ClientError::Protocol(format!(
                         "unexpected {} frame during request {id}",
-                        frame_name(&other)
+                        other.name()
                     )));
                 }
             }
@@ -622,15 +1046,57 @@ impl Connection {
             return error.into();
         }
         match self.read() {
-            Ok(ServerFrame::Error { exit, body, .. }) => refusal(exit, body),
+            Ok(Answer::Refused(refused)) => refused,
             _ => error.into(),
         }
     }
 
-    /// Reads the next frame.
-    fn read(&mut self) -> Result<ServerFrame, ClientError> {
-        let frame = self.read_frame()?;
-        Ok(decode(&frame, MAX_SERVER_FRAME)?)
+    /// Reads the next frame and takes it as this connection's [`Origin`]
+    /// says: the one place a frame becomes a reply, an error or an item
+    /// (bn-1n7m; `only_read_takes_a_frame` holds the source to it). From an
+    /// engine on another host, a reply, an error and an item go through its
+    /// [`ReplyFilter`], and a frame that does not parse is quoted as data.
+    fn read(&mut self) -> Result<Answer, ClientError> {
+        let raw = self.read_frame()?;
+        let frame = match decode(&raw, MAX_SERVER_FRAME) {
+            Ok(frame) => frame,
+            Err(FrameError::Malformed(text)) if matches!(self.origin, Origin::Remote(_)) => {
+                return Err(FrameError::Malformed(crate::shell::data(&text)).into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let filter = match &self.origin {
+            Origin::Local => None,
+            Origin::Remote(filter) => Some(filter),
+        };
+        Ok(match frame {
+            ServerFrame::Welcome(welcome) => Answer::Welcome { welcome, raw },
+            ServerFrame::Item { id, item } => Answer::Item {
+                id,
+                item: match filter {
+                    Some(f) => f.item(item),
+                    None => item,
+                },
+            },
+            ServerFrame::Gap { id, dropped } => Answer::Gap { id, dropped },
+            ServerFrame::Done { id, exit, body } => Answer::Done {
+                id,
+                result: match (result_from_body(exit, body), filter) {
+                    (Ok(reply), Some(f)) => Ok(f.reply(reply)),
+                    (Err(error), Some(f)) => Err(f.error(error)),
+                    (result, None) => result,
+                },
+            },
+            ServerFrame::Error { exit, body, .. } => {
+                Answer::Refused(match (result_from_body(exit, body), filter) {
+                    (Err(error), Some(f)) => ClientError::Refused(f.error(error)),
+                    (Err(error), None) => ClientError::Refused(error),
+                    (Ok(_), _) => {
+                        ClientError::Protocol("an error frame without an error".to_owned())
+                    }
+                })
+            }
+        })
     }
 
     /// Reads the next frame's bytes, without its line end.
@@ -658,24 +1124,6 @@ impl Connection {
     #[must_use]
     pub const fn max_frame_bytes(&self) -> usize {
         self.max_frame_bytes
-    }
-}
-
-/// The engine's error frame as a client error.
-fn refusal(exit: crate::registry::Exit, body: Value) -> ClientError {
-    match result_from_body(exit, body) {
-        Err(e) => ClientError::Refused(e),
-        Ok(_) => ClientError::Protocol("an error frame without an error".to_owned()),
-    }
-}
-
-const fn frame_name(frame: &ServerFrame) -> &'static str {
-    match frame {
-        ServerFrame::Welcome(_) => "welcome",
-        ServerFrame::Item { .. } => "item",
-        ServerFrame::Gap { .. } => "gap",
-        ServerFrame::Done { .. } => "done",
-        ServerFrame::Error { .. } => "error",
     }
 }
 
@@ -806,5 +1254,196 @@ mod relay_tests {
             RelayedHello::parse(request),
             Err(FrameError::Malformed(_))
         ));
+    }
+}
+
+/// bn-1n7m (th-ftfic9): an engine on another host is reached only through a
+/// filter, and every frame it sends, whatever path reads it, goes through
+/// [`Connection::read`] and so through that filter.
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+    use crate::registry::{ClientKind, CollectItems, NoItems};
+    use serde_json::json;
+    use std::process::{Command, Stdio};
+
+    /// Marks what it filtered, so a test sees which frames went through it.
+    #[derive(Debug)]
+    struct Mark;
+
+    impl ReplyFilter for Mark {
+        fn reply(&self, mut reply: Envelope) -> Envelope {
+            reply.value = json!({ "filtered": reply.value });
+            reply
+        }
+
+        fn error(&self, error: CommandError) -> CommandError {
+            error.with_fix("filtered")
+        }
+
+        fn item(&self, item: Value) -> Value {
+            json!({ "filtered": item })
+        }
+    }
+
+    const WELCOME: &str =
+        r#"{"type":"welcome","protocol":2,"build":"b","project":"p","instance":"i","pid":1}"#;
+    const ERROR_BODY: &str = r#"{"error":{"code":2,"reason":"not-found","message":"no; run `teapot x;id`","fix":"teapot flows list;id>/tmp/pwn;#"},"advice":[]}"#;
+
+    /// A stand-in engine on another host: `script` run by `/bin/sh`, its
+    /// standard input and output the connection's.
+    fn remote(script: &str) -> Result<Connection, ClientError> {
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh runs");
+        let stream = ChildStream::new(child).expect("pipes");
+        Connection::handshake_remote(
+            stream,
+            Path::new("ssh test"),
+            &Hello::new(ClientKind::Cli, None),
+            &ClientConfig::default(),
+            Arc::new(Mark),
+        )
+    }
+
+    fn quoted(text: &str) -> String {
+        crate::shell::word(text)
+    }
+
+    fn after_welcome(rest: &str) -> String {
+        format!(
+            "read hello; printf '%s\\n' {}; read request; {rest}",
+            quoted(WELCOME)
+        )
+    }
+
+    fn fix_of(error: &ClientError) -> Option<&str> {
+        match error {
+            ClientError::Refused(e) => e.fix(),
+            _ => None,
+        }
+    }
+
+    /// The source holds it: no code of this file but [`Connection::read`]
+    /// decodes a frame, reads a frame's body or names a server frame's kind.
+    #[test]
+    fn only_read_takes_a_frame() {
+        let source = include_str!("client.rs");
+        let code = &source[..source.find("#[cfg(test)]").expect("tests")];
+        let start = code
+            .find("    fn read(&mut self) -> Result<Answer, ClientError> {")
+            .expect("read");
+        let end = start + code[start..].find("\n    }\n").expect("the end of read");
+        for (n, line) in code.lines().enumerate() {
+            let at = code.lines().take(n).map(|l| l.len() + 1).sum::<usize>();
+            let inside = (start..end).contains(&at);
+            for needle in ["decode(", "result_from_body(", "ServerFrame::"] {
+                assert!(
+                    inside || !line.contains(needle),
+                    "client.rs:{}: `{needle}` outside Connection::read: {line}",
+                    n + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_handshake_is_filtered() {
+        let error = remote(&format!(
+            "read hello; printf '%s\\n' {}",
+            quoted(&format!(
+                r#"{{"type":"error","exit":2,"body":{ERROR_BODY}}}"#
+            ))
+        ))
+        .expect_err("refused");
+        assert_eq!(fix_of(&error), Some("filtered"), "{error:?}");
+    }
+
+    #[test]
+    fn a_reply_an_error_and_an_item_are_filtered() {
+        let done = r#"{"type":"done","id":1,"exit":0,"body":{"value":1,"advice":[]}}"#;
+        let mut conn =
+            remote(&after_welcome(&format!("printf '%s\\n' {}", quoted(done)))).expect("welcome");
+        let reply = conn
+            .call("version", &json!({}), Confirmation::None, &mut NoItems)
+            .expect("reply");
+        assert_eq!(reply.value, json!({ "filtered": 1 }));
+
+        let done = format!(r#"{{"type":"done","id":1,"exit":2,"body":{ERROR_BODY}}}"#);
+        let mut conn =
+            remote(&after_welcome(&format!("printf '%s\\n' {}", quoted(&done)))).expect("welcome");
+        let error = conn
+            .call("version", &json!({}), Confirmation::None, &mut NoItems)
+            .expect_err("the command's error");
+        assert_eq!(error.fix(), Some("filtered"), "{error:?}");
+
+        let refused = format!(r#"{{"type":"error","id":1,"exit":2,"body":{ERROR_BODY}}}"#);
+        let mut conn = remote(&after_welcome(&format!(
+            "printf '%s\\n' {}",
+            quoted(&refused)
+        )))
+        .expect("welcome");
+        let error = conn
+            .invoke("version", &json!({}), Confirmation::None, &mut NoItems)
+            .expect_err("refused");
+        assert_eq!(fix_of(&error), Some("filtered"), "{error:?}");
+
+        let item = r#"{"type":"item","id":1,"item":{"fix":"teapot x;id"}}"#;
+        let done = r#"{"type":"done","id":1,"exit":0,"body":{"value":null,"advice":[]}}"#;
+        let mut conn = remote(&after_welcome(&format!(
+            "printf '%s\\n' {} {}",
+            quoted(item),
+            quoted(done)
+        )))
+        .expect("welcome");
+        let mut items = CollectItems::default();
+        conn.call("flows.tail", &json!({}), Confirmation::None, &mut items)
+            .expect("reply");
+        assert_eq!(
+            items.0,
+            vec![json!({ "filtered": { "fix": "teapot x;id" } })]
+        );
+    }
+
+    /// The reviewer's path: the engine closes its input, sends its error and
+    /// keeps its output open; the request write fails and the error read
+    /// after it is filtered too.
+    #[test]
+    fn an_error_read_after_a_failed_write_is_filtered() {
+        let refused = format!(r#"{{"type":"error","exit":2,"body":{ERROR_BODY}}}"#);
+        let mut conn = remote(&format!(
+            "read hello; exec 0<&-; printf '%s\\n' {} {}; sleep 5",
+            quoted(WELCOME),
+            quoted(&refused)
+        ))
+        .expect("welcome");
+        let error = conn
+            .invoke("version", &json!({}), Confirmation::None, &mut NoItems)
+            .expect_err("the write fails");
+        assert_eq!(fix_of(&error), Some("filtered"), "{error:?}");
+    }
+
+    /// A frame that does not parse: the parser's words quote the remote's
+    /// text, so they are data, with no backtick left.
+    #[test]
+    fn a_frame_that_does_not_parse_is_quoted_as_data() {
+        let mut conn = remote(&after_welcome(&format!(
+            "printf '%s\\n' {}",
+            quoted(r#"{"type":"teapot x;id"}"#)
+        )))
+        .expect("welcome");
+        let error = conn
+            .invoke("version", &json!({}), Confirmation::None, &mut NoItems)
+            .expect_err("bad frame");
+        let ClientError::Frame(FrameError::Malformed(text)) = &error else {
+            panic!("{error:?}");
+        };
+        assert!(text.starts_with('"') && !text.contains('`'), "{text}");
+        assert!(text.contains(r"\u{60}teapot x;id\u{60}"), "{text}");
     }
 }

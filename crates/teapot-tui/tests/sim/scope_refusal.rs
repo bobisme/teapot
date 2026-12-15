@@ -479,9 +479,12 @@ fn a_confirmation_of_a_moving_selector_without_the_resolved_call_has_no_yes() {
 
 /// bn-e3up: request content and prose that says `@last`, `@-1` or `@sel` is
 /// not a selector: it goes out as typed, from the first call to the yes,
-/// while the flow argument is frozen.
+/// while the flow argument is frozen. bn-1n7m: `--body @last` and
+/// `--set x=@last` name the file `last`, which the engine reads, so the line
+/// makes it absolute once, as for every file argument; it is no selector.
 #[test]
 fn selector_words_in_request_content_survive_a_confirmation() {
+    let file = at_file("last");
     let line = "flows replay @sel --macro m --step 1 --body @last --set x=@last --header X:@-1";
     let client = FakeClient::new();
     let (mut sim, _feed) = app_with(&client);
@@ -502,18 +505,19 @@ fn selector_words_in_request_content_survive_a_confirmation() {
     assert_eq!(replays.len(), 2, "{replays:#?}");
     for call in &replays {
         assert_eq!(call.args["flow"], "2", "{call:#?}");
-        assert_eq!(call.args["body"], "@last", "{call:#?}");
-        assert_eq!(call.args["set"], json!(["x=@last"]), "{call:#?}");
+        assert_eq!(call.args["body"], json!(file), "{call:#?}");
+        assert_eq!(call.args["set"], json!([format!("x={file}")]), "{call:#?}");
         assert_eq!(call.args["header"], json!(["X:@-1"]), "{call:#?}");
     }
     assert_eq!(replays[1].confirmation, Confirmation::Yes);
 }
 
 /// bn-e3up: with the engine's resolved call, the yes sends it, content
-/// included as it was typed; a real `@last` flow argument without one has no
-/// yes.
+/// included as it was typed (a file made absolute, bn-1n7m); a real `@last`
+/// flow argument without one has no yes.
 #[test]
 fn a_resolved_call_keeps_the_content_and_a_moving_flow_argument_has_no_yes() {
+    let file = at_file("last");
     let line = "flows replay @last --macro m --step 1 --body @last --set x=@last";
     let client = FakeClient::new();
     let (mut sim, _feed) = app_with(&client);
@@ -527,8 +531,8 @@ fn a_resolved_call_keeps_the_content_and_a_moving_flow_argument_has_no_yes() {
         .collect();
     assert_eq!(replays.len(), 2, "{replays:#?}");
     assert_eq!(replays[1].args["flow"], "2");
-    assert_eq!(replays[1].args["body"], "@last");
-    assert_eq!(replays[1].args["set"], json!(["x=@last"]));
+    assert_eq!(replays[1].args["body"], json!(file));
+    assert_eq!(replays[1].args["set"], json!([format!("x={file}")]));
 
     let client = FakeClient::new();
     let (mut sim, _feed) = app_with(&client);
@@ -750,4 +754,11 @@ fn a_refusal_that_sent_requests_never_offers_the_resend() {
             .count(),
         1
     );
+}
+
+/// `@NAME` made absolute against the TUI process's working directory, as the
+/// command line does for a file the engine reads.
+fn at_file(name: &str) -> String {
+    let cwd = std::env::current_dir().expect("cwd");
+    format!("@{}", cwd.join(name).to_string_lossy())
 }

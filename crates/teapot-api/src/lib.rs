@@ -9,4 +9,6 @@
 
 pub mod commands;
 pub mod registry;
+// bn-1n7m: the shell quoting of printed remote commands.
+pub mod shell;
 pub mod socket;

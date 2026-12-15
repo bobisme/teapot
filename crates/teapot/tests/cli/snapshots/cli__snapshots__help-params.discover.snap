@@ -56,6 +56,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Runs a job (`jobs list`; kind `params-discover`) that adds many candidate names
 at once to a copy of the flow's request, each with the run's harmless marker as

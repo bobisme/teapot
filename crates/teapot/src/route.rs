@@ -235,6 +235,97 @@ impl Backend for SocketBackend {
     }
 }
 
+/// bn-1n7m: the engine on another host (`--remote DEST`), over ssh
+/// ([`crate::remote`]). Every command goes there: [`Engines::connect`]
+/// never answers "no engine", so no command runs offline here, and no
+/// local project or store is opened.
+#[derive(Debug, Clone)]
+pub struct RemoteEngines {
+    remote: crate::remote::Remote,
+}
+
+impl RemoteEngines {
+    /// Engines at `remote`.
+    #[must_use]
+    pub const fn new(remote: crate::remote::Remote) -> Self {
+        Self { remote }
+    }
+}
+
+impl Engines for RemoteEngines {
+    fn connect(&self, _project: Option<&Path>) -> Result<Option<Box<dyn Backend>>, CommandError> {
+        let connection = self.remote.connect(ClientKind::Cli)?;
+        Ok(Some(Box::new(RemoteBackend {
+            remote: self.remote.clone(),
+            connection,
+        })))
+    }
+}
+
+/// The engine on another host, over one ssh connection.
+#[derive(Debug)]
+pub struct RemoteBackend {
+    remote: crate::remote::Remote,
+    connection: teapot_api::socket::client::Connection,
+}
+
+impl Backend for RemoteBackend {
+    fn invoke(
+        &mut self,
+        call: &Call,
+        items: &mut (dyn ItemSink + Send),
+    ) -> Result<Envelope, CommandError> {
+        self.remote.refuse_local(&call.command, &call.args)?;
+        let mut args = call.args.clone();
+        // bn-2tc: `requests send --body -` reads standard input here; a
+        // file argument is the remote host's and was checked absolute
+        // (`remote::check_paths`), so nothing else changes.
+        if call.command
+            == <teapot_api::commands::requests::RequestsSend as teapot_api::registry::Command>::SPEC
+                .name
+            && let Value::Object(map) = &mut args
+        {
+            teapot_engine::commands::requests::localize(map, Path::new("/"), &mut || {
+                let mut bytes = Vec::new();
+                std::io::stdin()
+                    .lock()
+                    .take(teapot_core::edit::MAX_VALUE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })?;
+        }
+        if call.command == proxy_api::STOP {
+            // The engine's lock is on the remote host: the stop is the
+            // engine's answer, within the same deadline.
+            let timeout = serde_json::from_value::<proxy_api::ProxyStopArgs>(args.clone())
+                .map_or(proxy_api::DEFAULT_STOP_TIMEOUT_SECS, |value| value.timeout);
+            return self.connection.call_until(
+                &call.command,
+                &args,
+                call.confirmation,
+                items,
+                proxy::stop_deadline(timeout),
+            );
+        }
+        let mut envelope = self
+            .connection
+            .call(&call.command, &args, call.confirmation, items)?;
+        if call.command == "proxy.status"
+            && let Value::Object(map) = &mut envelope.value
+        {
+            map.insert(
+                "remote".to_owned(),
+                self.remote.identity(self.connection.welcome()),
+            );
+        }
+        Ok(envelope)
+    }
+
+    fn reaches_engine(&self) -> bool {
+        true
+    }
+}
+
 /// bn-1a5: `browser` and `run` start an engine when none runs.
 #[must_use]
 pub fn starts_engine(command: &str) -> bool {

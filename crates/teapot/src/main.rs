@@ -22,6 +22,8 @@ mod guide;
 mod printed;
 mod progress;
 mod quickstart;
+// bn-1n7m: --remote.
+mod remote;
 mod route;
 mod schema;
 mod tui;
@@ -128,7 +130,8 @@ fn absolute_paths(
 
 /// Reads what a command names on the caller's side, so that an engine, which
 /// has neither the caller's standard input nor its working directory, gets
-/// the text.
+/// the text. bn-1n7m: the files it reads are listed in
+/// [`remote::READ_HERE`], which the `--remote` path check uses.
 fn read_inputs(command: &str, args: &mut serde_json::Value) -> Result<(), CommandError> {
     // bn-3g0: `decode` and `encode` take `-` (standard input) and `@FILE`.
     if matches!(
@@ -447,6 +450,20 @@ fn run(
             Exit::System
         };
     }
+    // bn-1n7m: with `--remote`, every engine is the one on DEST; nothing
+    // below opens a local project or runs a handler here.
+    let remote = match remote::scan(args).and_then(|dest| {
+        dest.map(|dest| remote::Remote::new(&dest, project_arg(args).as_deref()))
+            .transpose()
+    }) {
+        Ok(remote) => remote,
+        Err(e) => return errors::report(stderr, &e, &early),
+    };
+    let remote_engines = remote.clone().map(route::RemoteEngines::new);
+    let engines: &dyn Engines = match &remote_engines {
+        Some(remote) => remote,
+        None => engines,
+    };
     // bn-6keo: an unknown name may be a script command of the running engine.
     let (args, catalog) = match script_commands_noted(args, catalog, engines, stderr, &early) {
         Ok(found) => found,
@@ -472,6 +489,21 @@ fn run(
     if let Err(e) = tui::apply_globals(&mut parsed, &catalog) {
         return errors::report(stderr, &e, &style);
     }
+    // bn-1n7m: clap read `--remote` as the scan did, or nothing runs; a
+    // command that starts an engine or runs here is refused before ssh.
+    if parsed.globals.remote.as_deref() != remote.as_ref().map(remote::Remote::dest) {
+        let e = CommandError::usage(
+            "remote-ambiguous",
+            "--remote is given where it is not read as the global flag; give it once, before the command",
+        )
+        .with_fix("teapot --remote user@host proxy status");
+        return errors::report(stderr, &e, &style);
+    }
+    if let Some(remote) = &remote
+        && let Err(e) = remote.refuse_local(info.name(), &parsed.args)
+    {
+        return errors::report(stderr, &e, &style);
+    }
     if info.name() == teapot_api::commands::demo::NAME {
         return demo::run(
             parsed.args,
@@ -483,11 +515,27 @@ fn run(
         );
     }
     let project = parsed.globals.project.clone();
-    let printed = printed::Printed::new(project.as_deref(), env.cwd.as_deref(), &env.vars);
+    let printed = remote.as_ref().map_or_else(
+        || printed::Printed::new(project.as_deref(), env.cwd.as_deref(), &env.vars),
+        printed::Printed::remote,
+    );
     let fixed = |e: CommandError| printed.error(e);
+    // bn-1n7m: a file argument under `--remote` is the remote host's; a
+    // relative one is refused before ssh starts.
+    if let Some(remote) = &remote
+        && let Err(e) = remote::check_paths(info.spec(), info.name(), &parsed.args, remote.dest())
+    {
+        return errors::report(stderr, &fixed(e), &style);
+    }
     let mut backend = match route::select(info, project.as_deref(), engines, || {
-        // bn-6vy: with no engine, `proxy start` runs one from here.
-        if info.name() == teapot_api::commands::proxy::START {
+        if remote.is_some() {
+            // `RemoteEngines` never answers "no engine": fail closed.
+            Err(CommandError::system(
+                teapot_api::registry::reason::INTERNAL,
+                "--remote found no engine and nothing may run here",
+            ))
+        } else if info.name() == teapot_api::commands::proxy::START {
+            // bn-6vy: with no engine, `proxy start` runs one from here.
             Ok(Box::new(Start::new(project.clone(), args.to_vec())) as Box<dyn Backend>)
         } else if route::starts_engine(info.name()) {
             // bn-1a5: `browser` and `run` start an engine for themselves.
@@ -499,7 +547,8 @@ fn run(
         Ok(b) => b,
         Err(e) => return errors::report(stderr, &fixed(e), &style),
     };
-    if backend.reaches_engine()
+    if remote.is_none()
+        && backend.reaches_engine()
         && let Err(e) = absolute_paths(info.spec(), &mut parsed.args)
     {
         return errors::report(stderr, &fixed(e), &style);

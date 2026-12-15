@@ -228,6 +228,9 @@ pub struct Header {
     /// bn-arg6: the listener mode in words (`reverse -> https://target`),
     /// only when it is not regular (`engine.mode` of `proxy status`).
     mode: Option<String>,
+    /// bn-1n7m: the SSH destination of an engine on another host (`teapot
+    /// --remote`), shown before the project: `jump:shop`.
+    remote: Option<String>,
 }
 
 /// bn-arg6: `engine.mode` (`reverse:https://target`) in words for the
@@ -407,6 +410,17 @@ impl Header {
         self.project = path;
     }
 
+    /// bn-1n7m: the engine is on `dest`, over SSH.
+    pub fn set_remote(&mut self, dest: String) {
+        self.remote = Some(dest);
+    }
+
+    /// bn-1n7m: the SSH destination of the engine, if it is on another host.
+    #[must_use]
+    pub fn remote(&self) -> Option<&str> {
+        self.remote.as_deref()
+    }
+
     /// Reads a `proxy status` result.
     pub fn apply_status(&mut self, status: &Value) {
         if !status
@@ -466,13 +480,19 @@ impl Header {
     /// session and findings.
     fn left(&self) -> Vec<Item> {
         let mut spans = vec![Item::new(Key::Brand, " teapot ".to_owned(), Role::Header)];
+        let remote = self
+            .remote
+            .as_deref()
+            .map_or_else(String::new, |dest| format!("{}:", escape(dest)));
         if !self.project.is_empty() {
             let name = self.project.rsplit('/').find(|part| !part.is_empty());
             spans.push(Item::new(
                 Key::Project,
-                format!("{} ", escape(name.unwrap_or(&self.project))),
+                format!("{remote}{} ", escape(name.unwrap_or(&self.project))),
                 Role::Text,
             ));
+        } else if !remote.is_empty() {
+            spans.push(Item::new(Key::Project, format!("{remote} "), Role::Text));
         }
         let (proxy, role) = match (&self.engine, &self.listener) {
             (Engine::Running, Some(port)) => (format!(" proxy :{} ", escape(port)), Role::Success),

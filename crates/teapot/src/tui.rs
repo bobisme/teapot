@@ -19,6 +19,13 @@
 //!    engine continues in its own process. A lost terminal (SIGHUP) leaves
 //!    it running without a question.
 //!
+//! bn-1n7m: `teapot --remote DEST [--project DIR]` attaches to the engine on
+//! DEST over SSH ([`crate::remote`]) and never starts one. Its first
+//! connection is made before the TUI takes the terminal, so SSH can ask for
+//! a host key or a password; the later ones cannot prompt. No local project
+//! is opened: nothing is kept here per project (noise choice, offers,
+//! tour). Quitting detaches and leaves the remote engine running.
+//!
 //! An automatic start uses the same enforcement rules as
 //! `teapot proxy start --detach` (plan 9.5). With playpen available and a pass
 //! attached, the engine runs in playpen and the TUI attaches from outside
@@ -68,7 +75,7 @@ use teapot_store::config::pass::Pass as PassConfig;
 #[cfg(test)]
 use teapot_store::project::ProjectDir;
 use teapot_tui::app::App;
-use teapot_tui::app::attach::{Attachment, Endpoint};
+use teapot_tui::app::attach::{Attachment, Dial, Endpoint};
 use teapot_tui::app::client::SharedClient;
 use teapot_tui::app::keymap::Keymap;
 use teapot_tui::app::quit::{Choice, QuitHandle};
@@ -98,10 +105,12 @@ pub struct TuiArgs {
     pub demo_url: Option<String>,
     /// The demo's proxy URL.
     pub demo_proxy: Option<String>,
+    /// bn-1n7m: `--remote`, the SSH destination of the engine.
+    pub remote: Option<String>,
 }
 
 /// The TUI's arguments when `args` names no command: `--project`, `--pass`,
-/// `--enforce`, `--no-enforce`, and `--tour`. Path flags also accept
+/// `--enforce`, `--no-enforce`, `--tour` and `--remote`. Path flags also accept
 /// `--flag=value`. Anything else is a command line for clap.
 #[must_use]
 pub fn wants_tui(args: &[OsString]) -> Option<TuiArgs> {
@@ -123,6 +132,7 @@ pub fn wants_tui(args: &[OsString]) -> Option<TuiArgs> {
             "--enforce" if inline.is_none() => out.enforce = Some(true),
             "--no-enforce" if inline.is_none() => out.enforce = Some(false),
             "--tour" if inline.is_none() => out.tour = true,
+            "--remote" => out.remote = Some(value()?),
             _ => return None,
         }
     }
@@ -304,6 +314,7 @@ pub fn reach(
             socket: found.socket.clone(),
             project: key_of(&found.connection.welcome().project)?,
             instance: found.holder.instance.clone(),
+            via: None,
         };
         return Ok(Reached {
             endpoint,
@@ -325,6 +336,7 @@ pub fn reach(
         socket: engine.started.control_socket.clone(),
         project: key_of(&engine.started.project_id.to_string())?,
         instance: engine.started.instance.clone(),
+        via: None,
     };
     Ok(Reached {
         endpoint,
@@ -423,6 +435,9 @@ fn run_inner(
     stderr: &mut dyn Write,
     answer: &QuitHandle,
 ) -> Result<(), CommandError> {
+    if let Some(dest) = &args.remote {
+        return run_remote(args, dest, env, stderr, answer);
+    }
     let cwd = std::env::current_dir().map_err(|e| {
         CommandError::system(
             "no-working-directory",
@@ -497,17 +512,9 @@ fn run_inner(
     if let Err(error) = attachment.enable_local_refilter() {
         tracing::warn!(%error, "local refilter source unavailable");
     }
-    let client = SharedClient::new(attachment.command_client());
-    let mut app = App::new(buffer)
-        .with_keymap(Keymap::load_user(teapot_tui::app::actions::ACTIONS, env))
-        .with_bridge(bridge)
-        .with_client(client.clone())
+    let mut app = app_for(&attachment, buffer, bridge, env)
         .with_project_path(dir.root().display().to_string())
         .with_printed_project(printed_project.map(|flag| flag.text().to_owned()))
-        // bn-zt85: the `:` line's results as the CLI prints them.
-        .with_result_text(result_text::renderer())
-        .with_filter_values(CommandValues::new(client))
-        .with_selection(attachment.selection())
         // bn-2dne: the noise choice is kept per project; before the tail filter.
         .with_noise_file(noise_file)
         // bn-11e7: the dismissed scope offers are kept per project too.
@@ -547,7 +554,7 @@ fn run_inner(
             if answer.choice() == Some(Choice::Gone) {
                 let _ = writeln!(stderr, "teapot: {ENGINE_HAD_STOPPED}");
             } else {
-                say_paused_stay(&reached.endpoint, stderr);
+                say_paused_stay(&reached.endpoint, "teapot intercept queue list", stderr);
             }
         }
         return finish(shown, Ok(()));
@@ -561,7 +568,7 @@ fn run_inner(
                 stderr,
                 "teapot: engine left running; stop it with teapot proxy stop"
             );
-            say_paused_stay(&reached.endpoint, stderr);
+            say_paused_stay(&reached.endpoint, "teapot intercept queue list", stderr);
         } else if !signalled && answer.choice() == Some(Choice::Gone) {
             let _ = writeln!(stderr, "teapot: {ENGINE_HAD_STOPPED}");
             let timeout = teapot_api::commands::proxy::DEFAULT_STOP_TIMEOUT_SECS;
@@ -574,6 +581,114 @@ fn run_inner(
     }
     let stopped = reached.stop(detached::StopPolicy::ForwardPaused);
     finish(shown, stopped)
+}
+
+/// The app on `attachment`, as both a local and a remote TUI start it.
+fn app_for(attachment: &Attachment, buffer: LogBuffer, bridge: Bridge, env: &Env) -> App {
+    let client = SharedClient::new(attachment.command_client());
+    App::new(buffer)
+        .with_keymap(Keymap::load_user(teapot_tui::app::actions::ACTIONS, env))
+        .with_bridge(bridge)
+        .with_client(client.clone())
+        // bn-zt85: the `:` line's results as the CLI prints them.
+        .with_result_text(result_text::renderer())
+        .with_filter_values(CommandValues::new(client))
+        .with_selection(attachment.selection())
+}
+
+/// bn-1n7m: the TUI's later connections to a remote engine: ssh that
+/// cannot prompt.
+#[derive(Debug)]
+struct RemoteDial(crate::remote::Remote);
+
+impl Dial for RemoteDial {
+    fn dial(
+        &self,
+        config: &teapot_api::socket::client::ClientConfig,
+        opened: &mut dyn FnMut(teapot_api::socket::client::StreamHandle),
+    ) -> Result<teapot_api::socket::client::Connection, CommandError> {
+        self.0
+            .open(teapot_api::registry::ClientKind::Tui, Some(config), opened)
+    }
+}
+
+/// bn-1n7m: the TUI on the engine at `dest` (the module docs).
+fn run_remote(
+    args: &TuiArgs,
+    dest: &str,
+    env: &Env,
+    stderr: &mut dyn Write,
+    answer: &QuitHandle,
+) -> Result<(), CommandError> {
+    if args.pass.is_some() || args.enforce.is_some() || args.tour {
+        return Err(CommandError::usage(
+            teapot_api::socket::client::remote_reason::REMOTE_UNSUPPORTED,
+            format!(
+                "--pass, --enforce, --no-enforce and --tour set up an engine here; under --remote the engine runs on {dest} and is only attached to"
+            ),
+        )
+        .with_fix("teapot --remote user@host --project /srv/project"));
+    }
+    let remote = crate::remote::Remote::new(dest, args.project.as_deref())?;
+    watch_signals(answer)?;
+    // SSH has the terminal: a host key or password prompt is answered now,
+    // before the TUI takes it.
+    let first = remote.connect(teapot_api::registry::ClientKind::Tui)?;
+    let welcome = first.welcome().clone();
+    drop(first);
+    if answer.terminated() || answer.lost() || answer.interrupted() {
+        return Ok(());
+    }
+    let endpoint = Endpoint {
+        socket: remote.label(),
+        project: key_of(&welcome.project)?,
+        instance: welcome.instance.clone(),
+        via: Some(std::sync::Arc::new(RemoteDial(remote.without_prompts()))),
+    };
+    let buffer = LogBuffer::new(log_sink::DEFAULT_CAPACITY);
+    let _ = log_sink::install_buffer_only(&buffer, render_backend::Level::Info);
+    buffer.push(
+        render_backend::Level::Info,
+        "teapot::tui",
+        &format!(
+            "Attached over ssh to {dest}: project {}, engine {} (build {})",
+            // The remote's words: escaped.
+            welcome.project.escape_default(),
+            welcome.instance.escape_default(),
+            welcome.build.escape_default()
+        ),
+    );
+    let (bridge, feed) = Bridge::new(DEFAULT_CAPACITY);
+    let first_filter = teapot_tui::views::flows::noise::effective("", true);
+    let attachment = Attachment::start_with(endpoint.clone(), feed, first_filter)?;
+    if let Err(error) = attachment.enable_local_refilter() {
+        tracing::warn!(%error, "local refilter source unavailable");
+    }
+    let app = app_for(&attachment, buffer, bridge, env)
+        // bn-1n7m: the commands the TUI prints carry `--remote`, each word
+        // quoted; what the engine sends was rebuilt by the connection
+        // (`crate::printed::Printed::from_remote`).
+        .with_printed_remote(dest.to_owned(), remote.dir().map(str::to_owned))
+        .with_project_path(remote.dir().unwrap_or_default().to_owned())
+        .with_remote(dest.to_owned())
+        .with_tail_filter(attachment.tail_filter())
+        .with_quit_handle(answer.clone());
+    let shown = render_backend::run(app);
+    drop(attachment);
+    let signalled = answer.lost() || answer.terminated();
+    let shown = if signalled { Ok(()) } else { shown };
+    if !signalled {
+        if answer.choice() == Some(Choice::Gone) {
+            let _ = writeln!(stderr, "teapot: {ENGINE_HAD_STOPPED}");
+        } else {
+            say_paused_stay(
+                &endpoint,
+                &remote.here(&["intercept", "queue", "list"]),
+                stderr,
+            );
+        }
+    }
+    finish(shown, Ok(()))
 }
 
 /// Stop only the exact instance this TUI started; attached engines are untouched.
@@ -655,8 +770,9 @@ fn finish(
 /// What the TUI says on the way out when the engine was already gone.
 const ENGINE_HAD_STOPPED: &str = "the engine had already stopped";
 
-/// Says how many flows stay paused in the engine this TUI only attached to.
-fn say_paused_stay(endpoint: &Endpoint, stderr: &mut dyn Write) {
+/// Says how many flows stay paused in the engine this TUI only attached to;
+/// `list` is the command that lists them (bn-1n7m: with `--remote`).
+fn say_paused_stay(endpoint: &Endpoint, list: &str, stderr: &mut dyn Write) {
     let asked = endpoint.call(
         "intercept.status",
         &serde_json::json!({}),
@@ -677,7 +793,7 @@ fn say_paused_stay(endpoint: &Endpoint, stderr: &mut dyn Write) {
     if paused > 0 {
         let _ = writeln!(
             stderr,
-            "teapot: {} in the engine (teapot intercept queue list)",
+            "teapot: {} in the engine ({list})",
             paused_flows(paused, "stays paused", "stay paused")
         );
     }
@@ -745,6 +861,16 @@ mod tests {
                 tour: false,
                 demo_url: None,
                 demo_proxy: None,
+                remote: None,
+            })
+        );
+        // bn-1n7m.
+        assert_eq!(
+            wants_tui(&os(&["teapot", "--remote", "me@jump", "--project=/srv/p"])),
+            Some(TuiArgs {
+                project: Some("/srv/p".into()),
+                remote: Some("me@jump".into()),
+                ..TuiArgs::default()
             })
         );
         for not in [

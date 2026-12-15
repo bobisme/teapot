@@ -118,6 +118,7 @@ fn two_tuis_at_sel_needs_client_and_then_resolves() {
         socket: started.control_socket.clone(),
         project: ProjectKey::parse(&started.project_id.to_string()).expect("key"),
         instance: started.instance.clone(),
+        via: None,
     };
     let (_ba, fa) = Bridge::new(10);
     let a = Attachment::start(endpoint.clone(), fa).expect("tui a");

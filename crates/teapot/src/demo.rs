@@ -482,6 +482,7 @@ pub fn run(
             tour: true,
             demo_url: Some(url),
             demo_proxy: Some(format!("http://{}", engine.started.listener)),
+            remote: None,
         };
         let code = crate::tui::run(&tui_args, &env.vars, stderr, style);
         if code == Exit::Success.code() {

@@ -71,6 +71,28 @@ An answer to a send made before the login teaches no token, and neither does
 a retry of such a send: a send learns tokens only while the session is still at
 the login generation the send went with.
 
+`teapot --remote DEST` names each failure by its reason, and the `Fix:` line
+says what to run:
+
+- `ssh-failed`: ssh could not connect, verify the host key or log in. The
+  message holds ssh's own last lines. Run `ssh DEST true` to see the prompt.
+- `remote-pipe-missing`: the login on DEST found no `teapot`, or one older
+  than 0.2.0 without `teapot engine pipe`. A non-interactive ssh session has a
+  shorter `PATH` than a login shell, so put `teapot` in a directory on that
+  `PATH` or install it system-wide.
+- `remote-engine-not-running`: no engine runs for the project on DEST. Start
+  one with `ssh DEST teapot proxy start --detach`.
+- `remote-identity-mismatch`: the engine that answered on DEST is not the one
+  that holds the project's lock there.
+- `protocol-mismatch`: the two teapots speak different control protocols.
+  The message names both builds; install matching versions.
+- `malformed-frame`: something on DEST printed text before teapot did, often a
+  shell startup file that writes output for a non-interactive session.
+- `remote-pipe-failed`: the remote side failed for another reason. Its own
+  words are in the message, quoted after `it said:`; the fix is
+  `ssh DEST teapot doctor`, because teapot never runs a fix line the remote
+  side wrote.
+
 See [Supported platforms and known limits](limits.md) for prerequisites.
 Review captures before sharing them because they may contain credentials or
 application data.

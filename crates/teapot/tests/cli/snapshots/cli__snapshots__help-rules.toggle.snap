@@ -34,6 +34,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Flips a rule's `enabled` flag in config.toml; a running engine uses the change
 from the next request. A switched-off rule is kept. Switching a `map-local` rule

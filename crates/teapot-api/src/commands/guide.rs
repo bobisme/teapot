@@ -1402,6 +1402,33 @@ pub const TOPICS: &[Topic] = &[
         ],
     },
     // bn-1n7m: `remote`.
+    Topic {
+        name: "remote",
+        title: "Use an engine on another host over SSH",
+        summary: "run commands and the TUI here against the engine on a jump box, through ssh",
+        steps: &[
+            step(
+                "On the jump box (ssh user@jumpbox), start its engine in the background: --remote attaches to a running engine and never starts one",
+                "teapot proxy start --detach",
+            ),
+            step(
+                "From here: the remote engine's status, with the destination, its project ID, engine instance and build. teapot runs ssh -T -- user@jumpbox teapot engine pipe --project /srv/shop; your ssh config, keys and known hosts apply, and SSH asks for any password itself",
+                "teapot --remote user@jumpbox --project /srv/shop proxy status",
+            ),
+            step(
+                "--project names the directory on the jump box: absolute, with letters, digits, blanks and / . _ - + @ % , : = only. The destination uses letters, digits and . _ - @ : [ ] % only; put a port or other options under a Host alias in ~/.ssh/config. Without it the remote teapot finds the project from the login directory, as there",
+                "teapot --remote user@jumpbox --project /srv/shop flows list",
+            ),
+            step(
+                "Every command runs on the remote engine. A file argument the engine reads (--output, --body @FILE, --set ...=@FILE) names a file there and must be absolute; standard input (-) and the inputs teapot reads itself (flows replay --request, intercept queue resume --request and --response, sessions and token @FILE values) are read here",
+                "teapot --remote user@jumpbox --project /srv/shop findings export --output /srv/shop/report.md",
+            ),
+            step(
+                "teapot --remote user@jumpbox --project /srv/shop with no command opens the TUI on that engine; quitting it leaves the engine running. Both sides must speak the same control protocol: a mismatch names both builds, and the fix is to install matching versions",
+                "teapot --remote user@jumpbox --project /srv/shop proxy status --json",
+            ),
+        ],
+    },
     // bn-2id7: `phone`.
     // M6 (notes/m6-layout.md): one topic under its owner’s slot.
     // bn-2ytv: `http2`.
@@ -1608,9 +1635,26 @@ pub fn topic(name: &str) -> Option<&'static Topic> {
 /// The registered command a command line runs: the one with the most words
 /// that start the line's words (`teapot flows list host:x` runs `flows.list`;
 /// `teapot proxy capture resume` runs `proxy.capture.resume`).
+///
+/// Global flags before the command, and their values, are skipped
+/// (`teapot --remote me@jump proxy status` runs `proxy.status`; bn-1n7m).
 #[must_use]
 pub fn command_of<'a>(infos: &'a [CommandInfo], line: &str) -> Option<&'a CommandInfo> {
-    let words: Vec<&str> = line.strip_prefix("teapot ")?.split_whitespace().collect();
+    let all: Vec<&str> = line.strip_prefix("teapot ")?.split_whitespace().collect();
+    let mut words = all.as_slice();
+    while let Some(first) = words.first() {
+        let Some(long) = first.strip_prefix("--") else {
+            break;
+        };
+        let (name, inline) = long
+            .split_once('=')
+            .map_or((long, false), |(n, _)| (n, true));
+        let Some(flag) = crate::registry::argv::global_flag(name) else {
+            break;
+        };
+        let skip = if flag.takes_value && !inline { 2 } else { 1 };
+        words = words.get(skip..)?;
+    }
     infos
         .iter()
         .filter(|info| {

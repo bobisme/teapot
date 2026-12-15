@@ -62,6 +62,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Adds a rule that changes or answers matching traffic as it passes the proxy:
 `block` answers 403 and sends nothing, `map-remote` sends the request elsewhere,

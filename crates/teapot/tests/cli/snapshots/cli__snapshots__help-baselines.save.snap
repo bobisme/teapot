@@ -41,6 +41,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Saves one finished scan job (`--job`, named explicitly) as a run baseline: how
 it ended (state, end reason, complete), what it was asked to do (profile, the

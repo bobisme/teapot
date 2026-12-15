@@ -864,7 +864,13 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-api/src/socket/server.rs", "read_frame", SLICE),
     ("teapot-api/src/socket/server.rs", "run_request", SLICE),
     ("teapot-api/src/socket/client.rs", "read_frame", SLICE),
+    // bn-1n7m: writes at most PIPE_BUF bytes to the ssh pipe; the caller writes the rest.
+    ("teapot-api/src/socket/client.rs", "write", SLICE),
     ("teapot-api/src/commands/guide.rs", "command_of", SLICE),
+    // bn-1n7m: a command's words split at `--`, and its own words cut from
+    // the prose after them; each word is quoted whole, none is cut.
+    ("teapot-api/src/shell.rs", "remote_line", SLICE),
+    ("teapot-api/src/shell.rs", "remote_command", SLICE),
     (
         "teapot-api/src/commands/clients.rs",
         "bind_selection",
@@ -1321,6 +1327,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot/src/engine_pipe.rs", "first_frame", SLICE),
     ("teapot/src/engine_pipe.rs", "copy_in", SLICE),
     ("teapot/src/engine_pipe.rs", "copy_out", SLICE),
+    // bn-1n7m: keeps the last 16 KiB of ssh's standard error, another
+    // program's output; the message quotes it only through `clipped_for_record`.
+    ("teapot/src/remote.rs", "collect", DATA),
     ("teapot/src/format/escape.rs", "unicode_escape", SLICE),
     ("teapot/src/format/text.rs", "table", SLICE),
     ("teapot/src/format/text.rs", "blocks", SLICE),

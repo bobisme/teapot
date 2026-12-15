@@ -35,6 +35,9 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when
                             several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
 
 Turns the lead into one finding: its check id is the lead's rule, its confidence
 `tentative`, its severity `info` (a person grades it later), its source `lead`,
