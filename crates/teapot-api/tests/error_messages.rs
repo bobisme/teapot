@@ -392,6 +392,18 @@ const FILE: &str = "the `truncate` option of a file it opens, not a text";
 /// Crawl judgement cuts must stay data cuts; `cut_for_message` there fails
 /// open (the avoid matcher would read a mask, not the page's text).
 const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
+    // bn-1hvi: replaces a token's exact text at the offsets it found, and
+    // cuts a secret into the pieces the literal masker holds (never shown).
+    ("teapot-core/src/token/attack.rs", "replace_all", SLICE),
+    ("teapot-core/src/token/attack.rs", "maskable", COMPARE),
+    // bn-1hvi: splits an EC public point into its x and y halves.
+    ("teapot-core/src/token/sign.rs", "public_jwk", SLICE),
+    // bn-1hvi: the flow's method and path, recorded, then fitted to show.
+    (
+        "teapot-engine/src/commands/token_attack.rs",
+        "shown",
+        RECORDED,
+    ),
     // bn-35go: splits a path template at the `{` and `}` it found.
     ("teapot-engine/src/crawl/from_api.rs", "fill_segment", SLICE),
     ("teapot-core/src/points/provenance.rs", "pair_name", SLICE),
@@ -1247,11 +1259,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "shown",
         RECORDED,
     ),
-    (
-        "teapot-engine/src/params_discover/mod.rs",
-        "decoded",
-        COMPARE,
-    ),
+    // bn-1hvi: moved from params discover (and token attack) to the send
+    // both share; bounds an answer's body for comparing it.
+    ("teapot-engine/src/job_send.rs", "decoded", COMPARE),
     ("teapot-engine/src/commands/leads.rs", "list_reply", LIST),
     ("teapot-engine/src/commands/findings.rs", "wrap", SLICE),
     ("teapot-engine/src/commands/findings.rs", "list_reply", LIST),

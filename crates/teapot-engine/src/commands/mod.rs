@@ -83,6 +83,8 @@ pub mod stop;
 pub mod token;
 // bn-1r3d: token crack.
 pub mod token_crack;
+// bn-1hvi: token attack.
+pub mod token_attack;
 // bn-2znx: token edit|sign.
 pub mod token_edit;
 pub mod upstream;
@@ -593,6 +595,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-1r3d: token crack.
     Registry::register::<teapot_api::commands::token_crack::TokenCrack>,
     // bn-1hvi: token attack.
+    Registry::register::<teapot_api::commands::token_attack::TokenAttack>,
     // bn-i3c1: baselines save|list|show|export|import.
     Registry::register::<teapot_api::commands::baselines::BaselinesSave>,
     Registry::register::<teapot_api::commands::baselines::BaselinesList>,

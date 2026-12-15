@@ -834,6 +834,48 @@ impl Key {
         }
     }
 
+    /// bn-1hvi: the public half of an RSA or EC key as a JWK (RFC 7517:
+    /// `kty`, `n` and `e`, or `kty`, `crv`, `x` and `y`), the value `token
+    /// attack` puts in a `jwk` header. `None` for an HMAC secret, which has
+    /// no public half.
+    #[must_use]
+    pub fn public_jwk(&self) -> Option<serde_json::Value> {
+        use ring::signature::KeyPair as _;
+
+        let e64 = |bytes: &[u8]| b64::encode(bytes, true, MAX_TOKEN_TEXT).ok();
+        match &self.inner {
+            Inner::Hmac(_) => None,
+            Inner::Rsa(key) => {
+                let parts: signature::RsaPublicKeyComponents<Vec<u8>> = key.public().into();
+                Some(serde_json::json!({
+                    "kty": "RSA",
+                    "n": e64(&parts.n)?,
+                    "e": e64(&parts.e)?,
+                }))
+            }
+            Inner::Ecdsa(key) => {
+                // An uncompressed point: 0x04, then x and y of equal size.
+                let point = key.public_key().as_ref();
+                let (tag, xy) = point.split_first()?;
+                if *tag != 4 || xy.len() % 2 != 0 {
+                    return None;
+                }
+                let (x, y) = xy.split_at(xy.len() / 2);
+                let crv = if self.alg == Alg::Es256 {
+                    "P-256"
+                } else {
+                    "P-384"
+                };
+                Some(serde_json::json!({
+                    "kty": "EC",
+                    "crv": crv,
+                    "x": e64(x)?,
+                    "y": e64(y)?,
+                }))
+            }
+        }
+    }
+
     /// Signs `input`.
     ///
     /// # Errors

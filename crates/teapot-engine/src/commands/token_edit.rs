@@ -40,7 +40,7 @@ use crate::engine::EngineCtx;
 const EDIT_FIX: &str = "teapot token edit --help";
 const SIGN_FIX: &str = "teapot token sign --help";
 
-fn make_error(error: &MakeError, fix: &'static str) -> CommandError {
+pub(crate) fn make_error(error: &MakeError, fix: &'static str) -> CommandError {
     let reason = match error {
         MakeError::Token(e) => return token_error(e),
         MakeError::Signing => {

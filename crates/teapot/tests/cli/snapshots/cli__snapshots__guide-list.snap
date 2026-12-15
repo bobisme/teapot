@@ -29,7 +29,7 @@ fuzz            send payload lists at one or more positions and sort what came b
 checks          the bundled checks, a passive or active check of your own, and lead rules
 agents          the output contract, exit codes and how to find any command's shape
 api             import a description, see what the flows show that it does not document, and what it documents that no flow reached
-tokens          read a token's header and claims, unverified, pick one when a flow holds several, change it, sign it with your own key and look for its HMAC secret in your word list
+tokens          read a token's header and claims, unverified, pick one when a flow holds several, change it, sign it with your own key, look for its HMAC secret in your word list and send the known forgeries to see which the endpoint accepts
 baselines       save a finished scan as a named, redacted baseline, carry it to CI as a file, and fail the build on anything new or unjudged
 remote          run commands and the TUI here against the engine on a jump box, through ssh
 phone           get teapot's CA onto a phone by a QR code, then point its proxy at teapot

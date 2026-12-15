@@ -112,6 +112,11 @@ const CASES: &[(&str, &[&str])] = &[
         "params.discover.flow",
         &["params", "discover", HOLE, "--class", "query", "--dry-run"],
     ),
+    // bn-1hvi: token attack takes one flow, as params discover does.
+    (
+        "token.attack.flow",
+        &["token", "attack", HOLE, "--accept-status", "200", "--plan"],
+    ),
     ("flows.ws.list.flow", &["flows", "ws", "list", HOLE]),
     ("flows.ws.show.flow", &["flows", "ws", "show", HOLE, "1"]),
     (

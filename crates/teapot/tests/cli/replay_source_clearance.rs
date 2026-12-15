@@ -114,6 +114,14 @@ const CASES: &[(&str, &[&str], &[i32])] = &[
         ],
         &[0, 3],
     ),
+    // bn-1hvi: the flow carries a bearer token; /hello takes any token and
+    // any non-token, so the controls are inconclusive (exit 3) after the
+    // nine control sends.
+    (
+        "token.attack",
+        &["token", "attack", "FLOW", "--accept-status", "200"],
+        &[0, 3],
+    ),
     (
         "authz.compare",
         &[
@@ -136,15 +144,29 @@ const CASES: &[(&str, &[&str], &[i32])] = &[
 fn captured(world: &World, case: &str) -> Flow {
     let addr = world.testbed().http_addr();
     let path = format!("/hello?case={case}&page=base");
+    let mut request_headers = vec![
+        (b"host".to_vec(), addr.to_string().into_bytes()),
+        (b"cookie".to_vec(), COOKIE.as_bytes().to_vec()),
+        (b"user-agent".to_vec(), AGENT.as_bytes().to_vec()),
+        (b"sec-ch-ua".to_vec(), HINT.as_bytes().to_vec()),
+        (b"sec-ch-ua-platform".to_vec(), PLATFORM.as_bytes().to_vec()),
+        (b"accept".to_vec(), b"text/plain".to_vec()),
+    ];
+    if case == "token.attack" {
+        // The token under attack (a testbed token; it signs nothing real).
+        let token = teapot_testbed::endpoints::app::jwt::issue(
+            teapot_testbed::endpoints::app::jwt::PUBLIC_TEST_STRONG_SECRET,
+            "bn2phr",
+            "user",
+            teapot_testbed::endpoints::app::challenge::FIXED_NOW,
+        );
+        request_headers.push((
+            b"authorization".to_vec(),
+            format!("Bearer {token}").into_bytes(),
+        ));
+    }
     let mut f = flow(Spec {
-        request_headers: vec![
-            (b"host".to_vec(), addr.to_string().into_bytes()),
-            (b"cookie".to_vec(), COOKIE.as_bytes().to_vec()),
-            (b"user-agent".to_vec(), AGENT.as_bytes().to_vec()),
-            (b"sec-ch-ua".to_vec(), HINT.as_bytes().to_vec()),
-            (b"sec-ch-ua-platform".to_vec(), PLATFORM.as_bytes().to_vec()),
-            (b"accept".to_vec(), b"text/plain".to_vec()),
-        ],
+        request_headers,
         ..spec(&path)
     });
     f.destination = Some(Destination {

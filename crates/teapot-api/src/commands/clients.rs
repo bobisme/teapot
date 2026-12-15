@@ -459,6 +459,7 @@ mod tests {
                 "params.discover.flow Flow",
                 "scan.start.target Flow",
                 "sessions.capture.from Flow",
+                "token.attack.flow Flow",
                 "token.crack.from Flow",
                 "token.decode.from Flow",
                 "token.edit.from Flow",

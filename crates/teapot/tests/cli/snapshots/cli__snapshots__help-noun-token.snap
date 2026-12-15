@@ -2,11 +2,13 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-crack, decode, edit, sign
+attack, crack, decode, edit, sign
 
 Usage: teapot token [OPTIONS] <COMMAND>
 
 Commands:
+  attack  Send the known JWT forgeries to one flow's endpoint and see which it
+          accepts
   crack   Look for a JWT's HMAC secret in your word list, offline
   decode  Show a JWT's header and claims, unverified
   edit    Change a JWT's claims or header; the result is unsigned

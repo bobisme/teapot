@@ -1198,6 +1198,52 @@ fn params_discover_case(lab: &mut CommandContainment) {
     );
 }
 
+/// bn-1hvi: a flow to the containment route carrying a bearer token (the
+/// testbed's own; it signs nothing real). `/hello` reads no token, so the
+/// controls cannot tell accepted from refused: nine control sends, every
+/// one through the configured impersonate route, then exit 3.
+#[cfg(feature = "impersonate")]
+fn token_attack_case(lab: &mut CommandContainment) {
+    use teapot_testbed::endpoints::app::challenge::FIXED_NOW;
+    use teapot_testbed::endpoints::app::jwt::{PUBLIC_TEST_STRONG_SECRET, issue};
+    let token = issue(
+        PUBLIC_TEST_STRONG_SECRET,
+        "m6-containment",
+        "user",
+        FIXED_NOW,
+    );
+    let port = lab.world.testbed().http_addr().port();
+    let url = format!("http://{HOST}:{port}/hello?page=token");
+    let har = serde_json::json!({"log": {"version": "1.2", "creator": {"name": "m6"}, "entries": [{
+        "startedDateTime": "2026-11-26T12:00:00Z",
+        "request": {"method": "GET", "url": url, "httpVersion": "HTTP/1.1", "bodySize": 0,
+            "headers": [
+                {"name": "Host", "value": format!("{HOST}:{port}")},
+                {"name": "X-Containment-Path", "value": PATH_MARKER},
+                {"name": "Authorization", "value": format!("Bearer {token}")}
+            ]},
+        "response": {"status": 200, "statusText": "OK", "httpVersion": "HTTP/1.1", "headers": [],
+            "bodySize": 2, "content": {"size": 2, "mimeType": "text/plain", "text": "ok"}}
+    }]}});
+    let file = lab.world.root().join("m6-containment-token.har");
+    fs::write(&file, har.to_string()).expect("token HAR");
+    let (exit, imported) = lab
+        .world
+        .json(&["flows", "import", &file.to_string_lossy()]);
+    assert_eq!(exit, 0, "{imported:#}");
+    let flow = imported["import"]["last_flow"]
+        .as_u64()
+        .expect("imported flow")
+        .to_string();
+    let value = lab.command(
+        "token.attack",
+        &["token", "attack", &flow, "--accept-status", "200"],
+        &[3],
+    );
+    assert_eq!(value["attacked"]["sent"], 9, "{value:#}");
+    assert!(!value.to_string().contains(&token), "{value:#}");
+}
+
 #[cfg(feature = "impersonate")]
 fn findings_repro_case(lab: &mut CommandContainment) {
     let finding = lab.finding().to_string();
@@ -1328,6 +1374,11 @@ const COMMAND_CASES: &[CommandCase] = &[
     CommandCase {
         command: "params.discover",
         run: params_discover_case,
+    },
+    // bn-1hvi.
+    CommandCase {
+        command: "token.attack",
+        run: token_attack_case,
     },
     CommandCase {
         command: "findings.repro",

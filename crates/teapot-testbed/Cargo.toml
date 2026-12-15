@@ -14,6 +14,8 @@ asupersync.workspace = true
 flate2.workspace = true
 httparse.workspace = true
 rcgen.workspace = true
+# bn-1hvi: the RS256 and ES256 rows of the JWT fixtures (the copy rustls uses).
+ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde_json.workspace = true

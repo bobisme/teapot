@@ -85,3 +85,7 @@ pub mod socks;
 // M6.5 (notes/m6-5-layout.md): ownership in each module.
 // bn-2bvs: the `params discover` job.
 pub mod params_discover;
+// bn-1hvi: the `token attack` job, and the one send of a job from a stored
+// flow that it and `params discover` share.
+pub mod job_send;
+pub mod token_attack;

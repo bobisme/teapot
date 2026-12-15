@@ -40,7 +40,10 @@
 //! ([`fill`]): lengths, offsets and `Content-Length` stay true, and the bytes
 //! stay valid UTF-8 and need no escaping in JSON. Values are printable ASCII
 //! with no quote or backslash, so a match is the same bytes wherever it is
-//! written.
+//! written. Values are masked longest first: a value that holds another
+//! registered one (a token, and its claims registered on their own) is
+//! masked whole, never cut by the shorter one into pieces that no longer
+//! match it (bn-1hvi review cr-1z5my4).
 //!
 //! # Bodies in chunks
 //!
@@ -109,7 +112,11 @@ pub fn register(value: &[u8]) -> Result<(), LiteralError> {
     if list.len() >= MAX_LITERALS {
         return Err(LiteralError::Full);
     }
-    list.push(value.into());
+    // Longest first, so [`mask`] masks a value that holds another whole
+    // (a token, then its claims on their own) before the shorter one can
+    // cut it.
+    let at = list.partition_point(|v| v.len() >= value.len());
+    list.insert(at, value.into());
     drop(list);
     ANY.store(true, Ordering::Release);
     Ok(())
@@ -274,6 +281,30 @@ mod tests {
         assert_eq!(other, b"nothing here");
         // Twice is once.
         register(value).expect("again");
+    }
+
+    /// bn-1hvi review cr-1z5my4: a value registered before a longer one
+    /// that holds it does not cut the longer one: both are masked.
+    #[test]
+    fn a_value_that_holds_another_is_masked_whole() {
+        let inner = b"inner-claims-1hvi-overlap";
+        let outer = b"head-1hvi-overlap.inner-claims-1hvi-overlap.tail-1hvi-sig";
+        register(inner).expect("inner");
+        register(outer).expect("outer");
+        let mut text =
+            b"Bearer head-1hvi-overlap.inner-claims-1hvi-overlap.tail-1hvi-sig ok".to_vec();
+        assert!(mask(&mut text));
+        let shown = String::from_utf8(text).expect("utf-8");
+        for part in ["head-1hvi-overlap", "tail-1hvi-sig", "inner-claims"] {
+            assert!(!shown.contains(part), "{shown}");
+        }
+        assert!(
+            shown.starts_with("Bearer [REDACTED") && shown.ends_with("] ok"),
+            "{shown}"
+        );
+        let mut alone = b"x inner-claims-1hvi-overlap y".to_vec();
+        assert!(mask(&mut alone));
+        assert!(!String::from_utf8_lossy(&alone).contains("inner-claims"));
     }
 
     #[test]

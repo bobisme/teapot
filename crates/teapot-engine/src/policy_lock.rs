@@ -610,6 +610,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     ),
     // bn-2znx: token edit|sign --output (and --apply of bn-2r2w).
     // bn-1hvi: token attack.
+    (
+        "token.attack",
+        "originated traffic in a job: sends copies of one captured request with its token replaced by known forgeries, to that request's own destination, as recorded, scope and the pass decide and a unit is spent per request, under the job's budget; stores the flows it sends and records findings; changes no pass, scope or policy",
+    ),
     // bn-i3c1: baselines save|import|export.
     (
         "baselines.save",

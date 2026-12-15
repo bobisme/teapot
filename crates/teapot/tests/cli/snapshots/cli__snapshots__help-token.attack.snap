@@ -1,0 +1,162 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Send the known JWT forgeries to one flow's endpoint and see which it accepts
+
+Usage: teapot token attack [OPTIONS] <FLOW>
+
+Arguments:
+  <FLOW>  The reference flow, whose request carries the token: an ID, `@last`,
+          `@-n` or `@sel`.
+
+Options:
+      --accept-body <TEXT>
+          Accepted when the answer's body holds this text.
+      --accept-header <NAME[: TEXT]>
+          Accepted when the answer has this header: `Name`, or `Name: text`
+          for one whose value holds the text.
+      --accept-status <CODES>
+          Accepted when the status is one of these, comma-separated
+          (`200,204`).
+      --jku <URL>
+          The URL of your key set (JWKS) holding --own-key's public half, put
+          in the `jku` case. It must be in scope; teapot never fetches it.
+      --key <@FILE|-|KEY>
+          The key the server signs with, if you have it (`@FILE`): the
+          `exp:expired` case is signed with it.
+      --methods <METHODS>
+          `get` (default): only a GET or HEAD request. `all`: any method; every
+          control and case repeats the request. [default: get] [possible values:
+          get, all]
+      --occurrence <N>
+          Which token of the flow, from 1, when it holds more than one (as
+          `token decode` numbers them).
+      --oracle <reference>
+          `reference`: a token is accepted when the answer's status class is
+          that of the flow's own recorded answer.
+      --own-key <@FILE|-|PEM>
+          Your own RSA or EC private key, PEM (`@FILE`): the `jwk`, `jku` and
+          `x5u` cases are signed with it.
+      --plan
+          List the cases, the ones skipped and why, and the sends beside the
+          units left; send nothing.
+      --public-key <@FILE|-|PEM>
+          The server's RSA or EC public key, PEM (`@FILE`): the key-confusion
+          cases sign with its text as an HMAC secret. Never fetched.
+      --x5u <URL>
+          The URL of your certificate for --own-key, put in the `x5u` case. It
+          must be in scope; teapot never fetches it.
+  -h, --help
+          Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
+
+Runs a job (`jobs list`; kind token-attack) that sends the request of FLOW again
+with its token replaced by each known forgery: alg none in four spellings, the
+signature removed, key confusion (alg HS* signed with --public-key's text as the
+HMAC secret, as given and with a newline added), kid path traversal to /dev/null
+and an empty kid (both signed with an empty secret), an expired exp (signed with
+--key, the server's own key), and jwk, jku and x5u headers (signed with
+--own-key, your own private key; jku and x5u name --jku and --x5u).
+
+Every token is built here; a case whose material is not given is skipped, with
+the reason. The token is the flow's, chosen as `token decode --from` chooses it
+(--occurrence N), and must be in a header value or the request target as its
+exact text.
+
+A copy the token search still finds once those are replaced (in the body:
+token-in-body; a header name or an encoded copy: token-elsewhere) or a part it
+cannot read whole (token-unchecked-part) is refused, and so is a token whose own
+jku or x5u is not in scope (inherited-key-url-off-scope).
+
+An oracle is required: --accept-status, --accept-body and --accept-header (each
+one given must hold), or --oracle reference, the status class of the flow's own
+answer.
+
+First three controls are sent 3 times each: the token as recorded, the token
+with its signature changed, and a non-token (random base64url of the token's
+length, no dots). Every valid control must be accepted and every non-token
+refused.
+
+When every invalid one is refused the cases run; when every invalid one is
+accepted the endpoint does not verify signatures: one finding
+(token.signature-not-verified) with the control flows as evidence, and no case
+is sent. Anything else is inconclusive (exit 3), with the reason, and no case is
+sent.
+
+Then each case is sent once: accepted, rejected, blocked (a jku or x5u URL in
+its header not in scope, checked again just before the send, is never sent; a
+challenge) or inconclusive (a stop, the pass or a refused send ended the run,
+exit 3). Each accepted case is a finding with its flow as evidence.
+
+Each send is one unit, admitted by the job (scope, the pass, the window, the
+per-host rate, stop, audit); --plan lists every case and the sends and sends
+nothing. Requests go as recorded (no session) to the flow's own destination and
+follow no redirect. teapot never fetches a jku or x5u URL and starts no service.
+
+The token, every forged token and every key are masked in stored flows, the
+audit log, log lines, findings and exports (registered before any output, --plan
+too); none is printed, and a part of a path or URL shown that holds a token is
+shown as (token).
+
+A request that is not GET or HEAD is refused (state-changing) unless --methods
+all (off a terminal it needs --yes). Needs a running engine.
+
+Examples:
+  # The cases and the sends, nothing sent
+  teapot token attack 412 --accept-status 200 --plan
+
+  # Accepted means the body names the user
+  teapot token attack 412 --accept-body '"sub":"alice"'
+
+  # Every case: the server's public key, its secret and your own key at an in-scope URL
+  teapot token attack 412 --oracle reference --public-key @server.pub.pem --key @secret.txt --own-key @mine.pem --jku https://app.example.test/uploads/jwks.json --json
+
+Agent workflow:
+  # A flow that carries the token
+  teapot flows list host:api.example.com --limit 5
+
+  # Read the token
+  teapot token decode --from 412
+
+  # Count the sends
+  teapot token attack 412 --accept-status 200 --plan --json
+
+  # Run it
+  teapot token attack 412 --accept-status 200 --json
+  {"attacked":{"job":9,"state":"completed","plan":false,"flow":412,"method":"GET","path":"/api/me","occurrence":1,"location":"request header authorization","alg":"HS256","copies":1,"oracle":"status 200","estimate":16,"units":16,"units_left":null,"within_ceiling":null,"sent":16,"end":"completed","controls":{"each":3,"valid":[413,414,415],"valid_accepted":3,"invalid":[416,417,418],"invalid_accepted":0,"non_token":[419,420,421],"non_token_accepted":0,"verdict":"agree","reason":null,"finding":null},"cases":[{"name":"alg:none","check":"token.alg-none","mistake":"...","outcome":"accepted","reason":null,"key_url":null,"flow":422,"status":200,"finding":3},...],"skipped":[...],"summary":"accepted alg:none; 6 rejected"},"advice":[...]}
+
+  # The accepted case
+  teapot flows show 422
+
+  # Its finding
+  teapot findings show 3
+
+Changes state; needs a running engine.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

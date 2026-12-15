@@ -51,21 +51,19 @@ use std::sync::Arc;
 use asupersync::Cx;
 use teapot_api::commands::params_discover::TAG;
 use teapot_api::registry::CommandError;
-use teapot_core::authz::MAX_COMPARE_BODY;
 use teapot_core::baseline::{
     Baseline, Change, Class, Note, Options as BaselineOptions, Sample, Summary,
 };
 use teapot_core::challenge::Matcher;
-use teapot_core::decode::{Limits as DecodeLimits, decode_body};
 use teapot_core::edit::{ApplyError, ApplyOptions, EditList};
-use teapot_core::flow::{Destination, Flow, FlowId, Headers, Origin, Request};
+use teapot_core::flow::{Destination, Flow, FlowId, Origin, Request};
 use teapot_core::points::PointClass;
 use teapot_core::session::SessionRef;
 
-use crate::jobs::{AdmitError, JobEnded, JobRef, RequestTarget};
-use crate::replay::{Message, Outcome as HopOutcome, Send, replay_source};
-use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
-use crate::stop::WorkKind;
+use crate::job_send::{self, Answer, Ended, JobSend};
+use crate::jobs::{JobEnded, JobRef};
+use crate::replay::{Message, replay_source};
+use crate::sessions::{SendOptions, SessionSend};
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
 
@@ -228,30 +226,21 @@ pub struct RunOutcome {
     pub stop: Option<Stop>,
 }
 
-/// One answer, as far as a judgement needs it.
-struct Answer {
-    flow: Option<FlowId>,
-    status: Option<u16>,
-    headers: Headers,
-    /// The decoded body, at most [`MAX_COMPARE_BODY`] bytes.
-    body: Vec<u8>,
-    blocked: bool,
-}
-
 impl Answer {
     fn sample(&self) -> Sample<'_> {
         Sample::new(self.status, &self.headers, &self.body)
     }
 }
 
-fn decoded(headers: &Headers, wire: &[u8]) -> Vec<u8> {
-    let limits = DecodeLimits {
-        max_output: MAX_COMPARE_BODY,
-        ..DecodeLimits::default()
-    };
-    match decode_body(headers, wire, &limits) {
-        Ok(d) if !d.codings.is_empty() => d.data,
-        _ => wire.get(..MAX_COMPARE_BODY).unwrap_or(wire).to_vec(),
+impl From<Ended> for Stop {
+    fn from(ended: Ended) -> Self {
+        match ended {
+            Ended::Refused(e) => Self::Refused(e),
+            Ended::Blocked => Self::Blocked { flow: None },
+            Ended::Unknown { flow } => Self::Unknown { flow },
+            Ended::Paused => Self::Paused,
+            Ended::Ended(e) => Self::Ended(e),
+        }
     }
 }
 
@@ -273,8 +262,8 @@ struct Outgoing<'a> {
     names: &'a [String],
 }
 
-/// One admission and one send. `Err` is a [`Stop`]; `Ok` is a whole answer,
-/// challenged or not.
+/// One send through [`job_send::send`] (the path `token attack` shares).
+/// `Err` is a [`Stop`]; `Ok` is a whole answer, challenged or not.
 async fn send_one<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     env: &Env<'_, R, D>,
@@ -288,90 +277,20 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
         label,
         names,
     } = outgoing;
-    let destination = &target.destination;
-    let request_target = RequestTarget::new(
-        destination.scheme.as_str(),
-        destination.host.clone(),
-        destination.port,
-    );
-    let admission = match job.admit(cx, label.clone(), &request_target).await {
-        Ok(a) => a,
-        Err(AdmitError::Ended(ended)) => return Err(Stop::Ended(ended)),
-        Err(AdmitError::Skipped(_)) => return Err(Stop::Blocked { flow: None }),
+    let one = JobSend {
+        message,
+        parent: target.flow,
+        destination: &target.destination,
+        listed: &target.listed,
+        label,
+        origin: Origin::ParamsDiscover,
+        tag: TAG,
+        session: env.session.clone(),
+        options: send_options(names),
     };
-    let mut send = Send::replay(message, destination.clone(), Some(target.flow));
-    send.origin = Origin::ParamsDiscover;
-    send.kind = WorkKind::Job;
-    send.label = label;
-    // Never a target an answer names: no redirect is followed.
-    send.follow = 0;
-    send.keep_answer = true;
-    send.tags = vec![TAG.to_owned()];
-    send.job = Some(job.id());
-    let options = send_options(names).in_job(job.clone());
-    let request = SessionRequest::new(send, env.session.clone()).with_options(options);
-    // Boxed: a send's future is large (clippy large_futures).
-    let answered = match Box::pin(env.sender.send(cx, request)).await {
-        Ok(answered) => answered,
-        Err(error) => {
-            let e = CommandError::from(&error);
-            admission.refused(e.reason(), &target.listed);
-            if let Some(blocked) = error.blocked() {
-                job.record_block(&request_target.host, Some(&blocked));
-            }
-            return Err(match error {
-                SessionSendError::Paused { .. } => Stop::Paused,
-                _ => Stop::Refused(e),
-            });
-        }
-    };
-    admission.sent();
-    *written += 1;
-    let blocked = answered.blocked().cloned();
-    if !answered.job_block_accounted() {
-        job.record_block(&request_target.host, blocked.as_ref());
-    }
-    if answered.relogin.as_ref().is_some_and(|used| used.paused) {
-        return Err(Stop::Paused);
-    }
-    let Some(hop) = answered.replayed.hops.into_iter().next() else {
-        job.error();
-        return Err(Stop::Unknown { flow: None });
-    };
-    match &hop.outcome {
-        HopOutcome::Complete => {}
-        HopOutcome::Unknown { .. } => {
-            job.error();
-            return Err(Stop::Unknown { flow: hop.flow });
-        }
-        HopOutcome::Stopped { .. } => {
-            return Err(job
-                .ending()
-                .map_or(Stop::Unknown { flow: hop.flow }, |state| {
-                    Stop::Ended(JobEnded {
-                        id: job.id().0,
-                        state,
-                        reason: "stopped".to_owned(),
-                        message: "a stop cut the send in flight".to_owned(),
-                    })
-                }));
-        }
-    }
-    let answer = hop.answer.map(|a| *a);
-    let headers = answer
-        .as_ref()
-        .and_then(|a| a.response.as_ref())
-        .map_or_else(Headers::default, |r| r.headers.clone());
-    let body = answer
-        .and_then(|a| a.response_body)
-        .map_or_else(Vec::new, |w| decoded(&headers, &w));
-    Ok(Answer {
-        flow: hop.flow,
-        status: hop.status,
-        headers,
-        body,
-        blocked: blocked.is_some(),
-    })
+    job_send::send(cx, env.sender, job, one, written)
+        .await
+        .map_err(Stop::from)
 }
 
 /// The controls' verdict.
@@ -671,6 +590,7 @@ async fn probes<R: Resolve + 'static, D: Dial>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teapot_core::flow::Headers;
 
     fn sample_of(status: u16, body: &str) -> (Headers, Vec<u8>, u16) {
         let mut headers = Headers::default();

@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: text
 ---
-Decode, edit, sign and crack a JWT from a flow or from text
+Decode, edit, sign, crack and attack a JWT from a flow or from text
 
 1. Decode a token you have (or `-` for standard input, @FILE for a file). Nothing is verified: the output says UNVERIFIED, and the signature is shown only as its size
    teapot token decode eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl
@@ -21,3 +21,6 @@ Decode, edit, sign and crack a JWT from a flow or from text
 
 6. Look for an HS256, HS384 or HS512 token's secret in a word list of your own, offline. No word tried is printed; when one signs the token the output gives its line, and --show-secret prints it
    teapot token crack --from @last --wordlist words.txt --json
+
+7. Send the known forgeries (alg none, the signature removed, kid injection; key confusion with the server's public key, an expired exp with its key, jwk, jku and x5u with your own key) in place of the flow's token. Give an oracle; --plan lists the cases and the sends. The token as recorded must be accepted and a non-token refused first; a changed signature accepted too is one finding (signature-not-verified), and anything else sends nothing more
+   teapot token attack @last --accept-status 200 --plan

@@ -2005,9 +2005,10 @@ fn a_reference_that_logs_in_again_has_its_new_token_subject_caught() {
 }
 
 /// bn-3a33 (third-party validation, bug 6): teapot's own active flows
-/// (origin scan, fuzz, race, minimise) carry payloads, not the
-/// application's requests. The default selection leaves them out, before
-/// its bound counts them; `--all-origins` takes them too.
+/// (origin scan, fuzz, race, minimise, params discover, token attack)
+/// carry payloads, not the application's requests. The default selection
+/// leaves them out, before its bound counts them; `--all-origins` takes them
+/// too.
 #[test]
 fn active_flows_are_not_selected_unless_all_origins() {
     let _reads = order_reads();
@@ -2032,7 +2033,7 @@ fn active_flows_are_not_selected_unless_all_origins() {
             flow
         })
         .collect();
-    assert_eq!(active.len(), 5);
+    assert_eq!(active.len(), 6);
     crate::flows::write_flows(&w.project(), &active);
     w.start();
     let args = ["path:/app/api/", "--sessions", "alice", "--dry-run"];
@@ -2051,10 +2052,10 @@ fn active_flows_are_not_selected_unless_all_origins() {
     ]);
     assert_eq!(exit, 0, "{all:#}");
     let c = &all["comparison"];
-    assert_eq!(c["matched"], 6, "{all:#}");
-    assert_eq!(c["flows"], 6, "{all:#}");
+    assert_eq!(c["matched"], 7, "{all:#}");
+    assert_eq!(c["flows"], 7, "{all:#}");
     // The active flows were recorded with no session: no reference.
-    assert_eq!(c["skipped_no_reference"], 5, "{all:#}");
+    assert_eq!(c["skipped_no_reference"], 6, "{all:#}");
     // The run itself compares only bob's flow.
     let (exit, ran) = w.compare(&["path:/app/api/", "--sessions", "alice", "--wait"]);
     assert_eq!(exit, 0, "{ran:#}");

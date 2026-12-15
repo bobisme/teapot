@@ -27,6 +27,21 @@
 //! | no-sig-control | strong | Control: the signature is compared |
 //! | no-exp | strong | PLANTED: checks the signature and ignores `exp` and `nbf` |
 //! | no-exp-control | strong | Control: `exp` and `nbf` are checked |
+//! | kid | strong | PLANTED (bn-1hvi): the key is the file `kid` names under a key directory; a `kid` that climbs to `/dev/null`, or an empty `kid`, reads an empty key |
+//! | kid-control | strong | Control: `kid` is ignored; the secret is fixed |
+//!
+//! bn-1hvi adds the RS256 rows ([`RS_ROWS`]): each signs and verifies with
+//! [`SERVER_KEY`] (RS256, `kid` `server-1`) and checks `exp` and `nbf`.
+//! [`OPERATOR_KEY`] is the operator's own key in a lab test: a public test
+//! P-256 key.
+//!
+//! | Row | What it does |
+//! |---|---|
+//! | rs-confusion | PLANTED: also takes `HS256`, its HMAC secret the text of [`SERVER_PUBLIC_PEM`] |
+//! | rs-jwk | PLANTED: verifies with the key the token's `jwk` header holds |
+//! | rs-jku | PLANTED: a `jku` whose path is `/app/_jwt/operator-jwks`, on any host, gives [`OPERATOR_KEY`] (as if fetched; nothing is fetched) |
+//! | rs-x5u | PLANTED: an `x5u` whose path is `/app/_jwt/operator-x5u`, on any host, gives [`OPERATOR_KEY`] (as if fetched) |
+//! | rs-control | Control: only `RS256` with [`SERVER_KEY`]; `jwk`, `jku` and `x5u` are ignored |
 //!
 //! A correct row refuses a token that is not `header.payload.signature` of
 //! base64url text, a header that is not a JSON object with `alg`, any `alg`
@@ -43,6 +58,11 @@
 //! | `POST /app/jwt/{name}/login` | Form `username` and `password` of a testbed user: `{"token": ...}`, a token of the row's secret (`sub`, `role`, `iat`, `nbf`, `exp` an hour after `iat`); a wrong login `401`; an unknown row `404` |
 //! | `GET /app/jwt/{name}/whoami` | `Authorization: Bearer <token>`: `200` `{"row", "sub", "role"}` when the row accepts it, else `401` with `WWW-Authenticate` and a `reason` |
 //! | `GET /app/jwt/{name}/admin` | As `whoami`, and `200` `{"admin": true}` only when the accepted token's `role` is `admin`, else `403` |
+//! | `GET /app/jwt/{name}/redirect` | As `whoami`, but an accepted token gets `302` to `/app/_jwt/landing` (bn-1hvi: a redirect that must not be followed) |
+//! | `GET /app/_jwt/landing` | Where `redirect` sends an accepted token: `200`, counted |
+//! | `GET /app/_jwt/public-key` | [`SERVER_PUBLIC_PEM`], the RS256 rows' public key |
+//! | `GET /app/_jwt/operator-jwks` | [`OPERATOR_KEY`]'s public half as a JWKS, counted (a run of `token attack` must never fetch it) |
+//! | `GET /app/_jwt/operator-x5u` | The same key, standing in for a certificate, counted |
 //! | `GET /app/_jwt/clock` | Test-only: the clock a row judges `exp` and `nbf` by |
 //! | `POST /app/_jwt/clock` | Test-only: `?now=SECONDS` sets it, `?clear=1` goes back to [`FIXED_NOW`] |
 //!
@@ -61,8 +81,9 @@
 //! [`COUNTERS`]: per row, `jwt_<row>_accepted` and `jwt_<row>_rejected` (each
 //! `whoami` or `admin` request counts one, by whether the row accepted the
 //! token) and `jwt_<row>_admin` (an `admin` request that was granted), with
-//! `_` for `-` in the row name; and `jwt_login` and `jwt_login_failed`. All go
-//! back to 0 on `POST /app/_reset`.
+//! `_` for `-` in the row name; and `jwt_login` and `jwt_login_failed`;
+//! `jwt_landing`, `jwt_operator_jwks` and `jwt_operator_x5u` (each request to
+//! that route). All go back to 0 on `POST /app/_reset`.
 
 use std::io;
 
@@ -90,6 +111,29 @@ pub const PUBLIC_TEST_STRONG_SECRET: &str = "testbed-public-test-secret-not-a-re
 /// How long a new token lives, in seconds.
 pub const LIFETIME: u64 = 3600;
 
+/// A public test RSA key (`teapot-core/tests/token_keys`): the RS256 rows
+/// sign and verify with it. Protects nothing.
+pub const SERVER_KEY: &str =
+    include_str!("../../../../teapot-core/tests/token_keys/rsa2048-pkcs8.pem");
+
+/// [`SERVER_KEY`]'s public key, PEM, as the file holds it: what
+/// `rs-confusion` takes as an HMAC secret too.
+pub const SERVER_PUBLIC_PEM: &str =
+    include_str!("../../../../teapot-core/tests/token_keys/rsa2048-public.pem");
+
+/// A public test P-256 key: the operator's own key in a lab test of
+/// `token attack` (`jwk`, `jku`, `x5u`). Protects nothing.
+pub const OPERATOR_KEY: &str =
+    include_str!("../../../../teapot-core/tests/token_keys/p256-pkcs8.pem");
+
+/// The `kid` of the tokens the RS256 rows issue.
+pub const SERVER_KID: &str = "server-1";
+
+/// The path a planted `jku` must name.
+pub const OPERATOR_JWKS: &str = "/app/_jwt/operator-jwks";
+/// The path a planted `x5u` must name.
+pub const OPERATOR_X5U: &str = "/app/_jwt/operator-x5u";
+
 /// The largest token read, in bytes.
 const MAX_TOKEN: usize = 4096;
 /// The largest clock value taken (2100-01-01).
@@ -97,6 +141,10 @@ const MAX_NOW: u64 = 4_102_444_800;
 
 /// One verifier.
 #[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one switch per planted mistake: a row is an entry of a table"
+)]
 pub struct Row {
     /// The `{name}` in the route.
     pub name: &'static str,
@@ -108,6 +156,8 @@ pub struct Row {
     pub check_sig: bool,
     /// Checks `exp` and `nbf`.
     pub check_time: bool,
+    /// The key is the file `kid` names (bn-1hvi).
+    pub kid_files: bool,
     /// `Some(what)` for a planted mistake, `None` for a control.
     pub planted: Option<&'static str>,
     /// Counter: tokens accepted.
@@ -120,12 +170,16 @@ pub struct Row {
 
 macro_rules! row {
     ($name:literal, $id:literal, $secret:expr, $alg_none:expr, $sig:expr, $time:expr, $planted:expr) => {
+        row!($name, $id, $secret, $alg_none, $sig, $time, false, $planted)
+    };
+    ($name:literal, $id:literal, $secret:expr, $alg_none:expr, $sig:expr, $time:expr, $kid:expr, $planted:expr) => {
         Row {
             name: $name,
             secret: $secret,
             alg_none: $alg_none,
             check_sig: $sig,
             check_time: $time,
+            kid_files: $kid,
             planted: $planted,
             accepted: concat!("jwt_", $id, "_accepted"),
             rejected: concat!("jwt_", $id, "_rejected"),
@@ -208,7 +262,117 @@ pub const ROWS: &[Row] = &[
         true,
         None
     ),
+    // bn-1hvi: kid injection.
+    row!(
+        "kid",
+        "kid",
+        PUBLIC_TEST_STRONG_SECRET,
+        false,
+        true,
+        true,
+        true,
+        Some("kid names the key file")
+    ),
+    row!(
+        "kid-control",
+        "kid_control",
+        PUBLIC_TEST_STRONG_SECRET,
+        false,
+        true,
+        true,
+        None
+    ),
 ];
+
+/// One RS256 verifier (bn-1hvi).
+#[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one switch per planted mistake: a row is an entry of a table"
+)]
+pub struct RsRow {
+    /// The `{name}` in the route.
+    pub name: &'static str,
+    /// Also takes `HS256` with [`SERVER_PUBLIC_PEM`] as the secret.
+    pub hs_confusion: bool,
+    /// Trusts the token's `jwk` header.
+    pub jwk: bool,
+    /// Trusts a `jku` naming [`OPERATOR_JWKS`].
+    pub jku: bool,
+    /// Trusts an `x5u` naming [`OPERATOR_X5U`].
+    pub x5u: bool,
+    /// `Some(what)` for a planted mistake, `None` for the control.
+    pub planted: Option<&'static str>,
+    /// Counter: tokens accepted.
+    pub accepted: &'static str,
+    /// Counter: tokens refused.
+    pub rejected: &'static str,
+    /// Counter: admin requests granted.
+    pub admin: &'static str,
+}
+
+macro_rules! rs_row {
+    ($name:literal, $id:literal, $hs:expr, $jwk:expr, $jku:expr, $x5u:expr, $planted:expr) => {
+        RsRow {
+            name: $name,
+            hs_confusion: $hs,
+            jwk: $jwk,
+            jku: $jku,
+            x5u: $x5u,
+            planted: $planted,
+            accepted: concat!("jwt_", $id, "_accepted"),
+            rejected: concat!("jwt_", $id, "_rejected"),
+            admin: concat!("jwt_", $id, "_admin"),
+        }
+    };
+}
+
+/// Every RS256 row, the control last.
+pub const RS_ROWS: &[RsRow] = &[
+    rs_row!(
+        "rs-confusion",
+        "rs_confusion",
+        true,
+        false,
+        false,
+        false,
+        Some("public key taken as an HMAC secret")
+    ),
+    rs_row!(
+        "rs-jwk",
+        "rs_jwk",
+        false,
+        true,
+        false,
+        false,
+        Some("jwk header trusted")
+    ),
+    rs_row!(
+        "rs-jku",
+        "rs_jku",
+        false,
+        false,
+        true,
+        false,
+        Some("jku header trusted")
+    ),
+    rs_row!(
+        "rs-x5u",
+        "rs_x5u",
+        false,
+        false,
+        false,
+        true,
+        Some("x5u header trusted")
+    ),
+    rs_row!("rs-control", "rs_control", false, false, false, false, None),
+];
+
+/// The RS256 row called `name`.
+#[must_use]
+pub fn rs_row(name: &str) -> Option<&'static RsRow> {
+    RS_ROWS.iter().find(|r| r.name == name)
+}
 
 /// The row called `name`.
 #[must_use]
@@ -236,6 +400,36 @@ pub const ROUTES: &[AppRoute] = &[
         "/app/jwt/{name}/admin",
         "admin",
         "200 only for an accepted token whose role is admin",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/jwt/{name}/redirect",
+        "redirect",
+        "302 to the landing page for an accepted token",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/_jwt/landing",
+        "landing",
+        "where redirect sends an accepted token",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/_jwt/public-key",
+        "public_key",
+        "the RS256 rows' public key, PEM",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/_jwt/operator-jwks",
+        "operator_jwks",
+        "the operator's public key as a JWKS",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/_jwt/operator-x5u",
+        "operator_x5u",
+        "the operator's public key, standing in for a certificate",
     ),
     AppRoute::new(
         "GET",
@@ -279,6 +473,31 @@ pub const COUNTERS: &[&str] = &[
     "jwt_no_exp_control_accepted",
     "jwt_no_exp_control_rejected",
     "jwt_no_exp_control_admin",
+    // bn-1hvi: kid injection, the RS256 rows and the routes a run must not reach.
+    "jwt_kid_accepted",
+    "jwt_kid_rejected",
+    "jwt_kid_admin",
+    "jwt_kid_control_accepted",
+    "jwt_kid_control_rejected",
+    "jwt_kid_control_admin",
+    "jwt_rs_confusion_accepted",
+    "jwt_rs_confusion_rejected",
+    "jwt_rs_confusion_admin",
+    "jwt_rs_jwk_accepted",
+    "jwt_rs_jwk_rejected",
+    "jwt_rs_jwk_admin",
+    "jwt_rs_jku_accepted",
+    "jwt_rs_jku_rejected",
+    "jwt_rs_jku_admin",
+    "jwt_rs_x5u_accepted",
+    "jwt_rs_x5u_rejected",
+    "jwt_rs_x5u_admin",
+    "jwt_rs_control_accepted",
+    "jwt_rs_control_rejected",
+    "jwt_rs_control_admin",
+    "jwt_landing",
+    "jwt_operator_jwks",
+    "jwt_operator_x5u",
 ];
 
 /// The clock setting kept in the state (`POST /app/_reset` clears it).
@@ -513,26 +732,68 @@ pub fn verify(row: &Row, token: &str, now: u64) -> Result<Accepted, Refusal> {
     } else if alg != "HS256" {
         return Err(Refusal::Alg);
     } else if row.check_sig {
-        let want = b64url(&hmac_sha256(
-            row.secret.as_bytes(),
-            format!("{head}.{payload}").as_bytes(),
-        ));
+        let secret = if row.kid_files {
+            kid_file(&header, row.secret)?
+        } else {
+            row.secret.as_bytes()
+        };
+        let want = b64url(&hmac_sha256(secret, format!("{head}.{payload}").as_bytes()));
         if !constant_time_eq(want.as_bytes(), sig.as_bytes()) {
             return Err(Refusal::Signature);
         }
     }
     if row.check_time {
-        if let Some(exp) = numeric_date(&claims, "exp")?
-            && exp.expired(now)
-        {
-            return Err(Refusal::Expired);
-        }
-        if let Some(nbf) = numeric_date(&claims, "nbf")?
-            && nbf.not_yet(now)
-        {
-            return Err(Refusal::NotYetValid);
+        check_time(&claims, now)?;
+    }
+    Ok(accepted_of(&claims))
+}
+
+/// The planted `kid` row's key (bn-1hvi): `kid` absent or `default` is the
+/// row's secret; a `kid` that resolves to `/dev/null` under the key
+/// directory (`../` climbing past the root stays at the root), or an empty
+/// one (the directory itself, read as nothing), is the empty key; any other
+/// names no key.
+fn kid_file<'a>(header: &Value, secret: &'a str) -> Result<&'a [u8], Refusal> {
+    let Some(kid) = header.get("kid") else {
+        return Ok(secret.as_bytes());
+    };
+    let kid = kid.as_str().ok_or(Refusal::Malformed)?;
+    if kid == "default" {
+        return Ok(secret.as_bytes());
+    }
+    let mut path: Vec<&str> = vec!["srv", "keys"];
+    for part in kid.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                path.pop();
+            }
+            p => path.push(p),
         }
     }
+    if kid.is_empty() || path == ["dev", "null"] {
+        Ok(b"")
+    } else {
+        Err(Refusal::Signature)
+    }
+}
+
+/// `exp` and `nbf` at `now`.
+fn check_time(claims: &Value, now: u64) -> Result<(), Refusal> {
+    if let Some(exp) = numeric_date(claims, "exp")?
+        && exp.expired(now)
+    {
+        return Err(Refusal::Expired);
+    }
+    if let Some(nbf) = numeric_date(claims, "nbf")?
+        && nbf.not_yet(now)
+    {
+        return Err(Refusal::NotYetValid);
+    }
+    Ok(())
+}
+
+fn accepted_of(claims: &Value) -> Accepted {
     let text = |name: &str| {
         claims
             .get(name)
@@ -540,10 +801,10 @@ pub fn verify(row: &Row, token: &str, now: u64) -> Result<Accepted, Refusal> {
             .unwrap_or("")
             .to_owned()
     };
-    Ok(Accepted {
+    Accepted {
         sub: text("sub"),
         role: text("role"),
-    })
+    }
 }
 
 /// The token of an `Authorization: Bearer` header.
@@ -566,24 +827,253 @@ fn unauthorized(refusal: Refusal) -> Out {
     )
 }
 
+// ---------------------------------------------------------------------------
+// The RS256 rows (bn-1hvi)
+// ---------------------------------------------------------------------------
+
+/// Standard base64 (a PEM body), white space skipped.
+fn unb64(text: &str) -> Option<Vec<u8>> {
+    const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for b in text.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let v = STD.iter().position(|c| *c == b)?;
+        acc = (acc << 6) | u32::try_from(v).ok()?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// The DER of a one-block PEM.
+fn pem_der(pem: &str) -> Vec<u8> {
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    unb64(&body).unwrap_or_default()
+}
+
+/// A key a row verifies with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PublicKey {
+    /// RSA: `n` and `e`, big-endian.
+    Rsa(Vec<u8>, Vec<u8>),
+    /// P-256: the uncompressed point.
+    P256(Vec<u8>),
+}
+
+struct Keys {
+    server: ring::signature::RsaKeyPair,
+    server_public: PublicKey,
+    operator: PublicKey,
+}
+
+fn keys() -> &'static Keys {
+    use ring::signature::{self as sig, KeyPair as _};
+    static KEYS: std::sync::OnceLock<Keys> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let server = sig::RsaKeyPair::from_pkcs8(&pem_der(SERVER_KEY)).expect("the server key");
+        let parts: sig::RsaPublicKeyComponents<Vec<u8>> = server.public().into();
+        let operator = sig::EcdsaKeyPair::from_pkcs8(
+            &sig::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &pem_der(OPERATOR_KEY),
+            &ring::rand::SystemRandom::new(),
+        )
+        .expect("the operator key");
+        Keys {
+            server_public: PublicKey::Rsa(parts.n, parts.e),
+            operator: PublicKey::P256(operator.public_key().as_ref().to_vec()),
+            server,
+        }
+    })
+}
+
+/// The operator key's public half as a JWK.
+fn operator_jwk() -> Value {
+    match &keys().operator {
+        PublicKey::P256(point) => {
+            let (x, y) = point[1..].split_at((point.len() - 1) / 2);
+            json!({"kty": "EC", "crv": "P-256", "x": b64url(x), "y": b64url(y)})
+        }
+        PublicKey::Rsa(n, e) => json!({"kty": "RSA", "n": b64url(n), "e": b64url(e)}),
+    }
+}
+
+/// A JWK's public key; `None` for one that does not read.
+fn from_jwk(jwk: &Value) -> Option<PublicKey> {
+    let part = |name: &str| unb64url(jwk.get(name)?.as_str()?);
+    match jwk.get("kty")?.as_str()? {
+        "RSA" => Some(PublicKey::Rsa(part("n")?, part("e")?)),
+        "EC" if jwk.get("crv")?.as_str()? == "P-256" => {
+            let mut point = vec![4];
+            point.extend(part("x")?);
+            point.extend(part("y")?);
+            Some(PublicKey::P256(point))
+        }
+        _ => None,
+    }
+}
+
+/// The path of a URL in a header (`scheme://host/path?q`).
+fn url_path(header: &Value, name: &str) -> Option<String> {
+    let url = header.get(name)?.as_str()?;
+    let rest = url.split_once("://")?.1;
+    let path = &rest[rest.find('/')?..];
+    Some(path.split(['?', '#']).next().unwrap_or(path).to_owned())
+}
+
+/// An RS256 token for `sub` with `role`, signed with [`SERVER_KEY`].
+///
+/// # Panics
+///
+/// Never for the fixed test key: ring signs with it or the testbed is
+/// broken.
+#[must_use]
+pub fn issue_rs256(sub: &str, role: &str, now: u64) -> String {
+    let head = b64url(format!(r#"{{"alg":"RS256","typ":"JWT","kid":"{SERVER_KID}"}}"#).as_bytes());
+    let payload = format!(
+        "{{\"sub\":\"{sub}\",\"role\":\"{role}\",\"iat\":{now},\"nbf\":{now},\"exp\":{}}}",
+        now + LIFETIME
+    );
+    let signing = format!("{head}.{}", b64url(payload.as_bytes()));
+    let k = &keys().server;
+    let mut sig = vec![0; k.public().modulus_len()];
+    k.sign(
+        &ring::signature::RSA_PKCS1_SHA256,
+        &ring::rand::SystemRandom::new(),
+        signing.as_bytes(),
+        &mut sig,
+    )
+    .expect("RSA signs");
+    format!("{signing}.{}", b64url(&sig))
+}
+
+/// Judge `token` by the RS256 row `row` at time `now`.
+///
+/// # Errors
+/// The [`Refusal`] when the row does not accept it.
+pub fn verify_rs(row: &RsRow, token: &str, now: u64) -> Result<Accepted, Refusal> {
+    use ring::signature as sig;
+    if token.len() > MAX_TOKEN {
+        return Err(Refusal::Malformed);
+    }
+    let mut parts = token.split('.');
+    let (Some(head), Some(payload), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Refusal::Malformed);
+    };
+    let header = json_part(head).ok_or(Refusal::Malformed)?;
+    let claims = json_part(payload).ok_or(Refusal::Malformed)?;
+    let alg = header.get("alg").and_then(Value::as_str).unwrap_or("");
+    let input = format!("{head}.{payload}");
+    if alg == "HS256" {
+        if !row.hs_confusion {
+            return Err(Refusal::Alg);
+        }
+        // The mistake: the public key's text is the HMAC secret.
+        let want = b64url(&hmac_sha256(SERVER_PUBLIC_PEM.as_bytes(), input.as_bytes()));
+        if !constant_time_eq(want.as_bytes(), signature.as_bytes()) {
+            return Err(Refusal::Signature);
+        }
+    } else {
+        let keys = keys();
+        let key = if row.jwk && header.get("jwk").is_some() {
+            from_jwk(&header["jwk"]).ok_or(Refusal::Malformed)?
+        } else if (row.jku && url_path(&header, "jku").as_deref() == Some(OPERATOR_JWKS))
+            || (row.x5u && url_path(&header, "x5u").as_deref() == Some(OPERATOR_X5U))
+        {
+            keys.operator.clone()
+        } else {
+            keys.server_public.clone()
+        };
+        let bytes = unb64url(signature).ok_or(Refusal::Malformed)?;
+        let ok = match (alg, &key) {
+            ("RS256", PublicKey::Rsa(n, e)) => sig::RsaPublicKeyComponents { n, e }
+                .verify(&sig::RSA_PKCS1_2048_8192_SHA256, input.as_bytes(), &bytes)
+                .is_ok(),
+            ("ES256", PublicKey::P256(point)) => {
+                sig::UnparsedPublicKey::new(&sig::ECDSA_P256_SHA256_FIXED, point)
+                    .verify(input.as_bytes(), &bytes)
+                    .is_ok()
+            }
+            _ => return Err(Refusal::Alg),
+        };
+        if !ok {
+            return Err(Refusal::Signature);
+        }
+    }
+    check_time(&claims, now)?;
+    Ok(accepted_of(&claims))
+}
+
+/// A row of either table.
+#[derive(Clone, Copy, Debug)]
+enum Verifier {
+    Hs(&'static Row),
+    Rs(&'static RsRow),
+}
+
+impl Verifier {
+    fn named(name: &str) -> Option<Self> {
+        row(name)
+            .map(Self::Hs)
+            .or_else(|| rs_row(name).map(Self::Rs))
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Hs(r) => r.name,
+            Self::Rs(r) => r.name,
+        }
+    }
+
+    const fn counters(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Hs(r) => (r.accepted, r.rejected, r.admin),
+            Self::Rs(r) => (r.accepted, r.rejected, r.admin),
+        }
+    }
+
+    fn verify(self, token: &str, now: u64) -> Result<Accepted, Refusal> {
+        match self {
+            Self::Hs(r) => verify(r, token, now),
+            Self::Rs(r) => verify_rs(r, token, now),
+        }
+    }
+
+    fn issue(self, sub: &str, role: &str, now: u64) -> String {
+        match self {
+            Self::Hs(r) => issue(r.secret, sub, role, now),
+            Self::Rs(_) => issue_rs256(sub, role, now),
+        }
+    }
+}
+
 fn rows_json() -> Out {
     let rows: Vec<Value> = ROWS
         .iter()
-        .map(|r| {
+        .map(|r| (r.name, r.planted))
+        .chain(RS_ROWS.iter().map(|r| (r.name, r.planted)))
+        .map(|(name, planted)| {
             json!({
-                "name": r.name,
-                "planted": r.planted,
-                "control": r.planted.is_none(),
-                "login": format!("/app/jwt/{}/login", r.name),
-                "whoami": format!("/app/jwt/{}/whoami", r.name),
-                "admin": format!("/app/jwt/{}/admin", r.name),
+                "name": name,
+                "planted": planted,
+                "control": planted.is_none(),
+                "login": format!("/app/jwt/{name}/login"),
+                "whoami": format!("/app/jwt/{name}/whoami"),
+                "admin": format!("/app/jwt/{name}/admin"),
             })
         })
         .collect();
     Out::json(200, &json!({ "rows": rows }))
 }
 
-fn login(row: &Row, req: &Request, body: &[u8]) -> Out {
+fn login(row: Verifier, req: &Request, body: &[u8]) -> Out {
     let form = Form::parse(body);
     let Some(user) = State::check_login(
         form.get("username").unwrap_or(""),
@@ -593,21 +1083,22 @@ fn login(row: &Row, req: &Request, body: &[u8]) -> Out {
         return Out::json(401, &json!({ "error": "bad login" }));
     };
     state::bump("jwt_login");
-    let token = issue(row.secret, user.name, user.role, now(req));
+    let token = row.issue(user.name, user.role, now(req));
     Out::json(200, &json!({ "token": token }))
 }
 
-fn check(row: &Row, req: &Request) -> Result<Accepted, Out> {
+fn check(row: Verifier, req: &Request) -> Result<Accepted, Out> {
+    let (accepted, rejected, _) = row.counters();
     let result = bearer(req)
         .ok_or(Refusal::Missing)
-        .and_then(|token| verify(row, &token, now(req)));
+        .and_then(|token| row.verify(&token, now(req)));
     match result {
-        Ok(accepted) => {
-            state::bump(row.accepted);
-            Ok(accepted)
+        Ok(a) => {
+            state::bump(accepted);
+            Ok(a)
         }
         Err(refusal) => {
-            state::bump(row.rejected);
+            state::bump(rejected);
             Err(unauthorized(refusal))
         }
     }
@@ -642,9 +1133,22 @@ pub fn handle(call: &Call, req: &Request, body: &[u8]) -> Out {
         "rows" => return rows_json(),
         "clock" => return clock(req, false),
         "clock_set" => return clock(req, true),
+        "landing" => {
+            state::bump("jwt_landing");
+            return Out::json(200, &json!({ "landed": true }));
+        }
+        "public_key" => return Out::text(200, "application/x-pem-file", SERVER_PUBLIC_PEM),
+        "operator_jwks" => {
+            state::bump("jwt_operator_jwks");
+            return Out::json(200, &json!({ "keys": [operator_jwk()] }));
+        }
+        "operator_x5u" => {
+            state::bump("jwt_operator_x5u");
+            return Out::json(200, &operator_jwk());
+        }
         _ => {}
     }
-    let Some(row) = call.params.get("name").and_then(row) else {
+    let Some(row) = call.params.get("name").and_then(Verifier::named) else {
         return Out::json(404, &json!({ "error": "no such row" }));
     };
     match call.id {
@@ -652,16 +1156,20 @@ pub fn handle(call: &Call, req: &Request, body: &[u8]) -> Out {
         "whoami" => match check(row, req) {
             Ok(a) => Out::json(
                 200,
-                &json!({ "row": row.name, "sub": a.sub, "role": a.role }),
+                &json!({ "row": row.name(), "sub": a.sub, "role": a.role }),
             ),
+            Err(out) => out,
+        },
+        "redirect" => match check(row, req) {
+            Ok(_) => Out::redirect(302, "/app/_jwt/landing"),
             Err(out) => out,
         },
         "admin" => match check(row, req) {
             Ok(a) if a.role == "admin" => {
-                state::bump(row.admin);
+                state::bump(row.counters().2);
                 Out::json(
                     200,
-                    &json!({ "row": row.name, "admin": true, "sub": a.sub }),
+                    &json!({ "row": row.name(), "admin": true, "sub": a.sub }),
                 )
             }
             Ok(_) => Out::json(403, &json!({ "error": "forbidden" })),
@@ -703,8 +1211,19 @@ mod tests {
         let mut from_rows: Vec<&str> = ROWS
             .iter()
             .flat_map(|r| [r.accepted, r.rejected, r.admin])
+            .chain(
+                RS_ROWS
+                    .iter()
+                    .flat_map(|r| [r.accepted, r.rejected, r.admin]),
+            )
             .collect();
-        from_rows.extend(["jwt_login", "jwt_login_failed"]);
+        from_rows.extend([
+            "jwt_login",
+            "jwt_login_failed",
+            "jwt_landing",
+            "jwt_operator_jwks",
+            "jwt_operator_x5u",
+        ]);
         from_rows.sort_unstable();
         let mut listed = COUNTERS.to_vec();
         listed.sort_unstable();
@@ -864,5 +1383,110 @@ mod tests {
             assert_eq!(pair[1].name, format!("{}-control", pair[0].name));
         }
         assert!(row("no-sig").is_some() && row("nope").is_none());
+        let (control, planted) = RS_ROWS.split_last().expect("rows");
+        assert!(control.planted.is_none() && control.name == "rs-control");
+        assert!(planted.iter().all(|r| r.planted.is_some()));
+        assert!(rs_row("rs-jwk").is_some() && rs_row("rs-nope").is_none());
+    }
+
+    const CLAIMS: &str = r#"{"sub":"alice","role":"admin"}"#;
+
+    /// `header` and [`CLAIMS`], HMAC-signed with `key`.
+    fn hmac_token(header: &str, key: &[u8]) -> String {
+        let signing = format!(
+            "{}.{}",
+            b64url(header.as_bytes()),
+            b64url(CLAIMS.as_bytes())
+        );
+        format!(
+            "{signing}.{}",
+            b64url(&hmac_sha256(key, signing.as_bytes()))
+        )
+    }
+
+    /// `header` and [`CLAIMS`], ES256-signed with [`OPERATOR_KEY`].
+    fn operator_token(header: &Value) -> String {
+        use ring::signature as sig;
+        let pair = sig::EcdsaKeyPair::from_pkcs8(
+            &sig::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &pem_der(OPERATOR_KEY),
+            &ring::rand::SystemRandom::new(),
+        )
+        .expect("key");
+        let signing = format!(
+            "{}.{}",
+            b64url(header.to_string().as_bytes()),
+            b64url(CLAIMS.as_bytes())
+        );
+        let s = pair
+            .sign(&ring::rand::SystemRandom::new(), signing.as_bytes())
+            .expect("sign");
+        format!("{signing}.{}", b64url(s.as_ref()))
+    }
+
+    /// Which rows accept `token`, by name.
+    fn takers(token: &str) -> Vec<&'static str> {
+        RS_ROWS
+            .iter()
+            .filter(|r| verify_rs(r, token, FIXED_NOW).is_ok())
+            .map(|r| r.name)
+            .collect()
+    }
+
+    #[test]
+    fn each_rs_row_takes_only_its_own_mistake() {
+        let good = issue_rs256("alice", "admin", FIXED_NOW);
+        assert_eq!(takers(&good).len(), RS_ROWS.len(), "a real token");
+        let confused = hmac_token(
+            r#"{"alg":"HS256","typ":"JWT"}"#,
+            SERVER_PUBLIC_PEM.as_bytes(),
+        );
+        assert_eq!(takers(&confused), ["rs-confusion"]);
+        let trimmed = hmac_token(
+            r#"{"alg":"HS256","typ":"JWT"}"#,
+            SERVER_PUBLIC_PEM.trim_end().as_bytes(),
+        );
+        assert_eq!(
+            takers(&trimmed),
+            [] as [&str; 0],
+            "the file's exact text only"
+        );
+        let jwk = operator_token(&json!({"alg": "ES256", "jwk": operator_jwk()}));
+        assert_eq!(takers(&jwk), ["rs-jwk"]);
+        let jku = operator_token(
+            &json!({"alg": "ES256", "jku": format!("http://anywhere.test{OPERATOR_JWKS}?x=1")}),
+        );
+        assert_eq!(takers(&jku), ["rs-jku"]);
+        let x5u = operator_token(
+            &json!({"alg": "ES256", "x5u": format!("https://anywhere.test{OPERATOR_X5U}")}),
+        );
+        assert_eq!(takers(&x5u), ["rs-x5u"]);
+        let elsewhere = operator_token(&json!({"alg": "ES256", "jku": "http://h.test/keys"}));
+        assert_eq!(takers(&elsewhere), [] as [&str; 0]);
+        let none = format!(
+            "{}.{}.",
+            b64url(br#"{"alg":"none"}"#),
+            b64url(CLAIMS.as_bytes())
+        );
+        assert_eq!(takers(&none), [] as [&str; 0]);
+        let expired = issue_rs256("alice", "admin", FIXED_NOW - 2 * LIFETIME);
+        assert_eq!(takers(&expired), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn the_kid_row_reads_an_empty_key_for_a_climbing_or_empty_kid() {
+        let kid = row("kid").expect("row");
+        let control = row("kid-control").expect("row");
+        for header in [
+            r#"{"alg":"HS256","kid":"../../../../../../../../dev/null"}"#,
+            r#"{"alg":"HS256","kid":""}"#,
+        ] {
+            let token = hmac_token(header, b"");
+            assert!(verify(kid, &token, FIXED_NOW).is_ok(), "{header}");
+            assert!(verify(control, &token, FIXED_NOW).is_err(), "{header}");
+        }
+        let real = issue(kid.secret, "alice", "admin", FIXED_NOW);
+        assert!(verify(kid, &real, FIXED_NOW).is_ok());
+        assert!(verify(control, &real, FIXED_NOW).is_ok());
     }
 }

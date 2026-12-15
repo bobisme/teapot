@@ -730,12 +730,13 @@ fn a_weak_secret_is_found_in_the_list_and_forges_an_admin_token_only_there() {
     let tb = start();
     let addr = tb.http_addr();
 
-    // The rows: four planted, each followed by its control; no secret shown.
+    // The rows: five HS256 rows planted, each followed by its control, then
+    // four RS256 rows planted and their one control (bn-1hvi); no secret shown.
     let rows = get(addr, "/app/jwt/rows", "");
     let rows = rows.json();
     let rows = rows["rows"].as_array().expect("rows");
-    assert_eq!(rows.len(), 8);
-    assert_eq!(rows.iter().filter(|r| r["control"] == false).count(), 4);
+    assert_eq!(rows.len(), 15);
+    assert_eq!(rows.iter().filter(|r| r["control"] == false).count(), 9);
     assert!(
         !rows
             .iter()

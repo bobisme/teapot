@@ -1363,8 +1363,8 @@ pub const TOPICS: &[Topic] = &[
     // bn-1645: `tokens` (later token bones add steps to it).
     Topic {
         name: "tokens",
-        title: "Decode, edit, sign and crack a JWT from a flow or from text",
-        summary: "read a token's header and claims, unverified, pick one when a flow holds several, change it, sign it with your own key and look for its HMAC secret in your word list",
+        title: "Decode, edit, sign, crack and attack a JWT from a flow or from text",
+        summary: "read a token's header and claims, unverified, pick one when a flow holds several, change it, sign it with your own key, look for its HMAC secret in your word list and send the known forgeries to see which the endpoint accepts",
         steps: &[
             step(
                 "Decode a token you have (or `-` for standard input, @FILE for a file). Nothing is verified: the output says UNVERIFIED, and the signature is shown only as its size",
@@ -1393,6 +1393,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot token crack --from @last --wordlist words.txt --json",
             ),
             // bn-1hvi: token attack step.
+            step(
+                "Send the known forgeries (alg none, the signature removed, kid injection; key confusion with the server's public key, an expired exp with its key, jwk, jku and x5u with your own key) in place of the flow's token. Give an oracle; --plan lists the cases and the sends. The token as recorded must be accepted and a non-token refused first; a changed signature accepted too is one finding (signature-not-verified), and anything else sends nothing more",
+                "teapot token attack @last --accept-status 200 --plan",
+            ),
             // bn-2r2w: token --apply step.
         ],
     },

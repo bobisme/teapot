@@ -611,7 +611,7 @@ fn remote_dir(dir: &Path) -> Result<String, CommandError> {
 /// [`ArgHint::path`]: teapot_api::registry::ArgHint::path
 pub const READ_HERE: &[(&str, &[&str])] = {
     use teapot_api::commands::{
-        decode, flows_replay, intercept, sessions, token, token_crack, token_edit,
+        decode, flows_replay, intercept, sessions, token, token_attack, token_crack, token_edit,
     };
     &[
         (flows_replay::NAME, &["request"]),
@@ -621,6 +621,7 @@ pub const READ_HERE: &[(&str, &[&str])] = {
         (token_edit::EDIT, &["token"]),
         (token_edit::SIGN, &["token", "key"]),
         (token_crack::CRACK, &["token"]),
+        (token_attack::NAME, &["public_key", "key", "own_key"]),
         (decode::DECODE, &["text"]),
         (decode::ENCODE, &["text"]),
     ]

@@ -256,10 +256,16 @@ mod registry_tests {
     /// Commands that originate traffic but deliberately cannot carry a
     /// session. Doctor constructs a fresh empty GET and must never turn a
     /// diagnostic into a credentialed request.
-    const SENDS_WITHOUT_SESSION: &[(&str, &str)] = &[(
-        "doctor",
-        "doctor target sends a fresh header-minimal GET and deliberately never applies project or named session credentials",
-    )];
+    const SENDS_WITHOUT_SESSION: &[(&str, &str)] = &[
+        (
+            "doctor",
+            "doctor target sends a fresh header-minimal GET and deliberately never applies project or named session credentials",
+        ),
+        (
+            "token.attack",
+            "sends one flow's request as recorded with a forged token in place of its own: the token under test is the credential, so no session may replace it or add another (bn-1hvi)",
+        ),
+    ];
 
     #[test]
     fn the_senders_that_are_not_commands_are_explicit() {

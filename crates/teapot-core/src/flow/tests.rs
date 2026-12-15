@@ -243,6 +243,13 @@ fn active_origins_are_teapots_payload_traffic() {
     let names: Vec<&str> = Origin::ACTIVE.iter().map(|o| o.as_str()).collect();
     assert_eq!(
         names,
-        ["scan", "fuzz", "race", "minimise", "params-discover"]
+        [
+            "scan",
+            "fuzz",
+            "race",
+            "minimise",
+            "params-discover",
+            "token-attack"
+        ]
     );
 }

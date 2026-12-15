@@ -1657,6 +1657,13 @@ const COVERAGE: &[(&str, &str, &str)] = &[
         "teapot-engine/tests/lab/m6_5_params_discover.rs",
         "a_stop_ends_the_run_within_the_estimate",
     ),
+    // bn-1hvi: the controls and cases are the job's budget; a stop and the
+    // pass end it, counted at the peer.
+    (
+        "token.attack",
+        "teapot-engine/tests/lab/m6_5_token_attack.rs",
+        "a_stop_sends_nothing_further",
+    ),
 ];
 
 #[test]

@@ -157,6 +157,9 @@ mod m6_5_api_crawl;
 // bn-2bvs (notes/m6-5-layout.md): the params discover job.
 #[path = "lab/m6_5_params_discover.rs"]
 mod m6_5_params_discover;
+// bn-1hvi (notes/m6-5-layout.md): the token attack job.
+#[path = "lab/m6_5_token_attack.rs"]
+mod m6_5_token_attack;
 #[path = "lab/m6_ws_intercept.rs"]
 mod m6_ws_intercept;
 #[path = "lab/pass_watch.rs"]

@@ -1198,6 +1198,14 @@ expression: pretty(&listing)
       "summary": "Look for a JWT's HMAC secret in your word list, offline"
     },
     {
+      "command": "token attack",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "token.attack",
+      "streaming": false,
+      "summary": "Send the known JWT forgeries to one flow's endpoint and see which it accepts"
+    },
+    {
       "command": "baselines save",
       "destructive": 1,
       "effect": "mutating",

@@ -556,6 +556,104 @@ pub fn find(request: Message<'_>, response: Option<Message<'_>>) -> Found {
     found
 }
 
+/// Why a request may still carry a token after its copies were replaced
+/// ([`left_in`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Left {
+    /// A copy of the token, where [`find`] met it (its [`Occurrence::at`]:
+    /// every wire name in it went through [`wire_label`]).
+    Copy(String),
+    /// A part the search could not read whole ([`Found::gaps`]), so a copy
+    /// may be in it.
+    Unchecked(Gap),
+}
+
+/// Whether `request` still holds `text`, in any view [`find`] reads.
+///
+/// Each header's name and value, the path, the query, the body:
+/// percent-decoded once, JSON strings unescaped, the body as the caller
+/// decoded it.
+///
+/// The one test of where a token appears, so it cannot disagree with the
+/// search that took the token (bn-1hvi review cr-1z5my4): a copy is
+/// [`Left::Copy`]; a part the search could not read whole (a body cut,
+/// still encoded, open, past [`MAX_BODY_SCAN`], JSON that does not parse,
+/// more than [`MAX_OCCURRENCES`] tokens) is [`Left::Unchecked`]: it may
+/// hold one, so it is never taken as clean. A token the decoder refuses
+/// for its JSON is another token, not this one, and does not count.
+///
+/// # Errors
+///
+/// [`Left`], the first copy met, else the first gap.
+pub fn left_in(request: Message<'_>, text: &str) -> Result<(), Left> {
+    let found = find(request, None);
+    if let Some(copy) = found.occurrences.iter().find(|o| o.text == text) {
+        return Err(Left::Copy(copy.at.clone()));
+    }
+    found
+        .gaps()
+        .iter()
+        .find(|g| !matches!(g, Gap::Refused(_)))
+        .map_or(Ok(()), |gap| Err(Left::Unchecked(*gap)))
+}
+
+/// What output shows in place of a part of a field that holds a token.
+pub const TOKEN_SHOWN: &str = "(token)";
+
+/// What output shows for a field that holds a token [`withhold_text`]
+/// cannot cut out by its parts.
+pub const FIELD_WITHHELD: &str = "(withheld: holds a token)";
+
+/// Whether `bytes` holds a token (or a window the decoder refuses for its
+/// JSON) in any view [`field`] reads: percent-decoded once, then as it is.
+fn holds_token(bytes: &[u8]) -> bool {
+    views(bytes)
+        .iter()
+        .any(|view| scan_text(view, |_, _, _| ControlFlow::Break(())).is_break())
+}
+
+/// A field from the wire or the command line as output may show it.
+///
+/// A path, a URL, a method, a location: every part of it in which the
+/// token search finds a token, in any view it reads (percent-decoded once,
+/// so a path segment with `%2E` for its dots too), is [`TOKEN_SHOWN`].
+///
+/// Parts are split at `/ ? & ; = # ,` and white space, so a path segment
+/// or a query value goes whole. When a token is still found after that
+/// (one written across a split), the whole field is [`FIELD_WITHHELD`]:
+/// fail closed. The one withholding function of `token attack`'s output
+/// (bn-1hvi review cr-1z5my4).
+#[must_use]
+pub fn withhold_text(text: &str) -> String {
+    if !holds_token(text.as_bytes()) {
+        return text.to_owned();
+    }
+    let split = |c: char| matches!(c, '/' | '?' | '&' | ';' | '=' | '#' | ',') || c.is_whitespace();
+    let mut out = String::with_capacity(text.len());
+    let mut part = String::new();
+    let flush = |part: &mut String, out: &mut String| {
+        if holds_token(part.as_bytes()) {
+            out.push_str(TOKEN_SHOWN);
+        } else {
+            out.push_str(part);
+        }
+        part.clear();
+    };
+    for c in text.chars() {
+        if split(c) {
+            flush(&mut part, &mut out);
+            out.push(c);
+        } else {
+            part.push(c);
+        }
+    }
+    flush(&mut part, &mut out);
+    if holds_token(out.as_bytes()) {
+        return FIELD_WITHHELD.to_owned();
+    }
+    out
+}
+
 /// Why no one token was picked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectError {
@@ -1591,5 +1689,126 @@ mod tests {
             let _ = find(request(&h, Some(target.as_bytes()), Some(&b)), None);
             let _ = wire_label(&b);
         }
+    }
+
+    /// bn-1hvi review cr-1z5my4 (th-2n811x): a copy left in a request is
+    /// found in every view the search reads, and a part it cannot read is
+    /// never taken as clean.
+    #[test]
+    fn a_copy_left_in_a_request_is_found_in_every_view() {
+        let t = token(
+            r#"{"alg":"HS256"}"#,
+            r#"{"sub":"alice-left"}"#,
+            b"signature!",
+        );
+        let encoded = t.replace('.', "%2E");
+        let escaped = t.replace('.', "\\u002e");
+        let placed = headers(&[("Authorization", "Bearer AZaz09-_AZaz09-_")]);
+        assert_eq!(
+            left_in(request(&placed, Some(b"/me"), Some(b"a=1")), &t),
+            Ok(())
+        );
+        let form = format!("t={encoded}");
+        let json = format!("{{\"t\":\"{escaped}\"}}");
+        let raw = format!("t={t}");
+        for (body, at) in [
+            (form.as_str(), "request body field t"),
+            (json.as_str(), "request body json t"),
+            (raw.as_str(), "request body field t"),
+        ] {
+            assert_eq!(
+                left_in(request(&placed, Some(b"/me"), Some(body.as_bytes())), &t),
+                Err(Left::Copy(at.to_owned())),
+                "{body}"
+            );
+        }
+        let path = format!("/{encoded}");
+        assert_eq!(
+            left_in(request(&placed, Some(path.as_bytes()), None), &t),
+            Err(Left::Copy("request path".to_owned()))
+        );
+        let query = format!("/me?next={encoded}");
+        assert_eq!(
+            left_in(request(&placed, Some(query.as_bytes()), None), &t),
+            Err(Left::Copy("request query next".to_owned()))
+        );
+        let named = headers(&[("Authorization", "Bearer x"), (t.as_str(), "1")]);
+        assert_eq!(
+            left_in(request(&named, Some(b"/"), None), &t),
+            Err(Left::Copy("request header name".to_owned()))
+        );
+        // Another token is not a copy of this one.
+        let other = token(r#"{"alg":"HS256"}"#, r#"{"sub":"bob-left"}"#, b"signature!");
+        let path = format!("/{other}");
+        assert_eq!(
+            left_in(request(&placed, Some(path.as_bytes()), None), &t),
+            Ok(())
+        );
+        // A part not read whole may hold one.
+        let mut cut = request(&placed, Some(b"/"), Some(b"a=1"));
+        cut.body_whole = false;
+        assert_eq!(
+            left_in(cut, &t),
+            Err(Left::Unchecked(Gap::BodyNotWhole("request")))
+        );
+        let mut open = request(&placed, Some(b"/"), None);
+        open.pending = true;
+        assert_eq!(left_in(open, &t), Err(Left::Unchecked(Gap::BodyPending)));
+        assert_eq!(
+            left_in(request(&placed, Some(b"/"), Some(b"{\"t\": ")), &t),
+            Err(Left::Unchecked(Gap::JsonUnreadable("request")))
+        );
+        // A copy is named before a gap.
+        let mut both = request(&placed, Some(path.as_bytes()), Some(raw.as_bytes()));
+        both.body_whole = false;
+        assert_eq!(
+            left_in(both, &t),
+            Err(Left::Copy("request body field t".to_owned()))
+        );
+    }
+
+    /// bn-1hvi review cr-1z5my4 (th-3u5h83): a field shown never holds a
+    /// token, whatever view hides it.
+    #[test]
+    fn a_field_shown_never_holds_a_token_in_any_view() {
+        let t = token(
+            r#"{"alg":"HS256"}"#,
+            r#"{"sub":"alice-shown"}"#,
+            b"signature!",
+        );
+        let encoded = t.replace('.', "%2E");
+        let lower = t.replace('.', "%2e");
+        for plain in ["/api/me?x=1", "GET", "request header authorization", ""] {
+            assert_eq!(withhold_text(plain), plain);
+        }
+        for (field, want) in [
+            (format!("/api/{encoded}/x"), "/api/(token)/x"),
+            (format!("/api/{lower}"), "/api/(token)"),
+            (
+                format!("/api?access_token={t}&x=1"),
+                "/api?access_token=(token)&x=1",
+            ),
+            (
+                format!("https://keys.test/{encoded}.json"),
+                "https://keys.test/(token)",
+            ),
+            (format!("/a,{t};b"), "/a,(token);b"),
+        ] {
+            let shown = withhold_text(&field);
+            assert_eq!(shown, want, "{field}");
+            assert!(!holds_token(shown.as_bytes()), "{shown}");
+        }
+        // A token the parts cannot cut out (padding read as `=`): the whole
+        // field is withheld.
+        // A 14-byte header is 19 characters: one `=` of padding.
+        let odd = token(
+            r#"{"alg":"none"}"#,
+            r#"{"sub":"alice-shown"}"#,
+            b"signature!",
+        );
+        let dot = odd.find('.').expect("dot");
+        let padded = format!("{}=.{}", &odd[..dot], &odd[dot + 1..]);
+        assert!(decode(&padded).is_ok());
+        assert_eq!(withhold_text(&format!("/x/{padded}")), FIELD_WITHHELD);
     }
 }

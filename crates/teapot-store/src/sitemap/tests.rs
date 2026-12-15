@@ -922,6 +922,37 @@ fn a_comparison_s_own_sends_are_not_their_session_s_traffic() {
     assert_eq!(all[0].count, 2);
 }
 
+/// bn-1hvi: a `token attack` control or case is not folded: its forged
+/// token's query parameter never reaches `params`, and it counts on no
+/// node.
+#[test]
+fn a_token_attack_send_adds_no_parameter() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    store(&tx, &get("/me?period=daily", 200));
+    let mut case = get("/me?period=daily&access_token=e30.e30.", 401);
+    case.origin = Origin::TokenAttack;
+    store(&tx, &case);
+    let follower = start_follower(&dir, &acquired, &writer, fast());
+    drain(&writer, &follower);
+    follower.shutdown();
+    writer.shutdown().expect("writer");
+    let conn = open_read(&dir).expect("read");
+    let all = nodes(&conn, &NodeQuery::default()).expect("nodes");
+    assert_eq!(all.len(), 1, "no node of the case's shape: {all:?}");
+    assert_eq!(all[0].count, 1, "the case counts on no node");
+    assert_eq!(all[0].statuses.len(), 1, "{:?}", all[0].statuses);
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM params ORDER BY name")
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(names, ["period"]);
+}
+
 /// bn-2bvs: a `params discover` probe is not folded: none of its
 /// parameters (the candidate names it guessed, beside the reference's own)
 /// reaches `params`, and it makes no node of its own shape (the guessed

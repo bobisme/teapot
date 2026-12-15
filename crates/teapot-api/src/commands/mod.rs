@@ -71,6 +71,8 @@ pub mod sitemap;
 pub mod stop;
 // bn-1645: token decode (later token bones add their own files).
 pub mod token;
+// bn-1hvi: token attack.
+pub mod token_attack;
 // bn-1r3d: token crack.
 pub mod token_crack;
 // bn-2znx: token edit|sign.
@@ -310,6 +312,7 @@ pub const ALL: &[Describe] = &[
     // bn-1r3d: token crack.
     CommandInfo::of::<token_crack::TokenCrack>,
     // bn-1hvi: token attack.
+    CommandInfo::of::<token_attack::TokenAttack>,
     // bn-i3c1: baselines save|list|show|export|import.
     CommandInfo::of::<baselines::BaselinesSave>,
     CommandInfo::of::<baselines::BaselinesList>,

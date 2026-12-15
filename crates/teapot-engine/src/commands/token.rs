@@ -254,6 +254,50 @@ fn body(
         }))
 }
 
+/// A flow's request as the token search reads it: its body decoded (at
+/// most [`MAX_BODY_SCAN`] bytes), whether that is the whole body, and
+/// whether more may arrive. The one reading of it, so `token attack`'s test
+/// of where a token is left (`select::left_in`) reads what `--from` read.
+pub(crate) struct RequestView {
+    body: Option<Vec<u8>>,
+    whole: bool,
+    pending: bool,
+}
+
+impl RequestView {
+    /// Reads flow `id`'s request body.
+    pub(crate) fn of(
+        reader: &FlowReader,
+        id: FlowId,
+        flow: &teapot_core::flow::Flow,
+    ) -> Result<Self, CommandError> {
+        let (body, whole) = body(reader, id, MessageKind::Request)?;
+        // More may arrive while the flow is not finished, or while a message
+        // with a body section has no stored piece of it (review cr-2k9x6g).
+        let pending = !flow.state.is_final() || (flow.request.body.is_some() && body.is_none());
+        Ok(Self {
+            body,
+            whole,
+            pending,
+        })
+    }
+
+    /// The search's view of the request with these headers and target.
+    pub(crate) fn message<'a>(
+        &'a self,
+        headers: &'a teapot_core::flow::Headers,
+        target: Option<&'a [u8]>,
+    ) -> Message<'a> {
+        Message {
+            headers,
+            target,
+            body: self.body.as_deref(),
+            body_whole: self.whole,
+            pending: self.pending,
+        }
+    }
+}
+
 async fn from_flow(
     ctx: &(impl ProjectCtx + Settle),
     from: &str,
@@ -269,23 +313,15 @@ async fn from_flow(
         CommandError::usage("no-such-flow", format!("flow {id} does not exist"))
             .with_fix("teapot flows list")
     })?;
-    let (request_body, request_whole) = body(&reader, id, MessageKind::Request)?;
+    let request = RequestView::of(&reader, id, &flow)?;
     let (response_body, response_whole) = match flow.response {
         Some(_) => body(&reader, id, MessageKind::Response)?,
         None => (None, true),
     };
     let target = flow.request.line.as_ref().map(|l| l.target.as_bytes());
-    // More may arrive while the flow is not finished, or while a message
-    // with a body section has no stored piece of it (review cr-2k9x6g).
     let open = !flow.state.is_final();
     let found = select::find(
-        Message {
-            headers: &flow.request.headers,
-            target,
-            body: request_body.as_deref(),
-            body_whole: request_whole,
-            pending: open || (flow.request.body.is_some() && request_body.is_none()),
-        },
+        request.message(&flow.request.headers, target),
         flow.response.as_ref().map(|r| Message {
             headers: &r.headers,
             target: None,

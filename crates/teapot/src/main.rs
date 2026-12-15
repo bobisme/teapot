@@ -198,6 +198,10 @@ fn read_inputs(command: &str, args: &mut serde_json::Value) -> Result<(), Comman
     if command == teapot_api::commands::token_edit::SIGN {
         teapot_api::commands::token_edit::resolve_sign_input(args, &mut std::io::stdin().lock())?;
     }
+    // bn-1hvi: token attack reads --public-key, --key and --own-key here.
+    if command == teapot_api::commands::token_attack::NAME {
+        teapot_api::commands::token_attack::resolve_input(args, &mut std::io::stdin().lock())?;
+    }
     Ok(())
 }
 

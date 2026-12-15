@@ -78,6 +78,11 @@ name_enum! {
         // observations: the site-map follower folds none of its parameters.
         /// A request of `params discover` (bn-2bvs).
         ParamsDiscover = "params-discover",
+        // bn-1hvi: a control or a case of `token attack`. Like a
+        // `params discover` probe, its forged tokens are not observations:
+        // the site-map follower folds none of it.
+        /// A request of `token attack` (bn-1hvi).
+        TokenAttack = "token-attack",
     }
 }
 
@@ -92,6 +97,7 @@ impl Origin {
         Self::Race,
         Self::Minimise,
         Self::ParamsDiscover,
+        Self::TokenAttack,
     ];
 
     /// True for an origin in [`Self::ACTIVE`].
@@ -99,7 +105,12 @@ impl Origin {
     pub const fn is_active(self) -> bool {
         matches!(
             self,
-            Self::Scan | Self::Fuzz | Self::Race | Self::Minimise | Self::ParamsDiscover
+            Self::Scan
+                | Self::Fuzz
+                | Self::Race
+                | Self::Minimise
+                | Self::ParamsDiscover
+                | Self::TokenAttack
         )
     }
 }
@@ -197,6 +208,7 @@ mod tests {
                 "minimise",
                 "clearance-solve",
                 "params-discover",
+                "token-attack",
             ]
         );
     }

@@ -1,0 +1,670 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "Methods": {
+        "description": "Which methods are sent.",
+        "oneOf": [
+          {
+            "const": "get",
+            "description": "`GET` and `HEAD` only.",
+            "type": "string"
+          },
+          {
+            "const": "all",
+            "description": "Every method: state-changing requests go out again (level 2).",
+            "type": "string"
+          }
+        ]
+      },
+      "TokenAttackArgs": {
+        "description": "Arguments of `teapot token attack`.",
+        "properties": {
+          "accept_body": {
+            "default": null,
+            "description": "Accepted when the answer's body holds this text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accept_header": {
+            "default": null,
+            "description": "Accepted when the answer has this header: `Name`, or `Name: text`\nfor one whose value holds the text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accept_status": {
+            "default": null,
+            "description": "Accepted when the status is one of these, comma-separated\n(`200,204`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flow": {
+            "description": "The reference flow, whose request carries the token: an ID, `@last`,\n`@-n` or `@sel`.",
+            "type": "string"
+          },
+          "jku": {
+            "default": null,
+            "description": "The URL of your key set (JWKS) holding --own-key's public half, put\nin the `jku` case. It must be in scope; teapot never fetches it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "default": null,
+            "description": "The key the server signs with, if you have it (`@FILE`): the\n`exp:expired` case is signed with it.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "writeOnly": true,
+            "x-teapot-secret": true
+          },
+          "methods": {
+            "$ref": "#/$defs/Methods",
+            "default": "get",
+            "description": "`get` (default): only a GET or HEAD request. `all`: any method;\nevery control and case repeats the request."
+          },
+          "occurrence": {
+            "default": null,
+            "description": "Which token of the flow, from 1, when it holds more than one (as\n`token decode` numbers them).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "oracle": {
+            "default": null,
+            "description": "`reference`: a token is accepted when the answer's status class is\nthat of the flow's own recorded answer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "own_key": {
+            "default": null,
+            "description": "Your own RSA or EC private key, PEM (`@FILE`): the `jwk`, `jku` and\n`x5u` cases are signed with it.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "writeOnly": true,
+            "x-teapot-secret": true
+          },
+          "plan": {
+            "default": false,
+            "description": "List the cases, the ones skipped and why, and the sends beside the\nunits left; send nothing.",
+            "type": "boolean"
+          },
+          "public_key": {
+            "default": null,
+            "description": "The server's RSA or EC public key, PEM (`@FILE`): the key-confusion\ncases sign with its text as an HMAC secret. Never fetched.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "writeOnly": true,
+            "x-teapot-secret": true
+          },
+          "x5u": {
+            "default": null,
+            "description": "The URL of your certificate for --own-key, put in the `x5u` case. It\nmust be in scope; teapot never fetches it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "flow"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/TokenAttackArgs"
+  },
+  "command": "token attack",
+  "destructive": 2,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "token.attack",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CaseResult": {
+        "description": "One case: what it tests and how it ended.",
+        "properties": {
+          "check": {
+            "description": "The check its finding is (`token.alg-none`, ...).",
+            "type": "string"
+          },
+          "finding": {
+            "description": "The finding an accepted case recorded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "flow": {
+            "description": "The flow that sent it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "key_url": {
+            "description": "The URL its `jku` or `x5u` header names.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mistake": {
+            "description": "The mistake an accepted case shows.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Its name (`alg:none`, `key-confusion`, `kid:traversal`, ...).",
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`planned` (`--plan`), `accepted`, `rejected`, `blocked` or\n`inconclusive`.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it is blocked or inconclusive: `off-scope`, `challenged`,\n`controls-disagree`, `signature-not-verified`, `valid-not-accepted`,\n`non-token-accepted`, `invalid-mixed`, `stopped`, `pass-stop`, `budget`,\n`send-refused`, `outcome-unknown`, `inherited-key-url-off-scope`.\nNull otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "Its answer's status.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "check",
+          "mistake",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "Controls": {
+        "description": "The controls' flows and what they said.",
+        "properties": {
+          "each": {
+            "description": "Sends of each kind.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finding": {
+            "description": "The `token.signature-not-verified` finding.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "invalid": {
+            "description": "The invalid controls' flows (the signature changed).",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "invalid_accepted": {
+            "description": "How many of them the oracle accepted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "non_token": {
+            "description": "The non-token controls' flows (base64url text of the token's length,\nno dots: not a JWT).",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "non_token_accepted": {
+            "description": "How many of them the oracle accepted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Why they are inconclusive: `valid-not-accepted`,\n`non-token-accepted` or `invalid-mixed`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "valid": {
+            "description": "The valid controls' flows (the token as recorded).",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "valid_accepted": {
+            "description": "How many of them the oracle accepted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verdict": {
+            "description": "`agree` (valid accepted, invalid and non-token refused: the cases\nare sent), `signature-not-verified` (valid and invalid accepted,\nnon-token refused: one finding, no case sent), `inconclusive`, or\nnull when they did not all come back.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "each",
+          "valid",
+          "valid_accepted",
+          "invalid",
+          "invalid_accepted",
+          "non_token",
+          "non_token_accepted"
+        ],
+        "type": "object"
+      },
+      "SkippedCase": {
+        "description": "A case not built, and why.",
+        "properties": {
+          "name": {
+            "description": "Its name.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "`needs-public-key`, `not-asymmetric`, `same-as-given`, `needs-key`,\n`needs-own-key`, `needs-jku` or `needs-x5u`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "TokenAttacked": {
+        "description": "What `token attack` did, or with `--plan` would do.",
+        "properties": {
+          "alg": {
+            "description": "Its `alg`, a JWS name or `other`. Unverified.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cases": {
+            "description": "Every case built, in order.",
+            "items": {
+              "$ref": "#/$defs/CaseResult"
+            },
+            "type": "array"
+          },
+          "controls": {
+            "$ref": "#/$defs/Controls",
+            "description": "The controls."
+          },
+          "copies": {
+            "description": "Copies of the token the request carries (each one replaced).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "end": {
+            "description": "`completed` (also when the controls show `signature-not-verified`),\n`inconclusive` (the controls cannot tell accepted from rejected) or why the\nrun ended early (`stopped`, `pass-stop`, `budget`, `send-refused`,\n`challenged`, `outcome-unknown`, `inherited-key-url-off-scope`); null\nwith `--plan`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "estimate": {
+            "description": "The most requests the run sends (controls and every case that can be\nsent), and the job's request budget.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flow": {
+            "description": "The reference flow.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job": {
+            "description": "The job; null with `--plan`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "location": {
+            "description": "Where it is, as `token decode` names it.",
+            "type": "string"
+          },
+          "method": {
+            "description": "Its method.",
+            "type": "string"
+          },
+          "occurrence": {
+            "description": "The token's number among the flow's tokens.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "oracle": {
+            "description": "The oracle, in words.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Its path and query, as captured (at most 200 characters, the token\nmasked).",
+            "type": "string"
+          },
+          "plan": {
+            "description": "Nothing was sent.",
+            "type": "boolean"
+          },
+          "sent": {
+            "description": "Requests written.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped": {
+            "description": "The cases not built, and why.",
+            "items": {
+              "$ref": "#/$defs/SkippedCase"
+            },
+            "type": "array"
+          },
+          "state": {
+            "description": "`planned` (`--plan`), or the job's end state: `completed`,\n`stopped`, `pass-stop`, `budget`, `failed`.",
+            "type": "string"
+          },
+          "summary": {
+            "description": "One line: `accepted alg:none, signature-removed; 7 rejected`.",
+            "type": "string"
+          },
+          "units": {
+            "description": "Sends that count against a ceiling: with `--plan` the estimate;\nafter a run, the sends made.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_left": {
+            "description": "Units of the pass's `requests` ceiling left; null when the pass has\nno `requests` ceiling.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "within_ceiling": {
+            "description": "Whether `units` fits the ceiling left; null when not metered.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "plan",
+          "flow",
+          "method",
+          "path",
+          "occurrence",
+          "location",
+          "copies",
+          "oracle",
+          "estimate",
+          "units",
+          "sent",
+          "controls",
+          "cases",
+          "skipped",
+          "summary"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "attacked": {
+        "$ref": "#/$defs/TokenAttacked"
+      }
+    },
+    "required": [
+      "attacked",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Send the known JWT forgeries to one flow's endpoint and see which it accepts"
+}
