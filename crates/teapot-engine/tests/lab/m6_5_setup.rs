@@ -27,7 +27,7 @@
 //!   namespace).
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,6 +49,7 @@ use teapot_engine::relay::loop_guard::OwnListeners;
 use teapot_engine::runtime::{self, RuntimeSettings};
 use teapot_engine::setup_listener::{OpenRequest, SetupEnv, SetupListener};
 use teapot_store::project::ProjectDir;
+use teapot_test_support::refused::RefusedPort;
 use time::OffsetDateTime;
 
 /// A hang guard for every wait here, not a performance bound.
@@ -210,14 +211,6 @@ fn refused_soon(addr: SocketAddr) -> bool {
         std::thread::sleep(Duration::from_millis(20));
     }
     false
-}
-
-fn free_port(ip: &str) -> u16 {
-    TcpListener::bind((ip, 0))
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
 }
 
 fn ipv6_loopback() -> bool {
@@ -399,7 +392,10 @@ fn the_page_and_the_certificate_are_served_by_the_direct_url_and_nothing_else() 
 fn no_spelling_of_a_wildcard_binds_and_a_mapped_address_is_its_ipv4_address() {
     let root = tempfile::tempdir().expect("tempdir");
     let running = Running::start(root.path(), &Start::default());
-    let port = free_port("0.0.0.0");
+    // A port held on the wildcard for the test (bn-sby1): a refused address
+    // never reaches a bind, and one that did would fail on the held port.
+    let held = RefusedPort::on(Ipv4Addr::UNSPECIFIED.into());
+    let port = held.port();
     for address in [
         format!("0.0.0.0:{port}"),
         format!("[::]:{port}"),
@@ -424,19 +420,17 @@ fn no_spelling_of_a_wildcard_binds_and_a_mapped_address_is_its_ipv4_address() {
             .setup(&json!({"address": address}))
             .expect_err(&address);
         assert_eq!(refused.reason(), "invalid-address", "{address}");
-        // Nothing listens on the port, on either family.
-        TcpListener::bind(("0.0.0.0", port)).expect("nothing on 0.0.0.0");
-        if ipv6_loopback() {
-            TcpListener::bind(("::", port)).expect("nothing on ::");
-        }
+        // Nothing listens on the port.
+        held.assert_refusing();
     }
     assert_eq!(running.status()["setup"]["active"], false);
 
-    let port = free_port("127.0.0.1");
-    let reply = running.setup_ok(&json!({"address": format!("[::ffff:127.0.0.1]:{port}")}));
+    // Port 0: the listener takes a port and the URL reports it.
+    let reply = running.setup_ok(&json!({"address": "[::ffff:127.0.0.1]:0"}));
     let url = reply["url"].as_str().expect("url");
     let (addr, path) = split_url(url);
-    assert_eq!(addr.to_string(), format!("127.0.0.1:{port}"), "{url}");
+    assert_eq!(addr.ip().to_string(), "127.0.0.1", "{url}");
+    assert_ne!(addr.port(), 0, "{url}");
     assert_eq!(reply["address"], addr.to_string());
     assert_eq!(running.status()["setup"]["address"], addr.to_string());
     assert_eq!(status_of(&get(addr, &path)), 200);
@@ -484,17 +478,14 @@ fn ipv6_is_served_on_a_bracketed_url() {
     }
     let root = tempfile::tempdir().expect("tempdir");
     let running = Running::start(root.path(), &Start::default());
-    let port = free_port("::1");
-    let reply = running.setup_ok(&json!({"address": format!("[::1]:{port}")}));
+    let reply = running.setup_ok(&json!({"address": "[::1]:0"}));
     let url = reply["url"].as_str().expect("url");
-    assert!(url.starts_with(&format!("http://[::1]:{port}/")), "{url}");
     let (addr, path) = split_url(url);
+    assert!(url.starts_with("http://[::1]:"), "{url}");
+    assert!(addr.is_ipv6() && addr.port() != 0, "{url}");
     assert_eq!(status_of(&get(addr, &path)), 200);
     assert_eq!(status_of(&get(addr, &format!("{path}ca.crt"))), 200);
-    assert_eq!(
-        running.status()["setup"]["address"],
-        format!("[::1]:{port}")
-    );
+    assert_eq!(running.status()["setup"]["address"], addr.to_string());
     running.stop();
 }
 
@@ -523,13 +514,14 @@ fn under_enforcement_it_is_refused_and_nothing_is_bound() {
             ..Start::default()
         },
     );
-    let port = free_port("127.0.0.1");
+    // Held, not found: a bind of it would fail (bn-sby1).
+    let held = RefusedPort::new();
     // Unconfirmed too: the refusal comes before the question.
     for confirmation in [Confirmation::Yes, Confirmation::None] {
         let error = running
             .call_as(
                 "proxy.setup",
-                &json!({"address": format!("127.0.0.1:{port}")}),
+                &json!({"address": held.addr().to_string()}),
                 confirmation,
             )
             .expect_err("refused under enforcement");
@@ -541,8 +533,8 @@ fn under_enforcement_it_is_refused_and_nothing_is_bound() {
             error.message()
         );
     }
-    // The port was never bound: it is free for anyone.
-    TcpListener::bind(("127.0.0.1", port)).expect("the port is free");
+    // The port was never bound.
+    held.assert_refusing();
     assert_eq!(running.status()["setup"]["active"], false);
     running.stop();
 }
@@ -568,11 +560,11 @@ fn the_policy_lock_lets_it_through() {
 fn without_confirmation_nothing_is_bound() {
     let root = tempfile::tempdir().expect("tempdir");
     let running = Running::start(root.path(), &Start::default());
-    let port = free_port("127.0.0.1");
+    let held = RefusedPort::new();
     let error = running
         .call_as(
             "proxy.setup",
-            &json!({"address": format!("127.0.0.1:{port}")}),
+            &json!({"address": held.addr().to_string()}),
             Confirmation::None,
         )
         .expect_err("needs confirmation");
@@ -582,7 +574,7 @@ fn without_confirmation_nothing_is_bound() {
         "{}",
         error.message()
     );
-    TcpListener::bind(("127.0.0.1", port)).expect("the port is free");
+    held.assert_refusing();
     assert_eq!(running.status()["setup"]["active"], false);
     // Every interface is not an address.
     for unspecified in ["0.0.0.0", "[::]:0"] {
@@ -709,13 +701,13 @@ fn an_enforced_listener_binds_nothing_whatever_the_address() {
         proxy: "127.0.0.1:8080".parse().expect("addr"),
     });
     let used = AtomicUsize::new(0);
+    let held = RefusedPort::new();
     for addr in ["127.0.0.1", "192.0.2.1", "::1", "0.0.0.0"] {
-        let port = free_port("127.0.0.1");
         let error = setup
             .open(
                 &rt.runtime.handle(),
                 OpenRequest {
-                    addr: SocketAddr::new(addr.parse().expect("ip"), port),
+                    addr: SocketAddr::new(addr.parse().expect("ip"), held.port()),
                     ttl: Duration::from_secs(60),
                 },
             )
@@ -725,7 +717,7 @@ fn an_enforced_listener_binds_nothing_whatever_the_address() {
             "{addr}: {error}"
         );
         if addr == "127.0.0.1" {
-            TcpListener::bind(("127.0.0.1", port)).expect("never bound");
+            held.assert_refusing();
             used.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -764,7 +756,7 @@ fn qr_and_setup_are_refused_under_enforcement(running: &Running, address: Socket
         }
         assert_eq!(qr.message(), setup.message(), "the same refusal");
     }
-    TcpListener::bind(address).expect("the address and port are free");
+    // `address` is a held port: a bind of it would have failed.
     assert_eq!(running.status()["setup"]["active"], false);
 }
 
@@ -779,8 +771,9 @@ fn proxy_qr_is_refused_under_enforcement_like_setup() {
             ..Start::default()
         },
     );
-    let port = free_port("127.0.0.1");
-    qr_and_setup_are_refused_under_enforcement(&running, SocketAddr::from(([127, 0, 0, 1], port)));
+    let held = RefusedPort::new();
+    qr_and_setup_are_refused_under_enforcement(&running, held.addr());
+    held.assert_refusing();
     running.stop();
 }
 
@@ -901,15 +894,18 @@ fn qr_enforce_netns_role() {
     let Some(dir) = std::env::var_os(QR_ROLE_DIR_ENV).map(PathBuf::from) else {
         return;
     };
-    let address = SocketAddr::from(([10, 77, 0, 2], free_port("10.77.0.2")));
-    // Reachable: without enforcement the same address serves, and `proxy
-    // qr` shows the URL of it.
+    let lan = IpAddr::from([10, 77, 0, 2]);
+    // Reachable: without enforcement the address serves (port 0: the
+    // listener takes a port and the URL reports it), and `proxy qr` shows
+    // the URL of it.
     let root = tempfile::tempdir().expect("tempdir");
     let open = Running::start(root.path(), &Start::default());
-    let opened = open.setup_ok(&json!({"address": address.to_string()}));
+    let opened = open.setup_ok(&json!({"address": SocketAddr::new(lan, 0).to_string()}));
     let url = opened["url"].as_str().expect("url").to_owned();
     let (addr, path) = split_url(&url);
-    assert_eq!(addr, address);
+    assert_eq!(addr.ip(), lan);
+    assert_ne!(addr.port(), 0, "{url}");
+    let address = addr;
     assert_eq!(status_of(&get(addr, &path)), 200);
     let qr = open
         .call_as("proxy.qr", &json!({}), Confirmation::None)
@@ -917,7 +913,10 @@ fn qr_enforce_netns_role() {
     assert_eq!(qr["url"], url);
     open.stop();
     assert!(refused_soon(address), "closed with its engine");
-    // Enforced: the same explicit address is refused, and nothing binds it.
+    // Enforced: an explicit address of the same host is refused, and
+    // nothing binds it (a port held on it would make a bind fail).
+    let held = RefusedPort::on(lan);
+    let address = held.addr();
     let root = tempfile::tempdir().expect("tempdir");
     let enforced = Running::start(
         root.path(),
@@ -928,6 +927,7 @@ fn qr_enforce_netns_role() {
         },
     );
     qr_and_setup_are_refused_under_enforcement(&enforced, address);
+    held.assert_refusing();
     enforced.stop();
     std::fs::write(dir.join("done"), b"ok").expect("done");
 }

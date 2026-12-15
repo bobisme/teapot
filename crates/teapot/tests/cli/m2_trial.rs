@@ -45,6 +45,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use teapot_api::commands::guide::split_command_line;
+use teapot_test_support::refused::RefusedPort;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -386,9 +387,8 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     // Task 3: a flow with no response first (the pass refuses a port it does
     // not list), then the order. The order is listed as soon as the client
     // has its answer (finding 9).
-    let closed = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let dead = closed.local_addr().expect("addr");
-    drop(closed);
+    let closed = RefusedPort::new();
+    let dead = closed.addr();
     let reply = send_via(&proxy, post(dead, "{}"))
         .recv_timeout(GUARD)
         .expect("reply");

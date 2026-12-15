@@ -43,7 +43,26 @@
 //! else can take, for a test that expects a refused connection (bn-7cy2);
 //! [`refused::refusable_listener`] and [`refused::RefusedPort::replacing`] for
 //! a peer that serves for a while and then dies (bn-2wsm).
+//!
+//! # Ports (bn-sby1)
+//!
+//! A test never finds a free port and binds it later, and never passes a
+//! port number it chose in advance to something that binds it: another
+//! process can take the port in between, and a parallel check fails with
+//! "address in use". Bind port 0 once and keep the socket.
+//!
+//! - A server a test writes: bind port 0, read the address, serve on that
+//!   listener.
+//! - A product the test starts: give it port 0 and read the address it
+//!   reports (`--listen 127.0.0.1:0`, `proxy.port = 0`, an address with no
+//!   port).
+//! - A port that must refuse, or that code must not bind:
+//!   [`refused::RefusedPort::on`], held for the test.
+//! - UDP and TCP on one port: [`pair::udp_tcp_pair`].
+//! - Something that cannot bind port 0 (OpenSSH's `sshd`): it is handed the
+//!   bound socket (`sshd -i`).
 
+pub mod pair;
 pub mod printed;
 pub mod refused;
 

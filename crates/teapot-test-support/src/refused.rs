@@ -16,16 +16,16 @@
 //! (std's `TcpListener::bind` sets it) bind the same address.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::os::fd::OwnedFd;
 
 use rustix::net::sockopt::set_socket_reuseport;
 use rustix::net::{AddressFamily, SocketType, bind, getsockname, listen, socket};
 
-/// A loopback port that refuses connections while this value lives.
+/// A port that refuses connections while this value lives.
 #[derive(Debug)]
 pub struct RefusedPort {
-    port: u16,
+    addr: SocketAddr,
     // Held, never read: closing it would free the port.
     _socket: OwnedFd,
 }
@@ -48,20 +48,75 @@ impl RefusedPort {
     ///
     /// The OS error of `socket`, `bind` or `getsockname`.
     pub fn try_new() -> io::Result<Self> {
-        let fd = socket(AddressFamily::INET, SocketType::STREAM, None)?;
-        bind(&fd, &SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
-        let addr = SocketAddrV4::try_from(getsockname(&fd)?)
-            .map_err(|_| io::Error::other("the held socket is not an IPv4 socket"))?;
-        Ok(Self {
-            port: addr.port(),
-            _socket: fd,
-        })
+        Self::try_on(Ipv4Addr::LOCALHOST.into())
     }
 
-    /// The port, on `127.0.0.1`.
+    /// Takes a free port on `ip` (any address this host has: loopback, the
+    /// wildcard, `::1`, an address of a test namespace) and holds it, bound
+    /// and not listening.
+    ///
+    /// For a test of "this request binds nothing": hand the held address to
+    /// the code under test. If the code binds it, the bind fails with
+    /// "address in use" and the test sees that error where it expects a
+    /// refusal for another reason. Binding the port again afterwards, to
+    /// prove it was never taken, proves nothing more and races every other
+    /// process that binds an ephemeral port.
+    ///
+    /// # Errors
+    ///
+    /// The OS error of `socket`, `bind` or `getsockname`.
+    pub fn try_on(ip: IpAddr) -> io::Result<Self> {
+        let family = if ip.is_ipv4() {
+            AddressFamily::INET
+        } else {
+            AddressFamily::INET6
+        };
+        let fd = socket(family, SocketType::STREAM, None)?;
+        bind(&fd, &SocketAddr::new(ip, 0))?;
+        let addr = SocketAddr::try_from(getsockname(&fd)?)
+            .map_err(|_| io::Error::other("the held socket is not an IP socket"))?;
+        Ok(Self { addr, _socket: fd })
+    }
+
+    /// [`RefusedPort::try_on`], for a test: it cannot go on without its port.
+    ///
+    /// # Panics
+    ///
+    /// When the socket cannot be made or bound.
+    #[must_use]
+    pub fn on(ip: IpAddr) -> Self {
+        Self::try_on(ip).unwrap_or_else(|e| panic!("a port to hold on {ip}: {e}"))
+    }
+
+    /// The port.
     #[must_use]
     pub const fn port(&self) -> u16 {
-        self.port
+        self.addr.port()
+    }
+
+    /// The held address: the address it was taken on, with the port.
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Asserts that nothing serves on the held port: a connect to it is
+    /// refused.
+    ///
+    /// # Panics
+    ///
+    /// When the connect succeeds or fails for another reason.
+    pub fn assert_refusing(&self) {
+        let mut to = self.addr;
+        if to.ip().is_unspecified() {
+            to.set_ip(if to.is_ipv4() {
+                Ipv4Addr::LOCALHOST.into()
+            } else {
+                Ipv6Addr::LOCALHOST.into()
+            });
+        }
+        let err = std::net::TcpStream::connect(to).expect_err("a held port accepted a connect");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "{to}: {err}");
     }
 
     /// Turns a [`refusable_listener`] into a held, refusing port: the same
@@ -86,7 +141,10 @@ impl RefusedPort {
         set_socket_reuseport(&fd, true)?;
         bind(&fd, &SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
         drop(listener);
-        Ok(Self { port, _socket: fd })
+        Ok(Self {
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            _socket: fd,
+        })
     }
 }
 
@@ -132,6 +190,23 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused, "{err}");
         let err = TcpListener::bind(("127.0.0.1", port)).expect_err("in use");
         assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
+    }
+
+    /// A held port on another address: the wildcard (a connect to it goes to
+    /// loopback), `::1` where the host has it.
+    #[test]
+    fn a_port_is_held_on_the_address_asked_for() {
+        let any = RefusedPort::on(Ipv4Addr::UNSPECIFIED.into());
+        assert_eq!(any.addr().ip(), IpAddr::from(Ipv4Addr::UNSPECIFIED));
+        any.assert_refusing();
+        let err = TcpListener::bind(("127.0.0.1", any.port())).expect_err("in use");
+        assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
+        if let Ok(v6) = RefusedPort::try_on(Ipv6Addr::LOCALHOST.into()) {
+            assert!(v6.addr().is_ipv6());
+            v6.assert_refusing();
+            let err = TcpListener::bind(("::1", v6.port())).expect_err("in use");
+            assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
+        }
     }
 
     #[test]

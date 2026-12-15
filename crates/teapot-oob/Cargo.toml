@@ -35,3 +35,5 @@ url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# bn-sby1: ports a test holds instead of finds and binds again.
+teapot-test-support.workspace = true

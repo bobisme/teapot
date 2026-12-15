@@ -488,22 +488,25 @@ fn listen_udp(addr: SocketAddr) -> Result<std::net::UdpSocket, StartError> {
 }
 
 /// The DNS listener's UDP and TCP sockets on one address. With port 0 the
-/// TCP socket takes the port the UDP one was given, and both are tried
-/// again on another port when that one is taken on TCP.
+/// TCP socket is bound first, on the port the kernel gives it, and the UDP
+/// one takes the same number; both are tried again on another port when that
+/// number is taken on UDP (bn-sby1). TCP goes first because its ports are the
+/// busy ones: every client connection on the machine holds one, while a UDP
+/// port is rarely in use, so the second bind almost never fails.
 fn listen_dns(
     addr: SocketAddr,
 ) -> Result<(std::net::UdpSocket, std::net::TcpListener, SocketAddr), StartError> {
-    let mut tries = if addr.port() == 0 { 8 } else { 1 };
+    let mut tries = if addr.port() == 0 { 16 } else { 1 };
     loop {
-        let udp = listen_udp(addr)?;
-        let bound = udp
+        let tcp = listen(addr)?;
+        let bound = tcp
             .local_addr()
             .map_err(|source| StartError::Bind { addr, source })?;
-        match listen(bound) {
-            Ok(tcp) => return Ok((udp, tcp, bound)),
+        match listen_udp(bound) {
+            Ok(udp) => return Ok((udp, tcp, bound)),
             Err(e) if tries > 1 => {
                 tries -= 1;
-                tracing::debug!(error = %e, "the DNS port is taken on TCP; another");
+                tracing::debug!(error = %e, "the DNS port is taken on UDP; another");
             }
             Err(e) => return Err(e),
         }

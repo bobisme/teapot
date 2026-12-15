@@ -7,7 +7,10 @@
 //!   gives it and runs the remote command with a real `/bin/sh`: the argv,
 //!   the quoting of `--project`, fail-closed refusals and each failure's
 //!   reason;
-//! - a real `sshd` on a free loopback port, run as this user with a fresh
+//! - a real `sshd` on a loopback port the test holds, run (once per
+//!   connection, in inetd mode: `sshd -i`, handed the accepted socket, because
+//!   `sshd` cannot bind port 0 and a port chosen in advance is a race with
+//!   every other test) as this user with a fresh
 //!   host key and user key under the test's directory (in `target/`), and a
 //!   client `ssh` wrapper first on `PATH` that runs `/usr/bin/ssh -F` with
 //!   the fixture's config (ssh reads `~/.ssh` from the passwd home, not
@@ -26,8 +29,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -478,16 +481,27 @@ fn each_remote_failure_has_its_own_reason() {
     assert_eq!(fix(&value), format!("ssh {DEST} teapot --version"));
 }
 
-/// A real sshd fixture (the module docs).
+/// A real sshd fixture (the module docs). The test binds port 0 and keeps the
+/// listener; a thread accepts and runs one `sshd -i` per connection with the
+/// connection as its stdin and stdout (bn-sby1).
 struct Sshd {
-    child: Child,
     dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    children: Arc<Mutex<Vec<Child>>>,
+    acceptor: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Sshd {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop.store(true, Ordering::Release);
+        if let Some(acceptor) = self.acceptor.take() {
+            let _ = acceptor.join();
+        }
+        let mut children = self.children.lock().unwrap_or_else(PoisonError::into_inner);
+        for child in children.iter_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -511,38 +525,66 @@ impl Sshd {
             }
         }
         let dir = world.root().join("sshd");
-        let port = TcpListener::bind("127.0.0.1:0")
-            .expect("free port")
-            .local_addr()
-            .expect("addr")
-            .port();
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("no socket: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         write_fixture(world, &dir, port, passphrase);
-        let log = fs::File::create(dir.join("sshd.log")).expect("log");
-        let child = Command::new("/usr/bin/sshd")
-            .args(["-D", "-e", "-f"])
-            .arg(dir.join("sshd_config"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
+        let config = dir.join("sshd_config");
+        // The config and the host key are read per connection: say now when
+        // sshd cannot run here, as a skip, not as a failed login later.
+        let check = Command::new("/usr/bin/sshd")
+            .arg("-t")
+            .arg("-f")
+            .arg(&config)
+            .output()
             .map_err(|e| format!("sshd does not start: {e}"))?;
-        let mut sshd = Self { child, dir };
-        let deadline = Instant::now() + GUARD;
-        loop {
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return Ok(sshd);
-            }
-            if let Ok(Some(status)) = sshd.child.try_wait() {
-                return Err(format!(
-                    "sshd exited ({status}) before it listened: {}",
-                    fs::read_to_string(sshd.dir.join("sshd.log")).unwrap_or_default()
-                ));
-            }
-            if Instant::now() > deadline {
-                return Err("sshd never listened".to_owned());
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        if !check.status.success() {
+            return Err(format!(
+                "sshd does not accept its config: {}",
+                String::from_utf8_lossy(&check.stderr)
+            ));
         }
+        let log = fs::File::create(dir.join("sshd.log")).expect("log");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let children: Arc<Mutex<Vec<Child>>> = Arc::default();
+        let acceptor = {
+            let (stop, children) = (Arc::clone(&stop), Arc::clone(&children));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).expect("blocking");
+                    let socket = std::os::fd::OwnedFd::from(stream);
+                    let spawned = Command::new("/usr/bin/sshd")
+                        .args(["-i", "-e", "-f"])
+                        .arg(&config)
+                        .stdin(Stdio::from(socket.try_clone().expect("dup socket")))
+                        .stdout(Stdio::from(socket))
+                        .stderr(log.try_clone().expect("dup log"))
+                        .spawn();
+                    match spawned {
+                        Ok(child) => {
+                            let mut all = children.lock().unwrap_or_else(PoisonError::into_inner);
+                            // Finished sessions are reaped as new ones start.
+                            all.retain_mut(|c| c.try_wait().is_ok_and(|done| done.is_none()));
+                            all.push(child);
+                        }
+                        Err(e) => {
+                            use std::io::Write as _;
+                            let _ = writeln!(&log, "the test could not start sshd -i: {e}");
+                        }
+                    }
+                }
+            })
+        };
+        Ok(Self {
+            dir,
+            stop,
+            children,
+            acceptor: Some(acceptor),
+        })
     }
 
     /// `PATH` with the client wrapper first.

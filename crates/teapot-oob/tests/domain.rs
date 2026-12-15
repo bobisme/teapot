@@ -22,6 +22,7 @@ use teapot_oob::dns_listener::DnsLimits;
 use teapot_oob::server::{self, Config, DomainConfig, HttpsConfig, Limits, Server, StartError};
 use teapot_oob::store::Store;
 use teapot_oob::wire;
+use teapot_test_support::pair::udp_tcp_pair;
 
 const OK_KEEP: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
@@ -1050,29 +1051,16 @@ impl Resolve for Elsewhere {
     }
 }
 
-/// A free loopback port on both UDP and TCP.
-fn free_dns_port() -> SocketAddr {
-    loop {
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("udp");
-        let addr = udp.local_addr().expect("addr");
-        if std::net::TcpListener::bind(addr).is_ok() {
-            return addr;
-        }
-    }
-}
-
 #[test]
 fn the_delegation_check_asks_the_resolver_and_names_the_fix() {
-    // The server's own listener as the "system" resolver: it answers the
+    // Another server's listener as the "system" resolver: it answers the
     // apex NS with --ns, ns1.oob.test with --public-ip, and refuses
-    // ns2.elsewhere.test. The real UDP client, on loopback only.
-    let addr = free_dns_port();
-    let resolver = SystemResolver::with_servers(vec![addr], Duration::from_secs(2));
-    let domain = DomainConfig {
-        dns: Some(addr),
-        ..domain_config()
-    };
-    let f = fixture_with(Limits::default(), &domain, Arc::new(resolver));
+    // ns2.elsewhere.test. The real UDP client, on loopback only. Both bind
+    // port 0; the second is given the address the first reports (bn-sby1).
+    let resolving = fixture();
+    let resolver = SystemResolver::with_servers(vec![resolving.dns()], Duration::from_secs(2));
+    let f = fixture_with(Limits::default(), &domain_config(), Arc::new(resolver));
+    let addr = f.dns();
     let health = f.health();
     let dns = health.dns.expect("dns");
     assert_eq!(dns.domain, DOMAIN);
@@ -1095,10 +1083,13 @@ fn the_delegation_check_asks_the_resolver_and_names_the_fix() {
             .as_deref()
             .is_some_and(|f| f.contains("127.0.0.1, ::1"))
     );
-    // The check's own queries reached the listener: apex NS (unmatched),
-    // ns1 A and AAAA (unmatched: ns1 is no label), ns2 refused twice.
-    assert_eq!(dns.queries.refused, 2);
+    // The check's own queries reached the resolver's listener: apex NS
+    // (unmatched), ns1 A and AAAA (unmatched: ns1 is no label), ns2 refused
+    // twice.
+    let asked = resolving.health().dns.expect("the resolver's dns");
+    assert_eq!(asked.queries.refused, 2);
     drop(f);
+    drop(resolving);
 
     // Not delegated, and cached: two health requests, one check.
     let resolver = Arc::new(Elsewhere(AtomicU64::new(0)));
@@ -1131,8 +1122,10 @@ fn the_delegation_check_asks_the_resolver_and_names_the_fix() {
     );
     assert_eq!(f.server().delegation(), Some(first));
 
-    // A resolver that does not answer: unresolvable, within the budget.
-    let dead = free_dns_port();
+    // A resolver that does not answer: unresolvable, within the budget. A
+    // socket that is bound and never read, held for the check.
+    let silent = UdpSocket::bind("127.0.0.1:0").expect("a socket that never answers");
+    let dead = silent.local_addr().expect("addr");
     let resolver = SystemResolver::with_servers(vec![dead], Duration::from_millis(300));
     let started = Instant::now();
     let f = fixture_with(Limits::default(), &domain_config(), Arc::new(resolver));
@@ -1140,6 +1133,7 @@ fn the_delegation_check_asks_the_resolver_and_names_the_fix() {
     let d = f.server().delegation().expect("result");
     assert_eq!(d.status, wire::UNRESOLVABLE, "{d:?}");
     assert!(d.problem.is_some() && d.fix.is_some());
+    drop(silent);
 }
 
 /// A hostile resolver on loopback: it answers every UDP query with TC set,
@@ -1155,9 +1149,8 @@ struct Dripper {
 impl Dripper {
     fn start(declared: u16, drip_length: bool) -> Self {
         use std::sync::atomic::AtomicBool;
-        let addr = free_dns_port();
-        let udp = UdpSocket::bind(addr).expect("udp");
-        let tcp = std::net::TcpListener::bind(addr).expect("tcp");
+        // One UDP socket and one TCP listener on one port, bound once.
+        let (udp, tcp, addr) = udp_tcp_pair(Ipv4Addr::LOCALHOST.into());
         tcp.set_nonblocking(true).expect("nonblocking");
         let stop = Arc::new(AtomicBool::new(false));
         let tick = Duration::from_millis(100);

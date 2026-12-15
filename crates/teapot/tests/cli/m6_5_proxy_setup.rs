@@ -17,13 +17,14 @@
 
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
+use teapot_test_support::refused::RefusedPort;
 
 use crate::authz_compare::teapot_command;
 use crate::exit_codes::{code, stderr, stdout};
@@ -183,14 +184,6 @@ impl World {
     }
 }
 
-pub fn free_port(ip: &str) -> u16 {
-    TcpListener::bind((ip, 0))
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
-}
-
 /// `GET path` on a fresh connection: status and body.
 pub fn get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
     let mut stream = TcpStream::connect_timeout(&addr, GUARD).expect("connect");
@@ -231,8 +224,10 @@ fn url_in(text: &str) -> Option<String> {
 #[test]
 fn without_a_terminal_and_without_yes_it_is_refused_and_binds_nothing() {
     let w = World::new();
-    let port = free_port("127.0.0.1");
-    let address = format!("127.0.0.1:{port}");
+    // Held for the test (bn-sby1): if the engine bound it, the bind would
+    // fail and the refusal below would be another one.
+    let held = RefusedPort::new();
+    let address = held.addr().to_string();
     let out = w.run(&["proxy", "setup", "--address", &address]);
     assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
     let err = stderr(&out);
@@ -244,7 +239,7 @@ fn without_a_terminal_and_without_yes_it_is_refused_and_binds_nothing() {
         err.contains(&format!("teapot proxy setup --address {address} --yes")),
         "the fix is the whole call: {err}"
     );
-    TcpListener::bind(("127.0.0.1", port)).expect("nothing was bound");
+    held.assert_refusing();
     assert_eq!(w.status()["setup"]["active"], false);
     w.stop();
 }
@@ -252,9 +247,9 @@ fn without_a_terminal_and_without_yes_it_is_refused_and_binds_nothing() {
 #[test]
 fn at_a_terminal_no_binds_nothing_and_yes_serves() {
     let w = World::new();
-    let port = free_port("127.0.0.1");
-    let address = format!("127.0.0.1:{port}");
-    let args = ["proxy", "setup", "--address", address.as_str()];
+    // Port 0: the engine picks the port and the URL reports it (bn-sby1).
+    let address = "127.0.0.1:0";
+    let args = ["proxy", "setup", "--address", address];
     let out = w.on_a_terminal(&args, b"n\n");
     let shown = format!("{}{}", stdout(&out), stderr(&out));
     assert_ne!(code(&out), 0, "{shown}");
@@ -264,15 +259,16 @@ fn at_a_terminal_no_binds_nothing_and_yes_serves() {
     );
     assert!(shown.contains("[y/N]"), "{shown}");
     assert!(url_in(&shown).is_none(), "{shown}");
-    TcpListener::bind(("127.0.0.1", port)).expect("nothing was bound");
+    assert_eq!(w.status()["setup"]["active"], false, "nothing was bound");
 
     let out = w.on_a_terminal(&args, b"y\n");
     let shown = format!("{}{}", stdout(&out), stderr(&out));
     assert_eq!(code(&out), 0, "{shown}");
     let url = url_in(&shown).unwrap_or_else(|| panic!("no URL in {shown}"));
     let (addr, path) = split_url(&url);
-    assert_eq!(addr.port(), port);
+    assert_ne!(addr.port(), 0, "{url}");
     assert_eq!(get(addr, &path).0, 200);
+    assert_eq!(w.status()["setup"]["address"], addr.to_string());
     w.stop();
 }
 
