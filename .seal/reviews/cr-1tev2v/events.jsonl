@@ -13,3 +13,7 @@
 {"ts":"2026-12-15T05:48:54.390139429Z","author":"teapot-lead","event":"ReviewersRequested","data":{"review_id":"cr-1tev2v","reviewers":["teapot-security"]}}
 {"ts":"2026-12-15T05:50:48.178171758Z","author":"teapot-security","event":"ReviewerVoted","data":{"review_id":"cr-1tev2v","vote":"lgtm","reason":"Round 2: checked the three open medium follow-ups and the previous-target-to-current-target delta. No blocking regression or risk:high/critical issue established; the three medium threads remain open.","target_commit":"239f4e1abc501a07e9eb3bc00a3a5c893b42647f"}}
 {"ts":"2026-12-15T05:50:49.621883427Z","author":"teapot-security","event":"ReviewApproved","data":{"review_id":"cr-1tev2v","target_commit":"239f4e1abc501a07e9eb3bc00a3a5c893b42647f"}}
+{"ts":"2026-12-15T06:37:43.552435049Z","author":"teapot-lead","event":"ThreadResolved","data":{"thread_id":"th-2yqhyj","reason":"Deferred to follow-up bone bn-18cs (non-blocking at LGTM)"}}
+{"ts":"2026-12-15T06:37:43.553098667Z","author":"teapot-lead","event":"ThreadResolved","data":{"thread_id":"th-3cxst7","reason":"Deferred to follow-up bone bn-18cs (non-blocking at LGTM)"}}
+{"ts":"2026-12-15T06:37:43.553739510Z","author":"teapot-lead","event":"ThreadResolved","data":{"thread_id":"th-2lnnft","reason":"Deferred to follow-up bone bn-18cs (non-blocking at LGTM)"}}
+{"ts":"2026-12-15T06:37:43.796082648Z","author":"teapot-lead","event":"ReviewMerged","data":{"review_id":"cr-1tev2v","final_commit":"239f4e1abc501a07e9eb3bc00a3a5c893b42647f"}}
