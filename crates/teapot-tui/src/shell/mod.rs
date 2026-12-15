@@ -336,10 +336,15 @@ impl Shell {
                 if let Err(e) = &done.result {
                     if is_gone(e) {
                         self.note_gone();
-                    } else if e.reason() == teapot_api::socket::client::remote_reason::MASTER_GONE {
+                    } else if matches!(
+                        e.reason(),
+                        teapot_api::socket::client::remote_reason::MASTER_GONE
+                            | teapot_api::socket::client::remote_reason::SESSION_REFUSED
+                    ) {
                         // bn-1j78: the attach's one ssh login has ended, and
-                        // teapot never logs in again by itself: the sentence
-                        // (teapot's own words) stays until quit.
+                        // teapot never logs in again by itself. bn-1kh7c: or
+                        // sshd refused a session, and the TUI opens no more.
+                        // The sentence (teapot's own words) stays until quit.
                         self.result_life = None;
                         self.status =
                             Some((Role::Error, escape(&format!("{}; q quits", e.message()))));

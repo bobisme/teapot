@@ -1348,7 +1348,8 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot/src/engine_pipe.rs", "copy_out", SLICE),
     // bn-1n7m: keeps the last 16 KiB of ssh's standard error, another
     // program's output; the message quotes it only through `clipped_for_record`.
-    ("teapot/src/remote.rs", "collect", DATA),
+    // bn-1kh7c: `Drain::start` reads ssh's own log the same way.
+    ("teapot/src/remote.rs", "start", DATA),
     ("teapot/src/format/escape.rs", "unicode_escape", SLICE),
     ("teapot/src/format/text.rs", "table", SLICE),
     ("teapot/src/format/text.rs", "blocks", SLICE),

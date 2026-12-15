@@ -27,6 +27,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -67,6 +68,10 @@ pub mod remote_reason {
     /// bn-1j78: the ssh master a TUI attach shares has ended, so its later
     /// connections fail rather than log in again.
     pub const MASTER_GONE: &str = "remote-master-gone";
+    /// bn-1kh7c: sshd on DEST refused a session of a TUI's shared ssh
+    /// connection (its `MaxSessions` is below what the TUI keeps open), so
+    /// the TUI opens no later one.
+    pub const SESSION_REFUSED: &str = "remote-session-refused";
 }
 
 /// bn-1n7m: what a connection does with what an engine on another host sends.
@@ -321,8 +326,8 @@ impl Stream {
 pub enum StreamHandle {
     /// A second handle on the socket.
     Unix(UnixStream),
-    /// The child process, which is ended: its pipes close, and a read or
-    /// write blocked on them returns.
+    /// The child process, which is ended ([`ChildProcess::end`]): a read
+    /// or write blocked on its pipes returns.
     Child(ChildProcess),
 }
 
@@ -335,7 +340,7 @@ impl StreamHandle {
         match self {
             Self::Unix(s) => s.shutdown(how),
             Self::Child(process) => {
-                process.kill();
+                process.end();
                 Ok(())
             }
         }
@@ -343,7 +348,7 @@ impl StreamHandle {
 }
 
 /// How long a dropped [`ChildStream`]'s process has to end on its own,
-/// once its input is closed, before it is killed.
+/// once its input is closed, before it is killed ([`ChildStream::new`]).
 const CHILD_GRACE: Duration = Duration::from_secs(2);
 
 /// The most bytes written to a pipe after one readiness check: a pipe that
@@ -353,8 +358,17 @@ const PIPE_WRITE: usize = 4096;
 /// bn-1n7m: a child process's standard input (written) and standard output
 /// (read) as one stream, with read and write timeouts as a socket has.
 ///
-/// Dropping it closes both pipes, then ends the process if it has not ended
-/// within [`CHILD_GRACE`], and reaps it, on a thread of its own.
+/// How it ends depends on how it was made:
+///
+/// - [`ChildStream::new`]: dropping it closes both pipes, then ends the
+///   process if it has not ended within [`CHILD_GRACE`], and reaps it, on a
+///   thread of its own. [`ChildProcess::end`] kills the process.
+/// - [`ChildStream::held`] (bn-1kh7c): the process is never killed from
+///   here, because what it holds elsewhere (a session of a shared ssh
+///   connection) ends only when it ends on its own. [`ChildProcess::end`]
+///   hangs up: the input is closed and a read or write blocked on the
+///   stream returns at once. Dropping it closes both pipes; the process is
+///   reaped when it exits, and only then is the held value dropped.
 #[derive(Debug)]
 pub struct ChildStream {
     writer: Option<ChildStdin>,
@@ -362,17 +376,84 @@ pub struct ChildStream {
     process: ChildProcess,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
+    held: Option<Held>,
+}
+
+/// bn-1kh7c: what a [`ChildStream::held`] gives back when its process has
+/// ended.
+struct Held(#[expect(dead_code, reason = "held only to be dropped")] Box<dyn Send>);
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Held(..)")
+    }
 }
 
 /// bn-1n7m: a child process shared by its [`ChildStream`] and the handles
 /// on it. Cheap to clone.
 #[derive(Debug, Clone)]
-pub struct ChildProcess(Arc<Mutex<Child>>);
+pub struct ChildProcess(Arc<Process>);
+
+#[derive(Debug)]
+struct Process {
+    child: Mutex<Child>,
+    /// bn-1kh7c: for a [`ChildStream::held`], what wakes a read or write
+    /// blocked on the stream when it is hung up; `None` for a process that
+    /// is killed.
+    hang_up: Option<HangUp>,
+}
+
+/// bn-1kh7c: a hang-up flag, and a pipe whose write end is closed to wake
+/// a blocked poll: from then on its read end polls readable (end of file)
+/// for every poll.
+#[derive(Debug)]
+struct HangUp {
+    hung: AtomicBool,
+    wake: io::PipeReader,
+    ring: Mutex<Option<io::PipeWriter>>,
+}
+
+impl HangUp {
+    fn new() -> io::Result<Self> {
+        let (wake, ring) = io::pipe()?;
+        Ok(Self {
+            hung: AtomicBool::new(false),
+            wake,
+            ring: Mutex::new(Some(ring)),
+        })
+    }
+
+    fn hung(&self) -> bool {
+        self.hung.load(Ordering::Acquire)
+    }
+
+    fn ring(&self) {
+        self.hung.store(true, Ordering::Release);
+        drop(
+            self.ring
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+    }
+}
 
 impl ChildProcess {
-    /// Ends the process (SIGKILL). Nothing happens once it was reaped.
+    /// Ends the stream: kills the process (SIGKILL) of a
+    /// [`ChildStream::new`], or hangs up a [`ChildStream::held`] (the
+    /// type's docs). Nothing happens to a process that was reaped.
+    pub fn end(&self) {
+        match &self.0.hang_up {
+            Some(hang_up) => hang_up.ring(),
+            None => self.kill(),
+        }
+    }
+
+    /// Kills the process (SIGKILL), however the stream was made: for a
+    /// process that must not wait for its far side, such as ssh still at a
+    /// prompt. Nothing happens once it was reaped.
     pub fn kill(&self) {
-        let mut child = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut child = self.0.child.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(child.try_wait(), Ok(None)) {
             let _ = child.kill();
         }
@@ -385,6 +466,7 @@ impl ChildProcess {
         loop {
             let status = self
                 .0
+                .child
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .try_wait();
@@ -396,6 +478,46 @@ impl ChildProcess {
             }
         }
     }
+
+    /// bn-1kh7c: waits, with no limit, until the process has exited, and
+    /// reaps it. The wait is on the process's pidfd (an event) and holds no
+    /// lock, so [`ChildProcess::wait_for`] and [`ChildProcess::end`] still
+    /// answer meanwhile.
+    #[cfg(target_os = "linux")]
+    fn wait_exit(&self) {
+        use rustix::event::{PollFd, PollFlags, poll};
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        let pid = {
+            let mut child = self.0.child.lock().unwrap_or_else(PoisonError::into_inner);
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            i32::try_from(child.id()).ok().and_then(Pid::from_raw)
+        };
+        // Not reaped yet, so the pid is still this process's.
+        if let Some(fd) = pid.and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok()) {
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            while poll(&mut fds, None) == Err(rustix::io::Errno::INTR) {}
+        }
+        // Exited (or no pidfd to wait on): reap it, waiting if need be.
+        let _ = self
+            .0
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wait();
+    }
+
+    /// bn-1kh7c: without Linux there is no pidfd: waits holding the lock.
+    #[cfg(not(target_os = "linux"))]
+    fn wait_exit(&self) {
+        let _ = self
+            .0
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wait();
+    }
 }
 
 impl ChildStream {
@@ -404,7 +526,30 @@ impl ChildStream {
     ///
     /// # Errors
     /// `InvalidInput` when either is not piped.
-    pub fn new(mut child: Child) -> io::Result<Self> {
+    pub fn new(child: Child) -> io::Result<Self> {
+        Self::make(child, None)
+    }
+
+    /// bn-1kh7c: as [`ChildStream::new`], for a process that is never
+    /// killed from here: ending the stream hangs up, and `held` is dropped
+    /// once the process has exited on its own (the type's docs).
+    ///
+    /// # Errors
+    /// `InvalidInput` when standard input or output is not piped; the
+    /// wake pipe's error.
+    pub fn held(child: Child, held: Box<dyn Send>) -> io::Result<Self> {
+        match HangUp::new() {
+            Ok(hang_up) => Self::make(child, Some((hang_up, Held(held)))),
+            Err(e) => {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(e)
+            }
+        }
+    }
+
+    fn make(mut child: Child, held: Option<(HangUp, Held)>) -> io::Result<Self> {
         let (Some(writer), Some(reader)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -413,12 +558,17 @@ impl ChildStream {
                 "the child's standard input and output must be piped",
             ));
         };
+        let (hang_up, held) = held.unzip();
         Ok(Self {
             writer: Some(writer),
             reader: Some(reader),
-            process: ChildProcess(Arc::new(Mutex::new(child))),
+            process: ChildProcess(Arc::new(Process {
+                child: Mutex::new(child),
+                hang_up,
+            })),
             read_timeout: None,
             write_timeout: None,
+            held,
         })
     }
 
@@ -437,20 +587,51 @@ impl ChildStream {
         }
     }
 
+    /// bn-1kh7c: a hung-up stream closes its input (the far side reads its
+    /// end) and fails every later read and write.
+    fn check_hung(&mut self) -> io::Result<()> {
+        if self.process.0.hang_up.as_ref().is_some_and(HangUp::hung) {
+            self.writer = None;
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "hung up"));
+        }
+        Ok(())
+    }
+
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let Some(reader) = self.reader.as_mut() else {
+        self.check_hung()?;
+        let Some(reader) = self.reader.as_ref() else {
             return Ok(0);
         };
-        wait_ready(&*reader, rustix::event::PollFlags::IN, self.read_timeout)?;
-        reader.read(buf)
+        let wake = self.process.0.hang_up.as_ref().map(|h| &h.wake);
+        wait_ready(
+            reader,
+            wake,
+            rustix::event::PollFlags::IN,
+            self.read_timeout,
+        )?;
+        self.check_hung()?;
+        self.reader
+            .as_mut()
+            .map_or(Ok(0), |reader| reader.read(buf))
     }
 
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Some(writer) = self.writer.as_mut() else {
+        self.check_hung()?;
+        let Some(writer) = self.writer.as_ref() else {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
-        wait_ready(&*writer, rustix::event::PollFlags::OUT, self.write_timeout)?;
-        writer.write(&buf[..buf.len().min(PIPE_WRITE)])
+        let wake = self.process.0.hang_up.as_ref().map(|h| &h.wake);
+        wait_ready(
+            writer,
+            wake,
+            rustix::event::PollFlags::OUT,
+            self.write_timeout,
+        )?;
+        self.check_hung()?;
+        self.writer.as_mut().map_or_else(
+            || Err(io::ErrorKind::BrokenPipe.into()),
+            |writer| writer.write(&buf[..buf.len().min(PIPE_WRITE)]),
+        )
     }
 }
 
@@ -459,9 +640,17 @@ impl Drop for ChildStream {
         self.writer = None;
         self.reader = None;
         let process = self.process.clone();
+        let held = Arc::new(Mutex::new(self.held.take()));
+        let kept = Arc::clone(&held);
         let reap = move || {
-            if process.wait_for(CHILD_GRACE).is_none() {
-                process.kill();
+            let held = kept.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(held) = held {
+                // bn-1kh7c: never killed: what it holds goes back when it
+                // has ended on its own.
+                process.wait_exit();
+                drop(held);
+            } else if process.wait_for(CHILD_GRACE).is_none() {
+                process.end();
                 let _ = process.wait_for(CHILD_GRACE);
             }
         };
@@ -470,15 +659,25 @@ impl Drop for ChildStream {
             .spawn(reap)
             .is_err()
         {
-            self.process.kill();
+            // No reaper: a killed process is killed now; a held one is left
+            // to end, and what it holds is never given back early: it is
+            // kept for the life of this process.
+            let left = held.lock().unwrap_or_else(PoisonError::into_inner).take();
+            match left {
+                Some(held) => std::mem::forget(held),
+                None => self.process.end(),
+            }
         }
     }
 }
 
 /// Waits until `fd` is ready for `flags` (or hung up, or in error, which
-/// the read or write that follows reports), at most `timeout`.
+/// the read or write that follows reports), or `wake` is readable
+/// (bn-1kh7c: the stream was hung up, which the caller checks), at most
+/// `timeout`.
 fn wait_ready(
     fd: impl std::os::fd::AsFd,
+    wake: Option<&io::PipeReader>,
     flags: rustix::event::PollFlags,
     timeout: Option<Duration>,
 ) -> io::Result<()> {
@@ -490,8 +689,17 @@ fn wait_ready(
             tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
             tv_nsec: i64::from(left.subsec_nanos()),
         });
-        let mut fds = [PollFd::new(&fd, flags)];
-        match poll(&mut fds, spec.as_ref()) {
+        let ready = wake.map_or_else(
+            || poll(&mut [PollFd::new(&fd, flags)], spec.as_ref()),
+            |wake| {
+                let mut fds = [
+                    PollFd::new(&fd, flags),
+                    PollFd::new(wake, rustix::event::PollFlags::IN),
+                ];
+                poll(&mut fds, spec.as_ref())
+            },
+        );
+        match ready {
             Ok(0) if left.is_some_and(|left| left.is_zero()) => {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
             }
@@ -1448,5 +1656,96 @@ mod origin_tests {
         };
         assert!(text.starts_with('"') && !text.contains('`'), "{text}");
         assert!(text.contains(r"\u{60}teapot x;id\u{60}"), "{text}");
+    }
+}
+
+/// bn-1kh7c: a [`ChildStream::held`] is never killed from here, and what it
+/// holds goes back only once its process has ended on its own.
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    /// Says on a channel when it is dropped.
+    struct Tell(mpsc::Sender<()>);
+
+    impl Drop for Tell {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// `/bin/sh -c script`, its standard input and output piped.
+    fn sh(script: &str) -> Child {
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh runs")
+    }
+
+    /// Ending the stream wakes a read blocked on it at once, and closes the
+    /// process's input: it reads its end and exits by itself, not by a
+    /// signal. Only then is the held value dropped.
+    #[test]
+    fn ending_a_held_stream_hangs_up_and_never_kills() {
+        let dir = tempfile::tempdir().expect("dir");
+        let gate = dir.path().join("gate");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&gate)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+        // Reads its input to the end, then waits for the gate.
+        let child = sh(&format!(
+            "cat >/dev/null; read go < {}",
+            crate::shell::word(&gate.to_string_lossy())
+        ));
+        let (told, dropped) = mpsc::channel();
+        let mut stream = ChildStream::held(child, Box::new(Tell(told))).expect("pipes");
+        let process = stream.process();
+        let (read_tx, read_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            let got = stream.read(&mut buf);
+            let _ = read_tx.send(got.map_err(|e| e.kind()));
+            stream
+        });
+        process.end();
+        let got = read_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the read returned");
+        assert_eq!(got, Err(io::ErrorKind::ConnectionAborted));
+        drop(reader.join().expect("reader"));
+        // Its input is closed, so `cat` ended; it waits at the gate, past
+        // the grace after which a `ChildStream::new` is killed.
+        assert_eq!(
+            process.wait_for(CHILD_GRACE + Duration::from_millis(500)),
+            None
+        );
+        assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Empty));
+        std::fs::write(&gate, "go\n").expect("open the gate");
+        dropped
+            .recv_timeout(Duration::from_secs(30))
+            .expect("dropped once the process ended");
+        let status = process.wait_for(Duration::ZERO).expect("reaped");
+        assert_eq!(status.code(), Some(0), "{status:?}");
+    }
+
+    /// A [`ChildStream::new`] is still ended by a kill.
+    #[test]
+    fn ending_a_plain_stream_kills_it() {
+        let stream = ChildStream::new(sh("exec sleep 600")).expect("pipes");
+        let process = stream.process();
+        process.end();
+        let status = process.wait_for(Duration::from_secs(30)).expect("killed");
+        assert_eq!(status.code(), None, "{status:?}");
+        drop(stream);
     }
 }

@@ -1477,7 +1477,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot --remote user@jumpbox --project /srv/shop findings export --output /srv/shop/report.md",
             ),
             step(
-                "teapot --remote user@jumpbox --project /srv/shop with no command opens the TUI on that engine. It logs in once: every connection of the TUI goes through that one ssh login, and if it ends the TUI says so rather than log in again. Quitting leaves the engine running. Both sides must speak the same control protocol: a mismatch names both builds, and the fix is to install matching versions",
+                "teapot --remote user@jumpbox --project /srv/shop with no command opens the TUI on that engine. It logs in once: every connection of the TUI goes through that one ssh login, and if it ends the TUI says so rather than log in again. It keeps at most 8 sessions open on that login, within sshd's default MaxSessions (10); if sshd refuses one, the TUI says so and opens no more. Quitting leaves the engine running. Both sides must speak the same control protocol: a mismatch names both builds, and the fix is to install matching versions",
                 "teapot --remote user@jumpbox --project /srv/shop proxy status --json",
             ),
         ],

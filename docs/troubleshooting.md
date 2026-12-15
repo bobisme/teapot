@@ -149,7 +149,10 @@ the login generation the send went with.
 says what to run:
 
 - `ssh-failed`: ssh could not connect, verify the host key or log in. The
-  message holds ssh's own last lines. Run `ssh DEST true` to see the prompt.
+  message holds ssh's own last lines (`ssh said:`, from ssh's log), apart
+  from what the remote side wrote. Run `ssh DEST true` to see the prompt.
+  If it says `--remote needs Linux /proc`, ssh cannot open teapot's pipe for
+  its log by name: mount `/proc` without `hidepid` for your own processes.
 - `remote-pipe-missing`: the login on DEST found no `teapot`, or one older
   than 0.2.0 without `teapot engine pipe`. A non-interactive ssh session has a
   shorter `PATH` than a login shell, so put `teapot` in a directory on that
@@ -166,6 +169,11 @@ says what to run:
   (the network dropped, or its ssh master was killed). The TUI logs in once
   per attach and never again by itself, so quit and run
   `teapot --remote DEST` again.
+- `remote-session-refused`: sshd on DEST refused a session of the TUI's
+  shared ssh connection. The TUI keeps at most 8 sessions open at once on
+  it, so it needs sshd's `MaxSessions` to be 10 (the default) or more. The
+  TUI says so once and opens no more sessions. Set `MaxSessions 10` or more
+  in sshd's config on DEST, then quit and run `teapot --remote DEST` again.
 - `runtime-dir-unknown`, or `socket-unsafe` for the TUI over `--remote`: the
   TUI keeps its shared ssh connection's socket under `XDG_RUNTIME_DIR`, on a
   path no other user can change. Set `XDG_RUNTIME_DIR` to your own runtime

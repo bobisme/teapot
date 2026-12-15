@@ -690,6 +690,7 @@ fn run_remote(
         .with_tail_filter(attachment.tail_filter())
         .with_quit_handle(answer.clone());
     let shown = render_backend::run(app);
+    shared.detaching();
     drop(attachment);
     shared.close();
     let signalled = answer.lost() || answer.terminated();

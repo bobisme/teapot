@@ -27,6 +27,17 @@
 //!   network, so a later connection never logs in again. Each logical
 //!   connection still runs `teapot engine pipe` and makes every identity
 //!   check it made on its own login.
+//! - **At most [`SESSIONS`] sessions at once** (bn-1kh7c). sshd carries at
+//!   most `MaxSessions` (10 by default) sessions on one login, and the TUI
+//!   wants more at once than that (most of all at start, or under load).
+//!   Each connection through the master takes a place in the attach's
+//!   budget before ssh starts, waiting for one to be given back when all
+//!   are taken. A place is given back only when its ssh has exited on its
+//!   own: a session is never ended here by killing its ssh (that would free
+//!   the place while sshd still counts the session); it is hung up, and its
+//!   ssh ends when the remote pipe has. A session sshd still refuses is
+//!   said once ([`reason::SESSION_REFUSED`]), and no later one is asked for;
+//!   the refusal is read from ssh's own log, never from standard error.
 //! - **The master's socket** is `m` in a directory made for the attach,
 //!   `<runtime>/ssh-<8 hex>` (`$XDG_RUNTIME_DIR/teapot`; with no
 //!   `XDG_RUNTIME_DIR` the TUI refuses, and uses no other place). Every
@@ -74,14 +85,29 @@
 //!   the host. This side checks the protocol integer exactly. The remote
 //!   identity (DEST, project ID, engine instance, engine build) is in
 //!   `proxy status` and the TUI header.
-//! - **Failures** are told apart by ssh's exit code and the pipe's error on
-//!   standard error, never by a frame (the pipe writes nothing to standard
-//!   output before identity is checked): [`ssh`](reason::SSH_FAILED),
+//! - **ssh's own log** (bn-1kh7c, th-2dw9ja, th-1l8imt). Every ssh teapot
+//!   runs gets `-o LogLevel=ERROR -E /proc/<teapot pid>/fd/<n>`, the write
+//!   end of a pipe of teapot's: ssh writes its own messages (an error, a
+//!   refused session, a host key or login failure) there, and standard
+//!   error carries only the remote side's words (the remote command's, a
+//!   shell startup file's, the server's for the session). The pipe is read
+//!   until it ends and only its last [`LOG_KEPT`] bytes are kept, so
+//!   nothing of it reaches a disk and ssh never waits on it. What teapot
+//!   decides about ssh is read from that log alone ([`SshLog`]); standard
+//!   error names only the remote pipe's own error and is shown as the
+//!   remote's words. ssh closes every descriptor it inherits above
+//!   standard error before it opens its log, so it opens teapot's pipe by
+//!   name: `--remote` needs Linux `/proc`, with no `hidepid` restriction
+//!   on your own processes, checked once before the first ssh.
+//! - **Failures** are told apart by ssh's exit code, ssh's own log and the
+//!   pipe's error on standard error, never by a frame (the pipe writes
+//!   nothing to standard output before identity is checked): [`ssh`](reason::SSH_FAILED),
 //!   [`remote-pipe-missing`](reason::PIPE_MISSING),
 //!   [`remote-engine-not-running`](reason::ENGINE_NOT_RUNNING),
 //!   [`remote-identity-mismatch`](reason::IDENTITY_MISMATCH),
 //!   `protocol-mismatch`, and for a TUI whose master has gone
-//!   [`remote-master-gone`](reason::MASTER_GONE).
+//!   [`remote-master-gone`](reason::MASTER_GONE) or whose session sshd
+//!   refused [`remote-session-refused`](reason::SESSION_REFUSED).
 //!
 //! Fail closed: with `--remote` the CLI never opens a local store, starts a
 //! local engine or runs a handler here (`route::RemoteEngines`).
@@ -92,8 +118,7 @@ use std::io::{self, Read as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -156,12 +181,157 @@ pub const CONTROL_PATH_CHARS: &str = "/._-";
 /// socket address must hold them too.
 pub const SSH_TEMP_SUFFIX: usize = 17;
 
+/// bn-1kh7c: sshd's default `MaxSessions`: how many sessions one ssh
+/// connection carries at once.
+pub const SSHD_MAX_SESSIONS: usize = 10;
+
+/// bn-1kh7c: the most sessions one TUI attach keeps open at once over its
+/// shared ssh connection, so that it works with sshd's default
+/// `MaxSessions`. A session counts until its ssh has exited on its own;
+/// sshd frees it a moment after that, and the two left over cover sessions
+/// sshd has not freed yet.
+pub const SESSIONS: usize = SSHD_MAX_SESSIONS - 2;
+
+/// bn-1kh7c (th-2dw9ja): the line OpenSSH's mux client logs when the
+/// server refused to open a session (its master answers it with this fixed
+/// text). It is looked for only in ssh's own log ([`SshLog`]), as a whole
+/// line: ssh escapes the control characters of any text it logs, so no
+/// other log line, and nothing the remote side writes, can be it.
+const SESSION_REFUSED_LINE: &str =
+    "mux_client_request_session: session request failed: Session open refused by peer";
+
+/// bn-1kh7c: the most bytes of ssh's own log kept, from its end.
+const LOG_KEPT: usize = 16 * 1024;
+
+/// bn-1kh7c (th-1l8imt): what teapot writes into ssh's log pipe once ssh
+/// has exited, after all ssh wrote; what came before it is that ssh's log.
+/// ssh writes no NUL into its log (it escapes every control character of
+/// what it logs).
+const LOG_MARK: &[u8] = b"\0teapot: the end of this ssh's log\0";
+
 /// The remote engine, as `--remote DEST [--project DIR]` names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Remote {
     dest: String,
     dir: Option<String>,
     share: Share,
+    /// bn-1kh7c: the attach's places for sessions, for a connection that
+    /// shares its master; `None` for one of its own.
+    sessions: Option<Budget>,
+}
+
+/// bn-1kh7c: the sessions of one TUI attach's shared ssh connection. Every
+/// connection through the master (the first included) takes a place before
+/// ssh starts, and its ssh's reaper gives the place back once ssh has
+/// exited on its own (`ChildStream::held`): a session is never ended from
+/// here by killing its ssh, so a place is never free while sshd still
+/// counts its session. With every place taken, a connection waits for one
+/// to be given back, at most [`BATCH_WAIT`]. Once sshd has refused a
+/// session, every later connection fails with that refusal, and no ssh
+/// starts.
+#[derive(Debug, Clone, Default)]
+struct Budget(Arc<Places>);
+
+impl PartialEq for Budget {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Budget {}
+
+#[derive(Debug, Default)]
+struct Places {
+    state: Mutex<PlaceState>,
+    freed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct PlaceState {
+    open: usize,
+    refused: Option<CommandError>,
+    closing: bool,
+}
+
+/// One session's place in a [`Budget`], given back when dropped.
+#[derive(Debug)]
+struct Place(Arc<Places>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.open = state.open.saturating_sub(1);
+        drop(state);
+        self.0.freed.notify_all();
+    }
+}
+
+impl Places {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PlaceState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Budget {
+    /// A place for one more session of `remote`, waiting at most `wait`
+    /// for one to be given back.
+    fn take(&self, remote: &Remote, wait: Duration) -> Result<Place, CommandError> {
+        let deadline = std::time::Instant::now() + wait;
+        let mut state = self.0.lock();
+        loop {
+            if let Some(refused) = &state.refused {
+                return Err(refused.clone());
+            }
+            if state.closing {
+                return Err(CommandError::system(
+                    wire::CONNECTION_LOST,
+                    format!("the TUI is detaching from {}", remote.dest),
+                ));
+            }
+            if state.open < SESSIONS {
+                state.open += 1;
+                return Ok(Place(Arc::clone(&self.0)));
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(CommandError::system(
+                    reason::SSH_FAILED,
+                    format!(
+                        "all {SESSIONS} sessions the TUI keeps on the shared ssh connection to {} stayed busy for {} s",
+                        remote.dest,
+                        wait.as_secs()
+                    ),
+                ));
+            }
+            state = self
+                .0
+                .freed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// How many places are taken now.
+    fn open(&self) -> usize {
+        self.0.lock().open
+    }
+
+    /// Records sshd's refusal: every later [`Budget::take`] fails with it.
+    /// The first refusal is the one kept, and returned.
+    fn refuse(&self, error: CommandError) -> CommandError {
+        let mut state = self.0.lock();
+        let kept = state.refused.get_or_insert(error).clone();
+        drop(state);
+        self.0.freed.notify_all();
+        kept
+    }
+
+    /// No place from now on: a waiting or later [`Budget::take`] fails.
+    fn close(&self) {
+        self.0.lock().closing = true;
+        self.0.freed.notify_all();
+    }
 }
 
 /// bn-1j78: how a connection uses a TUI attach's one ssh login.
@@ -250,6 +420,7 @@ impl Remote {
             dest: dest.to_owned(),
             dir,
             share: Share::Alone,
+            sessions: None,
         })
     }
 
@@ -288,22 +459,28 @@ impl Remote {
         args
     }
 
-    /// bn-1j78: the `-o` options of a shared connection; none for one of
-    /// its own.
+    /// bn-1j78: the `-o` options of a shared connection. bn-1kh7c
+    /// (th-1l8imt): every ssh, a connection of its own too, logs errors and
+    /// nothing below them, whatever the user's config says: a refused
+    /// session reaches its log, and a `LogLevel DEBUG3` there cannot fill
+    /// it with packet traces (a master ssh forks for the first connection
+    /// keeps this level).
     fn share_options(&self) -> Vec<String> {
-        let (socket, master, persist) = match &self.share {
-            Share::Alone => return Vec::new(),
-            Share::Start(socket) => (socket, "yes", MASTER_PERSIST_SECS.to_string()),
-            Share::Join(socket) => (socket, "no", "no".to_owned()),
+        let mut options = match &self.share {
+            Share::Alone => Vec::new(),
+            Share::Start(socket) => vec![
+                "ControlMaster=yes".to_owned(),
+                format!("ControlPath={socket}"),
+                format!("ControlPersist={MASTER_PERSIST_SECS}"),
+            ],
+            Share::Join(socket) => vec![
+                "ControlMaster=no".to_owned(),
+                format!("ControlPath={socket}"),
+                "ControlPersist=no".to_owned(),
+                "ProxyCommand=false".to_owned(),
+            ],
         };
-        let mut options = vec![
-            format!("ControlMaster={master}"),
-            format!("ControlPath={socket}"),
-            format!("ControlPersist={persist}"),
-        ];
-        if matches!(self.share, Share::Join(_)) {
-            options.push("ProxyCommand=false".to_owned());
-        }
+        options.push("LogLevel=ERROR".to_owned());
         options
             .into_iter()
             .flat_map(|o| ["-o".to_owned(), o])
@@ -384,9 +561,11 @@ impl Remote {
     ) -> Result<(Shared, Connection), CommandError> {
         let (dir, socket) = control_dir(runtime)?;
         let path = socket.to_str().unwrap_or_default().to_owned();
+        let sessions = Budget::default();
         let shared = Shared {
             remote: Self {
                 share: Share::Join(path.clone()),
+                sessions: Some(sessions.clone()),
                 ..self.clone()
             },
             dir,
@@ -395,6 +574,7 @@ impl Remote {
         };
         let first = Self {
             share: Share::Start(path),
+            sessions: Some(sessions),
             ..self.clone()
         };
         let conn = first.connect(kind)?;
@@ -429,10 +609,29 @@ impl Remote {
         if let Share::Join(socket) = &self.share {
             self.check_master(Path::new(socket))?;
         }
+        // bn-1kh7c: a connection through the master takes a place first,
+        // and its ssh keeps it until ssh has exited on its own.
+        let place = match (&self.share, &self.sessions) {
+            (Share::Alone, _) => None,
+            (Share::Start(_) | Share::Join(_), Some(sessions)) => {
+                Some(sessions.take(self, BATCH_WAIT)?)
+            }
+            (Share::Start(_) | Share::Join(_), None) => {
+                return Err(CommandError::system(
+                    teapot_api::registry::reason::INTERNAL,
+                    "a connection through the shared ssh connection has no session budget",
+                ));
+            }
+        };
+        // bn-1kh7c (th-2dw9ja, th-1l8imt): ssh's own words go to a pipe of
+        // this connection, apart from the remote side's.
+        let log = SshLog::create()?;
         let mut command = Command::new("ssh");
         // bn-3mc2: no marker of a local engine goes to the far side.
         teapot_core::child::without_engine_markers(&mut command);
         command
+            .arg("-E")
+            .arg(&log.path)
             .args(self.ssh_args())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -454,9 +653,23 @@ impl Remote {
                 error
             }
         })?;
-        let stderr = Stderr::collect(child.stderr.take());
-        let stream = ChildStream::new(child)
-            .map_err(|e| CommandError::system(reason::SSH_FAILED, format!("ssh's pipes: {e}")))?;
+        let stderr = match Drain::start("teapot-ssh-stderr", child.stderr.take(), STDERR_KEPT, None)
+        {
+            Ok(stderr) => stderr,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CommandError::system(
+                    reason::SSH_FAILED,
+                    format!("cannot read ssh's standard error: {e}"),
+                ));
+            }
+        };
+        let stream = match place {
+            None => ChildStream::new(child),
+            Some(place) => ChildStream::held(child, Box::new(place)),
+        }
+        .map_err(|e| CommandError::system(reason::SSH_FAILED, format!("ssh's pipes: {e}")))?;
         let process = stream.process();
         opened(StreamHandle::Child(process.clone()));
         let config = ClientConfig {
@@ -475,10 +688,14 @@ impl Remote {
         let filter = Arc::new(crate::printed::Printed::from_remote(self));
         match Connection::handshake_remote(stream, &self.label(), &hello, &config, filter) {
             Ok(conn) => {
+                // ssh opened its log long before the welcome came through
+                // it: teapot's own end of the pipe closes now, so the pipe
+                // ends with ssh's (its drain reads on until then).
+                drop(log);
                 self.check_protocol(conn.welcome())?;
                 Ok(conn)
             }
-            Err(error) => Err(self.failure(error, &process, &stderr)),
+            Err(error) => Err(self.failure(error, &process, &stderr, &log)),
         }
     }
 
@@ -501,16 +718,19 @@ impl Remote {
     /// bn-1j78: a TUI's master has ended (its ssh connection broke, or it
     /// was killed).
     fn master_gone(&self) -> CommandError {
-        use teapot_api::registry::ArgClass::Kept;
-        let error = CommandError::system(
+        self.attach_again(CommandError::system(
             reason::MASTER_GONE,
             format!(
                 "the shared ssh connection to {} has closed, so the TUI cannot reach the engine; teapot does not log in again without you: quit and attach again",
                 self.dest
             ),
-        );
-        // The TUI's own command line: no command after it, so it is no
-        // stored command line ([`Remote::here`]).
+        ))
+    }
+
+    /// `error` with the TUI's own command line as its fix: no command after
+    /// it, so it is no stored command line ([`Remote::here`]).
+    fn attach_again(&self, error: CommandError) -> CommandError {
+        use teapot_api::registry::ArgClass::Kept;
         error.with_fix(self.dir.as_ref().map_or_else(
             || CommandLine::with_classed("teapot --remote {}", &[(Kept, &self.dest)]),
             |dir| {
@@ -523,15 +743,44 @@ impl Remote {
     }
 
     /// bn-1j78: a later connection that ssh ended: it cannot have logged in
-    /// (`ProxyCommand=false`), so the master did not carry it.
-    fn join_failed(&self, socket: &str, said: &str) -> CommandError {
+    /// (`ProxyCommand=false`), so the master did not carry it. bn-1kh7c:
+    /// one sshd refused is recorded in the attach's [`Budget`], so it is
+    /// said once, by this connection, and every later one fails with it
+    /// before ssh starts. th-2dw9ja: a refusal is read from ssh's own log
+    /// alone ([`SESSION_REFUSED_LINE`]), never from what the remote side
+    /// wrote; with nothing in ssh's log, ssh failed at nothing, and the
+    /// remote command's own exit 255 is its failure.
+    fn join_failed(&self, socket: &str, log: &str, said: &str) -> CommandError {
         if !master_answers(Path::new(socket)) {
             return self.master_gone();
+        }
+        if let Some(sessions) = &self.sessions
+            && SshLog::refused(log)
+        {
+            let refused = self.attach_again(CommandError::system(
+                reason::SESSION_REFUSED,
+                format!(
+                    "sshd on {} refused a session (MaxSessions under {SSHD_MAX_SESSIONS}); the TUI opens no more sessions; set MaxSessions {SSHD_MAX_SESSIONS} or more in sshd_config on {}, then quit and attach again (the TUI keeps up to {SESSIONS} sessions open at once over its shared ssh connection, and had {} open; {SSHD_MAX_SESSIONS} is sshd's default){said}",
+                    self.dest,
+                    self.dest,
+                    sessions.open(),
+                ),
+            ));
+            return sessions.refuse(refused);
+        }
+        if tail(log).is_none() {
+            return CommandError::system(
+                reason::PIPE_FAILED,
+                format!(
+                    "the remote command on {} failed (exit 255){said}",
+                    self.dest
+                ),
+            );
         }
         CommandError::system(
             reason::SSH_FAILED,
             format!(
-                "the shared ssh connection to {} did not open a session for the TUI (the server's MaxSessions, 10 by default, limits how many one connection carries){said}",
+                "the shared ssh connection to {} did not open a session for the TUI{said}",
                 self.dest
             ),
         )
@@ -540,11 +789,19 @@ impl Remote {
     /// bn-1j78: `ssh -O exit` to the master, bounded by [`EXIT_WAIT`]; the
     /// same options as a later connection, so it too can neither prompt nor
     /// log in.
+    /// bn-1kh7c: with a log of its own, as every ssh teapot runs; with no
+    /// log it is not run, and the master ends [`MASTER_PERSIST_SECS`] after
+    /// its last session.
     fn exit_master(&self) {
+        let Ok(log) = SshLog::create() else {
+            return;
+        };
         let mut command = Command::new("ssh");
         // bn-3mc2: no marker of a local engine goes to the far side.
         teapot_core::child::plain_child(&mut command);
         command
+            .arg("-E")
+            .arg(&log.path)
             .args(self.share_options())
             .args(["-O", "exit", "--", self.dest.as_str()])
             .stdout(Stdio::null())
@@ -581,17 +838,33 @@ impl Remote {
         ))
     }
 
-    /// A handshake that failed: ssh's exit and the pipe's error decide why.
-    fn failure(&self, error: ClientError, process: &ChildProcess, stderr: &Stderr) -> CommandError {
+    /// A handshake that failed: ssh's exit, ssh's own log and the pipe's
+    /// error decide why.
+    fn failure(
+        &self,
+        error: ClientError,
+        process: &ChildProcess,
+        stderr: &Drain,
+        log: &SshLog,
+    ) -> CommandError {
         let waited = match &error {
             ClientError::Busy { waited, .. } => Some(*waited),
             _ => None,
         };
         if waited.is_some() {
-            process.kill();
+            // One that may prompt (the CLI's, or a TUI's first, which may
+            // still be at a password or host key prompt) is killed. A later
+            // one through the master is hung up (bn-1kh7c), so its place is
+            // given back only when its session has ended.
+            if self.prompts() {
+                process.kill();
+            } else {
+                process.end();
+            }
         }
         let status = process.wait_for(EXIT_WAIT);
         let text = stderr.text(EXIT_WAIT);
+        let logged = log.text(EXIT_WAIT);
         match error {
             // The remote engine's refusal: its words are data, its fix is
             // not taken.
@@ -619,30 +892,37 @@ impl Remote {
                 CommandError::system(
                     reason::SSH_FAILED,
                     format!(
-                        "no answer from {} within {} s{}",
+                        "no answer from {} within {} s{}{}",
                         self.dest,
                         waited.unwrap_or_default().as_secs(),
+                        ssh_said(&logged),
                         said(&text)
                     ),
                 ),
                 &["--version"],
             ),
-            _ => self.classify(status, &text),
+            _ => self.classify(status, &logged, &text),
         }
     }
 
-    /// Why ssh ended before the engine's welcome, from its exit status and
-    /// standard error (ssh's own messages, then the remote command's).
+    /// Why ssh ended before the engine's welcome. bn-1kh7c (th-2dw9ja):
+    /// two sources, never mixed. What ssh itself failed at (a refused
+    /// session, a host key, a login) is read from `log`, ssh's own log
+    /// (`ssh -E`), which nothing on the remote side writes to. `stderr`
+    /// carries the remote side's words: it names the remote pipe's own
+    /// error (the reason it gives for itself), and is shown as data; it
+    /// decides nothing about ssh or the shared connection.
     #[must_use]
-    pub fn classify(&self, status: Option<ExitStatus>, stderr: &str) -> CommandError {
+    pub fn classify(&self, status: Option<ExitStatus>, log: &str, stderr: &str) -> CommandError {
         let code = status.and_then(|s| s.code());
         let remote = RemoteError::last(stderr);
         let said = said(stderr);
         let dest = &self.dest;
         match (code, &remote) {
             (Some(255) | None, _) => {
+                let said = format!("{}{said}", ssh_said(log));
                 if let Share::Join(socket) = &self.share {
-                    return self.join_failed(socket, &said);
+                    return self.join_failed(socket, log, &said);
                 }
                 let how = code.map_or_else(
                     || "ssh was ended by a signal".to_owned(),
@@ -808,8 +1088,18 @@ impl Shared {
         self.remote.clone()
     }
 
+    /// bn-1kh7c: no new session from now on: a connection asked for after
+    /// this, or one waiting for a place, fails at once. The TUI calls it
+    /// before it detaches, so no thread it waits for starts a session.
+    pub fn detaching(&self) {
+        if let Some(sessions) = &self.remote.sessions {
+            sessions.close();
+        }
+    }
+
     /// Ends the master and removes its directory; again is a no-op.
     pub fn close(&mut self) {
+        self.detaching();
         if !std::mem::replace(&mut self.open, false) {
             return;
         }
@@ -1317,13 +1607,136 @@ fn remote_words(text: &str) -> String {
     shell::data(&teapot_api::registry::clipped_for_record(text, 600))
 }
 
-/// `; standard error said: "..."` with the end of ssh's standard error
-/// (ssh's own words and the remote side's), as data; empty when it wrote
-/// nothing.
+/// `; the remote side wrote: "..."` with the end of ssh's standard error
+/// (bn-1kh7c: the remote side's words; ssh's own are in its log), as data;
+/// empty when it wrote nothing.
 fn said(text: &str) -> String {
     tail(text).map_or_else(String::new, |t| {
-        format!("; its standard error said: {}", remote_words(&t))
+        format!("; the remote side wrote: {}", remote_words(&t))
     })
+}
+
+/// bn-1kh7c: `; ssh said: "..."` with the end of ssh's own log, as data
+/// (it can hold the server's words); empty when it logged nothing.
+fn ssh_said(log: &str) -> String {
+    tail(log).map_or_else(String::new, |t| format!("; ssh said: {}", remote_words(&t)))
+}
+
+/// bn-1kh7c (th-2dw9ja, th-1l8imt): ssh's own log for one connection:
+/// `ssh -E /proc/<teapot pid>/fd/<n>`, the write end of a pipe of teapot's.
+/// ssh writes its own messages there (errors, a refused session, a host
+/// key or login failure), and the remote command's and the server's
+/// session output stay on standard error, so what teapot decides about ssh
+/// is read from here only. Both ends are close-on-exec, so no other child
+/// of teapot holds the pipe; ssh, which closes what it inherits above
+/// standard error, opens the write end by its name in `/proc` (checked
+/// once, [`proc_fds`]). A [`Drain`] reads the pipe until every writer has
+/// closed it and keeps its last [`LOG_KEPT`] bytes: nothing is written to
+/// a disk, and ssh never waits on a full pipe. teapot's own write end
+/// closes once ssh is known to have opened the log: at the handshake's
+/// welcome (dropped), or after ssh exited ([`SshLog::text`]).
+#[derive(Debug)]
+struct SshLog {
+    /// What ssh is given after `-E`.
+    path: String,
+    /// teapot's own copy of the write end.
+    own: Mutex<Option<io::PipeWriter>>,
+    drain: Drain,
+}
+
+impl SshLog {
+    /// A new pipe for one ssh's log, with its drain reading.
+    fn create() -> Result<Self, CommandError> {
+        use std::os::fd::AsRawFd as _;
+        proc_fds()?;
+        let failed = |e: io::Error| {
+            CommandError::system(reason::SSH_FAILED, format!("no pipe for ssh's log: {e}"))
+        };
+        let (reader, writer) = io::pipe().map_err(failed)?;
+        let path = format!("/proc/{}/fd/{}", std::process::id(), writer.as_raw_fd());
+        let drain = Drain::start("teapot-ssh-log", Some(reader), LOG_KEPT, Some(LOG_MARK))
+            .map_err(failed)?;
+        Ok(Self {
+            path,
+            own: Mutex::new(Some(writer)),
+            drain,
+        })
+    }
+
+    /// Once ssh has exited: what it logged, at most [`LOG_KEPT`] bytes.
+    /// teapot writes [`LOG_MARK`] after all ssh wrote and closes its own
+    /// end; the log is what came before the mark (a master the first
+    /// connection's ssh forked holds the pipe open, and its later lines are
+    /// not this connection's). `wait` bounds a drain that never reaches
+    /// the mark.
+    fn text(&self, wait: Duration) -> String {
+        use std::io::Write as _;
+        let own = self
+            .own
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut own) = own {
+            let _ = own.write_all(LOG_MARK);
+        }
+        self.drain.text(wait)
+    }
+
+    /// Whether ssh logged that the server refused to open the session.
+    fn refused(log: &str) -> bool {
+        log.lines()
+            .any(|line| line.trim_end_matches('\r') == SESSION_REFUSED_LINE)
+    }
+}
+
+/// bn-1kh7c (th-1l8imt): whether ssh can open teapot's pipe by its name,
+/// `/proc/<pid>/fd/<n>`: checked once, by opening a pipe's write end that
+/// way; until it can, every `--remote` connection fails before ssh starts.
+fn proc_fds() -> Result<(), CommandError> {
+    static CHECKED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    CHECKED
+        .get_or_init(|| proc_fds_at(Path::new("/proc")))
+        .clone()
+        .map_err(|why| proc_error(&why))
+}
+
+/// [`proc_fds`]'s error.
+fn proc_error(why: &str) -> CommandError {
+    CommandError::system(
+        reason::SSH_FAILED,
+        format!(
+            "--remote needs Linux /proc, with no hidepid restriction on your own processes: ssh writes its own log into teapot's pipe by its name there, and {why}"
+        ),
+    )
+}
+
+/// [`proc_fds`] with `/proc` at `proc`.
+fn proc_fds_at(proc: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    let (mut reader, writer) = io::pipe().map_err(|e| format!("no pipe: {e}"))?;
+    let path = proc
+        .join(std::process::id().to_string())
+        .join("fd")
+        .join(writer.as_raw_fd().to_string());
+    let shown = shell::data(&path.to_string_lossy());
+    let mut by_name = fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("{shown} cannot be opened: {e}"))?;
+    by_name
+        .write_all(b"x")
+        .map_err(|e| format!("{shown} cannot be written: {e}"))?;
+    drop((by_name, writer));
+    let mut read = Vec::new();
+    reader
+        .read_to_end(&mut read)
+        .map_err(|e| format!("teapot's pipe cannot be read: {e}"))?;
+    if read == b"x" {
+        Ok(())
+    } else {
+        Err(format!("{shown} is not teapot's pipe"))
+    }
 }
 
 /// The last few lines of `text`, joined.
@@ -1338,63 +1751,93 @@ fn tail(text: &str) -> Option<String> {
     (!joined.is_empty()).then(|| teapot_api::registry::clipped_for_record(&joined, 600))
 }
 
-/// ssh's standard error, read on a thread of its own until it ends: only
-/// its end is kept. Reading it always, even after a good handshake, keeps
-/// ssh from blocking on a full pipe.
-struct Stderr {
-    kept: Arc<Mutex<Vec<u8>>>,
-    done: Mutex<Option<mpsc::Receiver<()>>>,
+/// One of ssh's pipes (its standard error, or its log), read on a thread
+/// of its own until every writer has closed it: only its last `limit`
+/// bytes are kept. Reading it always, even after a good handshake, keeps
+/// ssh from blocking on a full pipe. With a `mark`, what came before the
+/// first mark is kept apart as the text ([`SshLog::text`]).
+#[derive(Debug)]
+struct Drain {
+    state: Arc<(Mutex<Drained>, Condvar)>,
 }
 
-impl Stderr {
-    fn collect(stderr: Option<std::process::ChildStderr>) -> Self {
-        let kept = Arc::new(Mutex::new(Vec::new()));
-        let (tx, rx) = mpsc::channel();
-        if let Some(mut stderr) = stderr {
-            let into = Arc::clone(&kept);
-            let read = move || {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match stderr.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let mut kept = into.lock().unwrap_or_else(PoisonError::into_inner);
-                            kept.extend_from_slice(&buf[..n]);
-                            let over = kept.len().saturating_sub(STDERR_KEPT);
-                            kept.drain(..over);
-                        }
+#[derive(Debug, Default)]
+struct Drained {
+    kept: Vec<u8>,
+    /// What came before the mark, once it came.
+    marked: Option<Vec<u8>>,
+    ended: bool,
+}
+
+impl Drain {
+    fn start(
+        name: &str,
+        from: Option<impl io::Read + Send + 'static>,
+        limit: usize,
+        mark: Option<&'static [u8]>,
+    ) -> io::Result<Self> {
+        let state = Arc::new((Mutex::new(Drained::default()), Condvar::new()));
+        let Some(mut from) = from else {
+            state.0.lock().unwrap_or_else(PoisonError::into_inner).ended = true;
+            return Ok(Self { state });
+        };
+        let into = Arc::clone(&state);
+        let read = move || {
+            let (drained, changed) = &*into;
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = match from.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let mut d = drained.lock().unwrap_or_else(PoisonError::into_inner);
+                let from_byte = d.kept.len();
+                d.kept.extend_from_slice(&buf[..n]);
+                if let Some(mark) = mark
+                    && d.marked.is_none()
+                {
+                    let look = from_byte.saturating_sub(mark.len() - 1);
+                    if let Some(at) = d.kept[look..].windows(mark.len()).position(|w| w == mark) {
+                        let at = look + at;
+                        let before = d.kept[at.saturating_sub(limit)..at].to_vec();
+                        d.kept.drain(..at + mark.len());
+                        d.marked = Some(before);
+                        changed.notify_all();
                     }
                 }
-                let _ = tx.send(());
-            };
-            let _ = std::thread::Builder::new()
-                .name("teapot-ssh-stderr".to_owned())
-                .spawn(read);
-        }
-        Self {
-            kept,
-            done: Mutex::new(Some(rx)),
-        }
+                let over = d.kept.len().saturating_sub(limit);
+                d.kept.drain(..over);
+            }
+            drained.lock().unwrap_or_else(PoisonError::into_inner).ended = true;
+            changed.notify_all();
+        };
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(read)?;
+        Ok(Self { state })
     }
 
-    /// What was read, once standard error ended or `wait` passed.
+    /// What was read once the pipe ended (or the mark came through it), or
+    /// once `wait` passed.
     fn text(&self, wait: Duration) -> String {
-        let done = self
-            .done
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(done) = done {
-            let _ = done.recv_timeout(wait);
-        }
-        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        String::from_utf8_lossy(&kept).into_owned()
+        let (drained, changed) = &*self.state;
+        let (d, _) = changed
+            .wait_timeout_while(
+                drained.lock().unwrap_or_else(PoisonError::into_inner),
+                wait,
+                |d| !d.ended && d.marked.is_none(),
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        let text = String::from_utf8_lossy(d.marked.as_deref().unwrap_or(&d.kept)).into_owned();
+        drop(d);
+        text
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::ExitStatusExt as _;
+    use std::sync::mpsc;
 
     use super::*;
 
@@ -1450,11 +1893,22 @@ mod tests {
     fn the_command_is_fixed_and_the_destination_follows_the_end_of_options() {
         assert_eq!(
             remote(None).ssh_args(),
-            ["-T", "--", "me@jump.test", "teapot", "engine", "pipe"]
+            [
+                "-o",
+                "LogLevel=ERROR",
+                "-T",
+                "--",
+                "me@jump.test",
+                "teapot",
+                "engine",
+                "pipe"
+            ]
         );
         assert_eq!(
             remote(Some("/srv/a b/p")).ssh_args(),
             [
+                "-o",
+                "LogLevel=ERROR",
                 "-T",
                 "--",
                 "me@jump.test",
@@ -1629,7 +2083,7 @@ mod tests {
             "Error: bad (socket-unsafe)\nFix: teapot proxy status $(id) `id`\n",
             r#"{"error":{"code":2,"reason":"socket-unsafe","message":"bad","fix":"teapot proxy status;id>/tmp/pwn;#"},"advice":[]}"#,
         ] {
-            let error = r.classify(exit(2), stderr);
+            let error = r.classify(exit(2), "", stderr);
             assert_eq!(error.reason(), reason::PIPE_FAILED, "{stderr}");
             assert_eq!(
                 error.fix(),
@@ -1646,6 +2100,7 @@ mod tests {
         // a backtick is escaped: no command reads as quoted in backticks.
         let error = r.classify(
             exit(2),
+            "",
             "Error: no `teapot x;id` here \"quoted\" (wrong-engine)\n",
         );
         assert_eq!(error.reason(), reason::IDENTITY_MISMATCH);
@@ -1829,6 +2284,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table of every failure and its reason"
+    )]
     fn each_failure_has_its_own_reason() {
         let r = remote(Some("/srv/p"));
         let cases: &[(Option<ExitStatus>, &str, &str)] = &[
@@ -1892,23 +2351,23 @@ mod tests {
             (exit(3), "odd\n", reason::PIPE_FAILED),
         ];
         for (status, stderr, want) in cases {
-            let error = r.classify(*status, stderr);
+            let error = r.classify(*status, "", stderr);
             assert_eq!(error.reason(), *want, "{stderr:?}: {}", error.message());
             assert_eq!(error.exit().code(), 2, "{stderr:?}");
         }
-        let missing = r.classify(exit(127), "teapot: command not found");
+        let missing = r.classify(exit(127), "", "teapot: command not found");
         assert!(
             missing.message().contains("not on the PATH")
                 && missing.message().contains("older than 0.2.0"),
             "{}",
             missing.message()
         );
-        let none = r.classify(exit(2), cases[7].1);
+        let none = r.classify(exit(2), "", cases[7].1);
         assert_eq!(
             none.fix(),
             Some("ssh me@jump.test teapot proxy start --detach --project /srv/p")
         );
-        let mismatch = r.classify(exit(2), cases[10].1);
+        let mismatch = r.classify(exit(2), "", cases[10].1);
         assert!(mismatch.message().contains("install matching versions"));
         assert!(!mismatch.message().contains("restart the engine"));
         // bn-1j78: a TUI's later connection that ssh ended, with no master
@@ -1918,7 +2377,11 @@ mod tests {
             share: Share::Join(tmp.path().join("m").to_str().expect("utf-8").to_owned()),
             ..r
         };
-        let gone = joined.classify(exit(255), "Control socket connect: Connection refused\n");
+        let gone = joined.classify(
+            exit(255),
+            "Control socket connect: Connection refused\n",
+            "",
+        );
         assert_eq!(gone.reason(), reason::MASTER_GONE, "{}", gone.message());
         assert!(
             gone.message()
@@ -1972,6 +2435,8 @@ mod tests {
             "ControlPath=/run/user/1000/teapot/ssh-0a1b2c3d/m",
             "-o",
             "ControlPersist=30",
+            "-o",
+            "LogLevel=ERROR",
         ];
         start.extend(tail);
         assert_eq!(shared(&r, Share::Start, socket).ssh_args(), start);
@@ -1984,10 +2449,14 @@ mod tests {
             "ControlPersist=no",
             "-o",
             "ProxyCommand=false",
+            "-o",
+            "LogLevel=ERROR",
         ];
         join.extend(tail);
         assert_eq!(shared(&r, Share::Join, socket).ssh_args(), join);
-        assert_eq!(r.ssh_args(), tail);
+        let mut alone = vec!["-o", "LogLevel=ERROR"];
+        alone.extend(tail);
+        assert_eq!(r.ssh_args(), alone);
         assert!(r.prompts() && shared(&r, Share::Start, socket).prompts());
         assert!(!shared(&r, Share::Join, socket).prompts());
     }
@@ -2347,5 +2816,223 @@ mod tests {
         );
         assert!(m.contains("install matching versions"), "{m}");
         assert_eq!(error.fix(), Some("ssh me@jump.test teapot --version"));
+    }
+
+    /// bn-1kh7c: an attach keeps at most [`SESSIONS`] places taken. One
+    /// more waits until a place is given back (the event), not for a time;
+    /// with none given back it fails after its wait, saying so. Once
+    /// closed, a waiting take fails at once.
+    #[test]
+    fn a_session_waits_for_a_place_given_back() {
+        assert_eq!(SESSIONS + 2, SSHD_MAX_SESSIONS);
+        let r = remote(None);
+        let sessions = Budget::default();
+        let mut places: Vec<Place> = (0..SESSIONS)
+            .map(|_| sessions.take(&r, Duration::ZERO).expect("a place"))
+            .collect();
+        assert_eq!(sessions.open(), SESSIONS);
+        let busy = sessions
+            .take(&r, Duration::from_millis(50))
+            .expect_err("no place");
+        assert_eq!(busy.reason(), reason::SSH_FAILED);
+        assert!(
+            busy.message().starts_with("all 8 sessions the TUI keeps"),
+            "{}",
+            busy.message()
+        );
+
+        let (got_tx, got) = mpsc::channel();
+        let waiter = {
+            let (sessions, r) = (sessions.clone(), r.clone());
+            std::thread::spawn(move || {
+                let place = sessions.take(&r, Duration::from_secs(600));
+                let _ = got_tx.send(());
+                place
+            })
+        };
+        assert_eq!(
+            got.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(places.pop());
+        got.recv_timeout(Duration::from_secs(30))
+            .expect("a place came back");
+        places.push(waiter.join().expect("waiter").expect("a place"));
+        assert_eq!(sessions.open(), SESSIONS);
+
+        let waiter = {
+            let sessions = sessions.clone();
+            std::thread::spawn(move || sessions.take(&r, Duration::from_secs(600)))
+        };
+        sessions.close();
+        let closing = waiter.join().expect("waiter").expect_err("closing");
+        assert_eq!(closing.reason(), wire::CONNECTION_LOST);
+        drop(places);
+        assert_eq!(sessions.open(), 0);
+    }
+
+    /// bn-1kh7c: a later connection that sshd refused (the master still
+    /// answers, ssh says the peer refused the session) is
+    /// `remote-session-refused`, naming `MaxSessions`, with the TUI's
+    /// command as its fix. It is recorded: every later take fails with the
+    /// same error, before ssh starts. Any other failure of a later
+    /// connection is not a refusal and records nothing.
+    #[test]
+    fn a_refused_session_is_said_once_and_closes_the_budget() {
+        let (_tmp, root) = real_tempdir();
+        let runtime = root.as_path().join("teapot");
+        let (_dir, socket) = control_dir(&runtime).expect("made");
+        let _master = std::os::unix::net::UnixListener::bind(&socket).expect("a master");
+        let sessions = Budget::default();
+        let r = Remote {
+            sessions: Some(sessions.clone()),
+            ..shared(&remote(Some("/srv/p")), Share::Join, &socket)
+        };
+        let held = sessions.take(&r, Duration::ZERO).expect("a place");
+        let line =
+            "mux_client_request_session: session request failed: Session open refused by peer";
+
+        // th-2dw9ja: the remote side wrote the line and exited 255; ssh
+        // logged nothing. The remote command failed, and nothing is
+        // recorded.
+        let spoof = r.classify(exit(255), "", &format!("{line}\n"));
+        assert_eq!(spoof.reason(), reason::PIPE_FAILED, "{}", spoof.message());
+        assert!(
+            spoof.message().starts_with(
+                "the remote command on me@jump.test failed (exit 255); the remote side wrote: "
+            ),
+            "{}",
+            spoof.message()
+        );
+        sessions.take(&r, Duration::ZERO).expect("not refused");
+        // ssh logged the words inside a line of its own (the server's text
+        // in a disconnect, say): not the refusal.
+        let inside = r.classify(
+            exit(255),
+            &format!("Received disconnect from 192.0.2.1 port 22:11: {line}\r\n"),
+            "",
+        );
+        assert_eq!(inside.reason(), reason::SSH_FAILED, "{}", inside.message());
+        assert!(
+            !inside.message().contains("MaxSessions"),
+            "{}",
+            inside.message()
+        );
+        sessions.take(&r, Duration::ZERO).expect("not refused");
+        let other = r.classify(
+            exit(255),
+            "kex_exchange_identification: Connection closed\r\n",
+            "",
+        );
+        assert_eq!(other.reason(), reason::SSH_FAILED, "{}", other.message());
+        assert!(
+            other.message().starts_with(
+                "the shared ssh connection to me@jump.test did not open a session for the TUI; ssh said: "
+            ),
+            "{}",
+            other.message()
+        );
+        sessions.take(&r, Duration::ZERO).expect("not refused");
+
+        // ssh logged the refusal, as a line of its own (`ssh -E` ends its
+        // lines with CR LF).
+        let log = format!("{line}\r\n");
+        let refused = r.classify(exit(255), &log, "");
+        assert_eq!(
+            refused.reason(),
+            reason::SESSION_REFUSED,
+            "{}",
+            refused.message()
+        );
+        assert!(
+            refused.message().starts_with(
+                "sshd on me@jump.test refused a session (MaxSessions under 10); the TUI opens no more sessions; set MaxSessions 10 or more in sshd_config on me@jump.test"
+            ),
+            "{}",
+            refused.message()
+        );
+        assert!(
+            refused
+                .message()
+                .contains("and had 1 open; 10 is sshd's default"),
+            "{}",
+            refused.message()
+        );
+        assert_eq!(
+            refused.fix(),
+            Some("teapot --remote me@jump.test --project /srv/p")
+        );
+        drop(held);
+        let later = sessions.take(&r, Duration::ZERO).expect_err("refused");
+        assert_eq!(later, refused);
+        // A second refusal keeps the first one's words.
+        let again = r.classify(exit(255), &log, "");
+        assert_eq!(again, refused);
+    }
+
+    /// bn-1kh7c (th-1l8imt): ssh's log is teapot's pipe, named in `/proc`
+    /// (no file anywhere): a writer that opens it by that name, as ssh
+    /// does, never waits on it however much it writes, only the last
+    /// [`LOG_KEPT`] bytes are kept, and the text is what came before the
+    /// mark, though another writer (a master ssh forked) holds it open.
+    #[test]
+    fn sshs_log_is_a_drained_pipe_kept_to_its_end() {
+        use std::io::Write as _;
+        use std::os::unix::fs::FileTypeExt as _;
+        let log = SshLog::create().expect("made");
+        let prefix = format!("/proc/{}/fd/", std::process::id());
+        let fd = log.path.strip_prefix(&prefix).expect("in /proc");
+        assert!(fd.parse::<u32>().is_ok(), "{}", log.path);
+        let kind = fs::metadata(&log.path).expect("there").file_type();
+        assert!(kind.is_fifo(), "{kind:?}");
+        let open = || {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&log.path)
+                .expect("opened by name")
+        };
+        let mut master = open();
+        let mut ssh = open();
+        let wrote = std::thread::spawn(move || {
+            for _ in 0..64 {
+                ssh.write_all(&[b'a'; 16 * 1024]).expect("never refused");
+            }
+            ssh.write_all(b"\nthe end\n").expect("written");
+        });
+        wrote.join().expect("ssh wrote 1 MiB and was never stopped");
+        let started = std::time::Instant::now();
+        let text = log.text(Duration::from_secs(30));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(text.len(), LOG_KEPT);
+        assert!(text.ends_with("the end\n"));
+        master
+            .write_all(b"the master's own line\n")
+            .expect("drained still");
+        assert_eq!(log.text(Duration::ZERO), text);
+    }
+
+    /// bn-1kh7c (th-1l8imt): with no `/proc` to open teapot's pipe by,
+    /// `--remote` fails before ssh starts and says what it needs.
+    #[test]
+    fn with_no_proc_the_remote_fails_closed_and_says_why() {
+        proc_fds_at(Path::new("/proc")).expect("this host has /proc");
+        let why = proc_fds_at(Path::new("/no-such-proc")).expect_err("no /proc");
+        assert!(
+            why.contains("/no-such-proc/") && why.contains("cannot be opened"),
+            "{why}"
+        );
+        let error = proc_error(&why);
+        assert_eq!(error.reason(), reason::SSH_FAILED);
+        assert!(
+            error.message().starts_with(
+                "--remote needs Linux /proc, with no hidepid restriction on your own processes"
+            ),
+            "{}",
+            error.message()
+        );
     }
 }

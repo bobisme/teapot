@@ -53,6 +53,9 @@ const DEST: &str = "me@jump.test";
 const OLD_TEAPOT: &str = "echo 'Error: teapot engine is not a built-in command; if a script defines it (t.command), it needs a running engine that loaded the script, and none runs for this project (engine-not-running)' >&2; echo 'Fix: teapot proxy start' >&2; exit 2";
 
 struct World {
+    /// bn-1kh7c: a new directory in `/tmp` by its real path, as `tui_tmp`:
+    /// the CLI under `--remote` makes ssh's log in a private directory
+    /// under its runtime directory (`run/`), on a path without a link.
     tmp: tempfile::TempDir,
     fake: FakeSsh,
     /// bn-1j78: the TUI's `XDG_RUNTIME_DIR`, a new directory in `/tmp` by
@@ -63,7 +66,10 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = tempfile::Builder::new()
+            .prefix("tp-remote-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
         for dir in ["run", "data", "state"] {
             fs::create_dir(tmp.path().join(dir)).expect("dir");
         }
@@ -222,6 +228,63 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// bn-1kh7c (th-1l8imt): each of `runs` ssh runs was given
+/// `-E /proc/<teapot pid>/fd/<n> -o LogLevel=ERROR` first.
+fn assert_log_options(logs: &[Vec<String>], runs: usize) {
+    assert_eq!(logs.len(), runs, "{logs:?}");
+    for log in logs {
+        assert_eq!(log.len(), 4, "{logs:?}");
+        assert_eq!(
+            (log[0].as_str(), log[2].as_str(), log[3].as_str()),
+            ("-E", "-o", "LogLevel=ERROR")
+        );
+        let named: Vec<&str> = log[1].split('/').collect();
+        assert!(
+            matches!(named.as_slice(), ["", "proc", pid, "fd", fd]
+                if pid.parse::<u32>().is_ok() && fd.parse::<u32>().is_ok()),
+            "{logs:?}"
+        );
+    }
+}
+
+/// bn-1kh7c (th-ntbvv6): a command over `--remote` makes nothing under the
+/// runtime directory, so one too long for a socket path, or holding a
+/// blank, is no matter to it (only the TUI's master has a socket).
+#[test]
+fn a_command_over_ssh_works_under_any_runtime_directory() {
+    let world = World::new();
+    world.start();
+    let long = world.root().join(format!("x y{}", "a".repeat(80)));
+    fs::create_dir(&long).expect("made");
+    fs::set_permissions(&long, fs::Permissions::from_mode(0o700)).expect("private");
+    assert!(long.as_os_str().len() > 90, "{}", long.display());
+    let project = world.project_text();
+    let out = world
+        .command(&[
+            "--remote",
+            DEST,
+            "--project",
+            &project,
+            "proxy",
+            "status",
+            "--json",
+        ])
+        .env("XDG_RUNTIME_DIR", &long)
+        // The engine's own runtime directory on the "remote" side.
+        .env("FAKE_SSH_REMOTE_RUNTIME", world.root().join("run"))
+        .output()
+        .expect("teapot runs");
+    let (exit, value) = World::json_of(&out);
+    assert_eq!(exit, 0, "{value:#} {}", stderr(&out));
+    assert_eq!(value["proxy"]["remote"]["dest"], DEST, "{value:#}");
+    assert_log_options(&world.fake.logs(), 1);
+    assert_eq!(
+        fs::read_dir(&long).expect("there").count(),
+        0,
+        "made under it"
+    );
+}
+
 fn reason(value: &Value) -> &str {
     value["error"]["reason"].as_str().unwrap_or_default()
 }
@@ -248,6 +311,18 @@ fn proxy_status_through_ssh_names_the_remote_engine() {
 
     let (exit, value) = world.remote(&["proxy", "status"]);
     assert_eq!(exit, 0, "{value:#}");
+    // bn-1kh7c (th-1l8imt): ssh's own log first, a pipe of teapot's that
+    // ssh opens by its name in /proc, and errors only; no directory is
+    // made for it.
+    assert_log_options(&world.fake.logs(), 1);
+    assert!(
+        fs::read_dir(world.root().join("run/teapot"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with("ssh-")),
+        "a directory for ssh under the runtime directory"
+    );
     assert_eq!(
         world.fake.calls(),
         vec![vec![
@@ -506,9 +581,19 @@ impl Sshd {
         Self::start_with(world, None)
     }
 
+    /// bn-1kh7c: [`Sshd::start`] with `MaxSessions` set to `max`.
+    fn start_max_sessions(world: &World, max: usize) -> Result<Self, String> {
+        Self::start_config(world, None, &format!("MaxSessions {max}\n"))
+    }
+
     /// [`Sshd::start`] with a user key that needs `passphrase`, and the
     /// client allowed to ask for it (no `BatchMode`).
     fn start_with(world: &World, passphrase: Option<&str>) -> Result<Self, String> {
+        Self::start_config(world, passphrase, "")
+    }
+
+    /// [`Sshd::start_with`], with `extra` at the end of sshd's config.
+    fn start_config(world: &World, passphrase: Option<&str>, extra: &str) -> Result<Self, String> {
         for tool in [
             "/usr/bin/sshd",
             "/usr/bin/ssh",
@@ -522,7 +607,7 @@ impl Sshd {
         let dir = world.root().join("sshd");
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("no socket: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        write_fixture(world, &dir, port, passphrase);
+        write_fixture(world, &dir, port, passphrase, extra);
         let config = dir.join("sshd_config");
         // The config and the host key are read per connection: say now when
         // sshd cannot run here, as a skip, not as a failed login later.
@@ -587,6 +672,31 @@ impl Sshd {
         format!("{}:/usr/bin:/bin", self.dir.join("client-bin").display())
     }
 
+    /// bn-1kh7c: `PATH` with the counting client wrapper first: it counts
+    /// the ssh processes that run a session at once (all but `ssh -O`), and
+    /// keeps the most ([`Sshd::most_at_once`]).
+    fn counting_path(&self) -> String {
+        format!(
+            "{}:/usr/bin:/bin",
+            self.dir.join("client-count-bin").display()
+        )
+    }
+
+    /// bn-1kh7c: the most ssh sessions the counting wrapper saw run at
+    /// once.
+    fn most_at_once(&self) -> usize {
+        fs::read_to_string(self.dir.join("count.peak"))
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    /// bn-1kh7c: how many sessions sshd refused (`MaxSessions`).
+    fn refused(&self) -> usize {
+        self.log().matches("no more sessions").count()
+    }
+
     fn log(&self) -> String {
         fs::read_to_string(self.dir.join("sshd.log")).unwrap_or_default()
     }
@@ -604,6 +714,14 @@ impl Sshd {
     }
 
     /// `/usr/bin/ssh` with the fixture's config.
+    /// bn-1kh7c: `lines` added to the client's `Host fixture` entry.
+    fn client_config(&self, lines: &str) {
+        let config = self.dir.join("ssh_config");
+        let mut text = fs::read_to_string(&config).expect("the client's config");
+        text.push_str(lines);
+        fs::write(&config, text).expect("written");
+    }
+
     fn ssh(&self) -> Command {
         let mut cmd = Command::new("/usr/bin/ssh");
         cmd.arg("-F").arg(self.dir.join("ssh_config"));
@@ -615,8 +733,9 @@ impl Sshd {
 /// The fixture's keys, configs and scripts under `dir` (the module docs):
 /// sshd's config and `ForceCommand` session script, the client's config,
 /// known hosts and `ssh` wrapper.
-fn write_fixture(world: &World, dir: &Path, port: u16, passphrase: Option<&str>) {
+fn write_fixture(world: &World, dir: &Path, port: u16, passphrase: Option<&str>, extra: &str) {
     fs::create_dir_all(dir.join("client-bin")).expect("dirs");
+    fs::create_dir_all(dir.join("client-count-bin")).expect("dirs");
     fs::create_dir_all(dir.join("remote-bin")).expect("dirs");
     keygen(&dir.join("host_key"));
     keygen_with(&dir.join("user_key"), passphrase.unwrap_or_default());
@@ -636,7 +755,7 @@ fn write_fixture(world: &World, dir: &Path, port: u16, passphrase: Option<&str>)
     fs::write(
         dir.join("sshd_config"),
         format!(
-            "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile none\nUsePAM no\nStrictModes no\nAuthorizedKeysFile {}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitUserEnvironment no\nForceCommand {}\nLogLevel VERBOSE\n",
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile none\nUsePAM no\nStrictModes no\nAuthorizedKeysFile {}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitUserEnvironment no\nForceCommand {}\nLogLevel VERBOSE\n{extra}",
             dir.join("host_key").display(),
             dir.join("authorized_keys").display(),
             dir.join("session.sh").display(),
@@ -674,6 +793,23 @@ fn write_fixture(world: &World, dir: &Path, port: u16, passphrase: Option<&str>)
         &format!(
             "#!/bin/sh\nexec /usr/bin/ssh -F {} \"$@\"\n",
             quote(&dir.join("ssh_config"))
+        ),
+    );
+    // bn-1kh7c: the same ssh, counted while it runs, under a lock: `now`
+    // is how many run, `peak` the most at once. It exits only after its ssh
+    // has, so teapot sees a session end after the count went down.
+    write_script(
+        &dir.join("client-count-bin/ssh"),
+        &format!(
+            "#!/bin/sh\n\
+             case \" $* \" in *\" -O \"*) exec /usr/bin/ssh -F {config} \"$@\";; esac\n\
+             /usr/bin/flock {count}.lock /bin/sh -c 'n=$(( $(cat \"$1.now\" 2>/dev/null || echo 0) + 1 )); echo $n > \"$1.now\"; [ $n -le $(cat \"$1.peak\" 2>/dev/null || echo 0) ] || echo $n > \"$1.peak\"' - {count}\n\
+             /usr/bin/ssh -F {config} \"$@\"\n\
+             status=$?\n\
+             /usr/bin/flock {count}.lock /bin/sh -c 'echo $(( $(cat \"$1.now\") - 1 )) > \"$1.now\"' - {count}\n\
+             exit $status\n",
+            config = quote(&dir.join("ssh_config")),
+            count = quote(&dir.join("count")),
         ),
     );
 }
@@ -1027,6 +1163,414 @@ fn a_tui_attach_logs_in_once_for_all_its_connections() {
         !Path::new(&format!("/proc/{pid}")).exists()
     });
     assert_eq!(sshd.logins(), 1, "{}", sshd.log());
+    world.stop();
+}
+
+/// bn-1kh7c: the most sessions a TUI attach keeps open at once over its
+/// shared ssh connection (`remote::SESSIONS` in the binary: two fewer than
+/// sshd's default `MaxSessions`, 10).
+const TUI_SESSIONS: usize = 8;
+
+/// bn-1kh7c: a TUI attach works within sshd's default `MaxSessions` (10).
+/// Its event stream, flow streams, pollers and calls each run a session of
+/// their own through the master, and more of them want one at once than
+/// sshd allows, most of all at start and under load. The TUI keeps at most
+/// eight open: the counting ssh wrapper never sees more running at once,
+/// and sshd refuses none. Before bn-1kh7c the TUI opened one whenever it
+/// wanted, and sshd refused sessions in every run of
+/// `a_real_ssh_session_attaches_the_cli_and_the_tui` under load.
+#[test]
+fn a_tui_attach_keeps_within_sshds_default_max_sessions() {
+    let world = World::new();
+    let sshd = match Sshd::start(&world) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!("SKIPPED a_tui_attach_keeps_within_sshds_default_max_sessions: {why}");
+            return;
+        }
+    };
+    if !Path::new("/usr/bin/flock").exists() {
+        println!("SKIPPED a_tui_attach_keeps_within_sshds_default_max_sessions: no /usr/bin/flock");
+        return;
+    }
+    world.start();
+    let counting = PathBuf::from(sshd.counting_path());
+    let mut tui = Tui::open_with(&world, &sshd, &[("PATH", Some(&counting))]);
+    tui.wait_for("fixture:my proj");
+    // The start's burst, then the pollers: twenty sessions in all.
+    wait_for("twenty sessions", || sshd.sessions() >= 20);
+    assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
+    let most = sshd.most_at_once();
+    assert!(
+        (1..=TUI_SESSIONS).contains(&most),
+        "{most} ssh sessions ran at once\nsshd: {}",
+        sshd.log()
+    );
+    assert_eq!(sshd.refused(), 0, "{}", sshd.log());
+    assert_eq!(sshd.logins(), 1, "{}", sshd.log());
+    world.stop();
+}
+
+/// bn-1kh7c: sshd that allows fewer sessions than the TUI keeps open
+/// (`MaxSessions 4`: enough for the attach, not for the streams and
+/// pollers after it). The refusal is said once, clearly: the status line
+/// names it and `MaxSessions`, and stays until quit. The TUI fails closed:
+/// it asks sshd for no session after that (sessions already asked for may
+/// still be answered, so the count is taken a moment later), and it never
+/// logs in again.
+#[test]
+fn a_session_sshd_refuses_is_said_once_and_no_more_are_opened() {
+    let world = World::new();
+    let sshd = match Sshd::start_max_sessions(&world, 4) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!("SKIPPED a_session_sshd_refuses_is_said_once_and_no_more_are_opened: {why}");
+            return;
+        }
+    };
+    world.start();
+    let mut tui = Tui::open(&world, &sshd);
+    tui.wait_for("fixture:my proj");
+    tui.wait_for_words(
+        "sshd on fixture refused a session (MaxSessions under 10); the TUI opens no more",
+    );
+    assert!(sshd.refused() >= 1, "{}", sshd.log());
+    // Sessions asked for before the refusal was known are answered.
+    std::thread::sleep(Duration::from_secs(2));
+    // Then none is asked for: over two more status polls and four scope
+    // polls, sshd neither starts nor refuses one.
+    let asked = sshd.sessions() + sshd.refused();
+    std::thread::sleep(Duration::from_millis(4500));
+    assert_eq!(sshd.sessions() + sshd.refused(), asked, "{}", sshd.log());
+    assert_eq!(sshd.logins(), 1, "{}", sshd.log());
+    assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
+    world.stop();
+}
+
+/// bn-1kh7c (th-1l8imt): a pipe of this test's that ssh opens by its name
+/// in `/proc`, as teapot gives it (`-E /proc/<pid>/fd/<n>`), read on a
+/// thread until every writer has closed it: ssh's, and the one returned
+/// (drop it once ssh has exited). Both ends are close-on-exec: ssh, which
+/// closes what it inherits above standard error, opens it by name.
+fn proc_pipe() -> (
+    String,
+    std::io::PipeWriter,
+    std::thread::JoinHandle<Vec<u8>>,
+) {
+    use std::os::fd::AsRawFd as _;
+    let (mut reader, writer) = std::io::pipe().expect("a pipe");
+    let path = format!("/proc/{}/fd/{}", std::process::id(), writer.as_raw_fd());
+    let read = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let _ = reader.read_to_end(&mut all);
+        all
+    });
+    (path, writer, read)
+}
+
+/// bn-1kh7c (th-2dw9ja, th-1l8imt): OpenSSH logs a refused session to the
+/// pipe `-E /proc/<pid>/fd/<n>` names, and not to standard error. sshd
+/// allows one session (`MaxSessions 1`), and a master's own session holds
+/// it. A second session through the master is refused: the mux client's
+/// line comes through teapot's kind of pipe, and standard error, which
+/// carries only the remote side's words, holds no refusal. So teapot
+/// reads a refusal from that pipe alone, and nothing the remote side
+/// writes can be one.
+#[test]
+fn ssh_logs_a_refused_session_to_teapots_pipe_not_standard_error() {
+    let world = World::new();
+    let sshd = match Sshd::start_max_sessions(&world, 1) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!(
+                "SKIPPED ssh_logs_a_refused_session_to_teapots_pipe_not_standard_error: {why}"
+            );
+            return;
+        }
+    };
+    let socket = world.tui_run().join("m");
+    let control = format!("ControlPath={}", socket.display());
+    let mut master = sshd
+        .ssh()
+        .args([
+            "-o",
+            "ControlMaster=yes",
+            "-o",
+            &control,
+            "-o",
+            "ControlPersist=no",
+        ])
+        .args(["-T", "fixture", "sleep 600"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("ssh runs");
+    wait_for("the master's session", || {
+        sshd.sessions() >= 1 && master_pid(&sshd, &socket).is_some()
+    });
+    let (log, own, read) = proc_pipe();
+    let second = sshd
+        .ssh()
+        .args(["-E", &log])
+        .args([
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            &control,
+            "-o",
+            "ControlPersist=no",
+        ])
+        .args(["-o", "ProxyCommand=false", "-o", "LogLevel=ERROR"])
+        .args(["-T", "fixture", "true"])
+        .output()
+        .expect("ssh runs");
+    drop(own);
+    let logged = String::from_utf8_lossy(&read.join().expect("read")).into_owned();
+    let _ = master.kill();
+    let _ = master.wait();
+    assert_eq!(second.status.code(), Some(255), "{second:?}");
+    assert!(
+        logged.lines().any(|line| line.trim_end_matches('\r')
+            == "mux_client_request_session: session request failed: Session open refused by peer"),
+        "{logged:?}"
+    );
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(!stderr.contains("refused"), "{stderr:?}");
+    assert_eq!(sshd.refused(), 1, "{}", sshd.log());
+}
+
+/// bn-1kh7c (th-1l8imt): `-o LogLevel=ERROR` on the command line wins over
+/// a user's `LogLevel DEBUG3`: over 20 MB of remote output ssh logs
+/// nothing to its pipe (it had no error), where without the option the
+/// same run logs its packet traces, far past what teapot keeps. So the
+/// remote side's traffic cannot grow ssh's log.
+#[test]
+fn a_users_debug3_cannot_raise_what_ssh_logs() {
+    let world = World::new();
+    let sshd = match Sshd::start(&world) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!("SKIPPED a_users_debug3_cannot_raise_what_ssh_logs: {why}");
+            return;
+        }
+    };
+    sshd.client_config("  LogLevel DEBUG3\n");
+    let bytes = 20_000_000_usize;
+    let run = |options: &[&str]| -> Vec<u8> {
+        let (log, own, read) = proc_pipe();
+        let out = sshd
+            .ssh()
+            .args(["-E", &log])
+            .args(options)
+            .args(["-T", "fixture", &format!("head -c {bytes} /dev/zero")])
+            .stderr(Stdio::null())
+            .output()
+            .expect("ssh runs");
+        drop(own);
+        assert_eq!(out.status.code(), Some(0), "{}", sshd.log());
+        assert_eq!(out.stdout.len(), bytes);
+        read.join().expect("read")
+    };
+    let debug = run(&[]);
+    let text = String::from_utf8_lossy(&debug);
+    assert!(text.contains("debug3:"), "{text}");
+    assert!(debug.len() > 16 * 1024, "{}", debug.len());
+    let errors_only = run(&["-o", "LogLevel=ERROR"]);
+    assert_eq!(
+        String::from_utf8_lossy(&errors_only),
+        "",
+        "ssh logged more than errors"
+    );
+}
+
+/// bn-1kh7c (th-1l8imt): a TUI attach whose user's ssh config says
+/// `LogLevel DEBUG3`, under sustained traffic (150 requests through the
+/// engine, each an event the stream carries over ssh, and the status
+/// polls). Every ssh the TUI ran (the first connection, whose ssh forks the
+/// master, and each connection through it) was given `-o LogLevel=ERROR`
+/// and `-E` a pipe of the TUI's named in `/proc`; no ssh of the attach,
+/// the master included, holds a file open, and nothing but the master's
+/// socket is made in the attach's directory.
+#[test]
+#[expect(clippy::too_many_lines, reason = "one attach, checked in full")]
+fn a_tui_attach_under_debug3_logs_to_pipes_only() {
+    let world = World::new();
+    let sshd = match Sshd::start(&world) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!("SKIPPED a_tui_attach_under_debug3_logs_to_pipes_only: {why}");
+            return;
+        }
+    };
+    sshd.client_config("  LogLevel DEBUG3\n");
+    // Every ssh the TUI runs, its arguments on a line.
+    let runs = sshd.dir.join("runs");
+    let bin = sshd.dir.join("args-bin");
+    fs::create_dir_all(&bin).expect("made");
+    write_script(
+        &bin.join("ssh"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexec /usr/bin/ssh -F {} \"$@\"\n",
+            shell::word(&runs.to_string_lossy()),
+            shell::word(&sshd.dir.join("ssh_config").to_string_lossy()),
+        ),
+    );
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let listener = world.start();
+    let mut tui = Tui::open_with(&world, &sshd, &[("PATH", Some(Path::new(&path)))]);
+    let dir = attached(&world, &sshd, &tui, 3);
+    let origin = origin();
+    for i in 0..150 {
+        let mut stream = TcpStream::connect(&listener).expect("proxy");
+        write!(
+            stream,
+            "GET http://{origin}/debug3-{i} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
+        )
+        .expect("request");
+        let mut reply = String::new();
+        let _ = stream.read_to_string(&mut reply);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+    tui.wait_for("/debug3-149");
+    let sessions = sshd.sessions();
+    wait_for("two more status polls", || sshd.sessions() >= sessions + 2);
+    let ran = fs::read_to_string(&runs).expect("the TUI ran ssh");
+    assert!(ran.lines().count() >= 4, "{ran}");
+    assert!(
+        ran.lines()
+            .next()
+            .is_some_and(|first| first.contains("ControlMaster=yes")),
+        "{ran}"
+    );
+    for run in ran.lines() {
+        let words: Vec<&str> = run.split(' ').collect();
+        assert!(
+            words.starts_with(&["-E"])
+                && words
+                    .get(1)
+                    .is_some_and(|log| log.starts_with("/proc/") && log.contains("/fd/"))
+                && words.windows(2).any(|w| w == ["-o", "LogLevel=ERROR"]),
+            "{run}"
+        );
+    }
+
+    let socket = dir.join("m");
+    let master = master_pid(&sshd, &socket).expect("the master");
+    let control = format!("ControlPath={}", socket.display());
+    let mut pids = vec![master];
+    pids.extend(processes_with(&control));
+    pids.sort_unstable();
+    pids.dedup();
+    assert!(pids.len() >= 2, "{pids:?}");
+    let mut connections = 0;
+    for pid in &pids {
+        let Ok(args) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue; // a connection that ended meanwhile
+        };
+        let args: Vec<String> = args
+            .split(|b| *b == 0)
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        // The master names itself `ssh: SOCKET [mux]`: it has the options
+        // of the first connection, whose ssh forked it (one checked here).
+        if *pid != master {
+            connections += 1;
+            assert!(
+                args.iter().any(|a| a == "LogLevel=ERROR"),
+                "{pid}: {args:?}"
+            );
+            let log = args
+                .iter()
+                .position(|a| a == "-E")
+                .and_then(|i| args.get(i + 1))
+                .unwrap_or_else(|| panic!("{pid}: no -E in {args:?}"));
+            assert!(
+                log.starts_with("/proc/") && log.contains("/fd/"),
+                "{pid}: {log}"
+            );
+        }
+        let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(to) = fs::read_link(fd.path()) else {
+                continue;
+            };
+            let to = to.to_string_lossy().into_owned();
+            assert!(
+                !to.starts_with('/') || to.starts_with("/dev/"),
+                "ssh {pid} holds {to} open"
+            );
+        }
+    }
+    assert!(connections >= 1, "{pids:?}");
+    let made: Vec<String> = fs::read_dir(&dir)
+        .expect("the attach's directory")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(made, ["m"], "{made:?}");
+    assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
+    world.stop();
+}
+
+/// The processes whose command line holds `arg`.
+fn processes_with(arg: &str) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|line| line.split(|b| *b == 0).any(|a| a == arg.as_bytes()))
+        })
+        .collect()
+}
+
+/// bn-1kh7c (th-2dw9ja): the remote side writes the mux client's refusal
+/// line on standard error and exits 255, while the master is alive. It is
+/// the remote command's own failure, not a refusal: nothing is recorded,
+/// and once the remote command works again later sessions open (the status
+/// poll's, every 2 s). sshd refused nothing.
+#[test]
+fn a_refusal_the_remote_side_writes_is_not_one() {
+    let world = World::new();
+    let sshd = match Sshd::start(&world) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!("SKIPPED a_refusal_the_remote_side_writes_is_not_one: {why}");
+            return;
+        }
+    };
+    world.start();
+    let mut tui = Tui::open(&world, &sshd);
+    attached(&world, &sshd, &tui, 6);
+    let teapot = sshd.dir.join("remote-bin/teapot");
+    let ran = sshd.dir.join("spoof-ran");
+    fs::remove_file(&teapot).expect("the remote teapot");
+    write_script(
+        &teapot,
+        &format!(
+            "#!/bin/sh\necho >> {}\necho 'mux_client_request_session: session request failed: Session open refused by peer' >&2\nexit 255\n",
+            shell::word(&ran.to_string_lossy())
+        ),
+    );
+    let spoofed = || fs::read_to_string(&ran).map_or(0, |t| t.lines().count());
+    wait_for("three sessions of the stand-in", || spoofed() >= 3);
+    fs::remove_file(&teapot).expect("the stand-in");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_teapot"), &teapot).expect("link teapot");
+    let after = sshd.sessions();
+    wait_for("three more sessions", || sshd.sessions() >= after + 3);
+    assert!(
+        !plain(&tui.seen()).contains("MaxSessions"),
+        "{}",
+        plain(&tui.seen())
+    );
+    assert_eq!(sshd.refused(), 0, "{}", sshd.log());
+    assert_eq!(sshd.logins(), 1, "{}", sshd.log());
+    assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
     world.stop();
 }
 
