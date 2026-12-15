@@ -928,15 +928,17 @@ fn a_refused_detached_demo_start_leaves_no_capture_and_no_orphan_lock() {
                     .is_some_and(|e| e == "lock")
             })
             .count();
-        let dead_logs = after
-            .iter()
-            .filter(|n| {
-                n.starts_with("engine-4")
-                    && std::path::Path::new(n)
-                        .extension()
-                        .is_some_and(|e| e == "log")
+        // Exactly the planted dead logs: the running demo's own PID may also
+        // start with 4, so a name prefix is not enough (bn-jv3x5).
+        let planted: Vec<String> = (1..=7_u32)
+            .map(|n| {
+                teapot_engine::obs::engine_logs::log_name(&teapot_engine::obs::engine_logs::key(
+                    4_000_000 + n,
+                    u64::from(n),
+                ))
             })
-            .count();
+            .collect();
+        let dead_logs = after.iter().filter(|n| planted.contains(n)).count();
         // The demo's lock and five dead ones: none for the refused start.
         assert_eq!(locks, 6, "{after:?}");
         assert_eq!(dead_logs, 5, "{after:?}");
