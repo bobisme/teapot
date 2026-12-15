@@ -20,11 +20,19 @@
 //!   (one that sends chunks down a channel): join it before draining the
 //!   channel with `try_recv`, which does not wait for the thread.
 //!
+//! - [`ChunkReader`]: for a test that reacts to each chunk as it arrives (a
+//!   marker-driven pty test: wait for a screen, send a key). A reader thread
+//!   sends chunks down a channel and [`ChunkReader::recv_until`] waits for
+//!   the next one against an overall deadline, so a child that stops writing
+//!   without exiting fails the test with the output so far (bn-csp5). A
+//!   blocking `read` loop on the test thread has no such bound.
+//!
 //! A reader that sends lines down a channel and is read until
 //! `RecvTimeoutError::Disconnected` (or `rx.iter()`) needs neither: the
 //! channel disconnects only when the thread has finished.
 
 use std::io::Read;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -127,6 +135,60 @@ impl PipeReader {
             std::thread::sleep(Duration::from_millis(1));
         }
         thread.join().expect("the pipe reader panicked");
+    }
+}
+
+/// What [`ChunkReader::recv_until`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Chunk {
+    /// The next bytes the pipe delivered.
+    Data(Vec<u8>),
+    /// The pipe reached end of file (or a read failed): no more bytes come.
+    Eof,
+    /// The deadline passed with the pipe open and nothing to read.
+    TimedOut,
+}
+
+/// A child's pipe read on a thread that sends each chunk down a channel.
+///
+/// For a test that reacts to output as it arrives. The test thread never
+/// blocks on the pipe: it waits on the channel until an overall deadline.
+/// The thread ends at end of file, or when the reader is dropped and the
+/// next chunk finds the channel closed.
+pub struct ChunkReader {
+    rx: Receiver<Vec<u8>>,
+}
+
+impl ChunkReader {
+    /// Reads `pipe` on a new thread, one chunk (up to 4096 bytes) at a time.
+    #[must_use]
+    pub fn spawn(mut pipe: impl Read + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0_u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { rx }
+    }
+
+    /// The next chunk, waiting no later than `deadline`.
+    ///
+    /// [`Chunk::Eof`] comes only after the thread has taken every byte, so
+    /// no output is lost after a child exits.
+    #[must_use]
+    pub fn recv_until(&self, deadline: Instant) -> Chunk {
+        match self
+            .rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(bytes) => Chunk::Data(bytes),
+            Err(RecvTimeoutError::Disconnected) => Chunk::Eof,
+            Err(RecvTimeoutError::Timeout) => Chunk::TimedOut,
+        }
     }
 }
 
@@ -249,6 +311,49 @@ mod tests {
             "{message}"
         );
         assert!(began.elapsed() < Duration::from_secs(10), "bounded");
+    }
+
+    /// A child that writes, then stops writing without exiting. A blocking
+    /// `read` loop would wait the 30 s of the sleep (or forever); the chunk
+    /// reader reports the timeout at the deadline, and the text so far.
+    #[test]
+    fn chunk_reader_times_out_on_a_child_that_stops_writing() {
+        let mut child = Command::new("sh")
+            .args(["-c", "printf partial; exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh runs");
+        let reader = ChunkReader::spawn(child.stdout.take().expect("stdout"));
+        let began = Instant::now();
+        let deadline = began + Duration::from_millis(300);
+        assert_eq!(
+            reader.recv_until(deadline),
+            Chunk::Data(b"partial".to_vec())
+        );
+        assert_eq!(reader.recv_until(deadline), Chunk::TimedOut);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(began.elapsed() < Duration::from_secs(10), "bounded");
+    }
+
+    /// Eof arrives after the last chunk, never before it.
+    #[test]
+    fn chunk_reader_delivers_everything_then_eof() {
+        let mut child = writes_and_exits();
+        let reader = ChunkReader::spawn(child.stdout.take().expect("stdout"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut got = Vec::new();
+        loop {
+            match reader.recv_until(deadline) {
+                Chunk::Data(bytes) => got.extend(bytes),
+                Chunk::Eof => break,
+                Chunk::TimedOut => panic!("timed out: {got:?}"),
+            }
+        }
+        child.wait().expect("the child exits");
+        assert_eq!(got, b"hello world");
     }
 
     #[test]

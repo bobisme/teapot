@@ -22,10 +22,10 @@
 //! periodic re-read keeping the selection; the keys that reach the view.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use teapot_api::registry::CommandLine;
 
 use serde_json::{Value, json};
@@ -34,6 +34,7 @@ use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Confirmation, Envelope, ItemSink, REQUESTS_SENT, WILL_DO,
     reason,
 };
+use teapot_test_support::pipe::{Chunk, ChunkReader};
 use teapot_tui::app::App;
 use teapot_tui::app::client::{Call, CommandClient, SharedClient};
 use teapot_tui::bridge::{Bridge, Feed};
@@ -727,6 +728,9 @@ fn findings_native_pty_stress_repeat() {
     }
 }
 
+/// The longest the findings pty test waits for its child's output to end.
+const PTY_BOUND: Duration = Duration::from_secs(60);
+
 fn run_findings_pty() {
     let exe = std::env::current_exe().expect("test exe path");
     let inner = "stty cols 80 rows 24 && exec timeout 12s \"$TEAPOT_FINDINGS_TEST_EXE\" \
@@ -741,7 +745,7 @@ fn run_findings_pty() {
         .spawn()
         .expect("script(1) is needed for the pty test");
     let mut input = child.stdin.take().expect("piped input");
-    let mut output = child.stdout.take().expect("piped output");
+    let output = ChunkReader::spawn(child.stdout.take().expect("piped output"));
     // Wait for each state to paint before sending the next key.
     let steps = [
         ("Flows", b"5"),
@@ -755,19 +759,31 @@ fn run_findings_pty() {
     let mut next = 0;
     let mut bytes = Vec::new();
     let mut step_output = PtyStepOutput::default();
-    let mut chunk = [0; 4096];
+    // The child runs under `timeout 12s`; the bound is for a child that
+    // stops writing without exiting, which must fail the test with the
+    // output so far instead of hanging it (bn-csp5).
+    let deadline = Instant::now() + PTY_BOUND;
     loop {
-        let count = output.read(&mut chunk).expect("read pty output");
-        if count == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&chunk[..count]);
-        if let Some((marker, key)) = steps.get(next)
-            && step_output.push(&chunk[..count], marker)
-        {
-            input.write_all(*key).expect("write pty input");
-            step_output.key_sent();
-            next += 1;
+        match output.recv_until(deadline) {
+            Chunk::Data(chunk) => {
+                bytes.extend_from_slice(&chunk);
+                if let Some((marker, key)) = steps.get(next)
+                    && step_output.push(&chunk, marker)
+                {
+                    input.write_all(*key).expect("write pty input");
+                    step_output.key_sent();
+                    next += 1;
+                }
+            }
+            Chunk::Eof => break,
+            Chunk::TimedOut => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "pty child still running after {PTY_BOUND:?} at step {next}: {:?}",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
         }
     }
     let status = child.wait().expect("wait for the findings pty child");
