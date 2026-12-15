@@ -19,6 +19,8 @@ mod errors;
 mod format;
 mod globals;
 mod guide;
+// bn-gwy8: oob serve|client.
+mod oob;
 mod printed;
 mod progress;
 // bn-2id7: proxy qr.
@@ -65,6 +67,12 @@ fn main() -> ExitCode {
             &mut std::io::stdout(),
             &mut std::io::stderr(),
         );
+        return ExitCode::from(exit.code());
+    }
+    // bn-gwy8: `teapot oob ...`, the out-of-band server and its clients;
+    // never an engine.
+    if oob::wanted(&args) {
+        let exit = oob::run(&args, &env, &mut std::io::stdout(), &mut std::io::stderr());
         return ExitCode::from(exit.code());
     }
     // bn-1nb: `teapot` (with only start flags) at a terminal opens the TUI.

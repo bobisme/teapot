@@ -1,0 +1,37 @@
+[package]
+name = "teapot-oob"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# bn-gwy8 (notes/oob-layout.md): the out-of-band interaction server. Its own
+# process: no engine, no project. Every dependency is already in the tree.
+[dependencies]
+asupersync.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+rcgen.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+# getuid() for the data directory's owner check (as teapot-store).
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# The listeners bind exactly one address, IPv6 with IPV6_V6ONLY (as the setup listener).
+socket2 = "=0.6.5"
+teapot-core.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tracing.workspace = true
+# form_urlencoded, for the API's query strings.
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

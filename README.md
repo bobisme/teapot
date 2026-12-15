@@ -74,6 +74,7 @@ every site wherever that root is trusted. See
 - [Crawl](docs/crawl.md)
 - [Scan, findings, leads and fuzz](docs/testing.md)
 - [Race testing](docs/race.md)
+- [Out-of-band interaction server](docs/oob.md)
 - [HTTP/2, WebSocket and SOCKS5](docs/protocols.md)
 - [Bot protection](docs/bot-protection.md)
 - [Lua scripting](docs/automation.md)

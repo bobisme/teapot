@@ -3520,14 +3520,18 @@ dependencies = [
  "qrcodegen",
  "ring",
  "rqrr",
+ "rustls",
  "schemars",
  "seccompiler",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "signal-hook 0.3.18",
+ "socket2",
  "teapot-api",
  "teapot-core",
  "teapot-engine",
+ "teapot-oob",
  "teapot-store",
  "teapot-test-support",
  "teapot-testbed",
@@ -3684,6 +3688,30 @@ dependencies = [
  "teapot-core",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "teapot-oob"
+version = "0.1.0"
+dependencies = [
+ "asupersync",
+ "base64",
+ "getrandom 0.4.3",
+ "rcgen",
+ "rusqlite",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "socket2",
+ "teapot-core",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tracing",
+ "url",
 ]
 
 [[package]]

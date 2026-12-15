@@ -153,6 +153,8 @@ impl Catalog {
         // bn-3czy: `engine pipe` is a front-end command, run before this
         // tree parses anything (`engine_pipe::wanted`); listed for help.
         commands.push(crate::engine_pipe::command());
+        // bn-gwy8: `oob` likewise (`oob::wanted`).
+        commands.push(crate::oob::command());
         commands.sort_by(|a, b| a.get_name().cmp(b.get_name()));
         root.subcommands(commands)
     }

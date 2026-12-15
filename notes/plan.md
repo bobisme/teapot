@@ -329,7 +329,7 @@ One engine per project, many clients.
 | `teapot-store` | SQLite schema, writer thread, queries, HAR import and export | none (threads) |
 | `teapot-lua` | Lua host thread, the `teapot` Lua API, bundled checks | none (threads) |
 | `teapot-engine` | Listener, TLS and CA, connection tasks, upstream pool with the hallpass gate, replay client, crawler, scanner, fuzzer, sessions, macros, event bus | asupersync |
-| `teapot-oob` (M7) | Out-of-band interaction server: DNS and HTTP listeners, interaction log, polling API | asupersync |
+| `teapot-oob` (M7; HTTP listener, store and API built in bn-gwy8) | Out-of-band interaction server: DNS and HTTP listeners, interaction log, polling API. Its own process (`teapot oob serve`); depends on teapot-core, never on teapot-engine. `wire` holds the API types the engine binding shares | asupersync |
 | `teapot-api` | Command registry, argument and result types, JSON schemas, control socket server and client | asupersync (server), std (client) |
 | `teapot-tui` | Views, widgets, engine bridge | frankentui |
 | `teapot` | `clap` front end, output formatting, `doctor`, `guide` | none |
@@ -1139,6 +1139,8 @@ Blind SSRF, blind XXE and blind command injection only show themselves when the 
 - The engine polls over HTTPS with a token. `teapot oob status` checks the delegation and reachability and says exactly what is wrong.
 - Unlocks the blind variants of the SSRF, XXE, command injection and template injection checks.
 - Everything is self-hosted. A payload host name tells a third-party service which target is being tested, so there is no default public server.
+
+**Done (bn-gwy8, brought forward for Scourge's `web.ssrf-callback.v1`; design `notes/oob-layout.md`):** the `teapot-oob` crate and `teapot oob serve|client add|client list|client remove`, which never start or reach an engine. `serve --http ADDR:PORT --api ADDR:PORT [--public-http URL] [--max-store SIZE]` runs one process per data directory (`--data`, mode 0700, files 0600, an exclusive lock). The interaction listener answers every request with the same fixed `ok` and records each one whose first path segment is a label: id, label, UTC time to the microsecond, source and local address, method, target, `Host`, head and body with truncated flags, and the raw bytes as read with their SHA-256, each in its own SQLite transaction before the answer. Requests are read with teapot-core's head parser, framing decision and body reader. The API is HTTPS with a self-signed certificate pinned by `sha256:` of its DER, and every request needs a client's bearer secret (256 bits, stored as a hash, compared in constant time): `POST /v1/labels`, `GET /v1/interactions` by label, time window and `after`, `GET /v1/interactions/ID/raw`, `GET /v1/health`. A client reads only the labels it minted; anything else is one `404`. Every limit (connections, head, body, timeouts, per label, store) is counted and shown in health; past the store cap interactions are refused, never evicted. The listen-address classifier is shared with `proxy setup` (`teapot_core::listen_addr`). `docs/oob.md`. Still to come: the engine binding (bn-a4rr), DNS, label host names and an HTTPS interaction listener (bn-bze7), and the blind checks (bn-283t).
 
 ### 9.13 Hidden parameters and cache poisoning
 

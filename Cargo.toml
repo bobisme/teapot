@@ -68,6 +68,8 @@ teapot-lua = { path = "crates/teapot-lua" }
 teapot-impersonate = { path = "crates/teapot-impersonate" }
 # bn-2sce: test support (the role watch); a dev-dependency only.
 teapot-test-support = { path = "crates/teapot-test-support" }
+# bn-gwy8: the out-of-band interaction server (notes/oob-layout.md).
+teapot-oob = { path = "crates/teapot-oob" }
 
 # Engagement rules, from crates.io at an exact version (notes/hallpass-api.md);
 # default-features = false drops clap and the hallpass binary.

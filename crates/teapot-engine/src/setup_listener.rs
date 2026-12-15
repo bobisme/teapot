@@ -79,6 +79,7 @@ use asupersync::types::CancelReason;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use socket2::{Domain, Protocol, Socket, Type};
+use teapot_core::listen_addr::{self, AddressClass, NotListenable};
 use time::OffsetDateTime;
 
 use crate::clock::SharedClock;
@@ -248,18 +249,13 @@ fn locked(state: &Mutex<State>) -> MutexGuard<'_, State> {
 /// [`SetupError::Broadcast`] (`255.255.255.255`), whatever the spelling;
 /// the error names the address as given.
 pub const fn one_address(addr: SocketAddr) -> Result<SocketAddr, SetupError> {
-    let given = addr.ip();
-    let ip = given.to_canonical();
-    if ip.is_unspecified() {
-        return Err(SetupError::Unspecified(given));
+    // bn-gwy8: the classifier is shared with `teapot oob serve`.
+    match listen_addr::classify(addr) {
+        Ok((_, AddressClass::Wildcard)) => Err(SetupError::Unspecified(addr.ip())),
+        Ok((canonical, _)) => Ok(canonical),
+        Err(NotListenable::Multicast(given)) => Err(SetupError::Multicast(given)),
+        Err(NotListenable::Broadcast(given)) => Err(SetupError::Broadcast(given)),
     }
-    if ip.is_multicast() {
-        return Err(SetupError::Multicast(given));
-    }
-    if matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
-        return Err(SetupError::Broadcast(given));
-    }
-    Ok(SocketAddr::new(ip, addr.port()))
 }
 
 /// A listening socket on exactly `addr`; `IPV6_V6ONLY` for IPv6.

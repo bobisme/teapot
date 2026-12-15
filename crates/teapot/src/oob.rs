@@ -1,0 +1,481 @@
+//! `teapot oob serve|client add|client list|client remove`: the out-of-band
+//! interaction server and its clients (bn-gwy8, plan 9.12,
+//! `notes/oob-layout.md`, `docs/oob.md`).
+//!
+//! A front-end command, not a registry command, like `engine pipe`: these
+//! commands never start, find or talk to an engine, and need no project.
+//! They work on the data directory alone (`--data`, default the state
+//! directory's `oob/`). The server is `teapot_oob::server`.
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use clap::{Arg, ArgAction, ArgMatches, Command};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use teapot_api::registry::{CommandError, Exit, argv};
+use teapot_oob::server::{self, Config, Limits, StartError};
+use teapot_oob::store::{Store, StoreError};
+
+use crate::errors;
+use crate::format::{Format, Style};
+use crate::globals::{self, Env};
+
+/// The noun.
+pub const NOUN: &str = "oob";
+
+const SUMMARY: &str = "Run the out-of-band interaction server, and manage its clients";
+
+const HELP: &str = "\
+The out-of-band interaction server catches the requests a target makes \
+when a blind payload works (server-side request forgery, for one). Run it \
+on a host you control, outside any worker's network namespace. There is no \
+default public server: a payload host name tells a third party which target \
+is being tested.
+
+`serve` listens on two addresses: --http for the targets (any request, \
+answered with a fixed `ok`; a request whose first path segment is a minted \
+label is recorded with its raw bytes and their SHA-256) and --api for the \
+clients (HTTPS with a self-signed certificate, pinned by its sha256: \
+fingerprint). `client add` makes a client and prints its secret once.
+
+These commands never start or reach an engine. See docs/oob.md.";
+
+const SERVE_HELP: &str = "\
+Serves until interrupted (Ctrl-C or SIGTERM). Prints the bound addresses, \
+their class (loopback, private, public or wildcard) and the API pin. A \
+wildcard address is taken only when written out (0.0.0.0:80, [::]:80).
+
+Limits: 256 connections, a 32 KiB head, a 64 KiB body, 10 s per request, \
+30 s idle, 100 requests per connection, 1000 interactions per label, and \
+--max-store bytes in all. Past a limit a request is cut or refused and \
+counted, never evicted; GET /v1/health shows every limit.
+
+Exit codes: 0 stopped by a signal, 1 a bad flag, 2 the data directory is \
+in use or unsafe, or an address cannot be bound.";
+
+/// The `oob` noun, for help.
+#[must_use]
+pub fn command() -> Command {
+    let data = Arg::new("data")
+        .long("data")
+        .value_name("DIR")
+        .value_parser(clap::value_parser!(PathBuf))
+        .global(true)
+        .help("Data directory [default: the state directory's oob/]");
+    let name = || {
+        Arg::new("name")
+            .value_name("NAME")
+            .required(true)
+            .help("Client name: 1 to 64 of a-z, 0-9, - and _")
+    };
+    // As every noun in the root help: its verbs. The summary heads the
+    // noun's own help.
+    Command::new(NOUN)
+        .about("client, serve")
+        .before_help(SUMMARY)
+        .after_help(HELP)
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .arg(data)
+        .subcommand(
+            Command::new("serve")
+                .about("Run the interaction server in the foreground")
+                .after_help(SERVE_HELP)
+                .arg(
+                    Arg::new("http")
+                        .long("http")
+                        .value_name("ADDR:PORT")
+                        .required(true)
+                        .value_parser(clap::value_parser!(SocketAddr))
+                        .help("The interaction listener (plain HTTP)"),
+                )
+                .arg(
+                    Arg::new("api")
+                        .long("api")
+                        .value_name("ADDR:PORT")
+                        .required(true)
+                        .value_parser(clap::value_parser!(SocketAddr))
+                        .help("The API listener (HTTPS, pinned)"),
+                )
+                .arg(
+                    Arg::new("public-http")
+                        .long("public-http")
+                        .value_name("URL")
+                        .help("The base of callback URLs, http://HOST[:PORT] [default: the bound --http address]"),
+                )
+                .arg(
+                    Arg::new("max-store")
+                        .long("max-store")
+                        .value_name("SIZE")
+                        .value_parser(parse_size)
+                        .help("Most bytes stored, e.g. 512MiB [default: 1GiB]"),
+                ),
+        )
+        .subcommand(
+            Command::new("client")
+                .about("Add, list and remove API clients")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(
+                    Command::new("add")
+                        .about("Add a client and print its secret (shown once) and the pin")
+                        .arg(name()),
+                )
+                .subcommand(Command::new("list").about("List the clients"))
+                .subcommand(
+                    Command::new("remove")
+                        .about("Remove a client; its secret is refused at once")
+                        .arg(name()),
+                ),
+        )
+}
+
+/// `512MiB`, `1GiB`, `4096`: bytes.
+fn parse_size(text: &str) -> Result<u64, String> {
+    // The digits, then the unit: no slicing of the given text.
+    let unit = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let digits = text.strip_suffix(unit).unwrap_or_default();
+    let unit = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kib" => 1024,
+        "m" | "mib" => 1024 * 1024,
+        "g" | "gib" => 1024 * 1024 * 1024,
+        _ => return Err("a size is a number of bytes, or one with KiB, MiB or GiB".to_owned()),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            "a size is a positive number of bytes, or one with KiB, MiB or GiB".to_owned()
+        })
+}
+
+fn parser() -> Command {
+    Command::new("teapot")
+        .version(env!("CARGO_PKG_VERSION"))
+        .max_term_width(100)
+        .subcommand_required(true)
+        .arg(
+            Arg::new("format")
+                .long("format")
+                .value_name("FORMAT")
+                .value_parser(argv::FORMATS.to_vec())
+                .global(true)
+                .help("Output format"),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .global(true)
+                .help("JSON output"),
+        )
+        .subcommand(command())
+}
+
+/// Whether `args` run `teapot oob ...`: the first word that is neither a
+/// flag nor a global flag's value is `oob`.
+#[must_use]
+pub fn wanted(args: &[OsString]) -> bool {
+    let mut words = args.iter().skip(1).map(|a| a.to_string_lossy());
+    while let Some(word) = words.next() {
+        if let Some(long) = word.strip_prefix("--") {
+            if !long.contains('=') && argv::global_flag(long).is_some_and(|g| g.takes_value) {
+                words.next();
+            }
+            continue;
+        }
+        if word.starts_with('-') {
+            continue;
+        }
+        return word == NOUN;
+    }
+    false
+}
+
+/// Runs `teapot oob ...`; the exit code.
+pub fn run(args: &[OsString], env: &Env, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exit {
+    let style = globals::prescan(args, env);
+    let matches = match parser().try_get_matches_from(args) {
+        Ok(m) => m,
+        Err(e) => {
+            use clap::error::ErrorKind;
+            if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                let _ = write!(stdout, "{}", e.render());
+                let _ = stdout.flush();
+                return Exit::Success;
+            }
+            if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+                let _ = write!(stderr, "{}", e.render());
+                let _ = stderr.flush();
+                return Exit::Usage;
+            }
+            // clap's message up to its usage line, on one line: the
+            // missing flag is named on the line after the first.
+            let rendered = e.render().to_string();
+            let first: Vec<&str> = rendered
+                .lines()
+                .take_while(|l| !l.starts_with("Usage:"))
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            let message = teapot_api::registry::message_for_record(&first.join(" "));
+            let message = message.trim_start_matches("error: ").to_owned();
+            let error =
+                CommandError::usage(teapot_api::registry::reason::INVALID_ARGUMENTS, message)
+                    .with_fix("teapot oob --help");
+            return errors::report(stderr, &error, &style);
+        }
+    };
+    let Some(("oob", oob)) = matches.subcommand() else {
+        return Exit::Usage;
+    };
+    let result = data_dir(oob, env).and_then(|data| match oob.subcommand() {
+        Some(("serve", m)) => serve(m, &data, &style, stdout),
+        Some(("client", m)) => match m.subcommand() {
+            Some(("add", m)) => client_add(m, &data, &style, stdout),
+            Some(("list", _)) => client_list(&data, &style, stdout),
+            Some(("remove", m)) => client_remove(m, &data, &style, stdout),
+            _ => Err(CommandError::usage(
+                teapot_api::registry::reason::INVALID_ARGUMENTS,
+                "teapot oob client takes add, list or remove",
+            )),
+        },
+        _ => Err(CommandError::usage(
+            teapot_api::registry::reason::INVALID_ARGUMENTS,
+            "teapot oob takes serve or client",
+        )),
+    });
+    match result {
+        Ok(()) => Exit::Success,
+        Err(e) => errors::report(stderr, &e, &style),
+    }
+}
+
+fn data_dir(m: &ArgMatches, env: &Env) -> Result<PathBuf, CommandError> {
+    if let Some(dir) = m.get_one::<PathBuf>("data") {
+        return Ok(dir.clone());
+    }
+    teapot_core::dirs::state_dir(&env.vars)
+        .map(|d| d.join("oob"))
+        .map_err(|e| CommandError::system("no-state-dir", e.to_string()))
+}
+
+fn store_error(e: &StoreError) -> CommandError {
+    let reason = match e {
+        StoreError::Locked(_) => "oob-in-use",
+        StoreError::Missing(_) => "oob-no-data",
+        StoreError::NotOwned { .. } | StoreError::NotADirectory(_) | StoreError::NotAFile(_) => {
+            "oob-unsafe-data"
+        }
+        StoreError::ClientExists(_) => "oob-client-exists",
+        StoreError::BadClientName => "oob-client-name",
+        _ => "oob-store",
+    };
+    match e {
+        StoreError::ClientExists(_) | StoreError::BadClientName => {
+            CommandError::usage(reason, e.to_string())
+        }
+        _ => CommandError::system(reason, e.to_string()),
+    }
+}
+
+fn json(style: &Style) -> bool {
+    style.format == Format::Json
+}
+
+fn emit(stdout: &mut dyn Write, text: &str) -> Result<(), CommandError> {
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|e| CommandError::system("stdout", e.to_string()))
+}
+
+fn serve(
+    m: &ArgMatches,
+    data: &std::path::Path,
+    style: &Style,
+    stdout: &mut dyn Write,
+) -> Result<(), CommandError> {
+    let (Some(http), Some(api)) = (
+        m.get_one::<SocketAddr>("http").copied(),
+        m.get_one::<SocketAddr>("api").copied(),
+    ) else {
+        return Err(CommandError::usage(
+            teapot_api::registry::reason::INVALID_ARGUMENTS,
+            "serve needs --http and --api",
+        ));
+    };
+    let mut limits = Limits::default();
+    if let Some(&bytes) = m.get_one::<u64>("max-store") {
+        limits.store_bytes = bytes;
+    }
+    let config = Config {
+        data: data.to_owned(),
+        http,
+        api,
+        public_http: m.get_one::<String>("public-http").cloned(),
+        limits,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [SIGINT, SIGTERM] {
+        signal_hook::flag::register(signal, Arc::clone(&stop))
+            .map_err(|e| CommandError::system("signals-failed", e.to_string()))?;
+    }
+    let running = server::start(&config).map_err(|e| match &e {
+        StartError::Store(s) => store_error(s),
+        StartError::Address { .. } | StartError::SameAddress | StartError::PublicHttp => {
+            CommandError::usage("oob-address", e.to_string())
+        }
+        StartError::Bind { .. } => CommandError::system("bind-failed", e.to_string()),
+        _ => CommandError::system("oob-start", e.to_string()),
+    })?;
+    let class = |a: SocketAddr| server::class_of(a).as_str();
+    let text = if json(style) {
+        let value = serde_json::json!({
+            "data": data,
+            "http": {"addr": running.http().to_string(), "class": class(running.http())},
+            "api": {"addr": running.api().to_string(), "class": class(running.api())},
+            "pin": running.pin().to_string(),
+            "public_http": running.public_http(),
+            "warnings": running.warnings(),
+        });
+        format!("{value}\n")
+    } else {
+        let mut text = format!(
+            "teapot oob serve\ndata: {}\ninteractions: http://{} ({})\napi: https://{} ({})\npin: {}\ncallbacks: {}/<label>/\n",
+            data.display(),
+            running.http(),
+            class(running.http()),
+            running.api(),
+            class(running.api()),
+            running.pin(),
+            running.public_http(),
+        );
+        for warning in running.warnings() {
+            let _ = writeln!(text, "warning: {warning}");
+        }
+        text.push_str("Serving until interrupted (Ctrl-C).\n");
+        text
+    };
+    emit(stdout, &text)?;
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    running.shutdown();
+    Ok(())
+}
+
+fn client_add(
+    m: &ArgMatches,
+    data: &std::path::Path,
+    style: &Style,
+    stdout: &mut dyn Write,
+) -> Result<(), CommandError> {
+    let name = m.get_one::<String>("name").cloned().unwrap_or_default();
+    // Before anything is made on disk.
+    teapot_oob::store::check_client_name(&name).map_err(|e| store_error(&e))?;
+    let mut store = Store::open(data, true).map_err(|e| store_error(&e))?;
+    let secret = store
+        .add_client(&name, time::OffsetDateTime::now_utc())
+        .map_err(|e| store_error(&e))?;
+    let pin = store.api_cert().map_err(|e| store_error(&e))?.pin();
+    let text = if json(style) {
+        format!(
+            "{}\n",
+            serde_json::json!({"client": name, "secret": secret, "pin": pin.to_string()})
+        )
+    } else {
+        format!(
+            "client: {name}\nsecret: {secret}\npin: {pin}\nThe secret is shown only now; only its hash is stored.\n"
+        )
+    };
+    emit(stdout, &text)
+}
+
+fn client_list(
+    data: &std::path::Path,
+    style: &Style,
+    stdout: &mut dyn Write,
+) -> Result<(), CommandError> {
+    let store = Store::open(data, false).map_err(|e| store_error(&e))?;
+    let clients = store.clients().map_err(|e| store_error(&e))?;
+    let text = if json(style) {
+        format!("{}\n", serde_json::json!({ "clients": clients }))
+    } else if clients.is_empty() {
+        "No clients. Add one with `teapot oob client add NAME`.\n".to_owned()
+    } else {
+        let mut text = String::from("NAME\tADDED\tLABELS\n");
+        for c in &clients {
+            let _ = writeln!(text, "{}\t{}\t{}", c.name, c.created_at, c.labels);
+        }
+        text
+    };
+    emit(stdout, &text)
+}
+
+fn client_remove(
+    m: &ArgMatches,
+    data: &std::path::Path,
+    style: &Style,
+    stdout: &mut dyn Write,
+) -> Result<(), CommandError> {
+    let name = m.get_one::<String>("name").cloned().unwrap_or_default();
+    let mut store = Store::open(data, false).map_err(|e| store_error(&e))?;
+    if !store.remove_client(&name).map_err(|e| store_error(&e))? {
+        return Err(CommandError::usage(
+            "oob-no-client",
+            format!("there is no client named {name}"),
+        )
+        .with_fix("teapot oob client list"));
+    }
+    let text = if json(style) {
+        format!("{}\n", serde_json::json!({ "removed": name }))
+    } else {
+        format!("removed client {name}; its secret is refused from now\n")
+    };
+    emit(stdout, &text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("4096"), Ok(4096));
+        assert_eq!(parse_size("512MiB"), Ok(512 * 1024 * 1024));
+        assert_eq!(parse_size("1g"), Ok(1024 * 1024 * 1024));
+        assert_eq!(parse_size("2KiB"), Ok(2048));
+        for bad in [
+            "",
+            "0",
+            "MiB",
+            "1TB",
+            "-1",
+            "1.5GiB",
+            "99999999999999999999GiB",
+        ] {
+            assert!(parse_size(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_noun_is_found_past_global_flags() {
+        let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(wanted(&args(&["teapot", "oob", "serve"])));
+        assert!(wanted(&args(&[
+            "teapot", "--json", "oob", "client", "list"
+        ])));
+        assert!(!wanted(&args(&["teapot", "flows", "oob"])));
+        assert!(!wanted(&args(&["teapot"])));
+    }
+}
