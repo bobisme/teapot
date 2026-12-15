@@ -44,12 +44,21 @@ outcome groups (state, status, body length, success, count), also when the race
 recorded no finding. A record that did not keep a field shows null for it, not
 zero.
 
-Other kinds have `race` null: use their own status command. An id that no job
-has exits 1 and names the nearest ids. Works with or without a running engine.
+For a `params-discover` job that has ended, `discovery` holds the names it found
+with the lead that records each (`teapot leads show ID`), and the names it could
+not judge or claim, by reason: only a name that was isolated and confirmed is a
+discovered parameter.
+
+Other kinds have `race` and `discovery` null: use their own status command. An
+id that no job has exits 1 and names the nearest ids. Works with or without a
+running engine.
 
 Examples:
   # Read a race job
   teapot jobs show 9 --json
+
+  # Read what a parameter discovery found and the leads that record it
+  teapot jobs show 12 --json
 
 Agent workflow:
   # Find the race job

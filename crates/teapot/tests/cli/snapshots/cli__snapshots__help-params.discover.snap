@@ -104,8 +104,19 @@ params-discover and the site map folds none of their parameters, so
 `params list` never shows a candidate as seen.
 
 A request that is not GET or HEAD is refused (state-changing) unless --methods
-all: every probe repeats it (level 2, off a terminal it needs --yes). Needs a
-running engine.
+all: every probe repeats it (level 2, off a terminal it needs --yes).
+
+Each name found is one lead (rule params.discovered;
+`teapot leads list --rule params.discovered`) on its endpoint, with the
+reference, control and probe flows and the outcome as evidence, never a page's
+text or a value: running it again, or traffic that later carries the name,
+updates that lead and never raises a second one; `params list` marks the name
+discovered and links the lead, and `jobs show ID` lists the names found and the
+leads.
+
+A name that was blocked, stopped or inconclusive is listed with its reason and
+is never called discovered. Lists hold at most 32 names or leads, beside the
+whole count. Needs a running engine.
 
 Examples:
   # The candidates and the most it would send
@@ -126,10 +137,16 @@ Agent workflow:
 
   # Run it
   teapot params discover 412 --class query --json
-  {"discovered":{"job":9,"state":"completed","dry_run":false,"flow":412,"method":"GET","path":"/app/report?period=daily","session":{"name":null,"source":"none"},"seed":7,"seed_source":"flag","marker":"tpq3k9x0m2aa","batch_size":32,"max_depth":7,"controls":3,"estimate":1220,"units":19,"units_left":null,"within_ceiling":null,"sent":19,"end":"completed","baseline":{...},"classes":[{"class":"query","slot":"query","outcome":"found","candidates":406,"batches":13,"estimate":1217,"skipped":[{"reason":"existing","count":1,"names":["period"]}],"found":[{"name":"debug","sources":["bundled"],"flows":[430,431]}],"inconclusive":[]}],"candidates":{...},"trace":[...],"evidence":[{"class":"query","name":"debug","status":200,"changes":[...],"more":false}],"summary":"query: found debug"},"advice":[...]}
+  {"discovered":{"job":9,"state":"completed","dry_run":false,"flow":412,"method":"GET","path":"/app/report?period=daily","session":{"name":null,"source":"none"},"seed":7,"seed_source":"flag","marker":"tpq3k9x0m2aa","batch_size":32,"max_depth":7,"controls":3,"estimate":1220,"units":19,"units_left":null,"within_ceiling":null,"sent":19,"end":"completed","baseline":{...},"classes":[{"class":"query","slot":"query","outcome":"found","candidates":406,"batches":13,"estimate":1217,"skipped":[{"reason":"existing","count":1,"names":["period"]}],"found":[{"name":"debug","sources":["bundled"],"flows":[430,431],"point":"p1:query:debug","lead":7,"not_raised":null}],"found_total":1,"inconclusive":[]}],"candidates":{...},"trace":[...],"evidence":[{"class":"query","name":"debug","status":200,"changes":[...],"more":false}],"leads":[7],"leads_total":1,"leads_not_raised":0,"summary":"query: found debug"},"advice":[...]}
 
   # The confirmation
   teapot flows show 431
+
+  # The lead that records it
+  teapot leads show 7
+
+  # Marked in the inventory
+  teapot params list --name debug
 
 Changes state; needs a running engine.
 Destructive (level 2): confirm with --yes when not at a terminal.

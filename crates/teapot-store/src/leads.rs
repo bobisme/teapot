@@ -546,6 +546,66 @@ pub fn set_ranks(conn: &mut Connection, ranks: &[(i64, f64)]) -> Result<usize, L
     Ok(n)
 }
 
+/// Replaces the detail and the linked flows of lead `id` with the latest
+/// provenance, in one transaction (bn-1m2s). Returns the flows the lead was
+/// linked to before.
+///
+/// [`raise`] keeps a merged lead's detail as first raised and never drops a
+/// link. A lead whose evidence is one run's (the flows a `params discover`
+/// run sent) needs the latest run's instead: a repeated run, or the same
+/// name found again, says which job and which flows now show it. Only the
+/// detail and the links change: the key, title, weight, state, `seen` and
+/// times stay as [`raise`] left them, so a dismissal or a promotion holds.
+/// At most [`MAX_LEAD_FLOWS`] flows are linked (a flow not in the store is
+/// skipped). As for [`raise`], the caller redacts the detail.
+///
+/// # Errors
+///
+/// [`LeadError::NotFound`] when no lead has `id`; [`LeadError::Invalid`]
+/// for a detail over its bound; SQLite errors. Nothing is written on an
+/// error.
+pub fn replace_evidence(
+    conn: &mut Connection,
+    id: i64,
+    detail: &serde_json::Value,
+    flows: &[FlowId],
+) -> Result<Vec<FlowId>, LeadError> {
+    let detail = object("detail", detail)?;
+    let tx = conn.transaction()?;
+    let before = {
+        let mut stmt = tx.prepare("SELECT flow FROM lead_flows WHERE lead = ?1 ORDER BY flow")?;
+        let rows = stmt.query_map([id], |r| r.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(flow) = u64::try_from(row?) {
+                out.push(FlowId(flow));
+            }
+        }
+        out
+    };
+    let changed = tx.execute(
+        "UPDATE leads SET detail = ?2 WHERE id = ?1",
+        params![id, detail],
+    )?;
+    if changed == 0 {
+        return Err(LeadError::NotFound(id));
+    }
+    tx.execute("DELETE FROM lead_flows WHERE lead = ?1", [id])?;
+    let mut linked: u64 = 0;
+    for flow in flows {
+        if linked >= MAX_LEAD_FLOWS {
+            break;
+        }
+        let n = tx.execute(
+            "INSERT OR IGNORE INTO lead_flows (lead, flow) SELECT ?1, id FROM flows WHERE id = ?2",
+            params![id, flow_rowid(*flow)?],
+        )?;
+        linked += u64::try_from(n).unwrap_or(0);
+    }
+    tx.commit()?;
+    Ok(before)
+}
+
 // ---------------------------------------------------------------------------
 // Reads.
 

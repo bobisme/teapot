@@ -155,6 +155,8 @@ mod m6_5_ci_exit;
 mod m6_5_engine_pipe;
 // bn-2bvs: params discover.
 mod m6_5_params_discover;
+// bn-1m2s: what a params discover run records.
+mod m6_5_params_discovered;
 // bn-1wcr: proxy setup.
 mod m6_5_proxy_setup;
 // bn-2id7: proxy qr.

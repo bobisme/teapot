@@ -1,0 +1,29 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Find hidden parameters, and read what a run recorded
+
+1. Pick a recorded flow of the endpoint (a GET or HEAD one; any other method needs --methods all)
+   teapot flows list host:app.example.test --limit 5
+
+2. The cost first: the most requests the run can send (controls, batches halved down to single names, a confirmation of each), beside the units your pass has left. Nothing is sent
+   teapot params discover 412 --class query,header --dry-run
+
+3. Run it. Each send is one unit of your pass. A name is found only when it changes the answer alone and again on one confirmation; noisy, interacting or unconfirmed names are listed inconclusive with a reason and are never called discovered
+   teapot params discover 412 --class query --seed 7
+
+4. The evidence of one name: its probe and confirmation flows (flow IDs and the outcome, never a page's text)
+   teapot flows show 431
+
+5. Each found name is one lead (rule params.discovered), merged by endpoint, point and name: a run again, or traffic that later carries the name, updates it and never raises a second
+   teapot leads list --rule params.discovered
+
+6. The lead: the job, the reference, control and probe flows
+   teapot leads show 7
+
+7. The inventory marks the name discovered and links the lead; a name no flow carried shows with no observed counts
+   teapot params list --name debug
+
+8. What the job found, and what it could not judge, by reason
+   teapot jobs show 12

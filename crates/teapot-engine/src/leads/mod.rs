@@ -392,6 +392,52 @@ pub(crate) fn raise_rows(
     Ok(out)
 }
 
+/// What became of one lead of [`Leads::raise_discovered_async`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscoveredLead {
+    /// The lead's row id.
+    pub id: i64,
+    /// This call made the row.
+    pub new: bool,
+    /// Its state now (a dismissed lead stays dismissed).
+    pub state: teapot_core::findings::LeadState,
+    /// Times raised, this one included.
+    pub seen: u64,
+}
+
+/// bn-1m2s: raises `news` as [`raise_rows`] does, then gives each lead that
+/// was kept the evidence of `news` in place of what it had (a repeated run,
+/// or the same name found again, leaves the latest job's flows and detail,
+/// never a second lead). `None` is a lead the cap dropped.
+fn raise_discovered_rows(
+    conn: &mut teapot_store::annotate::Connection,
+    news: &[NewLead],
+    marked: &mut Vec<FlowId>,
+) -> Result<Vec<Option<DiscoveredLead>>, store::LeadError> {
+    let outcome = raise_rows(conn, news, &teapot_core::leads::params::KINDS, marked)?;
+    let mut out = Vec::with_capacity(news.len());
+    for nl in news {
+        let key = nl.key();
+        let Some(row) = store::get_by_key(conn, &key)? else {
+            out.push(None);
+            continue;
+        };
+        let before = store::replace_evidence(conn, row.id, &nl.detail, &nl.flows)?;
+        if row.state == teapot_core::findings::LeadState::Open {
+            marked.extend(before);
+            marked.extend(nl.flows.iter().copied());
+        }
+        let raised = outcome.raised.iter().find(|r| r.key == key);
+        out.push(Some(DiscoveredLead {
+            id: row.id,
+            new: raised.is_some_and(|r| r.new),
+            state: row.state,
+            seen: raised.map_or(row.seen, |r| r.seen),
+        }));
+    }
+    Ok(out)
+}
+
 /// Builds the same writer operation for synchronous and async callers.
 fn raise_job(
     news: Vec<NewLead>,
@@ -498,6 +544,37 @@ impl Leads {
             "leads raised"
         );
         Ok(outcome)
+    }
+
+    /// bn-1m2s: raises the leads of a `params discover` run: one for each
+    /// stable (endpoint shape, point, name), merged when it is there
+    /// already, its evidence the latest run's. Returns one entry for each of
+    /// `news`, `None` for a lead the cap dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`LeadsError`] when the write fails or the writer is unavailable.
+    pub async fn raise_discovered_async(
+        &self,
+        cx: &asupersync::Cx,
+        news: Vec<NewLead>,
+    ) -> Result<Vec<Option<DiscoveredLead>>, LeadsError> {
+        if news.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bus = self.bus.clone();
+        let result = crate::capture::writer_wait(
+            cx,
+            self.capture.run_on_writer_async(move |conn, _, _, _| {
+                let mut marked: Vec<FlowId> = Vec::new();
+                let result = raise_discovered_rows(conn, &news, &mut marked);
+                Self::publish_lead_flows(&bus, marked.clone());
+                teapot_store::writer::WriterJobOutcome::changed(result, marked)
+            }),
+        )
+        .await
+        .map_err(|e| writer_error(&e))??;
+        Ok(result)
     }
 
     /// bn-2nmj: tells the bus the lead mark of `flows` may have changed (the

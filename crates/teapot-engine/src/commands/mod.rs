@@ -724,6 +724,7 @@ pub mod baselines_diff;
 pub mod scan_baseline;
 // bn-2bvs: params discover.
 pub mod params_discover;
+mod params_discover_leads;
 // bn-1wcr: proxy setup.
 pub mod proxy_setup;
 // bn-2id7: proxy qr.

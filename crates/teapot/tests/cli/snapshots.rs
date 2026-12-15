@@ -1759,6 +1759,8 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     ("teapot jobs stop 3", 1),
     // bn-2co8: jobs show (the scratch project has no job 9).
     ("teapot jobs show 9 --json", 1),
+    // bn-1m2s: jobs show of a params-discover job (no job 12 here).
+    ("teapot jobs show 12 --json", 1),
     ("teapot jobs stop 3 --json", 1),
     // bn-2mm2: macros list|show|remove (the scratch project has no macro `checkout`).
     ("teapot macros show checkout", 1),

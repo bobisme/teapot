@@ -287,6 +287,7 @@ impl Engine {
                     kind: row.kind.clone(),
                     state: row.state.clone(),
                     race: self.stored_races.get(&id).cloned(),
+                    discovery: None,
                 })))
             }
             "fuzz.status" => self

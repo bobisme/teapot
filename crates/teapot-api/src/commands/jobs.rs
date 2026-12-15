@@ -312,6 +312,60 @@ pub struct StoredRace {
     pub finding: Option<RaceFinding>,
 }
 
+/// Names a `params-discover` job's stored result lists at most; the whole
+/// count is `found_total`.
+pub const MAX_STORED_FOUND: usize = 32;
+
+/// One name a `params-discover` job found, as its stored result keeps it
+/// (a name and where, never a value).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoredFound {
+    /// `query`, `body`, `header` or `cookie`.
+    pub class: String,
+    /// The name. Text from the target: escaped before it reaches a terminal.
+    pub name: String,
+    /// The lead that records it (`teapot leads show ID`); null when no lead
+    /// was raised (a limit, or a name that cannot be shown).
+    pub lead: Option<u64>,
+    /// Why no lead was raised (`shape-incomplete`, `text-changed`,
+    /// `lead-cap`, `write-failed`); null when there is one.
+    #[serde(default)]
+    pub not_raised: Option<String>,
+}
+
+/// Names a `params-discover` job could not judge or claim, by reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoredInconclusive {
+    /// `query`, `body`, `header` or `cookie`.
+    pub class: String,
+    /// Why (`interaction`, `max-depth`, `unconfirmed`, `unstable-baseline`,
+    /// `challenged`, or the reason the run ended).
+    pub reason: String,
+    /// How many names. None of them is a discovered parameter.
+    pub count: u64,
+}
+
+/// What a `params-discover` job's stored result holds. A field an
+/// older record did not keep is null, never zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoredDiscovery {
+    /// The reference flow.
+    pub flow: Option<u64>,
+    /// `completed`, or why the run ended early.
+    pub end: Option<String>,
+    /// Requests the run sent.
+    pub sent: Option<u64>,
+    /// Names found, whole count (`found` lists at most 32).
+    pub found_total: Option<u64>,
+    /// The names found, in the order found, at most 32.
+    pub found: Vec<StoredFound>,
+    /// Names not judged or not claimed, by class and reason. Never
+    /// discovered parameters.
+    pub inconclusive: Vec<StoredInconclusive>,
+    /// Leads raised or updated by the run, whole count.
+    pub leads_total: Option<u64>,
+}
+
 /// One job, with what its stored result holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct JobShown {
@@ -324,6 +378,10 @@ pub struct JobShown {
     /// The stored result of a `race` job; null for another kind and for a
     /// race job that has not ended or kept no result.
     pub race: Option<StoredRace>,
+    /// The stored result of a `params-discover` job: the names found with
+    /// their lead ids, and the names that were not judged, by reason; null
+    /// for another kind and for a job that has not ended or kept no result.
+    pub discovery: Option<StoredDiscovery>,
 }
 
 /// `teapot jobs show`.
@@ -342,15 +400,25 @@ impl Command for JobsShow {
         "Reads one job from the store without sending anything. For a `race` job that has \
          ended, `race` holds the recorded release counts, the release span and the outcome \
          groups (state, status, body length, success, count), also when the race recorded no \
-         finding. A record that did not keep a field shows null for it, not zero. Other kinds \
-         have `race` null: use their own status command. An id that no job has exits 1 and \
-         names the nearest ids. Works with or without a running engine.",
+         finding. A record that did not keep a field shows null for it, not zero. For a \
+         `params-discover` job that has ended, `discovery` holds the names it found with the \
+         lead that records each (`teapot leads show ID`), and the names it could not judge or \
+         claim, by reason: only a name that was isolated and confirmed is a discovered \
+         parameter. Other kinds have `race` and `discovery` null: use their own status \
+         command. An id that no job has exits 1 and names the nearest ids. Works with or \
+         without a running engine.",
     )
     .offline()
     .facts_as_lines()
     .ascii_text()
     .args(&[ArgHint::positional("id").value_name("ID")])
-    .examples(&[Example::new("Read a race job", "teapot jobs show 9 --json")])
+    .examples(&[
+        Example::new("Read a race job", "teapot jobs show 9 --json"),
+        Example::new(
+            "Read what a parameter discovery found and the leads that record it",
+            "teapot jobs show 12 --json",
+        ),
+    ])
     .workflow(&[
         Example::new("Find the race job", "teapot jobs list --kind race"),
         Example::new("Read its stored outcome groups", "teapot jobs show 9"),

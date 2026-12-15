@@ -68,7 +68,15 @@ and values come from the target and are escaped in text output; JSON keeps them
 as they are.
 
 The map is folded behind capture: when it lags, the reply says by how many
-flows. Read-only; works with or without a running engine.
+flows.
+
+A name `params discover` found is marked `discovered`, with the leads that
+record it, the job and the evidence flows (text output names them in a
+`discovered` line); a discovered name that no flow carried is listed after the
+others as a marked row with no counts and no samples, and a name that was only
+inconclusive is never marked.
+
+Read-only; works with or without a running engine.
 
 Examples:
   # Every parameter seen
@@ -80,6 +88,9 @@ Examples:
   # Parameters named id
   teapot params list --name id
 
+  # Parameters a discovery found, marked with their leads and evidence
+  teapot params list --name debug --json
+
   # As JSON for an agent
   teapot params list --json
 
@@ -89,7 +100,7 @@ Examples:
 Agent workflow:
   # List the parameters
   teapot params list --json
-  {"params":[{"location":"query","name":"id","nodes":2,"count":14,"example":"GET https://app.example.test/orders","example_node":3,"first_flow":1,"samples":["7","9"],"samples_shown":["7","9"],"masked":false,"sensitive":false}],"advice":[...]}
+  {"params":[{"location":"query","name":"id","nodes":2,"count":14,"example":"GET https://app.example.test/orders","example_node":3,"first_flow":1,"samples":["7","9"],"samples_shown":["7","9"],"masked":false,"sensitive":false,"discovered":null}],"advice":[...]}
 
   # Read the first flow that had one
   teapot flows show 1

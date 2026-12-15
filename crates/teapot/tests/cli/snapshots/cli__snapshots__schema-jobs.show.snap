@@ -216,6 +216,17 @@ expression: pretty(schema)
       "JobShown": {
         "description": "One job, with what its stored result holds.",
         "properties": {
+          "discovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/StoredDiscovery"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The stored result of a `params-discover` job: the names found with\ntheir lead ids, and the names that were not judged, by reason; null\nfor another kind and for a job that has not ended or kept no result."
+          },
           "id": {
             "description": "The job's id.",
             "format": "uint64",
@@ -315,6 +326,133 @@ expression: pretty(schema)
           "id",
           "new",
           "check"
+        ],
+        "type": "object"
+      },
+      "StoredDiscovery": {
+        "description": "What a `params-discover` job's stored result holds. A field an\nolder record did not keep is null, never zero.",
+        "properties": {
+          "end": {
+            "description": "`completed`, or why the run ended early.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flow": {
+            "description": "The reference flow.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "found": {
+            "description": "The names found, in the order found, at most 32.",
+            "items": {
+              "$ref": "#/$defs/StoredFound"
+            },
+            "type": "array"
+          },
+          "found_total": {
+            "description": "Names found, whole count (`found` lists at most 32).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "inconclusive": {
+            "description": "Names not judged or not claimed, by class and reason. Never\ndiscovered parameters.",
+            "items": {
+              "$ref": "#/$defs/StoredInconclusive"
+            },
+            "type": "array"
+          },
+          "leads_total": {
+            "description": "Leads raised or updated by the run, whole count.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sent": {
+            "description": "Requests the run sent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "found",
+          "inconclusive"
+        ],
+        "type": "object"
+      },
+      "StoredFound": {
+        "description": "One name a `params-discover` job found, as its stored result keeps it\n(a name and where, never a value).",
+        "properties": {
+          "class": {
+            "description": "`query`, `body`, `header` or `cookie`.",
+            "type": "string"
+          },
+          "lead": {
+            "description": "The lead that records it (`teapot leads show ID`); null when no lead\nwas raised (a limit, or a name that cannot be shown).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The name. Text from the target: escaped before it reaches a terminal.",
+            "type": "string"
+          },
+          "not_raised": {
+            "default": null,
+            "description": "Why no lead was raised (`shape-incomplete`, `text-changed`,\n`lead-cap`, `write-failed`); null when there is one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "class",
+          "name"
+        ],
+        "type": "object"
+      },
+      "StoredInconclusive": {
+        "description": "Names a `params-discover` job could not judge or claim, by reason.",
+        "properties": {
+          "class": {
+            "description": "`query`, `body`, `header` or `cookie`.",
+            "type": "string"
+          },
+          "count": {
+            "description": "How many names. None of them is a discovered parameter.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Why (`interaction`, `max-depth`, `unconfirmed`, `unstable-baseline`,\n`challenged`, or the reason the run ended).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "class",
+          "reason",
+          "count"
         ],
         "type": "object"
       },

@@ -71,7 +71,7 @@ fn reason(value: &Value) -> &str {
 }
 
 /// `requests send METHOD path` with `extra`, no session: the flow's id.
-fn record(w: &World, method: &str, path: &str, extra: &[&str]) -> u64 {
+pub fn record(w: &World, method: &str, path: &str, extra: &[&str]) -> u64 {
     let url = format!("{}{path}", w.tb_origin());
     let mut args = vec![
         "requests",
@@ -89,7 +89,7 @@ fn record(w: &World, method: &str, path: &str, extra: &[&str]) -> u64 {
 
 /// `params discover FLOW --class CLASS --session none <extra> --yes`,
 /// checked against the published schema.
-fn discover(w: &World, flow: u64, class: &str, extra: &[&str]) -> (i32, Value) {
+pub fn discover(w: &World, flow: u64, class: &str, extra: &[&str]) -> (i32, Value) {
     let flow = flow.to_string();
     let mut args = vec![
         "params",
@@ -134,8 +134,10 @@ fn seen(w: &World, prefix: &str) -> usize {
         .count()
 }
 
-/// The parameter inventory's `location name` rows, once the site map has
-/// folded `marker` (a later flow, so every probe before it was passed).
+/// The parameter inventory's observed `location name` rows (a flow carried
+/// them: a discovered name no flow carried is a marked row with no nodes,
+/// bn-1m2s), once the site map has folded `marker` (a later flow, so every
+/// probe before it was passed).
 fn inventory_after(w: &World, marker: &str) -> Vec<String> {
     let began = std::time::Instant::now();
     loop {
@@ -145,6 +147,7 @@ fn inventory_after(w: &World, marker: &str) -> Vec<String> {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|r| r["nodes"].as_u64().is_some_and(|n| n > 0))
             .map(|r| {
                 format!(
                     "{} {}",

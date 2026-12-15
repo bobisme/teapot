@@ -98,7 +98,7 @@ Version 12 is taken and shipped. Release 1.1 starts at **v13**.
   | 13 | bn-3hnr | `store/sql/v13_api_docs.sql` | `api_documents`, `api_operations`, `api_parameters` |
   | 14 | bn-i3c1 | `store/sql/v14_run_baselines.sql` | `run_baselines`, `run_baseline_items` |
   | 15 | bn-3mos | `store/sql/v15_body_fts_full.sql` | body text index at FTS5 `detail=full` |
-  | 16 | bn-1m2s | `store/sql/v16_param_discoveries.sql` | `param_discoveries` |
+  | ~~16~~ | bn-1m2s | none | Discoveries are leads (`params.discovered`) and `store/param_discoveries.rs` reads them for the inventory: the lead tables hold the endpoint, point, evidence flows and detail, so no table or version is added. |
 
   If a bone merges out of this order, it takes the next free number before
   its merge and renames its file and test. Nobody renumbers a merged
@@ -369,7 +369,7 @@ bn-15m8 own no files.
 |---|---|---|---|---|
 | bn-39uj | 1 | `core/param_candidates.rs`, the bundled word list and its licence file under `crates/teapot-core/` | `version --json` field for the word list; notices | bn-204y |
 | bn-2bvs | 2 | `engine/params_discover/`, `{api,engine}/commands/params_discover.rs`, `lab-tests/m6_5_params_discover.rs`, `cli-tests/m6_5_params_discover.rs` | Slots; `Origin` and `ACTIVE` in `core/flow/state.rs`; follower skip in `store/sitemap.rs` | bn-39uj, bn-cr34 |
-| bn-1m2s | 3 | `store/param_discoveries.rs`, v16 file and `schema_v16.rs`, `cli-tests/m6_5_params_discovered.rs`, `discover` topic | Optional `ParamRow` fields in `api/commands/params.rs` and its handler; lead kind in `core/leads.rs`; `MIGRATIONS` tail | bn-2bvs |
+| bn-1m2s | 3 | `store/param_discoveries.rs`, `engine/commands/params_discover_leads.rs`, `cli-tests/m6_5_params_discovered.rs`, `discover` topic | Optional `ParamRow` fields in `api/commands/params.rs` and its handler; lead kind in `core/leads.rs`; `MIGRATIONS` tail | bn-2bvs |
 
 ### Tokens (bn-3dik)
 

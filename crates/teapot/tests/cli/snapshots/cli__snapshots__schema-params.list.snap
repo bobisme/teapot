@@ -291,6 +291,67 @@ expression: pretty(schema)
         "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
         "type": "string"
       },
+      "Discovered": {
+        "description": "A parameter `params discover` found.",
+        "properties": {
+          "evidence_flows": {
+            "description": "The flows that show it in the latest discovery: the reference, the\ncontrols, the probe that sent it alone and the confirmation. At most\n16, by id.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "evidence_total": {
+            "description": "How many evidence flows there are.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job": {
+            "description": "The job of the latest discovery (`teapot jobs show ID`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_seen": {
+            "description": "When the latest discovery last saw it (UTC).",
+            "type": "string"
+          },
+          "leads": {
+            "description": "The leads that record it, latest first, at most 8: one for each\nendpoint it was found on (`teapot leads show ID`).",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "leads_total": {
+            "description": "How many leads there are.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "observed": {
+            "description": "Traffic that carried the name has landed on an endpoint a discovery\nnamed: the counts above are observed ones.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "leads",
+          "leads_total",
+          "observed",
+          "last_seen",
+          "evidence_flows",
+          "evidence_total"
+        ],
+        "type": "object"
+      },
       "ParamRow": {
         "description": "One parameter over the whole site map.",
         "properties": {
@@ -300,17 +361,28 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "discovered": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Discovered"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `params discover` found, when it found this name (module docs,\n\"Discovered parameters\"); null otherwise."
+          },
           "example": {
             "description": "The endpoint where it is seen most, as `METHOD scheme://host/template`.",
             "type": "string"
           },
           "example_node": {
-            "description": "The row id of that endpoint (`sitemap show` names the same node).",
+            "description": "The row id of that endpoint (`sitemap show` names the same node); 0\nfor a discovered name that no flow carried, when no node has its\nshape.",
             "format": "int64",
             "type": "integer"
           },
           "first_flow": {
-            "description": "The first flow that carried it on the example endpoint; null once that\nflow was deleted.",
+            "description": "The first flow that carried it on the example endpoint; null once that\nflow was deleted, and for a discovered name no flow carried.",
             "format": "uint64",
             "minimum": 0,
             "type": [

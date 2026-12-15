@@ -87,6 +87,37 @@
 //! [`ParamsDiscovered::evidence`] and the same units. Flow ids are kept out
 //! of both.
 //!
+//! # Discovered parameters and leads (bn-1m2s)
+//!
+//! A name is *discovered* only when it is found: isolated alone and
+//! confirmed (module doc, "The run", step 4). A blocked, stopped or
+//! inconclusive name is listed under `inconclusive` with its reason and is
+//! never a discovered parameter, in the result, in `jobs show`, in `params
+//! list` or as a lead.
+//!
+//! Each found name is one lead of rule `params.discovered`
+//! (`teapot leads list --rule params.discovered`), merged by the endpoint
+//! shape key of the request that carried the name (the key the site map
+//! gives traffic that carries it), the point id of the name and its
+//! location: the same name found again, by a later run or on another flow
+//! of the endpoint, updates that lead (its job, its time, its evidence
+//! flows) and never raises a second one. Traffic that later carries the
+//! name lands on the same endpoint, so `params list` shows one row, with
+//! the observed counts and the discovery together. At most
+//! [`MAX_LEADS_RAISED`] leads are raised by one run; the rest are counted in
+//! `leads_not_raised`. A name that holds a secret is shown as `[REDACTED]`
+//! and raises no lead. A name whose request the shape reading did not take
+//! whole raises none either (`not_raised`: `shape-incomplete`): its key
+//! would stand for another shape too.
+//!
+//! The evidence is the reference flow, the controls' flows and the flows
+//! that sent the name alone and again to confirm it (`teapot flows show
+//! ID`), and the outcome: flow IDs and words, never a page's text or a
+//! value a response or the candidate list held. The lead's texts pass the
+//! redaction every lead's do, and exports mask them as they mask any lead.
+//! The lists in the result hold at most [`MAX_LISTED`] names and lead IDs,
+//! each with its whole count (`found_total`, `leads_total`).
+//!
 //! # Refusals before a send
 //!
 //! | Reason | When | Exit |
@@ -141,6 +172,16 @@ pub const CLASSES: &[&str] = &["query", "body", "header", "cookie"];
 /// Answers to the unmodified request sent before any batch.
 pub const CONTROLS: u64 = 3;
 
+/// The rule id of the lead each found name raises (`teapot_core::leads`).
+pub const LEAD_RULE: &str = "params.discovered";
+
+/// Leads one run raises at most.
+pub const MAX_LEADS_RAISED: usize = 200;
+
+/// Names or lead IDs one list of the result holds at most; the whole count
+/// is beside it.
+pub const MAX_LISTED: usize = 32;
+
 /// Reason words of this command (kebab-case, stable).
 pub mod reasons {
     /// `--class` is empty or names a class that takes no hidden names.
@@ -157,6 +198,26 @@ pub mod reasons {
     pub const NO_CANDIDATES: &str = "no-candidates";
     /// The run ended before every class was judged.
     pub const INCOMPLETE: &str = "incomplete";
+    /// The names found were not written as leads: the store writer failed
+    /// or was not running. The result still lists them.
+    pub const LEADS_FAILED: &str = "leads-failed";
+}
+
+/// Why a name found has no lead (`Found::not_raised`, kebab-case, stable).
+pub mod not_raised {
+    /// The request that carries the name was not read whole as a shape.
+    ///
+    /// Or the shape does not list the name where it was added, though its
+    /// class is part of the shape (an unreadable request, a limit cut the
+    /// analysis): no identity is trusted, so no lead merges on it.
+    pub const SHAPE_INCOMPLETE: &str = "shape-incomplete";
+    /// The name, the host or the path holds text the lead rules would
+    /// change (a secret): a lead would not name it faithfully.
+    pub const TEXT_CHANGED: &str = "text-changed";
+    /// More names than one run raises, or the open leads are capped.
+    pub const LEAD_CAP: &str = "lead-cap";
+    /// The lead writer failed (`leads-failed`).
+    pub const WRITE_FAILED: &str = "write-failed";
 }
 
 /// Arguments of `teapot params discover`.
@@ -219,6 +280,15 @@ pub struct Found {
     pub sources: Vec<String>,
     /// The flow that sent it alone, then the confirmation's.
     pub flows: Vec<u64>,
+    /// The point id of the name (`p1:query:debug`): where it goes, the same
+    /// text the lead and the edit language use.
+    pub point: String,
+    /// The lead that records it (`teapot leads show ID`); null when none was
+    /// raised (`leads_not_raised`; `not_raised` says why).
+    pub lead: Option<u64>,
+    /// Why no lead was raised (`not_raised::SHAPE_INCOMPLETE` and the
+    /// others); null when there is one. The name is still found.
+    pub not_raised: Option<String>,
 }
 
 /// Names not judged, or not claimed.
@@ -252,8 +322,10 @@ pub struct ClassResult {
     pub estimate: u64,
     /// Names left out before any send.
     pub skipped: Vec<Skipped>,
-    /// Names found.
+    /// Names found, in the order found, at most 32.
     pub found: Vec<Found>,
+    /// Names found, whole count.
+    pub found_total: u64,
     /// Names not judged or not claimed, by reason.
     pub inconclusive: Vec<Inconclusive>,
 }
@@ -374,8 +446,18 @@ pub struct ParamsDiscovered {
     /// Every send in order (no flow ids: the same seed gives the same
     /// trace).
     pub trace: Vec<TraceStep>,
-    /// What each found name changed, in the order they were found.
+    /// What each found name changed, in the order they were found, at most
+    /// 32.
     pub evidence: Vec<Evidence>,
+    /// The leads the run raised or updated, one for each name found, at
+    /// most 32 (`leads_total` is the whole count).
+    pub leads: Vec<u64>,
+    /// Leads raised or updated, whole count.
+    pub leads_total: u64,
+    /// Names found whose lead was not raised: past the run's limit, past
+    /// the open leads' cap, a name that holds a secret, or a request the
+    /// shape reading did not take whole.
+    pub leads_not_raised: u64,
     /// One line: `query: found debug; header: none`.
     pub summary: String,
 }
@@ -413,7 +495,13 @@ impl Command for ParamsDiscover {
          marker comes from --seed (default random, given in the result): the same seed gives the same trace, evidence and \
          units. Probe flows are tagged params-discover and the site map folds none of their parameters, so `params list` \
          never shows a candidate as seen. A request that is not GET or HEAD is refused (state-changing) unless --methods \
-         all: every probe repeats it (level 2, off a terminal it needs --yes). Needs a running engine.",
+         all: every probe repeats it (level 2, off a terminal it needs --yes). Each name found is one lead (rule \
+         params.discovered; `teapot leads list --rule params.discovered`) on its endpoint, with the reference, control \
+         and probe flows and the outcome as evidence, never a page's text or a value: running it again, or traffic that \
+         later carries the name, updates that lead and never raises a second one; `params list` marks the name \
+         discovered and links the lead, and `jobs show ID` lists the names found and the leads. A name that was \
+         blocked, stopped or inconclusive is listed with its reason and is never called discovered. Lists hold at most \
+         32 names or leads, beside the whole count. Needs a running engine.",
     )
     .mutating()
     .sends()
@@ -448,9 +536,11 @@ impl Command for ParamsDiscover {
         Example::new("A reference flow", "teapot flows list host:api.example.com --limit 5"),
         Example::new("Count the requests", "teapot params discover 412 --class query --dry-run --json"),
         Example::new("Run it", "teapot params discover 412 --class query --json").output(
-            r#"{"discovered":{"job":9,"state":"completed","dry_run":false,"flow":412,"method":"GET","path":"/app/report?period=daily","session":{"name":null,"source":"none"},"seed":7,"seed_source":"flag","marker":"tpq3k9x0m2aa","batch_size":32,"max_depth":7,"controls":3,"estimate":1220,"units":19,"units_left":null,"within_ceiling":null,"sent":19,"end":"completed","baseline":{...},"classes":[{"class":"query","slot":"query","outcome":"found","candidates":406,"batches":13,"estimate":1217,"skipped":[{"reason":"existing","count":1,"names":["period"]}],"found":[{"name":"debug","sources":["bundled"],"flows":[430,431]}],"inconclusive":[]}],"candidates":{...},"trace":[...],"evidence":[{"class":"query","name":"debug","status":200,"changes":[...],"more":false}],"summary":"query: found debug"},"advice":[...]}"#,
+            r#"{"discovered":{"job":9,"state":"completed","dry_run":false,"flow":412,"method":"GET","path":"/app/report?period=daily","session":{"name":null,"source":"none"},"seed":7,"seed_source":"flag","marker":"tpq3k9x0m2aa","batch_size":32,"max_depth":7,"controls":3,"estimate":1220,"units":19,"units_left":null,"within_ceiling":null,"sent":19,"end":"completed","baseline":{...},"classes":[{"class":"query","slot":"query","outcome":"found","candidates":406,"batches":13,"estimate":1217,"skipped":[{"reason":"existing","count":1,"names":["period"]}],"found":[{"name":"debug","sources":["bundled"],"flows":[430,431],"point":"p1:query:debug","lead":7,"not_raised":null}],"found_total":1,"inconclusive":[]}],"candidates":{...},"trace":[...],"evidence":[{"class":"query","name":"debug","status":200,"changes":[...],"more":false}],"leads":[7],"leads_total":1,"leads_not_raised":0,"summary":"query: found debug"},"advice":[...]}"#,
         ),
         Example::new("The confirmation", "teapot flows show 431"),
+        Example::new("The lead that records it", "teapot leads show 7"),
+        Example::new("Marked in the inventory", "teapot params list --name debug"),
     ]);
 
     fn destructive(args: &ParamsDiscoverArgs) -> Destructive {

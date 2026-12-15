@@ -31,6 +31,7 @@ pub mod leads;
 pub mod lock;
 pub mod macros;
 pub mod open;
+pub mod param_discoveries;
 pub mod project;
 pub mod query;
 pub mod queue;

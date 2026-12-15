@@ -4,6 +4,7 @@ expression: "serde_json::to_string_pretty(&id).expect(\"json\")"
 ---
 {
   "count": 4,
+  "discovered": null,
   "example": "GET https://app.example.test/orders",
   "example_node": 1,
   "first_flow": 1,

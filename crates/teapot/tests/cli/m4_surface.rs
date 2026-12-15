@@ -1246,6 +1246,11 @@ const PRINTED_TEMPLATES: &[(&str, &str)] = &[
         "teapot/tests/cli/session_flag.rs",
     ),
     ("teapot flows show {}", "teapot/tests/cli/flows.rs"),
+    // bn-1m2s: `params list` names the lead of a discovered row.
+    (
+        "teapot leads show {}",
+        "teapot/tests/cli/m6_5_params_discovered.rs",
+    ),
     (
         "teapot jobs list --limit {}",
         "teapot/tests/cli/m4_surface.rs",

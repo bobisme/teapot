@@ -985,7 +985,7 @@ pub const TOPICS: &[Topic] = &[
                 "Every parameter seen, where it appears and sample values (credentials masked)",
                 "teapot params list --host app.example.test",
             ),
-            // bn-2bvs: params discover (bn-1m2s's `discover` topic may take it over).
+            // bn-2bvs: params discover (the `discover` topic, bn-1m2s, has the whole recipe).
             step(
                 "Find query parameters and headers one request reads but never shows: the worst-case request count first, nothing sent",
                 "teapot params discover 412 --class query,header --dry-run",
@@ -993,6 +993,46 @@ pub const TOPICS: &[Topic] = &[
             step(
                 "Send batches of candidate names and halve each one that changes the answer; a name is found only alone and confirmed",
                 "teapot params discover 412 --class query --seed 7",
+            ),
+        ],
+    },
+    // bn-1m2s: what a params discover run records.
+    Topic {
+        name: "discover",
+        title: "Find hidden parameters, and read what a run recorded",
+        summary: "params discover: what it costs, what counts as found, the leads and evidence it leaves",
+        steps: &[
+            step(
+                "Pick a recorded flow of the endpoint (a GET or HEAD one; any other method needs --methods all)",
+                "teapot flows list host:app.example.test --limit 5",
+            ),
+            step(
+                "The cost first: the most requests the run can send (controls, batches halved down to single names, a confirmation of each), beside the units your pass has left. Nothing is sent",
+                "teapot params discover 412 --class query,header --dry-run",
+            ),
+            step(
+                "Run it. Each send is one unit of your pass. A name is found only when it changes the answer alone and again on one confirmation; noisy, interacting or unconfirmed names are listed inconclusive with a reason and are never called discovered",
+                "teapot params discover 412 --class query --seed 7",
+            ),
+            step(
+                "The evidence of one name: its probe and confirmation flows (flow IDs and the outcome, never a page's text)",
+                "teapot flows show 431",
+            ),
+            step(
+                "Each found name is one lead (rule params.discovered), merged by endpoint, point and name: a run again, or traffic that later carries the name, updates it and never raises a second",
+                "teapot leads list --rule params.discovered",
+            ),
+            step(
+                "The lead: the job, the reference, control and probe flows",
+                "teapot leads show 7",
+            ),
+            step(
+                "The inventory marks the name discovered and links the lead; a name no flow carried shows with no observed counts",
+                "teapot params list --name debug",
+            ),
+            step(
+                "What the job found, and what it could not judge, by reason",
+                "teapot jobs show 12",
             ),
         ],
     },

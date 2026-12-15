@@ -31,6 +31,11 @@
 //! 6. A job of kind `params-discover` runs [`crate::params_discover::run`]
 //!    here; the command waits for it, then for the store.
 //!
+//! 7. Each name found raises one lead (`params_discover_leads`, bn-1m2s);
+//!    the lists of the result hold at most [`MAX_LISTED`] names and lead IDs
+//!    with the whole counts, and the stored result of the job names the
+//!    names found with their leads.
+//!
 //! Engine-only: it sends.
 
 use std::collections::BTreeSet;
@@ -38,8 +43,9 @@ use std::future::Future;
 
 use asupersync::Cx;
 use serde_json::json;
+use teapot_api::commands::jobs::MAX_STORED_FOUND;
 use teapot_api::commands::params_discover::{
-    CandidateSources, ClassResult, Evidence, Found, Inconclusive, JOB_KIND, Methods,
+    CandidateSources, ClassResult, Evidence, Found, Inconclusive, JOB_KIND, MAX_LISTED, Methods,
     ParamsDiscover, ParamsDiscoverArgs, ParamsDiscovered, Skipped, TraceStep, reasons,
 };
 use teapot_api::registry::{
@@ -61,6 +67,7 @@ use super::flows::{open_reader, written};
 use super::flows_minimise::{item_options, request_body};
 use super::flows_replay::{destination, resolve};
 use super::jobs::challenge_result;
+use super::params_discover_leads as leads;
 use super::session_flag::{Chosen, choose};
 use crate::authz::is_safe_method;
 use crate::engine::EngineCtx;
@@ -667,12 +674,16 @@ fn base(p: &Planned) -> ParamsDiscovered {
                 estimate: c.estimate,
                 skipped: c.skipped.clone(),
                 found: Vec::new(),
+                found_total: 0,
                 inconclusive: Vec::new(),
             })
             .collect(),
         candidates: candidate_sources(&p.set),
         trace: Vec::new(),
         evidence: Vec::new(),
+        leads: Vec::new(),
+        leads_total: 0,
+        leads_not_raised: 0,
         summary: String::new(),
     }
 }
@@ -758,6 +769,11 @@ fn fill(out: &mut ParamsDiscovered, p: &Planned, done: &RunOutcome) {
                 name: c.plan.names[f.index].clone(),
                 sources: sources_of(c.sources[f.index]),
                 flows: f.flows.iter().map(|id| id.0).collect(),
+                point: leads::point_of(c.plan.slot, &c.plan.names[f.index])
+                    .as_str()
+                    .to_owned(),
+                lead: None,
+                not_raised: None,
             });
         }
         for o in &done.outcomes {
@@ -786,6 +802,7 @@ fn fill(out: &mut ParamsDiscovered, p: &Planned, done: &RunOutcome) {
                 });
             }
         }
+        row.found_total = row.found.len() as u64;
         let outcome = if !row.found.is_empty() {
             "found"
         } else if !row.inconclusive.is_empty() {
@@ -840,15 +857,21 @@ fn summary(out: &ParamsDiscovered) -> String {
     out.classes
         .iter()
         .map(|c| match c.outcome.as_str() {
-            "found" => format!(
-                "{}: found {}",
-                c.class,
-                c.found
+            "found" => {
+                let shown = c
+                    .found
                     .iter()
+                    .take(NAMES_SHOWN)
                     .map(|f| f.name.as_str())
                     .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+                    .join(", ");
+                let more = c.found_total.saturating_sub(NAMES_SHOWN as u64);
+                if more > 0 {
+                    format!("{}: found {shown} and {more} more", c.class)
+                } else {
+                    format!("{}: found {shown}", c.class)
+                }
+            }
             "inconclusive" => format!(
                 "{}: inconclusive ({})",
                 c.class,
@@ -864,18 +887,68 @@ fn summary(out: &ParamsDiscovered) -> String {
         .join("; ")
 }
 
-/// The job's stored result: counts and names, never a value.
+/// Gives each name found its lead, and caps the lists (module doc, step 7).
+fn attach(out: &mut ParamsDiscovered, done: &RunOutcome, raised: &leads::Raised) {
+    let mut next = vec![0_usize; out.classes.len()];
+    for ((f, lead), why) in done.found.iter().zip(&raised.leads).zip(&raised.why) {
+        if let Some(found) = out.classes[f.class].found.get_mut(next[f.class]) {
+            found.lead = *lead;
+            found.not_raised = why.map(str::to_owned);
+        }
+        next[f.class] += 1;
+    }
+    let all: Vec<u64> = raised.leads.iter().flatten().copied().collect();
+    out.leads_total = all.len() as u64;
+    out.leads = all.into_iter().take(MAX_LISTED).collect();
+    out.leads_not_raised = raised.dropped;
+    for c in &mut out.classes {
+        cap(&mut c.found);
+    }
+    cap(&mut out.evidence);
+}
+
+/// `list` held to [`MAX_LISTED`] entries (a list, not a text).
+fn cap<T>(list: &mut Vec<T>) {
+    list.drain(MAX_LISTED.min(list.len())..);
+}
+
+/// The job's stored result: names, lead ids and counts, never a value.
 fn stored(out: &ParamsDiscovered) -> serde_json::Value {
+    let found_total: u64 = out.classes.iter().map(|c| c.found_total).sum();
+    let found: Vec<serde_json::Value> = out
+        .classes
+        .iter()
+        .flat_map(|c| {
+            c.found
+                .iter()
+                .map(|f| json!({"class": c.class, "name": f.name, "lead": f.lead, "not_raised": f.not_raised}))
+        })
+        .take(MAX_STORED_FOUND)
+        .collect();
+    let inconclusive: Vec<serde_json::Value> = out
+        .classes
+        .iter()
+        .flat_map(|c| {
+            c.inconclusive
+                .iter()
+                .map(|g| json!({"class": c.class, "reason": g.reason, "count": g.count}))
+        })
+        .collect();
     json!({
         "flow": out.flow,
         "sent": out.sent,
         "estimate": out.estimate,
         "seed": out.seed,
         "end": out.end,
+        "found_total": found_total,
+        "found": found,
+        "inconclusive": inconclusive,
+        "leads_total": out.leads_total,
+        "leads_not_raised": out.leads_not_raised,
         "classes": out.classes.iter().map(|c| json!({
             "class": c.class,
             "outcome": c.outcome,
-            "found": c.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
+            "found_total": c.found_total,
         })).collect::<Vec<_>>(),
     })
 }
@@ -926,6 +999,7 @@ fn finished(
     done: &RunOutcome,
     ended: &JobOutcome,
     late: Option<Advice>,
+    lead_failed: Option<&str>,
 ) -> Reply<ParamsDiscovered> {
     out.job = Some(ended.id);
     ended.state.as_str().clone_into(&mut out.state);
@@ -955,11 +1029,45 @@ fn finished(
     if let Some(late) = late {
         reply = reply.advise(late);
     }
+    if out.leads_total > 0 {
+        reply = reply.advise(
+            Advice::new(
+                AdviceLevel::Info,
+                "leads",
+                format!(
+                    "{} leads record the names found (one for each endpoint, point and name; a name found again updates its lead): teapot leads list --rule {}",
+                    out.leads_total,
+                    teapot_api::commands::params_discover::LEAD_RULE
+                ),
+            )
+            .with_command(CommandLine::fixed(
+                "teapot leads list --rule params.discovered",
+            )),
+        );
+    }
+    if out.leads_not_raised > 0 {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "leads-not-raised",
+            format!(
+                "{} names found have no lead: a run raises at most {}, the open leads are capped, a request the shape reading did not take whole has no trusted identity (shape-incomplete), and a name that holds a secret raises none; each is still listed as found, with its reason",
+                out.leads_not_raised,
+                teapot_api::commands::params_discover::MAX_LEADS_RAISED
+            ),
+        ));
+    }
     if unstable {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
             "unstable-baseline",
             "the unmodified request's answers did not agree, so no change could be told from noise: no batch was sent",
+        ));
+    }
+    if let Some(why) = lead_failed {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            reasons::LEADS_FAILED,
+            format!("the names found were not recorded as leads ({why})"),
         ));
     }
     if let Some(stop) = &done.stop {
@@ -969,6 +1077,14 @@ fn finished(
                 "the run ended early: {}; every name not judged is inconclusive ({})",
                 early(stop),
                 stop.reason()
+            ),
+        );
+    }
+    if let Some(why) = lead_failed {
+        return reply.fail_gate(
+            reasons::LEADS_FAILED,
+            format!(
+                "the names found were not recorded as leads ({why}); the result lists them, and a run again records them"
             ),
         );
     }
@@ -1017,10 +1133,30 @@ async fn discover(
     }
     let mut out = out;
     fill(&mut out, &planned, &done);
+    // The leads are written before the job ends, so its stored result names
+    // them, and the writer has committed them when the command returns.
+    let raised = leads::raise(
+        &leads::Run {
+            ctx,
+            cx: &cx,
+            job: job.job_ref().id().0,
+            target: &planned.target,
+            classes: &classes,
+            marker: &planned.marker,
+            done: &done,
+        },
+        &|f| sources_of(planned.classes[f.class].sources[f.index]),
+    )
+    .await;
+    attach(&mut out, &done, &raised);
     out.units_left = ctx.jobs.plan(0, None).ceiling_left;
     let ended = end_job(job, &out, &done);
     let late = ctx.jobs.end_written(&cx, ended.id).await.advice(ended.id);
-    challenge_result(ctx, ended.id, Ok(finished(out, &done, &ended, late)))
+    challenge_result(
+        ctx,
+        ended.id,
+        Ok(finished(out, &done, &ended, late, raised.failed.as_deref())),
+    )
 }
 
 impl Handler<EngineCtx> for ParamsDiscover {
@@ -1041,3 +1177,6 @@ impl Handler<EngineCtx> for ParamsDiscover {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests;

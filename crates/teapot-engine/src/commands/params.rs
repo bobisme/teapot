@@ -53,11 +53,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use teapot_api::registry::CommandLine;
 
 use teapot_api::commands::params::{
-    CLIP, MAX_FILTER, MAX_LIMIT, ParamRow, ParamsList, ParamsListArgs,
+    CLIP, Discovered, MAX_FILTER, MAX_LIMIT, ParamRow, ParamsList, ParamsListArgs,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
 use teapot_core::flow::FlowId;
 use teapot_core::shape::{self, Input, Location};
+use teapot_store::param_discoveries::{self, Discovery, OnlyQuery};
 use teapot_store::query::{BodyRead, FlowReader};
 use teapot_store::record::MessageKind;
 use teapot_store::sitemap::{
@@ -154,6 +155,116 @@ fn first_flow_values(
     (!values.is_empty()).then_some(values)
 }
 
+/// What the row says of a discovery (module docs of the API type).
+fn discovered_of(d: &Discovery) -> Discovered {
+    Discovered {
+        leads: d
+            .leads
+            .iter()
+            .filter_map(|l| u64::try_from(*l).ok())
+            .collect(),
+        leads_total: d.leads_total,
+        observed: d.observed,
+        job: d.job,
+        last_seen: crate::text::stamp(d.last_at),
+        evidence_flows: d.evidence.iter().map(|f| f.0).collect(),
+        evidence_total: d.evidence_total,
+    }
+}
+
+/// Rows a `discovered` line names at most.
+const DISCOVERED_SHOWN: usize = 8;
+
+/// `query "debug": lead 7 (job 12)`, `leads 7, 9 and 2 more`: a row as the
+/// `discovered` line writes it (the name quoted, so it is data).
+fn discovered_line(row: &ParamRow, d: &Discovered) -> String {
+    let ids = d
+        .leads
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = d.leads_total.saturating_sub(d.leads.len() as u64);
+    let mut text = match (d.leads.len(), more) {
+        (1, 0) => format!("lead {ids}"),
+        (_, 0) => format!("leads {ids}"),
+        _ => format!("leads {ids} and {more} more"),
+    };
+    if let Some(job) = d.job {
+        let _ = write!(text, " (job {job})");
+    }
+    let seen = if row.nodes == 0 {
+        "no flow carried it"
+    } else if d.observed {
+        "also seen in traffic"
+    } else {
+        "seen on other endpoints"
+    };
+    format!("{} {:?}: {text}, {seen}", row.location, row.name)
+}
+
+/// The `discovered` line of a page: the rows `params discover` found.
+fn discovered_advice(rows: &[ParamRow]) -> Option<Advice> {
+    let found: Vec<(&ParamRow, &Discovered)> = rows
+        .iter()
+        .filter_map(|r| r.discovered.as_ref().map(|d| (r, d)))
+        .collect();
+    if found.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = found
+        .iter()
+        .take(DISCOVERED_SHOWN)
+        .map(|(r, d)| discovered_line(r, d))
+        .collect();
+    let more = found.len().saturating_sub(DISCOVERED_SHOWN);
+    let mut text = format!(
+        "{} of these parameters were found by params discover: {}",
+        found.len(),
+        shown.join("; ")
+    );
+    if more > 0 {
+        let _ = write!(text, "; and {more} more");
+    }
+    let first = found[0].1.leads.first().copied();
+    let advice = Advice::new(AdviceLevel::Info, "discovered", text);
+    Some(match first {
+        Some(lead) => advice.with_command(CommandLine::with_ids("teapot leads show {}", &[&lead])),
+        None => advice,
+    })
+}
+
+/// The marked row of a discovered name no flow carries: no counts, no
+/// samples, the endpoint of its latest discovery as the example.
+fn marked_row(d: &Discovery) -> ParamRow {
+    let discovered = discovered_of(d);
+    let e = &d.example;
+    let scheme = e
+        .scheme
+        .clone()
+        .unwrap_or_else(|| if e.port == 443 { "https" } else { "http" }.to_owned());
+    let default_port = matches!((scheme.as_str(), e.port), ("http", 80) | ("https", 443));
+    let mut example = format!("{} {scheme}://{}", e.method, e.host);
+    if !default_port {
+        let _ = write!(example, ":{}", e.port);
+    }
+    example.push_str(&e.template);
+    ParamRow {
+        location: d.location.clone(),
+        name: d.name.clone(),
+        nodes: 0,
+        count: 0,
+        example,
+        example_node: e.node.unwrap_or(0),
+        first_flow: None,
+        samples: Vec::new(),
+        samples_shown: Vec::new(),
+        masked: false,
+        sensitive: false,
+        discovered: Some(discovered),
+    }
+}
+
 /// One row, and whether it kept a mask `--values` wanted to lift.
 struct Built {
     row: ParamRow,
@@ -216,6 +327,7 @@ fn build(reader: &FlowReader, group: &ParamGroup, values: bool) -> Built {
             samples_shown,
             masked,
             sensitive,
+            discovered: None,
         },
         unavailable,
     }
@@ -229,6 +341,83 @@ fn more_command(args: &ParamsListArgs, offset: u64) -> CommandLine {
         ..args.clone()
     })
     .unwrap_or_else(|| CommandLine::fixed("teapot params list --help"))
+}
+
+/// Adds the discovered names no flow carries after the observed rows, in
+/// the same offsets (module docs of the API type, "Discovered parameters"),
+/// up to `page` rows; whether more follow.
+fn append_marked(
+    conn: &teapot_store::annotate::Connection,
+    args: &ParamsListArgs,
+    page: usize,
+    rows: &mut Vec<ParamRow>,
+) -> Result<bool, CommandError> {
+    let room = page.saturating_sub(rows.len());
+    let location = args.location.map(Location::as_str);
+    // Where the observed rows end: past the page's end when it came back
+    // short, else the whole count.
+    let observed = if rows.is_empty() && args.offset > 0 {
+        param_discoveries::observed_groups(
+            conn,
+            args.host.as_deref(),
+            location,
+            args.name.as_deref(),
+        )
+        .map_err(|e| store_error(&e))?
+    } else {
+        u64::from(args.offset) + rows.len() as u64
+    };
+    let skip = u64::from(args.offset).saturating_sub(observed);
+    let marked = param_discoveries::only_discovered(
+        conn,
+        &OnlyQuery {
+            host: args.host.as_deref(),
+            location,
+            name_contains: args.name.as_deref(),
+            limit: room + 1,
+            offset: usize::try_from(skip).unwrap_or(usize::MAX),
+        },
+    )
+    .map_err(|e| store_error(&e))?;
+    rows.extend(marked.iter().take(room).map(marked_row));
+    Ok(marked.len() > room)
+}
+
+/// Says how far the site map is behind capture, or that no parameter matches
+/// when the map is caught up and the first page is empty.
+fn backlog_advice(
+    ctx: &impl ProjectCtx,
+    conn: &teapot_store::annotate::Connection,
+    empty_first_page: bool,
+) -> Result<Option<Advice>, CommandError> {
+    let behind = sitemap::counts(conn)
+        .map_err(|e| store_error(&e))?
+        .backlog_flows;
+    if behind > 0 {
+        let message = if ctx.engine_running() {
+            format!(
+                "the site map is {behind} flows behind capture: the engine is folding them, \
+                 so run this again for the rest"
+            )
+        } else {
+            format!(
+                "{behind} flows are not in the site map yet: a running engine folds them \
+                 (teapot proxy start)"
+            )
+        };
+        return Ok(Some(Advice::new(
+            AdviceLevel::Info,
+            "sitemap-behind",
+            message,
+        )));
+    }
+    Ok(empty_first_page.then(|| {
+        Advice::new(
+            AdviceLevel::Info,
+            "no-params",
+            "no parameters match: they appear as flows are captured",
+        )
+    }))
 }
 
 fn list(
@@ -270,14 +459,29 @@ fn list(
 
     let mut kept_mask = 0usize;
     let mut rows = Vec::with_capacity(groups.len());
-    for group in &groups {
-        let built = build(&reader, group, args.values);
+    let pairs: Vec<(&str, &str)> = groups
+        .iter()
+        .map(|g| (g.location.as_str(), g.name.as_str()))
+        .collect();
+    let marks = param_discoveries::marks(conn, &pairs, args.host.as_deref())
+        .map_err(|e| store_error(&e))?;
+    for (group, mark) in groups.iter().zip(marks) {
+        let mut built = build(&reader, group, args.values);
+        if let Some(mark) = mark {
+            let discovered = discovered_of(&mark);
+            built.row.discovered = Some(discovered);
+        }
         kept_mask += usize::from(built.unavailable);
         rows.push(built.row);
     }
+    let more = more || append_marked(conn, args, page, &mut rows)?;
     let first_flow = rows.iter().find_map(|r| r.first_flow);
     let empty = rows.is_empty();
+    let discovered = discovered_advice(&rows);
     let mut reply = Reply::new(rows);
+    if let Some(advice) = discovered {
+        reply = reply.advise(advice);
+    }
 
     if args.values {
         reply = reply.advise(Advice::new(
@@ -310,28 +514,8 @@ fn list(
             .with_command(more_command(args, next_offset)),
         );
     }
-    let behind = sitemap::counts(conn)
-        .map_err(|e| store_error(&e))?
-        .backlog_flows;
-    if behind > 0 {
-        let message = if ctx.engine_running() {
-            format!(
-                "the site map is {behind} flows behind capture: the engine is folding them, \
-                 so run this again for the rest"
-            )
-        } else {
-            format!(
-                "{behind} flows are not in the site map yet: a running engine folds them \
-                 (teapot proxy start)"
-            )
-        };
-        reply = reply.advise(Advice::new(AdviceLevel::Info, "sitemap-behind", message));
-    } else if empty && args.offset == 0 {
-        reply = reply.advise(Advice::new(
-            AdviceLevel::Info,
-            "no-params",
-            "no parameters match: they appear as flows are captured",
-        ));
+    if let Some(advice) = backlog_advice(ctx, conn, empty && args.offset == 0)? {
+        reply = reply.advise(advice);
     }
     if let Some(flow) = first_flow {
         reply = reply.next(CommandLine::with_ids("teapot flows show {}", &[&flow]));

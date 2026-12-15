@@ -412,11 +412,17 @@ expression: pretty(schema)
             "type": "integer"
           },
           "found": {
-            "description": "Names found.",
+            "description": "Names found, in the order found, at most 32.",
             "items": {
               "$ref": "#/$defs/Found"
             },
             "type": "array"
+          },
+          "found_total": {
+            "description": "Names found, whole count.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "inconclusive": {
             "description": "Names not judged or not claimed, by reason.",
@@ -450,6 +456,7 @@ expression: pretty(schema)
           "estimate",
           "skipped",
           "found",
+          "found_total",
           "inconclusive"
         ],
         "type": "object"
@@ -511,8 +518,28 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "lead": {
+            "description": "The lead that records it (`teapot leads show ID`); null when none was\nraised (`leads_not_raised`; `not_raised` says why).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "description": "The name, as sent.",
+            "type": "string"
+          },
+          "not_raised": {
+            "description": "Why no lead was raised (`not_raised::SHAPE_INCOMPLETE` and the\nothers); null when there is one. The name is still found.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "point": {
+            "description": "The point id of the name (`p1:query:debug`): where it goes, the same\ntext the lead and the edit language use.",
             "type": "string"
           },
           "sources": {
@@ -526,7 +553,8 @@ expression: pretty(schema)
         "required": [
           "name",
           "sources",
-          "flows"
+          "flows",
+          "point"
         ],
         "type": "object"
       },
@@ -653,7 +681,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "evidence": {
-            "description": "What each found name changed, in the order they were found.",
+            "description": "What each found name changed, in the order they were found, at most\n32.",
             "items": {
               "$ref": "#/$defs/Evidence"
             },
@@ -673,6 +701,27 @@ expression: pretty(schema)
               "integer",
               "null"
             ]
+          },
+          "leads": {
+            "description": "The leads the run raised or updated, one for each name found, at\nmost 32 (`leads_total` is the whole count).",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "leads_not_raised": {
+            "description": "Names found whose lead was not raised: past the run's limit, past\nthe open leads' cap, a name that holds a secret, or a request the\nshape reading did not take whole.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "leads_total": {
+            "description": "Leads raised or updated, whole count.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "marker": {
             "description": "The value every candidate carries.",
@@ -770,6 +819,9 @@ expression: pretty(schema)
           "candidates",
           "trace",
           "evidence",
+          "leads",
+          "leads_total",
+          "leads_not_raised",
           "summary"
         ],
         "type": "object"

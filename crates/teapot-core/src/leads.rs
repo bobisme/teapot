@@ -45,8 +45,11 @@
 //! [`api`] holds the kinds `teapot api diff` raises (bn-3907): their stable
 //! rule ids, weights and the endpoint key they merge by.
 //!
-//! Owner: bn-2l53 (M5, notes/m5-layout.md); [`api`] bn-3907 (M6.5,
-//! notes/m6-5-layout.md).
+//! [`params`] holds the kind `teapot params discover` raises (bn-1m2s): one
+//! lead for each name a run isolated and confirmed.
+//!
+//! Owner: bn-2l53 (M5, notes/m5-layout.md); [`api`] bn-3907 and [`params`]
+//! bn-1m2s (M6.5, notes/m6-5-layout.md).
 
 pub use crate::findings::{DismissScope, LeadKey, LeadSource, LeadState, TestKind, lead_key};
 
@@ -142,6 +145,27 @@ pub mod api {
         }
         key
     }
+}
+
+/// bn-1m2s: the lead kind `teapot params discover` raises (plan 9.13).
+///
+/// A name that a run isolated alone and confirmed again is one lead of
+/// [`DISCOVERED`]. It merges by the endpoint shape key of the request that
+/// carried the name (so traffic that later carries it, which the site map
+/// folds under the same key, is the same endpoint), and the point id of
+/// the name (`core::points::PointId`). A name that was only inconclusive,
+/// blocked or not judged raises nothing.
+pub mod params {
+    /// The rule id of a discovered parameter. Stored in `leads.rule`; it
+    /// never changes.
+    pub const DISCOVERED: &str = "params.discovered";
+
+    /// Every kind.
+    pub const KINDS: [&str; 1] = [DISCOVERED];
+
+    /// Its weight (1 to 10): a hidden input the application reads, isolated
+    /// and confirmed.
+    pub const WEIGHT: u8 = 6;
 }
 
 #[cfg(test)]

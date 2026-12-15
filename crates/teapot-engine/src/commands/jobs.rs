@@ -44,7 +44,7 @@ use asupersync::time::sleep;
 use teapot_api::commands::jobs::{
     DEFAULT_LIST_LIMIT, ENDING, INTERRUPTED, JobListed, JobLookup, JobShown, JobStopped, JobsList,
     JobsListArgs, JobsLookup, JobsLookupArgs, JobsShow, JobsShowArgs, JobsStop, JobsStopArgs,
-    JobsStopped, MAX_LIST_LIMIT, RUNNING, STOP_WAIT_SECS, StateFilter, StoredRace,
+    JobsStopped, MAX_LIST_LIMIT, RUNNING, STOP_WAIT_SECS, StateFilter, StoredDiscovery, StoredRace,
 };
 use teapot_api::commands::requests::{LookupAccounting, LookupCharge, LookupPass, LookupUnits};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
@@ -1367,6 +1367,39 @@ pub fn stored_race(result: &serde_json::Value) -> StoredRace {
     }
 }
 
+/// A stored `params-discover` result as read; a field the record lacks
+/// stays `None` (bn-1m2s).
+#[must_use]
+pub fn stored_discovery(result: &serde_json::Value) -> StoredDiscovery {
+    let count = |name: &str| result.get(name).and_then(serde_json::Value::as_u64);
+    let list = |name: &str| {
+        result
+            .get(name)
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    StoredDiscovery {
+        flow: count("flow"),
+        end: result
+            .get("end")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        sent: count("sent"),
+        found_total: count("found_total"),
+        found: list("found")
+            .into_iter()
+            .filter_map(|f| serde_json::from_value(f).ok())
+            .take(teapot_api::commands::jobs::MAX_STORED_FOUND)
+            .collect(),
+        inconclusive: list("inconclusive")
+            .into_iter()
+            .filter_map(|f| serde_json::from_value(f).ok())
+            .collect(),
+        leads_total: count("leads_total"),
+    }
+}
+
 fn show_job(ctx: &impl JobsCtx, args: &JobsShowArgs) -> Result<Reply<JobShown>, CommandError> {
     let conn = open_store(ctx)?;
     let Some(row) = stored(&conn, args.id)? else {
@@ -1378,11 +1411,17 @@ fn show_job(ctx: &impl JobsCtx, args: &JobsShowArgs) -> Result<Reply<JobShown>, 
     let race = (row.kind == "race" && shown.state != RUNNING && shown.state != ENDING)
         .then(|| row.result.as_ref().map(stored_race))
         .flatten();
+    let discovery = (row.kind == teapot_api::commands::params_discover::JOB_KIND
+        && shown.state != RUNNING
+        && shown.state != ENDING)
+        .then(|| row.result.as_ref().map(stored_discovery))
+        .flatten();
     let mut reply = Reply::new(JobShown {
         id: row.id,
         kind: row.kind,
         state: shown.state,
         race,
+        discovery,
     });
     reply = reply.next("teapot jobs list");
     Ok(reply)

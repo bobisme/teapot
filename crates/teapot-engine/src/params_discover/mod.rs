@@ -221,6 +221,9 @@ pub struct RunOutcome {
     pub found: Vec<FoundName>,
     /// What the controls' baseline saw.
     pub baseline: Option<Summary>,
+    /// The flows of the controls that were answered, in order (bn-1m2s: the
+    /// evidence of a name found, beside the reference and the probes).
+    pub control_flows: Vec<FlowId>,
     /// Why the run ended early; `None` when every class was judged.
     pub stop: Option<Stop>,
 }
@@ -538,6 +541,7 @@ async fn controls<R: Resolve + 'static, D: Dial>(
             }
         }
     }
+    out.control_flows = answers.iter().filter_map(|a| a.flow).collect();
     let samples: Vec<Sample<'_>> = answers.iter().map(Answer::sample).collect();
     let (stability, baseline) = stable(&samples, &env.matcher);
     out.baseline = baseline.as_ref().map(Baseline::summary);
