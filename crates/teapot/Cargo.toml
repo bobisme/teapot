@@ -29,6 +29,8 @@ serde_json.workspace = true
 teapot-api.workspace = true
 teapot-core.workspace = true
 teapot-engine.workspace = true
+# bn-1j78: the random name of a TUI attach's ssh master directory.
+getrandom.workspace = true
 # bn-gwy8: `teapot oob serve|client`, the out-of-band server (never an engine).
 teapot-oob.workspace = true
 teapot-store.workspace = true

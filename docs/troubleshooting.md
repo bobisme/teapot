@@ -148,6 +148,14 @@ says what to run:
   The message names both builds; install matching versions.
 - `malformed-frame`: something on DEST printed text before teapot did, often a
   shell startup file that writes output for a non-interactive session.
+- `remote-master-gone`: the TUI's shared ssh connection to DEST has ended
+  (the network dropped, or its ssh master was killed). The TUI logs in once
+  per attach and never again by itself, so quit and run
+  `teapot --remote DEST` again.
+- `runtime-dir-unknown`, or `socket-unsafe` for the TUI over `--remote`: the
+  TUI keeps its shared ssh connection's socket under `XDG_RUNTIME_DIR`, on a
+  path no other user can change. Set `XDG_RUNTIME_DIR` to your own runtime
+  directory, such as `/run/user/$(id -u)`.
 - `remote-pipe-failed`: the remote side failed for another reason. Its own
   words are in the message, quoted after `it said:`; the fix is
   `ssh DEST teapot doctor`, because teapot never runs a fix line the remote

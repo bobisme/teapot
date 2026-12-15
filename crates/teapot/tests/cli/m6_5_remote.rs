@@ -23,8 +23,10 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,6 +52,10 @@ const OLD_TEAPOT: &str = "echo 'Error: teapot engine is not a built-in command; 
 struct World {
     tmp: tempfile::TempDir,
     fake: FakeSsh,
+    /// bn-1j78: the TUI's `XDG_RUNTIME_DIR`, a new directory in `/tmp` by
+    /// its real path: the tests' `TMPDIR` is a link, and no directory on
+    /// the path of the TUI's ssh master may be one.
+    tui_tmp: tempfile::TempDir,
 }
 
 impl World {
@@ -62,11 +68,23 @@ impl World {
             .expect("chmod");
         let fake = FakeSsh::new(tmp.path());
         fake.remote_teapot();
-        Self { tmp, fake }
+        let tui_tmp = tempfile::Builder::new()
+            .prefix("tp-tui-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let run = tui_tmp.path().join("run");
+        fs::create_dir(&run).expect("dir");
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).expect("chmod");
+        Self { tmp, fake, tui_tmp }
     }
 
     fn root(&self) -> &Path {
         self.tmp.path()
+    }
+
+    /// The TUI's `XDG_RUNTIME_DIR` (bn-1j78).
+    fn tui_run(&self) -> PathBuf {
+        self.tui_tmp.path().join("run")
     }
 
     /// The project, with a blank in its name: it reaches the remote shell
@@ -188,7 +206,9 @@ impl Drop for World {
         if self.holder().is_some() {
             let _ = self.local(&["proxy", "stop", "--timeout", "10"]);
         }
-        for (pid, _) in processes_mentioning(self.root()) {
+        let mut leftover = processes_mentioning(self.root());
+        leftover.extend(processes_mentioning(self.tui_tmp.path()));
+        for (pid, _) in leftover {
             let _ = Command::new("kill")
                 .args(["-KILL", &pid.to_string()])
                 .status();
@@ -474,6 +494,12 @@ impl Drop for Sshd {
 impl Sshd {
     /// Starts it for `world`; `Err` says why it cannot run here.
     fn start(world: &World) -> Result<Self, String> {
+        Self::start_with(world, None)
+    }
+
+    /// [`Sshd::start`] with a user key that needs `passphrase`, and the
+    /// client allowed to ask for it (no `BatchMode`).
+    fn start_with(world: &World, passphrase: Option<&str>) -> Result<Self, String> {
         for tool in [
             "/usr/bin/sshd",
             "/usr/bin/ssh",
@@ -490,7 +516,7 @@ impl Sshd {
             .local_addr()
             .expect("addr")
             .port();
-        write_fixture(world, &dir, port);
+        write_fixture(world, &dir, port, passphrase);
         let log = fs::File::create(dir.join("sshd.log")).expect("log");
         let child = Command::new("/usr/bin/sshd")
             .args(["-D", "-e", "-f"])
@@ -527,16 +553,36 @@ impl Sshd {
     fn log(&self) -> String {
         fs::read_to_string(self.dir.join("sshd.log")).unwrap_or_default()
     }
+
+    /// bn-1j78: how many logins sshd accepted (one per ssh connection that
+    /// authenticated).
+    fn logins(&self) -> usize {
+        self.log().matches("Accepted publickey for ").count()
+    }
+
+    /// bn-1j78: how many sessions sshd started (one per `teapot engine
+    /// pipe`, whether it came on its own connection or a shared one).
+    fn sessions(&self) -> usize {
+        self.log().matches("Starting session: ").count()
+    }
+
+    /// `/usr/bin/ssh` with the fixture's config.
+    fn ssh(&self) -> Command {
+        let mut cmd = Command::new("/usr/bin/ssh");
+        cmd.arg("-F").arg(self.dir.join("ssh_config"));
+        cmd.stdin(Stdio::null());
+        cmd
+    }
 }
 
 /// The fixture's keys, configs and scripts under `dir` (the module docs):
 /// sshd's config and `ForceCommand` session script, the client's config,
 /// known hosts and `ssh` wrapper.
-fn write_fixture(world: &World, dir: &Path, port: u16) {
+fn write_fixture(world: &World, dir: &Path, port: u16, passphrase: Option<&str>) {
     fs::create_dir_all(dir.join("client-bin")).expect("dirs");
     fs::create_dir_all(dir.join("remote-bin")).expect("dirs");
     keygen(&dir.join("host_key"));
-    keygen(&dir.join("user_key"));
+    keygen_with(&dir.join("user_key"), passphrase.unwrap_or_default());
     fs::copy(dir.join("user_key.pub"), dir.join("authorized_keys")).expect("authorized keys");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_teapot"), dir.join("remote-bin/teapot"))
         .expect("link teapot");
@@ -573,8 +619,9 @@ fn write_fixture(world: &World, dir: &Path, port: u16) {
     fs::write(
         dir.join("ssh_config"),
         format!(
-            "Host fixture\n  HostName 127.0.0.1\n  Port {port}\n  User {user}\n  IdentityFile {}\n  IdentitiesOnly yes\n  BatchMode yes\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  ControlMaster no\n  ControlPath none\n",
+            "Host fixture\n  HostName 127.0.0.1\n  Port {port}\n  User {user}\n  IdentityFile {}\n  IdentitiesOnly yes\n  BatchMode {}\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  ControlMaster no\n  ControlPath none\n  ControlPersist no\n",
             dir.join("user_key").display(),
+            if passphrase.is_some() { "no" } else { "yes" },
             dir.join("known_hosts").display(),
         ),
     )
@@ -595,8 +642,21 @@ fn write_fixture(world: &World, dir: &Path, port: u16) {
 }
 
 fn keygen(path: &Path) {
+    keygen_with(path, "");
+}
+
+fn keygen_with(path: &Path, passphrase: &str) {
     let out = Command::new("/usr/bin/ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-C", "teapot-test", "-f"])
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            passphrase,
+            "-C",
+            "teapot-test",
+            "-f",
+        ])
         .arg(path)
         .stdin(Stdio::null())
         .output()
@@ -618,6 +678,12 @@ struct Tui {
 
 impl Tui {
     fn open(world: &World, sshd: &Sshd) -> Self {
+        Self::open_with(world, sshd, &[])
+    }
+
+    /// [`Tui::open`] with more environment: a variable set, or with `None`
+    /// unset.
+    fn open_with(world: &World, sshd: &Sshd, env: &[(&str, Option<&Path>)]) -> Self {
         let inner = "stty cols 120 rows 30\nexec \"$TEAPOT_TEST_TUI_BIN\" --remote fixture --project \"$TEAPOT_TEST_TUI_PROJECT\"\n";
         let mut cmd = Command::new("/usr/bin/script");
         cmd.args(["-qec", inner, "/dev/null"]);
@@ -626,7 +692,17 @@ impl Tui {
             .env("TERM", "xterm")
             .env("SHELL", "/bin/sh")
             .env("TEAPOT_TEST_TUI_BIN", env!("CARGO_BIN_EXE_teapot"))
-            .env("TEAPOT_TEST_TUI_PROJECT", world.project());
+            .env("TEAPOT_TEST_TUI_PROJECT", world.project())
+            .env("XDG_RUNTIME_DIR", world.tui_run())
+            .env_remove("SSH_ASKPASS")
+            .env_remove("SSH_ASKPASS_REQUIRE")
+            .env_remove("DISPLAY");
+        for (name, value) in env {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -659,6 +735,38 @@ impl Tui {
         self.output.lock().expect("lock").clone()
     }
 
+    /// bn-1j78: until `text` is on the screen, compared without blanks or
+    /// terminal escapes (the renderer skips cells that did not change, a
+    /// blank among them).
+    fn wait_for_words(&self, text: &str) {
+        let want: String = text.split_whitespace().collect();
+        let deadline = Instant::now() + GUARD;
+        while !plain(&self.seen()).contains(&want) {
+            assert!(
+                Instant::now() < deadline,
+                "never saw {text:?} in {:?}",
+                plain(&self.seen())
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Until the TUI has exited; its exit code.
+    fn wait_exit(&mut self) -> Option<i32> {
+        let deadline = Instant::now() + GUARD;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait") {
+                return status.code();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "still running: {:?}",
+                self.seen()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     fn wait_for(&self, text: &str) {
         let deadline = Instant::now() + GUARD;
         while !self.seen().contains(text) {
@@ -675,18 +783,7 @@ impl Tui {
     fn quit(&mut self) -> Option<i32> {
         self.stdin.write_all(b"q").expect("key");
         self.stdin.flush().expect("flush");
-        let deadline = Instant::now() + GUARD;
-        loop {
-            if let Some(status) = self.child.try_wait().expect("wait") {
-                return status.code();
-            }
-            assert!(
-                Instant::now() < deadline,
-                "still running: {:?}",
-                self.seen()
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        self.wait_exit()
     }
 }
 
@@ -695,6 +792,36 @@ impl Drop for Tui {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Terminal output without its escape sequences and blanks.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    for c in chars.by_ref() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if !c.is_whitespace() && !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// An origin on loopback that answers every request with 200.
@@ -785,6 +912,260 @@ fn a_real_ssh_session_attaches_the_cli_and_the_tui() {
     );
 
     world.stop();
+}
+
+/// bn-1j78: the directories of the ssh masters of the TUIs attached now,
+/// under the runtime directory (`$XDG_RUNTIME_DIR/teapot/ssh-*`).
+fn control_dirs(world: &World) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(world.tui_run().join("teapot")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("ssh-"))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// The master on `socket`'s pid, from `ssh -O check`; `None` when none
+/// answers there.
+fn master_pid(sshd: &Sshd, socket: &Path) -> Option<u32> {
+    let out = sshd
+        .ssh()
+        .arg("-o")
+        .arg(format!("ControlPath={}", socket.display()))
+        .args(["-O", "check", "fixture"])
+        .output()
+        .expect("ssh runs");
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() {
+        return None;
+    }
+    let pid = said.split("pid=").nth(1)?.split(')').next()?;
+    pid.trim().parse().ok()
+}
+
+/// The TUI's first connection and the wait until sshd has started `n`
+/// sessions; the one master directory.
+fn attached(world: &World, sshd: &Sshd, tui: &Tui, n: usize) -> PathBuf {
+    tui.wait_for("fixture:my proj");
+    wait_for(&format!("{n} sessions"), || sshd.sessions() >= n);
+    let dirs = control_dirs(world);
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    dirs.into_iter().next().expect("one")
+}
+
+/// bn-1j78: a TUI attach logs in to sshd once. Its first connection starts
+/// an ssh master, and the event stream and every status poll (one each
+/// 2 s) run through it as sessions of their own. Six sessions (the first
+/// connection, the event stream and at least four polls, about 8 s) are
+/// enough: without the master every session is its own login, so the
+/// logins would count six too, and the count does not grow with time, only
+/// with connections. The fixture's ssh config says `ControlMaster no`,
+/// `ControlPath none` and `ControlPersist no`: teapot's own options win.
+/// The master's directory is 0700 while the TUI runs; after quit it and the
+/// master are gone.
+#[test]
+fn a_tui_attach_logs_in_once_for_all_its_connections() {
+    let world = World::new();
+    let sshd = match Sshd::start(&world) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!("SKIPPED a_tui_attach_logs_in_once_for_all_its_connections: {why}");
+            return;
+        }
+    };
+    world.start();
+    let mut tui = Tui::open(&world, &sshd);
+    tui.wait_for("fixture:my proj");
+    wait_for("six sessions", || sshd.sessions() >= 6);
+    assert_eq!(sshd.logins(), 1, "{}", sshd.log());
+
+    let dirs = control_dirs(&world);
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    let dir = &dirs[0];
+    let meta = fs::symlink_metadata(dir).expect("the master's directory");
+    assert!(meta.is_dir(), "{meta:?}");
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
+    let socket = dir.join("m");
+    let pid = master_pid(&sshd, &socket).expect("a master");
+    assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
+
+    assert!(
+        control_dirs(&world).is_empty(),
+        "{:?}",
+        control_dirs(&world)
+    );
+    wait_for("the master to end", || {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    });
+    assert_eq!(sshd.logins(), 1, "{}", sshd.log());
+    world.stop();
+}
+
+/// bn-1j78: a key that needs a passphrase, with no agent. SSH asks once,
+/// for the first connection (the fixture answers through `SSH_ASKPASS`,
+/// which teapot leaves to the first connection), and every later
+/// connection still works: each one goes through the master and needs no
+/// key. Without the master the second connection would fail, as it cannot
+/// ask.
+#[test]
+fn a_key_passphrase_is_asked_for_once() {
+    let world = World::new();
+    let sshd = match Sshd::start_with(&world, Some("tea-secret")) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!("SKIPPED a_key_passphrase_is_asked_for_once: {why}");
+            return;
+        }
+    };
+    world.start();
+    let asked = world.root().join("askpass.log");
+    let askpass = world.root().join("askpass.sh");
+    write_script(
+        &askpass,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> {}\necho tea-secret\n",
+            shell::word(&asked.to_string_lossy())
+        ),
+    );
+    let mut tui = Tui::open_with(
+        &world,
+        &sshd,
+        &[
+            ("SSH_ASKPASS", Some(&askpass)),
+            ("SSH_ASKPASS_REQUIRE", Some(Path::new("force"))),
+        ],
+    );
+    attached(&world, &sshd, &tui, 6);
+    let prompts = fs::read_to_string(&asked).unwrap_or_default();
+    assert_eq!(prompts.lines().count(), 1, "{prompts}");
+    assert!(prompts.contains("passphrase"), "{prompts}");
+    assert_eq!(sshd.logins(), 1, "{}", sshd.log());
+    assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
+    world.stop();
+}
+
+/// bn-1j78: the master ends (killed here). The TUI's next connection fails
+/// with the message, and nothing logs in again. Then something else
+/// answers on the master's socket (a listener that closes each
+/// connection): ssh, finding no master there, would make a connection of
+/// its own, and teapot's options make that fail before it reaches sshd.
+#[test]
+fn a_tui_whose_shared_ssh_ends_never_logs_in_again() {
+    let world = World::new();
+    let sshd = match Sshd::start(&world) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!("SKIPPED a_tui_whose_shared_ssh_ends_never_logs_in_again: {why}");
+            return;
+        }
+    };
+    world.start();
+    let mut tui = Tui::open(&world, &sshd);
+    let dir = attached(&world, &sshd, &tui, 3);
+    let socket = dir.join("m");
+    let pid = master_pid(&sshd, &socket).expect("a master");
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(killed.success());
+    tui.wait_for_words("the shared ssh connection to fixture has closed");
+    // Two more polls.
+    std::thread::sleep(Duration::from_millis(4500));
+    assert_eq!(sshd.logins(), 1, "{}", sshd.log());
+
+    // A stale socket replaced by something that is no master.
+    let _ = fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).expect("bind");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            count.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    wait_for("ssh to try the socket", || {
+        accepted.load(Ordering::SeqCst) >= 6
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(sshd.logins(), 1, "{}", sshd.log());
+    assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
+    assert!(
+        control_dirs(&world).is_empty(),
+        "{:?}",
+        control_dirs(&world)
+    );
+    world.stop();
+}
+
+/// bn-1j78: the master's socket is in a directory teapot makes under the
+/// runtime directory, which must be the user's own and writable by nobody
+/// else, on a path no other user can change. One open to others, a
+/// symbolic link, one under a directory open to all, and no
+/// `XDG_RUNTIME_DIR` at all are refused before ssh starts, with the fix;
+/// nothing logs in.
+#[test]
+fn a_hostile_control_directory_is_refused_before_ssh() {
+    let world = World::new();
+    let sshd = match Sshd::start(&world) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!("SKIPPED a_hostile_control_directory_is_refused_before_ssh: {why}");
+            return;
+        }
+    };
+    let runtime = world.tui_run().join("teapot");
+    fs::create_dir(&runtime).expect("dir");
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o777)).expect("chmod");
+    let mut tui = Tui::open(&world, &sshd);
+    assert_eq!(tui.wait_exit(), Some(2), "{}", tui.seen());
+    let seen = plain(&tui.seen());
+    assert!(seen.contains("mode0777"), "{seen}");
+    assert!(
+        seen.contains(&format!("Fix:chmod700{}", runtime.display())),
+        "{seen}"
+    );
+    assert_eq!(sshd.logins(), 0, "{}", sshd.log());
+
+    fs::remove_dir(&runtime).expect("rmdir");
+    let elsewhere = world.root().join("elsewhere");
+    fs::create_dir(&elsewhere).expect("dir");
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700)).expect("chmod");
+    std::os::unix::fs::symlink(&elsewhere, &runtime).expect("symlink");
+    let mut tui = Tui::open(&world, &sshd);
+    assert_eq!(tui.wait_exit(), Some(2), "{}", tui.seen());
+    let seen = plain(&tui.seen());
+    assert!(seen.contains("symboliclink"), "{seen}");
+    assert_eq!(sshd.logins(), 0, "{}", sshd.log());
+    assert!(fs::read_dir(&elsewhere).expect("dir").next().is_none());
+
+    // XDG_RUNTIME_DIR under a directory anyone may write in (not sticky).
+    let open = world.tui_tmp.path().join("open");
+    let xdg = open.join("run");
+    fs::create_dir_all(&xdg).expect("dirs");
+    fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).expect("chmod");
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).expect("chmod");
+    let mut tui = Tui::open_with(&world, &sshd, &[("XDG_RUNTIME_DIR", Some(&xdg))]);
+    assert_eq!(tui.wait_exit(), Some(2), "{}", tui.seen());
+    let seen = plain(&tui.seen());
+    assert!(
+        seen.contains(&format!("{}hasmode0777", open.display())),
+        "{seen}"
+    );
+    assert!(seen.contains("Fix:setXDG_RUNTIME_DIR"), "{seen}");
+    assert!(fs::read_dir(&xdg).expect("dir").next().is_none());
+    assert_eq!(sshd.logins(), 0, "{}", sshd.log());
+
+    // No XDG_RUNTIME_DIR: no other place is used.
+    let mut tui = Tui::open_with(&world, &sshd, &[("XDG_RUNTIME_DIR", None)]);
+    assert_eq!(tui.wait_exit(), Some(2), "{}", tui.seen());
+    let seen = plain(&tui.seen());
+    assert!(seen.contains("runtime-dir-unknown"), "{seen}");
+    assert!(seen.contains("Fix:exportXDG_RUNTIME_DIR="), "{seen}");
+    assert_eq!(sshd.logins(), 0, "{}", sshd.log());
 }
 
 /// Every shell metacharacter, and the characters fish reads otherwise.

@@ -64,6 +64,9 @@ pub mod remote_reason {
     pub const RELATIVE_PATH: &str = "remote-relative-path";
     /// A command that runs here or starts an engine.
     pub const REMOTE_UNSUPPORTED: &str = "remote-unsupported";
+    /// bn-1j78: the ssh master a TUI attach shares has ended, so its later
+    /// connections fail rather than log in again.
+    pub const MASTER_GONE: &str = "remote-master-gone";
 }
 
 /// bn-1n7m: what a connection does with what an engine on another host sends.

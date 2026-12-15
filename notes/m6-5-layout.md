@@ -192,6 +192,18 @@ about mixed builds beyond this rule.
   character. DIR is single-quoted for the remote shell. teapot never turns
   off host key checking and never handles an SSH password. SSH owns the
   terminal for prompts before the handshake.
+- bn-1j78: a TUI attach logs in once. Its first connection starts an
+  OpenSSH master (`-o ControlMaster=yes -o ControlPath=SOCKET -o
+  ControlPersist=30`); every later one adds `-o ControlMaster=no -o
+  ControlPath=SOCKET -o ControlPersist=no -o ProxyCommand=false`, so it
+  goes through the master or fails, and never prompts or logs in. SOCKET is
+  `<runtime>/ssh-<8 hex>/m`, in a new 0700 directory checked before every
+  connection. `ssh -O exit` and the directory's removal end the attach.
+  The runtime is `$XDG_RUNTIME_DIR/teapot`, with no fallback, and every
+  directory above it, from `/`, passes OpenSSH's safe-path rule (real,
+  owned by root or the user, not group- or other-writable unless sticky
+  with the next component the user's). The master trusts processes that
+  run as the user, as the rest of teapot does.
 - The client checks the protocol integer exactly. The project and
   instance were checked by the pipe against the remote lock, the only
   place the instance is known. The SSH host was checked by SSH. The client

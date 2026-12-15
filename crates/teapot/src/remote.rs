@@ -10,9 +10,43 @@
 //! and speaks the control protocol over that process's standard input and
 //! output: the same [`Connection`], handshake and frames as over the local
 //! socket, on a [`ChildStream`] instead of a socket. `ssh` is the one on
-//! `PATH`; teapot adds no option to it, so the user's own SSH config decides
-//! the rest (keys, agent, jump hosts, connection sharing) and host keys are
-//! checked as SSH checks them.
+//! `PATH`, so the user's own SSH config decides the rest (keys, agent, jump
+//! hosts) and host keys are checked as SSH checks them. The CLI adds no
+//! option: a built-in command makes one connection.
+//!
+//! - **One login per TUI attach** (bn-1j78). The TUI makes many connections
+//!   (its event stream, a call each, the status poll every 2 s), and all of
+//!   them share one ssh login through OpenSSH's own connection sharing
+//!   ([`Shared`]). The first connection starts the master, with
+//!   `-o ControlMaster=yes -o ControlPath=SOCKET -o ControlPersist=30`; each
+//!   later one runs through it with `-o ControlMaster=no -o
+//!   ControlPath=SOCKET -o ControlPersist=no -o ProxyCommand=false`. Given
+//!   as `-o`, these win over the user's ssh config. `ProxyCommand=false`
+//!   is the fail-closed part: when ssh finds no master on SOCKET it makes a
+//!   connection of its own, and this one fails before it reaches the
+//!   network, so a later connection never logs in again. Each logical
+//!   connection still runs `teapot engine pipe` and makes every identity
+//!   check it made on its own login.
+//! - **The master's socket** is `m` in a directory made for the attach,
+//!   `<runtime>/ssh-<8 hex>` (`$XDG_RUNTIME_DIR/teapot`; with no
+//!   `XDG_RUNTIME_DIR` the TUI refuses, and uses no other place). Every
+//!   directory above the runtime directory, from `/`, must be one no other
+//!   user can change a name in, as OpenSSH's own safe-path check reads it:
+//!   a real directory, owned by root or the user, writable by neither
+//!   group nor others unless it is sticky (like `/tmp`) and its next
+//!   component is the user's. The runtime directory must be the user's and
+//!   writable by nobody else; the attach directory is new (never one that
+//!   already exists), mode 0700 and the user's. The whole path is checked
+//!   again, with the socket, before each later connection and before the
+//!   cleanup. The master trusts processes that run as the user, as the
+//!   rest of teapot does: such a process can already read the user's keys,
+//!   agent, engine socket and store. Its path uses only ASCII letters, digits and
+//!   [`CONTROL_PATH_CHARS`] (ssh expands `%` and splits on blanks) and fits
+//!   a Unix socket address with the [`SSH_TEMP_SUFFIX`] bytes ssh adds while
+//!   it makes the socket. The master ends with `ssh -O exit` and the
+//!   directory is removed when the TUI ends, by any path; a teapot killed
+//!   before that leaves the master only [`MASTER_PERSIST_SECS`] after its
+//!   last session.
 //!
 //! - **DEST** uses only ASCII letters, digits and [`DEST_CHARS`] and does
 //!   not start with `-`, so SSH can only read it as the destination and no
@@ -32,9 +66,9 @@
 //!   prompts; teapot never reads or handles a password. The CLI's one
 //!   connection and the TUI's first connection may prompt; the TUI makes
 //!   that first connection before it takes the terminal. Its later
-//!   connections cannot prompt: SSH is told to ask an `askpass` program
-//!   that always says no (`SSH_ASKPASS=false`, `SSH_ASKPASS_REQUIRE=force`),
-//!   so a prompt fails the connection instead of writing over the screen.
+//!   connections need no login (they go through the master) and cannot
+//!   prompt: SSH is told to ask an `askpass` program that always says no
+//!   (`SSH_ASKPASS=false`, `SSH_ASKPASS_REQUIRE=force`).
 //! - **Identity.** `teapot engine pipe` checks the engine's project and
 //!   instance against the remote lock before it writes anything; SSH checked
 //!   the host. This side checks the protocol integer exactly. The remote
@@ -45,27 +79,33 @@
 //!   output before identity is checked): [`ssh`](reason::SSH_FAILED),
 //!   [`remote-pipe-missing`](reason::PIPE_MISSING),
 //!   [`remote-engine-not-running`](reason::ENGINE_NOT_RUNNING),
-//!   [`remote-identity-mismatch`](reason::IDENTITY_MISMATCH) and
-//!   `protocol-mismatch`.
+//!   [`remote-identity-mismatch`](reason::IDENTITY_MISMATCH),
+//!   `protocol-mismatch`, and for a TUI whose master has gone
+//!   [`remote-master-gone`](reason::MASTER_GONE).
 //!
 //! Fail closed: with `--remote` the CLI never opens a local store, starts a
 //! local engine or runs a handler here (`route::RemoteEngines`).
 
 use std::ffi::OsString;
+use std::fs::{self, DirBuilder};
 use std::io::{self, Read as _};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use teapot_api::registry::{ClientKind, CommandError, CommandLine, CommandSpec, argv};
+use teapot_api::registry::{
+    ClientKind, CommandError, CommandLine, CommandSpec, Failure as _, argv,
+};
 use teapot_api::shell;
 pub use teapot_api::socket::client::remote_reason as reason;
 use teapot_api::socket::client::{
     ChildProcess, ChildStream, ClientConfig, ClientError, Connection, StreamHandle,
 };
+use teapot_api::socket::dir::{MAX_SOCKET_PATH, SocketDirError, SocketFile, own_uid, socket_file};
 use teapot_api::socket::protocol::{
     BUILD_VERSION, Hello, PROTOCOL_VERSION, Welcome, reason as wire,
 };
@@ -97,12 +137,44 @@ const EXIT_WAIT: Duration = Duration::from_secs(5);
 /// The most of ssh's standard error kept: its end, where the error is.
 const STDERR_KEPT: usize = 16 * 1024;
 
+/// bn-1j78: how long a TUI's ssh master stays after its last session has
+/// ended (`ControlPersist`). While the TUI runs its event stream is always a
+/// session, so this only bounds how long a teapot killed before its cleanup
+/// leaves the master behind.
+pub const MASTER_PERSIST_SECS: u32 = 30;
+
+/// bn-1j78: the master's socket's file name in its directory.
+pub const CONTROL_SOCKET: &str = "m";
+
+/// bn-1j78: the characters the master's socket path may use, besides ASCII
+/// letters and digits. ssh expands `%` and `~` in it, and splits an `-o`
+/// value on blanks and quotes.
+pub const CONTROL_PATH_CHARS: &str = "/._-";
+
+/// bn-1j78: the bytes ssh adds to `ControlPath` while it makes the master's
+/// socket (`.` and 16 random characters), before it renames it: the Unix
+/// socket address must hold them too.
+pub const SSH_TEMP_SUFFIX: usize = 17;
+
 /// The remote engine, as `--remote DEST [--project DIR]` names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Remote {
     dest: String,
     dir: Option<String>,
-    prompts: bool,
+    share: Share,
+}
+
+/// bn-1j78: how a connection uses a TUI attach's one ssh login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Share {
+    /// A connection of its own (the CLI's): the user's ssh config decides.
+    Alone,
+    /// The first connection of a TUI attach: it starts the master on this
+    /// socket, and may prompt.
+    Start(String),
+    /// A later connection: only through the master on this socket. It
+    /// cannot prompt and never logs in.
+    Join(String),
 }
 
 /// The `--remote` value of a raw command line, before clap: the last one
@@ -177,7 +249,7 @@ impl Remote {
         Ok(Self {
             dest: dest.to_owned(),
             dir,
-            prompts: true,
+            share: Share::Alone,
         })
     }
 
@@ -193,29 +265,49 @@ impl Remote {
         self.dir.as_deref()
     }
 
-    /// The same remote, for connections that must not prompt (the TUI's,
-    /// once it has the terminal).
-    #[must_use]
-    pub fn without_prompts(&self) -> Self {
-        Self {
-            prompts: false,
-            ..self.clone()
-        }
+    /// Whether this connection may prompt: all but a TUI's later ones.
+    const fn prompts(&self) -> bool {
+        !matches!(self.share, Share::Join(_))
     }
 
     /// The arguments of `ssh`: `-T -- DEST teapot engine pipe
-    /// [--project <DIR>]`, DIR written by [`shell::word`]. SSH joins the
-    /// words after DEST with blanks and the remote login shell reads them.
+    /// [--project <DIR>]`, DIR written by [`shell::word`], after the
+    /// sharing options of a TUI's connection (the module docs). SSH joins
+    /// the words after DEST with blanks and the remote login shell reads
+    /// them.
     #[must_use]
     pub fn ssh_args(&self) -> Vec<String> {
-        let mut args: Vec<String> = ["-T", "--", self.dest.as_str(), "teapot", "engine", "pipe"]
-            .map(str::to_owned)
-            .to_vec();
+        let mut args = self.share_options();
+        args.extend(
+            ["-T", "--", self.dest.as_str(), "teapot", "engine", "pipe"].map(str::to_owned),
+        );
         if let Some(dir) = &self.dir {
             args.push("--project".to_owned());
             args.push(shell::word(dir));
         }
         args
+    }
+
+    /// bn-1j78: the `-o` options of a shared connection; none for one of
+    /// its own.
+    fn share_options(&self) -> Vec<String> {
+        let (socket, master, persist) = match &self.share {
+            Share::Alone => return Vec::new(),
+            Share::Start(socket) => (socket, "yes", MASTER_PERSIST_SECS.to_string()),
+            Share::Join(socket) => (socket, "no", "no".to_owned()),
+        };
+        let mut options = vec![
+            format!("ControlMaster={master}"),
+            format!("ControlPath={socket}"),
+            format!("ControlPersist={persist}"),
+        ];
+        if matches!(self.share, Share::Join(_)) {
+            options.push("ProxyCommand=false".to_owned());
+        }
+        options
+            .into_iter()
+            .flat_map(|o| ["-o".to_owned(), o])
+            .collect()
     }
 
     /// `teapot WORDS [--project DIR]` run on DEST by hand, for fixes:
@@ -274,6 +366,52 @@ impl Remote {
         self.open(kind, None, &mut |_| {})
     }
 
+    /// bn-1j78: a TUI attach. Makes the master's directory under `runtime`
+    /// (`core::dirs::runtime_dir`), then the first connection, which starts
+    /// the master there and may prompt. The [`Shared`] gives the remote for
+    /// every later connection and ends the master when it is closed or
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// A runtime directory that is not safe or too long a path, before ssh
+    /// starts; the first connection's error; or a first connection that
+    /// left no master (the master is never taken for granted).
+    pub fn attach(
+        &self,
+        kind: ClientKind,
+        runtime: &Path,
+    ) -> Result<(Shared, Connection), CommandError> {
+        let (dir, socket) = control_dir(runtime)?;
+        let path = socket.to_str().unwrap_or_default().to_owned();
+        let shared = Shared {
+            remote: Self {
+                share: Share::Join(path.clone()),
+                ..self.clone()
+            },
+            dir,
+            socket,
+            open: true,
+        };
+        let first = Self {
+            share: Share::Start(path),
+            ..self.clone()
+        };
+        let conn = first.connect(kind)?;
+        check_attach_dir(&shared.dir).map_err(|e| e.command())?;
+        match socket_file(&shared.socket) {
+            Ok(SocketFile::Socket { .. }) if master_answers(&shared.socket) => Ok((shared, conn)),
+            _ => Err(CommandError::system(
+                reason::MASTER_GONE,
+                format!(
+                    "ssh to {} logged in but started no shared connection at {}, so the TUI cannot share that login; is the ssh on PATH OpenSSH?",
+                    self.dest,
+                    shared.socket.display()
+                ),
+            )),
+        }
+    }
+
     /// [`Remote::connect`] with `config`'s request and write timeouts (the
     /// handshake waits as this remote may: SSH sets up first), and `opened`
     /// given a handle on the stream before the handshake, so another thread
@@ -288,16 +426,17 @@ impl Remote {
         config: Option<&ClientConfig>,
         opened: &mut dyn FnMut(StreamHandle),
     ) -> Result<Connection, CommandError> {
+        if let Share::Join(socket) = &self.share {
+            self.check_master(Path::new(socket))?;
+        }
         let mut command = Command::new("ssh");
         command
             .args(self.ssh_args())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if !self.prompts {
-            command
-                .env("SSH_ASKPASS", "false")
-                .env("SSH_ASKPASS_REQUIRE", "force");
+        if !self.prompts() {
+            no_prompts(&mut command);
         }
         let mut child = command.spawn().map_err(|e| {
             let error = CommandError::system(
@@ -319,7 +458,7 @@ impl Remote {
         let process = stream.process();
         opened(StreamHandle::Child(process.clone()));
         let config = ClientConfig {
-            handshake_timeout: if self.prompts {
+            handshake_timeout: if self.prompts() {
                 PROMPT_WAIT
             } else {
                 BATCH_WAIT
@@ -339,6 +478,87 @@ impl Remote {
             }
             Err(error) => Err(self.failure(error, &process, &stderr)),
         }
+    }
+
+    /// bn-1j78: before a later connection, the master's directory and
+    /// socket are still the user's own, and a master answers there.
+    fn check_master(&self, socket: &Path) -> Result<(), CommandError> {
+        let dir = socket.parent().unwrap_or(socket);
+        match check_attach_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.gone() => return Err(self.master_gone()),
+            Err(e) => return Err(e.command()),
+        }
+        match socket_file(socket) {
+            Ok(SocketFile::Socket { .. }) if master_answers(socket) => Ok(()),
+            Ok(_) => Err(self.master_gone()),
+            Err(e) => Err(control_error(&e)),
+        }
+    }
+
+    /// bn-1j78: a TUI's master has ended (its ssh connection broke, or it
+    /// was killed).
+    fn master_gone(&self) -> CommandError {
+        use teapot_api::registry::ArgClass::Kept;
+        let error = CommandError::system(
+            reason::MASTER_GONE,
+            format!(
+                "the shared ssh connection to {} has closed, so the TUI cannot reach the engine; teapot does not log in again without you: quit and attach again",
+                self.dest
+            ),
+        );
+        // The TUI's own command line: no command after it, so it is no
+        // stored command line ([`Remote::here`]).
+        error.with_fix(self.dir.as_ref().map_or_else(
+            || CommandLine::with_classed("teapot --remote {}", &[(Kept, &self.dest)]),
+            |dir| {
+                CommandLine::with_classed(
+                    "teapot --remote {} --project {}",
+                    &[(Kept, &self.dest), (Kept, dir)],
+                )
+            },
+        ))
+    }
+
+    /// bn-1j78: a later connection that ssh ended: it cannot have logged in
+    /// (`ProxyCommand=false`), so the master did not carry it.
+    fn join_failed(&self, socket: &str, said: &str) -> CommandError {
+        if !master_answers(Path::new(socket)) {
+            return self.master_gone();
+        }
+        CommandError::system(
+            reason::SSH_FAILED,
+            format!(
+                "the shared ssh connection to {} did not open a session for the TUI (the server's MaxSessions, 10 by default, limits how many one connection carries){said}",
+                self.dest
+            ),
+        )
+    }
+
+    /// bn-1j78: `ssh -O exit` to the master, bounded by [`EXIT_WAIT`]; the
+    /// same options as a later connection, so it too can neither prompt nor
+    /// log in.
+    fn exit_master(&self) {
+        let mut command = Command::new("ssh");
+        command
+            .args(self.share_options())
+            .args(["-O", "exit", "--", self.dest.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        no_prompts(&mut command);
+        let Ok(mut child) = command.spawn() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + EXIT_WAIT;
+        while matches!(child.try_wait(), Ok(None)) {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.wait();
     }
 
     fn check_protocol(&self, welcome: &Welcome) -> Result<(), CommandError> {
@@ -418,16 +638,14 @@ impl Remote {
         let dest = &self.dest;
         match (code, &remote) {
             (Some(255) | None, _) => {
+                if let Share::Join(socket) = &self.share {
+                    return self.join_failed(socket, &said);
+                }
                 let how = code.map_or_else(
                     || "ssh was ended by a signal".to_owned(),
                     |c| format!("exit {c}"),
                 );
-                let mut message = format!("ssh to {dest} failed ({how}){said}");
-                if !self.prompts {
-                    message.push_str(
-                        "; after its first connection the TUI cannot show SSH prompts, so use a key or an agent, or share one connection (ControlMaster in ~/.ssh/config)",
-                    );
-                }
+                let message = format!("ssh to {dest} failed ({how}){said}");
                 self.with_fix(CommandError::system(reason::SSH_FAILED, message), &["--version"])
             }
             (Some(126 | 127), _) => self.pipe_missing(&said),
@@ -564,6 +782,370 @@ impl Remote {
             ));
         }
         Ok(())
+    }
+}
+
+/// bn-1j78: the master of one TUI attach: its directory and socket, and the
+/// remote of every connection after the first. [`Shared::close`] (or a drop,
+/// on every other way out) ends the master with `ssh -O exit` and removes
+/// the directory.
+#[derive(Debug)]
+pub struct Shared {
+    remote: Remote,
+    dir: PathBuf,
+    socket: PathBuf,
+    open: bool,
+}
+
+impl Shared {
+    /// The remote for a later connection: only through the master, never
+    /// prompting.
+    #[must_use]
+    pub fn remote(&self) -> Remote {
+        self.remote.clone()
+    }
+
+    /// Ends the master and removes its directory; again is a no-op.
+    pub fn close(&mut self) {
+        if !std::mem::replace(&mut self.open, false) {
+            return;
+        }
+        if matches!(socket_file(&self.socket), Ok(SocketFile::Socket { .. })) {
+            self.remote.exit_master();
+        }
+        // Only our own directory, never through a link: what is in it (the
+        // socket, or ssh's temporary name for it), then the directory.
+        if check_attach_dir(&self.dir).is_err() {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| !t.is_dir()) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// `SSH_ASKPASS=false`, `SSH_ASKPASS_REQUIRE=force`: any prompt fails.
+fn no_prompts(command: &mut Command) {
+    command
+        .env("SSH_ASKPASS", "false")
+        .env("SSH_ASKPASS_REQUIRE", "force");
+}
+
+/// Whether a process listens on `socket` (a master that has ended leaves
+/// none, a killed one a socket file that refuses).
+fn master_answers(socket: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket).is_ok()
+}
+
+/// bn-1j78: a new directory for one attach's master under `runtime`, and
+/// its socket path (the module docs).
+fn control_dir(runtime: &Path) -> Result<(PathBuf, PathBuf), CommandError> {
+    let mut random = [0_u8; 4];
+    getrandom::fill(&mut random).map_err(|e| {
+        CommandError::system(
+            teapot_api::registry::reason::INTERNAL,
+            format!("no random name for the shared ssh connection's directory: {e}"),
+        )
+    })?;
+    let [a, b, c, d] = random;
+    control_dir_named(runtime, &format!("ssh-{a:02x}{b:02x}{c:02x}{d:02x}"))
+}
+
+/// [`control_dir`] with the directory's name given.
+fn control_dir_named(runtime: &Path, name: &str) -> Result<(PathBuf, PathBuf), CommandError> {
+    let dir = runtime.join(name);
+    let socket = dir.join(CONTROL_SOCKET);
+    let text = socket.to_str().unwrap_or_default();
+    if text.is_empty()
+        || !text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || CONTROL_PATH_CHARS.contains(c))
+    {
+        return Err(CommandError::system(
+            wire::SOCKET_UNSAFE,
+            format!(
+                "the shared ssh connection's socket would be {}, and ssh reads a path with characters other than ASCII letters, digits and {CONTROL_PATH_CHARS} as more than a path",
+                shell::data(&socket.to_string_lossy())
+            ),
+        )
+        .with_fix(CommandLine::fixed(
+            "set XDG_RUNTIME_DIR to a directory you own whose path uses only letters, digits and / . _ -, such as /run/user/$(id -u)",
+        )));
+    }
+    let max = MAX_SOCKET_PATH - SSH_TEMP_SUFFIX;
+    if text.len() > max {
+        return Err(control_error(&SocketDirError::PathTooLong {
+            len: text.len(),
+            path: socket,
+            max,
+        }));
+    }
+    if runtime
+        .components()
+        .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+        || !runtime.is_absolute()
+    {
+        return Err(CommandError::system(
+            wire::SOCKET_UNSAFE,
+            format!(
+                "the shared ssh connection's directory would be under {}, which is not an absolute path without . or ..",
+                shell::data(&runtime.to_string_lossy())
+            ),
+        )
+        .with_fix(CommandLine::fixed(
+            "set XDG_RUNTIME_DIR to a directory you own, such as /run/user/$(id -u)",
+        )));
+    }
+    let uid = own_uid();
+    // The path to the runtime directory first: nothing is made under a
+    // directory another user could change.
+    check_ancestors(runtime, uid, &lstat).map_err(|error| {
+        PathError {
+            error,
+            ancestor: true,
+        }
+        .command()
+    })?;
+    // Only the runtime directory is made, never the path to it.
+    match DirBuilder::new().mode(0o700).create(runtime) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(source) => {
+            return Err(control_error(&SocketDirError::Io {
+                path: runtime.to_owned(),
+                source,
+            }));
+        }
+    }
+    check_runtime_path(runtime, uid, &lstat).map_err(|e| e.command())?;
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|source| {
+            if source.kind() == io::ErrorKind::AlreadyExists {
+                CommandError::system(
+                    wire::SOCKET_UNSAFE,
+                    format!(
+                        "{} already exists: teapot makes a new directory for each attach's shared ssh connection and never uses one it did not make",
+                        dir.display()
+                    ),
+                )
+            } else {
+                control_error(&SocketDirError::Io {
+                    path: dir.clone(),
+                    source,
+                })
+            }
+        })?;
+    if let Err(e) = check_attach_dir(&dir) {
+        let _ = fs::remove_dir(&dir);
+        return Err(e.command());
+    }
+    Ok((dir, socket))
+}
+
+/// bn-1j78: what the path checks read of one directory entry, without
+/// following a link. The lookup is a parameter so a test can give owners
+/// that only root could make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Entry {
+    symlink: bool,
+    dir: bool,
+    uid: u32,
+    mode: u32,
+}
+
+/// How the path checks read an entry.
+type Lookup<'a> = &'a dyn Fn(&Path) -> io::Result<Entry>;
+
+/// [`Entry`] of `path` from the file system.
+fn lstat(path: &Path) -> io::Result<Entry> {
+    let meta = fs::symlink_metadata(path)?;
+    Ok(Entry {
+        symlink: meta.file_type().is_symlink(),
+        dir: meta.is_dir(),
+        uid: meta.uid(),
+        mode: meta.mode() & 0o7777,
+    })
+}
+
+/// bn-1j78: a refusal of the master's path. `ancestor` when it is a
+/// directory above the runtime directory: the fix is another
+/// `XDG_RUNTIME_DIR`, not a change to that directory.
+#[derive(Debug)]
+struct PathError {
+    error: SocketDirError,
+    ancestor: bool,
+}
+
+impl PathError {
+    const fn own(error: SocketDirError) -> Self {
+        Self {
+            error,
+            ancestor: false,
+        }
+    }
+
+    /// The attach directory, or the runtime directory, is gone.
+    fn gone(&self) -> bool {
+        !self.ancestor
+            && matches!(&self.error, SocketDirError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound)
+    }
+
+    fn command(&self) -> CommandError {
+        if !self.ancestor {
+            return control_error(&self.error);
+        }
+        CommandError::system(
+            wire::SOCKET_UNSAFE,
+            format!(
+                "the shared ssh connection of teapot --remote cannot use a socket under XDG_RUNTIME_DIR: {}, so another user could replace a directory on its path",
+                self.error
+            ),
+        )
+        .with_fix(CommandLine::fixed(
+            "set XDG_RUNTIME_DIR to a directory you own on a path only you and root can change, such as /run/user/$(id -u)",
+        ))
+    }
+}
+
+/// `path` when it is a real directory.
+fn real_dir(path: &Path, lookup: Lookup<'_>) -> Result<Entry, SocketDirError> {
+    let entry = lookup(path).map_err(|source| SocketDirError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    if entry.symlink {
+        return Err(SocketDirError::Symlink {
+            path: path.to_owned(),
+        });
+    }
+    if !entry.dir {
+        return Err(SocketDirError::NotADirectory {
+            path: path.to_owned(),
+        });
+    }
+    Ok(entry)
+}
+
+/// `path` when it is a real directory owned by `uid`.
+fn owned_dir(path: &Path, uid: u32, lookup: Lookup<'_>) -> Result<Entry, SocketDirError> {
+    let entry = real_dir(path, lookup)?;
+    if entry.uid != uid {
+        return Err(SocketDirError::NotOwned {
+            path: path.to_owned(),
+            owner: entry.uid,
+            uid,
+        });
+    }
+    Ok(entry)
+}
+
+/// bn-1j78: every directory above `runtime`, from `/` down, is one no
+/// other user can replace a name in, as OpenSSH's own safe-path check
+/// reads it: a real directory, owned by root or `uid`, and writable by
+/// neither group nor others, except a sticky directory (like `/tmp`) whose
+/// next component is `uid`'s.
+fn check_ancestors(runtime: &Path, uid: u32, lookup: Lookup<'_>) -> Result<(), SocketDirError> {
+    let mut chain: Vec<&Path> = runtime.ancestors().skip(1).collect();
+    chain.reverse();
+    for (i, path) in chain.iter().enumerate() {
+        let entry = real_dir(path, lookup)?;
+        if entry.uid != 0 && entry.uid != uid {
+            return Err(SocketDirError::NotOwned {
+                path: (*path).to_owned(),
+                owner: entry.uid,
+                uid,
+            });
+        }
+        if entry.mode & 0o022 == 0 {
+            continue;
+        }
+        if entry.mode & 0o1000 == 0 {
+            return Err(SocketDirError::Mode {
+                path: (*path).to_owned(),
+                mode: entry.mode,
+                want: entry.mode & !0o022,
+            });
+        }
+        let next = chain.get(i + 1).copied().unwrap_or(runtime);
+        let child = lookup(next).map_err(|source| SocketDirError::Io {
+            path: next.to_owned(),
+            source,
+        })?;
+        if child.uid != uid {
+            return Err(SocketDirError::NotOwned {
+                path: next.to_owned(),
+                owner: child.uid,
+                uid,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// bn-1j78: the runtime directory and the path to it: the ancestors as
+/// [`check_ancestors`] reads them, and the directory itself a real one,
+/// `uid`'s, writable by nobody else.
+fn check_runtime_path(runtime: &Path, uid: u32, lookup: Lookup<'_>) -> Result<(), PathError> {
+    check_ancestors(runtime, uid, lookup).map_err(|error| PathError {
+        error,
+        ancestor: true,
+    })?;
+    let entry = owned_dir(runtime, uid, lookup).map_err(PathError::own)?;
+    if entry.mode & 0o022 != 0 {
+        return Err(PathError::own(SocketDirError::Mode {
+            path: runtime.to_owned(),
+            mode: entry.mode,
+            want: 0o700,
+        }));
+    }
+    Ok(())
+}
+
+/// bn-1j78: the whole path of an attach's directory, from `/`: the runtime
+/// path ([`check_runtime_path`]), and the directory a real one, `uid`'s,
+/// exactly 0700. At attach, before each later connection, and before
+/// cleanup.
+fn check_attach_dir_with(dir: &Path, uid: u32, lookup: Lookup<'_>) -> Result<(), PathError> {
+    let runtime = dir.parent().unwrap_or(dir);
+    check_runtime_path(runtime, uid, lookup)?;
+    let entry = owned_dir(dir, uid, lookup).map_err(PathError::own)?;
+    if entry.mode != 0o700 {
+        return Err(PathError::own(SocketDirError::Mode {
+            path: dir.to_owned(),
+            mode: entry.mode,
+            want: 0o700,
+        }));
+    }
+    Ok(())
+}
+
+/// [`check_attach_dir_with`] for this user and the file system.
+fn check_attach_dir(dir: &Path) -> Result<(), PathError> {
+    check_attach_dir_with(dir, own_uid(), &lstat)
+}
+
+/// A refusal of the master's directory or socket, said as one.
+fn control_error(e: &SocketDirError) -> CommandError {
+    let error = CommandError::system(
+        e.reason(),
+        format!("the shared ssh connection of teapot --remote cannot use its directory: {e}"),
+    );
+    match e.fix() {
+        Some(fix) => error.with_fix(fix),
+        None => error,
     }
 }
 
@@ -1326,14 +1908,420 @@ mod tests {
         let mismatch = r.classify(exit(2), cases[10].1);
         assert!(mismatch.message().contains("install matching versions"));
         assert!(!mismatch.message().contains("restart the engine"));
-        let quiet = r
-            .without_prompts()
-            .classify(exit(255), "Permission denied\n");
+        // bn-1j78: a TUI's later connection that ssh ended, with no master
+        // on its socket: the master has gone, and the fix attaches again.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let joined = Remote {
+            share: Share::Join(tmp.path().join("m").to_str().expect("utf-8").to_owned()),
+            ..r
+        };
+        let gone = joined.classify(exit(255), "Control socket connect: Connection refused\n");
+        assert_eq!(gone.reason(), reason::MASTER_GONE, "{}", gone.message());
         assert!(
-            quiet.message().contains("ControlMaster"),
+            gone.message()
+                .starts_with("the shared ssh connection to me@jump.test has closed"),
             "{}",
-            quiet.message()
+            gone.message()
         );
+        assert_eq!(
+            gone.fix(),
+            Some("teapot --remote me@jump.test --project /srv/p")
+        );
+    }
+
+    fn shared(r: &Remote, share: fn(String) -> Share, socket: &Path) -> Remote {
+        Remote {
+            share: share(socket.to_str().expect("utf-8").to_owned()),
+            ..r.clone()
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).expect("meta").mode() & 0o7777
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// bn-1j78: the first connection of a TUI attach starts the master and
+    /// a later one only joins it; given as `-o` before `-T`, the options win
+    /// over the user's ssh config. The CLI's connection has none.
+    #[test]
+    fn a_tui_connection_shares_the_master_and_a_later_one_cannot_log_in() {
+        let r = remote(Some("/srv/p"));
+        let socket = Path::new("/run/user/1000/teapot/ssh-0a1b2c3d/m");
+        let tail = [
+            "-T",
+            "--",
+            "me@jump.test",
+            "teapot",
+            "engine",
+            "pipe",
+            "--project",
+            "/srv/p",
+        ];
+        let mut start = vec![
+            "-o",
+            "ControlMaster=yes",
+            "-o",
+            "ControlPath=/run/user/1000/teapot/ssh-0a1b2c3d/m",
+            "-o",
+            "ControlPersist=30",
+        ];
+        start.extend(tail);
+        assert_eq!(shared(&r, Share::Start, socket).ssh_args(), start);
+        let mut join = vec![
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=/run/user/1000/teapot/ssh-0a1b2c3d/m",
+            "-o",
+            "ControlPersist=no",
+            "-o",
+            "ProxyCommand=false",
+        ];
+        join.extend(tail);
+        assert_eq!(shared(&r, Share::Join, socket).ssh_args(), join);
+        assert_eq!(r.ssh_args(), tail);
+        assert!(r.prompts() && shared(&r, Share::Start, socket).prompts());
+        assert!(!shared(&r, Share::Join, socket).prompts());
+    }
+
+    /// A new directory in `/tmp`, by its real path: the tests' `TMPDIR` is a
+    /// link, and no directory on the master's path may be one.
+    fn real_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix("tp-r-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let path = dir.path().canonicalize().expect("canonical");
+        (dir, path)
+    }
+
+    const ME: u32 = 1000;
+    const OTHER: u32 = 1001;
+    const ATTACH: &str = "/run/user/1000/teapot/ssh-0a1b2c3d";
+
+    /// A file system of directories, `(path, owner, mode)`, a mode with
+    /// `0o120000` set making that one a link.
+    fn tree(entries: &[(&str, u32, u32)]) -> impl Fn(&Path) -> io::Result<Entry> + use<> {
+        let entries: Vec<(PathBuf, Entry)> = entries
+            .iter()
+            .map(|(path, uid, mode)| {
+                let symlink = mode & 0o120_000 == 0o120_000;
+                (
+                    PathBuf::from(path),
+                    Entry {
+                        symlink,
+                        dir: !symlink,
+                        uid: *uid,
+                        mode: mode & 0o7777,
+                    },
+                )
+            })
+            .collect();
+        move |path: &Path| {
+            entries
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, e)| *e)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        }
+    }
+
+    /// The usual `/run/user/1000` path, with `change` applied.
+    fn run_user(change: (&str, u32, u32)) -> impl Fn(&Path) -> io::Result<Entry> + use<> {
+        let mut entries = vec![
+            ("/", 0, 0o755),
+            ("/run", 0, 0o755),
+            ("/run/user", 0, 0o755),
+            ("/run/user/1000", ME, 0o700),
+            ("/run/user/1000/teapot", ME, 0o700),
+            (ATTACH, ME, 0o700),
+        ];
+        for entry in &mut entries {
+            if entry.0 == change.0 {
+                *entry = change;
+            }
+        }
+        tree(&entries)
+    }
+
+    /// bn-1j78: every directory from `/` to the attach directory is checked
+    /// as OpenSSH checks a safe path. The owners here (root, another user)
+    /// come from an injected lookup, since a test cannot make them.
+    #[test]
+    fn every_directory_on_the_masters_path_is_one_no_other_user_can_change() {
+        let check = |lookup: &dyn Fn(&Path) -> io::Result<Entry>| {
+            check_attach_dir_with(Path::new(ATTACH), ME, lookup)
+        };
+        check(&run_user(("/", 0, 0o755))).expect("the usual path");
+        // /tmp: sticky, the next one ours.
+        let tmp = tree(&[
+            ("/", 0, 0o755),
+            ("/tmp", 0, 0o1777),
+            ("/tmp/me", ME, 0o700),
+            ("/tmp/me/teapot", ME, 0o700),
+            ("/tmp/me/teapot/ssh-0a1b2c3d", ME, 0o700),
+        ]);
+        check_attach_dir_with(Path::new("/tmp/me/teapot/ssh-0a1b2c3d"), ME, &tmp)
+            .expect("sticky /tmp");
+
+        let refused = |lookup: &dyn Fn(&Path) -> io::Result<Entry>, at: &str, ancestor: bool| {
+            let e = check(lookup).expect_err(at);
+            assert_eq!(e.ancestor, ancestor, "{at}: {:?}", e.error);
+            assert!(e.error.to_string().contains(at), "{at}: {}", e.error);
+            let command = e.command();
+            assert_eq!(command.reason(), wire::SOCKET_UNSAFE, "{at}");
+            if ancestor {
+                assert!(
+                    command.fix().is_some_and(|f| f.contains("XDG_RUNTIME_DIR")),
+                    "{at}: {command:?}"
+                );
+            }
+        };
+        // Group-writable, other-writable and not sticky, a link, another
+        // user's: each ancestor.
+        refused(&run_user(("/run", 0, 0o775)), "/run", true);
+        refused(&run_user(("/run/user", 0, 0o757)), "/run/user", true);
+        refused(&run_user(("/run/user", 0, 0o120_777)), "/run/user", true);
+        refused(&run_user(("/run", OTHER, 0o755)), "/run", true);
+        refused(
+            &run_user(("/run/user/1000", OTHER, 0o700)),
+            "/run/user/1000",
+            true,
+        );
+        // A sticky one whose next component is not ours: root's, or another
+        // user's.
+        for owner in [0, OTHER] {
+            let lookup = tree(&[
+                ("/", 0, 0o755),
+                ("/tmp", 0, 0o1777),
+                ("/tmp/x", owner, 0o755),
+                ("/tmp/x/teapot", ME, 0o700),
+                ("/tmp/x/teapot/ssh-0a1b2c3d", ME, 0o700),
+            ]);
+            let e = check_attach_dir_with(Path::new("/tmp/x/teapot/ssh-0a1b2c3d"), ME, &lookup)
+                .expect_err("sticky, not ours");
+            assert!(
+                e.ancestor && e.error.to_string().contains("/tmp/x"),
+                "{:?}",
+                e.error
+            );
+        }
+        // The runtime and attach directories keep their stricter checks.
+        refused(
+            &run_user(("/run/user/1000/teapot", ME, 0o770)),
+            "teapot",
+            false,
+        );
+        refused(
+            &run_user(("/run/user/1000/teapot", 0, 0o700)),
+            "teapot",
+            false,
+        );
+        refused(&run_user((ATTACH, ME, 0o755)), ATTACH, false);
+        // A missing ancestor is unsafe; a missing attach directory is gone.
+        let gone = tree(&[
+            ("/", 0, 0o755),
+            ("/run", 0, 0o755),
+            ("/run/user", 0, 0o755),
+            ("/run/user/1000", ME, 0o700),
+            ("/run/user/1000/teapot", ME, 0o700),
+        ]);
+        assert!(check(&gone).expect_err("gone").gone());
+        let e = check(&tree(&[("/", 0, 0o755)])).expect_err("no /run");
+        assert!(e.ancestor && !e.gone(), "{:?}", e.error);
+    }
+
+    /// bn-1j78: a real directory open to all, not sticky, above
+    /// `XDG_RUNTIME_DIR`: the master's directory is refused before anything
+    /// is made under it, and the fix is another `XDG_RUNTIME_DIR`.
+    #[test]
+    fn a_runtime_directory_under_a_directory_open_to_all_is_refused() {
+        let (_tmp, root) = real_tempdir();
+        let open = root.join("open");
+        let xdg = open.join("xdg");
+        fs::create_dir_all(&xdg).expect("dirs");
+        chmod(&open, 0o777);
+        chmod(&xdg, 0o700);
+        let error = control_dir(&xdg.join("teapot")).expect_err("open to all");
+        assert_eq!(error.reason(), wire::SOCKET_UNSAFE);
+        assert!(
+            error
+                .message()
+                .contains(&format!("{} has mode 0777", open.display())),
+            "{}",
+            error.message()
+        );
+        assert!(error.fix().is_some_and(|f| f.contains("XDG_RUNTIME_DIR")));
+        assert!(fs::read_dir(&xdg).expect("ls").next().is_none());
+        // The same directory made 0755: allowed.
+        chmod(&open, 0o755);
+        control_dir(&xdg.join("teapot")).expect("safe");
+    }
+
+    /// bn-1j78: the master's directory is new, 0700 and the user's, under a
+    /// runtime directory made 0700 when missing; closing removes it and what
+    /// it holds, and closing again does nothing.
+    #[test]
+    fn the_masters_directory_is_new_private_and_removed_on_close() {
+        let (_tmp, root) = real_tempdir();
+        let run = root.join("run");
+        fs::create_dir(&run).expect("dir");
+        chmod(&run, 0o700);
+        let runtime = run.join("teapot");
+        let (dir, socket) = control_dir(&runtime).expect("made");
+        assert_eq!(mode(&runtime), 0o700);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(socket, dir.join(CONTROL_SOCKET));
+        let name = dir.file_name().and_then(|n| n.to_str()).expect("name");
+        assert!(
+            name.len() == 12
+                && name.starts_with("ssh-")
+                && name[4..].bytes().all(|b| b.is_ascii_hexdigit()),
+            "{name}"
+        );
+        // Each attach gets its own.
+        let (other, _) = control_dir(&runtime).expect("made");
+        assert_ne!(dir, other);
+
+        fs::write(&socket, "").expect("a file for the socket");
+        fs::write(dir.join("m.0123456789abcdef"), "").expect("ssh's temporary name");
+        let mut master = Shared {
+            remote: shared(&remote(None), Share::Join, &socket),
+            dir: dir.clone(),
+            socket,
+            open: true,
+        };
+        master.close();
+        assert!(!dir.exists());
+        master.close();
+        drop(master);
+        assert!(other.exists());
+    }
+
+    /// bn-1j78: a directory already at the attach's path is never used, even
+    /// one that looks right; a runtime directory others can write, or a
+    /// link, is refused with its fix.
+    #[test]
+    fn a_hostile_directory_for_the_master_is_refused() {
+        let (_tmp, root) = real_tempdir();
+        let runtime = root.as_path().join("teapot");
+        fs::create_dir(&runtime).expect("dir");
+        chmod(&runtime, 0o700);
+        let planted = runtime.join("ssh-00000000");
+        fs::create_dir(&planted).expect("dir");
+        chmod(&planted, 0o700);
+        let error = control_dir_named(&runtime, "ssh-00000000").expect_err("planted");
+        assert_eq!(error.reason(), wire::SOCKET_UNSAFE);
+        assert!(
+            error.message().contains("already exists"),
+            "{}",
+            error.message()
+        );
+        assert!(planted.exists());
+
+        chmod(&runtime, 0o777);
+        let error = control_dir_named(&runtime, "ssh-11111111").expect_err("open to others");
+        assert_eq!(error.reason(), wire::SOCKET_UNSAFE);
+        assert!(error.message().contains("mode 0777"), "{}", error.message());
+        assert_eq!(
+            error.fix(),
+            Some(format!("chmod 700 {}", runtime.display()).as_str())
+        );
+        assert!(!runtime.join("ssh-11111111").exists());
+        chmod(&runtime, 0o700);
+
+        let link = root.as_path().join("link");
+        std::os::unix::fs::symlink(&runtime, &link).expect("link");
+        let error = control_dir_named(&link, "ssh-22222222").expect_err("a link");
+        assert!(
+            error.message().contains("symbolic link"),
+            "{}",
+            error.message()
+        );
+        assert!(!runtime.join("ssh-22222222").exists());
+    }
+
+    /// bn-1j78: the socket path fits a Unix socket address with the bytes
+    /// ssh adds while it makes it, and uses only characters ssh reads as a
+    /// path; otherwise it is refused before anything is made, with the fix.
+    #[test]
+    fn a_master_socket_path_ssh_cannot_use_is_refused() {
+        let (_tmp, root) = real_tempdir();
+        let base = root.as_path().to_str().expect("utf-8");
+        let name = "ssh-00000000";
+        // `<runtime>/ssh-00000000/m` is 15 bytes after the runtime.
+        let fits = MAX_SOCKET_PATH - SSH_TEMP_SUFFIX - 15;
+        let runtime = |len: usize| format!("{base}/{}", "r".repeat(len - base.len() - 1));
+        let long = runtime(fits + 1);
+        let error = control_dir_named(Path::new(&long), name).expect_err("too long");
+        assert_eq!(
+            error.reason(),
+            wire::SOCKET_PATH_TOO_LONG,
+            "{}",
+            error.message()
+        );
+        assert!(error.fix().is_some_and(|f| f.contains("XDG_RUNTIME_DIR")));
+        assert!(!Path::new(&long).exists());
+        let (_, socket) = control_dir_named(Path::new(&runtime(fits)), name).expect("fits");
+        assert_eq!(socket.as_os_str().len(), MAX_SOCKET_PATH - SSH_TEMP_SUFFIX);
+
+        for bad in ["a b", "a%h", "a~", "a'b", "caf\u{e9}"] {
+            let dir = root.as_path().join(bad);
+            let error = control_dir_named(&dir, name).expect_err(bad);
+            assert_eq!(error.reason(), wire::SOCKET_UNSAFE, "{bad}");
+            assert!(
+                error.fix().is_some_and(|f| f.contains("XDG_RUNTIME_DIR")),
+                "{bad}"
+            );
+            assert!(!dir.exists(), "{bad}");
+        }
+    }
+
+    /// bn-1j78: before each later connection the master's directory and
+    /// socket are checked again: a directory that is no longer 0700, or a
+    /// file or link at the socket path, is refused; no socket, or one where
+    /// nothing listens (a killed master's), is the master gone. Only a
+    /// listening socket passes.
+    #[test]
+    fn a_later_connection_checks_the_master_first() {
+        let (_tmp, root) = real_tempdir();
+        let runtime = root.as_path().join("teapot");
+        let (dir, socket) = control_dir(&runtime).expect("made");
+        let r = shared(&remote(None), Share::Join, &socket);
+        let check = || r.check_master(&socket);
+
+        assert_eq!(check().expect_err("none").reason(), reason::MASTER_GONE);
+        fs::write(&socket, "").expect("file");
+        let error = check().expect_err("a file");
+        assert_eq!(error.reason(), wire::SOCKET_UNSAFE);
+        assert!(
+            error.message().contains("not a socket"),
+            "{}",
+            error.message()
+        );
+        fs::remove_file(&socket).expect("rm");
+        std::os::unix::fs::symlink(root.as_path(), &socket).expect("link");
+        assert_eq!(check().expect_err("a link").reason(), wire::SOCKET_UNSAFE);
+        fs::remove_file(&socket).expect("rm");
+
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        check().expect("a master listens");
+        chmod(&dir, 0o755);
+        let error = check().expect_err("mode");
+        assert_eq!(error.reason(), wire::SOCKET_UNSAFE);
+        assert!(error.message().contains("mode 0755"), "{}", error.message());
+        chmod(&dir, 0o700);
+        drop(listener);
+        assert_eq!(check().expect_err("stale").reason(), reason::MASTER_GONE);
+
+        fs::remove_file(&socket).expect("rm");
+        fs::remove_dir(&dir).expect("rmdir");
+        assert_eq!(check().expect_err("removed").reason(), reason::MASTER_GONE);
     }
 
     #[test]

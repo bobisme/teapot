@@ -597,7 +597,8 @@ fn app_for(attachment: &Attachment, buffer: LogBuffer, bridge: Bridge, env: &Env
 }
 
 /// bn-1n7m: the TUI's later connections to a remote engine: ssh that
-/// cannot prompt.
+/// cannot prompt, through the attach's one login (bn-1j78,
+/// `crate::remote::Shared`).
 #[derive(Debug)]
 struct RemoteDial(crate::remote::Remote);
 
@@ -630,10 +631,25 @@ fn run_remote(
         .with_fix("teapot --remote user@host --project /srv/project"));
     }
     let remote = crate::remote::Remote::new(dest, args.project.as_deref())?;
+    // bn-1j78: the shared ssh connection's socket lives under
+    // XDG_RUNTIME_DIR and nowhere else: no fallback place.
+    let unknown = || {
+        CommandError::system(
+            "runtime-dir-unknown",
+            "the TUI over --remote keeps its shared ssh connection's socket under XDG_RUNTIME_DIR, and XDG_RUNTIME_DIR is not set to an absolute path; teapot uses no other place for it",
+        )
+        .with_fix("export XDG_RUNTIME_DIR=/run/user/$(id -u)")
+    };
+    if teapot_core::dirs::runtime_dir_is_fallback(env) {
+        return Err(unknown());
+    }
+    let runtime = teapot_core::dirs::runtime_dir(env).map_err(|_| unknown())?;
     watch_signals(answer)?;
     // SSH has the terminal: a host key or password prompt is answered now,
-    // before the TUI takes it.
-    let first = remote.connect(teapot_api::registry::ClientKind::Tui)?;
+    // before the TUI takes it. bn-1j78: that login is the attach's only
+    // one; every later connection goes through its master, which `shared`
+    // ends on every way out of here (a drop included).
+    let (mut shared, first) = remote.attach(teapot_api::registry::ClientKind::Tui, &runtime)?;
     let welcome = first.welcome().clone();
     drop(first);
     if answer.terminated() || answer.lost() || answer.interrupted() {
@@ -643,7 +659,7 @@ fn run_remote(
         socket: remote.label(),
         project: key_of(&welcome.project)?,
         instance: welcome.instance.clone(),
-        via: Some(std::sync::Arc::new(RemoteDial(remote.without_prompts()))),
+        via: Some(std::sync::Arc::new(RemoteDial(shared.remote()))),
     };
     let buffer = LogBuffer::new(log_sink::DEFAULT_CAPACITY);
     let _ = log_sink::install_buffer_only(&buffer, render_backend::Level::Info);
@@ -675,6 +691,7 @@ fn run_remote(
         .with_quit_handle(answer.clone());
     let shown = render_backend::run(app);
     drop(attachment);
+    shared.close();
     let signalled = answer.lost() || answer.terminated();
     let shown = if signalled { Ok(()) } else { shown };
     if !signalled {

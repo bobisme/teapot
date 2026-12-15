@@ -333,10 +333,17 @@ impl Shell {
             } else {
                 self.header.offline();
                 self.pass.clear();
-                if let Err(e) = &done.result
-                    && is_gone(e)
-                {
-                    self.note_gone();
+                if let Err(e) = &done.result {
+                    if is_gone(e) {
+                        self.note_gone();
+                    } else if e.reason() == teapot_api::socket::client::remote_reason::MASTER_GONE {
+                        // bn-1j78: the attach's one ssh login has ended, and
+                        // teapot never logs in again by itself: the sentence
+                        // (teapot's own words) stays until quit.
+                        self.result_life = None;
+                        self.status =
+                            Some((Role::Error, escape(&format!("{}; q quits", e.message()))));
+                    }
                 }
             }
             self.header.set_unbound(self.pass.unbound());
