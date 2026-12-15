@@ -24,6 +24,15 @@
 //! domain whose label was never minted is unmatched. `--https` serves the
 //! same listener over TLS with the operator's certificate, and records the
 //! SNI name. `--dns` adds [`crate::dns_listener`].
+//!
+//! An HTTPS connection whose `ClientHello` carried a minted label in its SNI
+//! and that ends with no request read (the target refused the certificate,
+//! stalled in the handshake past its timeout, or closed after it) is one
+//! interaction of its own, flagged `no_request` (bn-qmt1). Its server name
+//! is read from the raw `ClientHello` before rustls sees it
+//! ([`crate::client_hello`]), so it is known whatever rustls makes of it. A
+//! connection that sends a request records that request as above, and no
+//! such row: one row per handshake.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -44,6 +53,7 @@ use teapot_core::listen_addr::{self, AddressClass, NotListenable};
 use time::OffsetDateTime;
 
 use crate::cert::{Pin, SuppliedError};
+use crate::client_hello;
 use crate::delegation::{Delegations, Resolve, SystemResolver};
 use crate::dns::{Name, Zone, ZoneError};
 use crate::dns_listener::{DnsCounters, DnsLimits, DnsState, Rate};
@@ -82,7 +92,8 @@ pub struct Limits {
     pub http: ReadLimits,
     /// API requests.
     pub api: ReadLimits,
-    /// Time for the API's TLS handshake.
+    /// Time for a TLS handshake: the API's, and with `--https` the
+    /// interaction listener's.
     pub handshake_timeout: Duration,
     /// Interactions stored per label.
     pub per_label: u64,
@@ -993,7 +1004,11 @@ async fn serve_http(cx: Cx, listener: TcpListener, shared: Arc<Shared>, local: S
 }
 
 /// The HTTPS interaction listener (bn-bze7): the TLS handshake within
-/// [`Limits::handshake_timeout`], then the same requests as `--http`.
+/// [`Limits::handshake_timeout`], then the same requests as `--http`. The
+/// `ClientHello` is read first, within the same deadline
+/// ([`client_hello::read`]), and given to rustls as it came
+/// ([`client_hello::Replay`]); a connection that read no request is recorded
+/// by its server name alone ([`handshake_only`]).
 async fn serve_https(cx: Cx, listener: TcpListener, tls: TlsAcceptor, shared: Arc<Shared>) {
     let max = shared.limits.max_connections;
     let Some(local) = shared
@@ -1018,28 +1033,47 @@ async fn serve_https(cx: Cx, listener: TcpListener, tls: TlsAcceptor, shared: Ar
             let shared = Arc::clone(&shared);
             let tls = tls.clone();
             async move {
+                let mut stream = stream;
+                // One deadline for the hello and the handshake.
+                let start = cx.now();
                 let limit = shared.limits.handshake_timeout;
-                let stream =
-                    match asupersync::time::timeout(cx.now(), limit, tls.accept(stream)).await {
-                        Ok(Ok(stream)) => stream,
-                        Ok(Err(e)) => {
-                            tracing::debug!(error = %e, "an HTTPS handshake failed");
-                            return;
-                        }
-                        Err(_) => {
-                            shared
-                                .counters
-                                .https_handshake
-                                .fetch_add(1, Ordering::Relaxed);
-                            return;
-                        }
-                    };
-                let origin = Origin {
-                    protocol: Protocol::Https,
-                    local,
-                    sni: stream.sni_hostname().map(str::to_owned),
+                let read = client_hello::read(&mut stream);
+                let Ok(hello) = asupersync::time::timeout(start, limit, read).await else {
+                    shared
+                        .counters
+                        .https_handshake
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
                 };
-                interactions(&cx, stream, peer, origin, &shared).await;
+                let seen = hello.sni.map(|sni| (sni, OffsetDateTime::now_utc()));
+                let stream = client_hello::Replay::new(hello.bytes, stream);
+                let handshake = asupersync::time::timeout(start, limit, tls.accept(stream)).await;
+                let served = match handshake {
+                    Ok(Ok(stream)) => {
+                        let origin = Origin {
+                            protocol: Protocol::Https,
+                            local,
+                            sni: stream.sni_hostname().map(str::to_owned),
+                        };
+                        interactions(&cx, stream, peer, origin, &shared).await
+                    }
+                    Ok(Err(e)) => {
+                        tracing::debug!(error = %e, "an HTTPS handshake failed");
+                        0
+                    }
+                    Err(_) => {
+                        shared
+                            .counters
+                            .https_handshake
+                            .fetch_add(1, Ordering::Relaxed);
+                        0
+                    }
+                };
+                if served == 0
+                    && let Some((sni, at)) = seen
+                {
+                    handshake_only(&shared, sni, at, peer, local).await;
+                }
             }
         },
     )
@@ -1072,18 +1106,72 @@ fn match_label(shared: &Shared, request: &Request) -> (Option<Label>, Option<Str
     }
 }
 
-/// Serves one interaction connection.
+/// Records an HTTPS connection that read no request by the label in its
+/// SNI (bn-qmt1): a label under the domain that was minted, else nothing.
+/// The row goes through [`Store::record`], so the Ledger charges it and the
+/// per-label and store bounds refuse it as any other.
+async fn handshake_only(
+    shared: &Arc<Shared>,
+    sni: String,
+    at: OffsetDateTime,
+    peer: SocketAddr,
+    local: SocketAddr,
+) {
+    let Some(domain) = &shared.domain else {
+        return;
+    };
+    let InHost::Label(label) = label::in_host(sni.as_bytes(), &domain.name) else {
+        return;
+    };
+    let record = Record {
+        label,
+        received_at: at,
+        source: SocketAddr::new(peer.ip().to_canonical(), peer.port()),
+        local,
+        method: Vec::new(),
+        target: Vec::new(),
+        host: None,
+        head: Vec::new(),
+        head_truncated: false,
+        body: Vec::new(),
+        body_truncated: false,
+        raw: Vec::new(),
+        protocol: Protocol::Https,
+        sni: Some(sni),
+        dns: None,
+        note: None,
+        no_request: true,
+    };
+    let shared = Arc::clone(shared);
+    asupersync::runtime::spawn_blocking::spawn_blocking(move || {
+        let bounds = Bounds {
+            per_label: shared.limits.per_label,
+            cap: shared.limits.store_bytes,
+        };
+        // An unknown label is not a request, so it is not counted as an
+        // unmatched one: a random SNI leaves no trace.
+        let recorded = shared.store().record(&record, bounds);
+        if let Err(e) = recorded {
+            shared.counters.store_errors.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(error = %e, "an HTTPS handshake was not stored");
+        }
+    })
+    .await;
+}
+
+/// Serves one interaction connection; returns how many requests it read.
 async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
     cx: &Cx,
     stream: S,
     peer: SocketAddr,
     origin: Origin,
     shared: &Arc<Shared>,
-) {
+) -> usize {
     let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
     let limits = shared.limits;
     let counters = &shared.counters;
     let mut conn = Conn::new(stream);
+    let mut read = 0;
     for served in 1..=limits.requests_per_connection {
         let request = match conn.next(cx, &limits.http).await {
             Next::Request(request) => request,
@@ -1093,6 +1181,7 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
                 break;
             }
         };
+        read = served;
         if request.head_truncated {
             counters.head_bytes.fetch_add(1, Ordering::Relaxed);
         }
@@ -1132,6 +1221,7 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
                     sni: origin.sni.clone(),
                     dns: None,
                     note,
+                    no_request: false,
                 })
             }
             None => Err(request.raw),
@@ -1145,7 +1235,7 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
                 (true, false) => HEAD_CLOSE,
             };
             if conn.send(cx, bytes, WRITE_TIMEOUT).await.is_err() {
-                return;
+                return read;
             }
         }
         if !keep_alive {
@@ -1153,6 +1243,7 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     conn.close(cx, WRITE_TIMEOUT).await;
+    read
 }
 
 /// Writes one interaction to the store, on the blocking pool, before it is

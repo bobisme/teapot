@@ -270,6 +270,7 @@ async fn answer(
             sni: None,
             dns: Some(fields),
             note: None,
+            no_request: false,
         }),
         None => Err(raw),
     };

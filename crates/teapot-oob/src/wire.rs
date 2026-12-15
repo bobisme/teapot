@@ -176,6 +176,36 @@ pub struct Page {
     pub next_after: Option<String>,
 }
 
+/// One interaction as `GET /v1/interactions` lists it (bn-qmt1).
+///
+/// The [`Interaction`] fields, flat, and the fields added after it. A
+/// reader that knows only [`Interaction`] (the engine binding reads
+/// [`Page`]) reads the same JSON and skips the added ones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listed {
+    /// The interaction.
+    #[serde(flatten)]
+    pub interaction: Interaction,
+    /// For `https` (bn-qmt1): no request followed. The TLS handshake
+    /// carried the label in its SNI (in `sni`) and the connection ended
+    /// before any request: the target refused the certificate, stalled,
+    /// or closed. `received_at` is when the server read the `ClientHello`;
+    /// `method`, `target`, `head`, `body` and the raw export are empty.
+    /// Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_request: bool,
+}
+
+/// One page of `GET /v1/interactions`, as the server sends it: a [`Page`]
+/// whose interactions carry the [`Listed`] fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedPage {
+    /// Oldest first.
+    pub interactions: Vec<Listed>,
+    /// Pass as `after` for the next page; `None` on the last.
+    pub next_after: Option<String>,
+}
+
 /// `GET /v1/health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Health {

@@ -274,7 +274,7 @@ server is section 7's.
   kept). Out-of-zone queries are only counted (`queries.refused`). Every
   record is charged by the Ledger; a full store refuses and counts under
   `store-bytes`.
-- **The store** is schema version 2: six nullable columns on
+- **The store** is schema version 2 (version 3 since bn-qmt1, section 11): six nullable columns on
   `interactions` (`sni`, `dns_name`, `dns_type`, `dns_class`,
   `dns_transport`, `note`). A version-1 store is migrated in place when it
   is opened, inside an IMMEDIATE transaction.
@@ -285,7 +285,8 @@ server is section 7's.
   match the certificate. ring, TLS 1.2 and 1.3, `http/1.1`. The connection
   cap is `--http`'s value, counted apart (`https-connections`); a handshake
   that does not end in 10 s is counted (`https-handshake-ms`). A handshake
-  with an SNI label and no request is not recorded.
+  with an SNI label and no request was not recorded; since bn-qmt1 it is
+  (section 11).
 - **The delegation check** (`teapot_oob::delegation`) runs only with
   `--dns`, once after the listeners run (so a working delegation can reach
   this server) and then from `/v1/health` when the result is a minute old,
@@ -437,3 +438,70 @@ The blind checks, on top of the binding (section 9):
   that fetches every URL it is given is reported. A callback is not bounded
   by a window after the send. Template engines without a fetching
   construct are left out of `ssti.oob`.
+
+## 11. As built (bn-qmt1)
+
+A handshake with a label in its SNI and no request is an interaction.
+
+- **Seeing the SNI** (`teapot_oob::client_hello`; review th-3izu3c, round
+  1). The server name is read from the raw `ClientHello`, before rustls sees
+  it, so it is known whatever rustls makes of the hello. The first build
+  noted it in the certificate resolver, which rustls calls only after its
+  own checks: a TLS 1.2 hello without `signature_algorithms`, a TLS 1.0
+  hello or one with a compression method other than null was refused
+  before it and left no row. Now `client_hello::read` reads the handshake
+  records that carry the `ClientHello` (it may span records) into a buffer
+  of at most `MAX_HELLO`, within the handshake timeout, and never reads
+  past the hello. `MAX_HELLO` is `0xffff` bytes on the wire, record headers
+  included: the largest hello rustls 0.23.46 accepts (it buffers at most
+  `0xffff` bytes while it joins a handshake message, `MAX_HANDSHAKE_SIZE`
+  in `DeframerVecBuffer::prepare_read`, and refuses more with "message
+  buffer full"; its body bound of `0xffff` is never reached first). The
+  constant is private, so `client_hello::tests::max_hello_is_the_rustls_limit`
+  feeds rustls's `Acceptor` a hello of exactly the limit and one byte over,
+  in 16 KiB and in 1000-byte records, and pins that both readers agree. The
+  first round's 32 KiB dropped the SNI of hellos rustls reads (review
+  th-3izu3c, round 2). `client_hello::Replay`
+  gives those bytes to the TLS acceptor first, so rustls reads exactly the
+  stream the client sent. The hello and the handshake share one deadline.
+  The parser checks every length against what remains and does not look at
+  the versions, the cipher suites or the other extensions. A first record
+  that is no handshake (an SSLv2-compatible hello among them), a fragment
+  of 0 or over 16 KiB, a record of another type inside the hello, a first
+  message that is no `ClientHello`, lengths that do not add up, two
+  `server_name` extensions, a hello over the cap, or a name that is no host
+  name (`dns::Name::host`: letters, digits and `-`, at most 253 bytes) all
+  give no name; the connection still goes to rustls as before. The name is
+  kept lowercase. A request row's `sni` is still rustls's.
+- **One row per handshake.** `interactions` returns how many requests it
+  read. When the handshake fails, times out, or is followed by no request
+  (closed, or idle past 30 s), the connection writes one row: protocol
+  `https`, the label of the SNI (matched as a `Host` is,
+  `label::in_host`), the SNI, source, local address, the time the
+  `ClientHello` was read, everything else empty, `raw` empty. A connection that read any
+  request, complete or cut, records it as before and no handshake row, even
+  when that request carried no known label (then it is unmatched, as
+  before). An SNI that is no minted label under the domain writes nothing
+  and is not counted as unmatched: it is no request.
+- **Bounds.** Reading the hello and the handshake stay under one deadline,
+  `Limits::handshake_timeout` (10 s), and the connection under the
+  connection cap; a stall before or after the `ClientHello` is cut there and
+  counted (`https-handshake-ms`). Memory: the read-ahead is at most 64 KiB
+  plus a 4 KiB read buffer per connection, and rustls then buffers its own
+  copy of the hello, up to 64 KiB, while it reads it; at the 256-connection
+  cap that is about 33 MiB at most. The row
+  goes through `Store::record`, so the Ledger charges it and the per-label
+  and store bounds refuse and count it like any other.
+- **The flag.** Schema version 3 adds `interactions.no_request` (`INTEGER
+  NOT NULL DEFAULT 0`); a version 1 or 2 store is migrated in place, its rows
+  0. The listing sends it as `no_request: true`, omitted when false, from
+  `wire::Listed` (an `Interaction`, flattened, plus the flag) in
+  `wire::ListedPage`. `wire::Interaction` and `wire::Page` are unchanged, so
+  the engine binding reads the same JSON and skips the flag. Ids are
+  written in write order, so a handshake row, written when its connection
+  ends, can sort after rows that arrived later; paging by `after` loses
+  none.
+- **Not done.** The engine binding (`teapot oob poll`) copies a handshake
+  row as an `https` interaction with an empty request and raw export; it
+  keeps neither the SNI nor the flag. Folding `no_request` into
+  `wire::Interaction` and showing it in the project is a follow-up.

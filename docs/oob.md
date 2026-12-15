@@ -255,6 +255,9 @@ recorded:
 - the raw bytes exactly as read for that request, and their SHA-256;
 - over HTTPS, the TLS server name (SNI) the client sent, if any.
 
+Over HTTPS, a handshake alone can also be an interaction (see
+[HTTPS](#https)).
+
 ### Label host names
 
 With `--domain`, the label can also be the leftmost label of the `Host`:
@@ -307,8 +310,36 @@ what limits reflection over UDP.
 
 `--https` is the interaction listener over TLS (1.2 or 1.3, `http/1.1`),
 with the certificate and key you give. Requests are matched and answered as
-on `--http`. A connection that ends after the handshake, with no request,
-is not recorded.
+on `--http`.
+
+A target that opens `https://<label>.<domain>/` and refuses your
+certificate sends no request, but its TLS server name (SNI) already proves
+the callback. So a connection whose `ClientHello` carries a minted label in
+its SNI, and that ends with no request, is recorded as one interaction with
+`"no_request": true`. That covers a target that refuses the certificate,
+one that stalls in the handshake (it is cut at the 10 s handshake timeout),
+and one that finishes the handshake and closes, or sends nothing within the
+30 s idle timeout. The row has protocol `https`, the label, the SNI, the
+source and local address, and the time the server read the `ClientHello`.
+The server reads the SNI from the `ClientHello` as it arrives, before the
+TLS library checks it, so a hello the library then refuses (TLS 1.0, or no
+`signature_algorithms`) is recorded too. It reads ahead at most 65,535 bytes for
+the hello, record headers included: the largest hello the TLS library
+accepts. A longer hello, which the library refuses too, gives no row, and
+so does one the server cannot read (an SSLv2-compatible hello, lengths that
+do not add up). At 256 HTTPS connections at once that read-ahead, and the
+TLS library's own buffer of the same size, come to about 33 MiB at most.
+The method, target, head and body are empty, and so is the raw export. It
+is counted per label and against the store cap like every other row.
+
+There is one row per connection. A connection that sends a request records
+that request as above, and no handshake row, whatever the request carries.
+The SNI is matched as a `Host` is: its leftmost label under the domain must
+be a minted label. Any other server name (a label never minted, a name
+outside the domain, `www.<domain>`) leaves no trace, not even an unmatched
+count. A handshake row is written when its connection ends, so its id can
+sort after interactions that arrived later; its `received_at` is still the
+`ClientHello`'s time.
 
 ### The delegation check
 
@@ -350,7 +381,7 @@ interaction, an unknown one, and a spelling that is neither all get the same
 | Endpoint | Returns |
 | --- | --- |
 | `POST /v1/labels` with `{"purpose": "..."}` or an empty body | `201`: the label, the purpose (at most 128 bytes), when it was made, and `urls.http` (`http://<public-http>/<label>/`). With `--domain`, also `urls.host` (`http://<label>.<domain>/`, with the port of `--public-http`, else of `--http`, unless it is 80); with `--https`, `urls.https`; with `--dns`, `urls.dns` (`<label>.<domain>`). At the store cap: `507` with `{"error": "store-full", ...}`, and nothing is written. |
-| `GET /v1/interactions?label=L&since=T&until=T&after=ID&limit=N` | The caller's interactions, oldest first. All parameters are optional. `since` is inclusive and `until` exclusive (RFC 3339; percent-encode a `+`). `limit` is 1 to 1000, default 100. Pass `next_after` as `after` for the next page. `head` and `body` are base64. |
+| `GET /v1/interactions?label=L&since=T&until=T&after=ID&limit=N` | The caller's interactions, oldest first. All parameters are optional. `since` is inclusive and `until` exclusive (RFC 3339; percent-encode a `+`). `limit` is 1 to 1000, default 100. Pass `next_after` as `after` for the next page. `head` and `body` are base64. An HTTPS handshake with no request has `"no_request": true`; other interactions omit the field. |
 | `GET /v1/interactions/ID/raw` | The raw bytes, `application/octet-stream`, with their SHA-256 in `teapot-raw-sha256` |
 | `GET /v1/health` | The listeners and their classes (`https` and `dns` too, when they run), the callback base and warnings, the store use, every limit with how often it was reached, unmatched counts, and the server clock. With `--domain`, a `dns` section: the domain, the DNS listener's address and class, `--ns`, `--public-ip`, the query counts (answered, refused, malformed, truncated) and the last result of the delegation check. |
 
@@ -370,7 +401,7 @@ The JSON types are `teapot_oob::wire`.
 | Interactions per label | 1000 | counted, not stored |
 | Store | `--max-store`, default 1 GiB, counting interactions, labels with their purpose, and kept unmatched requests | the write is refused and counted under `store-bytes`, never evicted; a mint gets `507 store-full` |
 | API request | 16 KiB head, 4 KiB body, 10 s, TLS handshake 10 s | `400` or `413`, or closed |
-| HTTPS interactions | 256 connections at once, TLS handshake 10 s, then as HTTP | closed unread, counted |
+| HTTPS interactions | 256 connections at once, TLS handshake 10 s (the `ClientHello` read ahead within it, at most 65,535 bytes), then as HTTP | closed unread, counted; a longer `ClientHello` gives no handshake row |
 | DNS rate | 50 queries a second from one IPv4 address or IPv6 /64, 500 a second in all | dropped unanswered (over TCP, the connection is closed), counted under `dns-per-source` or `dns-global` |
 | DNS query | 512 bytes, one question | dropped and counted under `dns-query-bytes`; more questions get `FORMERR` |
 | DNS over TCP | 64 connections, 16 queries each, 10 s for the next query and 10 s for each one | closed, counted |

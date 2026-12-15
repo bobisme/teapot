@@ -115,7 +115,8 @@ CREATE TABLE interactions (
     dns_type INTEGER,
     dns_class INTEGER,
     dns_transport TEXT,
-    note TEXT
+    note TEXT,
+    no_request INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX interactions_client ON interactions (client_id, id);
 CREATE INDEX interactions_label ON interactions (label, id);
@@ -127,7 +128,7 @@ CREATE TABLE unmatched (
     size INTEGER NOT NULL
 );
 CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 ";
 
 /// From version 1 (bn-gwy8) to 2 (bn-bze7): the HTTPS and DNS fields of an
@@ -141,6 +142,14 @@ ALTER TABLE interactions ADD COLUMN dns_class INTEGER;
 ALTER TABLE interactions ADD COLUMN dns_transport TEXT;
 ALTER TABLE interactions ADD COLUMN note TEXT;
 PRAGMA user_version = 2;
+";
+
+/// From version 2 to 3 (bn-qmt1): the flag of an HTTPS handshake that
+/// carried a label in its SNI and was followed by no request. The rows
+/// already there are requests, so they take 0 and keep their sizes.
+const MIGRATE_V3: &str = "
+ALTER TABLE interactions ADD COLUMN no_request INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 3;
 ";
 
 /// Why the store could not do something.
@@ -382,6 +391,10 @@ pub struct Record {
     pub dns: Option<DnsFields>,
     /// What matching noticed (the path's label differs from the `Host`'s).
     pub note: Option<String>,
+    /// For HTTPS (bn-qmt1): a TLS handshake whose SNI carried the label,
+    /// on a connection that sent no request. The request fields and `raw`
+    /// are empty.
+    pub no_request: bool,
 }
 
 impl Record {
@@ -650,7 +663,7 @@ impl Store {
                 }
                 conn.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} COMMIT;"))?;
             }
-            1 => {
+            1 | 2 => {
                 // Again inside the write lock: another process may have
                 // migrated meanwhile.
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -658,9 +671,12 @@ impl Store {
                 if now == 1 {
                     tx.execute_batch(MIGRATE_V2)?;
                 }
+                if now == 1 || now == 2 {
+                    tx.execute_batch(MIGRATE_V3)?;
+                }
                 tx.commit()?;
             }
-            2 => {}
+            3 => {}
             _ => return Err(StoreError::Version(db)),
         }
         let mut store = Self {
@@ -915,9 +931,9 @@ impl Store {
             size,
             "INSERT INTO interactions (id, label, client_id, received_at, protocol, source, local,
                 method, target, host, head, head_truncated, body, body_truncated, raw, raw_sha256,
-                size, sni, dns_name, dns_type, dns_class, dns_transport, note)
+                size, sni, dns_name, dns_type, dns_class, dns_transport, note, no_request)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21, ?22, ?23)",
+                ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 id.to_string(),
                 label,
@@ -942,6 +958,7 @@ impl Store {
                 record.dns.as_ref().map(|d| d.qclass),
                 record.dns.as_ref().map(|d| d.transport.as_str()),
                 record.note,
+                record.no_request,
             ],
         )?;
         if !added {
@@ -1006,11 +1023,11 @@ impl Store {
     /// # Errors
     ///
     /// SQLite's error.
-    pub fn page(&self, client: i64, query: &Query) -> Result<wire::Page, StoreError> {
+    pub fn page(&self, client: i64, query: &Query) -> Result<wire::ListedPage, StoreError> {
         let mut sql = String::from(
             "SELECT id, label, received_at, protocol, source, local, method, target, host, head,
                 head_truncated, body, body_truncated, length(raw), raw_sha256, sni, dns_name,
-                dns_type, dns_class, dns_transport, note
+                dns_type, dns_class, dns_transport, note, no_request
              FROM interactions WHERE client_id = ?",
         );
         let mut args: Vec<Value> = vec![Value::Integer(client)];
@@ -1049,7 +1066,7 @@ impl Store {
                 }
                 None => None,
             };
-            Ok(wire::Interaction {
+            let interaction = wire::Interaction {
                 id: r.get(0)?,
                 label: r.get(1)?,
                 received_at: rfc3339(from_micros(r.get(2)?)),
@@ -1068,16 +1085,20 @@ impl Store {
                 sni: r.get(15)?,
                 dns,
                 note: r.get(20)?,
+            };
+            Ok(wire::Listed {
+                interaction,
+                no_request: r.get(21)?,
             })
         })?;
         let mut interactions = rows.collect::<Result<Vec<_>, _>>()?;
         let next_after = if interactions.len() > query.limit {
             interactions.truncate(query.limit);
-            interactions.last().map(|i| i.id.clone())
+            interactions.last().map(|i| i.interaction.id.clone())
         } else {
             None
         };
-        Ok(wire::Page {
+        Ok(wire::ListedPage {
             interactions,
             next_after,
         })
@@ -1153,83 +1174,110 @@ fn dropped(ledger: Ledger<'_>, label: &str, outcome: Recorded) -> Result<Recorde
 mod tests {
     use super::*;
 
-    /// A bn-gwy8 (version 1) store opens as version 2, its rows kept.
+    /// A bn-gwy8 (version 1) or bn-bze7 (version 2) store opens as version
+    /// 3, its rows kept: a row from before reads as a request
+    /// (`no_request` false), and a handshake-only row can be stored.
     #[test]
-    fn a_version_1_store_is_migrated() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let data = dir.path().join("oob");
-        let now = OffsetDateTime::now_utc();
-        let mut store = Store::open(&data, true).expect("store");
-        store.add_client("a", now).expect("client");
-        let Minted::Label(label) = store.mint(1, None, now, u64::MAX).expect("mint") else {
-            panic!("store full");
-        };
-        drop(store);
-        let conn = Connection::open(data.join(DB_FILE)).expect("db");
-        for column in [
-            "sni",
-            "dns_name",
-            "dns_type",
-            "dns_class",
-            "dns_transport",
-            "note",
-        ] {
-            conn.execute_batch(&format!("ALTER TABLE interactions DROP COLUMN {column}"))
-                .expect("drop");
+    fn version_1_and_2_stores_are_migrated() {
+        for from in [1_i64, 2] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("oob");
+            let now = OffsetDateTime::now_utc();
+            let mut store = Store::open(&data, true).expect("store");
+            store.add_client("a", now).expect("client");
+            let Minted::Label(label) = store.mint(1, None, now, u64::MAX).expect("mint") else {
+                panic!("store full");
+            };
+            let bounds = Bounds {
+                per_label: 10,
+                cap: u64::MAX,
+            };
+            let old = Record {
+                label,
+                received_at: now,
+                source: "127.0.0.2:5353".parse().expect("addr"),
+                local: "127.0.0.1:80".parse().expect("addr"),
+                method: b"GET".to_vec(),
+                target: b"/".to_vec(),
+                host: None,
+                head: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+                head_truncated: false,
+                body: Vec::new(),
+                body_truncated: false,
+                raw: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+                protocol: Protocol::Http,
+                sni: None,
+                dns: None,
+                note: None,
+                no_request: false,
+            };
+            assert!(matches!(
+                store.record(&old, bounds),
+                Ok(Recorded::Stored(_))
+            ));
+            drop(store);
+            let conn = Connection::open(data.join(DB_FILE)).expect("db");
+            let v2 = [
+                "sni",
+                "dns_name",
+                "dns_type",
+                "dns_class",
+                "dns_transport",
+                "note",
+            ];
+            let dropped = if from == 1 { &v2[..] } else { &[] };
+            for column in std::iter::once(&"no_request").chain(dropped) {
+                conn.execute_batch(&format!("ALTER TABLE interactions DROP COLUMN {column}"))
+                    .expect("drop");
+            }
+            conn.pragma_update(None, "user_version", from)
+                .expect("version");
+            drop(conn);
+            let mut store = Store::open(&data, false).expect("migrated");
+            let version: i64 = store
+                .conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .expect("version");
+            assert_eq!(version, 3, "from {from}");
+            let record = Record {
+                label,
+                received_at: now,
+                source: "127.0.0.2:5353".parse().expect("addr"),
+                local: "127.0.0.1:443".parse().expect("addr"),
+                method: Vec::new(),
+                target: Vec::new(),
+                host: None,
+                head: Vec::new(),
+                head_truncated: false,
+                body: Vec::new(),
+                body_truncated: false,
+                raw: Vec::new(),
+                protocol: Protocol::Https,
+                sni: Some(format!("{label}.oob.test")),
+                dns: None,
+                note: None,
+                no_request: true,
+            };
+            assert!(matches!(
+                store.record(&record, bounds),
+                Ok(Recorded::Stored(_))
+            ));
+            let page = store
+                .page(
+                    1,
+                    &Query {
+                        limit: 10,
+                        ..Query::default()
+                    },
+                )
+                .expect("page");
+            let got: Vec<_> = page
+                .interactions
+                .iter()
+                .map(|i| (i.interaction.protocol.as_str(), i.no_request))
+                .collect();
+            assert_eq!(got, [("http", false), ("https", true)], "from {from}");
         }
-        conn.pragma_update(None, "user_version", 1).expect("v1");
-        drop(conn);
-        let mut store = Store::open(&data, false).expect("migrated");
-        let version: i64 = store
-            .conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .expect("version");
-        assert_eq!(version, 2);
-        let record = Record {
-            label,
-            received_at: now,
-            source: "127.0.0.2:5353".parse().expect("addr"),
-            local: "127.0.0.1:53".parse().expect("addr"),
-            method: Vec::new(),
-            target: Vec::new(),
-            host: None,
-            head: Vec::new(),
-            head_truncated: false,
-            body: Vec::new(),
-            body_truncated: false,
-            raw: vec![1, 2, 3],
-            protocol: Protocol::Dns,
-            sni: None,
-            dns: Some(DnsFields {
-                name: "x.oob.test".to_owned(),
-                qtype: 1,
-                qclass: 1,
-                transport: crate::dns::Transport::Udp,
-            }),
-            note: None,
-        };
-        let bounds = Bounds {
-            per_label: 10,
-            cap: u64::MAX,
-        };
-        assert!(matches!(
-            store.record(&record, bounds),
-            Ok(Recorded::Stored(_))
-        ));
-        let page = store
-            .page(
-                1,
-                &Query {
-                    limit: 10,
-                    ..Query::default()
-                },
-            )
-            .expect("page");
-        assert_eq!(page.interactions[0].protocol, "dns");
-        assert_eq!(
-            page.interactions[0].dns.as_ref().map(|d| d.name.as_str()),
-            Some("x.oob.test")
-        );
     }
 
     /// Every function in this file that writes to the database. Remote

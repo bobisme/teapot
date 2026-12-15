@@ -31,6 +31,7 @@
 
 pub mod api;
 pub mod cert;
+pub mod client_hello;
 pub mod delegation;
 pub mod dns;
 pub mod dns_listener;

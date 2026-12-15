@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use teapot_oob::cert::{Pin, SERVER_NAME, SuppliedError, pinned_client_config};
+use teapot_oob::client_hello;
 use teapot_oob::delegation::{Lookup, Resolve, SystemResolver};
 use teapot_oob::dns::{self, Name};
 use teapot_oob::dns_listener::DnsLimits;
@@ -144,6 +145,27 @@ impl Fixture {
         let (status, body, _) = self.api("POST", "/v1/labels", b"");
         assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
         serde_json::from_slice(&body).expect("minted")
+    }
+
+    /// The listing with the fields added after [`wire::Interaction`].
+    fn listed(&self) -> Vec<wire::Listed> {
+        let (status, body, _) = self.api("GET", "/v1/interactions", b"");
+        assert_eq!(status, 200);
+        serde_json::from_slice::<wire::ListedPage>(&body)
+            .expect("page")
+            .interactions
+    }
+
+    /// The listing once it holds `n` interactions (at most 10 s).
+    fn wait_for(&self, n: usize) -> Vec<wire::Listed> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let got = self.listed();
+            if got.len() >= n || Instant::now() > deadline {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn list(&self) -> Vec<wire::Interaction> {
@@ -878,6 +900,433 @@ fn https_with_a_supplied_certificate_records_the_sni() {
             .iter()
             .any(|l| l.role == "https" && l.addr == https.to_string())
     );
+}
+
+/// A fixture with `--https` on loopback and the pin of its certificate.
+fn https_fixture(limits: Limits) -> (Fixture, Pin, SocketAddr) {
+    let certs = tempfile::tempdir().expect("tempdir");
+    let (cert, key, pin) = test_cert(certs.path(), 0o600);
+    let domain = DomainConfig {
+        https: Some(HttpsConfig {
+            addr: "127.0.0.1:0".parse().expect("addr"),
+            cert,
+            key,
+        }),
+        ..domain_config()
+    };
+    let f = fixture_with(limits, &domain, Arc::new(NoSuch::default()));
+    let https = f.server().https().expect("https");
+    (f, pin, https)
+}
+
+/// A client that validates the certificate against no root at all, so it
+/// refuses every one, as a target refuses a certificate it does not trust.
+fn refusing_client() -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+    )
+}
+
+fn server_name(sni: &str) -> rustls::pki_types::ServerName<'static> {
+    rustls::pki_types::ServerName::try_from(sni.to_owned()).expect("name")
+}
+
+/// A handshake from [`TARGET`] with `sni`, which the client ends by
+/// refusing the certificate: no request is sent.
+fn refused_handshake(https: SocketAddr, sni: &str) {
+    let mut conn =
+        rustls::ClientConnection::new(refusing_client(), server_name(sni)).expect("client");
+    let mut sock = target_tcp(https);
+    let err = loop {
+        match conn.complete_io(&mut sock) {
+            Ok(_) if !conn.is_handshaking() => panic!("the certificate was accepted"),
+            Ok(_) => {}
+            Err(e) => break e,
+        }
+    };
+    assert!(
+        err.to_string().contains("certificate"),
+        "refused for another reason: {err}"
+    );
+}
+
+/// Reads `sock` until the server closes it; panics past `within`.
+fn closed_within(sock: &mut TcpStream, within: Duration) -> Duration {
+    let started = Instant::now();
+    sock.set_read_timeout(Some(within)).expect("timeout");
+    let mut buf = [0_u8; 4096];
+    loop {
+        match sock.read(&mut buf) {
+            Ok(0) => return started.elapsed(),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                return started.elapsed();
+            }
+            Err(e) => panic!("not closed within {within:?}: {e}"),
+        }
+    }
+}
+
+/// A handshake from [`TARGET`] that succeeds, then a close with no request.
+fn closed_after_handshake(https: SocketAddr, pin: Pin, sni: &str) {
+    let config = Arc::new(pinned_client_config(pin).expect("config"));
+    let mut conn = rustls::ClientConnection::new(config, server_name(sni)).expect("client");
+    let mut sock = target_tcp(https);
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).expect("handshake");
+    }
+    sock.shutdown(std::net::Shutdown::Write).expect("shutdown");
+    closed_within(&mut sock, Duration::from_secs(10));
+}
+
+/// bn-qmt1: a target that opens `https://<label>.<domain>/` and refuses the
+/// certificate sends no request, but its SNI proves the callback: one row,
+/// flagged `no_request`, charged like any other. A connection that sends a
+/// request is recorded by its request alone; an SNI that is no minted
+/// label under the domain leaves nothing, not even an unmatched count.
+#[test]
+fn a_handshake_with_a_label_sni_and_no_request_is_one_row() {
+    let (f, pin, https) = https_fixture(Limits::default());
+    let label = f.mint().label;
+    let closer = f.mint().label;
+    let requester = f.mint().label;
+    let first = if label.starts_with('a') { "b" } else { "a" };
+    let never = format!("{first}{}", &label[1..]);
+    for name in [
+        format!("{never}.oob.test"),
+        "www.oob.test".to_owned(),
+        "oob.test".to_owned(),
+        format!("{label}.elsewhere.test"),
+        format!("x.{label}.oob.test"),
+    ] {
+        refused_handshake(https, &name);
+    }
+    let sni = format!("{label}.oob.test");
+    let before = time::OffsetDateTime::now_utc();
+    refused_handshake(https, &sni);
+    let got = f.wait_for(1);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let row = &got[0];
+    let i = &row.interaction;
+    assert!(row.no_request);
+    assert_eq!(i.label, label);
+    assert_eq!(i.protocol, "https");
+    assert_eq!(i.sni.as_deref(), Some(sni.as_str()));
+    assert_eq!(i.source.parse::<SocketAddr>().expect("source").ip(), TARGET);
+    assert_eq!(i.local, https.to_string());
+    let at = time::OffsetDateTime::parse(
+        &i.received_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("time");
+    assert!(at >= before - Duration::from_millis(1), "{at} {before}");
+    assert_eq!(
+        (
+            i.method.as_str(),
+            i.target.as_str(),
+            i.head.as_str(),
+            i.body.as_str()
+        ),
+        ("", "", "", "")
+    );
+    assert_eq!(
+        (i.host.as_deref(), i.dns.as_ref(), i.note.as_deref()),
+        (None, None, None)
+    );
+    assert_eq!(i.raw_len, 0);
+    assert_eq!(f.raw(&i.id), (Vec::new(), sha_hex(b"")));
+    assert_eq!(
+        f.health().unmatched.requests,
+        0,
+        "a handshake is no request"
+    );
+
+    // The handshake succeeds, and the client closes with no request.
+    closed_after_handshake(https, pin, &format!("{closer}.oob.test"));
+    let got = f.wait_for(2);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[1].no_request);
+    assert_eq!(got[1].interaction.label, closer);
+
+    // A request follows the handshake: its row alone, no handshake row.
+    let sni = format!("{requester}.oob.test");
+    let config = Arc::new(pinned_client_config(pin).expect("config"));
+    let sent = format!("GET /x HTTP/1.1\r\nHost: {sni}\r\nConnection: close\r\n\r\n");
+    let reply = tls_exchange(
+        https,
+        config,
+        server_name(&sni),
+        sent.as_bytes(),
+        usize::MAX,
+    );
+    assert!(reply.starts_with(b"HTTP/1.1 200 OK"), "{reply:?}");
+    // The connection is over (the server closed it); give its end time to
+    // write a row it must not write.
+    std::thread::sleep(Duration::from_millis(300));
+    let got = f.listed();
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(!got[2].no_request);
+    assert_eq!(got[2].interaction.label, requester);
+    assert_eq!(got[2].interaction.target, "/x");
+    assert_eq!(f.raw(&got[2].interaction.id).0, sent.as_bytes());
+
+    // A reader that knows only `wire::Interaction` reads the same listing.
+    let old = f.list();
+    assert_eq!(old.len(), 3);
+    assert_eq!(old[0], got[0].interaction);
+    let (_, body, _) = f.api("GET", "/v1/interactions", b"");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    let flags: Vec<_> = json["interactions"]
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|i| i.get("no_request").cloned())
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            Some(serde_json::Value::Bool(true)),
+            Some(serde_json::Value::Bool(true)),
+            None
+        ]
+    );
+}
+
+/// bn-qmt1: handshake rows pass the per-label bound as every row does.
+#[test]
+fn handshake_rows_are_bounded_per_label() {
+    let limits = Limits {
+        per_label: 1,
+        ..Limits::default()
+    };
+    let (f, _, https) = https_fixture(limits);
+    let label = f.mint().label;
+    let sni = format!("{label}.oob.test");
+    refused_handshake(https, &sni);
+    assert_eq!(f.wait_for(1).len(), 1);
+    refused_handshake(https, &sni);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f.reached("per-label") == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(f.reached("per-label"), 1);
+    assert_eq!(f.listed().len(), 1);
+}
+
+/// A `ClientHello` handshake message, built by hand: `version` as its
+/// legacy version, the server name `sni`, and `signature_algorithms` only
+/// when `sig_algs`. `extra` is appended to the extensions as given, so a
+/// test can add a padding extension or break a length.
+fn hello_message(version: [u8; 2], sni: &str, sig_algs: bool, extra: &[u8]) -> Vec<u8> {
+    let u16_len = |n: usize| u16::try_from(n).expect("u16").to_be_bytes();
+    let mut ext = Vec::new();
+    let name = sni.as_bytes();
+    let mut list = vec![0];
+    list.extend_from_slice(&u16_len(name.len()));
+    list.extend_from_slice(name);
+    let mut sni_ext = u16_len(list.len()).to_vec();
+    sni_ext.extend_from_slice(&list);
+    for (ty, data) in [
+        (0_u16, sni_ext),
+        (10, vec![0, 4, 0, 0x1d, 0, 0x17]), // supported_groups: x25519, p256
+        (11, vec![1, 0]),                   // ec_point_formats: uncompressed
+    ] {
+        ext.extend_from_slice(&ty.to_be_bytes());
+        ext.extend_from_slice(&u16_len(data.len()));
+        ext.extend_from_slice(&data);
+    }
+    if sig_algs {
+        // signature_algorithms: ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256
+        ext.extend_from_slice(&[0, 13, 0, 6, 0, 4, 4, 3, 8, 4]);
+    }
+    ext.extend_from_slice(extra);
+    let mut body = version.to_vec();
+    body.extend_from_slice(&[7; 32]); // random
+    body.push(0); // no session id
+    // ECDHE-ECDSA and ECDHE-RSA AES-128-GCM, and two TLS 1.0 CBC suites.
+    body.extend_from_slice(&[0, 8, 0xc0, 0x2b, 0xc0, 0x2f, 0xc0, 0x09, 0xc0, 0x13]);
+    body.extend_from_slice(&[1, 0]); // null compression
+    body.extend_from_slice(&u16_len(ext.len()));
+    body.extend_from_slice(&ext);
+    let len = u32::try_from(body.len()).expect("len").to_be_bytes();
+    let mut message = vec![1, len[1], len[2], len[3]];
+    message.extend_from_slice(&body);
+    message
+}
+
+/// `message` in handshake records, cut before each offset in `cuts`.
+fn records(message: &[u8], version: [u8; 2], cuts: &[usize]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for &to in cuts.iter().chain(std::iter::once(&message.len())) {
+        let part = &message[from..to];
+        out.push(22);
+        out.extend_from_slice(&version);
+        out.extend_from_slice(&u16::try_from(part.len()).expect("u16").to_be_bytes());
+        out.extend_from_slice(part);
+        from = to;
+    }
+    out
+}
+
+/// Sends `bytes` from [`TARGET`], half-closes, and reads until the server
+/// closes, with no HTTP bytes ever sent.
+fn hello_then_close(https: SocketAddr, bytes: &[u8]) {
+    let mut sock = target_tcp(https);
+    sock.write_all(bytes).expect("send");
+    sock.shutdown(std::net::Shutdown::Write).expect("shutdown");
+    closed_within(&mut sock, Duration::from_secs(10));
+}
+
+/// bn-qmt1 review th-3izu3c: the SNI is read from the raw `ClientHello`,
+/// whatever rustls then makes of it. A TLS 1.2 hello without
+/// `signature_algorithms` and a TLS 1.0 hello, both refused by rustls
+/// before it picks a certificate, each still give one row, as does a hello
+/// split across two records.
+#[test]
+fn a_hello_rustls_refuses_still_records_its_sni() {
+    let (f, _, https) = https_fixture(Limits::default());
+    let cases = [
+        ("tls12-no-sig-algs", [3, 3], [3, 3], false, vec![]),
+        ("tls10", [3, 1], [3, 1], true, vec![]),
+        ("two-records", [3, 3], [3, 1], true, vec![40]),
+    ];
+    for (n, (case, version, record_version, sig_algs, cuts)) in cases.into_iter().enumerate() {
+        let label = f.mint().label;
+        let sni = format!("{label}.oob.test");
+        let message = hello_message(version, &sni, sig_algs, &[]);
+        hello_then_close(https, &records(&message, record_version, &cuts));
+        let got = f.wait_for(n + 1);
+        assert_eq!(got.len(), n + 1, "{case}: {got:?}");
+        let row = &got[n];
+        assert!(row.no_request, "{case}");
+        assert_eq!(row.interaction.label, label, "{case}");
+        assert_eq!(row.interaction.sni.as_deref(), Some(sni.as_str()), "{case}");
+    }
+}
+
+/// A TLS 1.2 hello for `sni` in 16 KiB records that are exactly `raw`
+/// bytes on the wire, a padding extension making up the size.
+fn sized_hello(sni: &str, raw: usize) -> Vec<u8> {
+    let wire = |pad: usize| {
+        let mut padding = vec![0, 21];
+        padding.extend_from_slice(&u16::try_from(pad).expect("u16").to_be_bytes());
+        padding.resize(4 + pad, 0);
+        let message = hello_message([3, 3], sni, true, &padding);
+        let cuts: Vec<usize> = (1..message.len().div_ceil(16_384))
+            .map(|i| i * 16_384)
+            .collect();
+        records(&message, [3, 3], &cuts)
+    };
+    let base = wire(0).len();
+    // Each padding byte adds one byte, and a new record adds five more.
+    let mut pad = raw.saturating_sub(base);
+    while wire(pad).len() > raw {
+        pad -= 1;
+    }
+    let bytes = wire(pad);
+    assert_eq!(bytes.len(), raw, "no padding gives exactly {raw} bytes");
+    bytes
+}
+
+/// bn-qmt1 review th-3izu3c, round 2: the read-ahead bound is rustls's own
+/// (`client_hello::MAX_HELLO`), so a hello rustls reads is recorded: one
+/// with 40 000 bytes of padding, and one of exactly the limit.
+#[test]
+fn a_hello_up_to_the_rustls_limit_records_its_sni() {
+    let (f, _, https) = https_fixture(Limits::default());
+    let label = f.mint().label;
+    let sni = format!("{label}.oob.test");
+    let mut padding = vec![0, 21];
+    padding.extend_from_slice(&40_000_u16.to_be_bytes());
+    padding.resize(4 + 40_000, 0);
+    let message = hello_message([3, 3], &sni, true, &padding);
+    let cuts: Vec<usize> = (1..message.len().div_ceil(16_384))
+        .map(|i| i * 16_384)
+        .collect();
+    hello_then_close(https, &records(&message, [3, 3], &cuts));
+    assert_eq!(f.wait_for(1).len(), 1, "40 000 bytes of padding");
+    hello_then_close(https, &sized_hello(&sni, client_hello::MAX_HELLO));
+    let got = f.wait_for(2);
+    assert_eq!(got.len(), 2, "at the limit: {got:?}");
+    assert!(
+        got.iter()
+            .all(|r| r.no_request && r.interaction.label == label)
+    );
+}
+
+/// bn-qmt1: a hello whose lengths do not add up, or one byte past rustls's
+/// limit, gives no row, and the listener goes on: a good hello afterwards
+/// is recorded.
+#[test]
+fn a_malformed_or_oversized_hello_gives_no_row() {
+    let (f, _, https) = https_fixture(Limits::default());
+    let label = f.mint().label;
+    let sni = format!("{label}.oob.test");
+    // One extension claims more bytes than the extensions hold.
+    let mut message = hello_message([3, 3], &sni, true, &[0, 21, 0, 9, 0]);
+    hello_then_close(https, &records(&message, [3, 3], &[]));
+    // The extensions' total length is one short.
+    message = hello_message([3, 3], &sni, true, &[]);
+    // The handshake header, version, random, session id, the suites and
+    // their length, compression: the extensions' length is next.
+    let at = 4 + 2 + 32 + 1 + 10 + 2;
+    let total = u16::from_be_bytes([message[at], message[at + 1]]) - 1;
+    message[at..at + 2].copy_from_slice(&total.to_be_bytes());
+    hello_then_close(https, &records(&message, [3, 3], &[]));
+    // A first record that is no handshake (an alert).
+    hello_then_close(https, &[21, 3, 3, 0, 2, 2, 40]);
+    // An SSLv2-compatible hello.
+    hello_then_close(https, &[0x80, 0x2e, 1, 3, 1, 0, 0x15, 0, 0, 0, 0x10]);
+    // One byte past the limit, which rustls refuses as well.
+    hello_then_close(https, &sized_hello(&sni, client_hello::MAX_HELLO + 1));
+    // The listener still records a good hello, and only it.
+    let good = hello_message([3, 3], &sni, true, &[]);
+    hello_then_close(https, &records(&good, [3, 3], &[]));
+    let got = f.wait_for(1);
+    std::thread::sleep(Duration::from_millis(300));
+    let got_after = f.listed();
+    assert_eq!(got_after.len(), 1, "{got_after:?}");
+    assert_eq!(got, got_after);
+    assert!(got[0].no_request);
+}
+
+/// bn-qmt1: a client that stalls in the handshake is cut at the handshake
+/// timeout, before or after its `ClientHello`; after it, its label SNI is
+/// still one row.
+#[test]
+fn a_stalled_handshake_is_cut_at_the_timeout() {
+    let timeout = Duration::from_secs(1);
+    let limits = Limits {
+        handshake_timeout: timeout,
+        ..Limits::default()
+    };
+    let (f, _, https) = https_fixture(limits);
+    let label = f.mint().label;
+    // Nothing at all.
+    let mut sock = target_tcp(https);
+    let took = closed_within(&mut sock, timeout + Duration::from_secs(5));
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    // A ClientHello with the label, then nothing.
+    let sni = format!("{label}.oob.test");
+    let mut conn =
+        rustls::ClientConnection::new(refusing_client(), server_name(&sni)).expect("client");
+    let mut hello = Vec::new();
+    conn.write_tls(&mut hello).expect("hello");
+    let mut sock = target_tcp(https);
+    sock.write_all(&hello).expect("send");
+    let took = closed_within(&mut sock, timeout + Duration::from_secs(5));
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    let got = f.wait_for(1);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].no_request);
+    assert_eq!(got[0].interaction.sni.as_deref(), Some(sni.as_str()));
+    assert_eq!(f.reached("https-handshake-ms"), 2);
 }
 
 #[test]
