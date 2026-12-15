@@ -646,8 +646,10 @@ pub enum Left {
 ///
 /// - percent-decoding (one round per step, of each run between control
 ///   bytes no codec reads past that holds an escape);
-/// - JSON: a text that is JSON (an object, an array or a string), or a
-///   `name=value` value that is, gives its unescaped strings and keys;
+/// - JSON: each string or key written between two quotes, wherever it is
+///   in the text (not only when the text is JSON whole: after a word, among
+///   junk, in a `name=value` value), that holds an escape and no raw
+///   control byte, gives its unescaped text (`Deep::json_strings`);
 /// - base64, either alphabet, padding optional, ASCII white space and
 ///   vertical tab inside a run skipped (MIME line breaks; the same bytes
 ///   percent-decoding never splits at): each run at least as long, without
@@ -682,13 +684,15 @@ pub fn left_in(request: Message<'_>, text: &str) -> Result<(), Left> {
         return Err(Left::Copy(copy.at.clone()));
     }
     let mut deep = Deep::new(text);
+    let mut roots: Vec<(String, Vec<u8>)> = Vec::new();
     places("request", &request, |base, bytes, _| {
-        deep.field(base, bytes, 0);
+        roots.push((base.to_owned(), bytes.to_vec()));
     });
     if let Some(body) = request.body {
         let body = &body[..body.len().min(MAX_BODY_SCAN)];
-        deep.field("request body", body, 0);
+        roots.push(("request body".to_owned(), body.to_vec()));
     }
+    deep.search(roots);
     if let Some(at) = deep.copy {
         return Err(Left::Copy(at));
     }
@@ -706,7 +710,11 @@ pub fn left_in(request: Message<'_>, text: &str) -> Result<(), Left> {
 pub const MAX_DECODE_DEPTH: usize = 8;
 
 /// The search of [`left_in`] for one known token's bytes, through every
-/// codec of its set; it stops at the first copy.
+/// codec of its set; it stops at the first copy. Breadth first: every place
+/// as it is, then everything one decoding step makes of them, and so on to
+/// [`MAX_DECODE_DEPTH`]. A text is searched once, at the least depth that
+/// reaches it, so the depth bound never cuts a text a shorter path reaches
+/// (a depth-first search, which met it first by a long path, did: bn-2dyp).
 struct Deep<'a> {
     /// The bytes looked for, each with what it is (`None`: the token).
     parts: Vec<(&'a [u8], Option<&'static str>)>,
@@ -715,8 +723,9 @@ struct Deep<'a> {
     min_run: usize,
     /// Decoded bytes made so far ([`MAX_DECODED`]).
     spent: usize,
-    /// Every decoded output searched already: one met again (another
-    /// path to the same bytes) is not searched or charged again.
+    /// Every text searched already: one met again (another path to the same
+    /// bytes) is not searched or charged again. The search goes one depth at
+    /// a time, so a text is first met at the least depth any path gives it.
     seen: std::collections::HashSet<Vec<u8>>,
     /// The first copy met, as [`Left::Copy`] names it.
     copy: Option<String>,
@@ -744,10 +753,6 @@ impl<'a> Deep<'a> {
         }
     }
 
-    const fn done(&self) -> bool {
-        self.copy.is_some()
-    }
-
     fn note(&mut self, gap: Gap) {
         self.gap.get_or_insert(gap);
     }
@@ -762,50 +767,59 @@ impl<'a> Deep<'a> {
         true
     }
 
-    /// Searches `bytes` at `base`, `depth` decoding steps in, then each
-    /// output of one more step, until no codec changes anything.
-    fn field(&mut self, base: &str, bytes: &[u8], depth: usize) {
-        if self.done() {
-            return;
-        }
-        if let Some(what) = self
-            .parts
-            .iter()
-            .find(|(part, _)| contains(bytes, part))
-            .map(|(_, what)| *what)
-        {
-            self.copy = Some(match (what, depth > 0) {
-                (None, false) => base.to_owned(),
-                (None, true) => format!("{base}, encoded"),
-                (Some(what), false) => format!("{base}, {what}"),
-                (Some(what), true) => format!("{base}, {what}, encoded"),
-            });
-            return;
-        }
-        let outputs = self.step(bytes, depth);
-        if outputs.is_empty() {
-            return;
-        }
-        if depth == MAX_DECODE_DEPTH {
-            // Still decoding at the last step: what it makes is not read.
-            self.note(Gap::TooDeep);
-            return;
-        }
-        for output in outputs {
-            if self.done() {
+    /// Searches every root (its place, its bytes), then what one decoding
+    /// step makes of each, and so on, until a copy is met, nothing decodes
+    /// any more, or a text still decodes at [`MAX_DECODE_DEPTH`] steps
+    /// ([`Gap::TooDeep`]: what it makes is not read).
+    fn search(&mut self, roots: Vec<(String, Vec<u8>)>) {
+        let bases: Vec<String> = roots.iter().map(|(base, _)| base.clone()).collect();
+        let mut level: Vec<(usize, Vec<u8>)> = roots
+            .into_iter()
+            .enumerate()
+            .map(|(place, (_, bytes))| (place, bytes))
+            .collect();
+        for depth in 0..=MAX_DECODE_DEPTH {
+            let mut next = Vec::new();
+            for (place, bytes) in level {
+                if self.seen.contains(&bytes) {
+                    continue;
+                }
+                if let Some(what) = self
+                    .parts
+                    .iter()
+                    .find(|(part, _)| contains(&bytes, part))
+                    .map(|(_, what)| *what)
+                {
+                    let base = &bases[place];
+                    self.copy = Some(match (what, depth > 0) {
+                        (None, false) => base.clone(),
+                        (None, true) => format!("{base}, encoded"),
+                        (Some(what), false) => format!("{base}, {what}"),
+                        (Some(what), true) => format!("{base}, {what}, encoded"),
+                    });
+                    return;
+                }
+                let outputs = self.step(&bytes, depth);
+                if !outputs.is_empty() {
+                    if depth == MAX_DECODE_DEPTH {
+                        self.note(Gap::TooDeep);
+                    } else {
+                        next.extend(outputs.into_iter().map(|output| (place, output)));
+                    }
+                }
+                self.seen.insert(bytes);
+            }
+            if next.is_empty() {
                 return;
             }
-            if self.seen.contains(&output) {
-                continue;
-            }
-            self.field(base, &output, depth + 1);
-            self.seen.insert(output);
+            level = next;
         }
     }
 
     /// One decoding step of `bytes` by every codec of the set: what each
-    /// one makes that differs from `bytes`, each output charged. The body
-    /// itself read as JSON (`depth` 0) is not charged: [`find`] reads it so.
+    /// one makes that differs from `bytes`, each output charged. The JSON
+    /// strings of a place as it is (`depth` 0) are not: [`find`] reads a
+    /// body that is JSON the same way, and they are at most the place.
     fn step(&mut self, bytes: &[u8], depth: usize) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         // Percent-decoding, one round, of each run between bytes that
@@ -816,7 +830,7 @@ impl<'a> Deep<'a> {
         // run's output; and decoded binary, with an escape by chance, costs
         // its short runs, not its length.
         for run in bytes.split(|&b| splits_percent(b)) {
-            if self.done() || !run.contains(&b'%') {
+            if !run.contains(&b'%') {
                 continue;
             }
             let text = String::from_utf8_lossy(run);
@@ -833,41 +847,80 @@ impl<'a> Deep<'a> {
                 }
             }
         }
-        // JSON: the whole text, and each `name=value` value, that is JSON.
+        // JSON strings, wherever they are in the text.
         self.json_strings(bytes, depth > 0, &mut out);
-        for value in bytes
-            .split(|b| matches!(b, b'&' | b';' | b'\n'))
-            .filter_map(|pair| pair.iter().position(|&b| b == b'=').map(|i| &pair[i + 1..]))
-        {
-            self.json_strings(value, true, &mut out);
-        }
         // Base64.
         self.base64(bytes, &mut out);
         out
     }
 
-    /// The unescaped strings and keys of `text` when it is JSON text (an
-    /// object, an array or a string).
+    /// The unescaped text of each JSON string literal in `text`, wherever
+    /// it is: no JSON parse, so a copy in `Bearer {"t":"\u0065..."}`, in a
+    /// `name=value` value, after a word or among junk is read like one in a
+    /// body that is JSON whole. A candidate holds an escape and no raw
+    /// control byte (RFC 8259 escapes them; and the binary a base64 run
+    /// decodes to, with its quotes and backslashes, is not read as a text
+    /// of strings, which would spend the whole decoded budget on noise); a
+    /// text with no escape reads as it is, so it is searched already.
+    ///
+    /// Three readings of the quotes, because the text around a string is
+    /// not JSON and says nothing true about which quote opens one:
+    ///
+    /// 1. As a JSON lexer does: a quote outside a string opens one, inside
+    ///    it a backslash escapes the next byte, a quote closes it. A byte
+    ///    before the string, a backslash too (the bytes a base64 word glued
+    ///    before the run decodes to), is junk and never escapes its quote.
+    /// 2. The same from after the first quote, which was a stray one
+    ///    (`5" pipe {...}`).
+    /// 3. Every quote ends one candidate and opens the next, escaped or not
+    ///    (a stray quote between strings; the strings that hold no escaped
+    ///    quote).
+    ///
+    /// Each reading is one pass whose candidates do not overlap, so the
+    /// outputs are at most three times `text` in all.
     fn json_strings(&mut self, text: &[u8], charged: bool, out: &mut Vec<Vec<u8>>) {
-        let first = text.iter().find(|&&b| !skipped_inside_run(b));
-        if !matches!(first, Some(b'{' | b'[' | b'"')) {
-            return;
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(text) else {
-            return;
+        let mut decoded: Vec<Vec<u8>> = Vec::new();
+        let mut known: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        let mut keep = |span: &[u8]| {
+            if span.contains(&b'\\') && !span.iter().any(|&c| c < 0x20) {
+                let one = json_unescape(span);
+                if known.insert(one.clone()) {
+                    decoded.push(one);
+                }
+            }
         };
-        let mut strings = Vec::new();
-        collect_strings(&value, &mut strings);
-        let total: usize = strings.iter().map(String::len).sum();
-        if charged && !self.charge(total) {
-            return;
+        let first = memchr::memchr(b'"', text);
+        for (start, escapes) in [
+            (0, true),
+            (first.map_or(text.len(), |q| q + 1), true),
+            (0, false),
+        ] {
+            let mut open: Option<usize> = None;
+            let mut i = start;
+            while i < text.len() {
+                match text[i] {
+                    b'\\' if escapes && open.is_some() => i += 1,
+                    b'"' => {
+                        if let Some(from) = open {
+                            keep(&text[from..i]);
+                        }
+                        // Reading 3 opens the next at every quote; the
+                        // lexer only after a close.
+                        open = if escapes && open.is_some() {
+                            None
+                        } else {
+                            Some(i + 1)
+                        };
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
         }
-        out.extend(
-            strings
-                .into_iter()
-                .map(String::into_bytes)
-                .filter(|s| s.as_slice() != text),
-        );
+        let total: usize = decoded.iter().map(Vec::len).sum();
+        if total > 0 && (!charged || self.charge(total)) {
+            out.extend(decoded);
+        }
     }
 
     /// Each base64 run of `view` (`base64_runs`) at least `min_run`
@@ -940,19 +993,56 @@ fn base64_runs(view: &[u8]) -> Vec<Vec<u8>> {
     runs
 }
 
-/// Every string and key of `value`, unescaped.
-fn collect_strings(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::String(s) => out.push(s.clone()),
-        Value::Array(items) => items.iter().for_each(|v| collect_strings(v, out)),
-        Value::Object(map) => {
-            for (k, v) in map {
-                out.push(k.clone());
-                collect_strings(v, out);
-            }
-        }
-        _ => {}
+/// `span` (the text between two quotes) as a JSON string reads it: `\n`,
+/// `\"`, `\/`, `\uXXXX` (a surrogate pair as one character, a lone one as
+/// U+FFFD) and the rest of the escapes of RFC 8259; any other escaped
+/// character is the character, and a `\u` not followed by four hex digits
+/// stays as it is. Lenient on purpose: the strictest reader of a text is not
+/// the only reader, so what a looser one would read is read too.
+fn json_unescape(span: &[u8]) -> Vec<u8> {
+    fn hex4(bytes: &[u8]) -> Option<u32> {
+        let digits = bytes.first_chunk::<4>()?;
+        digits
+            .iter()
+            .try_fold(0u32, |acc, &d| Some(acc << 4 | char::from(d).to_digit(16)?))
     }
+    let mut out = Vec::with_capacity(span.len());
+    let mut i = 0;
+    while i < span.len() {
+        let b = span[i];
+        if b != b'\\' || i + 1 == span.len() {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let escaped = span[i + 1];
+        i += 2;
+        match escaped {
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0c),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'u' => match hex4(&span[i..]) {
+                Some(mut unit) => {
+                    i += 4;
+                    if (0xD800..0xDC00).contains(&unit)
+                        && span[i..].starts_with(b"\\u")
+                        && let Some(low) = hex4(&span[i + 2..])
+                        && (0xDC00..0xE000).contains(&low)
+                    {
+                        unit = 0x1_0000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+                        i += 6;
+                    }
+                    let c = char::from_u32(unit).unwrap_or('\u{FFFD}');
+                    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                None => out.extend_from_slice(b"\\u"),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Base64 characters of either alphabet as bytes, from the first: each
@@ -2455,6 +2545,133 @@ mod tests {
             out
         });
         assert_eq!(in_body(&t, &format!("token={hex}")), Ok(()));
+    }
+
+    /// `t` with every character a `\uXXXX` escape: the text of a JSON string
+    /// that holds the token and shows no byte of it before it is unescaped.
+    fn json_escaped(t: &str) -> String {
+        t.chars().fold(String::new(), |mut out, c| {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+            out
+        })
+    }
+
+    /// bn-2dyp (property test `token_guard_props`): a JSON string is read
+    /// wherever it is in a text, not only when the whole text, or a
+    /// `name=value` value, is JSON. The test found `Bearer {"t":"\u0065.."}`,
+    /// a path segment `"\u0065.."`, and the same behind base64 or percent
+    /// with a word before it, all accepted.
+    #[test]
+    fn a_json_string_is_read_wherever_it_is_in_the_text() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        let t = deep_token();
+        let json = format!(r#"{{"access_token":"{}","x":1}}"#, json_escaped(&t));
+        let escaped_string = format!("\"{}\"", json_escaped(&t));
+        let in_header = |value: String| {
+            let placed = headers(&[("Authorization", &value)]);
+            left_in(request(&placed, Some(b"/me"), None), &t)
+        };
+        for (what, value) in [
+            ("after a word", format!("Bearer {json}")),
+            ("before a word", format!("{json} extra")),
+            ("among junk", format!("a1 ;; {json} }}{{ \\ z")),
+            ("a string alone", format!("Bearer {escaped_string}")),
+            ("glued", format!("tok{json}")),
+            (
+                "behind base64 after a word",
+                format!("Bearer {}", STANDARD.encode(&json)),
+            ),
+            (
+                "behind base64 and a word",
+                format!("{} extra", STANDARD.encode(&json)),
+            ),
+            (
+                "behind percent after a word",
+                format!("Bearer {}", percent_all(json.as_bytes())),
+            ),
+            ("in a cookie", format!("a=1; sid={json}; z=2")),
+            // A stray quote before it, an odd number of quotes in all.
+            ("after a stray quote", format!(r#"5" pipe {json}"#)),
+            // A backslash right before the opening quote, from text or from
+            // the bytes a base64 word before the run decodes to (`A_Bc` is
+            // 03 F0 5C): the quote is not escaped, it is not in a string.
+            ("after a backslash", format!(r"x\{json}")),
+            (
+                "behind a base64 word ending in a backslash",
+                format!("A_Bc\t{}", STANDARD.encode(&escaped_string)),
+            ),
+            // The escaped quote of a string inside a string.
+            (
+                "inside another string",
+                format!(
+                    r#"{{"x":"{}"}}"#,
+                    json.replace('\\', "\\\\").replace('"', "\\\"")
+                ),
+            ),
+        ] {
+            assert_eq!(
+                in_header(value),
+                copy("request header authorization, encoded"),
+                "{what}"
+            );
+        }
+        // The same in the path, where a segment has no name or value.
+        let placed = headers(&[]);
+        let path = format!("/v1/{escaped_string}/me");
+        assert_eq!(
+            left_in(request(&placed, Some(path.as_bytes()), None), &t),
+            copy("request path, encoded")
+        );
+        // Nothing is invented: a text with quotes and backslashes and no
+        // token, and escapes that are not one, are accepted.
+        for clean in [
+            r#"say "hi\n" and "bye\u00zz" then \" \\ "#,
+            r#"{"a":"\u0041\u0042","b":["\n","\/"]}"#,
+            "\"\\ud800\"",
+        ] {
+            assert_eq!(in_header(clean.to_owned()), Ok(()), "{clean}");
+        }
+        // A raw control byte is no JSON string: the binary a base64 run of
+        // noise decodes to is not read as strings (the 1 MiB test above).
+        assert_eq!(in_header(format!("\"\x01{}\"", json_escaped(&t))), Ok(()));
+    }
+
+    /// `json_unescape` reads what RFC 8259 says, a surrogate pair as one
+    /// character, and leaves what is not an escape.
+    #[test]
+    fn a_json_string_unescapes_as_json_does() {
+        let got = json_unescape(br#"a\"b\\c\/d\n\t\u0041\ud83d\ude00\ud800x\q\u12"#);
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            "a\"b\\c/d\n\tA\u{1f600}\u{fffd}xq\\u12"
+        );
+    }
+
+    /// bn-2dyp (property test `token_guard_props`): one decoded text met
+    /// again by a shorter path is searched again. The first visit, eight
+    /// steps in, was cut by the depth bound; remembering it as done made the
+    /// shorter path skip it, so a copy eight steps from the second place
+    /// was named unchecked instead of found.
+    #[test]
+    fn a_text_met_again_at_a_shallower_depth_is_searched_again() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        let t = deep_token();
+        let layers = |n: usize| (0..n).fold(t.clone(), |text, _| STANDARD.encode(&text));
+        // `x-a` holds 15 layers: the text of 7 layers is met at the eighth
+        // step. `x-b` holds 8: the same text is met at the first.
+        let placed = headers(&[("X-A", &layers(15)), ("X-B", &layers(8))]);
+        assert_eq!(
+            left_in(request(&placed, Some(b"/"), None), &t),
+            copy("request header x-b, encoded")
+        );
+        // The deeper one alone is still too deep.
+        let placed = headers(&[("X-A", &layers(15))]);
+        assert_eq!(
+            left_in(request(&placed, Some(b"/"), None), &t),
+            Err(Left::Unchecked(Gap::TooDeep))
+        );
     }
 
     /// bn-1hvi review cr-1z5my4 (th-3u5h83): a field shown never holds a
