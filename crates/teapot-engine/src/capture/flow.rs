@@ -21,8 +21,10 @@
 //! a flow that never got a store ID is [`FlowRef::Uncaptured`]. Every flow
 //! is published, captured or not.
 //!
-//! With nobody subscribed, a record costs one atomic load more than the
-//! recorder alone: the summary is not built and nothing is allocated.
+//! With nobody subscribed, a record costs one atomic load and the summary's
+//! construction (small and `Copy`, except a tag's text) more than the
+//! recorder alone. The load is made after the record is queued, never
+//! before (`FlowCapture::publish`).
 //!
 //! Owner: bn-32s.
 
@@ -140,12 +142,10 @@ impl<S: RecordSink + Marks + Clone> FlowCapture<S> {
         event: CaptureEvent,
         give_up: G,
     ) -> Recorded {
-        // Built only when someone listens: the fast path allocates nothing.
-        let transition = if self.bus.is_active() {
-            transition(&event)
-        } else {
-            None
-        };
+        // Built before the record is queued (the event moves into the
+        // recorder) whether or not anyone listens: whether anyone listens is
+        // read only after the record is queued (below, bn-26q2).
+        let transition = transition(&event);
         let start = matches!(event, CaptureEvent::Start(_));
         let recorded = self.recorder.record_with(event, give_up).await;
         if start && self.flow.is_none() {
@@ -154,13 +154,7 @@ impl<S: RecordSink + Marks + Clone> FlowCapture<S> {
                 FlowRef::Stored,
             ));
         }
-        if let (Some(transition), Some(flow)) = (transition, self.flow) {
-            let mark = match recorded {
-                Recorded::Captured => self.marks.as_ref().and_then(Marks::mark),
-                Recorded::Uncaptured | Recorded::Skipped | Recorded::Cut => None,
-            };
-            self.bus.publish_flow(flow, transition, mark);
-        }
+        self.publish(transition, recorded);
         recorded
     }
 
@@ -172,20 +166,35 @@ impl<S: RecordSink + Marks + Clone> FlowCapture<S> {
         last: CaptureEvent,
         give_up: G,
     ) -> Recorded {
-        let transition = if self.bus.is_active() {
-            transition(&last)
-        } else {
-            None
-        };
+        let transition = transition(&last);
         let recorded = self.recorder.record_final(events, last, give_up).await;
-        if let (Some(transition), Some(flow)) = (transition, self.flow) {
-            let mark = match recorded {
-                Recorded::Captured => self.marks.as_ref().and_then(Marks::mark),
-                Recorded::Uncaptured | Recorded::Skipped | Recorded::Cut => None,
-            };
-            self.bus.publish_flow(flow, transition, mark);
-        }
+        self.publish(transition, recorded);
         recorded
+    }
+
+    /// Publishes `transition` of an event just recorded (`recorded`), with
+    /// the commit mark of what the store has queued.
+    ///
+    /// Whether anyone listens is read here, after the record was queued and
+    /// before the mark is taken, never before the record: a tail that
+    /// subscribes takes its own mark after it subscribed, so it waits for
+    /// every record queued before that mark and is published every event
+    /// published after it. A record queued after a listener was last looked
+    /// for but before the tail's mark is in neither, and its flow is lost to
+    /// that tail (bn-26q2: a flow finished while the tail subscribed, with
+    /// the proxy's thread not scheduled between the check and the queue).
+    fn publish(&self, transition: Option<FlowTransition>, recorded: Recorded) {
+        let (Some(transition), Some(flow)) = (transition, self.flow) else {
+            return;
+        };
+        if !self.bus.is_active() {
+            return;
+        }
+        let mark = match recorded {
+            Recorded::Captured => self.marks.as_ref().and_then(Marks::mark),
+            Recorded::Uncaptured | Recorded::Skipped | Recorded::Cut => None,
+        };
+        self.bus.publish_flow(flow, transition, mark);
     }
 
     /// Record and wait for a store commit before advertising a readable row.
@@ -339,6 +348,104 @@ fn cut(text: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::cut;
+
+    /// bn-26q2: a tail subscribes while a flow's end is being queued (the
+    /// proxy's thread was not scheduled between its look for listeners and
+    /// the queue). The tail's replay mark is taken after it subscribed, so
+    /// the end is queued after it: the end must be published.
+    #[test]
+    fn an_event_recorded_while_a_listener_subscribes_is_published_to_it() {
+        use super::{FlowCapture, Marks};
+        use crate::capture::bus::{BusConfig, EventBus, EventKind, FlowRef, FlowTransition, Item};
+        use crate::obs::counters::Counters;
+        use crate::pipeline::capture::{CaptureEvent, RecordSink, SinkClosed};
+        use std::future::{Future, ready};
+        use std::sync::{Arc, Mutex, PoisonError};
+        use teapot_core::flow::FlowId;
+        use teapot_core::flow::{Origin, Provenance};
+        use teapot_store::queue::CommitMark;
+        use teapot_store::record::{FlowStart, Record};
+        use time::macros::datetime;
+
+        use crate::capture::notify::Subscription;
+
+        /// Takes a listener on the bus as the first record is queued.
+        #[derive(Clone)]
+        struct Late {
+            bus: EventBus,
+            listener: Arc<Mutex<Option<Subscription>>>,
+        }
+
+        impl RecordSink for Late {
+            fn start_flow(
+                &self,
+                _: FlowStart,
+            ) -> impl Future<Output = Result<FlowId, SinkClosed>> + Send + '_ {
+                ready(Ok(FlowId(7)))
+            }
+
+            fn send(&self, _: Record) -> impl Future<Output = Result<(), SinkClosed>> + Send + '_ {
+                let mut listener = self.listener.lock().unwrap_or_else(PoisonError::into_inner);
+                listener.get_or_insert_with(|| self.bus.subscribe());
+                drop(listener);
+                ready(Ok(()))
+            }
+        }
+
+        impl Marks for Late {
+            fn mark(&self) -> Option<CommitMark> {
+                None
+            }
+
+            fn watch(&self, _: &EventBus) {}
+        }
+
+        let bus = EventBus::new(BusConfig::default(), Counters::shared());
+        let sink = Late {
+            bus: bus.clone(),
+            listener: Arc::default(),
+        };
+        let mut capture = FlowCapture::new(
+            Some(sink.clone()),
+            Arc::new(crate::pipeline::capture::CaptureCounters::default()),
+            &bus,
+        );
+        let start = CaptureEvent::Start(Box::new(FlowStart {
+            http_version: None,
+            h2_stream: None,
+            origin: Origin::Proxy,
+            provenance: Provenance::Relayed,
+            parent: None,
+            started_at: datetime!(2026-12-15 12:00 UTC),
+            destination: None,
+            connection: Box::default(),
+        }));
+        let mut task = std::pin::pin!(async {
+            capture.record(start, std::future::pending()).await;
+            capture
+                .record(CaptureEvent::Tag("late".to_owned()), std::future::pending())
+                .await;
+        });
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(task.as_mut().poll(&mut cx).is_ready());
+        // Nobody listened when the start was recorded; the listener came in
+        // while the tag was being queued.
+        let mut listener = sink
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .expect("the tag's record was queued");
+        let Some(Item::Event(event)) = listener.try_recv() else {
+            panic!("the listener that joined while the tag was queued saw nothing");
+        };
+        assert!(matches!(
+            event.kind,
+            EventKind::Flow(flow)
+                if flow.flow == FlowRef::Stored(FlowId(7))
+                    && matches!(flow.transition, FlowTransition::Tagged(ref tag) if tag == "late")
+        ));
+    }
 
     #[test]
     fn durable_record_refuses_when_capture_is_off() {

@@ -23,8 +23,11 @@ use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::project::ProjectDir;
 use teapot_testbed::server::Testbed;
 
-/// A hang guard for every wait in this file, not a performance bound.
-const GUARD: Duration = Duration::from_secs(60);
+// No wait in this file has a deadline of its own (bn-26q2): each waits for the
+// event it needs, and ends when that can no longer happen (a channel whose
+// sender has gone, a closed connection). A wall-clock deadline fails a test
+// whose event is only late, on a machine under load. The hang guard is
+// nextest's `slow-timeout` (`.config/nextest.toml`).
 
 struct Running {
     started: Started,
@@ -59,7 +62,7 @@ impl Running {
                 tx.send(started.clone()).expect("send started");
             })
         });
-        let started = rx.recv_timeout(GUARD).expect("the engine started");
+        let started = rx.recv().expect("the engine started");
         Self { started, thread }
     }
 
@@ -88,7 +91,6 @@ impl Running {
     /// One GET through the proxy; the reply's status.
     fn get(&self, origin: SocketAddr, path: &str) -> String {
         let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
@@ -104,9 +106,9 @@ impl Running {
     }
 
     /// `flows list --count` until `n` flows are stored (commits are
-    /// batched). A hang guard of about 60 s.
+    /// batched).
     fn wait_for(&self, n: u64) {
-        for _ in 0..600 {
+        loop {
             let env = self
                 .socket("flows.list", &json!({"count": true}))
                 .expect("count");
@@ -115,7 +117,6 @@ impl Running {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        panic!("{n} flows were never stored");
     }
 
     fn stop(self) {
@@ -319,7 +320,7 @@ struct Live {
 impl ItemSink for Live {
     fn send(&mut self, item: Value) -> Result<(), StreamClosed> {
         if let Some(gate) = self.gate.take() {
-            gate.recv_timeout(GUARD).map_err(|_| StreamClosed)?;
+            gate.recv().map_err(|_| StreamClosed)?;
         }
         self.tx.send(item).map_err(|_| StreamClosed)
     }
@@ -365,7 +366,7 @@ fn tail_with_a_noise_filter_sends_only_the_flows_of_that_class() {
     engine.get(origin, "/hello");
     engine.get(origin, "/status?code=204");
     engine.get(origin, "/hello");
-    let next = |rx: &Receiver<Value>| rx.recv_timeout(GUARD).expect("a live item");
+    let next = |rx: &Receiver<Value>| rx.recv().expect("a live item");
     for want in [1, 3] {
         let item = next(&hidden);
         assert_eq!(
@@ -415,10 +416,12 @@ fn tail_receives_flows_as_they_happen_and_ends_when_the_engine_stops() {
         engine.get(origin, "/status?code=204");
         // The tail sends each matching flow when it finishes, before the
         // next request is made.
-        // Fail here, never join the tail: it ends only when the engine stops,
-        // so a join while the engine runs never returns (bn-3g23).
-        let Ok(item) = items.recv_timeout(GUARD) else {
-            panic!("no live item for flow {} within the guard", n * 2 - 1);
+        // Wait for the item, never join the tail: it ends only when the
+        // engine stops, so a join while the engine runs never returns
+        // (bn-3g23). The wait ends with the tail's thread, which drops the
+        // sender.
+        let Ok(item) = items.recv() else {
+            panic!("the tail ended before a live item for flow {}", n * 2 - 1);
         };
         assert_eq!(item["item"], "flow", "{item}");
         assert_eq!(item["id"], n * 2 - 1, "{item}");
@@ -454,7 +457,7 @@ fn tail_survives_a_reader_that_stops_reading() {
     let mut got = Vec::new();
     let mut gaps = Vec::new();
     while got.len() < 20 && gaps.is_empty() {
-        let item = items.recv_timeout(GUARD).expect("an item");
+        let item = items.recv().expect("an item");
         match item["item"].as_str() {
             Some("flow") => got.push(item["id"].as_u64().expect("id")),
             _ => gaps.push(item),
