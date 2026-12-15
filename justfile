@@ -40,6 +40,26 @@ lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
+# bn-15k3p: clippy on each workspace crate alone, with the lint config of `lint`.
+# `lint` runs the whole workspace, where cargo unifies features, so a lint that
+# depends on a feature (a `cfg(not(feature = ..))` twin, `const fn` under
+# `count-steps`) can pass there and fail for `cargo clippy -p <crate>`. This
+# runs every crate on its own and lists the ones that fail. Not part of `check`:
+# twelve separate clippy runs are slow (about one minute warm). Run it after a
+# change that touches a `cfg(feature)` item or a crate's features.
+lint-crates:
+    #!/usr/bin/env bash
+    set -u
+    failed=()
+    for crate in $(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[].name'); do
+        echo "== cargo clippy -p $crate"
+        cargo clippy -p "$crate" --all-targets --locked -- -D warnings || failed+=("$crate")
+    done
+    if [ "${#failed[@]}" -ne 0 ]; then
+        echo "lint-crates: clippy failed for: ${failed[*]}" >&2
+        exit 1
+    fi
+
 # The tests and doctests: the second half of `check`.
 # bn-1nnn: every recipe that runs tests runs them under scripts/test-tmp.sh:
 # TMPDIR on disk in target/tmp (through a short symlink, for the sockets'

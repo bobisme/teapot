@@ -851,24 +851,28 @@ pub mod stall {
 }
 
 #[cfg(not(any(test, feature = "test-hooks")))]
+// bn-15k3p: the items are `pub`, not `pub(crate)`. The module is already
+// crate-private, so `pub(crate)` on them is `clippy::redundant_pub_crate`, and
+// `cargo clippy -p teapot` builds the engine without `test-hooks`, which
+// reaches this twin.
 pub(crate) mod stall {
-    pub(crate) const fn held(_: usize) -> bool {
+    pub const fn held(_: usize) -> bool {
         false
     }
 
-    pub(crate) const fn poll_held(_: &std::task::Context<'_>) -> bool {
+    pub const fn poll_held(_: &std::task::Context<'_>) -> bool {
         false
     }
 
-    pub(crate) const fn poll_held_for(_: usize, _: &std::task::Context<'_>) -> bool {
+    pub const fn poll_held_for(_: usize, _: &std::task::Context<'_>) -> bool {
         false
     }
 
-    pub(crate) const fn on() -> bool {
+    pub const fn on() -> bool {
         false
     }
 
-    pub(crate) async fn end_room<F: std::future::Future>(_: bool, send: F) -> F::Output {
+    pub async fn end_room<F: std::future::Future>(_: bool, send: F) -> F::Output {
         send.await
     }
 }
