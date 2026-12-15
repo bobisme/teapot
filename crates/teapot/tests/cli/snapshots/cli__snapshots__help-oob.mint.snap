@@ -43,8 +43,11 @@ Global options:
 
 Asks the project's interaction server for a new label (128 random bits, never
 reused) and records it in the project with what it is for: --purpose, and the
---job, --check, --flow and --point it belongs to, when given. Returns the label
-and the callback URL to put in a payload.
+--job, --check, --flow and --point it belongs to, when given.
+
+Returns the label and every callback name the server gives to put in a payload:
+the HTTP URL, and with a domain the label's host URL, the HTTPS URL and the DNS
+name (each absent when the server has no such listener).
 
 The server binds the label to this project's client, and the project keeps it,
 so `oob poll` collects its interactions for this project only. A server at its

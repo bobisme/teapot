@@ -84,7 +84,7 @@ pub const PER_LABEL: &str = "per-label";
 pub const STORE_BYTES: &str = "store-bytes";
 
 /// The schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -129,7 +129,8 @@ CREATE TABLE interactions (
     dns_transport TEXT,
     note TEXT,
     no_request INTEGER NOT NULL DEFAULT 0,
-    source_verified INTEGER NOT NULL DEFAULT 0
+    source_verified INTEGER NOT NULL DEFAULT 0,
+    request_unmatched INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX interactions_client ON interactions (client_id, id);
 CREATE INDEX interactions_label ON interactions (label, id);
@@ -143,7 +144,7 @@ CREATE TABLE unmatched (
     source_verified INTEGER
 );
 CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
-PRAGMA user_version = 5;
+PRAGMA user_version = 6;
 ";
 
 /// From version 1 (bn-gwy8) to 2 (bn-bze7): the HTTPS and DNS fields of an
@@ -187,6 +188,15 @@ const MIGRATE_V5: &str = "
 ALTER TABLE unmatched ADD COLUMN protocol TEXT;
 ALTER TABLE unmatched ADD COLUMN source_verified INTEGER;
 PRAGMA user_version = 5;
+";
+
+/// From version 5 to 6 (bn-gg3q): the flag of an HTTPS handshake whose SNI
+/// carried a label and whose connection then sent a request with no known
+/// label (`wire::Interaction::request_unmatched`). The rows already there
+/// take 0: no such row was written before.
+const MIGRATE_V6: &str = "
+ALTER TABLE interactions ADD COLUMN request_unmatched INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 6;
 ";
 
 /// Why the store could not do something.
@@ -448,6 +458,10 @@ pub struct DnsFields {
 
 /// One request to record.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is its own fact about the interaction, one column each"
+)]
 pub struct Record {
     /// The label it carried.
     pub label: Label,
@@ -485,6 +499,11 @@ pub struct Record {
     /// on a connection that sent no request. The request fields and `raw`
     /// are empty.
     pub no_request: bool,
+    /// For HTTPS (bn-gg3q): a handshake whose SNI carried the label, on a
+    /// connection whose request carried no known label (that request is
+    /// counted unmatched). The request fields and `raw` are empty, but
+    /// `host` (the request's `Host`) and `note`.
+    pub request_unmatched: bool,
 }
 
 impl Record {
@@ -782,7 +801,7 @@ impl Store {
                 }
                 conn.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} COMMIT;"))?;
             }
-            1..=4 => {
+            1..=5 => {
                 // Again inside the write lock: another process may have
                 // migrated meanwhile.
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -799,9 +818,12 @@ impl Store {
                 if (1..=4).contains(&now) {
                     tx.execute_batch(MIGRATE_V5)?;
                 }
+                if (1..=5).contains(&now) {
+                    tx.execute_batch(MIGRATE_V6)?;
+                }
                 tx.commit()?;
             }
-            5 => {}
+            6 => {}
             _ => return Err(StoreError::Version(db)),
         }
         let mut store = Self {
@@ -827,7 +849,7 @@ impl Store {
     /// works while `serve` holds the store (WAL readers do not block it; a
     /// lock wait is [`BUSY_TIMEOUT`]).
     ///
-    /// A store of an older schema (1 to 4) is read as it is: a reader
+    /// A store of an older schema (1 to 5) is read as it is: a reader
     /// ([`Store::clients`], [`Store::unmatched_rows`]) tolerates a column
     /// the schema lacks. A store of a newer schema, or one that is not ours,
     /// is refused ([`StoreError::Newer`], [`StoreError::Version`]). The
@@ -944,7 +966,11 @@ impl Store {
     ///
     /// [`StoreError::BadClientName`], [`StoreError::ClientExists`],
     /// [`StoreError::Random`] or SQLite's error.
-    pub fn add_client(&mut self, name: &str, now: OffsetDateTime) -> Result<String, StoreError> {
+    pub fn add_client(
+        &mut self,
+        name: &str,
+        now: OffsetDateTime,
+    ) -> Result<crate::secret::Secret, StoreError> {
         check_client_name(name)?;
         let (secret, hash) = secret::generate().ok_or(StoreError::Random)?;
         let added = self.conn.execute(
@@ -1134,9 +1160,9 @@ impl Store {
             "INSERT INTO interactions (id, label, client_id, received_at, protocol, source, local,
                 method, target, host, head, head_truncated, body, body_truncated, raw, raw_sha256,
                 size, sni, dns_name, dns_type, dns_class, dns_transport, note, no_request,
-                source_verified)
+                source_verified, request_unmatched)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
                 id.to_string(),
                 label,
@@ -1163,6 +1189,7 @@ impl Store {
                 record.note,
                 record.no_request,
                 record.source_verified(),
+                record.request_unmatched,
             ],
         )?;
         if !added {
@@ -1243,11 +1270,12 @@ impl Store {
     /// # Errors
     ///
     /// SQLite's error.
-    pub fn page(&self, client: i64, query: &Query) -> Result<wire::ListedPage, StoreError> {
+    pub fn page(&self, client: i64, query: &Query) -> Result<wire::Page, StoreError> {
         let mut sql = String::from(
             "SELECT id, label, received_at, protocol, source, local, method, target, host, head,
                 head_truncated, body, body_truncated, length(raw), raw_sha256, sni, dns_name,
-                dns_type, dns_class, dns_transport, note, no_request, source_verified
+                dns_type, dns_class, dns_transport, note, no_request, source_verified,
+                request_unmatched
              FROM interactions WHERE client_id = ?",
         );
         let mut args: Vec<Value> = vec![Value::Integer(client)];
@@ -1271,7 +1299,31 @@ impl Store {
         args.push(Value::Integer(to_i64(query.limit as u64 + 1)));
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
-            let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+            // bn-gg3q: every text field made from a target's bytes goes
+            // through `wire::escaped` within its wire bound, and a field
+            // cut to fit is named in `cut`; so no row is past what the
+            // client accepts (review th-3hyrce). The DNS name is already
+            // escaped (`dns::Name::presentation`) and within its bound by
+            // construction (`wire::MAX_DNS_NAME_TEXT`).
+            let mut cut = Vec::new();
+            let mut text = |name: &str, bytes: &[u8], most: usize| {
+                let (text, was_cut) = wire::escaped(bytes, most);
+                if was_cut {
+                    cut.push(name.to_owned());
+                }
+                text
+            };
+            let method = text("method", &r.get::<_, Vec<u8>>(6)?, wire::MAX_METHOD_TEXT);
+            let target = text("target", &r.get::<_, Vec<u8>>(7)?, wire::MAX_TARGET_TEXT);
+            let host = r
+                .get::<_, Option<Vec<u8>>>(8)?
+                .map(|h| text("host", &h, wire::MAX_HOST_TEXT));
+            let sni = r
+                .get::<_, Option<String>>(15)?
+                .map(|s| text("sni", s.as_bytes(), wire::MAX_SNI_TEXT));
+            let note = r
+                .get::<_, Option<String>>(20)?
+                .map(|n| text("note", n.as_bytes(), wire::MAX_NOTE_TEXT));
             let digest: Vec<u8> = r.get(14)?;
             let dns = match r.get::<_, Option<String>>(16)? {
                 Some(name) => {
@@ -1286,40 +1338,39 @@ impl Store {
                 }
                 None => None,
             };
-            let interaction = wire::Interaction {
+            Ok(wire::Interaction {
                 id: r.get(0)?,
                 label: r.get(1)?,
                 received_at: rfc3339(from_micros(r.get(2)?)),
                 protocol: r.get(3)?,
                 source: r.get(4)?,
                 local: r.get(5)?,
-                method: text(r.get(6)?),
-                target: text(r.get(7)?),
-                host: r.get::<_, Option<Vec<u8>>>(8)?.map(text),
+                method,
+                target,
+                host,
                 head: STANDARD.encode(r.get::<_, Vec<u8>>(9)?),
                 head_truncated: r.get(10)?,
                 body: STANDARD.encode(r.get::<_, Vec<u8>>(11)?),
                 body_truncated: r.get(12)?,
                 raw_len: to_u64(r.get(13)?),
                 raw_sha256: crate::hex(&digest),
-                sni: r.get(15)?,
+                sni,
                 dns,
-                note: r.get(20)?,
-            };
-            Ok(wire::Listed {
-                interaction,
+                note,
                 no_request: r.get(21)?,
-                source_verified: r.get(22)?,
+                source_verified: Some(r.get(22)?),
+                request_unmatched: r.get(23)?,
+                cut,
             })
         })?;
         let mut interactions = rows.collect::<Result<Vec<_>, _>>()?;
         let next_after = if interactions.len() > query.limit {
             interactions.truncate(query.limit);
-            interactions.last().map(|i| i.interaction.id.clone())
+            interactions.last().map(|i| i.id.clone())
         } else {
             None
         };
-        Ok(wire::ListedPage {
+        Ok(wire::Page {
             interactions,
             next_after,
         })
@@ -1416,6 +1467,7 @@ mod tests {
             dns: None,
             note: None,
             no_request: false,
+            request_unmatched: false,
         }
     }
 
@@ -1451,15 +1503,20 @@ mod tests {
         "note",
     ];
 
-    /// A bn-gwy8 (version 1), bn-bze7 (version 2), bn-qmt1 (version 3) or
-    /// bn-1at0 (version 4) store opens as version 5, its rows kept: a row
-    /// from before reads as a request (`no_request` false), its source
-    /// verified unless it is a DNS query over UDP (bn-1at0), and a
-    /// handshake-only row can be stored.
+    /// A bn-gwy8 (version 1), bn-bze7 (version 2), bn-qmt1 (version 3),
+    /// bn-1at0 (version 4) or bn-2gse (version 5) store opens as version 6,
+    /// its rows kept: a row from before reads as a request (`no_request`
+    /// and `request_unmatched` false), its source verified unless it is a
+    /// DNS query over UDP (bn-1at0), and a handshake-only row and one after
+    /// an unmatched request (bn-gg3q) can be stored.
     #[test]
-    fn version_1_to_4_stores_are_migrated() {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one store made at each old version, then every column checked"
+    )]
+    fn version_1_to_5_stores_are_migrated() {
         use crate::dns::Transport;
-        for from in [1_i64, 2, 3, 4] {
+        for from in [1_i64, 2, 3, 4, 5] {
             let dir = tempfile::tempdir().expect("tempdir");
             let data = dir.path().join("oob");
             let now = OffsetDateTime::now_utc();
@@ -1486,7 +1543,11 @@ mod tests {
             }
             drop(store);
             let conn = Connection::open(data.join(DB_FILE)).expect("db");
-            conn.execute_batch(UNDO_V5).expect("drop");
+            conn.execute_batch("ALTER TABLE interactions DROP COLUMN request_unmatched")
+                .expect("drop");
+            if from <= 4 {
+                conn.execute_batch(UNDO_V5).expect("drop");
+            }
             let mut dropped = Vec::new();
             if from <= 3 {
                 dropped.push("source_verified");
@@ -1509,7 +1570,7 @@ mod tests {
                 .conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .expect("version");
-            assert_eq!(version, 5, "from {from}");
+            assert_eq!(version, 6, "from {from}");
             let record = Record {
                 local: "127.0.0.1:443".parse().expect("addr"),
                 method: Vec::new(),
@@ -1523,6 +1584,16 @@ mod tests {
             };
             assert!(matches!(
                 store.record(&record, bounds),
+                Ok(Recorded::Stored(_))
+            ));
+            let after = Record {
+                no_request: false,
+                request_unmatched: true,
+                host: Some(b"elsewhere.test".to_vec()),
+                ..record
+            };
+            assert!(matches!(
+                store.record(&after, bounds),
                 Ok(Recorded::Stored(_))
             ));
             let page = store
@@ -1539,19 +1610,21 @@ mod tests {
                 .iter()
                 .map(|i| {
                     (
-                        i.interaction.protocol.as_str(),
-                        i.interaction.dns.as_ref().map(|d| d.transport.as_str()),
+                        i.protocol.as_str(),
+                        i.dns.as_ref().map(|d| d.transport.as_str()),
                         i.no_request,
-                        i.source_verified,
+                        i.request_unmatched,
+                        i.source_verified == Some(true),
                     )
                 })
                 .collect();
-            let mut want = vec![("http", None, false, true)];
+            let mut want = vec![("http", None, false, false, true)];
             if from >= 2 {
-                want.push(("dns", Some("udp"), false, false));
-                want.push(("dns", Some("tcp"), false, true));
+                want.push(("dns", Some("udp"), false, false, false));
+                want.push(("dns", Some("tcp"), false, false, true));
             }
-            want.push(("https", None, true, true));
+            want.push(("https", None, true, false, true));
+            want.push(("https", None, false, true, true));
             assert_eq!(got, want, "from {from}");
         }
     }
@@ -1576,6 +1649,8 @@ mod tests {
         drop(store);
         let conn = Connection::open(data.join(DB_FILE)).expect("db");
         conn.execute_batch(UNDO_V5).expect("an older store");
+        conn.execute_batch("ALTER TABLE interactions DROP COLUMN request_unmatched")
+            .expect("an older store");
         conn.pragma_update(None, "user_version", 4)
             .expect("version");
         drop(conn);
@@ -1630,23 +1705,23 @@ mod tests {
             conn.pragma_update(None, "user_version", v)
                 .expect("version");
         };
-        let store = Store::open_read_only(&data).expect("version 5");
+        let store = Store::open_read_only(&data).expect("version 6");
         assert_eq!(store.clients().expect("clients").len(), 1);
         assert!(
             store.conn.execute("DELETE FROM clients", []).is_err(),
             "a read-only handle writes nothing"
         );
         drop(store);
-        for older in 1..=4 {
+        for older in 1..=5 {
             version(older);
             let store = Store::open_read_only(&data).expect("older");
             assert_eq!(store.clients().expect("clients").len(), 1);
             assert_eq!(store.unmatched_rows(5).expect("rows").1, 0);
         }
-        version(6);
+        version(7);
         assert!(matches!(
             Store::open_read_only(&data),
-            Err(StoreError::Newer { version: 6, .. })
+            Err(StoreError::Newer { version: 7, .. })
         ));
         version(0);
         assert!(matches!(

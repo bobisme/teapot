@@ -363,14 +363,6 @@ fn decision(held: &HeldWebSocket, action: &str) -> WsDecision {
     }
 }
 
-impl Handler<Offline> for WsQueueShow {
-    fn run(
-        _: &Offline,
-        _: WsQueueTargetArgs,
-    ) -> impl Future<Output = Result<Reply<PausedWsDetail>, CommandError>> {
-        std::future::ready(Err(engine_not_running("queue show")))
-    }
-}
 impl Handler<EngineCtx> for WsQueueShow {
     fn run(
         ctx: &EngineCtx,

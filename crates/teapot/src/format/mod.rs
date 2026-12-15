@@ -69,6 +69,8 @@ pub struct Style {
     pub header: bool,
     /// bn-339l: boolean columns shown as words (`CommandSpec::bool_words`).
     pub bool_words: &'static [(&'static str, &'static str, &'static str)],
+    /// bn-gg3q: null fields shown as words (`CommandSpec::null_words`).
+    pub null_words: &'static [(&'static str, &'static str)],
     /// The result field that holds a table's rows inside a record
     /// (`CommandSpec::rows_field`).
     pub rows_field: Option<String>,
@@ -497,6 +499,7 @@ mod tests {
             ascii: false,
             header: true,
             bool_words: &[],
+            null_words: &[],
             rows_field: None,
             omit_empty: false,
             fields_given: false,

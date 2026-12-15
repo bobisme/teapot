@@ -506,14 +506,6 @@ impl Prepare for SelectionResolver {
 /// The commands whose result carries the `selector` its `flow` argument gave.
 const SELECTOR_ECHOED: &[&str] = &["flows.show", "flows.note"];
 
-fn engine_not_running(words: &str) -> CommandError {
-    CommandError::system(
-        "engine-not-running",
-        format!("teapot clients {words} talks to attached TUIs; no engine runs for this project"),
-    )
-    .with_fix("teapot proxy start")
-}
-
 /// Holds a registration until the engine stops (the client going away
 /// drops this future, and with it the registration).
 async fn hold(
@@ -556,16 +548,6 @@ impl StreamHandler<EngineCtx> for ClientsAttach {
     }
 }
 
-impl StreamHandler<Offline> for ClientsAttach {
-    fn run(
-        _ctx: &Offline,
-        _args: NoArgs,
-        _items: Items<'_, Attached>,
-    ) -> impl Future<Output = Result<Reply<Detached>, CommandError>> + Send {
-        ready(Err(engine_not_running("attach")))
-    }
-}
-
 impl Handler<EngineCtx> for ClientsSelect {
     fn run(
         ctx: &EngineCtx,
@@ -577,15 +559,6 @@ impl Handler<EngineCtx> for ClientsSelect {
                 flow: args.flow,
             })
         }))
-    }
-}
-
-impl Handler<Offline> for ClientsSelect {
-    fn run(
-        _ctx: &Offline,
-        _args: ClientsSelectArgs,
-    ) -> impl Future<Output = Result<Reply<Selected>, CommandError>> + Send {
-        ready(Err(engine_not_running("select")))
     }
 }
 

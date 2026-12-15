@@ -603,8 +603,10 @@ fn tail_without_an_engine_says_how_to_start_one() {
         "{}",
         stderr(&out)
     );
+    // bn-gg3q: flows tail is engine-only in the command table, so the
+    // refusal comes before the filter is read.
     let out = run(&root, &["flows", "tail", "stauts:1"]);
-    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
 }
 
 #[test]

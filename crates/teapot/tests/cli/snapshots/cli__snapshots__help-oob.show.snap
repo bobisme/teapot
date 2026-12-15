@@ -39,9 +39,17 @@ Global options:
                             (teapot guide remote)
 
 Shows one interaction `oob poll` copied into the project, with its label's
-record (purpose, job, check, flow, point). It reads the project alone: it never
-reaches the server, and works with no engine running. An id this project does
-not hold is exit 1.
+record (purpose, job, check, flow, point, callback names).
+
+Every field the server gave is kept: for HTTPS the SNI and whether a request
+followed the handshake (`no_request`, `request_unmatched`), for DNS the
+question, the server's matching `note`, and `source_verified`, which is false
+for DNS over UDP: that source address is a claim, not proof, and unknown when
+the server did not say.
+
+Text the server cut to its bound is named in `cut`. It reads the project alone:
+it never reaches the server, and works with no engine running. An id this
+project does not hold is exit 1.
 
 Examples:
   # One interaction

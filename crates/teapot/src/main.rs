@@ -425,6 +425,7 @@ pub(crate) fn apply_spec(style: &mut format::Style, spec: &teapot_api::registry:
     style.blocks = spec.wide_as_blocks;
     style.ascii = spec.ascii_text;
     style.bool_words = spec.bool_words;
+    style.null_words = spec.null_words;
     style.rows_field = spec.rows_field.map(str::to_owned);
     style.facts = spec.facts_as_lines;
     style.omit_empty = spec.omit_empty;

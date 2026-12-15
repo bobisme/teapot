@@ -63,7 +63,8 @@ pub struct QrModules {
 pub struct ProxyQr {
     /// The setup URL, `http://ADDR:PORT/<secret>/` (IPv6 in brackets): what
     /// the code holds.
-    pub url: String,
+    // bn-gg3q: issued on purpose (`teapot_core::session::Secret::issue_to_reply`).
+    pub url: teapot_core::session::Issued,
     /// The address the setup listener is bound to, `address:port`.
     pub address: String,
     /// When it closes by itself, RFC 3339.

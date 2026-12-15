@@ -140,9 +140,9 @@ what `poll` copied into the project, with or without an engine.
 | Command | Does |
 | --- | --- |
 | `teapot oob status` | Checks, in order: `config`, `resolve` (a pinned host first, as for any upstream), `connect`, `pin`, `credential`, `listener` and `delegation` (both from `/v1/health`). Each is its own result with a fix. The first that fails ends the run with exit 3; the ones after it are `skipped`. `delegation` is the server's NS delegation check: `ok` when the domain is delegated, `warn` with the NS names found and the server's fix when it is not delegated or unresolvable (DNS callbacks will not arrive; HTTP ones still do), and `not-applicable` on a server with no DNS listener. |
-| `teapot oob mint [--purpose TEXT] [--job N] [--check ID] [--flow FLOW] [--point ID]` | Mints a label and records it with what it is for. `--flow` takes an ID, `@last`, `@-n` or `@sel`. Returns the label and the callback URL. |
+| `teapot oob mint [--purpose TEXT] [--job N] [--check ID] [--flow FLOW] [--point ID]` | Mints a label and records it with what it is for. `--flow` takes an ID, `@last`, `@-n` or `@sel`. Returns the label and every callback name the server gives: `callback_http` always, and with `--domain` `callback_host` (`http://<label>.<domain>/`), `callback_https` (with `--https`) and `callback_dns` (with `--dns`). A name the server does not give is absent from the reply, never an empty string. |
 | `teapot oob poll [--label L] [--since T] [--until T]` | Copies this project's new interactions into the project and lists what it holds that matches, oldest first. It then judges the blind checks' labels of every scan that ended (see [Blind checks](#blind-checks)); `blind` counts the verdicts and lists the points it could not decide, the pending ones with when a poll can. Only a poll with no `--label`, `--since` or `--until` decides a pending point. |
-| `teapot oob show ID` | One stored interaction and the label it came to. |
+| `teapot oob show ID` | One stored interaction and the label it came to, with every field the server gave (below). |
 | `teapot oob export ID [--output FILE]` | The exact bytes: to `FILE` (mode 0600), or in base64 as `raw` without `--output`. Their SHA-256 is checked again before they are written. |
 
 What `poll` keeps:
@@ -175,6 +175,24 @@ What `poll` keeps:
   refuses it again. Give each project its own client.
 - `show` and `export` read only the project's store, so another project's
   ids are unknown here (`no-such-interaction`).
+- Every field the server gives about an interaction is kept, and `poll` and
+  `show` print it: `source_verified`, `sni` (HTTPS), `dns` (the question:
+  `name`, `qtype`, `type_name`, `qclass`, `transport`), `note` (what the
+  server noticed while matching), `no_request` and `request_unmatched` (see
+  [HTTPS](#https)). `source_verified` is `false` for a DNS query over UDP,
+  and a blind check's finding from such a query says in its detail
+  (`source_claim`) that the source address is a claim, not proof. A row
+  copied before teapot kept these fields has `source_verified` `true` for
+  HTTP and HTTPS and `false` for DNS, and `no_request` `true` for an HTTPS
+  row with no request. A server that does not send `source_verified` (an
+  older one) leaves it unknown: `null` in JSON, `unknown` in text, and a
+  finding says "source not reported by the server", not that the source
+  is a claim.
+- A row the server wrote is never refused for its size. The server writes
+  each text field within the bound `poll` checks, and names any field it
+  cut in `cut` (see [Interactions](#interactions)). A row past those
+  bounds can only come from a server that does not follow them, and `poll`
+  refuses it.
 
 The client secret is read from `project.db` when a command needs it, is
 registered with the masker before it is used, and goes only into the
@@ -475,7 +493,14 @@ recorded:
   or `dns`);
 - whether the source is verified (`source_verified`, see
   [Sources](#sources));
-- the method, the target and the `Host`;
+- the method, the target and the `Host`, as text: each byte outside
+  printable ASCII, and `\` and `"`, is escaped (`\xff`, `\r`, `\\`),
+  as `oob unmatched` shows a request. Each has a bound on the escaped
+  text: 256 bytes for the method, 8 KiB for the `Host`, and the rest of
+  32 KiB for the target. A field past its bound is cut at a whole escape
+  and named in the interaction's `cut` list (`sni` and `note` too, which
+  the server writes itself and never cuts in practice). The exact bytes
+  are always in the head and the raw export;
 - the head as received and the body (chunk framing removed), each with a
   truncated flag;
 - the raw bytes exactly as read for that request, and their SHA-256;
@@ -585,14 +610,22 @@ TLS library's own buffer of the same size, come to about 33 MiB at most.
 The method, target, head and body are empty, and so is the raw export. It
 is counted per label and against the store cap like every other row.
 
-There is one row per connection. A connection that sends a request records
-that request as above, and no handshake row, whatever the request carries.
+There is one row per connection. A connection that sends a request with a
+known label records that request as above, and no handshake row.
 The SNI is matched as a `Host` is: its leftmost label under the domain must
 be a minted label. Any other server name (a label never minted, a name
 outside the domain, `www.<domain>`) leaves no trace, not even an unmatched
 count. A handshake row is written when its connection ends, so its id can
 sort after interactions that arrived later; its `received_at` is still the
 `ClientHello`'s time.
+
+The one exception: a connection whose SNI carries a minted label and whose
+request carries no label the server minted (in its `Host` or its path).
+That request is counted unmatched, as any such request, and the connection
+also gets one row under the SNI's label with `"request_unmatched": true`,
+so the SNI's proof is kept. The row's `host` is the request's `Host`, its
+`note` says what happened, and its method, target, head, body and raw
+export are empty. A project sees that the request was not its own.
 
 ### The delegation check
 
@@ -673,7 +706,7 @@ interaction, an unknown one, and a spelling that is neither all get the same
 | Endpoint | Returns |
 | --- | --- |
 | `POST /v1/labels` with `{"purpose": "..."}` or an empty body | `201`: the label, the purpose (at most 128 bytes), when it was made, and `urls.http` (`http://<public-http>/<label>/`). With `--domain`, also `urls.host` (`http://<label>.<domain>/`, with the port of `--public-http`, else of `--http`, unless it is 80); with `--https`, `urls.https`; with `--dns`, `urls.dns` (`<label>.<domain>`). At the store cap: `507` with `{"error": "store-full", ...}`, and nothing is written. |
-| `GET /v1/interactions?label=L&since=T&until=T&after=ID&limit=N` | The caller's interactions, oldest first. All parameters are optional. `since` is inclusive and `until` exclusive (RFC 3339; percent-encode a `+`). `limit` is 1 to 1000, default 100. Pass `next_after` as `after` for the next page. `head` and `body` are base64. An HTTPS handshake with no request has `"no_request": true`; other interactions omit the field. Every interaction has `source_verified`: `true` over TCP, `false` for DNS over UDP ([Sources](#sources)). |
+| `GET /v1/interactions?label=L&since=T&until=T&after=ID&limit=N` | The caller's interactions, oldest first. All parameters are optional. `since` is inclusive and `until` exclusive (RFC 3339; percent-encode a `+`). `limit` is 1 to 1000, default 100. Pass `next_after` as `after` for the next page. `head` and `body` are base64. An HTTPS handshake with no request has `"no_request": true`, and a handshake row kept for a request with no known label has `"request_unmatched": true` ([HTTPS](#https)); other interactions omit both fields. Every interaction has `source_verified`: `true` over TCP, `false` for DNS over UDP ([Sources](#sources)). `method`, `target` and `host` are escaped text within their bounds, and `cut` lists the fields cut to fit; it is omitted when none was ([Interactions](#interactions)). |
 | `GET /v1/interactions/ID/raw` | The raw bytes, `application/octet-stream`, with their SHA-256 in `teapot-raw-sha256` |
 | `GET /v1/health` | The listeners and their classes (`https` and `dns` too, when they run), the callback base and warnings, the store use and `store.errors` (store reads and writes that failed since `serve` started; each is also logged), every limit with its value and how often it was reached ([Limits](#limits)), unmatched counts (`requests`, the `sources` kept, and `unverified`: the UDP queries only counted), and the server clock. With `--domain`, a `dns` section: the domain, the DNS listener's address and class, `--ns`, `--public-ip`, the query counts (answered, refused, malformed, truncated), the UDP bytes received and sent (`udp_bytes_in`, `udp_bytes_out`) and the last result of the delegation check. |
 

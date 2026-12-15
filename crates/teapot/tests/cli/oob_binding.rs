@@ -274,7 +274,7 @@ impl Drop for Server {
 }
 
 /// What a project is set up with.
-struct Setup<'a> {
+pub struct Setup<'a> {
     /// The pin configured: the server's, or another to test a mismatch.
     pin: &'a str,
     /// The client secret stored in the session secret `oob.client`.
@@ -289,7 +289,7 @@ struct Setup<'a> {
 
 impl<'a> Setup<'a> {
     /// `pin`, `secret` and a pass listing `pass_ports`; no log level.
-    const fn plain(pin: &'a str, secret: &'a str, pass_ports: &'a [u16]) -> Self {
+    pub const fn plain(pin: &'a str, secret: &'a str, pass_ports: &'a [u16]) -> Self {
         Self {
             pin,
             secret,
@@ -301,7 +301,7 @@ impl<'a> Setup<'a> {
 }
 
 /// A project bound to a server, and its running engine.
-struct Project {
+pub struct Project {
     tmp: tempfile::TempDir,
 }
 
@@ -311,7 +311,7 @@ impl Project {
     }
 
     /// A project bound to the API at `origin` (`https://ADDR:PORT`).
-    fn start_at(origin: &str, setup: &Setup<'_>) -> Self {
+    pub fn start_at(origin: &str, setup: &Setup<'_>) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let run = tmp.path().join("run");
         fs::create_dir_all(&run).expect("run");
@@ -355,7 +355,7 @@ impl Project {
         self.tmp.path()
     }
 
-    fn project(&self) -> PathBuf {
+    pub fn project(&self) -> PathBuf {
         self.root().join("p")
     }
 
@@ -385,7 +385,7 @@ impl Project {
         fs::set_permissions(self.pass_path(), fs::Permissions::from_mode(0o600)).expect("chmod");
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    pub fn run(&self, args: &[&str]) -> Output {
         teapot_in(self.root())
             .args(args)
             .arg("--project")
@@ -403,7 +403,7 @@ impl Project {
     /// `args --json`, the envelope checked against the command's published
     /// schema: the exit, the result (under its key on 0 and 3) or the error
     /// envelope, and the output.
-    fn json(&self, args: &[&str]) -> (i32, Value, Output) {
+    pub fn json(&self, args: &[&str]) -> (i32, Value, Output) {
         let mut all = args.to_vec();
         all.push("--json");
         let out = self.run(&all);
@@ -501,6 +501,11 @@ fn mint(project: &Project, purpose: &str) -> (String, String) {
     assert_eq!(exit, 0, "{minted:#}");
     let label = minted["label"].as_str().expect("label").to_owned();
     let url = minted["callback_http"].as_str().expect("url").to_owned();
+    // bn-gg3q: a server with no --domain gives no other callback name, and
+    // the reply has no key for one (never an empty string).
+    for key in ["callback_host", "callback_https", "callback_dns"] {
+        assert!(minted.get(key).is_none(), "{key}: {minted:#}");
+    }
     (label, url)
 }
 
@@ -1184,6 +1189,10 @@ fn listed(id: &str, label: &str, raw: &[u8]) -> teapot_oob::wire::Interaction {
         sni: None,
         dns: None,
         note: None,
+        no_request: false,
+        request_unmatched: false,
+        source_verified: Some(true),
+        cut: Vec::new(),
     }
 }
 
@@ -1336,6 +1345,54 @@ fn polls_changed(
     );
 }
 
+/// bn-gg3q, review th-1nz0xr: a server from before `source_verified` (its
+/// listing has no such field) is unknown, not a claim: the project keeps
+/// it as unknown, JSON says null, and text says `unknown`.
+#[test]
+fn a_listing_without_source_verified_reads_as_unknown() {
+    let api = FakeApi::start(mint_only());
+    let project = api.project(None);
+    let (label, _) = mint(&project, "ssrf");
+    let id = fresh_id();
+    let raw = raw_request(&label, 4);
+    let mut old = listed(&id, &label, &raw);
+    old.source_verified = None;
+    // The page as an older server sends it: no `source_verified` key.
+    let page = serde_json::to_value(teapot_oob::wire::Page {
+        interactions: vec![old.clone()],
+        next_after: None,
+    })
+    .expect("json");
+    assert!(
+        page["interactions"][0].get("source_verified").is_none(),
+        "{page:#}"
+    );
+    api.set(handler(vec![old], vec![(id.clone(), raw)]));
+    let (exit, polled, _) = project.json(&["oob", "poll"]);
+    assert_eq!(exit, 0, "{polled:#}");
+    assert!(
+        polled["interactions"][0]["source_verified"].is_null(),
+        "{polled:#}"
+    );
+    let (exit, shown, _) = project.json(&["oob", "show", &id]);
+    assert_eq!(exit, 0, "{shown:#}");
+    assert!(
+        shown["interaction"]["source_verified"].is_null(),
+        "{shown:#}"
+    );
+    for args in [
+        &["oob", "show", id.as_str()][..],
+        &["oob", "poll", "--label", label.as_str()],
+    ] {
+        let out = project.run(args);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        assert!(
+            stdout(&out).contains("unknown"),
+            "{args:?}: {}",
+            stdout(&out)
+        );
+    }
+}
 #[test]
 fn a_held_id_listed_with_another_digest_is_changed_evidence() {
     let api = FakeApi::start(mint_only());
@@ -1698,7 +1755,7 @@ impl DomainServer {
         Self {
             _dir: dir,
             server,
-            secret,
+            secret: secret.expose_secret().to_owned(),
         }
     }
 

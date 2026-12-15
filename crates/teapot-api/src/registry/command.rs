@@ -749,6 +749,18 @@ pub struct CommandSpec {
     /// a running engine unless this is set. See [`CommandSpec::runs_offline`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub offline: bool,
+    /// bn-gg3q: a read-only command that works only in an engine, and why,
+    /// as the rest of a sentence after `teapot <words>` ("talks to attached
+    /// TUIs"). The one place that says a command needs an engine: with it
+    /// [`CommandSpec::runs_offline`] is false, so the CLI refuses the
+    /// command with [`CommandSpec::engine_refusal`] when no engine runs, an
+    /// offline registry answers the same
+    /// ([`Registry::register_engine_only`](super::Registry::register_engine_only)),
+    /// and the help's effect line says it needs a running engine. A
+    /// command that needs an engine only with some arguments (`--wait`)
+    /// runs offline and refuses those itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_only: Option<&'static str>,
     /// bn-2ife: the command originates traffic to a target (a replay, a
     /// request, a probe, a crawl). Every such command takes `--session` (the
     /// registry test in `teapot-engine` fails for one that does not), or is
@@ -804,6 +816,12 @@ pub struct CommandSpec {
     /// means without the header. Not in JSON.
     #[serde(skip)]
     pub bool_words: &'static [(&'static str, &'static str, &'static str)],
+    /// bn-gg3q: text and pretty output show a null field as a word:
+    /// `(field, word)`, at any depth (`oob show`'s `source_verified` is
+    /// `unknown` when the server did not say). JSON keeps the null. Not in
+    /// JSON.
+    #[serde(skip)]
+    pub null_words: &'static [(&'static str, &'static str)],
     /// The result field that holds the rows of a table inside a record
     /// (bn-61zf: `scripts reload`'s `scripts`). Text and pretty output print
     /// the other fields as key and value lines, then the rows as a table with
@@ -855,6 +873,7 @@ impl CommandSpec {
             collection,
             effect: Effect::ReadOnly,
             offline: false,
+            engine_only: None,
             sends: false,
             destructive: Destructive::Reversible,
             examples: &[],
@@ -867,6 +886,7 @@ impl CommandSpec {
             json_only_items: false,
             ascii_text: false,
             bool_words: &[],
+            null_words: &[],
             rows_field: None,
             document: None,
             preview: None,
@@ -910,11 +930,37 @@ impl CommandSpec {
         self
     }
 
-    /// Whether the command can run with no engine: read-only, or declared
-    /// [`CommandSpec::offline`].
+    /// bn-gg3q: a read-only command that works only in an engine; `why`
+    /// ends the sentence `teapot <words> ...; no engine runs for this
+    /// project` ([`CommandSpec::engine_only`]).
+    #[must_use]
+    pub const fn needs_engine(mut self, why: &'static str) -> Self {
+        self.engine_only = Some(why);
+        self
+    }
+
+    /// Whether the command can run with no engine: read-only and not
+    /// [`CommandSpec::needs_engine`], or declared [`CommandSpec::offline`].
     #[must_use]
     pub const fn runs_offline(&self) -> bool {
-        matches!(self.effect, Effect::ReadOnly) || self.offline
+        self.engine_only.is_none() && (matches!(self.effect, Effect::ReadOnly) || self.offline)
+    }
+
+    /// bn-gg3q: the refusal of a command that does not run offline, when no
+    /// engine runs (`engine-not-running`, exit 2): the CLI's and an offline
+    /// registry's, from the one declaration ([`CommandSpec::engine_only`]).
+    #[must_use]
+    pub fn engine_refusal(&self) -> CommandError {
+        let words = self.words();
+        let message = self.engine_only.map_or_else(
+            || {
+                format!(
+                    "teapot {words} changes state and needs a running engine; none runs for this project"
+                )
+            },
+            |why| format!("teapot {words} {why}; no engine runs for this project"),
+        );
+        CommandError::system("engine-not-running", message).with_fix("teapot proxy start")
     }
 
     /// Sets the highest destructive level.
@@ -989,6 +1035,13 @@ impl CommandSpec {
         words: &'static [(&'static str, &'static str, &'static str)],
     ) -> Self {
         self.bool_words = words;
+        self
+    }
+
+    /// Shows null fields as words; see [`CommandSpec::null_words`].
+    #[must_use]
+    pub const fn null_words(mut self, words: &'static [(&'static str, &'static str)]) -> Self {
+        self.null_words = words;
         self
     }
 

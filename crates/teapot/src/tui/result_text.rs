@@ -26,6 +26,7 @@ const fn plain() -> Style {
         ascii: false,
         header: true,
         bool_words: &[],
+        null_words: &[],
         rows_field: None,
         facts: false,
         omit_empty: false,

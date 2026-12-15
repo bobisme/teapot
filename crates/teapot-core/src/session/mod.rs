@@ -175,6 +175,108 @@ impl fmt::Debug for Secret {
     }
 }
 
+impl Secret {
+    /// bn-gg3q: the one way a secret goes into a command's reply, for the
+    /// replies that show one on purpose: `teapot oob client add` (the
+    /// client secret, shown once) and `proxy setup` and `proxy qr` (the
+    /// setup URL, whose path is the secret). Every call is a place a secret
+    /// leaves on purpose, so a reviewer can find them all by this name; the
+    /// guard test `issued_secrets_only_in_their_replies` (teapot-api,
+    /// `tests/issued_secrets.rs`) fails when another call or another reply
+    /// type holds one.
+    ///
+    /// A [`Secret`] cannot be in a reply otherwise: it has no `Serialize`
+    /// and no `Display`, and its `Debug` prints no part of it.
+    ///
+    /// ```compile_fail
+    /// // A reply type is `Serialize`; a `Secret` field is refused.
+    /// #[derive(serde::Serialize)]
+    /// struct Reply {
+    ///     secret: teapot_core::session::Secret,
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// // No `Display`: the value cannot be formatted into text.
+    /// let s = teapot_core::session::Secret::new("value");
+    /// let _ = format!("{s}");
+    /// ```
+    ///
+    /// ```
+    /// let s = teapot_core::session::Secret::new("value");
+    /// assert_eq!(format!("{s:?}"), "Secret(<redacted>)");
+    /// let issued = s.issue_to_reply();
+    /// assert_eq!(format!("{issued:?}"), "Issued(<redacted>)");
+    /// assert_eq!(serde_json::to_string(&issued).unwrap(), "\"value\"");
+    /// ```
+    #[must_use]
+    pub const fn issue_to_reply(self) -> Issued {
+        Issued(self)
+    }
+}
+
+/// The JSON-schema key that marks a reply field holding an [`Issued`]
+/// secret: the guard test lists every command whose result carries it.
+pub const ISSUED_MARK: &str = "x-teapot-issued-secret";
+
+/// A secret a reply shows on purpose (bn-gg3q).
+///
+/// Made only by [`Secret::issue_to_reply`]. It serializes as the plain string (the
+/// reply's reader needs the value), `Debug` prints no part of it, and it has
+/// no `Display`: text output reads it with [`Issued::shown`]. Its schema
+/// carries [`ISSUED_MARK`] and `"readOnly": true`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Issued(Secret);
+
+impl Issued {
+    /// The value, for the text form of the one reply that shows it.
+    #[must_use]
+    pub fn shown(&self) -> &str {
+        self.0.expose_secret()
+    }
+}
+
+impl fmt::Debug for Issued {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Issued(<redacted>)")
+    }
+}
+
+impl serde::Serialize for Issued {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.expose_secret())
+    }
+}
+
+// A front end reads the reply it was sent back into its typed form; what it
+// reads was issued already.
+impl<'de> serde::Deserialize<'de> for Issued {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|v| Self(Secret(v)))
+    }
+}
+
+impl schemars::JsonSchema for Issued {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Issued".into()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        "teapot_core::session::Issued".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut schema = generator.subschema_for::<String>();
+        schema.insert("readOnly".to_owned(), serde_json::Value::Bool(true));
+        schema.insert(ISSUED_MARK.to_owned(), serde_json::Value::Bool(true));
+        schema
+    }
+}
+
 /// Per-host clearance credentials and the identity that earned them.
 ///
 /// Credential-bearing fields use [`Secret`] so callers must explicitly expose

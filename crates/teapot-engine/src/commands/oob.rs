@@ -32,9 +32,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest as _, Sha256};
 use teapot_api::commands::oob::{
-    OobCheck, OobExport, OobExportArgs, OobExported, OobInteraction, OobLabel, OobListener,
-    OobMint, OobMintArgs, OobPoll, OobPollArgs, OobPolled, OobShow, OobShowArgs, OobShown,
-    OobStatus, OobStatusReport,
+    OobCheck, OobDnsQuestion, OobExport, OobExportArgs, OobExported, OobInteraction, OobLabel,
+    OobListener, OobMint, OobMintArgs, OobPoll, OobPollArgs, OobPolled, OobShow, OobShowArgs,
+    OobShown, OobStatus, OobStatusReport,
 };
 use teapot_api::registry::{
     Advice, AdviceLevel, ArgClass, CommandError, CommandLine, Handler, NoArgs, Reply,
@@ -42,7 +42,7 @@ use teapot_api::registry::{
 use teapot_oob::wire;
 use teapot_store::annotate::Connection;
 use teapot_store::budget::GcError;
-use teapot_store::oob::{self as store, Filter, InteractionRow, LabelRow, OobStoreError};
+use teapot_store::oob::{self as store, DnsRow, Filter, InteractionRow, LabelRow, OobStoreError};
 use teapot_store::selector::Selector;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -147,6 +147,9 @@ fn label_view(row: &LabelRow) -> OobLabel {
     OobLabel {
         label: row.label.clone(),
         callback_http: row.callback_http.clone(),
+        callback_host: row.callback_host.clone(),
+        callback_https: row.callback_https.clone(),
+        callback_dns: row.callback_dns.clone(),
         purpose: row.purpose.clone(),
         job: row.job,
         check: row.check.clone(),
@@ -174,6 +177,19 @@ fn interaction_view(row: &InteractionRow, new: bool) -> OobInteraction {
         body_truncated: row.body_truncated,
         raw_len: row.raw_len,
         raw_sha256: row.raw_sha256.clone(),
+        source_verified: row.source_verified,
+        sni: row.sni.clone(),
+        dns: row.dns.as_ref().map(|d| OobDnsQuestion {
+            name: d.name.clone(),
+            qtype: d.qtype,
+            type_name: d.type_name.clone(),
+            qclass: d.qclass,
+            transport: d.transport.clone(),
+        }),
+        note: row.note.clone(),
+        no_request: row.no_request,
+        request_unmatched: row.request_unmatched,
+        cut: row.cut.clone(),
         new,
     }
 }
@@ -673,6 +689,9 @@ pub(crate) async fn mint_label(
         flow: ask.flow,
         point: ask.point,
         callback_http: urls.http.clone(),
+        callback_host: urls.host.clone(),
+        callback_https: urls.https.clone(),
+        callback_dns: urls.dns.clone(),
         minted_at: display_safe(&minted.created_at).chars().take(64).collect(),
         created_at: nanos(ctx.clock.now_utc()),
         egress,
@@ -823,9 +842,9 @@ async fn fetched(
         protocol: clip(&listed.protocol, 16),
         source: clip(&listed.source, 64),
         local: clip(&listed.local, 64),
-        method: display_safe(&listed.method).into_owned(),
-        target: display_safe(&listed.target).into_owned(),
-        host: listed.host.as_deref().map(|h| display_safe(h).into_owned()),
+        method: listed_text(&listed.method),
+        target: listed_text(&listed.target),
+        host: listed.host.as_deref().map(listed_text),
         head: decode(&listed.head, wire::MAX_HEAD)?,
         head_truncated: listed.head_truncated,
         body: decode(&listed.body, wire::MAX_BODY)?,
@@ -834,7 +853,33 @@ async fn fetched(
         raw: answer.body,
         raw_sha256: digest,
         polled_at: now,
+        sni: listed.sni.clone(),
+        dns: listed.dns.as_ref().map(|d| DnsRow {
+            name: d.name.clone(),
+            qtype: d.qtype,
+            type_name: d.type_name.clone(),
+            qclass: d.qclass,
+            transport: d.transport.clone(),
+        }),
+        note: listed.note.as_deref().map(listed_text),
+        no_request: listed.no_request,
+        request_unmatched: listed.request_unmatched,
+        source_verified: listed.source_verified,
+        cut: listed.cut.clone(),
     })
+}
+
+/// bn-gg3q: a listed text field as the project keeps it. The server
+/// writes a target's bytes through `wire::escaped`, printable ASCII only,
+/// with its own `\\` for a backslash; that text is kept as it is, so it is
+/// not escaped twice. Anything else (an older server's text, or a server
+/// that does not escape) is made safe with [`display_safe`].
+fn listed_text(text: &str) -> String {
+    if text.bytes().all(|b| matches!(b, b' '..=b'~')) {
+        text.to_owned()
+    } else {
+        display_safe(text).into_owned()
+    }
 }
 
 /// What one poll copied and found.
@@ -903,11 +948,6 @@ fn too_large(id: &str, why: &str) -> CommandError {
     .with_fix("teapot oob status")
 }
 
-/// The base64 length of `n` bytes.
-const fn base64_len(n: usize) -> usize {
-    n.div_ceil(3) * 4
-}
-
 /// Every size the server controls in one listed interaction, bounded by
 /// the wire's limits before anything is fetched or kept.
 fn check_listed(listed: &wire::Interaction, id: &str) -> Result<(), CommandError> {
@@ -918,8 +958,8 @@ fn check_listed(listed: &wire::Interaction, id: &str) -> Result<(), CommandError
             &format!("{} raw bytes, past {raw_max}", listed.raw_len),
         ));
     }
-    if listed.head.len() > base64_len(wire::MAX_HEAD)
-        || listed.body.len() > base64_len(wire::MAX_BODY)
+    if listed.head.len() > wire::base64_len(wire::MAX_HEAD)
+        || listed.body.len() > wire::base64_len(wire::MAX_BODY)
     {
         return Err(too_large(
             id,
@@ -935,8 +975,53 @@ fn check_listed(listed: &wire::Interaction, id: &str) -> Result<(), CommandError
         &listed.local,
         &listed.raw_sha256,
     ];
-    if line > wire::MAX_HEAD || short.iter().any(|f| f.len() > 256) {
+    // bn-gg3q: the wire's bounds, the ones the server writes within
+    // (`wire::escaped`), so a row it wrote is never refused here.
+    if line > wire::MAX_REQUEST_TEXT || short.iter().any(|f| f.len() > wire::MAX_SHORT_TEXT) {
         return Err(too_large(id, "a field is longer than the server writes"));
+    }
+    // bn-gg3q: the fields past the HTTP request, as the server writes
+    // them (and as `oob_interactions`' checks take them). A value outside
+    // these is refused before anything is fetched: none is cut or guessed.
+    let bad = |what: &str| {
+        CommandError::system(
+            "oob-api-error",
+            format!("the server listed interaction {id} with {what}; nothing more was fetched"),
+        )
+        .with_fix("teapot oob status")
+    };
+    if let Some(sni) = &listed.sni
+        && (sni.is_empty()
+            || sni.len() > wire::MAX_SNI_TEXT
+            || !sni.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return Err(bad("a TLS server name that is no host name"));
+    }
+    if let Some(dns) = &listed.dns
+        && (dns.name.is_empty()
+            || dns.name.len() > wire::MAX_DNS_NAME_TEXT
+            || !dns.name.bytes().all(|b| b.is_ascii_graphic())
+            || dns.type_name.is_empty()
+            || dns.type_name.len() > 16
+            || !dns.type_name.bytes().all(|b| b.is_ascii_alphanumeric())
+            || !matches!(dns.transport.as_str(), "udp" | "tcp"))
+    {
+        return Err(bad("a DNS question the server does not write"));
+    }
+    if listed
+        .note
+        .as_ref()
+        .is_some_and(|n| n.is_empty() || n.len() > wire::MAX_NOTE_TEXT)
+    {
+        return Err(too_large(id, "its note is longer than the server writes"));
+    }
+    let mut seen = HashSet::new();
+    if listed
+        .cut
+        .iter()
+        .any(|c| !wire::CUT_FIELDS.contains(&c.as_str()) || !seen.insert(c.as_str()))
+    {
+        return Err(bad("a cut field the server does not write"));
     }
     Ok(())
 }
@@ -1378,19 +1463,6 @@ impl Handler<EngineCtx> for OobStatus {
     }
 }
 
-impl Handler<Offline> for OobStatus {
-    fn run(
-        _ctx: &Offline,
-        _args: NoArgs,
-    ) -> impl Future<Output = Result<Reply<OobStatusReport>, CommandError>> + Send {
-        ready(Err(CommandError::system(
-            "engine-not-running",
-            "teapot oob status reaches the out-of-band server, which only a running engine does; none runs for this project",
-        )
-        .with_fix("teapot proxy start")))
-    }
-}
-
 impl Handler<EngineCtx> for OobMint {
     fn run(
         ctx: &EngineCtx,
@@ -1458,6 +1530,13 @@ mod tests {
             raw_len: raw as u64,
             raw_sha256: String::new(),
             polled_at: 0,
+            sni: None,
+            dns: None,
+            note: None,
+            no_request: false,
+            request_unmatched: false,
+            source_verified: Some(true),
+            cut: Vec::new(),
         }
     }
 
@@ -1505,6 +1584,10 @@ mod tests {
             sni: None,
             dns: None,
             note: None,
+            no_request: false,
+            request_unmatched: false,
+            source_verified: Some(true),
+            cut: Vec::new(),
         }
     }
 
@@ -1515,13 +1598,13 @@ mod tests {
         assert!(check_listed(&listed(), id).is_ok());
         let mut at_most = listed();
         at_most.raw_len = wire::MAX_RAW as u64;
-        at_most.head = "A".repeat(base64_len(wire::MAX_HEAD));
-        at_most.body = "A".repeat(base64_len(wire::MAX_BODY));
+        at_most.head = "A".repeat(wire::base64_len(wire::MAX_HEAD));
+        at_most.body = "A".repeat(wire::base64_len(wire::MAX_BODY));
         assert!(check_listed(&at_most, id).is_ok());
         let past: [fn(&mut wire::Interaction); 5] = [
             |l| l.raw_len = wire::MAX_RAW as u64 + 1,
-            |l| l.head = "A".repeat(base64_len(wire::MAX_HEAD) + 4),
-            |l| l.body = "A".repeat(base64_len(wire::MAX_BODY) + 4),
+            |l| l.head = "A".repeat(wire::base64_len(wire::MAX_HEAD) + 4),
+            |l| l.body = "A".repeat(wire::base64_len(wire::MAX_BODY) + 4),
             |l| l.target = "a".repeat(wire::MAX_HEAD + 1),
             |l| l.source = "a".repeat(257),
         ];
@@ -1530,6 +1613,184 @@ mod tests {
             change(&mut l);
             let err = check_listed(&l, id).expect_err("past a bound");
             assert_eq!(err.reason(), "oob-interaction-too-large");
+        }
+        // bn-gg3q: the fields past the request, at their bounds and past.
+        let dns = || wire::DnsQuestion {
+            name: format!("{}.oob.test", "a".repeat(26)),
+            qtype: 1,
+            type_name: "A".to_owned(),
+            qclass: 1,
+            transport: "udp".to_owned(),
+        };
+        let mut fields = listed();
+        fields.sni = Some("a".repeat(253));
+        fields.dns = Some(dns());
+        fields.note = Some("n".repeat(1024));
+        assert!(check_listed(&fields, id).is_ok());
+        let refused: [fn(&mut wire::Interaction); 7] = [
+            |l| l.sni = Some("a".repeat(254)),
+            |l| l.sni = Some("a b".to_owned()),
+            |l| l.sni = Some(String::new()),
+            |l| {
+                if let Some(d) = l.dns.as_mut() {
+                    d.transport = "quic".to_owned();
+                }
+            },
+            |l| {
+                if let Some(d) = l.dns.as_mut() {
+                    d.name = "a".repeat(1025);
+                }
+            },
+            |l| {
+                if let Some(d) = l.dns.as_mut() {
+                    d.type_name = "A\x1b".to_owned();
+                }
+            },
+            |l| l.note = Some("n".repeat(1025)),
+        ];
+        for (n, change) in refused.into_iter().enumerate() {
+            let mut l = listed();
+            l.dns = Some(dns());
+            change(&mut l);
+            assert!(check_listed(&l, id).is_err(), "case {n}");
+        }
+    }
+
+    /// bn-gg3q, review th-3hyrce: a page of rows at every bound fits the
+    /// longest answer the client reads.
+    #[test]
+    fn a_page_of_rows_at_every_bound_fits_the_answer_bound() {
+        const {
+            assert!(
+                crate::oob::PAGE * wire::MAX_INTERACTION_JSON + 64 * 1024 <= crate::oob::MAX_ANSWER
+            );
+        };
+    }
+
+    /// One row in a real server store, listed by its `page`: what the
+    /// client is given.
+    fn served_row(
+        method: &[u8],
+        target: &[u8],
+        host: Option<&[u8]>,
+        note: Option<String>,
+        unmatched: bool,
+    ) -> wire::Interaction {
+        use teapot_oob::store::{Bounds, Minted, Protocol, Query, Record, Store};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = time::OffsetDateTime::from_unix_timestamp(1_765_800_000).expect("an instant");
+        let mut store = Store::open(&dir.path().join("oob"), true).expect("store");
+        store.add_client("p", now).expect("client");
+        let Minted::Label(label) = store.mint(1, None, now, u64::MAX).expect("mint") else {
+            panic!("store full");
+        };
+        let head = [method, target, host.unwrap_or_default()].concat();
+        let body = vec![0xff; wire::MAX_BODY];
+        let record = Record {
+            label,
+            received_at: now,
+            source: "127.0.0.2:1".parse().expect("addr"),
+            local: "127.0.0.1:2".parse().expect("addr"),
+            method: method.to_vec(),
+            target: target.to_vec(),
+            host: host.map(<[u8]>::to_vec),
+            raw: [head.as_slice(), body.as_slice()].concat(),
+            head,
+            head_truncated: true,
+            body,
+            body_truncated: true,
+            protocol: Protocol::Https,
+            sni: Some(format!("{label}.oob.test")),
+            dns: None,
+            note,
+            request_unmatched: unmatched,
+            no_request: false,
+        };
+        let bounds = Bounds {
+            per_label: u64::MAX,
+            cap: u64::MAX,
+        };
+        store.record(&record, bounds).expect("record");
+        let page = store
+            .page(
+                1,
+                &Query {
+                    limit: 10,
+                    ..Query::default()
+                },
+            )
+            .expect("page");
+        page.interactions.into_iter().next().expect("one row")
+    }
+
+    /// The row the server writes passes the client's own check, and its
+    /// JSON is within `wire::MAX_INTERACTION_JSON`.
+    fn within_the_client_bounds(listed: &wire::Interaction) {
+        check_listed(listed, &listed.id).expect("the client takes what the server wrote");
+        let json = serde_json::to_vec(listed).expect("json");
+        assert!(json.len() <= wire::MAX_INTERACTION_JSON, "{}", json.len());
+    }
+
+    /// The reviewer's case: 11,000 bytes of 0xFF in the `Host` of an
+    /// unmatched request after a labelled SNI. Before, the row listed the
+    /// `Host` with each byte as U+FFFD (three bytes), past the client's
+    /// bound, and every poll stopped at it.
+    #[test]
+    fn an_unmatched_host_of_0xff_is_listed_cut_within_the_client_bounds() {
+        let listed = served_row(b"", b"", Some(&[0xff; 11_000]), None, true);
+        assert_eq!(listed.cut, ["host"]);
+        assert_eq!(
+            listed.host.as_ref().map(String::len),
+            Some(wire::MAX_HOST_TEXT)
+        );
+        within_the_client_bounds(&listed);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 48,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        /// Any request head within the raw limit, of any bytes, split into
+        /// a method, a target and a `Host` anywhere: the listed row passes
+        /// the client's check and is within the JSON bound.
+        #[test]
+        fn any_head_within_the_raw_limit_lists_within_the_client_bounds(
+            head in proptest::prop_oneof![
+                proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=wire::MAX_HEAD),
+                proptest::collection::vec(
+                    proptest::prop_oneof![
+                        proptest::prelude::Just(0xff_u8),
+                        proptest::prelude::Just(b'"'),
+                        proptest::prelude::Just(b'\\'),
+                        proptest::prelude::Just(0_u8),
+                    ],
+                    0..=wire::MAX_HEAD,
+                ),
+                proptest::collection::vec(proptest::prelude::Just(0xff_u8), wire::MAX_HEAD),
+            ],
+            first in proptest::prelude::any::<proptest::sample::Index>(),
+            second in proptest::prelude::any::<proptest::sample::Index>(),
+            with_host in proptest::prelude::any::<bool>(),
+            with_note in proptest::prelude::any::<bool>(),
+            unmatched in proptest::prelude::any::<bool>(),
+        ) {
+            let (a, b) = {
+                let x = first.index(head.len() + 1);
+                let y = second.index(head.len() + 1);
+                (x.min(y), x.max(y))
+            };
+            let note = with_note.then(|| String::from_utf8_lossy(&head[..a]).into_owned());
+            let listed = served_row(
+                &head[..a],
+                &head[a..b],
+                with_host.then_some(&head[b..]),
+                note,
+                unmatched,
+            );
+            within_the_client_bounds(&listed);
+            proptest::prop_assert!(listed.cut.iter().all(|c| wire::CUT_FIELDS.contains(&c.as_str())));
         }
     }
 }

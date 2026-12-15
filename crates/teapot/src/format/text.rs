@@ -52,9 +52,38 @@ const RED: &str = "\u{1b}[31m";
 const YELLOW: &str = "\u{1b}[33m";
 const RESET: &str = "\u{1b}[0m";
 
+/// bn-gg3q: `value` with each null field named in `words` replaced by its
+/// word, at any depth.
+fn null_words(value: &mut Value, words: &[(&str, &str)]) {
+    match value {
+        Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                if v.is_null()
+                    && let Some((_, word)) = words.iter().find(|(k, _)| k == key)
+                {
+                    *v = Value::String((*word).to_owned());
+                } else {
+                    null_words(v, words);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| null_words(v, words)),
+        _ => {}
+    }
+}
+
 /// Renders a finished envelope; every line ends with a newline.
 #[must_use]
 pub fn envelope(env: &Envelope, style: &Style) -> String {
+    let worded;
+    let env = if style.null_words.is_empty() {
+        env
+    } else {
+        let mut copy = env.clone();
+        null_words(&mut copy.value, style.null_words);
+        worded = copy;
+        &worded
+    };
     let mut out = String::new();
     match &env.value {
         Value::Array(items) => table(&mut out, items, style),
@@ -681,6 +710,7 @@ mod tests {
             ascii: false,
             header: true,
             bool_words: &[],
+            null_words: &[],
             rows_field: None,
             omit_empty: false,
             fields_given: false,

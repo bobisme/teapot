@@ -1804,10 +1804,12 @@ fn tail_offline_is_a_typed_error_with_the_fix() {
     assert_eq!(err.reason(), "engine-not-running");
     assert_eq!(err.class(), ErrorClass::System);
     assert_eq!(err.fix(), Some("teapot proxy start"));
+    // bn-gg3q: flows tail is engine-only in the command table, so the
+    // refusal comes before the filter is read.
     let err = p
         .invoke("flows.tail", json!({"filter": ["stauts:1"]}))
-        .expect_err("bad filter first");
-    assert_eq!(err.reason(), "invalid-filter");
+        .expect_err("needs an engine");
+    assert_eq!(err.reason(), "engine-not-running");
 }
 
 // ---- tail --intercept (bn-s1oc) -------------------------------------------------

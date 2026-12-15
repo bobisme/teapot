@@ -272,6 +272,7 @@ async fn answer(
             dns: Some(fields),
             note: None,
             no_request: false,
+            request_unmatched: false,
         }),
         None => Err(Unmatched {
             raw,

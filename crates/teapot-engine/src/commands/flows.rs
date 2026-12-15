@@ -2999,23 +2999,6 @@ impl StreamHandler<EngineCtx> for FlowsTail {
     }
 }
 
-impl StreamHandler<Offline> for FlowsTail {
-    fn run(
-        _ctx: &Offline,
-        args: FlowsTailArgs,
-        _items: Items<'_, TailItem>,
-    ) -> impl Future<Output = Result<Reply<TailEnd>, CommandError>> + Send {
-        // Check the arguments first, so a typo is reported as one.
-        ready(tail_args(&args).and_then(|_| {
-            Err(CommandError::system(
-                "engine-not-running",
-                "teapot flows tail follows flows as the engine captures them; no engine runs for this project (flows list shows what is stored)",
-            )
-            .with_fix("teapot proxy start"))
-        }))
-    }
-}
-
 // ---- Handlers ---------------------------------------------------------------------
 
 macro_rules! flows_handlers {

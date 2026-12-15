@@ -1251,14 +1251,6 @@ macro_rules! intercept_handlers {
                 ready(status(ctx))
             }
         }
-        impl Handler<$ctx> for QueueShow {
-            fn run(
-                ctx: &$ctx,
-                args: QueueTargetArgs,
-            ) -> impl Future<Output = Result<Reply<PausedDetail>, CommandError>> + Send {
-                ready(show(ctx, &args))
-            }
-        }
         impl Handler<$ctx> for QueueResume {
             fn run(
                 ctx: &$ctx,
@@ -1280,6 +1272,17 @@ macro_rules! intercept_handlers {
 
 intercept_handlers!(Offline);
 intercept_handlers!(EngineCtx);
+
+// bn-gg3q: engine only (`QueueShow::SPEC.needs_engine`); an offline
+// registry refuses it without a handler.
+impl Handler<EngineCtx> for QueueShow {
+    fn run(
+        ctx: &EngineCtx,
+        args: QueueTargetArgs,
+    ) -> impl Future<Output = Result<Reply<PausedDetail>, CommandError>> + Send {
+        ready(show(ctx, &args))
+    }
+}
 
 impl Handler<Offline> for QueueList {
     fn run(

@@ -56,6 +56,6 @@ Agent workflow:
   # Act on it
   teapot flows show @sel
 
-Read-only; runs without an engine when none is running.
+Read-only; needs a running engine.
 Streams one item per line (JSON Lines with --json), then the result.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

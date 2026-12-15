@@ -173,6 +173,8 @@ mod oob_domain;
 mod oob_binding;
 // bn-283t: the blind checks end to end.
 mod oob_blind;
+// bn-gg3q: every field of an interaction, server to store to show.
+mod oob_fields;
 // bn-1wcr: proxy setup.
 mod m6_5_proxy_setup;
 // bn-2id7: proxy qr.

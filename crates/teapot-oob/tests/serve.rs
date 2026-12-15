@@ -52,8 +52,16 @@ fn fixture(limits: Limits) -> Fixture {
     let data = dir.path().join("oob");
     let now = time::OffsetDateTime::now_utc();
     let mut store = Store::open(&data, true).expect("store");
-    let a = store.add_client("alpha", now).expect("alpha");
-    let b = store.add_client("beta", now).expect("beta");
+    let a = store
+        .add_client("alpha", now)
+        .expect("alpha")
+        .expose_secret()
+        .to_owned();
+    let b = store
+        .add_client("beta", now)
+        .expect("beta")
+        .expose_secret()
+        .to_owned();
     drop(store);
     let server = server::start(&config(&data, limits)).expect("start");
     Fixture {
@@ -447,7 +455,9 @@ fn wrong_removed_and_missing_secrets_get_one_401() {
     // Added again under the same name: a new secret that sees no old label.
     let again = store
         .add_client("beta", time::OffsetDateTime::now_utc())
-        .expect("re-add");
+        .expect("re-add")
+        .expose_secret()
+        .to_owned();
     drop(store);
     let removed = f.api(Some(&f.b), "GET", "/v1/health", b"");
     assert_eq!(removed.status, 401);
@@ -577,7 +587,11 @@ fn invalid_utf8_is_kept_byte_for_byte() {
     assert_eq!(reply, OK_KEEP);
     let page = f.list(&f.a, "");
     let got = only(&page);
-    assert!(got.target.contains('\u{fffd}'), "{}", got.target);
+    // bn-gg3q: the listed target is escaped (`wire::escaped`), not
+    // replaced; the exact bytes are in the head and the raw export.
+    assert_eq!(got.target, format!(r"/{label}/a\xff?b=\xfe\xc0"));
+    assert_eq!(got.host.as_deref(), Some("x"));
+    assert!(got.cut.is_empty());
     let raw = f.api(
         Some(&f.a),
         "GET",

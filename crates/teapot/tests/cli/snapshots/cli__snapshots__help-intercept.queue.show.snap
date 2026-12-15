@@ -58,5 +58,5 @@ Agent workflow:
   # Send it edited
   teapot intercept queue resume 1 --set json:qty=-1
 
-Read-only; runs without an engine when none is running.
+Read-only; needs a running engine.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

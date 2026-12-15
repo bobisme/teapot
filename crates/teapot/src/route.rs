@@ -12,11 +12,13 @@
 //! - No engine runs and the command is `proxy start`: [`Start`] runs the
 //!   engine from this process (bn-6vy).
 //! - No engine runs and the command runs offline (`CommandSpec::runs_offline`:
-//!   read-only, or a mutating command declared `.offline()` because it edits
-//!   project files directly): the call runs in this process ([`InProcess`])
-//!   through `teapot_engine::commands::offline_registry`.
+//!   read-only and not `.needs_engine(..)`, or a mutating command declared
+//!   `.offline()` because it edits project files directly): the call runs in
+//!   this process ([`InProcess`]) through
+//!   `teapot_engine::commands::offline_registry`.
 //! - No engine runs and the command needs one (mutating, not declared
-//!   offline): exit 2 with the command that starts one.
+//!   offline, or read-only and `.needs_engine(..)`): exit 2 with
+//!   `CommandSpec::engine_refusal` and the command that starts one.
 //!
 //! [`invoke`] adds the confirmation step: the registry decides whether an
 //! invocation needs one; when it says so and a person is at the terminal, the
@@ -499,14 +501,9 @@ pub fn select(
     if info.spec().runs_offline() || info.name() == proxy_api::START || starts_engine(info.name()) {
         offline()
     } else {
-        Err(CommandError::system(
-            "engine-not-running",
-            format!(
-                "teapot {} changes state and needs a running engine; none runs for this project",
-                info.spec().words()
-            ),
-        )
-        .with_fix("teapot proxy start"))
+        // bn-gg3q: the spec's own refusal, which an offline registry gives
+        // too (`Registry::register_engine_only`).
+        Err(info.spec().engine_refusal())
     }
 }
 

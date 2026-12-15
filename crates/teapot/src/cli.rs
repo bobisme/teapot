@@ -564,8 +564,11 @@ fn effect_line(info: &CommandInfo) -> &'static str {
             }
         };
     }
+    // bn-gg3q: from `runs_offline`, which `route::select` decides by, so
+    // the help cannot say a command runs offline when it is refused there.
     match (spec.effect, spec.runs_offline()) {
-        (Effect::ReadOnly, _) => "Read-only; runs without an engine when none is running.",
+        (Effect::ReadOnly, true) => "Read-only; runs without an engine when none is running.",
+        (Effect::ReadOnly, false) => "Read-only; needs a running engine.",
         (Effect::Mutating, true) => "Changes state; runs without an engine when none is running.",
         (Effect::Mutating, false) => "Changes state; needs a running engine.",
     }

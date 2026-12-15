@@ -116,7 +116,7 @@ impl Oob {
         Self {
             _dir: dir,
             server,
-            secret,
+            secret: secret.expose_secret().to_owned(),
         }
     }
 
@@ -533,6 +533,11 @@ fn assert_blind_finding(w: &World, oob: &Oob, check_id: &str, protocol: Option<&
     assert_eq!(detail["egress"], "127.0.0.1", "{detail:#}");
     assert_eq!(detail["late"], late, "{detail:#}");
     assert!(!detail.to_string().contains(&oob.secret));
+    // bn-gg3q: the source is proof over TCP and a claim over UDP, and the
+    // finding says which.
+    let udp = interaction["protocol"] == "dns" && interaction["dns"]["transport"] == "udp";
+    assert_eq!(interaction["source_verified"], !udp, "{detail:#}");
+    assert_eq!(interaction["source_claim"].is_string(), udp, "{detail:#}");
 }
 
 /// The blind checks' result of a scan: (labels, sends, findings judged).

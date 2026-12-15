@@ -479,7 +479,8 @@ A handshake with a label in its SNI and no request is an interaction.
   `ClientHello` was read, everything else empty, `raw` empty. A connection that read any
   request, complete or cut, records it as before and no handshake row, even
   when that request carried no known label (then it is unmatched, as
-  before). An SNI that is no minted label under the domain writes nothing
+  before). Since bn-gg3q (section 16) that last case also writes the
+  handshake row, flagged `request_unmatched`. An SNI that is no minted label under the domain writes nothing
   and is not counted as unmatched: it is no request.
 - **Bounds.** Reading the hello and the handshake stay under one deadline,
   `Limits::handshake_timeout` (10 s), and the connection under the
@@ -502,7 +503,8 @@ A handshake with a label in its SNI and no request is an interaction.
 - **Not done.** The engine binding (`teapot oob poll`) copies a handshake
   row as an `https` interaction with an empty request and raw export; it
   keeps neither the SNI nor the flag. Folding `no_request` into
-  `wire::Interaction` and showing it in the project is a follow-up.
+  `wire::Interaction` and showing it in the project is a follow-up. Done
+  in bn-gg3q (section 16), which also removed `wire::Listed`.
 
 ## 12. As built (bn-1at0)
 
@@ -563,7 +565,7 @@ The four medium follow-ups of review cr-anhhk8 (bn-bze7).
   so it neither keeps nor shows `source_verified`; a project's finding from
   a UDP callback does not say its source is a claim. That is a follow-up
   for bn-gg3q (crates/teapot-engine and teapot-store were out of scope
-  here).
+  here). Done in section 16.
 
 ## 13. As built (bn-76hd)
 
@@ -940,3 +942,135 @@ and review cr-1u6ubd thread th-zsr20x (bn-20gbn).
   `read_only_commands_tighten_a_loose_store` (CLI),
   `a_read_only_open_runs_the_same_private_store_guard` and
   `a_store_of_another_user_is_refused_by_every_open`.
+
+## 16. As built (bn-gg3q)
+
+The engine binding keeps every field the server gives (the "Not done" of
+bn-qmt1 and bn-1at0), `oob mint` returns every callback name, secrets in
+replies are typed, and engine-only commands say so in their help.
+
+- **The wire.** `wire::Interaction` carries `no_request`, the new
+  `request_unmatched` (both sent only when true) and `source_verified`
+  (always sent; `serde(default)`, so an older server's listing reads
+  false). `wire::Listed` and `wire::ListedPage` are gone: the store's
+  `page()` builds `wire::Page` directly.
+- **The SNI proof** (bn-qmt1's open question; **Decision**: keep it). A
+  connection whose SNI carries a minted label and whose request carries no
+  minted label (`Host` and path) used to leave only an unmatched count, so
+  the proof in the SNI was lost. Now the request is still counted
+  unmatched, and when the connection ends `handshake_only` writes one row
+  under the SNI's label with `request_unmatched`, the request's `Host` in
+  `host`, a `note` that says what happened, and every request field and
+  the raw export empty. `server::save` returns whether it went the
+  unmatched path; `interactions` keeps the first such request's `Host`.
+  Server store schema version 6 adds `interactions.request_unmatched`
+  (`INTEGER NOT NULL DEFAULT 0`); versions 1 to 5 are migrated in place.
+  Test: `a_request_with_no_known_label_after_a_labelled_sni_keeps_the_sni`
+  (teapot-oob `tests/domain.rs`).
+- **The project store.** Project schema version 18
+  (`sql/v18_oob_fields.sql`) adds `oob_labels.callback_host`,
+  `callback_https`, `callback_dns` (nullable: absent when the server gives
+  none) and `oob_interactions.sni`, `dns_name`, `dns_type`,
+  `dns_type_name`, `dns_class`, `dns_transport`, `note`, `no_request`,
+  `request_unmatched`, `source_verified`, each with a CHECK on its bounds.
+  A version 17 store is migrated: `source_verified` is 1 for `http` and
+  `https` rows and 0 for `dns` (the transport was not kept), and
+  `no_request` is 1 for an `https` row with no method and no raw bytes.
+  `teapot_store::oob::interaction_at` is the one reader of an interaction
+  row; the unjudged-labels join used to repeat it. Test: teapot-store
+  `tests/schema_v18.rs`.
+- **The copy.** `commands/oob.rs::fetched` is the one place that builds an
+  `InteractionRow` from a `wire::Interaction`; `collect` (poll) and
+  `collect_ours` (the blind checks) both use it. `check_listed` bounds the
+  new fields as the store does, so a server that sends more is refused
+  (`oob-api-error`, or `oob-interaction-too-large` for a long note) before
+  any fetch. Test: teapot CLI `oob_fields.rs`, server row to poll to
+  store to show, JSON and text, for each field.
+- **The finding.** A blind check's finding carries the interaction's
+  fields in `detail.interaction` (`oob_blind::interaction_detail`), and
+  when `source_verified` is false, `source_claim`: the source address is a
+  claim, not proof.
+- **Mint.** `OobLabel` has `callback_host`, `callback_https` and
+  `callback_dns`, with no key when the server gives none, stored with the
+  label and shown again by `oob show`.
+- **Secrets in replies** (**Decision**: structural, not the masker). The
+  secret type is `teapot_core::session::Secret` (already there: no
+  `Serialize`, no `Display`, a `Debug` that prints a marker, zeroed on
+  drop). A reply that issues a secret on purpose holds an `Issued`, made
+  only by `Secret::issue_to_reply`. `Issued` serializes as the string, has
+  no `Display` (text reads it with `shown()`), and its schema carries
+  `x-teapot-issued-secret` and `readOnly`. The setup URL is a `Secret` from
+  `setup_listener` to the reply; the oob client secret is one from
+  `Store::add_client` to `oob client add`. Guards: compile_fail doctests
+  (a `Secret` in a `Serialize` struct, `format!("{s}")`), and teapot-api
+  `tests/issued_secrets.rs`: only the `proxy.setup` and `proxy.qr` results
+  carry the mark, and `issue_to_reply(` is called only in their handlers
+  and in the front end's `oob client add`, once each.
+- **Engine-only commands.** `CommandSpec::needs_engine(why)` marks a read
+  that only a running engine can answer. `runs_offline()` is then false,
+  so the help says "Read-only; needs a running engine." and `route::select`
+  refuses it with `CommandSpec::engine_refusal()`. The offline registry
+  registers it with `register_engine_only` (no handler; the same refusal),
+  and `offline_registry` fails if one has a handler. Marked: `oob status`,
+  `clients attach`, `clients select`, `flows tail`, `intercept queue show`,
+  `intercept ws queue show`. `flows tail` with a bad filter and no engine
+  is now exit 2 (engine-not-running), not exit 1.
+- **Not done.** The mutating engine commands (`flows ws send`, `intercept
+  queue resume|drop`, `intercept ws forward|drop|edit`) still have offline
+  handlers the front end never reaches (it refuses them first); their
+  messages differ from `engine_refusal()`.
+
+### Round 2 (review cr-1vg7pc)
+
+- **Bounded by construction** (th-3hyrce, risk high). The server listed
+  `method`, `target` and `host` with `String::from_utf8_lossy`, so each
+  invalid byte became U+FFFD, three bytes. An unmatched `Host` of 11,000
+  bytes of 0xFF after a labelled SNI fits the 32 KiB head, but listed as
+  33,000 bytes, past the client's bound on `method + target + host`: every
+  `oob poll` stopped at that row with `oob-interaction-too-large` and never
+  moved on. **Decision** (lead): the server bounds what it writes; the
+  client check stays and fails closed, with no skip-and-advance.
+  `wire::escaped` is the one conversion of a target's bytes to listed
+  text: `slice::escape_ascii`, as bn-2gse's `oob unmatched` view used
+  (that view now calls it), bounded on its output and cut at a whole
+  escape. `store::page` passes `method`, `target`, `host`, `sni` and
+  `note` through it, each with its own bound, and names each field it cut
+  in the new wire field `cut`. The bounds are constants in `wire.rs`
+  (`MAX_METHOD_TEXT` 256, `MAX_HOST_TEXT` 8 KiB, `MAX_TARGET_TEXT` the
+  rest of `MAX_REQUEST_TEXT` = `MAX_HEAD`, `MAX_SNI_TEXT` 253,
+  `MAX_DNS_NAME_TEXT` 1024, `MAX_NOTE_TEXT` 1024, `MAX_SHORT_TEXT` 256),
+  and `check_listed` reads the same ones. `MAX_INTERACTION_JSON` is their
+  sum as JSON plus the base64 head and body and 4 KiB; a test pins that a
+  page of 100 such rows fits `MAX_ANSWER`. The client keeps text that is
+  printable ASCII as the server wrote it (`listed_text`), and makes any
+  other text safe with `display_safe`, so the server's escapes are not
+  escaped twice. Project schema v18 keeps `cut`.
+- **Every field built from a target's bytes, and its bound:**
+  `method`, `target`, `host` (from the request's bytes; `wire::escaped`
+  within their bounds, at every row, old ones too); `sni` (from the
+  `ClientHello` through `dns::Name::host`, or rustls's validated name: at
+  most 253 host-name bytes, and `wire::escaped` again at listing); the DNS
+  name (`dns::Name::presentation`, already escaped, at most 4 x 255 = 1020
+  bytes, a constant assertion); `note` (the server's own text with
+  labels, `wire::escaped` at listing); `head` and `body` (base64 of at
+  most `MAX_HEAD` and `MAX_BODY` bytes); `source` and `local` (socket
+  addresses); `received_at`, `id`, `label`, `protocol`, `raw_sha256`,
+  `type_name`, `transport` (the server's own fixed forms). The note text
+  lost its apostrophe, so its escape is itself.
+- **Unknown source** (th-1nz0xr, medium). `wire::Interaction::
+  source_verified` is `Option<bool>`, sent always by this server and
+  omitted by an older one, which reads as `None`. The project keeps NULL
+  (unknown); the v17 backfill is unchanged (http and https 1, dns 0).
+  `oob poll` and `oob show` print `unknown` in text, through the new
+  `CommandSpec::null_words`; JSON keeps `null`. A blind finding says
+  `oob_blind::SOURCE_UNREPORTED` ("source not reported by the server") in
+  `source_claim` instead of the UDP text.
+- **Tests.** `wire::tests` (the bounds and `escaped`);
+  `an_unmatched_host_of_invalid_bytes_is_listed_cut_within_its_bound`
+  (teapot-oob); in teapot-engine `commands::oob::tests`,
+  `an_unmatched_host_of_0xff_is_listed_cut_within_the_client_bounds`, the
+  property test `any_head_within_the_raw_limit_lists_within_the_client_bounds`
+  (a real store's `page` against `check_listed` and the JSON bound) and
+  `a_page_of_rows_at_every_bound_fits_the_answer_bound`; in the CLI,
+  `a_hostile_host_is_collected_cut_and_later_callbacks_still_arrive` and
+  `a_listing_without_source_verified_reads_as_unknown`.

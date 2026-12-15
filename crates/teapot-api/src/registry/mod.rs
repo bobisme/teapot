@@ -205,6 +205,8 @@ struct Entry<C> {
     detail: DetailFn<C>,
     level: LevelFn<C>,
     requires: RequiresFn<C>,
+    /// bn-gg3q: registered by [`Registry::register_engine_only`].
+    refuses: bool,
 }
 
 /// The future a [`Dynamic`] command's run returns.
@@ -286,6 +288,7 @@ impl<C: Sync + 'static> Registry<C> {
             detail: detail::<C, K>,
             level: level::<C, K>,
             requires: requires::<C, K>,
+            refuses: false,
         })
     }
 
@@ -303,7 +306,71 @@ impl<C: Sync + 'static> Registry<C> {
             detail: |_, _| None,
             level: |_, _, declared| declared,
             requires: |_, _| Vec::new(),
+            refuses: false,
         })
+    }
+
+    /// bn-gg3q: registers `K`, which declares
+    /// [`CommandSpec::needs_engine`](CommandSpec::needs_engine),
+    /// in a registry that has no engine: its arguments are checked as for
+    /// any command, then it is refused with
+    /// [`CommandSpec::engine_refusal`](CommandSpec::engine_refusal),
+    /// the CLI's own refusal, so an in-process caller with no engine gets
+    /// the same answer. No handler runs.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::EngineOnlyHandler`] when `K` does not declare it,
+    /// and as [`Registry::register`].
+    pub fn register_engine_only<K: Command>(&mut self) -> Result<(), RegistryError> {
+        if K::SPEC.engine_only.is_none() {
+            return Err(RegistryError::EngineOnlyHandler(K::SPEC.name));
+        }
+        let info = CommandInfo::of::<K>()?;
+        self.insert(Entry {
+            info,
+            parse: parse::<K>,
+            run: refuse::<C, K>,
+            detail: |_, _| None,
+            level: |_, _, declared| declared,
+            requires: |_, _| Vec::new(),
+            refuses: true,
+        })
+    }
+
+    /// As [`Registry::register_engine_only`], for a streaming command.
+    ///
+    /// # Errors
+    ///
+    /// As [`Registry::register_engine_only`].
+    pub fn register_streaming_engine_only<K: Streaming>(&mut self) -> Result<(), RegistryError> {
+        if K::SPEC.engine_only.is_none() {
+            return Err(RegistryError::EngineOnlyHandler(K::SPEC.name));
+        }
+        let info = CommandInfo::of_streaming::<K>()?;
+        self.insert(Entry {
+            info,
+            parse: parse::<K>,
+            run: refuse::<C, K>,
+            detail: |_, _| None,
+            level: |_, _, declared| declared,
+            requires: |_, _| Vec::new(),
+            refuses: true,
+        })
+    }
+
+    /// bn-gg3q: every command that declares
+    /// [`CommandSpec::needs_engine`](CommandSpec::needs_engine)
+    /// but was registered with a handler, for a registry with no engine,
+    /// where none may run (`teapot_engine::commands::offline_registry`
+    /// refuses to build with one).
+    #[must_use]
+    pub fn engine_only_with_handlers(&self) -> Vec<&'static str> {
+        self.commands
+            .values()
+            .filter(|e| e.info.spec().engine_only.is_some() && !e.refuses)
+            .map(|e| e.info.name())
+            .collect()
     }
 
     fn insert(&mut self, entry: Entry<C>) -> Result<(), RegistryError> {
@@ -957,6 +1024,17 @@ fn run<'a, C: Sync + 'static, K: Handler<C>>(
         let args = downcast::<K>(parsed)?;
         finish::<K>(K::run_with_request(ctx, args, request).await?)
     })
+}
+
+/// bn-gg3q: the run of a command registered by
+/// [`Registry::register_engine_only`].
+fn refuse<'a, C: Sync + 'static, K: Command>(
+    _ctx: &'a C,
+    _parsed: Parsed,
+    _request: &'a Request,
+    _items: &'a mut (dyn ItemSink + Send),
+) -> RunFuture<'a> {
+    Box::pin(std::future::ready(Err(K::SPEC.engine_refusal())))
 }
 
 fn run_streaming<'a, C: Sync + 'static, K: StreamHandler<C>>(

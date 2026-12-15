@@ -494,6 +494,7 @@ impl Command for QueueShow {
     type Output = PausedDetail;
     const SPEC: CommandSpec =
         CommandSpec::new("intercept.queue.show", "Read one paused flow", "held")
+            .needs_engine("reads a paused flow, and only a running engine pauses flows")
             .about(
                 "Shows a paused flow whole: the request as it will be sent (head and \
                  body) and, for a paused response, the response. `request_head` and \

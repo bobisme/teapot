@@ -170,6 +170,7 @@ impl Command for WsQueueShow {
     type Args = WsQueueTargetArgs;
     type Output = PausedWsDetail;
     const SPEC: CommandSpec = CommandSpec::new("intercept.ws.queue.show", "Show one paused WebSocket message", "message")
+        .needs_engine("reads a paused WebSocket message, and only a running engine pauses them")
         .about("Shows one explicitly selected paused payload. Text is terminal-escaped by default; global `--raw` disables display escaping. Binary is base64. Needs a running engine.")
         .args(&[ArgHint::positional("id").value_name("ID")]).columns(SHOW_COLUMNS)
         .examples(&[Example::new("Show the first paused message", "teapot intercept ws queue show 1")])

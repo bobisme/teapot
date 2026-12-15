@@ -66,7 +66,7 @@ fn shown(ctx: &EngineCtx) -> Result<Reply<ProxyQr>, CommandError> {
         .get()
         .map(|m| crate::setup_page::ca_sha256(m.authority()));
     Ok(Reply::new(ProxyQr {
-        url: session.url,
+        url: session.url.issue_to_reply(),
         address: session.addr.to_string(),
         expires_at: rfc3339(session.expires_at),
         proxy: session.proxy.to_string(),

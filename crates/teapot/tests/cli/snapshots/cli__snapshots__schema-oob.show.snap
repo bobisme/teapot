@@ -211,6 +211,45 @@ expression: pretty(schema)
         "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
         "type": "string"
       },
+      "OobDnsQuestion": {
+        "description": "The question of a DNS interaction.",
+        "properties": {
+          "name": {
+            "description": "The query name in master-file form (`\\DDD` for a byte outside\n`!` to `~`); the exact bytes are in `oob export`.",
+            "type": "string"
+          },
+          "qclass": {
+            "description": "The class, as a number (1 is `IN`).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "qtype": {
+            "description": "The type, as a number.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "transport": {
+            "description": "`udp` or `tcp`.",
+            "type": "string"
+          },
+          "type_name": {
+            "description": "Its mnemonic (`A`, `AAAA`, `TYPE<n>` for the rest).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "qtype",
+          "type_name",
+          "qclass",
+          "transport"
+        ],
+        "type": "object"
+      },
       "OobInteraction": {
         "description": "One interaction, as the project holds it. `head` and `body` are\nstandard base64; `method`, `target` and `host` are for display, and the\nexact bytes are in `head` and in `oob export`.",
         "properties": {
@@ -221,6 +260,25 @@ expression: pretty(schema)
           "body_truncated": {
             "description": "The body was cut.",
             "type": "boolean"
+          },
+          "cut": {
+            "description": "The text fields the server cut to fit its bounds: `method`,\n`target`, `host`, `sni` or `note`. Each text field is the bytes the\ntarget sent with every byte outside printable ASCII, and `\\` and\n`\"`, escaped (`\\xff`, `\\r`); the exact bytes are in `head` and in\n`oob export`. Absent when none was cut.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dns": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OobDnsQuestion"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "For `dns`, the question; `method`, `target`, `head` and\n`body` are empty."
           },
           "head": {
             "description": "The head as received, base64.",
@@ -257,8 +315,21 @@ expression: pretty(schema)
             "description": "True when this poll copied it; false when the project held it.",
             "type": "boolean"
           },
+          "no_request": {
+            "default": false,
+            "description": "For `https`, a TLS handshake whose SNI carried the label,\nand no request followed: the request fields and the raw export are\nempty.",
+            "type": "boolean"
+          },
+          "note": {
+            "default": null,
+            "description": "What the server noticed while matching (the path carried\nanother label than the `Host`; a request after the handshake carried\nno known label).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "protocol": {
-            "description": "`http`.",
+            "description": "`http`, `https` or `dns`.",
             "type": "string"
           },
           "raw_len": {
@@ -272,12 +343,32 @@ expression: pretty(schema)
             "type": "string"
           },
           "received_at": {
-            "description": "When its first byte arrived (RFC 3339, UTC, microseconds).",
+            "description": "When its first byte arrived (RFC 3339, UTC, microseconds); for a\nhandshake row, when the server read the TLS `ClientHello`.",
             "type": "string"
+          },
+          "request_unmatched": {
+            "default": false,
+            "description": "For `https`, a TLS handshake whose SNI carried the label,\nfollowed by a request whose `Host` carried no label the server\nminted (`host` is that `Host`). The request itself is not this\nproject's: the server counts it as unmatched.",
+            "type": "boolean"
+          },
+          "sni": {
+            "default": null,
+            "description": "For `https`, the TLS server name the client sent.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "source": {
             "description": "The sender's address and port.",
             "type": "string"
+          },
+          "source_verified": {
+            "description": "True when the source came over TCP (HTTP, HTTPS, DNS over\nTCP). False for DNS over UDP: the source address is a claim anyone\ncan forge, not proof of who sent it. Also false for a DNS row copied\nbefore teapot kept the transport. Null (`unknown` in text) when the\nserver did not say: an older server.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "target": {
             "description": "The request target.",
@@ -306,9 +397,30 @@ expression: pretty(schema)
       "OobLabel": {
         "description": "A label this project minted.",
         "properties": {
+          "callback_dns": {
+            "description": "The DNS name `<label>.<domain>`; absent when the server\ngives none (no `--dns`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "callback_host": {
+            "description": "The label as a host under the server's domain,\n`http://<label>.<domain>/`; absent when the server gives none (no\n`--domain`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "callback_http": {
             "description": "Where a target sends it: `http://<public-http>/<label>/`.",
             "type": "string"
+          },
+          "callback_https": {
+            "description": "The HTTPS callback URL, `https://<label>.<domain>/`; absent\nwhen the server gives none (no `--https`).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "check": {
             "description": "The check it is for.",

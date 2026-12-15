@@ -4,6 +4,8 @@
 //! `oob_interactions` (schema version 15; notes/oob-layout.md section 5);
 //! the blind checks' sends and verdicts are `oob_sends` and `oob_verdicts`
 //! (schema version 16; bn-283t; the verdict words of version 17, bn-76hd).
+//! Version 18 (bn-gg3q) keeps every field the server gives about an
+//! interaction ([`InteractionRow`]) and every callback name of a label.
 //!
 //! The project binding: an interaction is written only under a label of
 //! this project ([`insert_interaction`] refuses any other), so a project
@@ -59,6 +61,14 @@ pub struct LabelRow {
     pub point: Option<String>,
     /// The HTTP callback URL.
     pub callback_http: String,
+    /// bn-gg3q: the callback names the mint answer gave besides it: the
+    /// label host's URL, the HTTPS URL and the DNS name (`None` when the
+    /// server gave none).
+    pub callback_host: Option<String>,
+    /// See [`LabelRow::callback_host`].
+    pub callback_https: Option<String>,
+    /// See [`LabelRow::callback_host`].
+    pub callback_dns: Option<String>,
     /// When the server minted it (RFC 3339).
     pub minted_at: String,
     /// When this project recorded it (Unix nanos).
@@ -79,6 +89,10 @@ pub struct LabelRow {
 
 /// One interaction row. `raw` is empty when read without it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is its own fact about the interaction, one column each"
+)]
 pub struct InteractionRow {
     /// The server's id.
     pub id: String,
@@ -88,7 +102,7 @@ pub struct InteractionRow {
     pub received_at: String,
     /// The same instant, Unix nanos.
     pub received_ns: i64,
-    /// `http`.
+    /// `http`, `https` or `dns`.
     pub protocol: String,
     /// The sender's address and port.
     pub source: String,
@@ -116,6 +130,40 @@ pub struct InteractionRow {
     pub raw_sha256: String,
     /// When this project copied it (Unix nanos).
     pub polled_at: i64,
+    /// bn-gg3q: for `https`, the TLS server name the client sent.
+    pub sni: Option<String>,
+    /// bn-gg3q: for `dns`, the question.
+    pub dns: Option<DnsRow>,
+    /// bn-gg3q: what the server noticed while matching.
+    pub note: Option<String>,
+    /// bn-gg3q: an `https` handshake whose SNI carried the label, with no
+    /// request after it.
+    pub no_request: bool,
+    /// bn-gg3q: an `https` handshake whose SNI carried the label, followed
+    /// by a request whose `Host` carried no label the server minted.
+    pub request_unmatched: bool,
+    /// bn-gg3q: the source came over TCP; false for DNS over UDP, whose
+    /// source address is a claim; `None` when the server did not say (an
+    /// older server): unknown.
+    pub source_verified: Option<bool>,
+    /// bn-gg3q: the text fields the server cut to their bound
+    /// (`teapot_oob::wire::CUT_FIELDS`); empty when none was.
+    pub cut: Vec<String>,
+}
+
+/// bn-gg3q: the question of a DNS interaction, as the server listed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsRow {
+    /// The query name in master-file form.
+    pub name: String,
+    /// The type, as a number.
+    pub qtype: u16,
+    /// Its mnemonic.
+    pub type_name: String,
+    /// The class, as a number.
+    pub qclass: u16,
+    /// `udp` or `tcp`.
+    pub transport: String,
 }
 
 /// Which stored interactions to read.
@@ -148,9 +196,9 @@ pub fn insert_label(conn: &Connection, row: &LabelRow) -> Result<()> {
     let written = conn.execute(
         "INSERT INTO oob_labels (label, server, pin, purpose, job, check_id, flow, point, \
          callback_http, minted_at, created_at, egress, asked_ns, server_ns, blind, \
-         answered_ns) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
-         ON CONFLICT (label) DO NOTHING",
+         answered_ns, callback_host, callback_https, callback_dns) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+         ?18, ?19) ON CONFLICT (label) DO NOTHING",
         params![
             row.label,
             row.server,
@@ -168,6 +216,9 @@ pub fn insert_label(conn: &Connection, row: &LabelRow) -> Result<()> {
             row.server_ns,
             row.blind,
             row.answered_ns,
+            row.callback_host,
+            row.callback_https,
+            row.callback_dns,
         ],
     )?;
     if written == 0 {
@@ -178,7 +229,7 @@ pub fn insert_label(conn: &Connection, row: &LabelRow) -> Result<()> {
 
 const LABEL_COLUMNS: &str = "label, server, pin, purpose, job, check_id, flow, point, \
                              callback_http, minted_at, created_at, egress, asked_ns, server_ns, \
-                             blind, answered_ns";
+                             blind, answered_ns, callback_host, callback_https, callback_dns";
 
 fn label_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LabelRow> {
     Ok(LabelRow {
@@ -198,6 +249,9 @@ fn label_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LabelRow> {
         server_ns: r.get(13)?,
         blind: r.get(14)?,
         answered_ns: r.get(15)?,
+        callback_host: r.get(16)?,
+        callback_https: r.get(17)?,
+        callback_dns: r.get(18)?,
     })
 }
 
@@ -272,11 +326,14 @@ pub fn insert_interaction(conn: &Connection, row: &InteractionRow) -> Result<boo
         }
         return Err(OobStoreError::Changed(row.id.clone()));
     }
+    let dns = row.dns.as_ref();
     conn.execute(
         "INSERT INTO oob_interactions (id, label, received_at, received_ns, protocol, source, \
          local, method, target, host, head, head_truncated, body, body_truncated, raw, \
-         raw_sha256, polled_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, \
-         ?14, ?15, ?16, ?17)",
+         raw_sha256, polled_at, sni, dns_name, dns_type, dns_type_name, dns_class, \
+         dns_transport, note, no_request, request_unmatched, source_verified, cut) VALUES (?1, \
+         ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, \
+         ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
         params![
             row.id,
             row.label,
@@ -295,6 +352,17 @@ pub fn insert_interaction(conn: &Connection, row: &InteractionRow) -> Result<boo
             row.raw,
             row.raw_sha256,
             row.polled_at,
+            row.sni,
+            dns.map(|d| d.name.as_str()),
+            dns.map(|d| d.qtype),
+            dns.map(|d| d.type_name.as_str()),
+            dns.map(|d| d.qclass),
+            dns.map(|d| d.transport.as_str()),
+            row.note,
+            row.no_request,
+            row.request_unmatched,
+            row.source_verified,
+            (!row.cut.is_empty()).then(|| row.cut.join(",")),
         ],
     )?;
     Ok(true)
@@ -347,28 +415,58 @@ pub fn held_interaction(conn: &Connection, id: &str) -> Result<Option<Held>> {
 
 const INTERACTION_COLUMNS: &str = "id, label, received_at, received_ns, protocol, source, local, \
      method, target, host, head, head_truncated, body, body_truncated, length(raw), raw_sha256, \
-     polled_at";
+     polled_at, sni, dns_name, dns_type, dns_type_name, dns_class, dns_transport, note, \
+     no_request, request_unmatched, source_verified, cut";
+
+/// How many columns [`INTERACTION_COLUMNS`] names.
+const INTERACTION_WIDTH: usize = 28;
 
 fn interaction_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<InteractionRow> {
+    interaction_at(r, 0)
+}
+
+/// bn-gg3q: the one reader of [`INTERACTION_COLUMNS`], from column `at`
+/// on (a join puts the label's columns first).
+fn interaction_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<InteractionRow> {
+    let i = |k: usize| at + k;
+    let dns = match r.get::<_, Option<String>>(i(18))? {
+        Some(name) => Some(DnsRow {
+            name,
+            qtype: r.get(i(19))?,
+            type_name: r.get(i(20))?,
+            qclass: r.get(i(21))?,
+            transport: r.get(i(22))?,
+        }),
+        None => None,
+    };
     Ok(InteractionRow {
-        id: r.get(0)?,
-        label: r.get(1)?,
-        received_at: r.get(2)?,
-        received_ns: r.get(3)?,
-        protocol: r.get(4)?,
-        source: r.get(5)?,
-        local: r.get(6)?,
-        method: r.get(7)?,
-        target: r.get(8)?,
-        host: r.get(9)?,
-        head: r.get(10)?,
-        head_truncated: r.get(11)?,
-        body: r.get(12)?,
-        body_truncated: r.get(13)?,
+        id: r.get(i(0))?,
+        label: r.get(i(1))?,
+        received_at: r.get(i(2))?,
+        received_ns: r.get(i(3))?,
+        protocol: r.get(i(4))?,
+        source: r.get(i(5))?,
+        local: r.get(i(6))?,
+        method: r.get(i(7))?,
+        target: r.get(i(8))?,
+        host: r.get(i(9))?,
+        head: r.get(i(10))?,
+        head_truncated: r.get(i(11))?,
+        body: r.get(i(12))?,
+        body_truncated: r.get(i(13))?,
         raw: Vec::new(),
-        raw_len: opt_u64(r.get(14)?).unwrap_or(0),
-        raw_sha256: r.get(15)?,
-        polled_at: r.get(16)?,
+        raw_len: opt_u64(r.get(i(14))?).unwrap_or(0),
+        raw_sha256: r.get(i(15))?,
+        polled_at: r.get(i(16))?,
+        sni: r.get(i(17))?,
+        dns,
+        note: r.get(i(23))?,
+        no_request: r.get(i(24))?,
+        request_unmatched: r.get(i(25))?,
+        source_verified: r.get(i(26))?,
+        cut: r
+            .get::<_, Option<String>>(i(27))?
+            .map_or_else(Vec::new, |c| c.split(',').map(str::to_owned).collect()),
     })
 }
 
@@ -384,7 +482,7 @@ pub fn interaction(conn: &Connection, id: &str) -> Result<Option<InteractionRow>
         ))?
         .query_row([id], |r| {
             let mut row = interaction_row(r)?;
-            row.raw = r.get(17)?;
+            row.raw = r.get(INTERACTION_WIDTH)?;
             Ok(row)
         })
         .optional()?;
@@ -608,27 +706,7 @@ pub fn unjudged(
             ],
             |r| {
                 let label = label_row(r)?;
-                let i = |k: usize| n + k;
-                let interaction = InteractionRow {
-                    id: r.get(i(0))?,
-                    label: r.get(i(1))?,
-                    received_at: r.get(i(2))?,
-                    received_ns: r.get(i(3))?,
-                    protocol: r.get(i(4))?,
-                    source: r.get(i(5))?,
-                    local: r.get(i(6))?,
-                    method: r.get(i(7))?,
-                    target: r.get(i(8))?,
-                    host: r.get(i(9))?,
-                    head: r.get(i(10))?,
-                    head_truncated: r.get(i(11))?,
-                    body: r.get(i(12))?,
-                    body_truncated: r.get(i(13))?,
-                    raw: Vec::new(),
-                    raw_len: opt_u64(r.get(i(14))?).unwrap_or(0),
-                    raw_sha256: r.get(i(15))?,
-                    polled_at: r.get(i(16))?,
-                };
+                let interaction = interaction_at(r, n)?;
                 Ok((label, interaction))
             },
         )?
@@ -732,6 +810,9 @@ mod tests {
             server_ns: None,
             answered_ns: None,
             blind: None,
+            callback_host: None,
+            callback_https: None,
+            callback_dns: None,
         }
     }
 
@@ -756,6 +837,13 @@ mod tests {
             // Stands in for the digest: the store compares, never computes.
             raw_sha256: format!("{:064x}", raw.len()),
             polled_at: 2,
+            sni: None,
+            dns: None,
+            note: None,
+            no_request: false,
+            request_unmatched: false,
+            source_verified: Some(true),
+            cut: Vec::new(),
         }
     }
 

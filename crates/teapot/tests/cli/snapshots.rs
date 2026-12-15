@@ -1849,8 +1849,12 @@ fn help_examples_run_offline() {
     }
     let mut examples = Vec::new();
     for info in infos.iter().filter(|i| !skipped.contains(i.name())) {
+        // bn-gg3q: an engine-only read (`needs_engine`) runs its examples
+        // too; they document its refusal (exit 2) in `example_exits`.
         assert!(
-            info.spec().runs_offline() || info.spec().effect == Effect::Mutating,
+            info.spec().runs_offline()
+                || info.spec().effect == Effect::Mutating
+                || info.spec().engine_only.is_some(),
             "{}",
             info.name()
         );

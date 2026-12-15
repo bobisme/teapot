@@ -349,6 +349,8 @@ mod tests {
         Not(&'static str),
     }
 
+    const LISTED_TEXT: &str = "bn-gg3q: a listed text field's bound; a field past it is cut and named in its row's `cut`, nothing is refused";
+
     const WIRE: &str = "a wire-format size or code, not a bound the server picks";
     const START: &str = "checked when serve starts or a local command runs: refused with \
                          an error the operator reads, not counted";
@@ -480,6 +482,18 @@ mod tests {
         ("wire.rs::MAX_HEAD", B(Bound::HeadBytes)),
         ("wire.rs::MAX_BODY", B(Bound::BodyBytes)),
         ("wire.rs::MAX_RAW", Not("MAX_HEAD + MAX_BODY, for clients")),
+        ("wire.rs::MAX_REQUEST_TEXT", Not(LISTED_TEXT)),
+        ("wire.rs::MAX_METHOD_TEXT", Not(LISTED_TEXT)),
+        ("wire.rs::MAX_HOST_TEXT", Not(LISTED_TEXT)),
+        ("wire.rs::MAX_TARGET_TEXT", Not(LISTED_TEXT)),
+        ("wire.rs::MAX_SNI_TEXT", Not(LISTED_TEXT)),
+        ("wire.rs::MAX_DNS_NAME_TEXT", Not(LISTED_TEXT)),
+        ("wire.rs::MAX_NOTE_TEXT", Not(LISTED_TEXT)),
+        ("wire.rs::MAX_SHORT_TEXT", Not(LISTED_TEXT)),
+        (
+            "wire.rs::MAX_INTERACTION_JSON",
+            Not("the sum of the listed text bounds, for clients"),
+        ),
         ("wire.rs::STORE_FULL_STATUS", Not(WIRE)),
     ];
 

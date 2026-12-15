@@ -70,7 +70,9 @@ fn data_dir() -> (tempfile::TempDir, PathBuf, String) {
     let mut store = Store::open(&data, true).expect("store");
     let a = store
         .add_client("alpha", time::OffsetDateTime::now_utc())
-        .expect("alpha");
+        .expect("alpha")
+        .expose_secret()
+        .to_owned();
     (dir, data, a)
 }
 
@@ -148,17 +150,13 @@ impl Fixture {
         serde_json::from_slice(&body).expect("minted")
     }
 
-    /// The listing with the fields added after [`wire::Interaction`].
-    fn listed(&self) -> Vec<wire::Listed> {
-        let (status, body, _) = self.api("GET", "/v1/interactions", b"");
-        assert_eq!(status, 200);
-        serde_json::from_slice::<wire::ListedPage>(&body)
-            .expect("page")
-            .interactions
+    /// The listing (bn-gg3q: its flags are [`wire::Interaction`]'s own).
+    fn listed(&self) -> Vec<wire::Interaction> {
+        self.list()
     }
 
     /// The listing once it holds `n` interactions (at most 10 s).
-    fn wait_for(&self, n: usize) -> Vec<wire::Listed> {
+    fn wait_for(&self, n: usize) -> Vec<wire::Interaction> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let got = self.listed();
@@ -409,9 +407,16 @@ fn a_dns_query_for_a_label_is_recorded_byte_exact_over_udp_and_tcp() {
     let listed = f.wait_for(3);
     let verified: Vec<_> = listed
         .iter()
-        .map(|l| (l.interaction.protocol.as_str(), l.source_verified))
+        .map(|l| (l.protocol.as_str(), l.source_verified))
         .collect();
-    assert_eq!(verified, [("dns", false), ("dns", true), ("http", true)]);
+    assert_eq!(
+        verified,
+        [
+            ("dns", Some(false)),
+            ("dns", Some(true)),
+            ("http", Some(true))
+        ]
+    );
     let (_, body, _) = f.api("GET", "/v1/interactions", b"");
     let page: serde_json::Value = serde_json::from_slice(&body).expect("json");
     let flags: Vec<_> = page["interactions"]
@@ -1086,9 +1091,9 @@ fn a_handshake_with_a_label_sni_and_no_request_is_one_row() {
     refused_handshake(https, &sni);
     let got = f.wait_for(1);
     assert_eq!(got.len(), 1, "{got:?}");
-    let row = &got[0];
-    let i = &row.interaction;
-    assert!(row.no_request);
+    let i = &got[0];
+    assert!(i.no_request);
+    assert!(!i.request_unmatched);
     assert_eq!(i.label, label);
     assert_eq!(i.protocol, "https");
     assert_eq!(i.sni.as_deref(), Some(sni.as_str()));
@@ -1126,7 +1131,7 @@ fn a_handshake_with_a_label_sni_and_no_request_is_one_row() {
     let got = f.wait_for(2);
     assert_eq!(got.len(), 2, "{got:?}");
     assert!(got[1].no_request);
-    assert_eq!(got[1].interaction.label, closer);
+    assert_eq!(got[1].label, closer);
 
     // A request follows the handshake: its row alone, no handshake row.
     let sni = format!("{requester}.oob.test");
@@ -1146,14 +1151,11 @@ fn a_handshake_with_a_label_sni_and_no_request_is_one_row() {
     let got = f.listed();
     assert_eq!(got.len(), 3, "{got:?}");
     assert!(!got[2].no_request);
-    assert_eq!(got[2].interaction.label, requester);
-    assert_eq!(got[2].interaction.target, "/x");
-    assert_eq!(f.raw(&got[2].interaction.id).0, sent.as_bytes());
+    assert_eq!(got[2].label, requester);
+    assert_eq!(got[2].target, "/x");
+    assert_eq!(f.raw(&got[2].id).0, sent.as_bytes());
 
-    // A reader that knows only `wire::Interaction` reads the same listing.
-    let old = f.list();
-    assert_eq!(old.len(), 3);
-    assert_eq!(old[0], got[0].interaction);
+    // The flags are on the wire only when set.
     let (_, body, _) = f.api("GET", "/v1/interactions", b"");
     let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
     let flags: Vec<_> = json["interactions"]
@@ -1191,6 +1193,105 @@ fn handshake_rows_are_bounded_per_label() {
     }
     assert_eq!(f.reached("per-label"), 1);
     assert_eq!(f.listed().len(), 1);
+}
+
+/// bn-gg3q (bn-qmt1's open question; the lead's call: keep the SNI's
+/// proof): a request whose `Host` carries no known label, after a handshake
+/// whose SNI carried a minted label, is counted unmatched as before, and
+/// the connection writes one handshake row under the SNI's label, flagged
+/// `request_unmatched`, with that request's `Host`. Both kinds of unknown
+/// `Host`: one outside the domain, and a label never minted under it.
+#[test]
+fn a_request_with_no_known_label_after_a_labelled_sni_keeps_the_sni() {
+    let (f, pin, https) = https_fixture(Limits::default());
+    let label = f.mint().label;
+    let sni = format!("{label}.oob.test");
+    let never = "abcdefghijklmnopqrstuvwxyz";
+    assert_ne!(label, never);
+    let hosts = ["elsewhere.test".to_owned(), format!("{never}.oob.test")];
+    for (n, host) in hosts.iter().enumerate() {
+        let config = Arc::new(pinned_client_config(pin).expect("config"));
+        let sent = format!("GET /x HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let reply = tls_exchange(
+            https,
+            config,
+            server_name(&sni),
+            sent.as_bytes(),
+            usize::MAX,
+        );
+        assert!(reply.starts_with(b"HTTP/1.1 200 OK"), "{reply:?}");
+        let got = f.wait_for(n + 1);
+        assert_eq!(got.len(), n + 1, "{host}: {got:?}");
+        let i = &got[n];
+        assert_eq!(i.label, label, "{host}");
+        assert_eq!(i.protocol, "https");
+        assert_eq!(i.sni.as_deref(), Some(sni.as_str()));
+        assert!(i.request_unmatched, "{host}");
+        assert!(!i.no_request, "{host}");
+        assert_eq!(i.source_verified, Some(true));
+        assert!(i.cut.is_empty(), "{:?}", i.cut);
+        assert_eq!(i.host.as_deref(), Some(host.as_str()));
+        assert!(
+            i.note
+                .as_deref()
+                .is_some_and(|n| n.contains("counted unmatched")),
+            "{:?}",
+            i.note
+        );
+        assert_eq!(
+            (
+                i.method.as_str(),
+                i.target.as_str(),
+                i.head.as_str(),
+                i.body.as_str()
+            ),
+            ("", "", "", "")
+        );
+        assert_eq!(f.raw(&i.id), (Vec::new(), sha_hex(b"")));
+        // The request is still the operator's unmatched one.
+        assert_eq!(f.health().unmatched.requests, n as u64 + 1);
+    }
+    let (_, body, _) = f.api("GET", "/v1/interactions", b"");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert!(
+        json["interactions"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .all(|i| i["request_unmatched"] == serde_json::Value::Bool(true)
+                && i.get("no_request").is_none())
+    );
+}
+
+/// bn-gg3q, review th-3hyrce: an unmatched `Host` of 11,000 bytes of 0xFF
+/// after a labelled SNI fits the head limit. Its listed text goes through
+/// `wire::escaped` (four bytes for each), cut at `wire::MAX_HOST_TEXT` and
+/// named in `cut`, so the row stays within every client bound.
+#[test]
+fn an_unmatched_host_of_invalid_bytes_is_listed_cut_within_its_bound() {
+    let (f, pin, https) = https_fixture(Limits::default());
+    let label = f.mint().label;
+    let sni = format!("{label}.oob.test");
+    let mut sent = b"GET /x HTTP/1.1\r\nHost: ".to_vec();
+    sent.extend(std::iter::repeat_n(0xff_u8, 11_000));
+    sent.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    assert!(sent.len() <= wire::MAX_HEAD);
+    let config = Arc::new(pinned_client_config(pin).expect("config"));
+    let reply = tls_exchange(https, config, server_name(&sni), &sent, usize::MAX);
+    assert!(reply.starts_with(b"HTTP/1.1 200 OK"), "{reply:?}");
+    let got = f.wait_for(1);
+    let i = &got[0];
+    assert!(i.request_unmatched);
+    assert_eq!(i.sni.as_deref(), Some(sni.as_str()));
+    let host = i.host.as_deref().expect("host");
+    assert_eq!(host.len(), wire::MAX_HOST_TEXT);
+    assert!(host.starts_with(r"\xff\xff"), "{}", &host[..16]);
+    assert!(host.bytes().all(|b| b.is_ascii_graphic()));
+    assert_eq!(i.cut, ["host"]);
+    let json = serde_json::to_vec(i).expect("json");
+    assert!(json.len() <= wire::MAX_INTERACTION_JSON, "{}", json.len());
+    let line = i.method.len() + i.target.len() + host.len();
+    assert!(line <= wire::MAX_REQUEST_TEXT);
 }
 
 /// A `ClientHello` handshake message, built by hand: `version` as its
@@ -1301,8 +1402,8 @@ fn a_hello_rustls_refuses_still_records_its_sni() {
         assert_eq!(got.len(), n + 1, "{case}: {got:?}");
         let row = &got[n];
         assert!(row.no_request, "{case}");
-        assert_eq!(row.interaction.label, label, "{case}");
-        assert_eq!(row.interaction.sni.as_deref(), Some(sni.as_str()), "{case}");
+        assert_eq!(row.label, label, "{case}");
+        assert_eq!(row.sni.as_deref(), Some(sni.as_str()), "{case}");
     }
 }
 
@@ -1350,10 +1451,7 @@ fn a_hello_up_to_the_rustls_limit_records_its_sni() {
     hello_then_close(https, &sized_hello(&sni, client_hello::MAX_HELLO));
     let got = f.wait_for(2);
     assert_eq!(got.len(), 2, "at the limit: {got:?}");
-    assert!(
-        got.iter()
-            .all(|r| r.no_request && r.interaction.label == label)
-    );
+    assert!(got.iter().all(|r| r.no_request && r.label == label));
 }
 
 /// bn-qmt1: a hello whose lengths do not add up, or one byte past rustls's
@@ -1423,7 +1521,7 @@ fn a_stalled_handshake_is_cut_at_the_timeout() {
     let got = f.wait_for(1);
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].no_request);
-    assert_eq!(got[0].interaction.sni.as_deref(), Some(sni.as_str()));
+    assert_eq!(got[0].sni.as_deref(), Some(sni.as_str()));
     assert_eq!(f.reached("https-handshake-ms"), 2);
 }
 

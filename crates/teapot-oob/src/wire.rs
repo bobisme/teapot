@@ -3,9 +3,15 @@
 //! definitions.
 //!
 //! Byte fields (`head`, `body`) are standard base64, because a request can
-//! carry any bytes. `method`, `target` and `host` are for display: invalid
-//! UTF-8 in them is replaced, and the exact bytes are in `head` and in the
-//! raw export.
+//! carry any bytes. `method`, `target` and `host` are for display: the
+//! server writes them through [`escaped`], within their bounds below, and
+//! the exact bytes are in `head` and in the raw export.
+//!
+//! bn-gg3q: every text field of an [`Interaction`] has a bound here, and the
+//! server and the client read the same one: the server writes no field past
+//! it (a field cut to fit is named in `cut`), and the client refuses a
+//! listing past it. So a row the server wrote never fails the client's
+//! check, whatever bytes a target sent.
 
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +52,95 @@ pub const MAX_BODY: usize = 64 * 1024;
 
 /// Most raw bytes of one interaction: its head and its body on the wire.
 pub const MAX_RAW: usize = MAX_HEAD + MAX_BODY;
+
+/// Most bytes of `method`, `target` and `host` together, as listed: the
+/// client refuses a listing past it.
+pub const MAX_REQUEST_TEXT: usize = MAX_HEAD;
+
+/// Most bytes of a listed `method`.
+pub const MAX_METHOD_TEXT: usize = 256;
+
+/// Most bytes of a listed `host`.
+pub const MAX_HOST_TEXT: usize = 8 * 1024;
+
+/// Most bytes of a listed `target`: the rest of [`MAX_REQUEST_TEXT`].
+pub const MAX_TARGET_TEXT: usize = MAX_REQUEST_TEXT - MAX_METHOD_TEXT - MAX_HOST_TEXT;
+
+/// Most bytes of a listed `sni`: a host name.
+pub const MAX_SNI_TEXT: usize = 253;
+
+/// Most bytes of a listed DNS question name. A name is at most 255 bytes
+/// on the wire, and its master-file form at most four characters a byte.
+pub const MAX_DNS_NAME_TEXT: usize = 1024;
+
+/// Most bytes of a listed `note`.
+pub const MAX_NOTE_TEXT: usize = 1024;
+
+/// Most bytes of each short field the server writes (`id`, `label`,
+/// `received_at`, `protocol`, `source`, `local`, `raw_sha256`).
+pub const MAX_SHORT_TEXT: usize = 256;
+
+/// The names a listing's `cut` may hold: the fields [`escaped`] can cut.
+pub const CUT_FIELDS: [&str; 5] = ["method", "target", "host", "sni", "note"];
+
+/// The base64 length of `n` bytes.
+#[must_use]
+pub const fn base64_len(n: usize) -> usize {
+    n.div_ceil(3) * 4
+}
+
+/// Most bytes of one listed interaction as JSON.
+///
+/// Every text field at its bound, twice over (JSON escapes `\` and `"`,
+/// the only printable bytes it changes, and every text field is printable
+/// ASCII), the head and body in base64, and 4 KiB for the keys, numbers,
+/// flags and `cut`.
+pub const MAX_INTERACTION_JSON: usize = 2
+    * (MAX_REQUEST_TEXT
+        + MAX_SNI_TEXT
+        + MAX_DNS_NAME_TEXT
+        + 16
+        + 3
+        + MAX_NOTE_TEXT
+        + 7 * MAX_SHORT_TEXT)
+    + base64_len(MAX_HEAD)
+    + base64_len(MAX_BODY)
+    + 4096;
+
+// bn-gg3q, review th-3hyrce: the server's field bounds fit the client's
+// limits, or this does not build. No row the server writes is then refused
+// by the client, whatever bytes a target sent.
+const _: () = {
+    assert!(MAX_METHOD_TEXT + MAX_TARGET_TEXT + MAX_HOST_TEXT <= MAX_REQUEST_TEXT);
+    assert!(MAX_REQUEST_TEXT <= MAX_HEAD);
+    // A DNS name: 255 bytes on the wire, at most 4 characters each.
+    assert!(4 * 255 <= MAX_DNS_NAME_TEXT);
+    // The longest escape of one byte fits every field that is cut.
+    assert!(MAX_METHOD_TEXT >= 4 && MAX_TARGET_TEXT >= 4 && MAX_HOST_TEXT >= 4);
+    assert!(MAX_SNI_TEXT >= 4 && MAX_NOTE_TEXT >= 4);
+};
+
+/// bn-gg3q: the one conversion of untrusted bytes to a listed text field.
+///
+/// Each byte is escaped by [`slice::escape_ascii`] (`\r`, `\n`, `\xNN`,
+/// `\\`, `\"`: printable ASCII only, so no control character or byte over
+/// 0x7e reaches a terminal), as `oob unmatched` shows a request's first
+/// bytes. The bound is on the output: escaped bytes are added while the
+/// text stays within `most` bytes, never part of one, so the text is at
+/// most `most` bytes and ends on a whole escape. Returns the text and
+/// whether any byte was left out.
+#[must_use]
+pub fn escaped(bytes: &[u8], most: usize) -> (String, bool) {
+    let mut out = String::new();
+    for (n, &b) in bytes.iter().enumerate() {
+        let unit = b.escape_ascii();
+        if out.len() + unit.len() > most {
+            return (out, n < bytes.len());
+        }
+        out.extend(unit.map(char::from));
+    }
+    (out, false)
+}
 
 /// The status of `POST /v1/labels` at the store cap (`--max-store`).
 ///
@@ -103,7 +198,15 @@ pub struct CallbackUrls {
 }
 
 /// One recorded request.
+///
+/// bn-gg3q: the listing's flags (`no_request`, `request_unmatched`,
+/// `source_verified`) are fields here, so the server and the engine
+/// binding read and write one type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is its own fact about the interaction, as the server sends it"
+)]
 pub struct Interaction {
     /// Its id (a ULID): ids sort in arrival order.
     pub id: String,
@@ -117,11 +220,14 @@ pub struct Interaction {
     pub source: String,
     /// The listener's address and port it arrived on.
     pub local: String,
-    /// The method (for display).
+    /// The method (for display, through [`escaped`]: at most
+    /// [`MAX_METHOD_TEXT`] bytes).
     pub method: String,
-    /// The request target (for display).
+    /// The request target (for display, through [`escaped`]: at most
+    /// [`MAX_TARGET_TEXT`] bytes).
     pub target: String,
-    /// The first `Host` header (for display), if any.
+    /// The first `Host` header (for display, through [`escaped`]: at most
+    /// [`MAX_HOST_TEXT`] bytes), if any.
     pub host: Option<String>,
     /// The head as received, base64: at most 32 KiB.
     pub head: String,
@@ -148,6 +254,36 @@ pub struct Interaction {
     /// `Host` label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// For `https` (bn-qmt1): no request followed. The TLS handshake
+    /// carried the label in its SNI (in `sni`) and the connection ended
+    /// before any request: the target refused the certificate, stalled,
+    /// or closed. `received_at` is when the server read the `ClientHello`;
+    /// `method`, `target`, `head`, `body` and the raw export are empty.
+    /// Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_request: bool,
+    /// For `https` (bn-gg3q): the handshake carried the label in its SNI,
+    /// and a request followed on the connection whose `Host` (and path)
+    /// carried no label this server minted. That request is counted
+    /// unmatched, as every request with no known label is; this row keeps
+    /// the SNI's proof under the SNI's label. `host` is that request's
+    /// `Host` and `note` says what happened; `method`, `target`, `head`,
+    /// `body` and the raw export are empty. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_unmatched: bool,
+    /// The source came over TCP (bn-1at0): HTTP, HTTPS, or DNS over TCP,
+    /// where the connection's handshake shows the peer receives at
+    /// `source`. False for DNS over UDP: a datagram's source address is a
+    /// claim, not proof, since anyone can forge it. This server always
+    /// sends it; a listing without it (an older server) reads as `None`:
+    /// not reported, so unknown (bn-gg3q, review th-1nz0xr).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_verified: Option<bool>,
+    /// bn-gg3q: the text fields the server cut to their bound (names from
+    /// [`CUT_FIELDS`]); the exact bytes are in the raw export. Omitted when
+    /// none was cut.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<String>,
 }
 
 /// The question of a recorded DNS query (bn-bze7).
@@ -172,43 +308,6 @@ pub struct DnsQuestion {
 pub struct Page {
     /// Oldest first.
     pub interactions: Vec<Interaction>,
-    /// Pass as `after` for the next page; `None` on the last.
-    pub next_after: Option<String>,
-}
-
-/// One interaction as `GET /v1/interactions` lists it (bn-qmt1).
-///
-/// The [`Interaction`] fields, flat, and the fields added after it. A
-/// reader that knows only [`Interaction`] (the engine binding reads
-/// [`Page`]) reads the same JSON and skips the added ones.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Listed {
-    /// The interaction.
-    #[serde(flatten)]
-    pub interaction: Interaction,
-    /// For `https` (bn-qmt1): no request followed. The TLS handshake
-    /// carried the label in its SNI (in `sni`) and the connection ended
-    /// before any request: the target refused the certificate, stalled,
-    /// or closed. `received_at` is when the server read the `ClientHello`;
-    /// `method`, `target`, `head`, `body` and the raw export are empty.
-    /// Omitted when false.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub no_request: bool,
-    /// The source came over TCP (bn-1at0): HTTP, HTTPS, or DNS over TCP,
-    /// where the connection's handshake shows the peer receives at
-    /// `source`. False for DNS over UDP: a datagram's source address is a
-    /// claim, not proof, since anyone can forge it. Always sent; a listing
-    /// without it (an older server) reads as false.
-    #[serde(default)]
-    pub source_verified: bool,
-}
-
-/// One page of `GET /v1/interactions`, as the server sends it: a [`Page`]
-/// whose interactions carry the [`Listed`] fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListedPage {
-    /// Oldest first.
-    pub interactions: Vec<Listed>,
     /// Pass as `after` for the next page; `None` on the last.
     pub next_after: Option<String>,
 }
@@ -391,4 +490,26 @@ pub struct Error {
     pub error: String,
     /// What it means.
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escaped_bounds_its_output_and_ends_on_a_whole_escape() {
+        assert_eq!(escaped(b"GET", 3), ("GET".to_owned(), false));
+        assert_eq!(escaped(b"a\"b\\c\r\n", 64).0, r#"a\"b\\c\r\n"#);
+        // 0xFF is four bytes escaped: three fit in 14, never half of one.
+        let (text, cut) = escaped(&[0xff; 10], 14);
+        assert_eq!(text, r"\xff\xff\xff");
+        assert!(cut);
+        // The reviewer's Host: 11,000 bytes of 0xFF, at the Host bound.
+        let (text, cut) = escaped(&[0xff; 11_000], MAX_HOST_TEXT);
+        assert!(cut);
+        assert_eq!(text.len(), MAX_HOST_TEXT);
+        assert!(text.bytes().all(|b| b.is_ascii_graphic()));
+        assert_eq!(escaped(b"", 0), (String::new(), false));
+        assert_eq!(escaped(b"x", 0), (String::new(), true));
+    }
 }

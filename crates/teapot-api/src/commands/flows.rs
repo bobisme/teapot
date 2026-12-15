@@ -1034,6 +1034,9 @@ impl Command for FlowsTail {
         "Stream flows as they finish",
         "tail",
     )
+    .needs_engine(
+        "follows flows as the engine captures them (flows list shows what is stored)",
+    )
     .about(
         "Streams each flow when it finishes, one line (or one JSON object) per flow, \
          until the engine stops or --max flows were handed to the reader. The filter is checked \

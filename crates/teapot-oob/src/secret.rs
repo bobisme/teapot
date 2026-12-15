@@ -9,6 +9,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
+pub use teapot_core::session::Secret;
 
 /// Random bytes in a secret.
 pub const BYTES: usize = 32;
@@ -18,12 +19,16 @@ pub type Hash = [u8; 32];
 
 /// A new secret and its hash; `None` when the operating system gave no
 /// random bytes.
+///
+/// bn-gg3q: the secret is a [`Secret`]: no `Serialize`, no `Display`, a
+/// redacting `Debug`. `teapot oob client add` shows it once, through
+/// [`Secret::issue_to_reply`].
 #[must_use]
-pub fn generate() -> Option<(String, Hash)> {
+pub fn generate() -> Option<(Secret, Hash)> {
     let mut bytes = [0_u8; BYTES];
     getrandom::fill(&mut bytes).ok()?;
-    let secret = URL_SAFE_NO_PAD.encode(bytes);
-    let hash = hash(secret.as_bytes());
+    let secret = Secret::new(URL_SAFE_NO_PAD.encode(bytes));
+    let hash = hash(secret.expose_secret().as_bytes());
     Some((secret, hash))
 }
 
@@ -69,10 +74,12 @@ mod tests {
         let (b, hb) = generate().expect("random");
         assert_eq!(a.len(), 43);
         assert_ne!(a, b);
-        assert_eq!(hash(a.as_bytes()), ha);
+        assert_eq!(format!("{a:?}"), "Secret(<redacted>)");
+        assert_eq!(hash(a.expose_secret().as_bytes()), ha);
         assert!(ct_eq(&ha, &ha));
         assert!(!ct_eq(&ha, &hb));
         assert_eq!(find([(1, ha), (2, hb)], &hb), Some(2));
         assert_eq!(find([(1, ha)], &hash(b"wrong")), None);
+        drop(b);
     }
 }

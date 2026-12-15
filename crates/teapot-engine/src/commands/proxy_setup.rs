@@ -163,7 +163,7 @@ impl Handler<EngineCtx> for ProxySetupCommand {
             .map(|m| crate::setup_page::ca_sha256(m.authority()));
         let mut reply = Reply::new(ProxySetup {
             state: SetupOutcome::Serving,
-            url: Some(opened.url),
+            url: Some(opened.url.issue_to_reply()),
             address: Some(opened.addr.to_string()),
             expires_at: Some(rfc3339(opened.expires_at)),
             ca_sha256,

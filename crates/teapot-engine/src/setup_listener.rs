@@ -80,6 +80,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use socket2::{Domain, Protocol, Socket, Type};
 use teapot_core::listen_addr::{self, AddressClass, NotListenable};
+use teapot_core::session::Secret;
 use time::OffsetDateTime;
 
 use crate::clock::SharedClock;
@@ -179,8 +180,9 @@ pub struct OpenRequest {
 /// An opened session, for the reply of the call that opened it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
-    /// The URL with the secret path.
-    pub url: String,
+    /// The URL with the secret path: a secret (bn-gg3q), put in a reply
+    /// only by `Secret::issue_to_reply`.
+    pub url: Secret,
     /// The bound address.
     pub addr: SocketAddr,
     /// When it closes by itself.
@@ -203,7 +205,7 @@ struct Session {
     id: u64,
     addr: SocketAddr,
     proxy: SocketAddr,
-    url: String,
+    url: Secret,
     expires_at: OffsetDateTime,
     deadline: Duration,
     stop: Arc<ShutdownController>,
@@ -384,15 +386,16 @@ impl SetupListener {
         }
         let mut random = [0_u8; SECRET_BYTES];
         getrandom::fill(&mut random).map_err(|_| SetupError::Random)?;
-        let secret = URL_SAFE_NO_PAD.encode(random);
+        let secret = Secret::new(URL_SAFE_NO_PAD.encode(random));
         // Masked by every writer from before anyone can know it.
-        teapot_core::redact::literal::register(secret.as_bytes()).map_err(SetupError::Mask)?;
+        teapot_core::redact::literal::register(secret.expose_secret().as_bytes())
+            .map_err(SetupError::Mask)?;
         let listener = listen(wanted)?;
         let addr = listener.local_addr().map_err(|source| SetupError::Bind {
             addr: wanted,
             source,
         })?;
-        let url = url_of(addr, &secret);
+        let url = Secret::new(url_of(addr, secret.expose_secret()));
         let proxy = device_proxy(self.env.proxy, addr);
         let expires_at = self.env.clock.now_utc() + request.ttl;
         let deadline = now + request.ttl;
@@ -466,7 +469,7 @@ fn rfc3339(at: OffsetDateTime) -> String {
 /// One session's accept loop.
 struct Serve {
     listener: TcpListener,
-    secret: String,
+    secret: Secret,
     deadline: Duration,
     ttl: Duration,
     intro: Intro,
@@ -549,7 +552,7 @@ impl Serve {
 
 /// What every connection of a session shares.
 struct Conn {
-    secret: String,
+    secret: Secret,
     deadline: Duration,
     intro: Intro,
     clock: SharedClock,
@@ -571,7 +574,7 @@ impl Conn {
             method,
             target,
             &DirectEnv {
-                secret: &self.secret,
+                secret: self.secret.expose_secret(),
                 live: self.clock.monotonic() < self.deadline,
                 ca: minter
                     .as_deref()

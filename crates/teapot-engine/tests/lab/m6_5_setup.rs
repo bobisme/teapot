@@ -643,7 +643,7 @@ fn an_expired_path_is_refused_and_the_expiry_closes_the_listener() {
             },
         )
         .expect("opened");
-    let (addr, path) = split_url(&opened.url);
+    let (addr, path) = split_url(opened.url.expose_secret());
     assert_eq!(status_of(&get(addr, &path)), 503, "served (no CA here)");
     assert_eq!(setup.status().map(|s| s.addr), Some(addr));
     // bn-2id7: `proxy qr` reads the session exactly as it was opened.
@@ -682,7 +682,10 @@ fn an_expired_path_is_refused_and_the_expiry_closes_the_listener() {
             },
         )
         .expect("reopened");
-    assert_ne!(split_url(&next.url).1, split_url(&opened.url).1);
+    assert_ne!(
+        split_url(next.url.expose_secret()).1,
+        split_url(opened.url.expose_secret()).1
+    );
     assert!(rt.runtime.block_on(timed.close()).is_some());
 }
 

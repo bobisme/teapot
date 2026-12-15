@@ -227,6 +227,7 @@ impl Command for ClientsAttach {
         "Register as an attached TUI for as long as this request runs",
         "detached",
     )
+    .needs_engine("registers a TUI with the running engine")
     .about(
         "What a TUI does when it starts: the first item is the client ID the engine gave \
          this connection (tui-1), and the client stays in `teapot clients list` until the \
@@ -283,6 +284,7 @@ impl Command for ClientsSelect {
         "Publish an attached client's selection, for @sel",
         "selected",
     )
+    .needs_engine("talks to the TUIs attached to the running engine")
     .about(
         "Sets what `@sel` means for the client: the flow the TUI has selected, or nothing. \
          The client must be attached (`teapot clients list`). The flow ID is taken as given; \

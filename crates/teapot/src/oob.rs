@@ -621,12 +621,15 @@ const UNMATCHED_MAX_LIMIT: usize = 4096;
 /// more.
 const UNMATCHED_MAX_BYTES: usize = 4096;
 
-/// `bytes` escaped by [`slice::escape_ascii`] (`\r`, `\n`, `\xNN`, so no
-/// control character or byte over 0x7e reaches a terminal), the first
-/// `most` of them; whether any were left out.
+/// The first `most` of `bytes`, escaped by the server's one conversion of
+/// a target's bytes to text ([`teapot_oob::wire::escaped`]: `\r`, `\n`,
+/// `\xNN`, so no control character or byte over 0x7e reaches a terminal);
+/// whether any were left out. `--bytes` counts the request's bytes, so the
+/// text is not bounded again here.
 fn escaped(bytes: &[u8], most: usize) -> (String, bool) {
     let shown = bytes.get(..most).unwrap_or(bytes);
-    (shown.escape_ascii().to_string(), shown.len() < bytes.len())
+    let (text, _) = teapot_oob::wire::escaped(shown, usize::MAX);
+    (text, shown.len() < bytes.len())
 }
 
 fn unmatched(
@@ -717,6 +720,8 @@ fn client_add(
         .add_client(&name, time::OffsetDateTime::now_utc())
         .map_err(|e| store_error(&e))?;
     let pin = store.api_cert().map_err(|e| store_error(&e))?.pin();
+    // bn-gg3q: the one reply that issues the client secret, shown once.
+    let secret = secret.issue_to_reply();
     let text = if json(style) {
         format!(
             "{}\n",
@@ -724,7 +729,8 @@ fn client_add(
         )
     } else {
         format!(
-            "client: {name}\nsecret: {secret}\npin: {pin}\nThe secret is shown only now; only its hash is stored.\n"
+            "client: {name}\nsecret: {}\npin: {pin}\nThe secret is shown only now; only its hash is stored.\n",
+            secret.shown()
         )
     };
     emit(stdout, &text)

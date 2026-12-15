@@ -261,11 +261,13 @@ expression: pretty(schema)
           },
           "url": {
             "default": null,
-            "description": "The setup URL, `http://ADDR:PORT/<secret>/` (IPv6 in brackets). Only\nin the reply of the call that opened it; shown nowhere else.",
+            "description": "The setup URL, `http://ADDR:PORT/<secret>/` (IPv6 in brackets). Only\nin the reply of the call that opened it (and `proxy qr`); shown\nnowhere else.",
+            "readOnly": true,
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "x-teapot-issued-secret": true
           }
         },
         "required": [

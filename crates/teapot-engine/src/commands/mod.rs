@@ -162,10 +162,11 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::ca::CaInstall>,
     Registry::register::<teapot_api::commands::ca::CaRegenerate>,
     Registry::register::<teapot_api::commands::ca::CaRemoval>,
-    // bn-30v: flows list, flows show, flows export; flows tail answers that it needs an engine.
+    // bn-30v: flows list, flows show, flows export; flows tail answers that it needs an engine
+    // (bn-gg3q: `needs_engine`, so no handler).
     Registry::register::<teapot_api::commands::flows::FlowsList>,
     Registry::register::<teapot_api::commands::flows::FlowsShow>,
-    Registry::register_streaming::<teapot_api::commands::flows::FlowsTail>,
+    Registry::register_streaming_engine_only::<teapot_api::commands::flows::FlowsTail>,
     Registry::register::<teapot_api::commands::flows::FlowsExport>,
     // bn-lxs: config list|get|set|unset|path|reload, projects init|list|show|remove|backup|verify.
     Registry::register::<teapot_api::commands::config::ConfigList>,
@@ -212,7 +213,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::intercept::InterceptOff>,
     Registry::register::<teapot_api::commands::intercept::InterceptStatusCommand>,
     Registry::register::<teapot_api::commands::intercept::QueueList>,
-    Registry::register::<teapot_api::commands::intercept::QueueShow>,
+    Registry::register_engine_only::<teapot_api::commands::intercept::QueueShow>,
     // bn-2us: rules add|list|remove|toggle|approve|revoke.
     Registry::register::<teapot_api::commands::rules::RulesAdd>,
     Registry::register::<teapot_api::commands::rules::RulesList>,
@@ -234,8 +235,9 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-24ts: flows values.
     Registry::register::<teapot_api::commands::flows_values::FlowsValues>,
     // bn-1nb: clients (provisional).
-    Registry::register_streaming::<teapot_api::commands::clients::ClientsAttach>,
-    Registry::register::<teapot_api::commands::clients::ClientsSelect>,
+    // bn-gg3q: attach and select need an engine (`needs_engine`).
+    Registry::register_streaming_engine_only::<teapot_api::commands::clients::ClientsAttach>,
+    Registry::register_engine_only::<teapot_api::commands::clients::ClientsSelect>,
     Registry::register::<teapot_api::commands::clients::ClientsList>,
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // bn-3j1u: scripts list|reload|run.
@@ -348,8 +350,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::baselines_diff::BaselinesDiff>,
     // bn-2zg9: upstream override list.
     Registry::register::<teapot_api::commands::upstream_override::UpstreamOverrideList>,
-    // bn-a4rr: oob status (says it needs an engine), show, export.
-    Registry::register::<teapot_api::commands::oob::OobStatus>,
+    // bn-a4rr: oob status (says it needs an engine: bn-gg3q `needs_engine`), show, export.
+    Registry::register_engine_only::<teapot_api::commands::oob::OobStatus>,
     Registry::register::<teapot_api::commands::oob::OobShow>,
     Registry::register::<teapot_api::commands::oob::OobExport>,
     // M6 (notes/m6-layout.md): register each command under its own slot.
@@ -366,7 +368,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::intercept_ws::WsRulesList>,
     Registry::register::<teapot_api::commands::intercept_ws::WsRulesRemove>,
     Registry::register::<teapot_api::commands::intercept_ws::WsQueueList>,
-    Registry::register::<teapot_api::commands::intercept_ws::WsQueueShow>,
+    Registry::register_engine_only::<teapot_api::commands::intercept_ws::WsQueueShow>,
     Registry::register::<teapot_api::commands::intercept_ws::WsForward>,
     Registry::register::<teapot_api::commands::intercept_ws::WsDrop>,
     Registry::register::<teapot_api::commands::intercept_ws::WsEdit>,
@@ -707,6 +709,11 @@ pub fn offline_registry(project: Option<PathBuf>) -> Result<Registry<Offline>, R
     let mut registry = Registry::new();
     for register in OFFLINE {
         register(&mut registry)?;
+    }
+    // bn-gg3q: a command that needs an engine is refused here as the CLI
+    // refuses it (`register_engine_only`), never run by a handler.
+    if let Some(name) = registry.engine_only_with_handlers().first() {
+        return Err(RegistryError::EngineOnlyHandler(name));
     }
     // bn-3p1: while a locked engine runs for the project, the same policy
     // changes are refused here as in the engine (plan 13).

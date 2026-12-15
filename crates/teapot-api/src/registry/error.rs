@@ -525,6 +525,18 @@ pub enum RegistryError {
     /// No workflow step that runs this command.
     #[error("command {0}: the agent workflow must include a step running {1:?}")]
     BadWorkflow(&'static str, String),
+    /// bn-gg3q: `needs_engine` on a mutating command (which needs one
+    /// already unless `.offline()`, which says the opposite), or with an
+    /// empty reason.
+    #[error("command {0}: needs_engine is for read-only commands, with a reason")]
+    BadEngineOnly(&'static str),
+    /// bn-gg3q: `register_engine_only` for a command that does not declare
+    /// `needs_engine`, or `register` in an offline registry for one that
+    /// does.
+    #[error(
+        "command {0}: an engine-only command is registered offline only by register_engine_only"
+    )]
+    EngineOnlyHandler(&'static str),
     /// The argument type is not a struct with named fields.
     #[error("command {0}: arguments must be a struct with named fields")]
     ArgsNotObject(&'static str),

@@ -56,5 +56,5 @@ Agent workflow:
   # Edit it
   teapot intercept ws edit 1 --text replacement
 
-Read-only; runs without an engine when none is running.
+Read-only; needs a running engine.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

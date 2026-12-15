@@ -1065,6 +1065,51 @@ pub async fn settle(
     Ok(tally.out)
 }
 
+/// bn-gg3q: what a finding says when its interaction's source address is
+/// not verified (DNS over UDP, or a DNS row from before teapot kept the
+/// transport).
+pub const SOURCE_CLAIM: &str = "the source address is a claim, not proof: a DNS query over UDP can be sent with any source address, so it does not show who sent it (the label it carried still shows that a party that saw it asked)";
+
+/// bn-gg3q, review th-1nz0xr: what a finding says when the server did not
+/// report whether its interaction's source is verified (an older server).
+pub const SOURCE_UNREPORTED: &str = "source not reported by the server: it did not say whether the source address was verified, so it is unknown, not a claim";
+
+/// bn-gg3q: a finding's record of its interaction: every field the server
+/// gave, and, when the source is not verified (DNS over UDP), that it is a
+/// claim ([`SOURCE_CLAIM`]), or when the server did not say, that it is
+/// unknown ([`SOURCE_UNREPORTED`]).
+fn interaction_detail(i: &InteractionRow) -> serde_json::Value {
+    json!({
+        "id": i.id,
+        "protocol": i.protocol,
+        "source": i.source,
+        "received_at": i.received_at,
+        "method": i.method,
+        "target": i.target,
+        "host": i.host,
+        "raw_sha256": i.raw_sha256,
+        "raw_len": i.raw_len,
+        "source_verified": i.source_verified,
+        "source_claim": match i.source_verified {
+            Some(true) => None,
+            Some(false) => Some(SOURCE_CLAIM),
+            None => Some(SOURCE_UNREPORTED),
+        },
+        "sni": i.sni,
+        "dns": i.dns.as_ref().map(|d| json!({
+            "name": d.name,
+            "qtype": d.qtype,
+            "type_name": d.type_name,
+            "qclass": d.qclass,
+            "transport": d.transport,
+        })),
+        "note": i.note,
+        "no_request": i.no_request,
+        "request_unmatched": i.request_unmatched,
+        "cut": i.cut,
+    })
+}
+
 /// Records the finding of a matched interaction; its id.
 async fn record(
     cx: &Cx,
@@ -1110,17 +1155,7 @@ async fn record(
         "point": blind.point.id,
         "sent": first.map(|s| json!({"flow": s.flow, "at": at(s.sent_ns)})),
         "sends": sends.len(),
-        "interaction": {
-            "id": i.id,
-            "protocol": i.protocol,
-            "source": i.source,
-            "received_at": i.received_at,
-            "method": i.method,
-            "target": i.target,
-            "host": i.host,
-            "raw_sha256": i.raw_sha256,
-            "raw_len": i.raw_len,
-        },
+        "interaction": interaction_detail(i),
         "egress": label.egress,
         "late": late,
         "control": blind.control,
@@ -1421,6 +1456,9 @@ mod tests {
             server_ns: Some(server),
             answered_ns: Some(answered),
             blind: None,
+            callback_host: None,
+            callback_https: None,
+            callback_dns: None,
         }
     }
 
@@ -1444,6 +1482,13 @@ mod tests {
             raw_len: 0,
             raw_sha256: String::new(),
             polled_at: 0,
+            sni: None,
+            dns: None,
+            note: None,
+            no_request: false,
+            request_unmatched: false,
+            source_verified: Some(true),
+            cut: Vec::new(),
         }
     }
 
@@ -1688,6 +1733,64 @@ mod tests {
     /// Review th-1y5eqv: 51 distinct findings, then a second interaction
     /// merged into the 51st: 51 counted, 50 listed. The list's cap does not
     /// decide what is counted.
+    /// bn-gg3q: a finding from a DNS query over UDP says its source is a
+    /// claim; one over TCP (or HTTP) does not, and both keep every field
+    /// the server gave.
+    #[test]
+    fn a_finding_from_a_udp_callback_says_its_source_is_a_claim() {
+        let mut udp = hit("192.0.2.9:5353", 0);
+        udp.protocol = "dns".to_owned();
+        udp.source_verified = Some(false);
+        udp.dns = Some(teapot_store::oob::DnsRow {
+            name: format!("{}.oob.test", "a".repeat(26)),
+            qtype: 1,
+            type_name: "A".to_owned(),
+            qclass: 1,
+            transport: "udp".to_owned(),
+        });
+        let detail = interaction_detail(&udp);
+        assert_eq!(detail["source_verified"], false);
+        assert_eq!(detail["source_claim"], SOURCE_CLAIM);
+        assert_eq!(detail["dns"]["transport"], "udp");
+        assert_eq!(detail["dns"]["type_name"], "A");
+        let mut tcp = udp;
+        tcp.source_verified = Some(true);
+        if let Some(d) = tcp.dns.as_mut() {
+            d.transport = "tcp".to_owned();
+        }
+        let detail = interaction_detail(&tcp);
+        assert_eq!(detail["source_verified"], true);
+        assert!(detail["source_claim"].is_null(), "{detail:#}");
+        // Review th-1nz0xr: a server that did not say is unknown, not a
+        // claim.
+        let mut unreported = hit("192.0.2.9:80", 0);
+        unreported.source_verified = None;
+        let detail = interaction_detail(&unreported);
+        assert!(detail["source_verified"].is_null(), "{detail:#}");
+        assert_eq!(detail["source_claim"], SOURCE_UNREPORTED);
+        assert!(SOURCE_UNREPORTED.starts_with("source not reported by the server"));
+        let mut https = hit("192.0.2.9:443", 0);
+        https.protocol = "https".to_owned();
+        https.sni = Some("x.oob.test".to_owned());
+        https.request_unmatched = true;
+        https.note = Some("n".to_owned());
+        let detail = interaction_detail(&https);
+        assert_eq!(
+            (
+                &detail["sni"],
+                &detail["request_unmatched"],
+                &detail["note"],
+                &detail["no_request"]
+            ),
+            (
+                &json!("x.oob.test"),
+                &json!(true),
+                &json!("n"),
+                &json!(false)
+            )
+        );
+    }
+
     #[test]
     fn findings_are_counted_once_each_past_the_listed_ids() {
         let mut t = Tally::default();

@@ -74,9 +74,11 @@ pub struct ProxySetup {
     /// What the command did.
     pub state: SetupOutcome,
     /// The setup URL, `http://ADDR:PORT/<secret>/` (IPv6 in brackets). Only
-    /// in the reply of the call that opened it; shown nowhere else.
+    /// in the reply of the call that opened it (and `proxy qr`); shown
+    /// nowhere else.
+    // bn-gg3q: issued on purpose (`teapot_core::session::Secret::issue_to_reply`).
     #[serde(default)]
-    pub url: Option<String>,
+    pub url: Option<teapot_core::session::Issued>,
     /// The address the setup listener is bound to, `address:port`.
     #[serde(default)]
     pub address: Option<String>,

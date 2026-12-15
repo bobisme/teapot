@@ -48,6 +48,10 @@
 //! verdict words of the path-fetch control and the window (`path-fetch`,
 //! `control`, `no-control`, `after-window`), and `own-egress` renamed
 //! `source-excluded`; `oob_verdicts` is made again with its rows.
+//! Version 18 is `sql/v18_oob_fields.sql` (bn-gg3q, plan 9.12): the
+//! interaction fields the server gives besides the HTTP request (the SNI,
+//! the DNS question, the note, the handshake flags, whether the source is
+//! verified) and a label's other callback names.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -175,6 +179,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 17,
         sql: &[include_str!("../sql/v17_oob_controls.sql")],
+    },
+    // bn-gg3q (plan 9.12): every interaction field and callback name the
+    // server gives (tests/schema_v18.rs).
+    Migration {
+        version: 18,
+        sql: &[include_str!("../sql/v18_oob_fields.sql")],
     },
 ];
 

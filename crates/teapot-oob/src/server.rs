@@ -1049,7 +1049,8 @@ async fn serve_http(cx: Cx, listener: TcpListener, shared: Arc<Shared>, local: S
 /// `ClientHello` is read first, within the same deadline
 /// ([`client_hello::read`]), and given to rustls as it came
 /// ([`client_hello::Replay`]); a connection that read no request is recorded
-/// by its server name alone ([`handshake_only`]).
+/// by its server name alone ([`handshake_only`]), and so is one whose
+/// request carried no known label (bn-gg3q), flagged `request_unmatched`.
 async fn serve_https(cx: Cx, listener: TcpListener, tls: TlsAcceptor, shared: Arc<Shared>) {
     let max = shared.limits.max_connections;
     let Some(local) = shared
@@ -1095,17 +1096,20 @@ async fn serve_https(cx: Cx, listener: TcpListener, tls: TlsAcceptor, shared: Ar
                     }
                     Ok(Err(e)) => {
                         tracing::debug!(error = %e, "an HTTPS handshake failed");
-                        0
+                        Served::default()
                     }
                     Err(_) => {
                         shared.reach(Bound::HttpsHandshake);
-                        0
+                        Served::default()
                     }
                 };
-                if served == 0
-                    && let Some((sni, at)) = seen
-                {
-                    handshake_only(&shared, sni, at, peer, local).await;
+                let after = match (served.read, served.unmatched) {
+                    (0, _) => Some(After::NoRequest),
+                    (_, Some(stray)) => Some(After::Unmatched(stray.host)),
+                    (_, None) => None,
+                };
+                if let (Some(after), Some((sni, at))) = (after, seen) {
+                    handshake_only(&shared, sni, at, peer, local, after).await;
                 }
             }
         },
@@ -1139,22 +1143,45 @@ fn match_label(shared: &Shared, request: &Request) -> (Option<Label>, Option<Str
     }
 }
 
-/// Records an HTTPS connection that read no request by the label in its
-/// SNI (bn-qmt1): a label under the domain that was minted, else nothing.
-/// The row goes through [`Store::record`], so the Ledger charges it and the
-/// per-label and store bounds refuse it as any other.
+/// What followed a TLS handshake whose SNI may carry a label.
+enum After {
+    /// No request (bn-qmt1).
+    NoRequest,
+    /// A request that carried no known label (bn-gg3q): its `Host`, if any.
+    Unmatched(Option<Vec<u8>>),
+}
+
+/// Records an HTTPS connection by the label in its SNI: one that read no
+/// request (bn-qmt1, `no_request`), or one whose request carried no known
+/// label (bn-gg3q, `request_unmatched`; that request is counted unmatched
+/// as before, and this row keeps the SNI's proof). The label must be under
+/// the domain and minted, else nothing is written. The row goes through
+/// [`Store::record`], so the Ledger charges it and the per-label and store
+/// bounds refuse it as any other.
 async fn handshake_only(
     shared: &Arc<Shared>,
     sni: String,
     at: OffsetDateTime,
     peer: SocketAddr,
     local: SocketAddr,
+    after: After,
 ) {
     let Some(domain) = &shared.domain else {
         return;
     };
     let InHost::Label(label) = label::in_host(sni.as_bytes(), &domain.name) else {
         return;
+    };
+    let (no_request, host, note) = match after {
+        After::NoRequest => (true, None, None),
+        After::Unmatched(host) => (
+            false,
+            host,
+            Some(
+                "a request followed on this connection whose Host and path carry no label this server minted; it is counted unmatched, and this row keeps the label of the SNI"
+                    .to_owned(),
+            ),
+        ),
     };
     let record = Record {
         label,
@@ -1163,7 +1190,7 @@ async fn handshake_only(
         local,
         method: Vec::new(),
         target: Vec::new(),
-        host: None,
+        host,
         head: Vec::new(),
         head_truncated: false,
         body: Vec::new(),
@@ -1172,8 +1199,9 @@ async fn handshake_only(
         protocol: Protocol::Https,
         sni: Some(sni),
         dns: None,
-        note: None,
-        no_request: true,
+        note,
+        request_unmatched: !no_request,
+        no_request,
     };
     let shared = Arc::clone(shared);
     asupersync::runtime::spawn_blocking::spawn_blocking(move || {
@@ -1191,18 +1219,34 @@ async fn handshake_only(
     .await;
 }
 
-/// Serves one interaction connection; returns how many requests it read.
+/// What one interaction connection read.
+#[derive(Default)]
+struct Served {
+    /// Requests read, complete or cut.
+    read: usize,
+    /// The first request that carried no known label; `None` when every
+    /// request matched.
+    unmatched: Option<Stray>,
+}
+
+/// A request on an interaction connection that carried no known label.
+struct Stray {
+    /// Its `Host`, if it had one.
+    host: Option<Vec<u8>>,
+}
+
+/// Serves one interaction connection.
 async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
     cx: &Cx,
     stream: S,
     peer: SocketAddr,
     origin: Origin,
     shared: &Arc<Shared>,
-) -> usize {
+) -> Served {
     let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
     let limits = shared.limits;
     let mut conn = Conn::new(stream);
-    let mut read = 0;
+    let mut served_out = Served::default();
     for served in 1..=limits.requests_per_connection {
         let request = match conn.next(cx, &limits.http).await {
             Next::Request(request) => request,
@@ -1212,7 +1256,7 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
                 break;
             }
         };
-        read = served;
+        served_out.read = served;
         if let Some(cut) = request.cut {
             shared.reach(Bound::of_cut(cut, Reader::Interaction));
         }
@@ -1223,6 +1267,7 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
         let answer = request.head_ended && !request.timed_out;
         let head = request.method == b"HEAD";
         let (label, note) = match_label(shared, &request);
+        let request_host = request.host().map(<[u8]>::to_vec);
         let pending = match label {
             Some(label) => {
                 let request = *request;
@@ -1245,6 +1290,7 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
                     dns: None,
                     note,
                     no_request: false,
+                    request_unmatched: false,
                 })
             }
             None => Err(Unmatched {
@@ -1255,7 +1301,9 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
                 source_verified: true,
             }),
         };
-        save(Arc::clone(shared), pending).await;
+        if save(Arc::clone(shared), pending).await && served_out.unmatched.is_none() {
+            served_out.unmatched = Some(Stray { host: request_host });
+        }
         if answer {
             let bytes = match (head, keep_alive) {
                 (false, true) => OK_KEEP,
@@ -1264,7 +1312,7 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
                 (true, false) => HEAD_CLOSE,
             };
             if !shared.sent(conn.send(cx, bytes, WRITE_TIMEOUT).await) {
-                return read;
+                return served_out;
             }
         }
         if !keep_alive {
@@ -1272,7 +1320,7 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     shared.closed(conn.close(cx, WRITE_TIMEOUT).await);
-    read
+    served_out
 }
 
 /// A request that carried no known label: its bytes and where it came
@@ -1294,8 +1342,9 @@ pub struct Unmatched {
 ///
 /// `Ok` is a record under a label spelled in it, `Err` one that carried
 /// none. A record whose label was never minted goes the unmatched path too,
-/// with its own source and its verification.
-pub async fn save(shared: Arc<Shared>, pending: Result<Record, Unmatched>) {
+/// with its own source and its verification. Returns true when it went the
+/// unmatched path.
+pub async fn save(shared: Arc<Shared>, pending: Result<Record, Unmatched>) -> bool {
     asupersync::runtime::spawn_blocking::spawn_blocking(move || {
         let bounds = Bounds {
             per_label: shared.limits.per_label,
@@ -1320,28 +1369,32 @@ pub async fn save(shared: Arc<Shared>, pending: Result<Record, Unmatched>) {
             },
             Err(unmatched) => Err(unmatched),
         };
-        if let Err(u) = outcome {
-            counters.unmatched.fetch_add(1, Ordering::Relaxed);
-            match store.unmatched(
-                u.source,
-                u.protocol,
-                u.source_verified,
-                &u.raw,
-                now,
-                bounds.cap,
-            ) {
-                // The store counts a refusal at its cap itself.
-                Ok(Tallied::Counted | Tallied::StoreFull) => {}
-                Ok(Tallied::Unverified) => {
-                    counters
-                        .unmatched_unverified
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(Tallied::KeptCut) => shared.reach(Bound::UnmatchedKeepBytes),
-                Ok(Tallied::SourcesFull) => shared.reach(Bound::UnmatchedSources),
-                Err(e) => shared.store_error(&e, "an unmatched request was not counted"),
+        let Err(u) = outcome else {
+            return false;
+        };
+        counters.unmatched.fetch_add(1, Ordering::Relaxed);
+        let tallied = store.unmatched(
+            u.source,
+            u.protocol,
+            u.source_verified,
+            &u.raw,
+            now,
+            bounds.cap,
+        );
+        drop(store);
+        match tallied {
+            // The store counts a refusal at its cap itself.
+            Ok(Tallied::Counted | Tallied::StoreFull) => {}
+            Ok(Tallied::Unverified) => {
+                counters
+                    .unmatched_unverified
+                    .fetch_add(1, Ordering::Relaxed);
             }
+            Ok(Tallied::KeptCut) => shared.reach(Bound::UnmatchedKeepBytes),
+            Ok(Tallied::SourcesFull) => shared.reach(Bound::UnmatchedSources),
+            Err(e) => shared.store_error(&e, "an unmatched request was not counted"),
         }
+        true
     })
-    .await;
+    .await
 }

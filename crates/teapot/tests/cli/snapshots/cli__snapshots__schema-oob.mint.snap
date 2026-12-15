@@ -249,9 +249,30 @@ expression: pretty(schema)
       "OobLabel": {
         "description": "A label this project minted.",
         "properties": {
+          "callback_dns": {
+            "description": "The DNS name `<label>.<domain>`; absent when the server\ngives none (no `--dns`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "callback_host": {
+            "description": "The label as a host under the server's domain,\n`http://<label>.<domain>/`; absent when the server gives none (no\n`--domain`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "callback_http": {
             "description": "Where a target sends it: `http://<public-http>/<label>/`.",
             "type": "string"
+          },
+          "callback_https": {
+            "description": "The HTTPS callback URL, `https://<label>.<domain>/`; absent\nwhen the server gives none (no `--https`).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "check": {
             "description": "The check it is for.",

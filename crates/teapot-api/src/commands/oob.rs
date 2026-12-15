@@ -98,6 +98,7 @@ impl Command for OobStatus {
         "Check the project's out-of-band interaction server",
         "status",
     )
+    .needs_engine("reaches the out-of-band server, which only a running engine does")
     .about(
         "Checks the interaction server named in `[oob]` of config.toml, in order: the \
          configuration, the address resolves (pinned hosts first, as for any upstream), the \
@@ -155,6 +156,19 @@ pub struct OobLabel {
     pub label: String,
     /// Where a target sends it: `http://<public-http>/<label>/`.
     pub callback_http: String,
+    /// The label as a host under the server's domain,
+    /// `http://<label>.<domain>/`; absent when the server gives none (no
+    /// `--domain`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_host: Option<String>,
+    /// The HTTPS callback URL, `https://<label>.<domain>/`; absent
+    /// when the server gives none (no `--https`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_https: Option<String>,
+    /// The DNS name `<label>.<domain>`; absent when the server
+    /// gives none (no `--dns`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_dns: Option<String>,
     /// What it is for.
     pub purpose: Option<String>,
     /// The job it is for.
@@ -187,7 +201,9 @@ impl Command for OobMint {
         "Asks the project's interaction server for a new label (128 random bits, never \
          reused) and records it in the project with what it is for: --purpose, and the \
          --job, --check, --flow and --point it belongs to, when given. Returns the label and \
-         the callback URL to put in a payload. The server binds the label to this project's \
+         every callback name the server gives to put in a payload: the HTTP URL, and with a \
+         domain the label's host URL, the HTTPS URL and the DNS name (each absent when the \
+         server has no such listener). The server binds the label to this project's \
          client, and the project keeps it, so `oob poll` collects its interactions for this \
          project only. A server at its store cap refuses with `oob-store-full` and nothing \
          is recorded. Runs in the engine; the pass decides whether the server may be \
@@ -239,14 +255,19 @@ pub struct OobPollArgs {
 /// standard base64; `method`, `target` and `host` are for display, and the
 /// exact bytes are in `head` and in `oob export`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is its own fact about the interaction, as the server gave it"
+)]
 pub struct OobInteraction {
     /// The server's id (a ULID; ids sort in arrival order).
     pub id: String,
     /// The label it carried.
     pub label: String,
-    /// When its first byte arrived (RFC 3339, UTC, microseconds).
+    /// When its first byte arrived (RFC 3339, UTC, microseconds); for a
+    /// handshake row, when the server read the TLS `ClientHello`.
     pub received_at: String,
-    /// `http`.
+    /// `http`, `https` or `dns`.
     pub protocol: String,
     /// The sender's address and port.
     pub source: String,
@@ -271,8 +292,60 @@ pub struct OobInteraction {
     /// SHA-256 of the raw export, lowercase hex (checked against the
     /// server's when it was copied).
     pub raw_sha256: String,
+    /// True when the source came over TCP (HTTP, HTTPS, DNS over
+    /// TCP). False for DNS over UDP: the source address is a claim anyone
+    /// can forge, not proof of who sent it. Also false for a DNS row copied
+    /// before teapot kept the transport. Null (`unknown` in text) when the
+    /// server did not say: an older server.
+    pub source_verified: Option<bool>,
+    /// For `https`, the TLS server name the client sent.
+    #[serde(default)]
+    pub sni: Option<String>,
+    /// For `dns`, the question; `method`, `target`, `head` and
+    /// `body` are empty.
+    #[serde(default)]
+    pub dns: Option<OobDnsQuestion>,
+    /// What the server noticed while matching (the path carried
+    /// another label than the `Host`; a request after the handshake carried
+    /// no known label).
+    #[serde(default)]
+    pub note: Option<String>,
+    /// For `https`, a TLS handshake whose SNI carried the label,
+    /// and no request followed: the request fields and the raw export are
+    /// empty.
+    #[serde(default)]
+    pub no_request: bool,
+    /// For `https`, a TLS handshake whose SNI carried the label,
+    /// followed by a request whose `Host` carried no label the server
+    /// minted (`host` is that `Host`). The request itself is not this
+    /// project's: the server counts it as unmatched.
+    #[serde(default)]
+    pub request_unmatched: bool,
+    /// The text fields the server cut to fit its bounds: `method`,
+    /// `target`, `host`, `sni` or `note`. Each text field is the bytes the
+    /// target sent with every byte outside printable ASCII, and `\` and
+    /// `"`, escaped (`\xff`, `\r`); the exact bytes are in `head` and in
+    /// `oob export`. Absent when none was cut.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<String>,
     /// True when this poll copied it; false when the project held it.
     pub new: bool,
+}
+
+/// The question of a DNS interaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OobDnsQuestion {
+    /// The query name in master-file form (`\DDD` for a byte outside
+    /// `!` to `~`); the exact bytes are in `oob export`.
+    pub name: String,
+    /// The type, as a number.
+    pub qtype: u16,
+    /// Its mnemonic (`A`, `AAAA`, `TYPE<n>` for the rest).
+    pub type_name: String,
+    /// The class, as a number (1 is `IN`).
+    pub qclass: u16,
+    /// `udp` or `tcp`.
+    pub transport: String,
 }
 
 /// What `oob poll` did.
@@ -417,6 +490,7 @@ impl Command for OobPoll {
         "Copy this project's out-of-band interactions into the project",
         "polled",
     )
+    .null_words(&[("source_verified", "unknown")])
     .about(
         "Asks the interaction server for the interactions of this project's labels (one with \
          --label), in a window (--since inclusive, --until exclusive, RFC 3339), and copies \
@@ -439,7 +513,18 @@ impl Command for OobPoll {
         ArgHint::flag("since").value_name("TIME"),
         ArgHint::flag("until").value_name("TIME"),
     ])
-    .columns(&["id", "label", "received_at", "source", "method", "target", "raw_len", "new"])
+    .columns(&[
+        "id",
+        "label",
+        "received_at",
+        "protocol",
+        "source",
+        "source_verified",
+        "method",
+        "target",
+        "raw_len",
+        "new",
+    ])
     .rows_field("interactions")
     .examples(&[
         Example::new("Collect everything new", "teapot oob poll"),
@@ -486,11 +571,16 @@ impl Command for OobShow {
         "Show one out-of-band interaction this project holds",
         "shown",
     )
+    .null_words(&[("source_verified", "unknown")])
     .about(
         "Shows one interaction `oob poll` copied into the project, with its label's record \
-         (purpose, job, check, flow, point). It reads the project alone: it never reaches \
-         the server, and works with no engine running. An id this project does not hold is \
-         exit 1.",
+         (purpose, job, check, flow, point, callback names). Every field the server gave is \
+         kept: for HTTPS the SNI and whether a request followed the handshake (`no_request`, \
+         `request_unmatched`), for DNS the question, the server's matching `note`, and \
+         `source_verified`, which is false for DNS over UDP: that source address is a claim, \
+         not proof, and unknown when the server did not say. Text the server cut to its bound \
+         is named in `cut`. It reads the project alone: it never reaches the server, and works with \
+         no engine running. An id this project does not hold is exit 1.",
     )
     .facts_as_lines()
     .args(&[ArgHint::positional("id").value_name("ID")])
