@@ -38,7 +38,7 @@ Commands:
   leads       dismiss, list, promote, show, status
   lua         eval
   macros      check, create, list, record, remove, run, show, stop, verify
-  params      list
+  params      discover, list
   pass        attach, check, detach, show
   projects    backup, init, list, remove, show, verify
   proxy       capture, start, status, stop

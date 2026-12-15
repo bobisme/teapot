@@ -56,8 +56,10 @@
 //! # What is folded
 //!
 //! - **Not folded at all:** flows tagged `browser-own` (the browser's own
-//!   calls), `malformed` and `passthrough` flows, flows with no destination
-//!   or no request line.
+//!   calls), `params discover` probes (origin `params-discover`, bn-2bvs:
+//!   their names are guesses, not observations, and each batch would be a
+//!   shape of its own), `malformed` and `passthrough` flows, flows with no
+//!   destination or no request line.
 //! - **Refused flows** (error text `refused (...)`) add 1 to `refused` of
 //!   the node of their shape when that node exists by then (an earlier flow
 //!   made it); they never make a node, never count, and add no parameter.
@@ -157,7 +159,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 use teapot_core::filter::fields::REFUSED_PREFIX;
-use teapot_core::flow::{FlowId, Headers};
+use teapot_core::flow::{FlowId, Headers, Origin};
 use teapot_core::scope::Scope;
 use teapot_core::shape::{self, Input, Location, Param};
 use time::OffsetDateTime;
@@ -842,6 +844,12 @@ impl FlowRow {
 
     fn excluded(&self) -> bool {
         self.browser_own
+            // bn-2bvs (notes/m6-5-layout.md, "Discovery probes are not
+            // observations"): a `params discover` probe carries candidate
+            // names the application never advertised; folded, each batch
+            // would make a node of its own (the shape key has the names)
+            // and add the guesses as parameters.
+            || self.origin == Origin::ParamsDiscover.as_str()
             || matches!(self.state.as_str(), "malformed" | "passthrough")
             || self.method.is_none()
             || self.target.is_none()

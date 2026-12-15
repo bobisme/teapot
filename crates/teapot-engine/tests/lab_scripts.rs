@@ -151,6 +151,9 @@ mod m4_outcomes;
 // bn-35go (notes/m6-5-layout.md): crawl start --from-api.
 #[path = "lab/m6_5_api_crawl.rs"]
 mod m6_5_api_crawl;
+// bn-2bvs (notes/m6-5-layout.md): the params discover job.
+#[path = "lab/m6_5_params_discover.rs"]
+mod m6_5_params_discover;
 #[path = "lab/m6_ws_intercept.rs"]
 mod m6_ws_intercept;
 #[path = "lab/pass_watch.rs"]

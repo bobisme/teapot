@@ -326,25 +326,13 @@ pub(crate) fn destination(id: FlowId, flow: &Flow) -> Result<Destination, Comman
     })
 }
 
-const fn has_clearance_provenance(flow: &Flow) -> bool {
-    flow.provenance.is_clearance()
-}
-
-/// The parsed replay base. Clearance-tagged captures are credentials from a
-/// previous send, not input identity for a new send, so live managers rebuild
-/// them after edits.
-pub(crate) fn replay_source(flow: &Flow) -> teapot_core::flow::Request {
-    let mut source = flow.request.clone();
-    if has_clearance_provenance(flow) {
-        teapot_core::session::strip_clearance_identity(&mut source.headers);
-    }
-    source
-}
+/// The parsed replay base (bn-2bvs: shared with `params discover`).
+pub(crate) use crate::replay::replay_source;
 
 /// Refuses exact stored bytes when they contain a prior clearance identity;
 /// parsed replay is the only path that can re-run current lifecycle checks.
 pub(crate) fn check_as_sent_clearance(id: FlowId, flow: &Flow) -> Result<(), CommandError> {
-    if !has_clearance_provenance(flow) {
+    if !flow.provenance.is_clearance() {
         return Ok(());
     }
     Err(CommandError::usage(

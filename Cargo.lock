@@ -3470,6 +3470,7 @@ version = "0.1.0"
 dependencies = [
  "asupersync",
  "clap",
+ "flate2",
  "insta",
  "proptest",
  "ring",

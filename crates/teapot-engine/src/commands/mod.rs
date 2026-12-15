@@ -582,6 +582,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-3907: api diff.
     Registry::register::<teapot_api::commands::api_diff::ApiDiff>,
     // bn-2bvs: params discover.
+    Registry::register::<teapot_api::commands::params_discover::ParamsDiscover>,
     // bn-1m2s: discovery results, if a command is needed.
     // bn-1645: token decode.
     Registry::register::<teapot_api::commands::token::TokenDecode>,
@@ -719,3 +720,5 @@ pub mod baselines;
 pub mod baselines_diff;
 // bn-3ba1: scan start --baseline NAME --fail-on new.
 pub mod scan_baseline;
+// bn-2bvs: params discover.
+pub mod params_discover;

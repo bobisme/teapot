@@ -1172,6 +1172,32 @@ fn flows_minimise_case(lab: &mut CommandContainment) {
     );
 }
 
+/// bn-2bvs: a small run (four candidates, batches of two, one halving).
+#[cfg(feature = "impersonate")]
+fn params_discover_case(lab: &mut CommandContainment) {
+    let flow = lab.flow.clone();
+    lab.command(
+        "params.discover",
+        &[
+            "params",
+            "discover",
+            &flow,
+            "--class",
+            "query",
+            "--max-candidates",
+            "4",
+            "--batch-size",
+            "2",
+            "--max-depth",
+            "1",
+            "--methods",
+            "all",
+            "--yes",
+        ],
+        &[0, 3],
+    );
+}
+
 #[cfg(feature = "impersonate")]
 fn findings_repro_case(lab: &mut CommandContainment) {
     let finding = lab.finding().to_string();
@@ -1297,6 +1323,11 @@ const COMMAND_CASES: &[CommandCase] = &[
     CommandCase {
         command: "flows.minimise",
         run: flows_minimise_case,
+    },
+    // bn-2bvs.
+    CommandCase {
+        command: "params.discover",
+        run: params_discover_case,
     },
     CommandCase {
         command: "findings.repro",

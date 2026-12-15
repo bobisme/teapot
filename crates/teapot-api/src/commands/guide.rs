@@ -975,6 +975,15 @@ pub const TOPICS: &[Topic] = &[
                 "Every parameter seen, where it appears and sample values (credentials masked)",
                 "teapot params list --host app.example.test",
             ),
+            // bn-2bvs: params discover (bn-1m2s's `discover` topic may take it over).
+            step(
+                "Find query parameters and headers one request reads but never shows: the worst-case request count first, nothing sent",
+                "teapot params discover 412 --class query,header --dry-run",
+            ),
+            step(
+                "Send batches of candidate names and halve each one that changes the answer; a name is found only alone and confirmed",
+                "teapot params discover 412 --class query --seed 7",
+            ),
         ],
     },
     // M5 (notes/m5-layout.md): the recipes "scan what you browsed", "race a

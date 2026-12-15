@@ -228,6 +228,12 @@ pub const KNOWN_COUNTERS: &[&str] = &[
     "jwt_no_exp_control_accepted",
     "jwt_no_exp_control_rejected",
     "jwt_no_exp_control_admin",
+    // bn-2bvs: requests that reached each hidden_noise.rs route.
+    "hidden_flaky",
+    "hidden_jitter",
+    "hidden_jump",
+    "hidden_guarded",
+    "hidden_guarded_challenged",
 ];
 
 /// A live session: who it belongs to.

@@ -575,7 +575,7 @@ expression: pretty(schema)
           },
           {
             "const": "regions-cut",
-            "description": "A body had more than [`MAX_REGIONS`] regions.",
+            "description": "A body had more than 50 000 regions.",
             "type": "string"
           }
         ]
@@ -693,7 +693,7 @@ expression: pretty(schema)
             "type": "object"
           },
           {
-            "description": "A JSON leaf, by path (`$.a.b[0]`; at most [`MAX_PATH_BYTES`]).",
+            "description": "A JSON leaf, by path (`$.a.b[0]`; at most 256 bytes).",
             "properties": {
               "kind": {
                 "const": "json",
@@ -820,7 +820,7 @@ expression: pretty(schema)
             "type": "array"
           },
           "varying": {
-            "description": "Regions that vary on their own (at most [`MAX_VARYING_LISTED`]).",
+            "description": "Regions that vary on their own (at most 256).",
             "items": {
               "$ref": "#/$defs/Region"
             },

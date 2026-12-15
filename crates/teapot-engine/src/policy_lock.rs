@@ -603,6 +603,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "compares imported API descriptions with captured flows and raises leads for what is undocumented; it sends nothing and changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
     ),
     // bn-2bvs: params discover.
+    (
+        "params.discover",
+        "originated traffic in a job: sends copies of one captured request with candidate names added, to that request's own destination, through the session sender, scope and the pass decide and a unit is spent per request, under the job's budget; stores the flows it sends; changes no pass, scope or policy",
+    ),
     // bn-2znx: token edit|sign --output (and --apply of bn-2r2w).
     // bn-1hvi: token attack.
     // bn-i3c1: baselines save|import|export.

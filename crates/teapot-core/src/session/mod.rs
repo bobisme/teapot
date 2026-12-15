@@ -636,15 +636,23 @@ pub fn is_clearance_tag(tag: &str) -> bool {
 /// then rebuild the request from their live state. Ordinary untagged requests
 /// never call this helper.
 pub fn strip_clearance_identity(headers: &mut Headers) {
-    headers.retain(|header| {
-        let name = header.name();
-        !header.is(b"cookie")
-            && !header.is(b"user-agent")
-            && !name.eq_ignore_ascii_case(b"sec-ch-ua")
-            && !name
-                .get(..b"sec-ch-ua-".len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sec-ch-ua-"))
-    });
+    headers.retain(|header| !header.is(b"cookie") && !is_clearance_identity_header(header.name()));
+}
+
+/// True for a header a clearance record sets as browser identity, any case.
+///
+/// These are `User-Agent`, `Sec-CH-UA` and every `Sec-CH-UA-*` client hint.
+/// The clearance manager overwrites them on a send to a cleared host, so a
+/// caller that must keep its own value there (bn-2bvs: a probe's marker)
+/// never puts one in them. The `Cookie` field is not one: a record replaces
+/// only its own cookie names in it.
+#[must_use]
+pub fn is_clearance_identity_header(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"user-agent")
+        || name.eq_ignore_ascii_case(b"sec-ch-ua")
+        || name
+            .get(..b"sec-ch-ua-".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sec-ch-ua-"))
 }
 
 impl fmt::Debug for Clearance {

@@ -349,7 +349,7 @@ pub enum Region {
         /// The segment number.
         node: u32,
     },
-    /// A JSON leaf, by path (`$.a.b[0]`; at most [`MAX_PATH_BYTES`]).
+    /// A JSON leaf, by path (`$.a.b[0]`; at most 256 bytes).
     Json {
         /// The path.
         path: String,
@@ -415,7 +415,7 @@ pub enum Note {
     StatusVaries,
     /// A body middle was too large to align; it is one region.
     AlignmentCut,
-    /// A body had more than [`MAX_REGIONS`] regions.
+    /// A body had more than 50 000 regions.
     RegionsCut,
 }
 
@@ -577,7 +577,7 @@ pub struct Summary {
     pub length_max: u64,
     /// `json`, `html`, `text` or `opaque`.
     pub body: String,
-    /// Regions that vary on their own (at most [`MAX_VARYING_LISTED`]).
+    /// Regions that vary on their own (at most 256).
     pub varying: Vec<Region>,
     /// More regions vary than listed.
     pub varying_more: bool,

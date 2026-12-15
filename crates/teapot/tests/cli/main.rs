@@ -152,3 +152,5 @@ mod m6_5_baselines_diff;
 mod m6_5_ci_exit;
 // bn-3czy: engine pipe.
 mod m6_5_engine_pipe;
+// bn-2bvs: params discover.
+mod m6_5_params_discover;

@@ -2,13 +2,15 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-list
+discover, list
 
 Usage: teapot params [OPTIONS] <COMMAND>
 
 Commands:
-  list  List every parameter seen, with where it appears and sample values
-  help  Print this message or the help of the given subcommand(s)
+  discover  Find hidden query parameters, body fields, headers and cookies of
+            one flow
+  list      List every parameter seen, with where it appears and sample values
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help

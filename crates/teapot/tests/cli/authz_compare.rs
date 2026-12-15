@@ -2032,7 +2032,7 @@ fn active_flows_are_not_selected_unless_all_origins() {
             flow
         })
         .collect();
-    assert_eq!(active.len(), 4);
+    assert_eq!(active.len(), 5);
     crate::flows::write_flows(&w.project(), &active);
     w.start();
     let args = ["path:/app/api/", "--sessions", "alice", "--dry-run"];
@@ -2051,10 +2051,10 @@ fn active_flows_are_not_selected_unless_all_origins() {
     ]);
     assert_eq!(exit, 0, "{all:#}");
     let c = &all["comparison"];
-    assert_eq!(c["matched"], 5, "{all:#}");
-    assert_eq!(c["flows"], 5, "{all:#}");
+    assert_eq!(c["matched"], 6, "{all:#}");
+    assert_eq!(c["flows"], 6, "{all:#}");
     // The active flows were recorded with no session: no reference.
-    assert_eq!(c["skipped_no_reference"], 4, "{all:#}");
+    assert_eq!(c["skipped_no_reference"], 5, "{all:#}");
     // The run itself compares only bob's flow.
     let (exit, ran) = w.compare(&["path:/app/api/", "--sessions", "alice", "--wait"]);
     assert_eq!(exit, 0, "{ran:#}");

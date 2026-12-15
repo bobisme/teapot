@@ -267,9 +267,10 @@ about mixed builds beyond this rule.
   waits.
 - **Discovery probes are not observations.** bn-2bvs adds the origin
   `params-discover` to `Origin` and `Origin::ACTIVE`. The site-map
-  follower skips parameter folding for flows of that origin, so candidate
-  names never reach `params` as seen. bn-1hvi adds `token-attack` the same
-  way.
+  follower does not fold flows of that origin at all, so candidate names
+  never reach `params` as seen (and, as the shape key holds the query's
+  names, no batch makes a node of its own). bn-1hvi adds `token-attack` the
+  same way.
 - **`api infer` and `api diff`** describe the application. They read flows
   whose origin is not in `Origin::ACTIVE`, so probe payloads never become
   schema or samples.

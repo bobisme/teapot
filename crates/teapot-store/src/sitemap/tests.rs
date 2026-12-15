@@ -922,6 +922,42 @@ fn a_comparison_s_own_sends_are_not_their_session_s_traffic() {
     assert_eq!(all[0].count, 2);
 }
 
+/// bn-2bvs: a `params discover` probe is not folded: none of its
+/// parameters (the candidate names it guessed, beside the reference's own)
+/// reaches `params`, and it makes no node of its own shape (the guessed
+/// names are in the shape key) and counts on none.
+#[test]
+fn a_params_discover_probe_adds_no_parameter() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    store(&tx, &get("/report?period=daily", 200));
+    let mut probe = get("/report?period=daily&debug=tpmarker1&admin=tpmarker1", 200);
+    probe.origin = Origin::ParamsDiscover;
+    store(&tx, &probe);
+    let follower = start_follower(&dir, &acquired, &writer, fast());
+    drain(&writer, &follower);
+    follower.shutdown();
+    writer.shutdown().expect("writer");
+    let conn = open_read(&dir).expect("read");
+    let all = nodes(&conn, &NodeQuery::default()).expect("nodes");
+    assert_eq!(all.len(), 1, "no node of the probe's shape: {all:?}");
+    assert_eq!(all[0].count, 1, "the probe counts on no node");
+    assert_eq!(all[0].origins, ["proxy"]);
+    let names: Vec<(String, String, i64)> = conn
+        .prepare("SELECT location, name, count FROM params ORDER BY location, name")
+        .expect("prepare")
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(
+        names,
+        [("query".to_owned(), "period".to_owned(), 1)],
+        "only the observed parameter, counted once"
+    );
+}
+
 #[test]
 fn challenged_flows_are_blocked_never_a_status() {
     let (_tmp, dir, acquired) = project();

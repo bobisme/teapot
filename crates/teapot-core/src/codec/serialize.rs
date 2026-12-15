@@ -396,8 +396,31 @@ pub struct WrittenHead {
 const CONTENT_LENGTH: &[u8] = b"Content-Length";
 const TRANSFER_ENCODING: &[u8] = b"Transfer-Encoding";
 
-/// Hop-by-hop headers always removed, whatever `Connection` says.
-const HOP_BY_HOP: &[&[u8]] = &[
+/// Request headers that say where a request goes or how it is read.
+///
+/// Lower case: the target (`host`), the framing of the body and what may
+/// follow it (`content-length`, `transfer-encoding`, `trailer`, `expect`,
+/// `upgrade`, `http2-settings`), how the body is decoded (`content-type`,
+/// `content-encoding`) and the cookie header, which has its own edit. A
+/// caller that adds headers of its own (bn-2bvs, `params discover`) never
+/// adds one of these; with [`HOP_BY_HOP`] they are every name it refuses.
+pub const FRAMING_HEADERS: &[&[u8]] = &[
+    b"host",
+    b"content-length",
+    b"transfer-encoding",
+    b"trailer",
+    b"upgrade",
+    b"expect",
+    b"content-type",
+    b"content-encoding",
+    b"cookie",
+    b"http2-settings",
+];
+
+/// Hop-by-hop headers always removed, whatever `Connection` says. Public
+/// for bn-2bvs: `params discover` never adds one of these as a candidate
+/// header (with [`FRAMING_HEADERS`]).
+pub const HOP_BY_HOP: &[&[u8]] = &[
     b"connection",
     b"proxy-connection",
     b"keep-alive",

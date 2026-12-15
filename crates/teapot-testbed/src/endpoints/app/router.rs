@@ -386,6 +386,8 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         super::api_docs::ROUTES,
         super::hidden_params::ROUTES,
         super::jwt::ROUTES,
+        // bn-2bvs: noise and a redirect for params discover.
+        super::hidden_noise::ROUTES,
     ]
 }
 
@@ -520,6 +522,10 @@ where
     }
     if let Some(call) = miss.find(req, super::jwt::ROUTES) {
         return super::jwt::serve(conn, req, &call).await;
+    }
+    // bn-2bvs: noise and a redirect for params discover.
+    if let Some(call) = miss.find(req, super::hidden_noise::ROUTES) {
+        return super::hidden_noise::serve(conn, req, &call).await;
     }
 
     if miss.allow.is_empty() {

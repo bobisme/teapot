@@ -83,7 +83,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use teapot_core::discover::{self, Url, Via};
 use teapot_core::findings::{Endpoint, lead_key};
-use teapot_core::flow::FlowId;
+use teapot_core::flow::{FlowId, Origin};
 use teapot_core::points::PointClass;
 use teapot_core::scope::Scope;
 use teapot_core::shape::{self, Input, Location};
@@ -559,11 +559,24 @@ const ROWS_SQL: &str = "SELECT f.id, f.session, f.res_content_type, f.scheme, f.
      FROM flows AS f \
      WHERE f.id > ?1 AND f.id <= ?2 AND f.host IS NOT NULL AND f.method IS NOT NULL \
        AND f.path IS NOT NULL AND f.state NOT IN ('live', 'intercepted') \
-       AND f.origin NOT IN ('scan', 'fuzz', 'race', 'minimise') \
+       AND f.origin NOT IN (<ACTIVE>) \
        AND (f.session IS NOT NULL OR f.res_content_type IN (<SCRIPTS>)) \
        AND NOT EXISTS (SELECT 1 FROM flow_tags AS t WHERE t.flow_id = f.id \
                          AND t.tag IN ('browser-own', 'authz-compare')) \
      ORDER BY f.id LIMIT ?3";
+
+/// [`ROWS_SQL`] with its lists: the script media types, and every active
+/// origin ([`Origin::ACTIVE`]: teapot's own probes are not traffic to learn
+/// from; bn-2bvs's `params-discover` carries guessed names).
+fn rows_sql() -> String {
+    let active: Vec<String> = Origin::ACTIVE
+        .iter()
+        .map(|o| format!("'{}'", o.as_str()))
+        .collect();
+    ROWS_SQL
+        .replace("<SCRIPTS>", SCRIPT_TYPES)
+        .replace("<ACTIVE>", &active.join(", "))
+}
 
 /// Reads the next flows up to the site map watermark and folds them in.
 fn walk(
@@ -577,7 +590,7 @@ fn walk(
     }
     let from = state.cursor;
     let to = bound.min(from.saturating_add(MAX_WALK));
-    let sql = ROWS_SQL.replace("<SCRIPTS>", SCRIPT_TYPES);
+    let sql = rows_sql();
     let rows: Vec<Row> = {
         let conn = reader.connection();
         let mut stmt = conn.prepare_cached(&sql).map_err(|e| text(&e))?;
@@ -1184,6 +1197,25 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+
+    /// bn-2bvs: the walk reads no flow of any active origin, the list taken
+    /// from [`Origin::ACTIVE`] so a new one (`params-discover`) is never
+    /// missed.
+    #[test]
+    fn the_walk_skips_every_active_origin() {
+        let sql = rows_sql();
+        assert!(
+            !sql.contains("<ACTIVE>") && !sql.contains("<SCRIPTS>"),
+            "{sql}"
+        );
+        for origin in Origin::ACTIVE {
+            assert!(
+                sql.contains(&format!("'{}'", origin.as_str())),
+                "{origin:?}"
+            );
+        }
+        assert!(sql.contains("'params-discover'"));
+    }
 
     #[test]
     fn endpoint_capacity_evicts_oldest_single_and_protects_multiple_sessions() {

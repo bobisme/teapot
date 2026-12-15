@@ -21,8 +21,9 @@
 //! The controls take every input and ignore it: `clean` always answers the
 //! same bytes, and `noisy` answers different bytes every time (a request id
 //! and a time that come from its counter, so they repeat after a reset). A
-//! run over `clean` must find nothing; a run over `noisy` must say it cannot
-//! tell, never "found".
+//! run over `clean` must find nothing; a run over `noisy` must never say
+//! "found" (the response differ masks a request id and a time, so it says
+//! `none`; bn-2bvs's `hidden_noise.rs` has noise the differ compares).
 //!
 //! # Route table
 //!

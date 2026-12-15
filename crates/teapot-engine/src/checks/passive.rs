@@ -2079,7 +2079,7 @@ mod tests {
 
     #[test]
     fn teapots_own_active_origins_are_skipped_and_held_or_streaming_flows_are_ready() {
-        for o in ["scan", "fuzz", "race", "minimise"] {
+        for o in ["scan", "fuzz", "race", "minimise", "params-discover"] {
             assert!(skipped_origin(o), "{o}");
         }
         for o in ["proxy", "replay", "crawl", "script", "import", "a-new-one"] {

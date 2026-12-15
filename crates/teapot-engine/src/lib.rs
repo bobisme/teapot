@@ -77,3 +77,7 @@ pub mod websocket;
 pub mod clearance;
 pub mod h2;
 pub mod socks;
+
+// M6.5 (notes/m6-5-layout.md): ownership in each module.
+// bn-2bvs: the `params discover` job.
+pub mod params_discover;

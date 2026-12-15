@@ -456,6 +456,7 @@ mod tests {
                 "macros.check.flows FlowList",
                 "macros.check.from FlowList",
                 "macros.create.from FlowList",
+                "params.discover.flow Flow",
                 "scan.start.target Flow",
                 "sessions.capture.from Flow",
                 "token.crack.from Flow",

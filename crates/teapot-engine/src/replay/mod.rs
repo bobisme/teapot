@@ -108,6 +108,25 @@ pub use outcome::{
 };
 pub use raw::HOST_NONCANONICAL_TAG;
 
+/// The parsed request a new send from a stored flow starts from.
+///
+/// It is the flow's request, and for a flow of clearance provenance without
+/// its captured `Cookie` field and browser identity
+/// ([`teapot_core::session::strip_clearance_identity`]). Those were a
+/// previous send's credentials, not input for a new one: a revoked or
+/// expired record must not travel again, and the live session and clearance
+/// managers rebuild them for each send. Every command that builds a send
+/// from a stored flow's parsed request starts here (`flows replay`,
+/// `params discover`).
+#[must_use]
+pub fn replay_source(flow: &teapot_core::flow::Flow) -> Request {
+    let mut source = flow.request.clone();
+    if flow.provenance.is_clearance() {
+        teapot_core::session::strip_clearance_identity(&mut source.headers);
+    }
+    source
+}
+
 use crate::allocator::{AllocError, Allocator, Draw, UnitSource, Units};
 use crate::capture::bus::EventBus;
 use crate::clock::SharedClock;

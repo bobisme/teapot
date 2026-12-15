@@ -1158,6 +1158,14 @@ expression: pretty(&listing)
       "summary": "Compare the imported API descriptions with the operations the flows show"
     },
     {
+      "command": "params discover",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "params.discover",
+      "streaming": false,
+      "summary": "Find hidden query parameters, body fields, headers and cookies of one flow"
+    },
+    {
       "command": "token decode",
       "destructive": 1,
       "effect": "read-only",

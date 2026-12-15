@@ -551,6 +551,12 @@ const DISCOVERY_WALK: &[(&str, i32)] = &[
         0,
     ),
     ("teapot params list --host app.example.test", 0),
+    // bn-2bvs: on the login page (a GET of the walk); judged, so exit 0.
+    (
+        "teapot params discover 412 --class query,header --dry-run",
+        0,
+    ),
+    ("teapot params discover 412 --class query --seed 7", 0),
 ];
 
 /// The `discovery` recipe: a browse through the engine, then the map, the
@@ -590,11 +596,29 @@ fn the_discovery_guide_walks_from_flows_to_the_map_and_the_parameters() {
         w.root().join("openapi.yaml"),
     )
     .expect("the description");
+    // A GET of the walk for `params discover`: the login page.
+    let (exit, listed) = w.json(&[
+        "flows",
+        "list",
+        "method:get path:/app/login",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(exit, 0, "{listed:#}");
+    let page = listed["flows"][0]["id"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("a GET flow: {listed:#}"))
+        .to_string();
     let ran = walk(
         &w,
         "sitemap",
         DISCOVERY_WALK,
-        |_, _| vec![("s1-0123456789abcdef0123456789abcdef", key.clone())],
+        |_, _| {
+            vec![
+                ("s1-0123456789abcdef0123456789abcdef", key.clone()),
+                ("412", page.clone()),
+            ]
+        },
         |_, _, _| None,
     );
     let params = &output_of(&ran, "teapot params list --host app.example.test").out;

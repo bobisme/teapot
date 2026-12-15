@@ -107,6 +107,11 @@ const CASES: &[(&str, &[&str])] = &[
             "/nonexistent",
         ],
     ),
+    // bn-2bvs: params discover takes one flow, as minimise does.
+    (
+        "params.discover.flow",
+        &["params", "discover", HOLE, "--class", "query", "--dry-run"],
+    ),
     ("flows.ws.list.flow", &["flows", "ws", "list", HOLE]),
     ("flows.ws.show.flow", &["flows", "ws", "show", HOLE, "1"]),
     (

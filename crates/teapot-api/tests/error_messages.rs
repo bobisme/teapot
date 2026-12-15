@@ -454,7 +454,7 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/session/mod.rs", "http_proxy_host", SLICE),
     (
         "teapot-core/src/session/mod.rs",
-        "strip_clearance_identity",
+        "is_clearance_identity_header",
         SLICE,
     ),
     ("teapot-core/src/session/csrf.rs", "cut", SLICE),
@@ -1218,6 +1218,18 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "teapot-engine/src/commands/flows_minimise.rs",
         "shown",
         RECORDED,
+    ),
+    // bn-2bvs: the path and method shown, recorded first; the answer body
+    // cut to what the differ compares.
+    (
+        "teapot-engine/src/commands/params_discover.rs",
+        "shown",
+        RECORDED,
+    ),
+    (
+        "teapot-engine/src/params_discover/mod.rs",
+        "decoded",
+        COMPARE,
     ),
     ("teapot-engine/src/commands/leads.rs", "list_reply", LIST),
     ("teapot-engine/src/commands/findings.rs", "wrap", SLICE),

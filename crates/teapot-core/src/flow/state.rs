@@ -73,6 +73,11 @@ name_enum! {
         Minimise = "minimise",
         /// A clearance solve's browser traffic.
         ClearanceSolve = "clearance-solve",
+        // M6.5 (notes/m6-5-layout.md): one origin per bone, in merge order.
+        // bn-2bvs: a probe of `params discover`. Its candidate names are not
+        // observations: the site-map follower folds none of its parameters.
+        /// A request of `params discover` (bn-2bvs).
+        ParamsDiscover = "params-discover",
     }
 }
 
@@ -81,12 +86,21 @@ impl Origin {
     /// one, not the application's own requests. The passive runner skips
     /// them by default, and a scan or `authz compare` never selects them as
     /// a seed (bn-3a33).
-    pub const ACTIVE: &'static [Self] = &[Self::Scan, Self::Fuzz, Self::Race, Self::Minimise];
+    pub const ACTIVE: &'static [Self] = &[
+        Self::Scan,
+        Self::Fuzz,
+        Self::Race,
+        Self::Minimise,
+        Self::ParamsDiscover,
+    ];
 
     /// True for an origin in [`Self::ACTIVE`].
     #[must_use]
     pub const fn is_active(self) -> bool {
-        matches!(self, Self::Scan | Self::Fuzz | Self::Race | Self::Minimise)
+        matches!(
+            self,
+            Self::Scan | Self::Fuzz | Self::Race | Self::Minimise | Self::ParamsDiscover
+        )
     }
 }
 
@@ -182,6 +196,7 @@ mod tests {
                 "race",
                 "minimise",
                 "clearance-solve",
+                "params-discover",
             ]
         );
     }

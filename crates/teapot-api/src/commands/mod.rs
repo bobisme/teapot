@@ -300,6 +300,7 @@ pub const ALL: &[Describe] = &[
     // bn-3907: api diff.
     CommandInfo::of::<api_diff::ApiDiff>,
     // bn-2bvs: params discover.
+    CommandInfo::of::<params_discover::ParamsDiscover>,
     // bn-1m2s: discovery results, if a command is needed.
     // bn-1645: token decode.
     CommandInfo::of::<token::TokenDecode>,
@@ -1113,3 +1114,5 @@ pub mod api_diff;
 pub mod baselines;
 // bn-3rkk: baselines diff.
 pub mod baselines_diff;
+// bn-2bvs: params discover.
+pub mod params_discover;

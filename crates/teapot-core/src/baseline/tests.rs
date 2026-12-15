@@ -745,3 +745,13 @@ proptest! {
         prop_assert!(base.steps() <= step_bound(bytes, 2));
     }
 }
+
+/// bn-2bvs: the schema docs of `Region::Json`, `Note::RegionsCut` and
+/// `Summary::varying` give these numbers in caller terms (a schema names no
+/// Rust item); they change together.
+#[test]
+fn the_limits_the_schema_docs_name() {
+    assert_eq!(MAX_PATH_BYTES, 256);
+    assert_eq!(MAX_REGIONS, 50_000);
+    assert_eq!(MAX_VARYING_LISTED, 256);
+}

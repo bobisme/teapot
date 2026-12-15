@@ -21,6 +21,7 @@
 //! | `api_docs.rs` | `OpenAPI` 3, Postman and GraphQL descriptions of a small API, with operations described and never served and served and never described (1.1) | bn-cr34 |
 //! | `hidden_params.rs` | hidden debug inputs (query, body, header, cookie) with a clean and a noisy control (1.1) | bn-cr34 |
 //! | `jwt.rs` | a weak-secret JWT endpoint and the classic verification mistakes, each beside a correct twin (1.1) | bn-cr34 |
+//! | `hidden_noise.rs` | answers that change on their own, a redirect with a hidden input in its target, and a page a hidden input gets challenged on, for `params discover` (1.1) | bn-2bvs |
 //!
 //! bn-11nm owns this file and the hook into `crate::routes`. M4,
 //! notes/m4-layout.md (bn-1d7b wrote this list); M5 rows bn-2qw2,
@@ -50,3 +51,5 @@ pub mod identity;
 pub mod api_docs;
 pub mod hidden_params;
 pub mod jwt;
+// bn-2bvs: noise and a redirect for params discover.
+pub mod hidden_noise;

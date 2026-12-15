@@ -1651,6 +1651,12 @@ const COVERAGE: &[(&str, &str, &str)] = &[
         "teapot/tests/cli/m6_doctor_target.rs",
         "scope_refusal_and_dry_run_are_zero_traffic",
     ),
+    // bn-2bvs: the estimate is the job's budget; a stop and the pass end it.
+    (
+        "params.discover",
+        "teapot-engine/tests/lab/m6_5_params_discover.rs",
+        "a_stop_ends_the_run_within_the_estimate",
+    ),
 ];
 
 #[test]
