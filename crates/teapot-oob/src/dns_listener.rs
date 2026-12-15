@@ -17,10 +17,16 @@
 //!   ([`crate::store`]'s `Ledger`), before it is answered. A full store
 //!   refuses and counts. Any other query at or under the domain goes the
 //!   unmatched path, with its bounds.
+//! - A UDP source address is a claim: anyone can forge it. A query over UDP
+//!   is recorded with `source_verified` false, and an unmatched one is only
+//!   counted, never kept per source, so forged sources cannot take the
+//!   unmatched table from genuine TCP ones (bn-1at0, review th-3ducdw).
+//!   Over TCP the handshake shows the peer receives at its address.
 //! - Every UDP reply, of every kind, passes [`crate::dns::udp_reply`] as it
 //!   is sent: at most twice the query and at most 512 bytes, else `TC` with
 //!   the question alone, so the resolver asks again over TCP and gets the
-//!   whole answer there.
+//!   whole answer there. The bytes of every datagram received and every
+//!   reply sent are counted, so `/v1/health` shows the reflection ratio.
 //! - TCP: at most [`DnsLimits::tcp_connections`] connections, each at most
 //!   [`DnsLimits::tcp_queries`] messages of at most 512 bytes, the next one
 //!   within [`DnsLimits::tcp_idle`] and each whole within
@@ -40,7 +46,7 @@ use time::OffsetDateTime;
 use crate::delegation::Delegations;
 use crate::dns::{self, Dropped, Parsed, Place, Transport, Zone};
 use crate::label::Label;
-use crate::server::{Shared, WRITE_TIMEOUT, accept_loop};
+use crate::server::{Shared, Unmatched, WRITE_TIMEOUT, accept_loop};
 use crate::store::{DnsFields, Protocol, Record};
 
 /// The DNS listener's bounds.
@@ -164,6 +170,10 @@ pub struct DnsCounters {
     pub oversized: AtomicU64,
     /// Sent truncated over UDP.
     pub truncated: AtomicU64,
+    /// Bytes of every UDP datagram received, dropped ones included.
+    pub udp_bytes_in: AtomicU64,
+    /// Bytes of every UDP reply sent.
+    pub udp_bytes_out: AtomicU64,
     /// Dropped at the per-source bound.
     pub per_source: AtomicU64,
     /// Dropped at the global bound.
@@ -272,9 +282,14 @@ async fn answer(
             note: None,
             no_request: false,
         }),
-        None => Err(raw),
+        None => Err(Unmatched {
+            raw,
+            source: peer.ip(),
+            // The rule a record's `source_verified` follows (module docs).
+            source_verified: transport.verifies_source(),
+        }),
     };
-    crate::server::save(Arc::clone(shared), pending, peer).await;
+    crate::server::save(Arc::clone(shared), pending).await;
     Some(reply)
 }
 
@@ -295,6 +310,9 @@ pub async fn serve_udp(cx: Cx, mut socket: UdpSocket, shared: Arc<Shared>) {
             }
         };
         let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+        dns.counters
+            .udp_bytes_in
+            .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
         let msg = buf[..n].to_vec();
         let Some(reply) = answer(&shared, dns, &msg, peer, Transport::Udp).await else {
             continue;
@@ -306,7 +324,12 @@ pub async fn serve_udp(cx: Cx, mut socket: UdpSocket, shared: Arc<Shared>) {
         if dns::is_truncated(&reply) {
             add(&dns.counters.truncated);
         }
-        let _ = socket.send_to(&reply, peer).await;
+        if socket.send_to(&reply, peer).await.is_ok() {
+            dns.counters.udp_bytes_out.fetch_add(
+                u64::try_from(reply.len()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
     }
 }
 

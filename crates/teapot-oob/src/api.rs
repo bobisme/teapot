@@ -454,6 +454,7 @@ fn health(shared: &Shared) -> Answer {
             unmatched: wire::Unmatched {
                 requests: load(&c.unmatched),
                 sources,
+                unverified: load(&c.unmatched_unverified),
             },
             dns,
         },
@@ -553,6 +554,8 @@ fn dns_health(shared: &Shared) -> Option<wire::DnsHealth> {
             refused: 0,
             malformed: 0,
             truncated: 0,
+            udp_bytes_in: 0,
+            udp_bytes_out: 0,
         },
         delegation: None,
     };
@@ -574,6 +577,8 @@ fn dns_health(shared: &Shared) -> Option<wire::DnsHealth> {
         refused: load(&c.refused),
         malformed: load(&c.malformed),
         truncated: load(&c.truncated),
+        udp_bytes_in: load(&c.udp_bytes_in),
+        udp_bytes_out: load(&c.udp_bytes_out),
     };
     health.delegation = dns.delegations.current();
     Some(health)

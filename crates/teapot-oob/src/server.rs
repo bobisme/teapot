@@ -301,6 +301,9 @@ pub struct Counters {
     pub unmatched: AtomicU64,
     /// Unmatched sources not kept: the source cap or the store cap.
     pub unmatched_sources: AtomicU64,
+    /// Unmatched requests from an unverified source (DNS over UDP,
+    /// bn-1at0): counted only.
+    pub unmatched_unverified: AtomicU64,
     /// Writes the store failed.
     pub store_errors: AtomicU64,
     /// HTTPS connections closed unread at the cap (bn-bze7).
@@ -1224,9 +1227,14 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
                     no_request: false,
                 })
             }
-            None => Err(request.raw),
+            None => Err(Unmatched {
+                raw: request.raw,
+                source: peer.ip(),
+                // HTTP and HTTPS come over TCP.
+                source_verified: true,
+            }),
         };
-        save(Arc::clone(shared), pending, peer).await;
+        save(Arc::clone(shared), pending).await;
         if answer {
             let bytes = match (head, keep_alive) {
                 (false, true) => OK_KEEP,
@@ -1246,13 +1254,25 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
     read
 }
 
+/// A request that carried no known label: its bytes and where it came
+/// from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unmatched {
+    /// The request's raw bytes.
+    pub raw: Vec<u8>,
+    /// The source address.
+    pub source: IpAddr,
+    /// It came over TCP (the rule of [`Record::source_verified`]).
+    pub source_verified: bool,
+}
+
 /// Writes one interaction to the store, on the blocking pool, before it is
 /// answered.
 ///
-/// `Ok` is a record under a label spelled in it, `Err` the raw bytes of one
-/// that carried none. A record whose label was never minted goes the
-/// unmatched path too.
-pub async fn save(shared: Arc<Shared>, pending: Result<Record, Vec<u8>>, peer: SocketAddr) {
+/// `Ok` is a record under a label spelled in it, `Err` one that carried
+/// none. A record whose label was never minted goes the unmatched path too,
+/// with its own source and its verification.
+pub async fn save(shared: Arc<Shared>, pending: Result<Record, Unmatched>) {
     asupersync::runtime::spawn_blocking::spawn_blocking(move || {
         let bounds = Bounds {
             per_label: shared.limits.per_label,
@@ -1263,7 +1283,11 @@ pub async fn save(shared: Arc<Shared>, pending: Result<Record, Vec<u8>>, peer: S
         let mut store = shared.store();
         let outcome = match pending {
             Ok(record) => match store.record(&record, bounds) {
-                Ok(Recorded::UnknownLabel) => Err(record.raw),
+                Ok(Recorded::UnknownLabel) => Err(Unmatched {
+                    source: record.source.ip(),
+                    source_verified: record.source_verified(),
+                    raw: record.raw,
+                }),
                 Ok(_) => Ok(()),
                 Err(e) => {
                     counters.store_errors.fetch_add(1, Ordering::Relaxed);
@@ -1271,13 +1295,18 @@ pub async fn save(shared: Arc<Shared>, pending: Result<Record, Vec<u8>>, peer: S
                     Ok(())
                 }
             },
-            Err(raw) => Err(raw),
+            Err(unmatched) => Err(unmatched),
         };
-        if let Err(raw) = outcome {
+        if let Err(u) = outcome {
             counters.unmatched.fetch_add(1, Ordering::Relaxed);
-            match store.unmatched(peer.ip(), &raw, now, bounds.cap) {
+            match store.unmatched(u.source, u.source_verified, &u.raw, now, bounds.cap) {
                 // The store counts a refusal at its cap itself.
                 Ok(Tallied::Counted | Tallied::StoreFull) => {}
+                Ok(Tallied::Unverified) => {
+                    counters
+                        .unmatched_unverified
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 Ok(Tallied::SourcesFull) => {
                     counters.unmatched_sources.fetch_add(1, Ordering::Relaxed);
                 }

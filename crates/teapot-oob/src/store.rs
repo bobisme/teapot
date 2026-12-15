@@ -24,6 +24,11 @@
 //!   evicted. A request with no known label is counted per source address
 //!   and only the first [`UNMATCHED_KEEP`] bytes of the first one from each
 //!   address are kept, for at most [`UNMATCHED_SOURCES`] addresses.
+//! - A source is verified when it came over TCP (HTTP, HTTPS, DNS over
+//!   TCP): the handshake shows the peer receives at that address. A UDP
+//!   datagram's source is a claim anyone can forge. Each interaction keeps
+//!   which it is (`source_verified`), and an unverified source makes no
+//!   unmatched row (bn-1at0, review th-3ducdw).
 
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io;
@@ -116,7 +121,8 @@ CREATE TABLE interactions (
     dns_class INTEGER,
     dns_transport TEXT,
     note TEXT,
-    no_request INTEGER NOT NULL DEFAULT 0
+    no_request INTEGER NOT NULL DEFAULT 0,
+    source_verified INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX interactions_client ON interactions (client_id, id);
 CREATE INDEX interactions_label ON interactions (label, id);
@@ -128,7 +134,7 @@ CREATE TABLE unmatched (
     size INTEGER NOT NULL
 );
 CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 ";
 
 /// From version 1 (bn-gwy8) to 2 (bn-bze7): the HTTPS and DNS fields of an
@@ -150,6 +156,17 @@ PRAGMA user_version = 2;
 const MIGRATE_V3: &str = "
 ALTER TABLE interactions ADD COLUMN no_request INTEGER NOT NULL DEFAULT 0;
 PRAGMA user_version = 3;
+";
+
+/// From version 3 to 4 (bn-1at0): whether the source address is verified
+/// ([`Record::source_verified`]). The rows already there take the same
+/// rule from what they hold: HTTP and HTTPS came over TCP, and so did a DNS
+/// query whose transport is `tcp`; any other row (DNS over UDP) is not.
+const MIGRATE_V4: &str = "
+ALTER TABLE interactions ADD COLUMN source_verified INTEGER NOT NULL DEFAULT 0;
+UPDATE interactions SET source_verified = 1
+    WHERE protocol IN ('http', 'https') OR (protocol = 'dns' AND dns_transport = 'tcp');
+PRAGMA user_version = 4;
 ";
 
 /// Why the store could not do something.
@@ -398,6 +415,20 @@ pub struct Record {
 }
 
 impl Record {
+    /// The source came over TCP (bn-1at0): HTTP, HTTPS, or DNS over TCP
+    /// ([`crate::dns::Transport::verifies_source`]). False for DNS over
+    /// UDP, and for a DNS record without its question.
+    #[must_use]
+    pub fn source_verified(&self) -> bool {
+        match self.protocol {
+            Protocol::Http | Protocol::Https => true,
+            Protocol::Dns => self
+                .dns
+                .as_ref()
+                .is_some_and(|d| d.transport.verifies_source()),
+        }
+    }
+
     fn size(&self) -> u64 {
         let bytes = self.raw.len()
             + self.head.len()
@@ -445,6 +476,9 @@ pub enum Tallied {
     SourcesFull,
     /// A new source, not kept: the store holds its most bytes already.
     StoreFull,
+    /// Not kept or counted per source: its source is unverified (a UDP
+    /// datagram's, which anyone can forge), so it makes no row.
+    Unverified,
 }
 
 /// The one gate for writes a remote client can trigger.
@@ -663,7 +697,7 @@ impl Store {
                 }
                 conn.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} COMMIT;"))?;
             }
-            1 | 2 => {
+            1..=3 => {
                 // Again inside the write lock: another process may have
                 // migrated meanwhile.
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -674,9 +708,12 @@ impl Store {
                 if now == 1 || now == 2 {
                     tx.execute_batch(MIGRATE_V3)?;
                 }
+                if (1..=3).contains(&now) {
+                    tx.execute_batch(MIGRATE_V4)?;
+                }
                 tx.commit()?;
             }
-            3 => {}
+            4 => {}
             _ => return Err(StoreError::Version(db)),
         }
         let mut store = Self {
@@ -931,9 +968,10 @@ impl Store {
             size,
             "INSERT INTO interactions (id, label, client_id, received_at, protocol, source, local,
                 method, target, host, head, head_truncated, body, body_truncated, raw, raw_sha256,
-                size, sni, dns_name, dns_type, dns_class, dns_transport, note, no_request)
+                size, sni, dns_name, dns_type, dns_class, dns_transport, note, no_request,
+                source_verified)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 id.to_string(),
                 label,
@@ -959,6 +997,7 @@ impl Store {
                 record.dns.as_ref().map(|d| d.transport.as_str()),
                 record.note,
                 record.no_request,
+                record.source_verified(),
             ],
         )?;
         if !added {
@@ -978,16 +1017,26 @@ impl Store {
     /// charged against `cap` ([`Ledger`]), for at most
     /// [`UNMATCHED_SOURCES`] addresses.
     ///
+    /// Only a verified source (`verified`, [`Record::source_verified`]) is
+    /// counted here. An unverified one is [`Tallied::Unverified`] and
+    /// writes nothing: a forged UDP source would otherwise take a row, and
+    /// [`UNMATCHED_SOURCES`] forged ones every row, so that no genuine
+    /// source's first request were kept (review th-3ducdw).
+    ///
     /// # Errors
     ///
     /// SQLite's error.
     pub fn unmatched(
         &mut self,
         source: IpAddr,
+        verified: bool,
         raw: &[u8],
         now: OffsetDateTime,
         cap: u64,
     ) -> Result<Tallied, StoreError> {
+        if !verified {
+            return Ok(Tallied::Unverified);
+        }
         let source = source.to_canonical().to_string();
         let mut ledger = Ledger::begin(&mut self.conn, &mut self.bytes, cap)?;
         let counted = ledger.update(
@@ -1027,7 +1076,7 @@ impl Store {
         let mut sql = String::from(
             "SELECT id, label, received_at, protocol, source, local, method, target, host, head,
                 head_truncated, body, body_truncated, length(raw), raw_sha256, sni, dns_name,
-                dns_type, dns_class, dns_transport, note, no_request
+                dns_type, dns_class, dns_transport, note, no_request, source_verified
              FROM interactions WHERE client_id = ?",
         );
         let mut args: Vec<Value> = vec![Value::Integer(client)];
@@ -1089,6 +1138,7 @@ impl Store {
             Ok(wire::Listed {
                 interaction,
                 no_request: r.get(21)?,
+                source_verified: r.get(22)?,
             })
         })?;
         let mut interactions = rows.collect::<Result<Vec<_>, _>>()?;
@@ -1174,12 +1224,54 @@ fn dropped(ledger: Ledger<'_>, label: &str, outcome: Recorded) -> Result<Recorde
 mod tests {
     use super::*;
 
-    /// A bn-gwy8 (version 1) or bn-bze7 (version 2) store opens as version
-    /// 3, its rows kept: a row from before reads as a request
-    /// (`no_request` false), and a handshake-only row can be stored.
+    fn http_record(label: Label, now: OffsetDateTime) -> Record {
+        Record {
+            label,
+            received_at: now,
+            source: "127.0.0.2:5353".parse().expect("addr"),
+            local: "127.0.0.1:80".parse().expect("addr"),
+            method: b"GET".to_vec(),
+            target: b"/".to_vec(),
+            host: None,
+            head: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+            head_truncated: false,
+            body: Vec::new(),
+            body_truncated: false,
+            raw: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+            protocol: Protocol::Http,
+            sni: None,
+            dns: None,
+            note: None,
+            no_request: false,
+        }
+    }
+
+    fn dns_record(label: Label, now: OffsetDateTime, transport: crate::dns::Transport) -> Record {
+        Record {
+            label,
+            method: Vec::new(),
+            target: Vec::new(),
+            head: Vec::new(),
+            raw: vec![0; 12],
+            protocol: Protocol::Dns,
+            dns: Some(DnsFields {
+                name: format!("{label}.oob.test"),
+                qtype: 1,
+                qclass: 1,
+                transport,
+            }),
+            ..http_record(label, now)
+        }
+    }
+
+    /// A bn-gwy8 (version 1), bn-bze7 (version 2) or bn-qmt1 (version 3)
+    /// store opens as version 4, its rows kept: a row from before reads as
+    /// a request (`no_request` false), its source verified unless it is a
+    /// DNS query over UDP (bn-1at0), and a handshake-only row can be stored.
     #[test]
-    fn version_1_and_2_stores_are_migrated() {
-        for from in [1_i64, 2] {
+    fn version_1_2_and_3_stores_are_migrated() {
+        use crate::dns::Transport;
+        for from in [1_i64, 2, 3] {
             let dir = tempfile::tempdir().expect("tempdir");
             let data = dir.path().join("oob");
             let now = OffsetDateTime::now_utc();
@@ -1192,41 +1284,35 @@ mod tests {
                 per_label: 10,
                 cap: u64::MAX,
             };
-            let old = Record {
-                label,
-                received_at: now,
-                source: "127.0.0.2:5353".parse().expect("addr"),
-                local: "127.0.0.1:80".parse().expect("addr"),
-                method: b"GET".to_vec(),
-                target: b"/".to_vec(),
-                host: None,
-                head: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
-                head_truncated: false,
-                body: Vec::new(),
-                body_truncated: false,
-                raw: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
-                protocol: Protocol::Http,
-                sni: None,
-                dns: None,
-                note: None,
-                no_request: false,
-            };
-            assert!(matches!(
-                store.record(&old, bounds),
-                Ok(Recorded::Stored(_))
-            ));
+            let mut old = vec![http_record(label, now)];
+            // Version 1 had no DNS listener.
+            if from >= 2 {
+                old.push(dns_record(label, now, Transport::Udp));
+                old.push(dns_record(label, now, Transport::Tcp));
+            }
+            for record in &old {
+                assert!(matches!(
+                    store.record(record, bounds),
+                    Ok(Recorded::Stored(_))
+                ));
+            }
             drop(store);
             let conn = Connection::open(data.join(DB_FILE)).expect("db");
-            let v2 = [
-                "sni",
-                "dns_name",
-                "dns_type",
-                "dns_class",
-                "dns_transport",
-                "note",
-            ];
-            let dropped = if from == 1 { &v2[..] } else { &[] };
-            for column in std::iter::once(&"no_request").chain(dropped) {
+            let mut dropped = vec!["source_verified"];
+            if from <= 2 {
+                dropped.push("no_request");
+            }
+            if from == 1 {
+                dropped.extend([
+                    "sni",
+                    "dns_name",
+                    "dns_type",
+                    "dns_class",
+                    "dns_transport",
+                    "note",
+                ]);
+            }
+            for column in dropped {
                 conn.execute_batch(&format!("ALTER TABLE interactions DROP COLUMN {column}"))
                     .expect("drop");
             }
@@ -1238,25 +1324,17 @@ mod tests {
                 .conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .expect("version");
-            assert_eq!(version, 3, "from {from}");
+            assert_eq!(version, 4, "from {from}");
             let record = Record {
-                label,
-                received_at: now,
-                source: "127.0.0.2:5353".parse().expect("addr"),
                 local: "127.0.0.1:443".parse().expect("addr"),
                 method: Vec::new(),
                 target: Vec::new(),
-                host: None,
                 head: Vec::new(),
-                head_truncated: false,
-                body: Vec::new(),
-                body_truncated: false,
                 raw: Vec::new(),
                 protocol: Protocol::Https,
                 sni: Some(format!("{label}.oob.test")),
-                dns: None,
-                note: None,
                 no_request: true,
+                ..http_record(label, now)
             };
             assert!(matches!(
                 store.record(&record, bounds),
@@ -1274,10 +1352,78 @@ mod tests {
             let got: Vec<_> = page
                 .interactions
                 .iter()
-                .map(|i| (i.interaction.protocol.as_str(), i.no_request))
+                .map(|i| {
+                    (
+                        i.interaction.protocol.as_str(),
+                        i.interaction.dns.as_ref().map(|d| d.transport.as_str()),
+                        i.no_request,
+                        i.source_verified,
+                    )
+                })
                 .collect();
-            assert_eq!(got, [("http", false), ("https", true)], "from {from}");
+            let mut want = vec![("http", None, false, true)];
+            if from >= 2 {
+                want.push(("dns", Some("udp"), false, false));
+                want.push(("dns", Some("tcp"), false, true));
+            }
+            want.push(("https", None, true, true));
+            assert_eq!(got, want, "from {from}");
         }
+    }
+
+    /// Review th-3ducdw: forged UDP sources cannot take the unmatched
+    /// table. Any number of unverified sources make no row; a genuine (TCP)
+    /// source's first request is still kept after them, and counted again
+    /// by address.
+    #[test]
+    fn unverified_sources_make_no_unmatched_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(&dir.path().join("oob"), true).expect("store");
+        let now = OffsetDateTime::now_utc();
+        for i in 0..=UNMATCHED_SOURCES {
+            let forged = IpAddr::from(u32::try_from(0xc633_6400 + i).expect("ip").to_be_bytes());
+            assert_eq!(
+                store
+                    .unmatched(forged, false, b"forged", now, u64::MAX)
+                    .ok(),
+                Some(Tallied::Unverified)
+            );
+        }
+        assert_eq!(store.unmatched_sources(), 0);
+        let rows: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM unmatched", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(rows, 0);
+        let genuine: IpAddr = "203.0.113.9".parse().expect("ip");
+        for _ in 0..2 {
+            assert_eq!(
+                store
+                    .unmatched(genuine, true, b"GET / HTTP/1.1\r\n\r\n", now, u64::MAX)
+                    .ok(),
+                Some(Tallied::Counted)
+            );
+        }
+        // The same address over UDP still makes nothing, not even a count.
+        assert_eq!(
+            store
+                .unmatched(genuine, false, b"forged", now, u64::MAX)
+                .ok(),
+            Some(Tallied::Unverified)
+        );
+        let (count, first): (i64, Vec<u8>) = store
+            .conn
+            .query_row(
+                "SELECT count, first_raw FROM unmatched WHERE source = ?1",
+                [genuine.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("row");
+        assert_eq!(
+            (count, first.as_slice()),
+            (2, &b"GET / HTTP/1.1\r\n\r\n"[..])
+        );
+        assert_eq!(store.unmatched_sources(), 1);
     }
 
     /// Every function in this file that writes to the database. Remote

@@ -400,6 +400,26 @@ fn a_dns_query_for_a_label_is_recorded_byte_exact_over_udp_and_tcp() {
     }
     assert_eq!(u.dns.as_ref().expect("q").type_name, "A");
     assert_eq!(t.dns.as_ref().expect("q").type_name, "AAAA");
+
+    // bn-1at0, review th-3ducdw: only a TCP source is verified. HTTP is TCP
+    // too. The field is always in the listing.
+    let get = format!("GET /{label}/ HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert_eq!(interact(http, get.as_bytes()), OK_KEEP);
+    let listed = f.wait_for(3);
+    let verified: Vec<_> = listed
+        .iter()
+        .map(|l| (l.interaction.protocol.as_str(), l.source_verified))
+        .collect();
+    assert_eq!(verified, [("dns", false), ("dns", true), ("http", true)]);
+    let (_, body, _) = f.api("GET", "/v1/interactions", b"");
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    let flags: Vec<_> = page["interactions"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|i| i["source_verified"].as_bool())
+        .collect();
+    assert_eq!(flags, [Some(false), Some(true), Some(true)]);
 }
 
 #[test]
@@ -417,8 +437,18 @@ fn unknown_labels_are_unmatched_and_other_names_refused() {
         assert_eq!(rcode(&reply), 0, "{name}");
     }
     assert!(f.list().is_empty(), "nothing recorded for any client");
+    // bn-1at0, review th-3ducdw: a UDP source is unverified, so these are
+    // counted only; none takes a row of the unmatched table.
     let health = f.health();
     assert_eq!(health.unmatched.requests, before.unmatched.requests + 3);
+    assert_eq!(health.unmatched.unverified, before.unmatched.unverified + 3);
+    assert_eq!(health.unmatched.sources, 0);
+    // Over TCP the source is verified and kept.
+    let reply = tcp(f.dns(), &query("www.oob.test", dns::rtype::A)).expect("an answer");
+    assert_eq!(rcode(&reply), 0);
+    let health = f.health();
+    assert_eq!(health.unmatched.requests, before.unmatched.requests + 4);
+    assert_eq!(health.unmatched.unverified, before.unmatched.unverified + 3);
     assert_eq!(health.unmatched.sources, 1);
     // Out of the zone: REFUSED, no records, no longer than the query.
     for name in ["example.com", "test", "xoob.test", "oob.test.evil"] {
@@ -431,8 +461,36 @@ fn unknown_labels_are_unmatched_and_other_names_refused() {
     }
     let dns = f.health().dns.expect("dns");
     assert_eq!(dns.queries.refused, 4);
-    assert_eq!(dns.queries.answered, 3);
-    assert_eq!(f.health().unmatched.requests, before.unmatched.requests + 3);
+    assert_eq!(dns.queries.answered, 4);
+    assert_eq!(f.health().unmatched.requests, before.unmatched.requests + 4);
+}
+
+/// Review th-3ducdw: forged UDP sources cannot fill the unmatched table.
+/// Unmatched queries from many UDP sources (loopback addresses stand in for
+/// forged ones) leave no row, and a genuine TCP source after them is still
+/// kept, with its first bytes.
+#[test]
+fn udp_sources_cannot_take_the_unmatched_table() {
+    let f = fixture();
+    let forged: Vec<IpAddr> = (10..42)
+        .map(|i| IpAddr::V4(Ipv4Addr::new(127, 0, 1, i)))
+        .collect();
+    for &from in &forged {
+        let socket = udp_from(from);
+        socket
+            .send_to(&query("www.oob.test", dns::rtype::A), f.dns())
+            .expect("send");
+        let mut buf = [0_u8; 512];
+        socket.recv(&mut buf).expect("an answer");
+    }
+    let health = f.health();
+    assert_eq!(health.unmatched.unverified, 32);
+    assert_eq!(health.unmatched.sources, 0, "no row for a UDP source");
+    let get = b"GET /nothing HTTP/1.1\r\nHost: www.oob.test\r\n\r\n";
+    assert_eq!(interact(f.server().http(), get), OK_KEEP);
+    let health = f.health();
+    assert_eq!(health.unmatched.sources, 1, "the TCP source is kept");
+    assert_eq!(health.unmatched.requests, 33);
 }
 
 #[test]
@@ -1782,4 +1840,216 @@ fn a_resolver_dripping_its_tcp_answer_cannot_hold_the_check_past_its_budget() {
             assert_eq!(d.status, wire::UNRESOLVABLE, "{d:?}");
         });
     });
+}
+
+/// A resolver on loopback for the client side of the delegation check: it
+/// answers each UDP query with `udp(query)` and each TCP query with
+/// `tcp(query)`.
+struct Scripted {
+    addr: SocketAddr,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Scripted {
+    fn start(udp: fn(&[u8]) -> Vec<u8>, tcp: fn(&[u8]) -> Vec<u8>) -> Self {
+        use std::sync::atomic::AtomicBool;
+        let (udp_socket, listener, addr) = udp_tcp_pair(Ipv4Addr::LOCALHOST.into());
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let tick = Duration::from_millis(50);
+        let udp_stop = Arc::clone(&stop);
+        let udp_thread = std::thread::spawn(move || {
+            udp_socket.set_read_timeout(Some(tick)).expect("timeout");
+            let mut buf = [0_u8; 512];
+            while !udp_stop.load(Ordering::Relaxed) {
+                if let Ok((n, peer)) = udp_socket.recv_from(&mut buf) {
+                    let _ = udp_socket.send_to(&udp(&buf[..n]), peer);
+                }
+            }
+        });
+        let tcp_stop = Arc::clone(&stop);
+        let tcp_thread = std::thread::spawn(move || {
+            while !tcp_stop.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(tick);
+                    continue;
+                };
+                stream.set_nonblocking(false).expect("blocking");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("timeout");
+                let mut len = [0_u8; 2];
+                if stream.read_exact(&mut len).is_err() {
+                    continue;
+                }
+                let mut msg = vec![0_u8; usize::from(u16::from_be_bytes(len))];
+                if stream.read_exact(&mut msg).is_err() {
+                    continue;
+                }
+                let reply = tcp(&msg);
+                let mut framed = u16::try_from(reply.len())
+                    .expect("len")
+                    .to_be_bytes()
+                    .to_vec();
+                framed.extend_from_slice(&reply);
+                let _ = stream.write_all(&framed);
+            }
+        });
+        Self {
+            addr,
+            stop,
+            threads: vec![udp_thread, tcp_thread],
+        }
+    }
+}
+
+impl Drop for Scripted {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The answer of a server for `oob.test` with `ns1.oob.test` and
+/// `ns2.elsewhere.test` at 127.0.0.1: what the scripted resolvers send
+/// whole.
+fn zone_answer(query: &[u8]) -> Vec<u8> {
+    let zone = dns::Zone::new(
+        Name::host(DOMAIN).expect("domain"),
+        vec![
+            Name::host("ns1.oob.test").expect("ns"),
+            Name::host("ns2.elsewhere.test").expect("ns"),
+        ],
+        &["127.0.0.1".parse().expect("ip")],
+        1,
+    )
+    .expect("zone");
+    match dns::parse_query(query) {
+        dns::Parsed::Query(q) => zone.answer(&q),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn check_with(resolver: &SystemResolver) -> wire::Delegation {
+    teapot_oob::delegation::check(
+        &Name::host(DOMAIN).expect("domain"),
+        &[
+            Name::host("ns1.oob.test").expect("ns"),
+            Name::host("ns2.elsewhere.test").expect("ns"),
+        ],
+        &["127.0.0.1".parse().expect("ip")],
+        resolver,
+        time::OffsetDateTime::now_utc(),
+        Duration::from_secs(5),
+    )
+}
+
+/// Review th-1e96xo: a UDP answer with `TC` whose answer section is cut
+/// (one record announced, none sent) still makes the client ask over TCP,
+/// for NS, A and AAAA alike, and the TCP answer decides.
+#[test]
+fn a_truncated_udp_answer_cut_inside_its_records_is_asked_again_over_tcp() {
+    fn cut(query: &[u8]) -> Vec<u8> {
+        let mut reply = query.to_vec();
+        // QR, TC and RA beside the query's RD; one answer record, absent.
+        reply[2] |= 0x82;
+        reply[3] |= 0x80;
+        reply[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        reply
+    }
+    let resolver = Scripted::start(cut, zone_answer);
+    let d = check_with(&SystemResolver::with_servers(
+        vec![resolver.addr],
+        Duration::from_secs(2),
+    ));
+    assert_eq!(d.status, wire::DELEGATED, "{d:?}");
+    assert_eq!(d.found, ["ns1.oob.test", "ns2.elsewhere.test"]);
+    assert!(d.ns[0].resolves_to_public_ip, "{:?}", d.ns[0]);
+    assert_eq!(d.ns[0].addresses, ["127.0.0.1"]);
+}
+
+/// Review th-spdaa5: answer records owned by another name than the one
+/// asked count for nothing. The resolver answers the apex NS query with an
+/// NS record of `unrelated.test` naming `--ns`, and each A query with an A
+/// record of `unrelated.test` holding the `--public-ip`.
+#[test]
+fn answer_records_of_another_owner_count_for_nothing() {
+    fn elsewhere(query: &[u8]) -> Vec<u8> {
+        let qtype = u16::from_be_bytes([query[query.len() - 4], query[query.len() - 3]]);
+        let mut reply = query.to_vec();
+        reply[2] |= 0x84;
+        let mut rr = Vec::new();
+        for label in ["unrelated", "test"] {
+            rr.push(u8::try_from(label.len()).expect("len"));
+            rr.extend_from_slice(label.as_bytes());
+        }
+        rr.push(0);
+        let data: Vec<u8> = match qtype {
+            dns::rtype::NS => b"\x03ns1\x03oob\x04test\x00".to_vec(),
+            dns::rtype::A => vec![127, 0, 0, 1],
+            _ => return reply,
+        };
+        rr.extend_from_slice(&qtype.to_be_bytes());
+        rr.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+        rr.extend_from_slice(&60_u32.to_be_bytes());
+        rr.extend_from_slice(&u16::try_from(data.len()).expect("len").to_be_bytes());
+        rr.extend_from_slice(&data);
+        reply[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        reply.extend_from_slice(&rr);
+        reply
+    }
+    let resolver = Scripted::start(elsewhere, elsewhere);
+    let d = check_with(&SystemResolver::with_servers(
+        vec![resolver.addr],
+        Duration::from_secs(2),
+    ));
+    assert_eq!(d.status, wire::NOT_DELEGATED, "{d:?}");
+    assert_eq!(d.found, Vec::<String>::new());
+    assert!(
+        d.problem
+            .as_deref()
+            .is_some_and(|p| p.contains("has no NS records")),
+        "{d:?}"
+    );
+    for ns in &d.ns {
+        assert!(!ns.resolves_to_public_ip, "{ns:?}");
+        assert_eq!(ns.addresses, Vec::<String>::new());
+    }
+}
+
+/// Review th-1xhtwd: `/v1/health` counts the bytes of every UDP datagram
+/// received (dropped ones too) and of every reply sent, so the reflection
+/// ratio is visible; replies are at most twice the queries.
+#[test]
+fn health_counts_udp_bytes_in_and_out() {
+    let f = fixture();
+    let label = f.mint().label;
+    let before = f.health().dns.expect("dns").queries;
+    assert_eq!((before.udp_bytes_in, before.udp_bytes_out), (0, 0));
+    let (mut sent, mut received) = (0, 0);
+    for msg in [
+        // Answered whole: one A record.
+        query(&format!("{label}.oob.test"), dns::rtype::A),
+        // Two NS records: TC with the question alone.
+        query(DOMAIN, dns::rtype::NS),
+        // Out of the zone: REFUSED.
+        query("example.com", dns::rtype::A),
+    ] {
+        let reply = udp(f.dns(), &msg).expect("an answer");
+        assert!(reply.len() <= 2 * msg.len());
+        sent += msg.len();
+        received += reply.len();
+    }
+    // A response is dropped unanswered, but its bytes came in.
+    let mut response = query(DOMAIN, dns::rtype::A);
+    response[2] |= 0x80;
+    assert_eq!(udp_dropped(f.dns(), &response), None);
+    sent += response.len();
+    let q = f.health().dns.expect("dns").queries;
+    assert_eq!(q.udp_bytes_in, sent as u64);
+    assert_eq!(q.udp_bytes_out, received as u64);
+    assert!(q.udp_bytes_out <= 2 * q.udp_bytes_in);
 }

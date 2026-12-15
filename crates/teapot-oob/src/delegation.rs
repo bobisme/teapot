@@ -174,7 +174,10 @@ impl SystemResolver {
                 Err(e) if timed_out(&e) => return Err("no answer in time".to_owned()),
                 Err(e) => return Err(e.to_string()),
             };
-            // Another id or question is not this answer: wait on.
+            // Another id or question is not this answer: wait on. `TC` is
+            // read from the checked header and question, before any answer
+            // record, so a truncated answer cut inside its records still
+            // goes to TCP (review th-1e96xo).
             let Ok(response) = dns::parse_response(&buf[..n], id, name, qtype) else {
                 continue;
             };
@@ -273,7 +276,13 @@ fn ask_tcp(
     }
     let mut msg = vec![0_u8; len];
     read_exact_by(&mut stream, &mut msg, until, "answer")?;
-    dns::parse_response(&msg, id, name, qtype).map_err(|e| e.to_string())
+    let response = dns::parse_response(&msg, id, name, qtype).map_err(|e| e.to_string())?;
+    // A truncated answer has no records read; over TCP there is nowhere
+    // else to ask, so it is no answer rather than an empty one.
+    if response.truncated {
+        return Err("the TCP answer is truncated too".to_owned());
+    }
+    Ok(response)
 }
 
 impl Resolve for SystemResolver {

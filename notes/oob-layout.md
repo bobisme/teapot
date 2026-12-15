@@ -271,10 +271,10 @@ server is section 7's.
   head and body, and the `dns` question; `raw` is the DNS message (over TCP
   without its length). Unknown labels, the apex and names whose leftmost
   label is no label go the unmatched path (counted per source, first 4 KiB
-  kept). Out-of-zone queries are only counted (`queries.refused`). Every
+  kept; since bn-1at0 only for a TCP source, section 12). Out-of-zone queries are only counted (`queries.refused`). Every
   record is charged by the Ledger; a full store refuses and counts under
   `store-bytes`.
-- **The store** is schema version 2 (version 3 since bn-qmt1, section 11): six nullable columns on
+- **The store** is schema version 2 (version 3 since bn-qmt1, section 11; 4 since bn-1at0, section 12): six nullable columns on
   `interactions` (`sni`, `dns_name`, `dns_type`, `dns_class`,
   `dns_transport`, `note`). A version-1 store is migrated in place when it
   is opened, inside an IMMEDIATE transaction.
@@ -505,3 +505,64 @@ A handshake with a label in its SNI and no request is an interaction.
   row as an `https` interaction with an empty request and raw export; it
   keeps neither the SNI nor the flag. Folding `no_request` into
   `wire::Interaction` and showing it in the project is a follow-up.
+
+## 12. As built (bn-1at0)
+
+The four medium follow-ups of review cr-anhhk8 (bn-bze7).
+
+- **TC before the records** (th-1e96xo). `dns::parse_response` checks the
+  header (id, QR, opcode, one question) and the question, then returns at
+  once when `TC` is set: `truncated` and no records. The answer section of
+  a truncated response is never read, so a response cut inside it still
+  sends the delegation lookup to TCP, for NS, A and AAAA alike. Before, the
+  walk over the announced records failed first, the datagram was skipped
+  as unreadable, and the lookup timed out. A TCP answer with `TC` is an
+  error ("truncated too"), not an empty answer.
+- **Owners** (th-spdaa5). `dns::answer_records` is the one reader of answer
+  records in the crate (the others read only the question: `parse_query`
+  and `udp_reply`). A record counts only when its class is IN, its type is
+  the one asked and its owner is the name asked (`Name::same`: label by
+  label, without case). Any other owner is skipped. The code followed no
+  CNAME before and follows none now: an NS name must not be an alias (RFC
+  2181 section 10.3) and an apex holds NS and SOA, so it cannot be one; the
+  target's records are owned by another name and skipped.
+- **Verified sources** (th-3ducdw, part a). `store::Record::source_verified`
+  is true when the source came over TCP: HTTP, HTTPS (a handshake row too)
+  and DNS over TCP; false for DNS over UDP. It is derived from the record's
+  protocol and DNS transport, not stored on it, so it cannot disagree with
+  them; the one rule is `dns::Transport::verifies_source`, which the DNS
+  listener's unmatched path uses too.
+  Schema version 4 adds `interactions.source_verified` (`INTEGER NOT NULL
+  DEFAULT 0`); a version 1 to 3 store is migrated in place in the same
+  IMMEDIATE transaction, its rows set by the same rule from what they hold
+  (`protocol` http or https, or dns with `dns_transport` tcp). The listing
+  sends it from `wire::Listed`, always, `serde(default)` so an older
+  server's listing reads false. `wire::Interaction` and `wire::Page` are
+  unchanged, so the engine binding reads the same JSON.
+- **The unmatched table** (th-3ducdw, part b). An unverified source writes
+  no row: `Store::unmatched` takes the verification and answers
+  `Tallied::Unverified` without touching the table; the server counts it
+  (`unmatched.unverified` in health, beside `requests`). The choice over a
+  separate small quota for UDP sources: a row keyed by a forged address
+  holds nothing the operator can trust (its count and first bytes may not
+  be that address's), and under a flood a UDP quota would hold forged rows
+  only, so it would cost a second cap and a key change (a source can come
+  over both) to keep noise. Counting keeps one table and one cap, and every
+  one of its 4096 rows for genuine TCP sources. `server::save` takes
+  `Result<Record, Unmatched>`; `Unmatched` carries the bytes, the source and
+  its verification, so the HTTP, HTTPS and DNS paths pass the same thing.
+  Rows a version 3 store kept before stay (their transport is unknown).
+- **Bounded reflection** (th-1xhtwd). The policy of section 8 stays (the
+  lead's call): a UDP reply is at most `min(2 x query, 512)` bytes, else
+  `TC` with the question alone, under the 500/s global and 50/s per-source
+  bounds. A DNS answer repeats its question and adds records, so it always
+  passes its query; one times the query would send every answer to TCP.
+  `DnsCounters.udp_bytes_in` (every datagram received, dropped ones
+  included, counted before the rate check) and `udp_bytes_out` (every
+  reply sent) are new and in health as `dns.queries.udp_bytes_in` and
+  `udp_bytes_out` (`serde(default)`), so the ratio is visible.
+- **Not done.** The engine binding (`teapot oob poll`) reads `wire::Page`,
+  so it neither keeps nor shows `source_verified`; a project's finding from
+  a UDP callback does not say its source is a claim. That is a follow-up
+  for bn-gg3q (crates/teapot-engine and teapot-store were out of scope
+  here).

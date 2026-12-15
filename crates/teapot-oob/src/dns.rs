@@ -360,6 +360,15 @@ impl Transport {
             Self::Tcp => "tcp",
         }
     }
+
+    /// Whether a source that came this way is verified (bn-1at0): over TCP
+    /// the handshake shows the peer receives at its address; a UDP
+    /// datagram's source address is a claim anyone can forge. The one rule
+    /// for interactions and the unmatched path.
+    #[must_use]
+    pub const fn verifies_source(self) -> bool {
+        matches!(self, Self::Tcp)
+    }
 }
 
 /// One question read from a query.
@@ -725,13 +734,20 @@ pub enum Record {
 pub struct Response {
     /// The response code.
     pub rcode: u8,
-    /// `TC` was set: ask again over TCP.
+    /// `TC` was set: ask again over TCP. A truncated response's records are
+    /// not read, so `records` is empty.
     pub truncated: bool,
-    /// The NS, A and AAAA records of the answer section, of the type asked.
+    /// The NS, A and AAAA records of the answer section that answer the
+    /// question ([`answer_records`]).
     pub records: Vec<Record>,
 }
 
 /// Reads the response to the query `id` for `name` and `qtype`.
+///
+/// The header and the question are checked first. When `TC` is set the
+/// answer section is not read at all: a truncated response may end inside
+/// it, and the caller asks again over TCP (review th-1e96xo: a cut answer
+/// section made the response unreadable, so the retry never happened).
 ///
 /// # Errors
 ///
@@ -749,44 +765,74 @@ pub fn parse_response(msg: &[u8], id: u16, name: &Name, qtype: u16) -> Result<Re
     if !asked.same(name) || u16_at(msg, end)? != qtype || u16_at(msg, end + 2)? != CLASS_IN {
         return Err(Malformed::Mismatch);
     }
-    let mut pos = end + 4;
+    let rcode = u8::try_from(flags & 0xf).unwrap_or(0);
+    if flags & FLAG_TC != 0 {
+        return Ok(Response {
+            rcode,
+            truncated: true,
+            records: Vec::new(),
+        });
+    }
+    Ok(Response {
+        rcode,
+        truncated: false,
+        records: answer_records(msg, end + 4, an, name, qtype)?,
+    })
+}
+
+/// The records of the `an` answer records from `pos` that answer `name`
+/// and `qtype`: class IN, that type, and an owner that is `name` itself,
+/// compared label by label without case ([`Name::same`]).
+///
+/// This is the one place the crate reads answer records. A record of
+/// another owner is skipped whatever its type and data: it answers some
+/// other name (review th-spdaa5: an NS record owned by `unrelated.test`
+/// counted as the domain's delegation, and an A record of another name as
+/// the name server's address). A CNAME is not followed, and the records of
+/// its target are owned by another name, so they are skipped too: an NS
+/// name must not be an alias (RFC 2181 section 10.3), and a zone apex holds
+/// NS and SOA records, so it cannot be one.
+fn answer_records(
+    msg: &[u8],
+    mut pos: usize,
+    an: u16,
+    name: &Name,
+    qtype: u16,
+) -> Result<Vec<Record>, Malformed> {
     let mut records = Vec::new();
     // Each record takes at least 11 bytes, so the loop ends with the
     // message whatever `an` says.
     for _ in 0..an {
-        let (_, at) = read_name(msg, pos)?;
+        let (owner, at) = read_name(msg, pos)?;
         let rr = u16_at(msg, at)?;
         let class = u16_at(msg, at + 2)?;
         let len = usize::from(u16_at(msg, at + 8)?);
         let data_at = at + 10;
         let data = msg.get(data_at..data_at + len).ok_or(Malformed::Short)?;
-        if class == CLASS_IN && rr == qtype {
-            match rr {
-                rtype::NS => {
-                    let (ns, ns_end) = read_name(msg, data_at)?;
-                    if ns_end != data_at + len {
-                        return Err(Malformed::Short);
-                    }
-                    records.push(Record::Ns(ns));
-                }
-                rtype::A => {
-                    let octets: [u8; 4] = data.try_into().map_err(|_| Malformed::Short)?;
-                    records.push(Record::Addr(IpAddr::from(octets)));
-                }
-                rtype::AAAA => {
-                    let octets: [u8; 16] = data.try_into().map_err(|_| Malformed::Short)?;
-                    records.push(Record::Addr(IpAddr::from(octets)));
-                }
-                _ => {}
-            }
-        }
         pos = data_at + len;
+        if class != CLASS_IN || rr != qtype || !owner.same(name) {
+            continue;
+        }
+        match rr {
+            rtype::NS => {
+                let (ns, ns_end) = read_name(msg, data_at)?;
+                if ns_end != data_at + len {
+                    return Err(Malformed::Short);
+                }
+                records.push(Record::Ns(ns));
+            }
+            rtype::A => {
+                let octets: [u8; 4] = data.try_into().map_err(|_| Malformed::Short)?;
+                records.push(Record::Addr(IpAddr::from(octets)));
+            }
+            rtype::AAAA => {
+                let octets: [u8; 16] = data.try_into().map_err(|_| Malformed::Short)?;
+                records.push(Record::Addr(IpAddr::from(octets)));
+            }
+            _ => {}
+        }
     }
-    Ok(Response {
-        rcode: u8::try_from(flags & 0xf).unwrap_or(0),
-        truncated: flags & FLAG_TC != 0,
-        records,
-    })
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -1225,5 +1271,104 @@ mod tests {
         ] {
             assert_eq!(Name::host(bad), Err(BadName), "{bad}");
         }
+    }
+
+    /// A response to `query(name, qtype)` (id 0x1234) with these flags,
+    /// `an` as the answer count, and `rest` after the question.
+    fn response(name: &[u8], qtype: u16, flags: u16, an: u16, rest: &[u8]) -> Vec<u8> {
+        let mut m = query(name, qtype);
+        m[2..4].copy_from_slice(&flags.to_be_bytes());
+        m[6..8].copy_from_slice(&an.to_be_bytes());
+        m.extend_from_slice(rest);
+        m
+    }
+
+    /// One record: `owner` uncompressed, class IN, TTL 60.
+    fn rr(owner: &[u8], rtype: u16, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in owner.split(|&b| b == b'.') {
+            out.push(u8::try_from(label.len()).expect("short"));
+            out.extend_from_slice(label);
+        }
+        out.push(0);
+        out.extend_from_slice(&rtype.to_be_bytes());
+        out.extend_from_slice(&CLASS_IN.to_be_bytes());
+        out.extend_from_slice(&60_u32.to_be_bytes());
+        out.extend_from_slice(&u16::try_from(data.len()).expect("short").to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn ns_data(name: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        Name::host(std::str::from_utf8(name).expect("ascii"))
+            .expect("name")
+            .encode(&mut out);
+        out
+    }
+
+    /// Review th-1e96xo: a truncated response whose answer section ends
+    /// early (here: one record announced, none sent, and one cut inside
+    /// its data) still reads as truncated, so the caller asks over TCP.
+    #[test]
+    fn tc_is_read_before_the_answer_records() {
+        let name = Name::host("oob.test").expect("n");
+        let cut = rr(b"oob.test", rtype::NS, &ns_data(b"ns.oob.test"));
+        for qtype in [rtype::NS, rtype::A, rtype::AAAA] {
+            for rest in [&[][..], &cut[..cut.len() - 3]] {
+                let m = response(b"oob.test", qtype, 0x8380, 1, rest);
+                let got = parse_response(&m, 0x1234, &name, qtype).expect("readable");
+                assert!(got.truncated, "{qtype}");
+                assert_eq!(got.records, Vec::new(), "{qtype}");
+                // Without TC the same bytes are cut.
+                let m = response(b"oob.test", qtype, 0x8180, 1, rest);
+                assert_eq!(
+                    parse_response(&m, 0x1234, &name, qtype),
+                    Err(Malformed::Short)
+                );
+            }
+        }
+        // A truncated response to another question is still not this one.
+        let m = response(b"other.test", rtype::NS, 0x8380, 1, &[]);
+        assert_eq!(
+            parse_response(&m, 0x1234, &name, rtype::NS),
+            Err(Malformed::Mismatch)
+        );
+    }
+
+    /// Review th-spdaa5: only records owned by the name asked count, in
+    /// any case; another owner's NS, A or AAAA record is skipped, and so is
+    /// a CNAME and the records of its target.
+    #[test]
+    fn only_records_of_the_name_asked_count() {
+        let name = Name::host("oob.test").expect("n");
+        let mut rest = rr(b"unrelated.test", rtype::NS, &ns_data(b"ns.oob.test"));
+        rest.extend(rr(b"OOB.Test", rtype::NS, &ns_data(b"ns1.oob.test")));
+        rest.extend(rr(b"x.oob.test", rtype::NS, &ns_data(b"ns2.oob.test")));
+        rest.extend(rr(b"test", rtype::NS, &ns_data(b"ns3.oob.test")));
+        let m = response(b"oob.test", rtype::NS, 0x8180, 4, &rest);
+        let got = parse_response(&m, 0x1234, &name, rtype::NS).expect("response");
+        assert_eq!(
+            got.records,
+            vec![Record::Ns(Name::host("ns1.oob.test").expect("n"))]
+        );
+
+        let ns1 = Name::host("ns1.oob.test").expect("n");
+        let mut rest = rr(b"unrelated.test", rtype::A, &[192, 0, 2, 9]);
+        rest.extend(rr(b"ns1.oob.test", rtype::CNAME, &ns_data(b"alias.test")));
+        rest.extend(rr(b"alias.test", rtype::A, &[192, 0, 2, 8]));
+        rest.extend(rr(b"NS1.oob.test", rtype::A, &[192, 0, 2, 7]));
+        let m = response(b"ns1.oob.test", rtype::A, 0x8180, 4, &rest);
+        let got = parse_response(&m, 0x1234, &ns1, rtype::A).expect("response");
+        assert_eq!(
+            got.records,
+            vec![Record::Addr("192.0.2.7".parse().expect("ip"))]
+        );
+
+        let six = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+        let rest = rr(b"unrelated.test", rtype::AAAA, &six);
+        let m = response(b"ns1.oob.test", rtype::AAAA, 0x8180, 1, &rest);
+        let got = parse_response(&m, 0x1234, &ns1, rtype::AAAA).expect("response");
+        assert_eq!(got.records, Vec::new());
     }
 }

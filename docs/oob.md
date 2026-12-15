@@ -249,6 +249,8 @@ recorded:
 - when its first byte arrived, in UTC with microseconds;
 - the source and local address and port, and the protocol (`http`, `https`
   or `dns`);
+- whether the source is verified (`source_verified`, see
+  [Sources](#sources));
 - the method, the target and the `Host`;
 - the head as received and the body (chunk framing removed), each with a
   truncated flag;
@@ -257,6 +259,22 @@ recorded:
 
 Over HTTPS, a handshake alone can also be an interaction (see
 [HTTPS](#https)).
+
+### Sources
+
+The source of an interaction that came over TCP (HTTP, HTTPS, DNS over
+TCP) is verified: the TCP handshake shows that the peer receives packets at
+that address. The source of a DNS query over UDP is a claim, not proof:
+anyone can send a datagram with another address as its source. Every
+listed interaction says which it is, `"source_verified": true` or `false`.
+A label in a UDP query still proves that someone asked for that name; it
+does not prove who.
+
+An unverified source is also kept out of the unmatched table: a UDP query
+with no known label is counted (`unmatched.unverified` in `/v1/health`) and
+nothing of it is kept, so forged sources cannot take the table's 4096
+source rows from genuine ones. Rows kept before this rule (store version 3
+and older) stay.
 
 ### Label host names
 
@@ -297,9 +315,20 @@ most 512 bytes. A longer answer is sent with `TC` and the question alone,
 which is never longer than the query, and the resolver asks again over TCP,
 where it gets every record. This holds for every reply over UDP, `REFUSED`,
 `FORMERR` and `NOTIMP` included. So a spoofed UDP query reflects at most
-twice its own size to the address it names. A single A or AAAA answer to a
-short query fits: `x.oob.example.net` asking for AAAA is 35 bytes, and its
-answer with one address is 63. Larger record sets go over TCP. A query for
+twice its own size to the address it names, and the rate bounds (500
+queries a second in all, 50 from one source) cap what that adds up to. A
+single A or AAAA answer to a short query fits: `x.oob.example.net` asking
+for AAAA is 35 bytes, and its answer with one address is 63. Larger record
+sets go over TCP.
+
+Why not zero amplification: a DNS answer repeats the question and adds its
+records, so it is always longer than its query. A bound of one times the
+query would send every answer, even one address for a label, to TCP, and
+many resolvers and targets then give up or retry slowly. Twice the query is
+the smallest bound that lets the common lookup of a label take one UDP
+exchange. `/v1/health` counts the bytes of every UDP datagram received
+(`dns.queries.udp_bytes_in`, dropped ones included) and of every reply sent
+(`udp_bytes_out`), so the ratio the server actually reflects is visible. A query for
 a minted label is recorded when it arrives, whichever transport the
 answer then takes. An answer holds at most 256 bytes of records beside the
 question it repeats, and `serve` refuses `--ns` and `--public-ip` lists that
@@ -353,8 +382,13 @@ check takes at most 5 s in all: each step of each lookup (the UDP receive,
 the TCP connect, each partial write and read) waits only for the time left
 until that one deadline, so a resolver that answers slowly, or one byte at
 a time, cannot hold `serve` starting or a health request past it. A TCP
-answer longer than 8 KiB is refused before it is read. These lookups are the only DNS queries the server
-sends.
+answer longer than 8 KiB is refused before it is read. A UDP answer with
+`TC` is asked again over TCP whatever its answer section holds, even when
+it ends inside a record. Only answer records owned by the name asked count
+(in any case): an NS record of another name is not the domain's
+delegation, and an A record of another name is not the name server's
+address. A CNAME is not followed: an NS name must not be an alias. These
+lookups are the only DNS queries the server sends.
 
 The result is `delegated` (the NS records are exactly `--ns`, in any order
 and case), `not-delegated` (no such domain, no NS records, or other ones: it
@@ -369,7 +403,9 @@ request is ever in it, so the listener is neither a reflection nor an open
 redirect. Pipelined and keep-alive requests are recorded one by one, each
 with exactly its own bytes. A request with no known label is counted per
 source address, and only the first 4 KiB of the first one from each address
-is kept, for the operator. No client sees it.
+is kept, for the operator, for at most 4096 addresses. No client sees it.
+A DNS query over UDP with no known label is only counted, since its source
+is unverified (see [Sources](#sources)).
 
 ## The API
 
@@ -381,9 +417,9 @@ interaction, an unknown one, and a spelling that is neither all get the same
 | Endpoint | Returns |
 | --- | --- |
 | `POST /v1/labels` with `{"purpose": "..."}` or an empty body | `201`: the label, the purpose (at most 128 bytes), when it was made, and `urls.http` (`http://<public-http>/<label>/`). With `--domain`, also `urls.host` (`http://<label>.<domain>/`, with the port of `--public-http`, else of `--http`, unless it is 80); with `--https`, `urls.https`; with `--dns`, `urls.dns` (`<label>.<domain>`). At the store cap: `507` with `{"error": "store-full", ...}`, and nothing is written. |
-| `GET /v1/interactions?label=L&since=T&until=T&after=ID&limit=N` | The caller's interactions, oldest first. All parameters are optional. `since` is inclusive and `until` exclusive (RFC 3339; percent-encode a `+`). `limit` is 1 to 1000, default 100. Pass `next_after` as `after` for the next page. `head` and `body` are base64. An HTTPS handshake with no request has `"no_request": true`; other interactions omit the field. |
+| `GET /v1/interactions?label=L&since=T&until=T&after=ID&limit=N` | The caller's interactions, oldest first. All parameters are optional. `since` is inclusive and `until` exclusive (RFC 3339; percent-encode a `+`). `limit` is 1 to 1000, default 100. Pass `next_after` as `after` for the next page. `head` and `body` are base64. An HTTPS handshake with no request has `"no_request": true`; other interactions omit the field. Every interaction has `source_verified`: `true` over TCP, `false` for DNS over UDP ([Sources](#sources)). |
 | `GET /v1/interactions/ID/raw` | The raw bytes, `application/octet-stream`, with their SHA-256 in `teapot-raw-sha256` |
-| `GET /v1/health` | The listeners and their classes (`https` and `dns` too, when they run), the callback base and warnings, the store use, every limit with how often it was reached, unmatched counts, and the server clock. With `--domain`, a `dns` section: the domain, the DNS listener's address and class, `--ns`, `--public-ip`, the query counts (answered, refused, malformed, truncated) and the last result of the delegation check. |
+| `GET /v1/health` | The listeners and their classes (`https` and `dns` too, when they run), the callback base and warnings, the store use, every limit with how often it was reached, unmatched counts (`requests`, the `sources` kept, and `unverified`: the UDP queries only counted), and the server clock. With `--domain`, a `dns` section: the domain, the DNS listener's address and class, `--ns`, `--public-ip`, the query counts (answered, refused, malformed, truncated), the UDP bytes received and sent (`udp_bytes_in`, `udp_bytes_out`) and the last result of the delegation check. |
 
 The JSON types are `teapot_oob::wire`.
 
@@ -405,7 +441,8 @@ The JSON types are `teapot_oob::wire`.
 | DNS rate | 50 queries a second from one IPv4 address or IPv6 /64, 500 a second in all | dropped unanswered (over TCP, the connection is closed), counted under `dns-per-source` or `dns-global` |
 | DNS query | 512 bytes, one question | dropped and counted under `dns-query-bytes`; more questions get `FORMERR` |
 | DNS over TCP | 64 connections, 16 queries each, 10 s for the next query and 10 s for each one | closed, counted |
-| DNS reply over UDP | twice the query, at most 512 bytes | sent with `TC` and the question alone, counted as `truncated`; the resolver asks over TCP |
+| DNS reply over UDP | twice the query, at most 512 bytes | sent with `TC` and the question alone, counted as `truncated`; the resolver asks over TCP. Bytes in and out are in `dns.queries` |
+| Unmatched sources | 4096 addresses, verified (TCP) sources only | counted under `unmatched-sources`, first bytes not kept; a UDP source is never kept |
 | Delegation check | 5 s in all, one deadline for every step; a TCP answer of at most 8 KiB | `unresolvable`, with why |
 
 `GET /v1/health` lists each limit and how often it was reached: per label and

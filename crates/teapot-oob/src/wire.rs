@@ -194,6 +194,13 @@ pub struct Listed {
     /// Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_request: bool,
+    /// The source came over TCP (bn-1at0): HTTP, HTTPS, or DNS over TCP,
+    /// where the connection's handshake shows the peer receives at
+    /// `source`. False for DNS over UDP: a datagram's source address is a
+    /// claim, not proof, since anyone can forge it. Always sent; a listing
+    /// without it (an older server) reads as false.
+    #[serde(default)]
+    pub source_verified: bool,
 }
 
 /// One page of `GET /v1/interactions`, as the server sends it: a [`Page`]
@@ -271,8 +278,17 @@ pub struct DnsQueries {
     /// Answered `FORMERR` or `NOTIMP`, or dropped as unreadable (shorter
     /// than a header, longer than 512 bytes, or a response).
     pub malformed: u64,
-    /// Sent truncated over UDP (`TC`) because the answer passed 512 bytes.
+    /// Sent truncated over UDP (`TC`) because the answer passed twice the
+    /// query or 512 bytes.
     pub truncated: u64,
+    /// Bytes of every UDP datagram received (bn-1at0), dropped ones
+    /// included.
+    #[serde(default)]
+    pub udp_bytes_in: u64,
+    /// Bytes of every UDP reply sent (bn-1at0). It is at most twice
+    /// `udp_bytes_in`: each reply is at most twice its query.
+    #[serde(default)]
+    pub udp_bytes_out: u64,
 }
 
 /// The result of the NS delegation check (bn-bze7).
@@ -353,8 +369,13 @@ pub struct Limit {
 pub struct Unmatched {
     /// Requests since this `serve` started.
     pub requests: u64,
-    /// Distinct source addresses kept (each with its first 4 KiB).
+    /// Distinct source addresses kept (each with its first 4 KiB). Only
+    /// verified sources (TCP) are kept.
     pub sources: u64,
+    /// Of `requests`, those from an unverified source (DNS over UDP,
+    /// bn-1at0): counted here only, never kept or counted per source.
+    #[serde(default)]
+    pub unverified: u64,
 }
 
 /// Every error body: a fixed code and message, never anything from the
