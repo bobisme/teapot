@@ -591,6 +591,7 @@ mod tests {
             facts: false,
             omit_empty: false,
             fields_given: false,
+            fold_long: false,
         }
     }
 

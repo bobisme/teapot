@@ -30,6 +30,7 @@ const fn plain() -> Style {
         facts: false,
         omit_empty: false,
         fields_given: false,
+        fold_long: false,
     }
 }
 
@@ -50,6 +51,7 @@ pub fn render(command: &str, result: &Result<Envelope, CommandError>) -> String 
     let summary = format::status_summary(command, envelope);
     if summary.is_some() {
         style.fields.clear();
+        style.fold_long = true;
     }
     let envelope = summary.as_ref().unwrap_or(envelope);
     let (mut out, mut err) = (Vec::new(), Vec::new());

@@ -311,6 +311,7 @@ impl Globals {
             rows_field: None,
             omit_empty: false,
             fields_given: false,
+            fold_long: false,
             facts: false,
         }
     }

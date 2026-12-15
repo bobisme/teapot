@@ -611,6 +611,19 @@ fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
             continue;
         }
         let value = cell(raw, style);
+        // A summary's fact that would run past the line: the key alone, then
+        // the value on indented lines (a path has no space to break at, so it
+        // stays whole on its own line when it fits).
+        if style.fold_long
+            && matches!(raw, Value::String(_))
+            && width + 2 + value.chars().count() > LINE_WIDTH
+        {
+            let _ = writeln!(out, "{key}");
+            for line in wrap(&value, LINE_WIDTH - 2) {
+                let _ = writeln!(out, "  {line}");
+            }
+            continue;
+        }
         let _ = writeln!(out, "{key}{}{value}", " ".repeat(pad));
     }
 }
@@ -671,6 +684,7 @@ mod tests {
             rows_field: None,
             omit_empty: false,
             fields_given: false,
+            fold_long: false,
             facts: false,
         }
     }
@@ -858,6 +872,48 @@ mod tests {
             envelope(&e, &style(Format::Text)),
             "id      7\nstatus  200\ntags    a\n"
         );
+    }
+
+    /// bn-25on4: a summary keeps to 80 columns whatever the length of a
+    /// path in it (a temp directory, a home directory): a value that does not
+    /// fit beside its key goes on indented lines under it, a path whole when
+    /// it fits and cut at the line only when it does not.
+    #[test]
+    fn fold_long_puts_a_value_too_long_for_the_line_under_its_key() {
+        let fold = Style {
+            fold_long: true,
+            ..style(Format::Text)
+        };
+        for len in [10, 45, 46, 47, 67, 73, 74, 75, 78, 79, 80, 200] {
+            let path = format!("/{}", "d".repeat(len));
+            let e = env(json!({"log": path}), vec![]);
+            let out = envelope(&e, &fold);
+            assert!(out.lines().all(|l| l.chars().count() <= 80), "{len}: {out}");
+            if 3 + 2 + path.len() > 80 {
+                // Nothing is lost: the path is all there, once the cuts are joined.
+                let kept: String = out.lines().skip(1).map(str::trim_start).collect();
+                assert!(out.starts_with("log\n  /"), "{len}: {out}");
+                assert_eq!(kept, path, "{len}: {out}");
+            } else {
+                assert_eq!(out, format!("log  {path}\n"), "{len}");
+            }
+        }
+        // Whole, on its own line, when it fits there.
+        let path = format!("/{}", "d".repeat(75));
+        let e = env(json!({"log": path, "pid": 7}), vec![]);
+        assert_eq!(
+            envelope(&e, &fold),
+            format!("log\n  {path}\npid  7\n"),
+            "a path that fits the line is not cut"
+        );
+        // Words break at spaces, as before; not folded without the style.
+        let words = vec!["word"; 30].join(" ");
+        let e = env(json!({"waiting.on": words}), vec![]);
+        let out = envelope(&e, &fold);
+        assert!(out.starts_with("waiting.on\n  word word"), "{out}");
+        assert!(out.lines().all(|l| l.chars().count() <= 80), "{out}");
+        let plain = envelope(&e, &style(Format::Text));
+        assert_eq!(plain.lines().count(), 1, "{plain}");
     }
 
     #[test]

@@ -636,6 +636,7 @@ fn run(
                 && let Some(summary) = format::status_summary(info.name(), &envelope)
             {
                 style.fields.clear();
+                style.fold_long = true;
                 summary
             } else {
                 envelope

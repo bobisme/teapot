@@ -80,6 +80,10 @@ pub struct Style {
     pub omit_empty: bool,
     /// `fields` is what `--fields` gave, not the command's default columns.
     pub fields_given: bool,
+    /// A summary (`status_summary`): a fact that would run past 80 columns
+    /// goes on indented lines under its key, whatever its length (a path has
+    /// no space to break at).
+    pub fold_long: bool,
 }
 
 /// Writes a finished result.
@@ -130,13 +134,11 @@ pub fn write_result(
     }
 }
 
-/// The width a status summary's lines keep within: a long value is wrapped
-/// onto indented lines under its key.
-const SUMMARY_WIDTH: usize = 80;
-
 /// A concise view of status: a few facts of the full record, each under its
 /// dotted JSON path (`engine.listener`, `progress.endpoints_done`), so a key
-/// names the field `--json` has (bn-3cav: no spaced labels). The ordinary
+/// names the field `--json` has (bn-3cav: no spaced labels). Its lines keep
+/// to 80 columns: render it with `Style::fold_long`, which puts a value too
+/// long for the line on indented lines under its key (bn-25on4). The ordinary
 /// JSON rendering, and text with `--fields`, remain for the full record.
 #[must_use]
 pub fn status_summary(command: &str, env: &Envelope) -> Option<Envelope> {
@@ -147,7 +149,7 @@ pub fn status_summary(command: &str, env: &Envelope) -> Option<Envelope> {
             env.value
                 .pointer(&format!("/{}", path.replace('.', "/")))
                 .filter(|value| !value.is_null() && !value.is_array() && !value.is_object())
-                .map(|value| ((*path).to_owned(), wrapped(path, value)))
+                .map(|value| ((*path).to_owned(), value.clone()))
         })
         .collect();
     summary_rest(command, env, &mut value)
@@ -319,21 +321,6 @@ fn summary_rest(
         ));
     }
     Some(summary)
-}
-
-/// `value` as a summary shows it: a string too long for one line under
-/// `key` is broken at spaces into lines, which the text renderer prints
-/// indented under the key.
-fn wrapped(key: &str, value: &Value) -> Value {
-    let Value::String(s) = value else {
-        return value.clone();
-    };
-    // The longest key of a summary is about 32 columns, then two spaces.
-    let room = SUMMARY_WIDTH.saturating_sub(key.chars().count().max(32) + 2);
-    if s.chars().count() <= room || s.contains('\n') {
-        return value.clone();
-    }
-    Value::String(text::wrap(s, SUMMARY_WIDTH - 2).join("\n"))
 }
 
 /// Writes the result of a command that makes a document (`flows export`'s
@@ -513,6 +500,7 @@ mod tests {
             rows_field: None,
             omit_empty: false,
             fields_given: false,
+            fold_long: false,
             facts: false,
         }
     }
