@@ -16,10 +16,11 @@
 //! (std's `TcpListener::bind` sets it) bind the same address.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::os::fd::OwnedFd;
 
-use rustix::net::{AddressFamily, SocketType, bind, getsockname, socket};
+use rustix::net::sockopt::set_socket_reuseport;
+use rustix::net::{AddressFamily, SocketType, bind, getsockname, listen, socket};
 
 /// A loopback port that refuses connections while this value lives.
 #[derive(Debug)]
@@ -62,6 +63,46 @@ impl RefusedPort {
     pub const fn port(&self) -> u16 {
         self.port
     }
+
+    /// Turns a [`refusable_listener`] into a held, refusing port: the same
+    /// port, with no moment at which it is free (bn-2wsm). For a test peer
+    /// that serves for a while and then "dies": its later connects must be
+    /// refused, and dropping the listener instead would give the port back
+    /// to whatever binds next.
+    ///
+    /// The held socket is bound first, then the listener is closed. It sets
+    /// `SO_REUSEPORT` (it has to, to share the port with the listener for
+    /// that instant), not `SO_REUSEADDR`: a bind of the port by a socket
+    /// without `SO_REUSEPORT` (std's `TcpListener::bind`, the kernel's own
+    /// choice of an ephemeral port) still fails or skips it.
+    ///
+    /// # Errors
+    ///
+    /// The OS error of making or binding the held socket, or that the
+    /// listener was not made by [`refusable_listener`].
+    pub fn replacing(listener: TcpListener) -> io::Result<Self> {
+        let port = listener.local_addr()?.port();
+        let fd = socket(AddressFamily::INET, SocketType::STREAM, None)?;
+        set_socket_reuseport(&fd, true)?;
+        bind(&fd, &SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+        drop(listener);
+        Ok(Self { port, _socket: fd })
+    }
+}
+
+/// A loopback listener on a free port that [`RefusedPort::replacing`] can
+/// later turn into a refused port without freeing it. It sets
+/// `SO_REUSEPORT` for that; use it only for a peer that goes away.
+///
+/// # Errors
+///
+/// The OS error of `socket`, `setsockopt`, `bind` or `listen`.
+pub fn refusable_listener() -> io::Result<TcpListener> {
+    let fd = socket(AddressFamily::INET, SocketType::STREAM, None)?;
+    set_socket_reuseport(&fd, true)?;
+    bind(&fd, &SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    listen(&fd, 128)?;
+    Ok(TcpListener::from(fd))
 }
 
 impl Default for RefusedPort {
@@ -76,6 +117,22 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
 
     use super::*;
+
+    /// bn-2wsm: a listener that is replaced accepts until then and refuses
+    /// after, and the port is never free in between or after.
+    #[test]
+    fn a_replaced_listener_refuses_and_keeps_its_port() {
+        let listener = refusable_listener().expect("listener");
+        let port = listener.local_addr().expect("addr").port();
+        let _client = TcpStream::connect(("127.0.0.1", port)).expect("accepted while listening");
+        listener.accept().expect("accept");
+        let held = RefusedPort::replacing(listener).expect("replaced");
+        assert_eq!(held.port(), port);
+        let err = TcpStream::connect(("127.0.0.1", port)).expect_err("refused");
+        assert_eq!(err.kind(), ErrorKind::ConnectionRefused, "{err}");
+        let err = TcpListener::bind(("127.0.0.1", port)).expect_err("in use");
+        assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
+    }
 
     #[test]
     fn a_held_port_refuses_connections() {

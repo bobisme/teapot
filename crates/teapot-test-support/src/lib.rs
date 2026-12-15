@@ -40,7 +40,9 @@
 //! # A port that refuses
 //!
 //! [`refused::RefusedPort`]: a loopback port nothing listens on and nothing
-//! else can take, for a test that expects a refused connection (bn-7cy2).
+//! else can take, for a test that expects a refused connection (bn-7cy2);
+//! [`refused::refusable_listener`] and [`refused::RefusedPort::replacing`] for
+//! a peer that serves for a while and then dies (bn-2wsm).
 
 pub mod refused;
 

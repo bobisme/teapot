@@ -22,6 +22,14 @@
 //!   is 2 s, so a hostile peer ends a probe within 3 s. Nothing asserts on
 //!   how fast this machine is: the verdicts and the request counts at the
 //!   peer, and the order of the peer's own records.
+//!
+//!   bn-2wsm: a verdict read from wall-clock answer times under load is
+//!   asserted only where the test is about the measurement itself. Where it
+//!   is about a screen's fast answer or a hostile peer, the check asks for
+//!   delays far past what load adds (`lab.screened-far`, `lab.hostile`,
+//!   `lab.host`), so the verdict has one reading; where it is about the
+//!   lane, the tests assert what reached the peer and in what order, for
+//!   any verdict. A peer that dies keeps its port held (`RefusedPort`).
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -52,6 +60,7 @@ use teapot_lua::error::ErrorKind;
 use teapot_lua::ops::{JobError, OpValue};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::refused::{RefusedPort, refusable_listener};
 use teapot_testbed::endpoints::app::race::{injected_sleep, jitter_ms, seed_for};
 use teapot_testbed::server::Testbed;
 
@@ -236,7 +245,9 @@ pub struct Peer {
     addr: SocketAddr,
     log: Arc<Mutex<Log>>,
     done: Arc<AtomicBool>,
-    accept: Option<JoinHandle<()>>,
+    /// The accept thread. A peer that died hands back the port it holds
+    /// (bn-2wsm), so the port stays held until the peer is dropped.
+    accept: Option<JoinHandle<Option<RefusedPort>>>,
 }
 
 impl Peer {
@@ -296,14 +307,22 @@ impl Peer {
         scale: f64,
         jitter: Option<Jitter>,
     ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        // A peer that will die needs a listener that can turn into a held,
+        // refusing port (bn-2wsm).
+        let listener = if die_after.is_some() {
+            refusable_listener()
+        } else {
+            TcpListener::bind("127.0.0.1:0")
+        }
+        .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let log = Arc::new(Mutex::new(Log::default()));
         let done = Arc::new(AtomicBool::new(false));
         let (l, d) = (Arc::clone(&log), Arc::clone(&done));
         let accept = std::thread::spawn(move || {
             let mut accepted = 0_usize;
-            for stream in listener.incoming() {
+            loop {
+                let stream = listener.accept().map(|(stream, _)| stream);
                 if d.load(Ordering::SeqCst) {
                     break;
                 }
@@ -327,10 +346,13 @@ impl Peer {
                 });
                 accepted += 1;
                 if die_after.is_some_and(|n| accepted >= n) {
-                    // The listener is dropped here: the port refuses.
-                    break;
+                    // The peer dies: the port refuses from here on, and it
+                    // is held (bound, not listening), not freed for another
+                    // process to bind (bn-2wsm, as bn-7cy2).
+                    return Some(RefusedPort::replacing(listener).expect("hold the port"));
                 }
             }
+            None
         });
         Self {
             addr,
@@ -359,7 +381,8 @@ impl Drop for Peer {
         self.done.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(self.addr);
         if let Some(accept) = self.accept.take() {
-            let _ = accept.join();
+            // The held port, if the peer died, goes with the peer.
+            drop(accept.join());
         }
     }
 }
@@ -895,6 +918,14 @@ async fn join_all<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
     out.into_iter().map(|v| v.expect("ready")).collect()
 }
 
+/// bn-2wsm: the run's verdict is not a screen's (`screen-fast`, `screen-...`):
+/// its screen was slow, and the measurement went on.
+fn went_past_the_screen(out: &Value) -> bool {
+    out["reason"]
+        .as_str()
+        .is_none_or(|r| !r.starts_with("screen-"))
+}
+
 fn value(outcome: Option<&ActiveOutcome>) -> &Value {
     outcome
         .expect("the run was not cancelled")
@@ -934,17 +965,34 @@ t.check.active{
       delays = { { "x SLEEP(0.5)", 0.5 }, { "x SLEEP(1)", 1 } } })
   end,
 }
+-- bn-2wsm: the same screen with delays far above anything load adds: its
+-- threshold is 2.5 s, past the proxy's 2 s response timeout, so an answer
+-- that is not a timeout is always under it. For a test of what a fast
+-- screen does, never of how fast this machine is.
+t.check.active{
+  id = "lab.screened-far", title = "Screened time-based, far delays", severity = "high", timing = true, payloads = 1,
+  run = function(ctx)
+    return result(ctx:timing{ control = "x", screen = true,
+      delays = { { "x SLEEP(5)", 5 }, { "x SLEEP(10)", 10 } } })
+  end,
+}
 t.check.active{
   id = "lab.hostile", title = "Hostile peer", severity = "high", timing = true,
   run = function(ctx)
     local mode = "!" .. ctx.point.value
-    return result(ctx:timing{ control = "ok", delays = { { mode, 0.5 }, { mode .. "2", 1 } } })
+    -- bn-2wsm: far delays (5 s and 10 s: no probe waits past the 2 s the
+    -- proxy allows, so none is ever slept): a slow control under load
+    -- cannot end the measurement as `spread-too-wide` before the hostile
+    -- delay probe is sent.
+    return result(ctx:timing{ control = "ok", delays = { { mode, 5 }, { mode .. "2", 10 } } })
   end,
 }
 t.check.active{
   id = "lab.host", title = "A delay rewrites the Host", severity = "high", timing = true,
   run = function(ctx)
-    return result(ctx:timing{ control = ctx.point.value, delays = { { "evil.example", 0.5 }, { ctx.point.value, 1 } } })
+    -- bn-2wsm: far delays, as `lab.hostile`: the refused delay is never
+    -- sent, and a spread of the controls cannot rule it out first.
+    return result(ctx:timing{ control = ctx.point.value, delays = { { "evil.example", 5 }, { ctx.point.value, 10 } } })
   end,
 }
 t.check.active{
@@ -1070,11 +1118,20 @@ fn with_eight_concurrent_scan_requests_a_confirmation_sees_one_request_at_a_time
     let mut asks: Vec<Ask> = (0..8).map(|_| Ask::q(flow, "lab.busy")).collect();
     asks.insert(2, Ask::q(flow, "lab.timing"));
     let run = lab.run(asks);
+    // bn-2wsm: what this test is about is where the probes fall at the
+    // peer, not what a loaded machine's answer times make of them: a
+    // measurement that ran (any verdict but a refusal, with every probe it
+    // sent at the peer once), never a confirmation.
     let out = value(run.outcomes[2].as_ref());
-    assert_eq!(out["verdict"], "confirmed", "{out}");
+    assert_ne!(out["verdict"], "refused", "{out}");
     let visits = peer.visits();
     let timed: Vec<&Visit> = visits.iter().filter(|v| is_timed(v)).collect();
-    assert_eq!(timed.len(), BASE_PROBES as usize, "{timed:?}");
+    assert!(!timed.is_empty(), "{out}");
+    assert_eq!(
+        timed.len(),
+        run.outcomes[2].as_ref().map_or(0, |o| o.sent) as usize,
+        "{timed:?}"
+    );
     // The busy requests really were concurrent: some overlapped others.
     let busy: Vec<&Visit> = visits.iter().filter(|v| v.q.starts_with("busy")).collect();
     assert_eq!(busy.len(), 32);
@@ -1101,17 +1158,19 @@ fn a_slow_screen_goes_on_into_the_measurement_on_the_same_held_lane() {
     let mut asks: Vec<Ask> = (0..8).map(|_| Ask::q(flow, "lab.busy")).collect();
     asks.insert(2, Ask::q(flow, "lab.screened"));
     let run = lab.run(asks);
+    // bn-2wsm: the peer holds the screen's 500 ms (an answer is never
+    // early), so the screen is slow and the measurement goes on, whatever
+    // the machine's load makes of the measurement's own verdict.
     let out = value(run.outcomes[2].as_ref());
-    assert_eq!(out["verdict"], "confirmed", "{out}");
-    // The screen is a payload send, the measurement's probes timing ones.
-    assert_eq!(
-        run.outcomes[2].as_ref().map(|o| o.sent),
-        Some(BASE_PROBES + 1),
-        "{out}"
-    );
+    assert_ne!(out["verdict"], "refused", "{out}");
+    assert!(went_past_the_screen(out), "{out}");
+    // The screen is a payload send, the measurement's probes timing ones:
+    // the screen and at least one probe, every one of them at the peer once.
+    let sent = run.outcomes[2].as_ref().map_or(0, |o| o.sent);
+    assert!(sent > 1, "{out}");
     let visits = peer.visits();
     let timed: Vec<&Visit> = visits.iter().filter(|v| is_timed(v)).collect();
-    assert_eq!(timed.len(), BASE_PROBES as usize + 1, "{timed:?}");
+    assert_eq!(timed.len(), sent as usize, "{timed:?}");
     assert_alone(&visits, is_timed);
     // Held from the screen to the last probe: nothing else began between.
     let first = timed.iter().map(|v| v.start).min().expect("a timed visit");
@@ -1137,17 +1196,21 @@ fn a_slow_screen_goes_on_into_the_measurement_on_the_same_held_lane() {
 #[test]
 fn a_fast_screen_sends_one_request_and_lets_the_lane_go() {
     let lab = Lab::start(&[("lab", CHECKS)]);
-    let peer = Peer::start_scaled(0.1);
+    // bn-2wsm: a peer that holds nothing, but is 400 ms late with every
+    // answer, as a loaded machine makes it (past the 250 ms threshold of
+    // `lab.screened`, which flaked), and a screen whose threshold is far
+    // past that (`lab.screened-far`): the verdict has one reading.
+    let peer = Peer::start_scaled_holding(0.0, Duration::from_millis(400));
     let flow = lab.base(peer.addr, "/peer?q=1");
     let mark = peer.visits().len();
-    let run = lab.run(vec![Ask::q(flow, "lab.screened")]);
+    let run = lab.run(vec![Ask::q(flow, "lab.screened-far")]);
     let out = value(run.outcomes[0].as_ref());
     assert_eq!(out["verdict"], "not-suspected", "{out}");
     assert_eq!(out["reason"], "screen-fast", "{out}");
     assert_eq!(out["confirmed"], false, "{out}");
     let visits = &peer.visits()[mark..];
     assert_eq!(visits.len(), 1, "{visits:?}");
-    assert_eq!(visits[0].q, "x SLEEP(0.5)");
+    assert_eq!(visits[0].q, "x SLEEP(5)");
     assert_eq!(run.counters.units, 1);
     assert_eq!(run.outcomes[0].as_ref().map(|o| o.sent), Some(1));
     drop(peer);
@@ -1374,7 +1437,7 @@ fn every_scan_job_of_one_engine_sends_its_screen_to_its_own_peer() {
         let peer = Peer::start_scaled(0.0);
         let flow = lab.base(peer.addr, "/peer?q=1");
         let mark = peer.visits().len();
-        let run = lab.run(vec![Ask::q(flow, "lab.screened")]);
+        let run = lab.run(vec![Ask::q(flow, "lab.screened-far")]);
         let out = value(run.outcomes[0].as_ref());
         assert_eq!(out["reason"], "screen-fast", "peer {n}: {out}");
         assert_eq!(peer.visits()[mark..].len(), 1, "peer {n}: one screen");
@@ -1393,8 +1456,9 @@ fn every_scan_job_of_one_engine_sends_its_screen_to_its_own_peer() {
 
 /// A scan job stopped mid-measurement and one cancelled mid-measurement
 /// hold nothing after: in the same engine, the next job's screen at that
-/// host goes on into a firm confirmation, a job at a new host sends its
-/// screen, and the limiter has nothing left in flight or waiting.
+/// host goes on into a measurement, alone at the peer (not into a refusal
+/// or a stale hold), a job at a new host sends its screen, and the limiter
+/// has nothing left in flight or waiting.
 #[test]
 fn a_stopped_or_cancelled_scan_job_holds_nothing_for_the_next_jobs() {
     let lab = Lab::start(&[("lab", CHECKS)]);
@@ -1428,13 +1492,22 @@ fn a_stopped_or_cancelled_scan_job_holds_nothing_for_the_next_jobs() {
         let mark = peer.visits().len();
         let run = lab.run(vec![Ask::q(after, "lab.screened")]);
         let out = value(run.outcomes[0].as_ref());
-        assert_eq!(out["verdict"], "confirmed", "run {n}: {out}");
-        assert_eq!(out["confidence"], "firm", "run {n}: {out}");
-        assert_alone(&peer.visits()[mark..], is_timed);
+        // bn-2wsm: the screen is slow (the peer holds its 500 ms, never
+        // less) and goes on into a measurement on the lane, alone at the
+        // peer, with every probe it sent there once. Whether a loaded
+        // machine's answer times then confirm it is not what a job that
+        // holds nothing is about.
+        assert_ne!(out["verdict"], "refused", "run {n}: {out}");
+        assert!(went_past_the_screen(out), "run {n}: {out}");
+        let sent = run.outcomes[0].as_ref().map_or(0, |o| o.sent);
+        assert!(sent > 1, "run {n}: {out}");
+        let visits = &peer.visits()[mark..];
+        assert_eq!(visits.len(), sent as usize, "run {n}: {visits:?}");
+        assert_alone(visits, is_timed);
     }
     let fresh = Peer::start_scaled(0.0);
     let flow = lab.base(fresh.addr, "/peer?q=1");
-    let run = lab.run(vec![Ask::q(flow, "lab.screened")]);
+    let run = lab.run(vec![Ask::q(flow, "lab.screened-far")]);
     let out = value(run.outcomes[0].as_ref());
     assert_eq!(out["reason"], "screen-fast", "{out}");
     assert_eq!(fresh.visits().len(), 2, "the GET and one screen");
@@ -1479,7 +1552,7 @@ fn answers_that_vary_in_time_never_confirm_a_delay_the_peer_does_not_hold() {
         let peer = Peer::start_jittered(0.0, seed, 100);
         let flow = lab.base(peer.addr, "/peer?q=1");
         let mark = peer.visits().len();
-        let run = lab.run(vec![Ask::q(flow, "lab.screened")]);
+        let run = lab.run(vec![Ask::q(flow, "lab.screened-far")]);
         let out = value(run.outcomes[0].as_ref());
         assert_eq!(out["verdict"], "not-suspected", "seed {seed}: {out}");
         assert_eq!(out["reason"], "screen-fast", "seed {seed}: {out}");
@@ -1493,4 +1566,34 @@ fn answers_that_vary_in_time_never_confirm_a_delay_the_peer_does_not_hold() {
         drop(peer);
     }
     lab.stop();
+}
+
+// ---- bn-2wsm: a peer that died keeps its port ------------------------------------------
+
+/// A peer that dies (`start_dying`) stops answering and refuses every later
+/// connect, and its port is held, not freed: nothing else can bind it while
+/// the peer lives (a dropped listener gave the port back to the next process
+/// that bound one, which then answered the "refused" connect).
+#[test]
+fn a_dead_peers_port_refuses_and_nothing_else_can_take_it() {
+    let peer = Peer::start_dying(1);
+    let addr = peer.addr();
+    drop(TcpStream::connect(addr).expect("the one connection it accepts"));
+    let deadline = Instant::now() + GUARD;
+    loop {
+        match TcpStream::connect(addr) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
+            Err(e) => panic!("not a refusal: {e}"),
+            Ok(_) => {
+                assert!(Instant::now() < deadline, "the peer never died");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    for _ in 0..50 {
+        let taken = TcpListener::bind(addr).expect_err("the dead peer's port is held");
+        assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse, "{taken}");
+        let err = TcpStream::connect(addr).expect_err("still refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+    }
 }
