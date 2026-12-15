@@ -1425,3 +1425,40 @@ fn a_credential_split_across_unclassed_arguments_is_withheld() {
 }
 
 const WITHHELD_TEXT: &str = "[REDACTED]";
+
+/// th-2j54c8 (round 5): a message is recorded as text, and a run with no
+/// white space is one word. The resolved-call message keeps its selectors
+/// through the record; compact JSON of the same list would not.
+#[test]
+fn a_resolved_call_message_keeps_its_selectors_through_the_record() {
+    let replaced = [
+        Replacement {
+            arg: "flow".into(),
+            item: None,
+            part: None,
+            typed: "@last".into(),
+            id: 3,
+        },
+        Replacement {
+            arg: "flows".into(),
+            item: Some(1),
+            part: Some(2),
+            typed: "@sel:tui-2".into(),
+            id: 9,
+        },
+    ];
+    let text = resolved_call_text(&replaced).expect("text");
+    let error = CommandError::usage(reason::CONFIRMATION_REQUIRED, "asks")
+        .with_advice(Advice::new(AdviceLevel::Info, RESOLVED_CALL, text.clone()));
+    let kept = &error.advice()[0].message;
+    assert_eq!(kept, &text);
+    let back: Vec<Replacement> = serde_json::from_str(kept).expect("JSON");
+    assert_eq!(back, replaced);
+    // The compact form is one word: the recorder reads a colon before the
+    // `@` of the selector as a credential.
+    let compact = serde_json::to_string(&replaced).expect("text");
+    let error = CommandError::usage(reason::CONFIRMATION_REQUIRED, "asks").with_advice(
+        Advice::new(AdviceLevel::Info, RESOLVED_CALL, compact.clone()),
+    );
+    assert_ne!(error.advice()[0].message, compact);
+}

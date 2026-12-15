@@ -142,7 +142,12 @@ impl Redactor {
         // secret may hold `;`, `&` or `=`, which split the parts below).
         let url_formatted = super::mask_userinfo(&self.formats(url));
         let Some(parts) = parse(&url_formatted) else {
-            return self.text_url_at(url, depth);
+            // bn-14k3: the text read here has its user-information secrets
+            // masked already, by the one reader ([`super::mask_userinfo`]):
+            // its authority rule takes the last raw `@` for the end of the
+            // user information, and a `%40` after it is read by the reader
+            // alone.
+            return self.text_url_at(&url_formatted, depth);
         };
         let u = url_formatted.as_slice();
         let mut out = Vec::with_capacity(u.len());

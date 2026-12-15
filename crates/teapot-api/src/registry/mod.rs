@@ -179,6 +179,56 @@ pub const WILL_DO: &str = "will-do";
 /// that arrives, while the prompt is open changes nothing.
 pub const RESOLVED_CALL: &str = "resolved-call";
 
+/// The message of a [`RESOLVED_CALL`] advice: the replacements as JSON with a
+/// space after each `:` and `,`.
+///
+/// A message is recorded like any text, and the user-information rule reads a
+/// run with no white space as one word (th-2j54c8, round 5): compact JSON
+/// would be one word with a colon before the `@` of `"@last"`, and its
+/// selector would be masked. The spaces end each word at its own value. A
+/// client's tests build the message with it, as the engine does.
+///
+/// # Errors
+///
+/// A replacement that cannot be written as JSON.
+pub fn resolved_call_text(replaced: &[Replacement]) -> Result<String, serde_json::Error> {
+    struct Spaced;
+    impl serde_json::ser::Formatter for Spaced {
+        fn begin_array_value<W: ?Sized + std::io::Write>(
+            &mut self,
+            writer: &mut W,
+            first: bool,
+        ) -> std::io::Result<()> {
+            if first {
+                Ok(())
+            } else {
+                writer.write_all(b", ")
+            }
+        }
+        fn begin_object_key<W: ?Sized + std::io::Write>(
+            &mut self,
+            writer: &mut W,
+            first: bool,
+        ) -> std::io::Result<()> {
+            if first {
+                Ok(())
+            } else {
+                writer.write_all(b", ")
+            }
+        }
+        fn begin_object_value<W: ?Sized + std::io::Write>(
+            &mut self,
+            writer: &mut W,
+        ) -> std::io::Result<()> {
+            writer.write_all(b": ")
+        }
+    }
+    let mut out = Vec::new();
+    let mut serializer = serde_json::Serializer::with_formatter(&mut out, Spaced);
+    replaced.serialize(&mut serializer)?;
+    String::from_utf8(out).map_err(<serde_json::Error as serde::ser::Error>::custom)
+}
+
 /// The advice type that counts requests sent (bn-e3up).
 ///
 /// It rides on a scope refusal or failure of a command that sends: its
@@ -461,7 +511,7 @@ impl<C: Sync + 'static> Registry<C> {
                     .prepare
                     .as_ref()
                     .map_or_else(Vec::new, |hook| hook.replacements(sent, request));
-                Err(match serde_json::to_string(&replaced) {
+                Err(match resolved_call_text(&replaced) {
                     Ok(text) if !replaced.is_empty() => {
                         e.with_advice(Advice::new(AdviceLevel::Info, RESOLVED_CALL, text))
                     }

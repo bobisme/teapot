@@ -33,6 +33,7 @@ use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 
 use teapot_core::codec::head::TargetForm;
+use teapot_core::userinfo;
 
 /// Most bytes of one hostile value a log line carries.
 pub const MAX_VALUE_BYTES: usize = 256;
@@ -102,7 +103,7 @@ pub const fn escaped_up_to(bytes: &[u8], max: usize) -> Escaped<'_> {
 /// logs `host`), by the marker rule [`without_userinfo`] uses.
 #[must_use]
 pub fn host(raw: &[u8]) -> Escaped<'_> {
-    let bytes = last_marker(raw).map_or(raw, |at| &raw[at + if raw[at] == b'@' { 1 } else { 3 }..]);
+    let bytes = userinfo::after_last_marker(raw);
     Escaped {
         bytes: Cow::Borrowed(bytes),
         max: MAX_HOST_BYTES,
@@ -148,66 +149,13 @@ pub fn path(target: &[u8]) -> Escaped<'_> {
 /// `bytes` with the user information of every segment replaced by
 /// `[redacted]` (bn-wgw2, th-53o16j).
 ///
-/// The text is split into segments at `/`, `\`, `?`, `#` and their percent
-/// forms (`%2F`, `%5C`, `%3F`, `%23`, any case). In a segment that holds an
-/// `@` or a `%40` (any case) everything before the last one is user
-/// information and shows as `[redacted]`; the marker and the rest of the
-/// segment stay. Nothing depends on a scheme, on a `//` before the segment or
-/// on how many slashes there are, so no run of slashes can hide user
-/// information from it. It over-masks on purpose: an e-mail address in a path
+/// The reading is the one rule of [`teapot_core::userinfo`] (bn-14k3):
+/// decoded to a fixed point, judged, and mapped back; shared with the
+/// refused-mode message and the recorder. It over-masks on purpose: an e-mail address in a path
 /// (`/users/a@example.test/x`) loses its local part. Bytes with no marker are
 /// returned as they are.
 fn without_userinfo(bytes: &[u8]) -> Cow<'_, [u8]> {
-    let mut out: Option<Vec<u8>> = None;
-    let (mut start, mut copied, mut at) = (0, 0, 0);
-    while at <= bytes.len() {
-        let delimiter = if at == bytes.len() {
-            Some(0)
-        } else {
-            delimiter_len(&bytes[at..])
-        };
-        let Some(width) = delimiter else {
-            at += 1;
-            continue;
-        };
-        if let Some(marker) = last_marker(&bytes[start..at]) {
-            let out = out.get_or_insert_with(Vec::new);
-            out.extend_from_slice(&bytes[copied..start]);
-            out.extend_from_slice(b"[redacted]");
-            copied = start + marker;
-        }
-        at += width.max(1);
-        start = at;
-    }
-    out.map_or(Cow::Borrowed(bytes), |mut out| {
-        out.extend_from_slice(&bytes[copied..]);
-        Cow::Owned(out)
-    })
-}
-
-/// The width of the segment delimiter `bytes` starts with: one byte for `/`,
-/// `\`, `?` and `#`, three for `%2F`, `%5C`, `%3F` and `%23` in any case.
-const fn delimiter_len(bytes: &[u8]) -> Option<usize> {
-    match bytes {
-        [b'/' | b'\\' | b'?' | b'#', ..] => Some(1),
-        [b'%', hi, lo, ..]
-            if matches!(
-                (*hi, lo.to_ascii_uppercase()),
-                (b'2', b'F' | b'3') | (b'5', b'C') | (b'3', b'F')
-            ) =>
-        {
-            Some(3)
-        }
-        _ => None,
-    }
-}
-
-/// The offset in `segment` of the last `@` or `%40` (any case): where the
-/// user information before it ends and the marker begins.
-fn last_marker(segment: &[u8]) -> Option<usize> {
-    (0..segment.len())
-        .rev()
-        .find(|&i| matches!(&segment[i..], [b'@', ..] | [b'%', b'4', b'0', ..]))
+    userinfo::replace(bytes, b"[redacted]")
 }
 
 /// A header as a log line may show it: the name, escaped, and the length of
@@ -430,6 +378,12 @@ mod tests {
         assert_eq!(host(b"example.test:8443").to_string(), "example.test:8443");
         assert_eq!(host(b"user:pw%40example.test").to_string(), "example.test");
         assert_eq!(host(b"user:p@ss@example.test").to_string(), "example.test");
+        // bn-14k3: twice encoded, and too deep to judge.
+        assert_eq!(
+            host(b"user%3Apw%2540example.test").to_string(),
+            "example.test"
+        );
+        assert_eq!(host(b"user:pw%2525252540example.test").to_string(), "");
     }
 
     #[test]
@@ -459,11 +413,12 @@ mod tests {
             path(b"/relay/https://example.test/private").to_string(),
             "/relay/https://example.test/private"
         );
-        // bn-wgw2 (round 4): an `@` in any segment is withheld, so an e-mail
-        // address in a path loses its local part. Over-masking on purpose.
+        // bn-wgw2 (round 4): the word rule withholds a word from its start to
+        // its last `@`, so an e-mail address in a path loses the path before
+        // it too. Over-masking on purpose.
         assert_eq!(
             path(b"/users/a@example.test/x").to_string(),
-            "/users/[redacted]@example.test/x"
+            "[redacted]@example.test/x"
         );
     }
 
@@ -478,7 +433,7 @@ mod tests {
             // The reviewer's two reproducers.
             (
                 "/relay/https://alice:hunter2@example.test/private",
-                "/relay/https://[redacted]@example.test/private",
+                "[redacted]@example.test/private",
             ),
             (
                 "1http://alice:hunter2@example.test/private",
@@ -488,63 +443,62 @@ mod tests {
             // holds an `@`, a user with no password.
             (
                 "/relay//alice:hunter2@example.test/x",
-                "/relay//[redacted]@example.test/x",
+                "[redacted]@example.test/x",
             ),
             // The review's round-4 reproducer: three slashes, four, more.
             (
                 "/relay///alice:hunter2@example.test/private",
-                "/relay///[redacted]@example.test/private",
+                "[redacted]@example.test/private",
             ),
             (
                 "/relay////alice:hunter2@example.test/private",
-                "/relay////[redacted]@example.test/private",
+                "[redacted]@example.test/private",
             ),
             (
                 "/relay/////////alice:hunter2@example.test/private",
-                "/relay/////////[redacted]@example.test/private",
+                "[redacted]@example.test/private",
             ),
             // No scheme, no slashes before it.
-            (
-                "/alice:hunter2@example.test/x",
-                "/[redacted]@example.test/x",
-            ),
+            ("/alice:hunter2@example.test/x", "[redacted]@example.test/x"),
             ("alice:hunter2@example.test", "[redacted]@example.test"),
             // Backslash forms (the log shows a backslash doubled).
-            (
-                "/relay/https:\\\\alice:pw@h/x",
-                "/relay/https:\\\\\\\\[redacted]@h/x",
-            ),
-            ("\\\\alice:pw@h", "\\\\\\\\[redacted]@h"),
-            ("/relay/\\alice:pw@h/x", "/relay/\\\\[redacted]@h/x"),
+            ("/relay/https:\\\\alice:pw@h/x", "[redacted]@h/x"),
+            ("\\\\alice:pw@h", "[redacted]@h"),
+            ("/relay/\\alice:pw@h/x", "[redacted]@h/x"),
             // Percent forms: an encoded slash before it, an encoded `@`
             // in it, either case, and an encoded `?` or `#` before it.
-            ("/relay/%2F%2Falice:pw@h/x", "/relay/%2F%2F[redacted]@h/x"),
-            ("/relay/%2f%2falice:pw@h/x", "/relay/%2f%2f[redacted]@h/x"),
-            ("/relay/%5Calice:pw@h/x", "/relay/%5C[redacted]@h/x"),
-            ("/relay/%3Falice:pw@h/x", "/relay/%3F[redacted]@h/x"),
-            ("/relay/x%23alice:pw@h/x", "/relay/x%23[redacted]@h/x"),
+            ("/relay/%2F%2Falice:pw@h/x", "[redacted]@h/x"),
+            ("/relay/%2f%2falice:pw@h/x", "[redacted]@h/x"),
+            ("/relay/%5Calice:pw@h/x", "[redacted]@h/x"),
+            ("/relay/%3Falice:pw@h/x", "[redacted]@h/x"),
+            ("/relay/x%23alice:pw@h/x", "[redacted]@h/x"),
+            ("/relay/https:%2F%2Falice:pw%40h/x", "[redacted]%40h/x"),
+            ("/relay/alice:pw%40h/x", "[redacted]%40h/x"),
+            // bn-14k3 (th-2j54c8, th-1s37qh): an encoded colon, escapes
+            // twice encoded, a delimiter between the user and the marker; a
+            // target still changing after the rounds is withheld whole.
+            ("/relay/https:%2F%2Falice%3Apw%40h/x", "[redacted]%40h/x"),
             (
-                "/relay/https:%2F%2Falice:pw%40h/x",
-                "/relay/https:%2F%2F[redacted]%40h/x",
+                "/relay/https:%252F%252Falice:pw%2540h/x",
+                "[redacted]%2540h/x",
             ),
-            ("/relay/alice:pw%40h/x", "/relay/[redacted]%40h/x"),
-            ("/relay/alice:pw%40h", "/relay/[redacted]%40h"),
-            ("/relay/alice:pw%40h%2Fx", "/relay/[redacted]%40h%2Fx"),
+            ("/relay/http://alice:pw/ss%40h/x", "[redacted]%40h/x"),
+            ("/relay/http:%5C%5Calice:pw%5Css%40h/x", "[redacted]%40h/x"),
+            ("/relay/alice:pw%2525252540h/x", "[redacted]"),
+            ("/relay/alice:pw%40h", "[redacted]%40h"),
+            ("/relay/alice:pw%40h%2Fx", "[redacted]%40h%2Fx"),
             // An `@` in the password, a segment with two, a lone `@`.
-            ("/relay///alice:p@ss:w@rd@h/x", "/relay///[redacted]@h/x"),
-            ("/relay/a@b@c/x", "/relay/[redacted]@c/x"),
-            ("/relay/a%40b@c/x", "/relay/[redacted]@c/x"),
-            ("/relay/a@b%40c/x", "/relay/[redacted]%40c/x"),
-            ("/relay/@h/x", "/relay/[redacted]@h/x"),
+            ("/relay///alice:p@ss:w@rd@h/x", "[redacted]@h/x"),
+            ("/relay/a@b@c/x", "[redacted]@c/x"),
+            ("/relay/a%40b@c/x", "[redacted]@c/x"),
+            ("/relay/a@b%40c/x", "[redacted]%40c/x"),
+            ("/relay/@h/x", "[redacted]@h/x"),
             (
                 "/a/http://u:p@one.test/b/ftp://v:q@two.test/c",
-                "/a/http://[redacted]@one.test/b/ftp://[redacted]@two.test/c",
+                "[redacted]@two.test/c",
             ),
-            (
-                "/r/http://alice:p@ss@h.test/x",
-                "/r/http://[redacted]@h.test/x",
-            ),
-            ("/r/http://alice@h.test/x", "/r/http://[redacted]@h.test/x"),
+            ("/r/http://alice:p@ss@h.test/x", "[redacted]@h.test/x"),
+            ("/r/http://alice@h.test/x", "[redacted]@h.test/x"),
             // In the query: the query is not shown at all.
             ("/q?u=https://alice:hunter2@example.test/", "/q?[redacted]"),
             // True absolute form: the authority goes, user information too,
@@ -555,16 +509,16 @@ mod tests {
             ),
             (
                 "https://example.test/go/http://alice:hunter2@h.test/x",
-                "/go/http://[redacted]@h.test/x",
+                "[redacted]@h.test/x",
             ),
         ] {
             let got = shown(target);
             assert_eq!(got, want, "{target}");
             assert!(!got.contains("alice") && !got.contains("hunter2"), "{got}");
         }
-        // No `@` or `%40` in a segment: unchanged; a later segment's marker
-        // masks that segment only.
-        assert_eq!(shown("/a//b/c@d"), "/a//b/[redacted]@d");
+        // No `@` or `%40` in the word: unchanged; a marker masks the word
+        // from its start (bn-wgw2 round 4).
+        assert_eq!(shown("/a//b/c@d"), "[redacted]@d");
         assert_eq!(shown("/a//b/c/d"), "/a//b/c/d");
         assert_eq!(shown("/a%2Fb%252Fc"), "/a%2Fb%252Fc");
         assert_eq!(shown("//"), "//");

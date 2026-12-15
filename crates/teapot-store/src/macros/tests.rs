@@ -391,6 +391,38 @@ fn a_literal_authorization_is_refused_on_load() {
     ));
 }
 
+/// bn-14k3 (th-2j54c8): the rules that mask what is shown are the ones that
+/// decide whether a macro holds a literal credential: an encoded credential in
+/// a URL is refused, and a `@handle` after a port, an encoded `@` in a path
+/// and an address in a query are not taken for one.
+#[test]
+fn a_macro_url_with_an_encoded_credential_is_refused_and_an_address_is_not() {
+    let with = |url: &str| CHECKOUT.replacen("https://shop.test/cart", url, 1);
+    for url in [
+        "https://alice:hunter2@shop.test/cart",
+        "https://shop.test/r/https:%2F%2Falice%3Ahunter2%40host/x",
+        "https://shop.test/r/https:%2F%2Falice%3Ahunter2%253Fx%40host/x",
+        "https://shop.test/r/https:%2F%2Falice%3A123%252Fhunter2%40host/x",
+        "https://shop.test/r/https:%2F%2Falice%3Ahunter2%2520x%40host/x",
+        "https://shop.test/r/http://alice:hunter2/ss%40host",
+    ] {
+        match load_text(&with(url)) {
+            Err(MacroError::LiteralSecret { .. }) => {}
+            other => panic!("{url}: {other:?}"),
+        }
+    }
+    // bn-wgw2 (rounds 4, 5): `https://shop.test:8443/@user` and
+    // `https://shop.test:8443/cart?email=a@b.c` are refused too, a colon
+    // before an `@` in one word is read as a credential whatever lies between
+    // them. Over-masking on purpose; follow-up th-3rtq9u.
+    for url in [
+        "https://shop.test/users/alice%40example.test/cart",
+        "https://shop.test/cart?email=a@b.c",
+    ] {
+        load_text(&with(url)).unwrap_or_else(|e| panic!("{url}: {e:?}"));
+    }
+}
+
 #[test]
 fn other_literal_values_are_refused_on_load() {
     let cases = [

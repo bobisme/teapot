@@ -454,9 +454,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/challenge/mod.rs", "header_holds", CAP),
     ("teapot-core/src/challenge/mod.rs", "body_window", CAP),
     (
-        "teapot-core/src/mode.rs",
-        "redact_userinfo",
-        "masks a URL's user information and keeps every other byte",
+        "teapot-core/src/userinfo.rs",
+        "decode_in_place",
+        "decodes percent escapes in a copy of the text, to find where user information is; it shows nothing",
     ),
     ("teapot-core/src/session/origin.rs", "split_port", SLICE),
     ("teapot-core/src/session/mod.rs", "http_proxy_host", SLICE),

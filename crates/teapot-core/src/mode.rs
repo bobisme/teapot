@@ -20,6 +20,8 @@ use std::str::FromStr;
 
 use url::Url;
 
+use crate::userinfo;
+
 /// The forms [`Mode`] parses, for messages.
 pub const EXPECTED_FORMS: &str =
     "regular, reverse:<http(s)://host[:port]>, upstream:<http://host[:port]>, or socks5";
@@ -143,24 +145,30 @@ impl Mode {
     }
 }
 
-/// `text` with any user name and password in a URL's authority replaced by
-/// `***` (bn-24i0): a refused mode string is echoed in messages, and a
-/// credential written into it must not be.
+/// `text` with any user name and password replaced by `***` (bn-24i0): a
+/// refused mode string is echoed in messages, and a credential written into
+/// it must not be.
+///
+/// bn-14k3: the user information is read by the one rule of
+/// [`crate::userinfo`] (decoded, then judged, then mapped back): with or
+/// without a scheme (`regular:alice:pw@h`), in any percent form
+/// (`alice%3Apw%40h`, `%2540`, `%5C`), and across a `/` (`http://u:pa/ss@h`).
+/// A value too deep in escapes to judge is withheld whole.
 #[must_use]
 pub fn redact_userinfo(text: &str) -> String {
-    let Some(scheme_end) = text.find("://") else {
-        return text.to_owned();
-    };
-    let start = scheme_end + 3;
-    // Up to a query or fragment, not to the first `/`: a password with an
-    // unescaped `/` in it must not survive. A mode takes no path, so a path
-    // with an `@` in it is redacted too, which costs nothing.
-    let authority_len = text[start..].find(['?', '#']).unwrap_or(text.len() - start);
-    let authority = &text[start..start + authority_len];
-    authority.rfind('@').map_or_else(
-        || text.to_owned(),
-        |at| format!("{}***{}", &text[..start], &text[start + at..]),
-    )
+    let shown = userinfo::replace(text.as_bytes(), b"***");
+    String::from_utf8_lossy(&shown).into_owned()
+}
+
+/// The scheme a refusal names: `scheme` when `shown` (the string with its
+/// user information withheld) still starts with it, else `***` (bn-14k3).
+/// `alice:pw@h` parses as the scheme `alice`; naming it would echo the user
+/// name the rest of the message withholds.
+fn shown_scheme(scheme: &str, shown: &str) -> String {
+    let named = shown
+        .split_once(':')
+        .is_some_and(|(head, _)| head.eq_ignore_ascii_case(scheme));
+    if named { scheme } else { "***" }.to_owned()
 }
 
 /// Parses and checks the URL after `reverse:` or `upstream:`.
@@ -185,7 +193,7 @@ fn parse_url(
     if !schemes.contains(&url.scheme()) {
         return Err(ModeError::BadScheme {
             mode,
-            scheme: url.scheme().to_owned(),
+            scheme: shown_scheme(url.scheme(), &shown),
             allowed,
             form,
         });
@@ -377,13 +385,111 @@ mod tests {
             let message = parse(text).expect_err(text).to_string();
             assert!(!message.contains("hunter2"), "{text}: {message}");
         }
-        assert_eq!(
-            redact_userinfo("http://a:b@h:1/p?q=@x"),
-            "http://***@h:1/p?q=@x"
-        );
         assert_eq!(redact_userinfo("http://u:pa/ss@h:1"), "http://***@h:1");
         assert_eq!(redact_userinfo("http://h:1/x"), "http://h:1/x");
         assert_eq!(redact_userinfo("no url"), "no url");
+    }
+
+    /// bn-14k3: a credential in a mode string with no `://` (or hidden by
+    /// a percent form) is never echoed either: the one segment rule of
+    /// [`crate::userinfo`] reads the whole string, not only a URL's authority.
+    #[test]
+    fn no_refusal_echoes_a_credential_without_a_scheme() {
+        for text in [
+            // The bone's two reproducers.
+            "regular:alice:hunter2-marker@h",
+            "upstream:alice:hunter2-marker@h:8080",
+            // The other words, with and without a scheme.
+            "socks5:alice:hunter2-marker@h",
+            "reverse:alice:hunter2-marker@h",
+            "regular:http://alice:hunter2-marker@h",
+            "regular:https:alice:hunter2-marker@h",
+            // A user name alone.
+            "regular:hunter2-marker@h",
+            // An `@` in the password, raw and encoded.
+            "regular:alice:hunter2-marker@pa@ss@h",
+            "regular:alice:hunter2-marker%40pa%40ss@h",
+            // Percent forms: the marker, the slashes before it, any case.
+            "regular:alice:hunter2-marker%40h",
+            "regular:https:%2F%2Falice:hunter2-marker%40h",
+            "regular:https:%2f%2falice:hunter2-marker%40h",
+            "upstream:https:%2F%2Falice:hunter2-marker%40h:8080",
+            "regular:%5Calice:hunter2-marker@h",
+            "regular:a%3Fb:hunter2-marker@h",
+            "regular:a%23b:hunter2-marker@h",
+            // A word that is no mode: the whole string is echoed.
+            "regulaar:alice:hunter2-marker@h",
+            "regulaar:https:%2F%2Falice:hunter2-marker%40h",
+            // th-1s37qh: a delimiter between the user and the marker, raw
+            // and encoded, in every spelling.
+            "regular:http://alice:hunter2-marker/ss%40host",
+            "regular:http://alice:hunter2-marker%2Fss%40host",
+            "regular:http://alice:hunter2-marker%2fss%40host",
+            "regular:http://alice:hunter2-marker\\ss%40host",
+            "regular:http://alice:hunter2-marker%5Css%40host",
+            "regular:http://alice:hunter2-marker?x%40host",
+            "regular:http://alice:hunter2-marker%3Fx%40host",
+            "regular:http://alice:hunter2-marker#x%40host",
+            "regular:http://alice:hunter2-marker%23x%40host",
+            "regular:http://alice:hunter2-marker/ss@host",
+            "regular:http:\\\\alice:hunter2-marker\\ss@host",
+            "upstream:http://alice:hunter2-marker/ss%40host:8080",
+            // Encoded colons and markers, twice and three times encoded.
+            "regular:alice%3Ahunter2-marker%40h",
+            "regular:alice%3ahunter2-marker%40h",
+            "regular:alice:hunter2-marker%2540h",
+            "regular:alice%253Ahunter2-marker%2540h",
+            "regular:https:%252F%252Falice:hunter2-marker%2540h",
+            // Still changing after the rounds: withheld whole.
+            "regular:alice:hunter2-marker%2525252540h",
+            "regular:hunter2-marker%25252525252525",
+            // A credential after a path of slashes.
+            "regular://///alice:hunter2-marker@h",
+            "upstream:http://h:8080/x/alice:hunter2-marker@h",
+        ] {
+            let message = parse(text).expect_err(text).to_string();
+            assert!(!message.contains("hunter2"), "{text}: {message}");
+            assert!(!message.contains("alice"), "{text}: {message}");
+        }
+    }
+
+    /// bn-14k3: what the shared rule shows of a value, and what it leaves.
+    #[test]
+    fn redact_userinfo_shows_the_marker_and_the_rest() {
+        for (text, want) in [
+            ("alice:hunter2@h", "***@h"),
+            ("alice:hunter2@h:8080", "***@h:8080"),
+            ("alice:hunter2%40h", "***%40h"),
+            ("alice:hunter2%40H", "***%40H"),
+            // A scheme the text did not write is part of the user information.
+            ("https:%2F%2Falice:hunter2%40h", "***%40h"),
+            ("alice:p@ss:w@rd@h", "***@h"),
+            ("http://alice:hunter2@h:1", "http://***@h:1"),
+            // A `/` in the password is part of the user information: a word
+            // is read to its last marker (round 4).
+            ("http://u:pa/ss@h:1", "http://***@h:1"),
+            // A `/`, `?` or `#` before the marker is no way out (th-1s37qh).
+            ("http://alice:hunter2/ss%40h", "http://***%40h"),
+            ("http://alice:hunter2?x%40h", "http://***%40h"),
+            // Encoded colons, markers and delimiters; a value still changing
+            // after the rounds is withheld whole.
+            ("alice%3Ahunter2%40h", "***%40h"),
+            ("alice:hunter2%2540h", "***%2540h"),
+            ("alice:hunter2%2525252540h", "***"),
+            // One word: it is read from its start to its last marker.
+            ("http://a:b@h:1/p?q=@x", "http://***@x"),
+            ("http://a:b@h:1/p?q=1", "http://***@h:1/p?q=1"),
+            // No user information: unchanged, whatever else it holds.
+            ("", ""),
+            ("regular", "regular"),
+            ("no url", "no url"),
+            ("http://h:1/x", "http://h:1/x"),
+            ("h:8080", "h:8080"),
+            ("https:%2F%2Fh%3A8080%2Fx", "https:%2F%2Fh%3A8080%2Fx"),
+            ("http://h:1/x?a=b#c", "http://h:1/x?a=b#c"),
+        ] {
+            assert_eq!(redact_userinfo(text), want, "{text}");
+        }
     }
 
     #[test]

@@ -37,14 +37,15 @@ use teapot_store::project::ProjectDir;
 
 const CHILD_VAR: &str = "TEAPOT_OBS_TEST_CHILD";
 
-/// The paths the hostile user-information requests log as (bn-wgw2).
+/// The paths the hostile user-information requests log as (bn-wgw2). The
+/// word rule withholds the whole word before the `@`, the `/relay/` prefix too.
 const WITHHELD_PATHS: [&str; 7] = [
-    "/relay/https://[redacted]@example.test/private",
-    "/relay/1http://[redacted]@example.test/private",
-    "/relay//[redacted]@example.test/private",
-    "/relay///[redacted]@example.test/private",
-    "/relay////[redacted]@example.test/private",
-    "/relay/https:%2F%2F[redacted]%40example.test/private",
+    "[redacted]@example.test/private",
+    "[redacted]@example.test/private",
+    "[redacted]@example.test/private",
+    "[redacted]@example.test/private",
+    "[redacted]@example.test/private",
+    "[redacted]%40example.test/private",
     "/relay/https://example.test/plain?[redacted]",
 ];
 

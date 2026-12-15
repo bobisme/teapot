@@ -681,7 +681,7 @@ mod tests {
         );
         assert_eq!(
             apply(Redaction::Url, &json!("upstream:http://u:p@proxy:3128")),
-            json!("upstream:http://proxy:3128")
+            json!("upstream:[REDACTED]@proxy:3128")
         );
     }
 
@@ -846,15 +846,18 @@ mod tests {
         for (text, clean) in [
             (
                 "url:http://public.example/* or url:http://sensitive-user@private.example/*",
-                "url:http://public.example/* or url:http://private.example/*",
+                "url:http://public.example/* or url:[REDACTED]@private.example/*",
             ),
+            // Round 5: the quote is inside the word, so the credential is
+            // masked from the `url:` colon, the quote with it, and the filter
+            // no longer lexes: it is withheld whole.
             (
                 "url:\"http://sensitive-user@private.example/a b\" host:x.test",
-                "url:\"http://private.example/a b\" host:x.test",
+                "[REDACTED]",
             ),
             (
                 "url:http://a:pw@one.test/?next=http://sensitive-user@two.test/",
-                "url:http://one.test/?next=http://two.test/",
+                "url:[REDACTED]@two.test/",
             ),
         ] {
             let got = filter_for_record(text);
@@ -894,7 +897,7 @@ mod tests {
         }
         // A username alone after such a gap too.
         let got = filter_for_record("url:http://a.test/\u{2003}url:http://U-only@b.test/");
-        assert_eq!(got, "url:http://a.test/\u{2003}url:http://b.test/");
+        assert_eq!(got, "url:http://a.test/\u{2003}url:[REDACTED]@b.test/");
         // A value that does not lex is withheld, not recorded as it stands.
         assert_eq!(filter_for_record("url:\"http://a.test/?token=X"), WITHHELD);
     }

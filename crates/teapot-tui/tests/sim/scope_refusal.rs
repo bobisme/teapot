@@ -411,7 +411,13 @@ fn the_first_confirmation_of_a_typed_command_sends_the_flow_it_named() {
 fn asks_about(replaced: &[(&str, Option<usize>, &str, u64)]) -> CommandError {
     let list: Vec<_> = replaced
         .iter()
-        .map(|(arg, part, typed, id)| json!({"arg": arg, "part": part, "typed": typed, "id": id}))
+        .map(|(arg, part, typed, id)| teapot_api::registry::Replacement {
+            arg: (*arg).into(),
+            item: None,
+            part: *part,
+            typed: (*typed).into(),
+            id: *id,
+        })
         .collect();
     CommandError::usage(
         reason::CONFIRMATION_REQUIRED,
@@ -420,7 +426,7 @@ fn asks_about(replaced: &[(&str, Option<usize>, &str, u64)]) -> CommandError {
     .with_advice(Advice::new(
         AdviceLevel::Info,
         teapot_api::registry::RESOLVED_CALL,
-        json!(list).to_string(),
+        teapot_api::registry::resolved_call_text(&list).expect("text"),
     ))
 }
 

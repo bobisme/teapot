@@ -110,7 +110,14 @@ fn a_command_that_asks_for_a_yes_is_asked_again_with_a_confirm_dialog() {
     .with_advice(teapot_api::registry::Advice::new(
         teapot_api::registry::AdviceLevel::Info,
         teapot_api::registry::RESOLVED_CALL,
-        r#"[{"arg":"flow","typed":"@sel","id":7}]"#,
+        teapot_api::registry::resolved_call_text(&[teapot_api::registry::Replacement {
+            arg: "flow".into(),
+            item: None,
+            part: None,
+            typed: "@sel".into(),
+            id: 7,
+        }])
+        .expect("text"),
     ))));
     let mut sim = app_with(&client);
     sim.key(Key::char('r'));

@@ -70,3 +70,5 @@ pub mod socks5;
 pub mod param_candidates;
 // bn-1645: the token workbench (later token bones add submodules).
 pub mod token;
+// bn-14k3: the one segment rule for URL user information (log, mode errors, recorder).
+pub mod userinfo;

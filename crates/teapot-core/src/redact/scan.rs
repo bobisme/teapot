@@ -29,7 +29,10 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
+use std::iter::Peekable;
 use std::ops::Range;
+
+use crate::userinfo;
 
 /// Most bytes of a quoted key read; a longer one has no name (fail closed).
 pub const KEY_MOST: usize = 256;
@@ -790,6 +793,12 @@ impl<'a> Reader<'a> {
         !memo.over
     }
 
+    /// The bytes of memory the reader may still hold ([`memory_budget`]).
+    #[must_use]
+    pub fn headroom(&self) -> usize {
+        memory_budget(self.text.len()).saturating_sub(self.memo.borrow().held)
+    }
+
     fn release(&self, bytes: usize) {
         let mut memo = self.memo.borrow_mut();
         memo.held = memo.held.saturating_sub(bytes);
@@ -1510,10 +1519,12 @@ pub const fn host_start_byte(b: u8) -> bool {
 }
 
 /// Whether `b` may stand in the user information of a `user:secret@host`
-/// token (bn-3jfd): RFC 3986 `userinfo` (the bytes of a host name and `:`),
-/// and any non-ASCII byte (an IRI's user name or password; fail closed).
-/// `@` is read apart.
-const fn userinfo_byte(b: u8) -> bool {
+/// token (bn-3jfd).
+///
+/// RFC 3986 `userinfo` (the bytes of a host name and `:`), and any non-ASCII
+/// byte (an IRI's user name or password; fail closed). `@` is read apart.
+#[must_use]
+pub const fn userinfo_byte(b: u8) -> bool {
     host_byte(b) || b == b':'
 }
 
@@ -1543,14 +1554,30 @@ impl Reader<'_> {
     /// th-29jt70: the secrets stream: nothing is kept per secret (the one
     /// read last is held back to join the next when they touch), so a
     /// caller merges them with its other spans as they come ([`merged`]).
+    ///
+    /// bn-14k3 (th-2j54c8): the token reader sees an `@` and no other
+    /// spelling of it. The text is also read through its escapes
+    /// ([`userinfo::read`]: decoded to a fixed point, judged, mapped back),
+    /// so `alice%3Apw%40host`, a twice-encoded marker and a `/` or `\`
+    /// between the user and the marker are found too; the secrets of both
+    /// readings are one stream. A text too deep in escapes to judge is one
+    /// secret, all of it.
     #[must_use]
-    pub const fn userinfo_secrets(&self) -> Secrets<'_, '_> {
-        Secrets {
-            reader: self,
-            at: 0,
-            run: None,
-            pending: None,
-            done: false,
+    pub fn userinfo_secrets(&self) -> UserinfoSecrets<'_, '_> {
+        UserinfoSecrets {
+            tokens: Secrets {
+                reader: self,
+                at: 0,
+                run: None,
+                pending: None,
+                done: false,
+            }
+            .peekable(),
+            percent: DecodedSecrets {
+                reader: self,
+                state: Decoded::Fresh,
+            }
+            .peekable(),
         }
     }
 
@@ -1563,6 +1590,117 @@ impl Reader<'_> {
         self.charge(1);
         self.step(1);
         self.text.get(at).is_some_and(|&b| host_start_byte(b))
+    }
+}
+
+/// The user-information secrets of a text ([`Reader::userinfo_secrets`]): the
+/// token reader's and the decoded reading's ([`userinfo`]), in order and
+/// apart.
+pub struct UserinfoSecrets<'r, 'a> {
+    tokens: Peekable<Secrets<'r, 'a>>,
+    percent: Peekable<DecodedSecrets<'r, 'a>>,
+}
+
+impl Iterator for UserinfoSecrets<'_, '_> {
+    type Item = Range<usize>;
+
+    fn next(&mut self) -> Option<Range<usize>> {
+        let (mut region, from_tokens) = match (self.tokens.peek(), self.percent.peek()) {
+            (None, None) => return None,
+            (Some(_), None) => (self.tokens.next()?, true),
+            (Some(t), Some(p)) if t.start <= p.start => (self.tokens.next()?, true),
+            (None | Some(_), Some(_)) => (self.percent.next()?, false),
+        };
+        // What touches or overlaps the region joins it, from the other
+        // stream (each stream is apart in itself), and then from the first
+        // again once the region grew. A stream is read ahead only when the
+        // region reaches it.
+        let (mut check_tokens, mut check_percent) = (!from_tokens, from_tokens);
+        loop {
+            if check_percent {
+                check_percent = false;
+                while let Some(more) = self.percent.next_if(|r| r.start <= region.end) {
+                    region.end = region.end.max(more.end);
+                    check_tokens = true;
+                }
+            } else if check_tokens {
+                check_tokens = false;
+                while let Some(more) = self.tokens.next_if(|r| r.start <= region.end) {
+                    region.end = region.end.max(more.end);
+                    check_percent = true;
+                }
+            } else {
+                return Some(region);
+            }
+        }
+    }
+}
+
+/// The secrets of the decoded reading ([`Reader::userinfo_secrets`], bn-14k3):
+/// what [`userinfo::Reading::secrets`] finds in the text read through its
+/// escapes (`%40`, `%3A`, `%2540`, `\` and `%5C`), computed when the first is
+/// asked for and charged to the reader.
+struct DecodedSecrets<'r, 'a> {
+    reader: &'r Reader<'a>,
+    state: Decoded<'a>,
+}
+
+/// Where [`DecodedSecrets`] is: not started, reading, or done.
+enum Decoded<'a> {
+    Fresh,
+    /// The text read through its escapes, and where the cursor is in it.
+    Reading(Box<(userinfo::Reading<'a>, userinfo::Cursor)>),
+    /// The whole text is one secret, not yet given.
+    Whole(Range<usize>),
+    Done,
+}
+
+impl<'a> DecodedSecrets<'_, 'a> {
+    /// Reads the text through its escapes: what is kept (the decoded copy, the
+    /// map of the rounds) is charged to the reader before it is allocated
+    /// (th-1hu33k); out of memory, the whole text is one secret (fail closed).
+    fn start(&self) -> Decoded<'a> {
+        let reader = self.reader;
+        let text = reader.text;
+        let len = text.len();
+        if userinfo::has_escape(text) && !reader.hold(len) {
+            return Decoded::Whole(0..len);
+        }
+        let reading = userinfo::read_within(text, reader.headroom());
+        // A round of decoding reads the text once.
+        reader.charge(len * reading.rounds());
+        reader.step(len * reading.rounds());
+        if reading.runaway() || !reader.hold(reading.kept_bytes()) {
+            return Decoded::Whole(0..len);
+        }
+        Decoded::Reading(Box::new((reading, userinfo::Cursor::secrets())))
+    }
+}
+
+impl Iterator for DecodedSecrets<'_, '_> {
+    type Item = Range<usize>;
+
+    fn next(&mut self) -> Option<Range<usize>> {
+        if matches!(self.state, Decoded::Fresh) {
+            self.state = self.start();
+        }
+        match &mut self.state {
+            Decoded::Fresh | Decoded::Done => None,
+            Decoded::Whole(_) => {
+                let Decoded::Whole(all) = std::mem::replace(&mut self.state, Decoded::Done) else {
+                    return None;
+                };
+                Some(all)
+            }
+            Decoded::Reading(both) => {
+                let (reading, cursor) = &mut **both;
+                let found = cursor.next(reading);
+                if found.is_none() {
+                    self.state = Decoded::Done;
+                }
+                found
+            }
+        }
     }
 }
 
@@ -2940,6 +3078,17 @@ pub const USERINFO_CONTEXTS: &[&str] = &[
     "http_proxy=http://{}",
 ];
 
+/// How the colon and the `@` of a `user:secret@host` token are written in the
+/// matrix (bn-14k3, th-2j54c8): raw, a percent-encoded marker, an encoded
+/// colon, a twice-encoded marker, mixed-case escapes.
+pub const USERINFO_SPELLINGS: &[(&str, &str)] = &[
+    (":", "@"),
+    (":", "%40"),
+    ("%3A", "%40"),
+    (":", "%2540"),
+    ("%3a", "%2540"),
+];
+
 /// Texts with an `@` that hold no user information, kept as written.
 ///
 /// A user name alone (an e-mail address, a `git` remote), and a time or
@@ -2949,12 +3098,15 @@ pub const USERINFO_KEPT: &[&str] = &[
     "alice@example.com",
     "mail bob.smith@sub.example.co.uk now",
     "\"carol@example.org\"",
-    "at 12:30@ the meeting",
-    "ratio 3:4@ noon",
     "user@localhost",
     "git@github.com:org/repo.git",
     "time 10:00 @ example.com",
-    "ends at 9:15@",
+    // Round 4: a colon before a marker in one word is read as a credential
+    // (`at 12:30@ the meeting`, `ratio 3:4@ noon`, `ends at 9:15@`: over-read
+    // on purpose, no longer kept).
+    // bn-14k3: the percent form of the same shapes.
+    "alice%40example.com",
+    "see /users/alice%40example.com/x",
 ];
 
 /// One case of the user-information matrix: its text and its kind (the
@@ -2994,11 +3146,22 @@ pub fn userinfo_cases() -> Vec<UserinfoCase> {
                     if !full && (u != (kind + offset) % users || s != (kind + offset) % secrets) {
                         continue;
                     }
-                    let token = format!("{user}:{secret}@{host}");
-                    out.push(UserinfoCase {
-                        text: context.replace("{}", &token),
-                        kind,
-                    });
+                    // bn-14k3: a full run reads every spelling of the colon
+                    // and the marker; a sampled run turns between them.
+                    for (m, (colon, marker)) in USERINFO_SPELLINGS.iter().enumerate() {
+                        if !full && m != (kind + offset) % USERINFO_SPELLINGS.len() {
+                            continue;
+                        }
+                        // Round 5 (th-2j54c8): a word ends only at written
+                        // white space, which no URL secret holds, so every
+                        // secret, sub-delimiters and quotes too, is read
+                        // back with every spelling of the marker.
+                        let token = format!("{user}{colon}{secret}{marker}{host}");
+                        out.push(UserinfoCase {
+                            text: context.replace("{}", &token),
+                            kind,
+                        });
+                    }
                 }
             }
         }
@@ -3082,7 +3245,8 @@ fn userinfo_failures_in(
         }
     }
     for kept in USERINFO_KEPT {
-        if quoted && kept.ends_with('@') {
+        // A quote after the marker is a host byte (`'` is a sub-delim).
+        if quoted && (kept.ends_with('@') || kept.ends_with("%40")) {
             continue;
         }
         let got = record(kept);
@@ -3455,7 +3619,7 @@ mod tests {
         }
         // A reader out of memory (th-29jt70: any caller's) reads the whole
         // text as one secret (fail closed).
-        let text = b"x a:b@c.d e:f@g.h";
+        let text = b"x a:b@c.d e:f@g.h i:j@k.l";
         let reader = Reader::new(text);
         assert!(!reader.hold(memory_budget(text.len()) + 1));
         assert_eq!(
@@ -3467,7 +3631,11 @@ mod tests {
         let mut secrets = reader.userinfo_secrets();
         assert_eq!(secrets.next(), Some(4..5));
         assert!(!reader.hold(memory_budget(text.len()) + 1));
-        assert_eq!(secrets.collect::<Vec<_>>(), vec![12..text.len()]);
+        // The token read ahead before the failure stands (round 4: the
+        // decoded reading also yields it); what was not read is all one secret.
+        let rest = secrets.collect::<Vec<_>>();
+        assert_eq!(rest.last().map(|r| r.end), Some(text.len()), "{rest:?}");
+        assert!(rest.iter().all(|r| r.start >= 12), "{rest:?}");
     }
 
     #[test]

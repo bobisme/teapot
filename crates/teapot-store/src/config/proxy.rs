@@ -938,6 +938,37 @@ auto-passthrough = true
         assert!(matches!(err, ConfigError::Section { .. }), "{err}");
     }
 
+    /// bn-14k3: a credential in `proxy.mode` is never echoed by the config
+    /// error, with or without a scheme and in a percent form.
+    #[test]
+    fn a_bad_mode_never_echoes_its_user_information() {
+        for mode in [
+            "regular:alice:hunter2-marker@h",
+            "upstream:alice:hunter2-marker@h:8080",
+            "upstream:http://alice:hunter2-marker@h:8080",
+            "regular:alice:hunter2-marker%40h",
+            "regular:https:%2F%2Falice:hunter2-marker%40h",
+        ] {
+            let proxy = Proxy {
+                mode: Some(mode.to_owned()),
+                ..Proxy::default()
+            };
+            let err = proxy.settings().expect_err(mode);
+            let text = err.to_string();
+            assert!(!text.contains("hunter2"), "{mode}: {text}");
+            assert!(!text.contains("alice"), "{mode}: {text}");
+            let loaded = Config::parse_with(
+                Path::new("c.toml"),
+                &format!("[proxy]\nmode = \"{mode}\"\n"),
+                SECTIONS,
+            )
+            .expect_err(mode)
+            .to_string();
+            assert!(!loaded.contains("hunter2"), "{mode}: {loaded}");
+            assert!(!loaded.contains("alice"), "{mode}: {loaded}");
+        }
+    }
+
     #[test]
     fn non_loopback_is_only_what_was_written() {
         let config = Config::parse_with(

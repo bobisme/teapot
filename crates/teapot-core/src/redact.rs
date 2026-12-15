@@ -2153,6 +2153,188 @@ mod tests {
         assert!(failed.is_empty(), "{}", failed.join("\n==\n"));
     }
 
+    /// bn-14k3: the percent form of a marker (`%40`) and of the delimiters
+    /// before it (`%2F`) read like the raw ones: the secret goes from a
+    /// recorded URL wherever the text holds it, and what holds no user
+    /// information is kept.
+    #[test]
+    fn a_percent_encoded_userinfo_marker_is_read_like_an_at() {
+        let masked = |t: &str| String::from_utf8(mask_userinfo(t.as_bytes())).expect("utf8");
+        for (input, want) in [
+            // The bone's reproducer.
+            (
+                "https:%2F%2Falice:hunter2%40host/",
+                "https:[REDACTED]%40host/",
+            ),
+            (
+                "https:%2f%2falice:hunter2%40host/",
+                "https:[REDACTED]%40host/",
+            ),
+            (
+                "/relay/alice:hunter2%40host/x",
+                "/relay/alice:[REDACTED]%40host/x",
+            ),
+            (
+                "/relay/alice:hunter2%40host",
+                "/relay/alice:[REDACTED]%40host",
+            ),
+            ("alice:hunter2%40Host", "alice:[REDACTED]%40Host"),
+            // A second marker in the secret: the last one ends it.
+            (
+                "/r/alice:p%40ss:w@rd%40host/x",
+                "/r/alice:[REDACTED]%40host/x",
+            ),
+            // th-2j54c8: an encoded colon, twice-encoded escapes, mixed case.
+            (
+                "https:%2F%2Falice%3Ahunter2%40host/x",
+                "https:[REDACTED]%40host/x",
+            ),
+            // A `//` the text wrote not as `//` is no authority: the credential
+            // is read as the run before the marker, from the first `:`.
+            (
+                "/relay/https:%2F%2Falice%3Ahunter2%40host/x",
+                "/relay/https:[REDACTED]%40host/x",
+            ),
+            (
+                "/relay/https:%2f%2falice%3ahunter2%40host/x",
+                "/relay/https:[REDACTED]%40host/x",
+            ),
+            (
+                "/relay/https:%252F%252Falice:hunter2%2540host/x",
+                "/relay/https:[REDACTED]%2540host/x",
+            ),
+            (
+                "/relay/https:%252F%252Falice%253Ahunter2%2540host/x",
+                "/relay/https:[REDACTED]%2540host/x",
+            ),
+            // A delimiter before the marker, raw, encoded and as a backslash.
+            (
+                "http://alice:hunter2/ss%40host",
+                "http://alice:[REDACTED]%40host",
+            ),
+            (
+                "http://alice:hunter2%2Fss%40host",
+                "http://alice:[REDACTED]%40host",
+            ),
+            (
+                "http:%5C%5Calice:hunter2%5Css%40host",
+                "http:[REDACTED]%40host",
+            ),
+            // A value still changing after the rounds: all of it is withheld.
+            ("alice:hunter2%2525252540host", "[REDACTED]"),
+            // A colon before a marker in one word is read as a credential
+            // (round 4: over-masked on purpose); a query may hold an address.
+            (
+                "http://localhost:3000/@user",
+                "http://localhost:[REDACTED]@user",
+            ),
+            (
+                "https://app/login?email=a@b.c",
+                "https://app/login?email=a@b.c",
+            ),
+            // The raw form is the token reader's, as before.
+            ("/r/alice:hunter2@host/x", "/r/alice:[REDACTED]@host/x"),
+            // A backslash and a query delimiter, raw and encoded, end a segment.
+            (
+                "/r/x%5Calice:hunter2%40host",
+                "/r/x%5Calice:[REDACTED]%40host",
+            ),
+            (
+                "/r/x%3Falice:hunter2%40host",
+                "/r/x%3Falice:[REDACTED]%40host",
+            ),
+            // No colon before a marker: as it came.
+            (
+                "/users/alice%40example.test/x",
+                "/users/alice%40example.test/x",
+            ),
+            ("at 12:30%40 the meeting", "at 12:[REDACTED]%40 the meeting"),
+            ("/a/b%40", "/a/b%40"),
+            ("/a?x=1&y=2#z", "/a?x=1&y=2#z"),
+            ("", ""),
+        ] {
+            assert_eq!(masked(input), want, "{input}");
+            // A second pass changes nothing.
+            assert_eq!(masked(want), want, "{want}");
+        }
+    }
+
+    /// bn-14k3: a recorded URL (audit rows, exports, stored flows, the
+    /// TUI's log view) loses the secret of a percent-encoded `user:secret%40host`
+    /// held in its path, query or fragment, as it loses a raw one.
+    #[test]
+    fn a_recorded_url_hides_a_percent_encoded_credential() {
+        let r = Redactor::standard();
+        for input in [
+            "https://app.test/relay/https:%2F%2Falice:hunter2%40host/",
+            "/relay/https:%2F%2Falice:hunter2%40host/x?a=1",
+            "/relay?u=https:%2F%2Falice:hunter2%40host/",
+            "/relay#https:%2F%2Falice:hunter2%40host/",
+            "//alice:hunter2%40host/x",
+            "https:%2F%2Falice:hunter2%40host/",
+            // th-2j54c8: an encoded colon, escapes twice and three times
+            // encoded, a delimiter before the marker.
+            "/relay/https:%2F%2Falice%3Ahunter2%40host/x",
+            "/relay/https:%2f%2falice%3ahunter2%40host/x",
+            "/relay/https:%252F%252Falice:hunter2%2540host/x",
+            "/relay/https:%252F%252Falice%253Ahunter2%2540host/x",
+            "/relay/https:%25252F%25252Falice:hunter2%252540host/x",
+            "/relay/https:%2F%2Falice:hunter2%2Fss%40host/x",
+            "/relay/http:%5C%5Calice:hunter2%5Css%40host/x",
+            "/relay/alice:hunter2%2525252540host/x",
+            "http://alice:hunter2/ss%40host",
+            "http://alice:hunter2/ss@host",
+            "http://alice:hunter2%2Fss%40host",
+            // th-2j54c8 (round 2): a delimiter, a digit run before a `/`,
+            // white space and a quote that were decoded from escapes are data
+            // in the user information, not the end of it.
+            "/relay/https:%2F%2Falice%3Ahunter2%253Fx%40host/x",
+            "/relay/https:%2F%2Falice%3Ahunter2%2523x%40host/x",
+            "/relay/https:%2F%2Falice%3A123%252Fhunter2%40host/x",
+            "/relay/https:%2F%2Falice%3A123%2Fhunter2%40host/x",
+            "/relay/https:%2F%2Falice%3Ahunter2%2520x%40host/x",
+            "/relay/https:%2F%2Falice%3Ahunter2%2522x%40host/x",
+            "/relay/https:%2F%2Falice%3Ahunter2%2560x%40host/x",
+            "/relay/https:%2F%2Falice%3Ahunter2%253Cx%40host/x",
+            "alice%3Ahunter2%2520x%40host",
+        ] {
+            let recorded = url_for_record(input);
+            assert!(!recorded.contains("hunter2"), "{input}: {recorded}");
+            assert_eq!(url_for_record(&recorded), recorded, "idempotent: {input}");
+            let url = String::from_utf8(r.url(input.as_bytes())).expect("utf8");
+            assert!(!url.contains("hunter2"), "{input}: {url}");
+            let text = r.text(input);
+            assert!(!text.contains("hunter2"), "{input}: {text}");
+            let scrubbed = String::from_utf8(r.scrub(input.as_bytes())).expect("utf8");
+            assert!(!scrubbed.contains("hunter2"), "{input}: {scrubbed}");
+            let message = message_for_record(input);
+            assert!(!message.contains("hunter2"), "{input}: {message}");
+        }
+    }
+
+    /// bn-14k3: reading through escapes costs the decoded copy and four bytes
+    /// per escape, within the reader's memory budget: a large form body with
+    /// one `%40` and no credential is kept as it is, not withheld whole.
+    #[test]
+    fn a_large_body_with_an_escape_is_read_not_withheld() {
+        let mut body = String::from("username=alice&email=alice%40example.test");
+        for i in 0..30_000 {
+            use std::fmt::Write as _;
+            write!(body, "&user{i}=x").expect("a string");
+        }
+        body.push_str("&next=/app/account");
+        assert!(body.len() > 300_000);
+        assert_eq!(mask_userinfo(body.as_bytes()), body.as_bytes());
+        let r = Redactor::standard();
+        assert_eq!(r.scrub(body.as_bytes()), body.as_bytes());
+        // The same body with a credential in it loses the secret and keeps
+        // the rest.
+        let with = body.replace("alice%40example.test", "alice%3Ahunter2%40example.test");
+        let got = String::from_utf8(mask_userinfo(with.as_bytes())).expect("utf8");
+        assert!(!got.contains("hunter2"), "{}", &got[..80]);
+        assert!(got.contains("&user29999=x&next=/app/account"));
+    }
+
     /// bn-3jfd: the shapes, by hand: the secret masked and the rest kept.
     #[test]
     fn a_userinfo_secret_is_masked_and_the_rest_kept() {
@@ -2187,9 +2369,11 @@ mod tests {
             ("u:pw@[v1.example]", "u:[REDACTED]@[v1.example]"),
             ("x:y@-host", "x:[REDACTED]@-host"),
             ("u:p@!x", "u:[REDACTED]@!x"),
-            ("ends at 9:15@", "ends at 9:15@"),
+            // A colon before a marker in one word is read as a credential
+            // (round 4, over-read on purpose).
+            ("ends at 9:15@", "ends at 9:[REDACTED]@"),
             ("time 10:00 @ example.com", "time 10:00 @ example.com"),
-            ("at 12:30@ the meeting", "at 12:30@ the meeting"),
+            ("at 12:30@ the meeting", "at 12:[REDACTED]@ the meeting"),
             ("mail alice@example.com", "mail alice@example.com"),
             ("git@github.com:org/repo.git", "git@github.com:org/repo.git"),
         ] {
