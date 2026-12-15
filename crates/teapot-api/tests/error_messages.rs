@@ -515,6 +515,10 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     // bn-1645: the token workbench's search of a flow.
     ("teapot-core/src/token/select.rs", "find", CAP),
+    // bn-2r2w: the one walk of a message's places splits the target at its
+    // `?`; the search for a known token reads the first 1 MiB of a body.
+    ("teapot-core/src/token/select.rs", "places", SLICE),
+    ("teapot-core/src/token/select.rs", "left_in", CAP),
     // bn-2znx: the HMAC key-material check reads a DER length and an SSH
     // blob's name length and answers yes or no; nothing is quoted.
     ("teapot-core/src/token/sign.rs", "is_der_sequence", SLICE),

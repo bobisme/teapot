@@ -10,12 +10,14 @@
 //!    chooses it (`--occurrence N` when it holds several). It must be in
 //!    the request: in a header value or the request target, as its exact
 //!    text. Every copy of it there is replaced. The request is then searched
-//!    again by the same search `--from` uses (every header name and value,
-//!    the path, the query and the body; percent-decoded, JSON strings
-//!    unescaped, the body's content coding undone): a copy still found is
+//!    again for the token and its signature on its own, by the one search
+//!    `token edit|sign --apply` uses too (`select::left_in`: every header
+//!    name and value, the path, the query and the body, the body's content
+//!    coding undone; percent, JSON and base64 decoded again and again
+//!    until nothing changes, at most 8 steps and 4 MiB): a copy found is
 //!    refused before a send (`token-in-body`, `token-elsewhere` naming the
 //!    part), and so is a part the search cannot read whole
-//!    (`token-unchecked-part`).
+//!    (`token-unchecked-part`, past a bound too).
 //! 2. **The oracle** says what an accepted token's answer looks like, and
 //!    must be given: `--accept-status`, `--accept-body`, `--accept-header`
 //!    (every one given must hold), or `--oracle reference`: the status
@@ -92,7 +94,7 @@
 //! | `token-not-placed` | the token's exact text is in no header value and not in the target | 1 |
 //! | `token-in-body` | the request body holds the token too, in any view the search reads | 1 |
 //! | `token-elsewhere` | another part (a header name, an encoded copy in the target or a header) still holds the token | 1 |
-//! | `token-unchecked-part` | a part the search cannot read whole (a body cut or still encoded, JSON that does not parse, a flow still open, too many tokens) may hold it | 1 |
+//! | `token-unchecked-part` | a part the search cannot read whole (a body cut or still encoded, JSON that does not parse, a flow still open, too many tokens, still decoding after 8 steps, more than 4 MiB decoded) may hold it | 1 |
 //! | `inherited-key-url-off-scope` | the token's own header names a `jku` or `x5u` that is not in scope (or not a URL) | 1 |
 //! | `bad-key-url` | `--jku` or `--x5u` is not an http or https URL | 1 |
 //! | `unmaskable-secret` | a key's text is too short, or spaced, for the masker to hold | 1 |

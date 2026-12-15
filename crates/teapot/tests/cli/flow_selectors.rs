@@ -95,6 +95,16 @@ const CASES: &[(&str, &[&str])] = &[
         "token.sign.from",
         &["token", "sign", "--from", HOLE, "--key", "k"],
     ),
+    // bn-2r2w: --apply takes the flow the token comes from; --plan sends
+    // nothing (the flows carry no token, so the call is refused as such).
+    (
+        "token.edit.apply",
+        &["token", "edit", "--apply", HOLE, "--set", "/a=1", "--plan"],
+    ),
+    (
+        "token.sign.apply",
+        &["token", "sign", "--apply", HOLE, "--key", "k", "--plan"],
+    ),
     // bn-1r3d: token crack takes the token as decode does.
     (
         "token.crack.from",

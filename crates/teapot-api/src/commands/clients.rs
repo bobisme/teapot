@@ -463,7 +463,9 @@ mod tests {
                 "token.attack.flow Flow",
                 "token.crack.from Flow",
                 "token.decode.from Flow",
+                "token.edit.apply Flow",
                 "token.edit.from Flow",
+                "token.sign.apply Flow",
                 "token.sign.from Flow",
             ]
             .iter()

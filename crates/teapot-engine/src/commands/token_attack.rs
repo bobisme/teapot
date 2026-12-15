@@ -75,10 +75,30 @@ const SIGNATURE_NOT_VERIFIED: &str = "signature-not-verified";
 /// Its finding's check.
 const CHECK_NOT_VERIFIED: &str = "token.signature-not-verified";
 
+/// Who runs the shared checks before a send (bn-2r2w: `token edit|sign
+/// --apply` runs them too): the fix of a refusal, and what goes in the
+/// token's place, in words.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Caller {
+    /// The fix of a usage refusal.
+    pub(crate) fix: &'static str,
+    /// What is sent in the token's place: `every forged one`.
+    pub(crate) sent: &'static str,
+    /// What carries the token's own key URLs to the endpoint.
+    pub(crate) carries: &'static str,
+}
+
+/// `token attack`.
+const ATTACK: Caller = Caller {
+    fix: FIX,
+    sent: "every forged one",
+    carries: "every valid and invalid control carries it",
+};
+
 /// Captured text (the flow's method, path, a key URL): every part that
 /// holds a token withheld (`select::withhold_text`, the one withholding
 /// function), then recorded and fitted for the output.
-fn shown(text: &str, max: usize) -> String {
+pub(crate) fn shown(text: &str, max: usize) -> String {
     let recorded = teapot_api::registry::message_for_record(&select::withhold_text(text));
     let text = recorded.as_str();
     match text.char_indices().nth(max) {
@@ -208,17 +228,34 @@ fn key_url(flag: &str, url: Option<&str>) -> Result<(), CommandError> {
 /// refuse it for. Run on every secret before any is registered, and by
 /// `--plan`, so a refusal leaves nothing registered.
 fn check_mask(what: &str, secret: &str, pem: bool) -> Result<(), CommandError> {
+    check_mask_for(what, secret, pem, FIX)
+}
+
+/// [`check_mask`] with the caller's fix.
+fn check_mask_for(
+    what: &str,
+    secret: &str,
+    pem: bool,
+    fix: &'static str,
+) -> Result<(), CommandError> {
     let bytes = secret.as_bytes();
     if attack::maskable(bytes).is_empty() || (!pem && attack::unmaskable(bytes) > 0) {
-        return Err(usage(
+        return Err(CommandError::usage(
             reasons::UNMASKABLE_SECRET,
             format!(
                 "{what} is too short, or broken by spaces into words too short, for the masker to keep it out of stored flows and logs: every run of its characters must be at least {} long",
                 attack::MIN_PART
             ),
-        ));
+        )
+        .with_fix(fix));
     }
     Ok(())
+}
+
+/// Whether `secret` is a PEM key: its banners and a short last line are
+/// not secret enough to refuse it for ([`check_mask`]).
+pub(crate) fn is_pem(secret: &str) -> bool {
+    secret.trim_start().starts_with("-----BEGIN")
 }
 
 /// A secret, its parts registered with the literal masker.
@@ -228,7 +265,7 @@ fn mask(what: &str, secret: &str, pem: bool) -> Result<(), CommandError> {
         literal::register(part).map_err(|e| match e {
             LiteralError::Full => CommandError::system(
                 reasons::MASK_FULL,
-                format!("{e}: restart the engine to send more forged tokens"),
+                format!("{e}: restart the engine to send more tokens"),
             ),
             LiteralError::Shape => CommandError::system(reason::INTERNAL, e.to_string()),
         })?;
@@ -260,13 +297,14 @@ struct Planned {
 }
 
 /// The secrets of one attack, each `(what, text, pem)`.
-type Secrets = Vec<(String, String, bool)>;
+pub(crate) type Secrets = Vec<(String, String, bool)>;
 
 /// Every secret checked first, then every one registered, so a refusal
-/// leaves none of this list half held.
-fn hold(secrets: &Secrets) -> Result<(), CommandError> {
+/// leaves none of this list half held. The one way `token attack` and
+/// `token edit|sign --apply` register a token or a key.
+pub(crate) fn hold(secrets: &Secrets, caller: Caller) -> Result<(), CommandError> {
     for (what, secret, pem) in secrets {
-        check_mask(what, secret, *pem)?;
+        check_mask_for(what, secret, *pem, caller.fix)?;
     }
     for (what, secret, pem) in secrets {
         mask(what, secret, *pem)?;
@@ -276,7 +314,7 @@ fn hold(secrets: &Secrets) -> Result<(), CommandError> {
 
 /// The key URLs `token`'s header names, when every one is in `scope`;
 /// otherwise the field of the first that is not (or cannot be read).
-fn key_urls_in_scope(scope: &Scope, token: &str) -> Result<Vec<String>, &'static str> {
+pub(crate) fn key_urls_in_scope(scope: &Scope, token: &str) -> Result<Vec<String>, &'static str> {
     let urls = attack::key_urls(token)?;
     match urls
         .iter()
@@ -288,27 +326,35 @@ fn key_urls_in_scope(scope: &Scope, token: &str) -> Result<Vec<String>, &'static
 }
 
 /// Refuses a request that still holds the token once every copy the
-/// attack replaces is replaced, or that the search cannot read whole: the
+/// caller replaces is replaced, or that the search cannot read whole: the
 /// search `token decode --from` uses, over the request as each send
-/// carries it (`select::left_in`).
-fn refuse_left(id: FlowId, left: Result<(), Left>) -> Result<(), CommandError> {
+/// carries it (`select::left_in`). The one test of where a token is left,
+/// for `token attack` and `token edit|sign --apply`.
+pub(crate) fn refuse_left(
+    id: FlowId,
+    left: Result<(), Left>,
+    caller: Caller,
+) -> Result<(), CommandError> {
+    let refused =
+        |reason, message: String| CommandError::usage(reason, message).with_fix(caller.fix);
+    let sent = caller.sent;
     match left {
         Ok(()) => Ok(()),
-        Err(Left::Copy(at)) if at.starts_with("request body") => Err(usage(
+        Err(Left::Copy(at)) if at.starts_with("request body") => Err(refused(
             reasons::TOKEN_IN_BODY,
             format!(
-                "flow {id}'s request body holds the token too, and a token in the body is not replaced, so it would go beside every forged one; it is at {}",
+                "flow {id}'s request body holds the token too, and a token in the body is not replaced, so it would go beside {sent}; it is at {}",
                 select::withhold_text(&at)
             ),
         )),
-        Err(Left::Copy(at)) => Err(usage(
+        Err(Left::Copy(at)) => Err(refused(
             reasons::TOKEN_ELSEWHERE,
             format!(
-                "flow {id}'s request still holds the token once its copies in header values and the target are replaced, and only its exact text there is replaced, so it would go beside every forged one; it is at {}",
+                "flow {id}'s request still holds the token once its copies in header values and the target are replaced, and only its exact text there is replaced, so it would go beside {sent}; it is at {}",
                 select::withhold_text(&at)
             ),
         )),
-        Err(Left::Unchecked(gap)) => Err(usage(
+        Err(Left::Unchecked(gap)) => Err(refused(
             reasons::TOKEN_UNCHECKED_PART,
             format!(
                 "flow {id}'s request cannot be searched whole for another copy of the token ({}), and a part that cannot be read may hold one: nothing is sent",
@@ -319,18 +365,20 @@ fn refuse_left(id: FlowId, left: Result<(), Left>) -> Result<(), CommandError> {
 }
 
 /// The token's own header names a key URL that is not in scope.
-fn inherited_off_scope(id: FlowId, field: &str) -> CommandError {
+pub(crate) fn inherited_off_scope(id: FlowId, field: &str, caller: Caller) -> CommandError {
     let what = if field == "header" {
         "a header that cannot be read to check its jku and x5u".to_owned()
     } else {
         format!("a {field} that is not an in-scope URL")
     };
-    usage(
+    CommandError::usage(
         reasons::INHERITED_KEY_URL_OFF_SCOPE,
         format!(
-            "the token of flow {id} has {what}: every valid and invalid control carries it to a verifier that may fetch it, so nothing is sent (add the URL's host to the scope, or take another token)"
+            "the token of flow {id} has {what}: {} to a verifier that may fetch it, so nothing is sent (add the URL's host to the scope, or take another token)",
+            caller.carries
         ),
     )
+    .with_fix(caller.fix)
 }
 
 #[allow(clippy::too_many_lines, reason = "the checks of one plan, in order")]
@@ -374,11 +422,10 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
         ("--own-key", material.own_key),
     ] {
         if let Some(secret) = secret {
-            let pem = secret.trim_start().starts_with("-----BEGIN");
-            held.push((what.to_owned(), secret.to_owned(), pem));
+            held.push((what.to_owned(), secret.to_owned(), is_pem(secret)));
         }
     }
-    hold(&held)?;
+    hold(&held, ATTACK)?;
     let (method, target_text) = flow.request.line.as_ref().map_or_else(
         || (String::new(), String::new()),
         |l| {
@@ -464,6 +511,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
             ),
             text,
         ),
+        ATTACK,
     )?;
     let (built, skipped) = attack::cases(text, &material).map_err(|e| attack_error(&e))?;
     let invalid = attack::invalid_control(text).map_err(|e| make_error(&e, FIX))?;
@@ -471,7 +519,8 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
     let scope = ctx.scope.current();
     let mut key_urls = Vec::new();
     for token in [text, invalid.as_str()] {
-        key_urls = key_urls_in_scope(&scope, token).map_err(|f| inherited_off_scope(id, f))?;
+        key_urls =
+            key_urls_in_scope(&scope, token).map_err(|f| inherited_off_scope(id, f, ATTACK))?;
     }
 
     let message = |token: &str| Message::Request {
@@ -512,7 +561,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
         }
     }
     // Every forged token, before the plan is shown or a byte is sent.
-    hold(&forged)?;
+    hold(&forged, ATTACK)?;
     let estimate = 3 * CONTROLS + cases.len() as u64;
     let units_left = ctx.jobs.plan(estimate, Some(estimate)).ceiling_left;
     let path = shown(&target_text, PATH_SHOWN);
@@ -641,7 +690,7 @@ fn planned_reply(mut out: TokenAttacked) -> Reply<TokenAttacked> {
     reply
 }
 
-fn start_error(e: &StartError) -> CommandError {
+pub(crate) fn start_error(e: &StartError) -> CommandError {
     CommandError::new(e.class(), e.reason(), e.to_string()).with_failure_fix(&e)
 }
 

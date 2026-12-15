@@ -890,3 +890,279 @@ fn a_spent_pass_sends_nothing_further() {
     );
     contained(&ran, "alg-none");
 }
+
+// ---- bn-2r2w: `token edit|sign --apply`, one send -------------------------------------
+
+use teapot_core::token::sign::{self, Change, Signing, Target as Part};
+use teapot_engine::token_apply::{Applied, Apply, ApplyOutcome, run as apply_run};
+
+/// A user's token, as the row issues it.
+fn user_token() -> String {
+    jwt::issue(PUBLIC_TEST_STRONG_SECRET, "alice", "user", FIXED_NOW)
+}
+
+/// `token`'s claims and header changed by `set` (claims) and `set_header`,
+/// signed with `key` when given: what `token edit|sign` makes.
+fn made(token: &str, set: &[&str], set_header: &[&str], key: Option<&str>) -> String {
+    let mut changes = Vec::new();
+    for (n, text) in set_header.iter().enumerate() {
+        changes.push(Change::set(Part::Header, text, n + 1).expect("change"));
+    }
+    for (n, text) in set.iter().enumerate() {
+        changes.push(Change::set(Part::Claims, text, n + 1).expect("change"));
+    }
+    let signing = key.map(|key| Signing { alg: None, key });
+    sign::make(token, &changes, signing).expect("made").text
+}
+
+/// The send the command plans: `token` in `path`'s request replaced by
+/// `new` (one copy), to `host`.
+fn apply_at(host: &str, path: &str, token: &str, new: &str) -> (Target, Apply) {
+    let request = reference(path, token);
+    let placed = attack::place(&request, token, new);
+    assert_eq!(placed.count, 1, "the token is placed once");
+    let urls: Vec<String> = attack::key_urls(new)
+        .expect("readable")
+        .into_iter()
+        .map(|(_, url)| url)
+        .collect();
+    let target = Target {
+        flow: FlowId(1),
+        destination: Destination {
+            scheme: Scheme::Http,
+            host: host.to_owned(),
+            port: 80,
+        },
+        listed: format!("GET {path}"),
+    };
+    let apply = Apply {
+        message: Message::Request {
+            request: Box::new(placed.request),
+            body: None,
+        },
+        key_urls: urls,
+        inherited: Vec::new(),
+    };
+    (target, apply)
+}
+
+struct AppliedRun {
+    done: ApplyOutcome,
+    outcome: JobOutcome,
+}
+
+/// Runs `apply` in a job of one request, as the command does; `before`
+/// runs first (a stop, a spend), with the job started.
+async fn apply_in_job(
+    cx: &Cx,
+    ctl: &Ctl,
+    target: &Target,
+    apply: &Apply,
+    before: impl FnOnce(&Ctl),
+) -> AppliedRun {
+    let spec = JobSpec::new("token-apply", json!({ "flow": target.flow.0 })).max_requests(1);
+    let job = ctl.jobs.start(cx, spec).await.expect("job");
+    before(ctl);
+    let env = Env {
+        sender: &ctl.sender,
+        matcher: Arc::new(Matcher::bundled().clone()),
+        scope: ctl.scope.clone(),
+    };
+    let done = Box::pin(apply_run(cx, &env, &job.job_ref(), target, apply)).await;
+    let outcome = job.finish(json!({ "sent": done.sent }));
+    AppliedRun { done, outcome }
+}
+
+fn apply_once(seed: u64, ceiling: u64, target: Target, apply: Apply) -> Ran<AppliedRun> {
+    run(seed, ceiling, move |cx, ctl| async move {
+        apply_in_job(&cx, &ctl, &target, &apply, |_| {}).await
+    })
+}
+
+/// The row's own count of the tokens it judged.
+fn judged(row: &str) -> (u64, u64) {
+    let id = row.replace('-', "_");
+    (
+        state::counter(&format!("jwt_{id}_accepted")),
+        state::counter(&format!("jwt_{id}_rejected")),
+    )
+}
+
+const fn status_of(done: &ApplyOutcome) -> Option<u16> {
+    match done.applied {
+        Applied::Answered { status, .. } => status,
+        _ => None,
+    }
+}
+
+/// A token re-signed with the row's own secret after `/role` is set to
+/// admin is taken by the correct verifier; the same edit unsigned is
+/// refused by it and taken by the row that never checks signatures. Each
+/// is exactly one request at the row, and one flow, tagged.
+#[test]
+fn an_applied_token_is_one_request_and_the_row_judges_it() {
+    let _turn = crate::testbed_spa::turn();
+    let token = user_token();
+    let signed = made(
+        &token,
+        &[r#"/role="admin""#],
+        &[],
+        Some(PUBLIC_TEST_STRONG_SECRET),
+    );
+    let unsigned = made(&token, &[r#"/role="admin""#], &[], None);
+    for (n, (row, new, want, counts)) in [
+        ("no-sig-control", &signed, 200, (1, 0)),
+        ("no-sig-control", &unsigned, 401, (0, 1)),
+        ("no-sig", &unsigned, 200, (1, 0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state::reset();
+        let (target, apply) = apply_at(APP, &format!("/app/jwt/{row}/admin"), &token, new);
+        let ran = apply_once(20 + n as u64, CEILING, target, apply);
+        let done = &ran.out.done;
+        assert_eq!(done.sent, 1, "{row}: {done:?}");
+        assert_eq!(status_of(done), Some(want), "{row}: {done:?}");
+        assert_eq!(judged(row), counts, "{row}");
+        assert_eq!((ran.app, ran.other), (1, 0), "{row}");
+        assert_eq!(ran.out.outcome.counters.sent, 1);
+        assert_eq!(ran.flows.len(), 1, "one flow");
+        let flow = &ran.flows[0];
+        assert_eq!(flow.origin, Origin::Replay);
+        // The parent link is checked by the CLI test (the lab's store has
+        // no flow 1, and keeps no link to a flow it lacks).
+        assert!(
+            flow.annotations.tags.contains("token-apply"),
+            "{:?}",
+            flow.annotations
+        );
+    }
+}
+
+/// A key URL of the made token that is not in scope when the send's turn
+/// comes is never put on the wire: blocked, with the reason that says
+/// whether the token taken had it.
+#[test]
+fn an_off_scope_key_url_is_blocked_at_the_send() {
+    let _turn = crate::testbed_spa::turn();
+    let token = user_token();
+    let off = format!("http://{OTHER}{OPERATOR_JWKS}");
+    let new = made(
+        &token,
+        &[],
+        &[&format!(r#"/jku="{off}""#)],
+        Some(PUBLIC_TEST_STRONG_SECRET),
+    );
+    for (n, inherited, want) in [
+        (0, false, "key-url-off-scope"),
+        (1, true, "inherited-key-url-off-scope"),
+    ] {
+        let (target, mut apply) = apply_at(APP, "/app/jwt/no-sig-control/whoami", &token, &new);
+        if inherited {
+            apply.inherited = apply.key_urls.clone();
+        }
+        let ran = apply_once(30 + n, CEILING, target, apply);
+        let done = &ran.out.done;
+        assert_eq!(done.sent, 0);
+        assert!(
+            matches!(&done.applied, Applied::Blocked { reason, .. } if reason == want),
+            "{done:?}"
+        );
+        assert_eq!((ran.app, ran.other), (0, 0));
+        assert_eq!(ran.flows.len(), 0);
+        assert_eq!(state::counter("jwt_operator_jwks"), 0);
+    }
+}
+
+/// A flow whose destination is on the pass but not in scope is refused by
+/// the send path: nothing reaches either testbed.
+#[test]
+fn an_off_scope_target_is_blocked() {
+    let _turn = crate::testbed_spa::turn();
+    let token = user_token();
+    let new = made(
+        &token,
+        &[r#"/role="admin""#],
+        &[],
+        Some(PUBLIC_TEST_STRONG_SECRET),
+    );
+    let (target, apply) = apply_at(OTHER, "/app/jwt/no-sig-control/admin", &token, &new);
+    let ran = apply_once(40, CEILING, target, apply);
+    let done = &ran.out.done;
+    assert_eq!(done.sent, 0);
+    assert!(matches!(done.applied, Applied::Blocked { .. }), "{done:?}");
+    assert_eq!((ran.app, ran.other), (0, 0));
+    assert!(
+        ran.flows.iter().all(|f| f.response.is_none()),
+        "{:?}",
+        ran.flows.len()
+    );
+}
+
+/// A stop given once the job started, and a pass whose one unit is spent,
+/// each leave the send blocked: nothing more at the peer.
+#[test]
+fn a_stop_or_a_spent_pass_sends_nothing() {
+    let _turn = crate::testbed_spa::turn();
+    let token = user_token();
+    let new = made(
+        &token,
+        &[r#"/role="admin""#],
+        &[],
+        Some(PUBLIC_TEST_STRONG_SECRET),
+    );
+    let path = "/app/jwt/no-sig-control/admin";
+    // The stop.
+    let (target, apply) = apply_at(APP, path, &token, &new);
+    let ran = run(50, CEILING, move |cx, ctl| async move {
+        apply_in_job(&cx, &ctl, &target, &apply, |ctl| {
+            ctl.stop.stop(StopReason::Operator, "teapot stop");
+        })
+        .await
+    });
+    let done = &ran.out.done;
+    assert_eq!(done.sent, 0, "{done:?}");
+    assert!(
+        matches!(&done.applied, Applied::Blocked { reason, .. } if reason == "stopped"),
+        "{done:?}"
+    );
+    assert_eq!((ran.app, ran.other), (0, 0));
+    // The spent pass: a ceiling of one request, the first apply spends it.
+    state::reset();
+    let (target, apply) = apply_at(APP, path, &token, &new);
+    let ran = run(51, 1, move |cx, ctl| async move {
+        let first = apply_in_job(&cx, &ctl, &target, &apply, |_| {}).await;
+        let second = apply_in_job(&cx, &ctl, &target, &apply, |_| {}).await;
+        (first, second)
+    });
+    let (first, second) = &ran.out;
+    assert_eq!(first.done.sent, 1, "{:?}", first.done);
+    assert_eq!(second.done.sent, 0, "{:?}", second.done);
+    assert!(
+        matches!(&second.done.applied, Applied::Blocked { .. }),
+        "{:?}",
+        second.done
+    );
+    assert_eq!(ran.app, 1, "the second send never reached the peer");
+    assert_eq!(judged("no-sig-control"), (1, 0));
+}
+
+/// An accepted token on the redirect route gets its 302, and the landing
+/// route is never asked.
+#[test]
+fn an_applied_token_follows_no_redirect() {
+    let _turn = crate::testbed_spa::turn();
+    let token = user_token();
+    let new = made(
+        &token,
+        &[r#"/role="admin""#],
+        &[],
+        Some(PUBLIC_TEST_STRONG_SECRET),
+    );
+    let (target, apply) = apply_at(APP, "/app/jwt/no-sig-control/redirect", &token, &new);
+    let ran = apply_once(60, CEILING, target, apply);
+    assert_eq!(status_of(&ran.out.done), Some(302), "{:?}", ran.out.done);
+    assert_eq!(ran.app, 1);
+    assert_eq!(state::counter("jwt_landing"), 0);
+}

@@ -16,6 +16,14 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "apply": {
+            "default": null,
+            "description": "Send this stored flow's request once with the made token in place of\nits token (an ID, `@last`, `@-N` or `@sel`). The token is taken from\nit, as --from takes it. Needs --yes, a running engine, and a flow in\nscope.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "from": {
             "default": null,
             "description": "Take the token from this stored flow: an ID, `@last`, `@-N` or\n`@sel`.",
@@ -47,6 +55,11 @@ expression: pretty(schema)
               "string",
               "null"
             ]
+          },
+          "plan": {
+            "default": false,
+            "description": "With --apply: show the destination, the occurrence and the changes,\nand send nothing.",
+            "type": "boolean"
           },
           "set": {
             "default": [],
@@ -100,8 +113,8 @@ expression: pretty(schema)
     "$ref": "#/$defs/TokenSignArgs"
   },
   "command": "token sign",
-  "destructive": 1,
-  "effect": "read-only",
+  "destructive": 2,
+  "effect": "mutating",
   "error": {
     "$defs": {
       "Advice": {
@@ -299,6 +312,17 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "applied": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TokenApplied"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With --apply: the send (then `token` is left out and `header` and\n`claims` are null)."
+          },
           "bytes": {
             "description": "The size of the token's text in bytes.",
             "format": "uint",
@@ -404,6 +428,131 @@ expression: pretty(schema)
           "claims",
           "signature_bytes",
           "bytes"
+        ],
+        "type": "object"
+      },
+      "TokenApplied": {
+        "description": "What `--apply` did, or with `--plan` would do. It holds no token.",
+        "properties": {
+          "destination": {
+            "description": "Where the request goes: the flow's own destination,\n`scheme://host:port`.",
+            "type": "string"
+          },
+          "estimate": {
+            "description": "Requests the send may make (always 1).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flow": {
+            "description": "The flow sent again (the parent of the flow written).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job": {
+            "description": "The job; null with `--plan`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "key_urls": {
+            "description": "The made token's `jku` and `x5u` URLs, each checked against the scope\n(a part that holds a token is `(token)`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "location": {
+            "description": "Where it is, as `token decode` names it.",
+            "type": "string"
+          },
+          "method": {
+            "description": "Its method.",
+            "type": "string"
+          },
+          "occurrence": {
+            "description": "The token's number among the flow's tokens.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outcome": {
+            "description": "`planned` (`--plan`), `sent` or `inconclusive` (module doc; a send\nthat was blocked is an error, exit 4).",
+            "type": "string"
+          },
+          "path": {
+            "description": "Its path and query (at most 200 characters; a part that holds a\ntoken is `(token)`).",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it is inconclusive: `challenged`, `outcome-unknown`, `stopped`,\n`pass-stop`, ... Null otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sent": {
+            "description": "Requests written: 0 or 1.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sent_flow": {
+            "description": "The flow written (a child of `flow`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`planned`, or the job's end state.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Its answer's status. Not judged: whether the server took the token\nis for you to read.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "units_left": {
+            "description": "Units of the pass's `requests` ceiling left; null when the pass has\nno `requests` ceiling.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "within_ceiling": {
+            "description": "Whether the one request fits the ceiling left; null when not\nmetered.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "outcome",
+          "state",
+          "flow",
+          "destination",
+          "method",
+          "path",
+          "occurrence",
+          "location",
+          "key_urls",
+          "estimate",
+          "sent"
         ],
         "type": "object"
       },

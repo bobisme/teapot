@@ -1204,14 +1204,79 @@ fn params_discover_case(lab: &mut CommandContainment) {
 /// one through the configured impersonate route, then exit 3.
 #[cfg(feature = "impersonate")]
 fn token_attack_case(lab: &mut CommandContainment) {
+    let (flow, token) = token_flow(lab, "m6-containment");
+    let value = lab.command(
+        "token.attack",
+        &["token", "attack", &flow, "--accept-status", "200"],
+        &[3],
+    );
+    assert_eq!(value["attacked"]["sent"], 9, "{value:#}");
+    assert!(!value.to_string().contains(&token), "{value:#}");
+}
+
+/// bn-2r2w: `token edit --apply` and `token sign --apply` send one replay
+/// of the same flow with the made token in place, through the configured
+/// impersonate route. The answer holds no token: neither the made one nor
+/// the one taken from the flow, nor the signing key.
+#[cfg(feature = "impersonate")]
+fn token_edit_case(lab: &mut CommandContainment) {
+    let (flow, token) = token_flow(lab, "m6-containment-edit");
+    let value = lab.command(
+        "token.edit",
+        &[
+            "token",
+            "edit",
+            "--apply",
+            &flow,
+            "--set",
+            "/role=\"admin\"",
+            "--yes",
+        ],
+        &[0],
+    );
+    assert_eq!(value["token"]["applied"]["outcome"], "sent", "{value:#}");
+    assert_eq!(value["token"]["applied"]["sent"], 1, "{value:#}");
+    assert!(!value.to_string().contains(&token), "{value:#}");
+}
+
+#[cfg(feature = "impersonate")]
+fn token_sign_case(lab: &mut CommandContainment) {
+    use teapot_testbed::endpoints::app::jwt::PUBLIC_TEST_STRONG_SECRET;
+    let (flow, token) = token_flow(lab, "m6-containment-sign");
+    let key = lab.world.root().join("m6-containment-key.txt");
+    fs::write(&key, PUBLIC_TEST_STRONG_SECRET).expect("key file");
+    let key_arg = format!("@{}", key.to_string_lossy());
+    let value = lab.command(
+        "token.sign",
+        &[
+            "token",
+            "sign",
+            "--apply",
+            &flow,
+            "--set",
+            "/role=\"admin\"",
+            "--key",
+            &key_arg,
+            "--yes",
+        ],
+        &[0],
+    );
+    assert_eq!(value["token"]["applied"]["outcome"], "sent", "{value:#}");
+    assert_eq!(value["token"]["applied"]["sent"], 1, "{value:#}");
+    let text = value.to_string();
+    assert!(!text.contains(&token), "{value:#}");
+    assert!(!text.contains(PUBLIC_TEST_STRONG_SECRET), "{value:#}");
+}
+
+/// Imports a flow to the containment route carrying a bearer token for
+/// `subject`, and returns the flow id and the token. Each case needs its own
+/// subject: a token an earlier case sent is held by the engine's masker, so
+/// a second import of it is stored withheld.
+#[cfg(feature = "impersonate")]
+fn token_flow(lab: &CommandContainment, subject: &str) -> (String, String) {
     use teapot_testbed::endpoints::app::challenge::FIXED_NOW;
     use teapot_testbed::endpoints::app::jwt::{PUBLIC_TEST_STRONG_SECRET, issue};
-    let token = issue(
-        PUBLIC_TEST_STRONG_SECRET,
-        "m6-containment",
-        "user",
-        FIXED_NOW,
-    );
+    let token = issue(PUBLIC_TEST_STRONG_SECRET, subject, "user", FIXED_NOW);
     let port = lab.world.testbed().http_addr().port();
     let url = format!("http://{HOST}:{port}/hello?page=token");
     let har = serde_json::json!({"log": {"version": "1.2", "creator": {"name": "m6"}, "entries": [{
@@ -1235,13 +1300,7 @@ fn token_attack_case(lab: &mut CommandContainment) {
         .as_u64()
         .expect("imported flow")
         .to_string();
-    let value = lab.command(
-        "token.attack",
-        &["token", "attack", &flow, "--accept-status", "200"],
-        &[3],
-    );
-    assert_eq!(value["attacked"]["sent"], 9, "{value:#}");
-    assert!(!value.to_string().contains(&token), "{value:#}");
+    (flow, token)
 }
 
 #[cfg(feature = "impersonate")]
@@ -1379,6 +1438,15 @@ const COMMAND_CASES: &[CommandCase] = &[
     CommandCase {
         command: "token.attack",
         run: token_attack_case,
+    },
+    // bn-2r2w.
+    CommandCase {
+        command: "token.edit",
+        run: token_edit_case,
+    },
+    CommandCase {
+        command: "token.sign",
+        run: token_sign_case,
     },
     CommandCase {
         command: "findings.repro",

@@ -1664,6 +1664,18 @@ const COVERAGE: &[(&str, &str, &str)] = &[
         "teapot-engine/tests/lab/m6_5_token_attack.rs",
         "a_stop_sends_nothing_further",
     ),
+    // bn-2r2w: one replay, one unit of a ceiling-1 job; a stop and a spent
+    // pass send nothing, counted at the peer.
+    (
+        "token.edit",
+        "teapot-engine/tests/lab/m6_5_token_attack.rs",
+        "a_stop_or_a_spent_pass_sends_nothing",
+    ),
+    (
+        "token.sign",
+        "teapot-engine/tests/lab/m6_5_token_attack.rs",
+        "a_stop_or_a_spent_pass_sends_nothing",
+    ),
 ];
 
 #[test]

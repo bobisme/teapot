@@ -12,14 +12,17 @@
 //! written anywhere. Every wire-derived string of the reply goes through
 //! `select` as `token decode`'s do: `alg` through `alg_label`, a path
 //! through `wire_label`, the header and claims through `withhold_tokens`.
+//!
+//! `--apply FLOW` (bn-2r2w) is [`super::token_apply`], on the engine only;
+//! the offline handlers refuse it (exit 2).
 
-use std::future::Future;
 use std::path::PathBuf;
 
+use teapot_api::commands::token::TokenInput;
 use teapot_api::commands::token::reasons as token_reasons;
 use teapot_api::commands::token_edit::{
-    EDITED, MadeToken, SIGNED, TokenChange, TokenChanges, TokenEdit, TokenEditArgs, TokenSign,
-    TokenSignArgs, UNCHANGED, reasons,
+    Applying, EDITED, MadeToken, SIGNED, TokenChange, TokenChanges, TokenEdit, TokenEditArgs,
+    TokenSign, TokenSignArgs, UNCHANGED, reasons,
 };
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Handler, Reply, clipped_for_record,
@@ -182,7 +185,7 @@ fn from_flow(out: &mut MadeToken, advice: &mut Vec<Advice>, origin: Origin) {
 
 /// The reply for a made token; with `path`, the token goes to that file
 /// alone.
-fn reply(
+pub(crate) fn reply(
     taken: Taken,
     made: &Made,
     changes: &[Change<'_>],
@@ -218,6 +221,7 @@ fn reply(
         bytes: made.text.len(),
         path: None,
         mode: None,
+        applied: None,
     };
     let mut advice = vec![Advice::new(AdviceLevel::Warn, kind, trust)];
     from_flow(&mut out, &mut advice, taken.origin);
@@ -250,10 +254,27 @@ fn reply(
     Ok(reply)
 }
 
-async fn edit(
-    ctx: &(impl ProjectCtx + Settle),
-    args: TokenEditArgs,
-) -> Result<Reply<MadeToken>, CommandError> {
+/// One `token edit` or `token sign` call, its flags read: what a plain call
+/// and `--apply` both start from.
+pub(crate) struct Making<'a> {
+    /// Where the token comes from.
+    pub(crate) input: TokenInput<'a>,
+    /// The changes, in the order they apply.
+    pub(crate) changes: Vec<Change<'a>>,
+    /// `token sign`'s algorithm and key.
+    pub(crate) signing: Option<Signing<'a>>,
+    /// `--output`, absolute.
+    pub(crate) path: Option<PathBuf>,
+    /// `--apply` and `--plan`.
+    pub(crate) applying: Applying<'a>,
+    /// The fix of a usage error.
+    pub(crate) fix: &'static str,
+}
+
+fn edit_making<'a>(
+    ctx: &impl ProjectCtx,
+    args: &'a TokenEditArgs,
+) -> Result<Making<'a>, CommandError> {
     let given = args.changes();
     if given.is_empty() {
         return Err(CommandError::usage(
@@ -268,15 +289,20 @@ async fn edit(
         .as_deref()
         .map(|p| output_path(ctx, p, EDIT_FIX))
         .transpose()?;
-    let taken = take(ctx, args.input()).await?;
-    let made = sign::make(&taken.text, &changes, None).map_err(|e| make_error(&e, EDIT_FIX))?;
-    reply(taken, &made, &changes, path)
+    Ok(Making {
+        input: args.input(),
+        changes,
+        signing: None,
+        path,
+        applying: args.applying(),
+        fix: EDIT_FIX,
+    })
 }
 
-async fn sign(
-    ctx: &(impl ProjectCtx + Settle),
-    args: TokenSignArgs,
-) -> Result<Reply<MadeToken>, CommandError> {
+fn sign_making<'a>(
+    ctx: &impl ProjectCtx,
+    args: &'a TokenSignArgs,
+) -> Result<Making<'a>, CommandError> {
     let chosen = args
         .alg
         .as_deref()
@@ -292,37 +318,93 @@ async fn sign(
         .as_deref()
         .map(|p| output_path(ctx, p, SIGN_FIX))
         .transpose()?;
-    let taken = take(ctx, args.input()).await?;
-    let signing = Signing {
-        alg: chosen,
-        key: args.key.expose(),
-    };
-    let made =
-        sign::make(&taken.text, &changes, Some(signing)).map_err(|e| make_error(&e, SIGN_FIX))?;
-    reply(taken, &made, &changes, path)
+    Ok(Making {
+        input: args.input(),
+        changes,
+        signing: Some(Signing {
+            alg: chosen,
+            key: args.key.expose(),
+        }),
+        path,
+        applying: args.applying(),
+        fix: SIGN_FIX,
+    })
 }
 
-macro_rules! handlers {
-    ($ctx:ty) => {
-        impl Handler<$ctx> for TokenEdit {
-            fn run(
-                ctx: &$ctx,
-                args: TokenEditArgs,
-            ) -> impl Future<Output = Result<Reply<MadeToken>, CommandError>> + Send {
-                edit(ctx, args)
-            }
-        }
-
-        impl Handler<$ctx> for TokenSign {
-            fn run(
-                ctx: &$ctx,
-                args: TokenSignArgs,
-            ) -> impl Future<Output = Result<Reply<MadeToken>, CommandError>> + Send {
-                sign(ctx, args)
-            }
-        }
-    };
+/// A plain call: the token made, nothing sent.
+async fn made(
+    ctx: &(impl ProjectCtx + Settle),
+    making: Making<'_>,
+) -> Result<Reply<MadeToken>, CommandError> {
+    if making.applying.plan {
+        return Err(CommandError::usage(
+            registry_reason::INVALID_ARGUMENTS,
+            "--plan shows what --apply FLOW would send; it goes with --apply",
+        )
+        .with_fix(making.fix));
+    }
+    let taken = take(ctx, making.input).await?;
+    let made = sign::make(&taken.text, &making.changes, making.signing)
+        .map_err(|e| make_error(&e, making.fix))?;
+    reply(taken, &made, &making.changes, making.path)
 }
 
-handlers!(Offline);
-handlers!(EngineCtx);
+/// Offline: `--apply` sends, and only the engine sends.
+async fn offline(
+    ctx: &Offline,
+    making: Result<Making<'_>, CommandError>,
+) -> Result<Reply<MadeToken>, CommandError> {
+    let making = making?;
+    if making.applying.flow.is_some() {
+        return Err(CommandError::system(
+            "engine-not-running",
+            "--apply sends the flow's request, and only a running engine sends; none runs for this project (without --apply nothing is sent and no engine is needed)",
+        )
+        .with_fix("teapot proxy start"));
+    }
+    made(ctx, making).await
+}
+
+/// On the engine: `--apply` sends ([`super::token_apply`]).
+async fn engine(
+    ctx: &EngineCtx,
+    making: Result<Making<'_>, CommandError>,
+) -> Result<Reply<MadeToken>, CommandError> {
+    let making = making?;
+    if making.applying.flow.is_some() {
+        return super::token_apply::apply(ctx, making).await;
+    }
+    made(ctx, making).await
+}
+
+impl Handler<Offline> for TokenEdit {
+    async fn run(ctx: &Offline, args: TokenEditArgs) -> Result<Reply<MadeToken>, CommandError> {
+        offline(ctx, edit_making(ctx, &args)).await
+    }
+}
+
+impl Handler<Offline> for TokenSign {
+    async fn run(ctx: &Offline, args: TokenSignArgs) -> Result<Reply<MadeToken>, CommandError> {
+        offline(ctx, sign_making(ctx, &args)).await
+    }
+}
+
+impl Handler<EngineCtx> for TokenEdit {
+    async fn run(ctx: &EngineCtx, args: TokenEditArgs) -> Result<Reply<MadeToken>, CommandError> {
+        engine(ctx, edit_making(ctx, &args)).await
+    }
+
+    fn confirm_detail(_ctx: &EngineCtx, args: &TokenEditArgs) -> Option<String> {
+        super::token_apply::confirm_detail(args.applying(), args.occurrence)
+    }
+}
+
+impl Handler<EngineCtx> for TokenSign {
+    async fn run(ctx: &EngineCtx, args: TokenSignArgs) -> Result<Reply<MadeToken>, CommandError> {
+        engine(ctx, sign_making(ctx, &args)).await
+    }
+
+    fn confirm_detail(_ctx: &EngineCtx, args: &TokenSignArgs) -> Option<String> {
+        super::token_apply::confirm_detail(args.applying(), args.occurrence)
+    }
+}

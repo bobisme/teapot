@@ -93,3 +93,5 @@ pub mod params_discover;
 // flow that it and `params discover` share.
 pub mod job_send;
 pub mod token_attack;
+// bn-2r2w: the one send of `token edit|sign --apply`.
+pub mod token_apply;

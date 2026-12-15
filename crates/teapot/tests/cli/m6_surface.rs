@@ -33,7 +33,8 @@ pub const SURFACES: &[&Surface] = &[
     &crate::m6_5_token_crack::SURFACE,
     // bn-1hvi: token attack (`m6_5_token_attack.rs`).
     &crate::m6_5_token_attack::SURFACE,
-    // bn-2r2w: token --apply.
+    // bn-2r2w: token --apply: in bn-2znx's surface, whose commands it
+    // extends (`m6_5_token_apply.rs`).
     // bn-i3c1: baselines save|list|show|export|import.
     &crate::m6_5_baselines::SURFACE,
     // bn-3rkk: baselines diff.

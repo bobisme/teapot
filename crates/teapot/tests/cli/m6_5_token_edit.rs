@@ -48,6 +48,16 @@ pub const SURFACE: Surface = Surface {
             "teapot token sign --from @last --key @secret.txt --output /tmp/token.txt",
             1,
         ),
+        // bn-2r2w: --apply sends, and no engine runs offline.
+        (
+            "teapot token edit --apply 412 --set '/role=\"admin\"' --plan",
+            2,
+        ),
+        // No such key file: refused before the engine is asked.
+        (
+            "teapot token sign --apply 412 --set '/role=\"admin\"' --key @secret.txt --yes",
+            1,
+        ),
     ],
     shows_captured: &["token.edit", "token.sign"],
     escape_tested_in: &[

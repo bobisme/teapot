@@ -16,6 +16,11 @@ Options:
                                 RS384, RS512, PS256, PS384, PS512, ES256 or
                                 ES384. Default: the token's own `alg`. The
                                 header's `alg` is set to it.
+      --apply <FLOW>            Send this stored flow's request once with the
+                                made token in place of its token (an ID,
+                                `@last`, `@-N` or `@sel`). The token is taken
+                                from it, as --from takes it. Needs --yes, a
+                                running engine, and a flow in scope.
       --from <FLOW>             Take the token from this stored flow: an ID,
                                 `@last`, `@-N` or `@sel`.
       --key <@FILE|-|KEY>       The signing key: `@FILE` (best), `-` for
@@ -28,6 +33,8 @@ Options:
                                 more than one (as `token decode` numbers them).
   -o, --output <FILE>           Write the token to this file, mode 0600, instead
                                 of standard output.
+      --plan                    With --apply: show the destination, the
+                                occurrence and the changes, and send nothing.
       --set <PATH=JSON>         Put a claim before signing: PATH=JSON
                                 (`/role="admin"`). Repeat it.
       --set-header <PATH=JSON>  Put a header field before signing: PATH=JSON
@@ -89,9 +96,37 @@ is valid for your key, which proves nothing about what a server accepts.
 The token goes to standard output alone, or with --output to a file, mode 0600,
 and not into the reply. The key is used for this call only: never stored,
 logged, audited or put in an error; a key on the command line stays in your
-shell history, so prefer @FILE. Nothing is sent and no flow changes.
+shell history, so prefer @FILE.
 
-Read-only; a supplied token needs no project.
+Without --apply nothing is sent and no flow changes: read-only, and a supplied
+token needs no project. --apply FLOW sends FLOW's request once with the made
+token in place of the token taken from it (as --from FLOW takes it; --from, if
+given, names the same flow).
+
+Refused before a send, as token attack refuses: a token not in the request
+(token-not-in-request), not once as its exact text in a header value or the
+target (token-not-placed; a second copy is token-elsewhere), a copy left in any
+view the token search reads (token-in-body, token-elsewhere) or a part it cannot
+read whole (token-unchecked-part), a jku or x5u of the made token not in scope
+(inherited-key-url-off-scope when kept from the token, key-url-off-scope when
+the edit put it there).
+
+So the request sent is the flow's with that one byte range changed. --plan shows
+the destination, the occurrence and the changes and sends nothing; otherwise
+--yes is needed.
+
+The send is one job (kind token-apply, a budget of one request): scope, the
+pass, the window and stop decide, a unit is spent, it goes as recorded (no
+session) to the flow's own destination, follows no redirect, and the flow
+written is a child of FLOW (tag token-apply); FLOW is not changed.
+
+The token taken, the made token and the key are masked in stored flows, the
+audit log, log lines and exports, and the reply holds none of them (no token,
+header or claims).
+
+Outcome sent (exit 0, the status shown and not judged), inconclusive (exit 3:
+written, and a challenge, an answer not whole or a stop), or blocked (exit 4:
+nothing written, the refusal's reason). --apply needs a running engine.
 
 Examples:
   # Sign with an HMAC secret kept in a file
@@ -103,6 +138,9 @@ Examples:
   # The newest flow's token, re-signed, into a private file
   teapot token sign --from @last --key @secret.txt --output /tmp/token.txt
 
+  # Send flow 412 once with its token changed and signed
+  teapot token sign --apply 412 --set '/role="admin"' --key @secret.txt --yes
+
 Agent workflow:
   # Read the token first
   teapot token decode --from 412 --json
@@ -111,5 +149,12 @@ Agent workflow:
   teapot token sign --from 412 --set '/role="admin"' --key @secret.txt --json
   {"token":{"token":"eyJ...","signed":true,"verified":false,"trust":"SIGNED WITH YOUR KEY: ...","alg":"HS256","key":"an HMAC secret of 28 bytes","source":"flow","flow":412,"location":"request header authorization","occurrence":1,"changes":[{"part":"claims","op":"set","path":"/role","by":"you"}],"header":{"alg":"HS256","typ":"JWT"},"claims":{"sub":"alice","role":"admin"},"signature_bytes":32,"bytes":120},"advice":[...]}
 
-Read-only; runs without an engine when none is running.
+  # Send flow 412 once with it
+  teapot token sign --apply 412 --set '/role="admin"' --key @secret.txt --yes --json
+
+  # Read the answer
+  teapot flows show @last
+
+Changes state; runs without an engine when none is running.
+Destructive (level 2): confirm with --yes when not at a terminal.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

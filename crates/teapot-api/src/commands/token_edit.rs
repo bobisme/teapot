@@ -3,8 +3,8 @@
 //! `teapot_engine::commands::token_edit`; the editing and signing are
 //! `teapot_core::token::sign`.
 //!
-//! Owner: bn-2znx (notes/m6-5-layout.md). bn-2r2w adds `--apply FLOW` to
-//! these arguments.
+//! Owner: bn-2znx (notes/m6-5-layout.md). bn-2r2w adds `--apply FLOW`
+//! (below).
 //!
 //! # Input
 //!
@@ -35,6 +35,49 @@
 //! or with `--output FILE` in that file alone, mode 0600, and not in the
 //! reply. No error holds a byte of the token, a value or the key. The key
 //! is used for the one call and never stored.
+//!
+//! # `--apply FLOW` (bn-2r2w)
+//!
+//! Sends FLOW's request once with the made token in place of the token
+//! taken from it. Without `--apply` nothing is sent. The token is FLOW's,
+//! chosen as `token decode --from FLOW` chooses it (`--occurrence N` when
+//! it holds several); `--from`, if given, must name the same flow, and a
+//! TOKEN given as text is refused. Before any output (a refusal and
+//! `--plan` too) the token taken, the made token and the key are registered
+//! with the literal masker, as `token attack` registers its own.
+//!
+//! The checks before a send are `token attack`'s, with its reason words:
+//! the token must be in the request (`token-not-in-request`), as its exact
+//! text in one header value or in the target, once (`token-not-placed`; a
+//! second exact copy is `token-elsewhere`); once that one byte range is
+//! replaced, the token search finds no other copy in any view it reads
+//! (`token-in-body`, `token-elsewhere`) and reads every part whole
+//! (`token-unchecked-part`). So the request sent is the flow's
+//! (`replay_source`) with that one range changed. Every `jku` and `x5u`
+//! of the made token is checked against the scope when the plan is made
+//! (`inherited-key-url-off-scope` for one kept from the token taken,
+//! `key-url-off-scope` for one the edit put there) and again just before
+//! the send.
+//!
+//! `--plan` shows the destination, the occurrence and the changes (field
+//! names, never a token) and sends nothing. Without `--plan` the call needs
+//! `--yes` (or a yes at the terminal). The send is one job of kind
+//! [`JOB_KIND`] with a budget of one request: admitted by the job (scope,
+//! the pass, the window, stop), sent as recorded (no session) to the flow's
+//! own destination through the session sender, with origin `replay`, the
+//! tag [`TAG`] and FLOW as its parent, following no redirect. The reply
+//! holds no token: [`MadeToken::token`], `header` and `claims` are empty;
+//! run the command without `--apply` to read them.
+//!
+//! | Outcome | Exit | When |
+//! |---|---|---|
+//! | `planned` | 0 | `--plan` |
+//! | `sent` | 0 | the request was written and its answer came whole; the status is in the result, not judged |
+//! | `inconclusive` | 3 | the request was written and its answer tells nothing: a challenge, an answer not whole, a stop in flight |
+//! | blocked | 4 | nothing was written: the reason is the refusal's (`out-of-scope`, `pass-stop`, `stopped`, `key-url-off-scope`, ...) |
+//!
+//! A refusal before the plan is exit 1 (the reasons above), as in `token
+//! attack`.
 
 use std::io::Read;
 
@@ -45,8 +88,8 @@ use teapot_core::token::sign::MAX_KEY_TEXT;
 
 use super::token::{self, TokenInput};
 use crate::registry::{
-    ArgHint, Command, CommandError, CommandSpec, Example, PathForm, Redaction, Secret, ValueHint,
-    reason as registry_reason,
+    ArgHint, Command, CommandError, CommandSpec, Destructive, Effect, Example, PathForm, Redaction,
+    Secret, ValueHint, reason as registry_reason,
 };
 
 /// The dotted name of `token edit`.
@@ -95,6 +138,31 @@ pub mod reasons {
     pub const KEY_TOO_LARGE: &str = "key-too-large";
     /// `--output` cannot be written.
     pub const WRITE_FAILED: &str = "token-write-failed";
+    // bn-2r2w: `--apply`. The words `token attack` uses where the meaning
+    // is the same.
+    pub use crate::commands::token_attack::reasons::{
+        INCONCLUSIVE, INHERITED_KEY_URL_OFF_SCOPE, MASK_FULL, TOKEN_ELSEWHERE, TOKEN_IN_BODY,
+        TOKEN_NOT_IN_REQUEST, TOKEN_NOT_PLACED, TOKEN_UNCHECKED_PART, UNMASKABLE_SECRET,
+    };
+    /// A `jku` or `x5u` the edit put in the made token's header is not in
+    /// scope.
+    pub const KEY_URL_OFF_SCOPE: &str = "key-url-off-scope";
+}
+
+/// The kind of the job `--apply` runs (`jobs.kind`).
+pub const JOB_KIND: &str = "token-apply";
+
+/// The tag on the flow `--apply` sends.
+pub const TAG: &str = "token-apply";
+
+/// The outcomes of `--apply` (module doc).
+pub mod outcomes {
+    /// `--plan`: nothing was sent.
+    pub const PLANNED: &str = "planned";
+    /// Written, and its answer came whole.
+    pub const SENT: &str = "sent";
+    /// Written, and its answer tells nothing.
+    pub const INCONCLUSIVE: &str = "inconclusive";
 }
 
 /// The changes of an edit or a sign (borrowed from its arguments).
@@ -157,6 +225,16 @@ pub struct TokenEditArgs {
     /// Write the token to this file, mode 0600, instead of standard output.
     #[serde(default)]
     pub output: Option<String>,
+    /// Send this stored flow's request once with the made token in place of
+    /// its token (an ID, `@last`, `@-N` or `@sel`). The token is taken from
+    /// it, as --from takes it. Needs --yes, a running engine, and a flow in
+    /// scope.
+    #[serde(default)]
+    pub apply: Option<String>,
+    /// With --apply: show the destination, the occurrence and the changes,
+    /// and send nothing.
+    #[serde(default)]
+    pub plan: bool,
 }
 
 impl TokenEditArgs {
@@ -178,6 +256,15 @@ impl TokenEditArgs {
             unset_header: &self.unset_header,
             set: &self.set,
             unset: &self.unset,
+        }
+    }
+
+    /// The `--apply` of this call.
+    #[must_use]
+    pub fn applying(&self) -> Applying<'_> {
+        Applying {
+            flow: self.apply.as_deref(),
+            plan: self.plan,
         }
     }
 }
@@ -224,6 +311,16 @@ pub struct TokenSignArgs {
     /// Write the token to this file, mode 0600, instead of standard output.
     #[serde(default)]
     pub output: Option<String>,
+    /// Send this stored flow's request once with the made token in place of
+    /// its token (an ID, `@last`, `@-N` or `@sel`). The token is taken from
+    /// it, as --from takes it. Needs --yes, a running engine, and a flow in
+    /// scope.
+    #[serde(default)]
+    pub apply: Option<String>,
+    /// With --apply: show the destination, the occurrence and the changes,
+    /// and send nothing.
+    #[serde(default)]
+    pub plan: bool,
 }
 
 impl TokenSignArgs {
@@ -247,6 +344,93 @@ impl TokenSignArgs {
             unset: &self.unset,
         }
     }
+
+    /// The `--apply` of this call.
+    #[must_use]
+    pub fn applying(&self) -> Applying<'_> {
+        Applying {
+            flow: self.apply.as_deref(),
+            plan: self.plan,
+        }
+    }
+}
+
+/// `--apply FLOW` and `--plan` of a call (borrowed from its arguments).
+#[derive(Debug, Clone, Copy)]
+pub struct Applying<'a> {
+    /// The flow to send again.
+    pub flow: Option<&'a str>,
+    /// Show the send and send nothing.
+    pub plan: bool,
+}
+
+impl Applying<'_> {
+    /// The effect of a call: mutating only when it may send.
+    #[must_use]
+    pub const fn effect(self) -> Effect {
+        if self.flow.is_some() {
+            Effect::Mutating
+        } else {
+            Effect::ReadOnly
+        }
+    }
+
+    /// The level of a call: a send needs a confirmation.
+    #[must_use]
+    pub const fn destructive(self) -> Destructive {
+        if self.flow.is_some() && !self.plan {
+            Destructive::Confirm
+        } else {
+            Destructive::Reversible
+        }
+    }
+}
+
+/// What `--apply` did, or with `--plan` would do. It holds no token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenApplied {
+    /// `planned` (`--plan`), `sent` or `inconclusive` (module doc; a send
+    /// that was blocked is an error, exit 4).
+    pub outcome: String,
+    /// Why it is inconclusive: `challenged`, `outcome-unknown`, `stopped`,
+    /// `pass-stop`, ... Null otherwise.
+    pub reason: Option<String>,
+    /// The job; null with `--plan`.
+    pub job: Option<u64>,
+    /// `planned`, or the job's end state.
+    pub state: String,
+    /// The flow sent again (the parent of the flow written).
+    pub flow: u64,
+    /// Where the request goes: the flow's own destination,
+    /// `scheme://host:port`.
+    pub destination: String,
+    /// Its method.
+    pub method: String,
+    /// Its path and query (at most 200 characters; a part that holds a
+    /// token is `(token)`).
+    pub path: String,
+    /// The token's number among the flow's tokens.
+    pub occurrence: u32,
+    /// Where it is, as `token decode` names it.
+    pub location: String,
+    /// The made token's `jku` and `x5u` URLs, each checked against the scope
+    /// (a part that holds a token is `(token)`).
+    pub key_urls: Vec<String>,
+    /// Requests the send may make (always 1).
+    pub estimate: u64,
+    /// Units of the pass's `requests` ceiling left; null when the pass has
+    /// no `requests` ceiling.
+    pub units_left: Option<u64>,
+    /// Whether the one request fits the ceiling left; null when not
+    /// metered.
+    pub within_ceiling: Option<bool>,
+    /// Requests written: 0 or 1.
+    pub sent: u64,
+    /// The flow written (a child of `flow`).
+    pub sent_flow: Option<u64>,
+    /// Its answer's status. Not judged: whether the server took the token
+    /// is for you to read.
+    pub status: Option<u16>,
 }
 
 /// One change made, as output shows it.
@@ -311,6 +495,10 @@ pub struct MadeToken {
     /// The file's mode, with --output: always `0600`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// With --apply: the send (then `token` is left out and `header` and
+    /// `claims` are null).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<TokenApplied>,
 }
 
 /// The argument hints both commands share, `key` and `alg` aside.
@@ -332,6 +520,8 @@ macro_rules! token_args {
                 .value_name("FILE")
                 .hint(ValueHint::FilePath)
                 .path(PathForm::File),
+            ArgHint::flag("apply").flow().value_name("FLOW"),
+            ArgHint::flag("plan"),
         ]
     };
 }
@@ -366,11 +556,33 @@ impl Command for TokenEdit {
          a header or claims with a key twice (parsers disagree on which wins), nesting past 32 \
          levels, more than 64 changes, more than 16 KiB of new values, a part over 16 KiB or a \
          token over 64 KiB. The token goes to standard output alone (the notes to standard \
-         error), or with --output to a file, mode 0600, and not into the reply. Nothing is \
-         sent and no flow changes. The token is kept out of the audit log, every log line and \
-         every error. Read-only; a supplied token needs no project, and --from works with no \
-         engine running.",
+         error), or with --output to a file, mode 0600, and not into the reply. The token is \
+         kept out of the audit log, every log line and every error. Without --apply nothing is \
+         sent and no flow changes: read-only, a supplied token needs no project, and --from \
+         works with no engine running. --apply FLOW sends FLOW's request once with the made token in place of \
+         the token taken from it (as --from FLOW takes it; --from, if given, names the same \
+         flow). Refused before a send, as token attack refuses: a token not in the request \
+         (token-not-in-request), not once as its exact text in a header value or the target \
+         (token-not-placed; a second copy is token-elsewhere), a copy left in any view the \
+         token search reads (token-in-body, token-elsewhere) or a part it cannot read whole \
+         (token-unchecked-part), a jku or x5u of the made token not in scope \
+         (inherited-key-url-off-scope when kept from the token, key-url-off-scope when the \
+         edit put it there). So the request sent is the flow's with that one byte range \
+         changed. --plan shows the destination, the occurrence and the changes and sends \
+         nothing; otherwise --yes is needed. The send is one job (kind token-apply, a budget of \
+         one request): scope, the pass, the window and stop decide, a unit is spent, it goes as \
+         recorded (no session) to the flow's own destination, follows no redirect, and the \
+         flow written is a child of FLOW (tag token-apply); FLOW is not changed. The token \
+         taken, the made token and the key are masked in stored flows, the audit log, log \
+         lines and exports, and the reply holds none of them (no token, header or claims). \
+         Outcome sent (exit 0, the status shown and not judged), inconclusive (exit 3: written, \
+         and a challenge, an answer not whole or a stop), or blocked (exit 4: nothing written, \
+         the refusal's reason). --apply needs a running engine.",
     )
+    .mutating()
+    .sends()
+    .offline()
+    .destructive(Destructive::Confirm)
     .args(token_args!())
     .document("token")
     .facts_as_lines()
@@ -387,6 +599,10 @@ impl Command for TokenEdit {
             "The newest flow's token, a day longer, into a private file",
             "teapot token edit --from @last --set /exp=4102444800 --output /tmp/token.txt",
         ),
+        Example::new(
+            "What sending flow 412 with the edited token would do",
+            "teapot token edit --apply 412 --set '/role=\"admin\"' --plan",
+        ),
     ])
     .workflow(&[
         Example::new("Read the token first", "teapot token decode --from 412 --json"),
@@ -401,7 +617,23 @@ impl Command for TokenEdit {
             "Sign it with a key you have",
             "teapot token sign --from 412 --set '/role=\"admin\"' --key @secret.txt",
         ),
+        Example::new(
+            "See the send",
+            "teapot token edit --apply 412 --set '/role=\"admin\"' --plan --json",
+        ),
+        Example::new(
+            "Send flow 412 once with it",
+            "teapot token edit --apply 412 --set '/role=\"admin\"' --yes --json",
+        ),
     ]);
+
+    fn effect(args: &TokenEditArgs) -> Effect {
+        args.applying().effect()
+    }
+
+    fn destructive(args: &TokenEditArgs) -> Destructive {
+        args.applying().destructive()
+    }
 }
 
 /// `teapot token sign`.
@@ -436,8 +668,31 @@ impl Command for TokenSign {
          to standard output alone, or with --output to a file, mode 0600, and not into the \
          reply. The key is used for this call only: never stored, logged, audited or put in \
          an error; a key on the command line stays in your shell history, so prefer @FILE. \
-         Nothing is sent and no flow changes. Read-only; a supplied token needs no project.",
+         Without --apply nothing is sent and no flow changes: read-only, and a supplied token \
+         needs no project. --apply FLOW sends FLOW's request once with the made token in place of \
+         the token taken from it (as --from FLOW takes it; --from, if given, names the same \
+         flow). Refused before a send, as token attack refuses: a token not in the request \
+         (token-not-in-request), not once as its exact text in a header value or the target \
+         (token-not-placed; a second copy is token-elsewhere), a copy left in any view the \
+         token search reads (token-in-body, token-elsewhere) or a part it cannot read whole \
+         (token-unchecked-part), a jku or x5u of the made token not in scope \
+         (inherited-key-url-off-scope when kept from the token, key-url-off-scope when the \
+         edit put it there). So the request sent is the flow's with that one byte range \
+         changed. --plan shows the destination, the occurrence and the changes and sends \
+         nothing; otherwise --yes is needed. The send is one job (kind token-apply, a budget of \
+         one request): scope, the pass, the window and stop decide, a unit is spent, it goes as \
+         recorded (no session) to the flow's own destination, follows no redirect, and the \
+         flow written is a child of FLOW (tag token-apply); FLOW is not changed. The token \
+         taken, the made token and the key are masked in stored flows, the audit log, log \
+         lines and exports, and the reply holds none of them (no token, header or claims). \
+         Outcome sent (exit 0, the status shown and not judged), inconclusive (exit 3: written, \
+         and a challenge, an answer not whole or a stop), or blocked (exit 4: nothing written, \
+         the refusal's reason). --apply needs a running engine.",
     )
+    .mutating()
+    .sends()
+    .offline()
+    .destructive(Destructive::Confirm)
     .args(token_args!(
         ArgHint::flag("key").value_name("@FILE|-|KEY"),
         ArgHint::flag("alg").value_name("ALG").words(ALGS),
@@ -457,6 +712,10 @@ impl Command for TokenSign {
             "The newest flow's token, re-signed, into a private file",
             "teapot token sign --from @last --key @secret.txt --output /tmp/token.txt",
         ),
+        Example::new(
+            "Send flow 412 once with its token changed and signed",
+            "teapot token sign --apply 412 --set '/role=\"admin\"' --key @secret.txt --yes",
+        ),
     ])
     .workflow(&[
         Example::new("Read the token first", "teapot token decode --from 412 --json"),
@@ -467,7 +726,20 @@ impl Command for TokenSign {
         .output(
             r#"{"token":{"token":"eyJ...","signed":true,"verified":false,"trust":"SIGNED WITH YOUR KEY: ...","alg":"HS256","key":"an HMAC secret of 28 bytes","source":"flow","flow":412,"location":"request header authorization","occurrence":1,"changes":[{"part":"claims","op":"set","path":"/role","by":"you"}],"header":{"alg":"HS256","typ":"JWT"},"claims":{"sub":"alice","role":"admin"},"signature_bytes":32,"bytes":120},"advice":[...]}"#,
         ),
+        Example::new(
+            "Send flow 412 once with it",
+            "teapot token sign --apply 412 --set '/role=\"admin\"' --key @secret.txt --yes --json",
+        ),
+        Example::new("Read the answer", "teapot flows show @last"),
     ]);
+
+    fn effect(args: &TokenSignArgs) -> Effect {
+        args.applying().effect()
+    }
+
+    fn destructive(args: &TokenSignArgs) -> Destructive {
+        args.applying().destructive()
+    }
 }
 
 /// Resolves `token sign`'s `token` and `key` given as `-` or `@FILE`, as

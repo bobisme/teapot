@@ -609,6 +609,14 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "originated traffic in a job: sends copies of one captured request with candidate names added, to that request's own destination, through the session sender, scope and the pass decide and a unit is spent per request, under the job's budget; stores the flows it sends; changes no pass, scope or policy",
     ),
     // bn-2znx: token edit|sign --output (and --apply of bn-2r2w).
+    (
+        "token.edit",
+        "mutating only with --apply: sends one captured request once with its token edited, to that request's own destination, as recorded, in a job of one request: scope and the pass decide and a unit is spent; stores the flow it sends; changes no pass, scope or policy",
+    ),
+    (
+        "token.sign",
+        "mutating only with --apply: sends one captured request once with its token signed with the operator's key, to that request's own destination, as recorded, in a job of one request: scope and the pass decide and a unit is spent; stores the flow it sends; changes no pass, scope or policy",
+    ),
     // bn-1hvi: token attack.
     (
         "token.attack",

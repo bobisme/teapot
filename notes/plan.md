@@ -1162,6 +1162,7 @@ Blind SSRF, blind XXE and blind command injection only show themselves when the 
 `teapot token` works on a token given as text or taken from a flow (`--from 412`), and `--apply 412` replays that flow with the result.
 
 - **JWT (1.1).** `decode`; `edit` claims and header; `sign` with a supplied key; `crack` an HMAC secret against a word list; `attack` runs the known forgeries against an endpoint and reports which are accepted: `alg: none`, RSA public key used as an HMAC secret, `kid`, `jku` and `x5u` injection, expired token, signature removed.
+  **Done (bn-2r2w):** `edit --apply FLOW` and `sign --apply FLOW` replay the flow once with the new token in that token's exact byte range, through the job send path `token attack` uses, with its location checks, key-URL scope checks and masking. `--plan` shows the destination, the token's place and the changed fields; `--yes` sends. The result is sent (with the status, not judged), inconclusive or blocked.
 - **SAML (M7).** Decode and re-encode (base64 and deflate), edit assertions, strip signatures, and the signature-wrapping variants.
 - **OAuth and OpenID Connect (M7).** Flows are recognised passively and produce leads (no `state`, no PKCE on a public client, token in a URL). Active checks cover `redirect_uri` validation.
 

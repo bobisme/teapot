@@ -265,6 +265,14 @@ mod registry_tests {
             "token.attack",
             "sends one flow's request as recorded with a forged token in place of its own: the token under test is the credential, so no session may replace it or add another (bn-1hvi)",
         ),
+        (
+            "token.edit",
+            "--apply sends one flow's request once as recorded with the edited token in place of its own: that token is the credential, so no session may replace it or add another (bn-2r2w)",
+        ),
+        (
+            "token.sign",
+            "--apply sends one flow's request once as recorded with the signed token in place of its own: that token is the credential, so no session may replace it or add another (bn-2r2w)",
+        ),
     ];
 
     #[test]

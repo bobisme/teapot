@@ -122,6 +122,36 @@ const CASES: &[(&str, &[&str], &[i32])] = &[
         &["token", "attack", "FLOW", "--accept-status", "200"],
         &[0, 3],
     ),
+    // bn-2r2w: the flow carries a bearer token; the edited or signed token
+    // goes in its place in one replay.
+    (
+        "token.edit",
+        &[
+            "token",
+            "edit",
+            "--apply",
+            "FLOW",
+            "--set",
+            "/role=\"admin\"",
+            "--yes",
+        ],
+        &[0],
+    ),
+    (
+        "token.sign",
+        &[
+            "token",
+            "sign",
+            "--apply",
+            "FLOW",
+            "--set",
+            "/role=\"admin\"",
+            "--key",
+            teapot_testbed::endpoints::app::jwt::PUBLIC_TEST_STRONG_SECRET,
+            "--yes",
+        ],
+        &[0],
+    ),
     (
         "authz.compare",
         &[
@@ -152,11 +182,13 @@ pub fn captured(world: &World, case: &str) -> Flow {
         (b"sec-ch-ua-platform".to_vec(), PLATFORM.as_bytes().to_vec()),
         (b"accept".to_vec(), b"text/plain".to_vec()),
     ];
-    if case == "token.attack" {
-        // The token under attack (a testbed token; it signs nothing real).
+    if case.starts_with("token.") {
+        // The token under attack (a testbed token; it signs nothing real),
+        // one per case: a token one case sent is held by the masker, so the
+        // next case could not take it again.
         let token = teapot_testbed::endpoints::app::jwt::issue(
             teapot_testbed::endpoints::app::jwt::PUBLIC_TEST_STRONG_SECRET,
-            "bn2phr",
+            &format!("bn2phr-{case}"),
             "user",
             teapot_testbed::endpoints::app::challenge::FIXED_NOW,
         );

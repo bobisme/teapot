@@ -87,6 +87,8 @@ pub mod token_crack;
 pub mod token_attack;
 // bn-2znx: token edit|sign.
 pub mod token_edit;
+// bn-2r2w: token edit|sign --apply.
+pub mod token_apply;
 pub mod upstream;
 pub(crate) mod writer;
 

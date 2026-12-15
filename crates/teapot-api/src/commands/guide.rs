@@ -1398,6 +1398,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot token attack @last --accept-status 200 --plan",
             ),
             // bn-2r2w: token --apply step.
+            step(
+                "Send the edited or signed token once, in place of the flow's token, to that flow's own endpoint. --plan names the destination, the token's place and the changed fields and sends nothing; nothing is sent without --yes. The answer's status is shown, not judged: blocked exits 4 and inconclusive 3",
+                "teapot token sign --apply @last --set '/role=\"admin\"' --key @secret.txt --plan --json",
+            ),
         ],
     },
     // bn-3ba1: `baselines`.

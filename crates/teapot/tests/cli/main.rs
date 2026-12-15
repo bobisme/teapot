@@ -141,6 +141,8 @@ mod m6_5_token_edit;
 mod m6_5_token_crack;
 // bn-1hvi: token attack.
 mod m6_5_token_attack;
+// bn-2r2w: token edit|sign --apply.
+mod m6_5_token_apply;
 mod owner_watch;
 
 // M6.5 (notes/m6-5-layout.md): one test module per feature or suite.

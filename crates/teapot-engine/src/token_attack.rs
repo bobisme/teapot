@@ -343,7 +343,7 @@ pub fn url_in_scope(scope: &Scope, url: &str) -> Result<bool, CommandError> {
 }
 
 /// Whether every URL of `urls` is in the scope of this moment.
-fn all_in_scope(scope: &ScopeSnapshot, urls: &[String]) -> bool {
+pub(crate) fn all_in_scope(scope: &ScopeSnapshot, urls: &[String]) -> bool {
     let scope = scope.current();
     urls.iter()
         .all(|url| matches!(url_in_scope(&scope, url), Ok(true)))
@@ -362,20 +362,44 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     label: String,
     written: &mut u64,
 ) -> Result<Answer, Stop> {
+    send_as(
+        cx,
+        env,
+        job,
+        target,
+        (message, label),
+        (Origin::TokenAttack, TAG),
+        written,
+    )
+    .await
+    .map_err(Stop::from)
+}
+
+/// [`send_one`] with the origin and tag of the flow written (bn-2r2w:
+/// `token edit|sign --apply` sends by it too): one [`job_send::send`], as
+/// recorded, one request ([`send_options`]); a challenge the matcher knows
+/// marks the answer blocked.
+pub(crate) async fn send_as<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &Env<'_, R, D>,
+    job: &JobRef,
+    target: &Target,
+    (message, label): (Message, String),
+    (origin, tag): (Origin, &'static str),
+    written: &mut u64,
+) -> Result<Answer, Ended> {
     let one = JobSend {
         message,
         parent: target.flow,
         destination: &target.destination,
         listed: &target.listed,
         label,
-        origin: Origin::TokenAttack,
-        tag: TAG,
+        origin,
+        tag,
         session: None,
         options: send_options(),
     };
-    let mut answer = job_send::send(cx, env.sender, job, one, written)
-        .await
-        .map_err(Stop::from)?;
+    let mut answer = job_send::send(cx, env.sender, job, one, written).await?;
     answer.blocked = answer.blocked
         || answer.status.is_some_and(|s| {
             env.matcher

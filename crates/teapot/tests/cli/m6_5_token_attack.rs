@@ -121,7 +121,7 @@ fn reason(value: &Value) -> &str {
 
 /// Imports one flow from a HAR: `method url` with `headers` and `body`,
 /// answered `200` with `answer`. Its ID.
-fn import(
+pub fn import(
     w: &World,
     method: &str,
     url: &str,
@@ -157,7 +157,7 @@ fn import(
 }
 
 /// A flow of `GET /app/jwt/{row}/{route}` carrying `token` as a bearer.
-fn reference(w: &World, row: &str, route: &str, token: &str) -> u64 {
+pub fn reference(w: &World, row: &str, route: &str, token: &str) -> u64 {
     let url = format!("{}/app/jwt/{row}/{route}", w.tb_origin());
     let bearer = format!("Bearer {token}");
     import(w, "GET", &url, &[("Authorization", &bearer)], None, "{}")
@@ -197,7 +197,7 @@ fn named<'a>(v: &'a Value, outcome: &str) -> Vec<&'a str> {
 }
 
 /// Requests the testbed read for `prefix` (`GET /app/jwt/...`).
-fn seen(w: &World, prefix: &str) -> usize {
+pub fn seen(w: &World, prefix: &str) -> usize {
     w.testbed_targets()
         .iter()
         .filter(|t| t.starts_with(prefix))
@@ -205,7 +205,7 @@ fn seen(w: &World, prefix: &str) -> usize {
 }
 
 /// The URL of a testbed route.
-fn tb(w: &World, path: &str) -> String {
+pub fn tb(w: &World, path: &str) -> String {
     format!("{}{path}", w.tb_origin())
 }
 

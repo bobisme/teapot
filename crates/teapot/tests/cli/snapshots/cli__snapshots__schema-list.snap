@@ -1175,16 +1175,16 @@ expression: pretty(&listing)
     },
     {
       "command": "token edit",
-      "destructive": 1,
-      "effect": "read-only",
+      "destructive": 2,
+      "effect": "mutating",
       "name": "token.edit",
       "streaming": false,
       "summary": "Change a JWT's claims or header; the result is unsigned"
     },
     {
       "command": "token sign",
-      "destructive": 1,
-      "effect": "read-only",
+      "destructive": 2,
+      "effect": "mutating",
       "name": "token.sign",
       "streaming": false,
       "summary": "Sign a JWT with a key you supply, after any changes"
