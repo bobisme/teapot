@@ -10,7 +10,7 @@
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +19,8 @@ use std::time::Duration;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use teapot_api::registry::{CommandError, Exit, argv};
-use teapot_oob::server::{self, Config, Limits, StartError};
+use teapot_oob::delegation::SystemResolver;
+use teapot_oob::server::{self, Config, DomainConfig, HttpsConfig, Limits, StartError};
 use teapot_oob::store::{Store, StoreError};
 
 use crate::errors;
@@ -42,7 +43,11 @@ is being tested.
 answered with a fixed `ok`; a request whose first path segment is a minted \
 label is recorded with its raw bytes and their SHA-256) and --api for the \
 clients (HTTPS with a self-signed certificate, pinned by its sha256: \
-fingerprint). `client add` makes a client and prints its secret once.
+fingerprint). With --domain, a label is also matched as the leftmost label \
+of the Host (LABEL.DOMAIN), --dns answers DNS for the domain and records \
+queries for LABEL.DOMAIN, and --https serves the interaction listener over \
+TLS with your certificate. `client add` makes a client and prints its \
+secret once.
 
 These commands never start or reach an engine. See docs/oob.md.";
 
@@ -56,8 +61,21 @@ Limits: 256 connections, a 32 KiB head, a 64 KiB body, 10 s per request, \
 --max-store bytes in all. Past a limit a request is cut or refused and \
 counted, never evicted; GET /v1/health shows every limit.
 
+DNS (--dns, with --domain, --ns and --public-ip): authoritative only, for \
+names at or under the domain; any other name is refused, and the server \
+never asks another server for anyone. A and AAAA answer with --public-ip, \
+the apex answers NS and SOA with --ns. 50 queries a second per source and \
+500 in all; a UDP answer fits 512 bytes. At start and on GET /v1/health (at \
+most once a minute) it asks the system resolver for the domain's NS \
+records and says whether the delegation is right.
+
+HTTPS (--https, with --domain, --https-cert and --https-key): your PEM \
+certificate chain and key. The key must be yours and not readable by group \
+or others (chmod 600). No certificate is made or fetched.
+
 Exit codes: 0 stopped by a signal, 1 a bad flag, 2 the data directory is \
-in use or unsafe, or an address cannot be bound.";
+in use or unsafe, the HTTPS key or certificate is refused, or an address \
+cannot be bound.";
 
 /// The `oob` noun, for help.
 #[must_use]
@@ -115,7 +133,8 @@ pub fn command() -> Command {
                         .value_name("SIZE")
                         .value_parser(parse_size)
                         .help("Most bytes stored, e.g. 512MiB [default: 1GiB]"),
-                ),
+                )
+                .args(domain_args()),
         )
         .subcommand(
             Command::new("client")
@@ -134,6 +153,53 @@ pub fn command() -> Command {
                         .arg(name()),
                 ),
         )
+}
+
+/// The bn-bze7 flags of `serve`: everything under `--domain`.
+fn domain_args() -> [Arg; 7] {
+    [
+        Arg::new("domain")
+            .long("domain")
+            .value_name("NAME")
+            .help("Match LABEL.NAME in Host and DNS (needed by every flag below)"),
+        Arg::new("dns")
+            .long("dns")
+            .value_name("ADDR:PORT")
+            .requires("domain")
+            .value_parser(clap::value_parser!(SocketAddr))
+            .help("The DNS listener, UDP and TCP (needs --ns and --public-ip)"),
+        Arg::new("ns")
+            .long("ns")
+            .value_name("NAME")
+            .action(ArgAction::Append)
+            .requires("dns")
+            .help("A name server of the domain, for the NS and SOA answers (repeatable)"),
+        Arg::new("public-ip")
+            .long("public-ip")
+            .value_name("IP")
+            .action(ArgAction::Append)
+            .requires("dns")
+            .value_parser(clap::value_parser!(IpAddr))
+            .help("The address A and AAAA answers give (repeatable)"),
+        Arg::new("https")
+            .long("https")
+            .value_name("ADDR:PORT")
+            .requires_all(["domain", "https-cert", "https-key"])
+            .value_parser(clap::value_parser!(SocketAddr))
+            .help("The HTTPS interaction listener (needs --https-cert and --https-key)"),
+        Arg::new("https-cert")
+            .long("https-cert")
+            .value_name("FILE")
+            .requires("https")
+            .value_parser(clap::value_parser!(PathBuf))
+            .help("Its PEM certificate chain, leaf first"),
+        Arg::new("https-key")
+            .long("https-key")
+            .value_name("FILE")
+            .requires("https")
+            .value_parser(clap::value_parser!(PathBuf))
+            .help("Its PEM private key: yours, mode 0600"),
+    ]
 }
 
 /// `512MiB`, `1GiB`, `4096`: bytes.
@@ -325,22 +391,49 @@ fn serve(
         public_http: m.get_one::<String>("public-http").cloned(),
         limits,
     };
+    let domain = domain_config(m);
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stop))
             .map_err(|e| CommandError::system("signals-failed", e.to_string()))?;
     }
-    let running = server::start(&config).map_err(|e| match &e {
+    let resolver = Arc::new(SystemResolver::system());
+    let running = server::start_with(&config, domain.as_ref(), resolver).map_err(|e| match &e {
         StartError::Store(s) => store_error(s),
-        StartError::Address { .. } | StartError::SameAddress | StartError::PublicHttp => {
-            CommandError::usage("oob-address", e.to_string())
+        StartError::Address { .. }
+        | StartError::SameAddress
+        | StartError::SameAddresses(..)
+        | StartError::PublicHttp => CommandError::usage("oob-address", e.to_string()),
+        StartError::Domain(_)
+        | StartError::Ns(_)
+        | StartError::PublicIp(_)
+        | StartError::Needs { .. }
+        | StartError::Zone(_) => CommandError::usage("oob-domain", e.to_string()),
+        // The fix is a shell command (chmod, chown), not a teapot one.
+        StartError::Https(h) => {
+            CommandError::system("oob-https-cert", format!("{e}; fix: {}", h.fix()))
         }
         StartError::Bind { .. } => CommandError::system("bind-failed", e.to_string()),
         _ => CommandError::system("oob-start", e.to_string()),
     })?;
+    let text = started_text(&running, data, style);
+    emit(stdout, &text)?;
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    running.shutdown();
+    Ok(())
+}
+
+/// What `serve` prints once it runs.
+fn started_text(running: &server::Server, data: &std::path::Path, style: &Style) -> String {
     let class = |a: SocketAddr| server::class_of(a).as_str();
-    let text = if json(style) {
-        let value = serde_json::json!({
+    let listener = |a: Option<SocketAddr>| {
+        a.map(|a| serde_json::json!({"addr": a.to_string(), "class": class(a)}))
+    };
+    let delegation = running.delegation();
+    if json(style) {
+        let mut value = serde_json::json!({
             "data": data,
             "http": {"addr": running.http().to_string(), "class": class(running.http())},
             "api": {"addr": running.api().to_string(), "class": class(running.api())},
@@ -348,6 +441,13 @@ fn serve(
             "public_http": running.public_http(),
             "warnings": running.warnings(),
         });
+        // bn-bze7: only with --domain, so the bn-gwy8 output is unchanged.
+        if let Some(domain) = running.domain() {
+            value["domain"] = serde_json::json!(domain);
+            value["https"] = serde_json::json!(listener(running.https()));
+            value["dns"] = serde_json::json!(listener(running.dns()));
+            value["delegation"] = serde_json::json!(delegation);
+        }
         format!("{value}\n")
     } else {
         let mut text = format!(
@@ -360,18 +460,67 @@ fn serve(
             running.pin(),
             running.public_http(),
         );
+        if let Some(domain) = running.domain() {
+            let _ = writeln!(text, "domain: {domain} (callbacks: LABEL.{domain})");
+            if let Some(a) = running.https() {
+                let _ = writeln!(text, "https: https://{a} ({})", class(a));
+            }
+            if let Some(a) = running.dns() {
+                let _ = writeln!(text, "dns: {a} udp+tcp ({})", class(a));
+            }
+            if let Some(d) = &delegation {
+                let _ = writeln!(text, "delegation: {}", d.status);
+                for line in d
+                    .problem
+                    .iter()
+                    .chain(d.ns.iter().filter_map(|n| n.problem.as_ref()))
+                {
+                    let _ = writeln!(text, "warning: {line}");
+                }
+                for fix in d
+                    .fix
+                    .iter()
+                    .chain(d.ns.iter().filter_map(|n| n.fix.as_ref()))
+                {
+                    let _ = writeln!(text, "fix: {fix}");
+                }
+            }
+        }
         for warning in running.warnings() {
             let _ = writeln!(text, "warning: {warning}");
         }
         text.push_str("Serving until interrupted (Ctrl-C).\n");
         text
-    };
-    emit(stdout, &text)?;
-    while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(100));
     }
-    running.shutdown();
-    Ok(())
+}
+
+/// `--domain` and the flags under it; `None` without it (clap refuses the
+/// others without it).
+fn domain_config(m: &ArgMatches) -> Option<DomainConfig> {
+    let domain = m.get_one::<String>("domain")?;
+    let https = match (
+        m.get_one::<SocketAddr>("https"),
+        m.get_one::<PathBuf>("https-cert"),
+        m.get_one::<PathBuf>("https-key"),
+    ) {
+        (Some(&addr), Some(cert), Some(key)) => Some(HttpsConfig {
+            addr,
+            cert: cert.clone(),
+            key: key.clone(),
+        }),
+        _ => None,
+    };
+    Some(DomainConfig {
+        dns: m.get_one::<SocketAddr>("dns").copied(),
+        ns: m
+            .get_many::<String>("ns")
+            .map_or_else(Vec::new, |v| v.cloned().collect()),
+        public_ip: m
+            .get_many::<IpAddr>("public-ip")
+            .map_or_else(Vec::new, |v| v.copied().collect()),
+        https,
+        ..DomainConfig::new(domain)
+    })
 }
 
 fn client_add(

@@ -200,3 +200,109 @@ Where the build adds to or departs from sections 1 to 4:
 - **The client side of the pin** is `teapot_oob::cert::PinnedVerifier`
   (`pinned_client_config`): it accepts only the pinned certificate and still
   checks the handshake signature. bn-a4rr can use it.
+
+## 8. As built (bn-bze7)
+
+DNS, label host names, the HTTPS interaction listener and the delegation
+check. Everything here is active only with `--domain`; without it the
+server is section 7's.
+
+- **Flags.** `--domain NAME` (at most 226 characters, so `<label>.NAME`
+  fits a host name), `--dns ADDR` (UDP and TCP on one address; needs `--ns`
+  and `--public-ip`), `--ns NAME` and `--public-ip IP` (repeatable; only with
+  `--dns`; at least one each), `--https ADDR` with `--https-cert` and
+  `--https-key`. The listen addresses follow `--http`'s rules
+  (`teapot_core::listen_addr`, a wildcard only when written out,
+  `IPV6_V6ONLY`), and every TCP listener needs its own address. A
+  `--public-ip` may not be a wildcard. The DNS UDP socket has no
+  `SO_REUSEADDR`. With port 0, the TCP side takes the UDP side's port.
+- **The API.** `server::start` is unchanged; `server::start_with(config,
+  domain, resolver)` adds `DomainConfig` and the delegation check's
+  resolver, so the `Config` struct of bn-gwy8 is unchanged too. `wire` only
+  gains fields and types: `CallbackUrls.host`, `.https`, `.dns`;
+  `Interaction.sni`, `.dns` (`DnsQuestion`), `.note`; `Health.dns`
+  (`DnsHealth`, `DnsQueries`, `Delegation`, `NsCheck`); the listener roles
+  `https` and `dns`, and new limits in the existing list.
+- **Matching.** The leftmost label of a `Host` under the domain (any case,
+  a port and a trailing dot allowed) is the label. If the path carries
+  another one, the `Host` wins and `note` says what the path carried. A
+  `Host` label never minted is unmatched even when the path's is known; a
+  `Host` under the domain whose leftmost label is no label's spelling
+  leaves the path to decide. In DNS, only the leftmost label of the query
+  name counts: `x.<label>.<domain>` is unmatched (a resolver with QNAME
+  minimisation asks `<label>.<domain>` first, which matches).
+- **DNS answers.** Authoritative only, no EDNS. A and AAAA at or under
+  the domain with `--public-ip` (TTL 0, so each lookup reaches the server),
+  NS and SOA at the apex (TTL 300; SOA `hostmaster.<domain>`, serial the
+  start time), an empty `NOERROR` for other types and classes, never
+  `NXDOMAIN`; `REFUSED` outside the domain; `FORMERR` for anything but one
+  question, `NOTIMP` for another opcode; responses, messages under 12 bytes
+  and over 512 are dropped. The question is copied as received. Records
+  are at most 256 bytes (`dns::ANSWER_EXTRA`), checked when `serve` starts:
+  that bounds the TCP answer.
+- **UDP replies are at most twice the query** (and at most 512 bytes), the
+  review round 1 call (th-31x6wp). The first build bounded an answer at the
+  query plus 256 bytes, which let a 28-byte spoofed query reflect 280
+  bytes. `dns::udp_reply` is now the one place the bound is kept: every
+  UDP reply passes it as `serve_udp` sends it, whatever its kind (A, AAAA,
+  NS, SOA, empty `NOERROR`, `REFUSED`, `FORMERR`, `NOTIMP`). A longer one
+  goes out with `TC` and the question alone, which is never longer than the
+  query, and the resolver asks again over TCP, where the whole answer is
+  sent. Why twice: a single A or AAAA answer to a short query fits (the
+  record adds 16 or 28 bytes, and a query naming any name under a domain
+  such as `oob.test` is at least 28 bytes), so the common lookup of a label
+  takes one UDP exchange; larger sets (several addresses, the apex NS and SOA) go to TCP.
+  The query is recorded when it arrives either way, so the TCP retry
+  costs no evidence. The rate bounds stay as they were.
+- **The parser.** `teapot_oob::dns`, written here: no crate in Cargo.lock
+  reads queries server-side or asks for NS records (asupersync's resolver
+  has A, AAAA, MX, SRV and TXT only). Pointers must point strictly back and
+  past the header, 16 at most; a name is at most 255 octets. Tests: every
+  cut of a query, loops, forward and header pointers, long chains, too-long
+  names, and 20 000 seeded random and mutated messages.
+- **Rate bounds.** Fixed one-second windows: 50 a second per IPv4 address
+  or IPv6 /64, 500 in all (`DnsLimits`). Counted before parsing. Past either
+  a query is dropped (TCP: closed) and counted (`dns-per-source`,
+  `dns-global`). The source table holds only admitted sources, so at most
+  500. TCP: 64 connections, 16 queries each, 10 s idle and 10 s per message.
+  The UDP side answers one query at a time, each recorded one written
+  before it is answered, as on HTTP.
+- **Recording.** A DNS interaction has protocol `dns`, empty method, target,
+  head and body, and the `dns` question; `raw` is the DNS message (over TCP
+  without its length). Unknown labels, the apex and names whose leftmost
+  label is no label go the unmatched path (counted per source, first 4 KiB
+  kept). Out-of-zone queries are only counted (`queries.refused`). Every
+  record is charged by the Ledger; a full store refuses and counts under
+  `store-bytes`.
+- **The store** is schema version 2: six nullable columns on
+  `interactions` (`sni`, `dns_name`, `dns_type`, `dns_class`,
+  `dns_transport`, `note`). A version-1 store is migrated in place when it
+  is opened, inside an IMMEDIATE transaction.
+- **HTTPS.** The supplied chain and key are PEM (rustls-pki-types). The key
+  file is checked on the opened file: owned by the server's user, no group
+  or other bits, at most 1 MiB; otherwise `serve` exits 2 with the fix
+  (`chmod 600 FILE`, or the `chown`). rustls refuses a key that does not
+  match the certificate. ring, TLS 1.2 and 1.3, `http/1.1`. The connection
+  cap is `--http`'s value, counted apart (`https-connections`); a handshake
+  that does not end in 10 s is counted (`https-handshake-ms`). A handshake
+  with an SNI label and no request is not recorded.
+- **The delegation check** (`teapot_oob::delegation`) runs only with
+  `--dns`, once after the listeners run (so a working delegation can reach
+  this server) and then from `/v1/health` when the result is a minute old,
+  one at a time. A check has one absolute deadline, 5 s from its start
+  (`DnsLimits::delegation_budget`); every I/O step (the UDP receive, the TCP
+  connect, each partial write, the length read and each partial body read)
+  waits only for the time left until it, and stops when it passes (review
+  th-9u0fde: a per-read timeout let a resolver that sends a byte a second
+  hold the check, and `serve` starting, without end). A TCP answer is at
+  most 8 KiB (`delegation::MAX_TCP_ANSWER`), refused before its body is
+  read. `SystemResolver` reads the `nameserver`
+  lines of `/etc/resolv.conf` (at most three; a file with none is an error,
+  not a guess), asks over UDP from a connected socket with a random id, and
+  over TCP when the answer is truncated. The resolver is a trait, so tests
+  inject one (the server's own loopback listener, or fakes). The result is
+  in `/v1/health` (`dns.delegation`) and in `serve`'s start output; it is
+  not in `teapot oob status` yet: that is a follow-up once bn-a4rr is in.
+- **URLs.** `urls.host` uses the port of `--public-http` (else `--http`),
+  omitted when 80; `urls.https` the bound `--https` port, omitted when 443.
+  There is no `--public-https`.

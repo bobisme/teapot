@@ -17,10 +17,23 @@
 //! - [`wire`]: the API's JSON types, shared with the engine binding
 //!   (bn-a4rr).
 //!
-//! Owner: bn-gwy8.
+//! With `--domain` (bn-bze7, notes/oob-layout.md section 8):
+//!
+//! - [`dns`]: the DNS wire format, bounded: queries read, answers built.
+//! - [`dns_listener`]: the authoritative-only DNS listener (`--dns`), with
+//!   its rate bounds.
+//! - [`delegation`]: the NS delegation check, through an injectable
+//!   resolver.
+//! - [`server`] also matches the label in the `Host` and serves `--https`
+//!   with the operator's certificate ([`cert::supplied_server_config`]).
+//!
+//! Owner: bn-gwy8; the `--domain` part, bn-bze7.
 
 pub mod api;
 pub mod cert;
+pub mod delegation;
+pub mod dns;
+pub mod dns_listener;
 pub mod http;
 pub mod label;
 pub mod secret;

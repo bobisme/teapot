@@ -9,10 +9,12 @@ There is no default public server. A payload host name or URL tells its
 owner which target is being tested, so you run your own on a host you
 control.
 
-What ships now (bn-gwy8): the HTTP interaction listener, the store, the
-clients and labels, and the pinned API. The engine binding (`[oob]` in a
-project, `teapot oob status`, `mint`, `poll`, `export`) is bn-a4rr. DNS, label
-host names and an HTTPS interaction listener are bn-bze7. The design is
+What ships now: the HTTP interaction listener, the store, the clients and
+labels, and the pinned API (bn-gwy8); with `--domain`, label host names, a
+DNS listener, an HTTPS interaction listener with your certificate, and the
+NS delegation check (bn-bze7). The engine binding (`[oob]` in a project,
+`teapot oob status`, `mint`, `poll`, `export`) is bn-a4rr; `teapot oob status`
+does not show the delegation check yet. The design is
 [notes/oob-layout.md](../notes/oob-layout.md).
 
 ## Run it
@@ -27,6 +29,17 @@ destination.
 2. Serve. The targets reach `--http`, the clients reach `--api`:
    `teapot oob serve --data /srv/oob --http 0.0.0.0:80 --api
    203.0.113.5:8443 --public-http http://203.0.113.5`.
+
+With a domain whose name servers point at this host:
+
+3. `teapot oob serve --data /srv/oob --http 0.0.0.0:80 --api 203.0.113.5:8443
+   --public-http http://203.0.113.5 --domain oob.example.net --dns 0.0.0.0:53
+   --ns ns1.oob.example.net --public-ip 203.0.113.5 --https 0.0.0.0:443
+   --https-cert /srv/oob-tls/fullchain.pem --https-key /srv/oob-tls/key.pem`.
+
+   At the registrar of `example.net`, delegate `oob.example.net` to
+   `ns1.oob.example.net` with a glue record `203.0.113.5`. `serve` checks the
+   delegation when it starts, and prints what is wrong and the fix.
 
 `serve` runs in the foreground until Ctrl-C or SIGTERM. It prints the data
 directory, both listeners with their address class (`loopback`, `private`,
@@ -44,6 +57,13 @@ These commands never start or reach an engine, and need no project.
 | `--api ADDR:PORT` | The API listener, HTTPS only. Required. It must differ from `--http`. |
 | `--public-http URL` | The base of the callback URLs, `http://HOST[:PORT]` with no path. Without it the bound `--http` address is used and `serve` and `/v1/health` warn: behind NAT the server cannot know its public address. |
 | `--max-store SIZE` | The most bytes stored, e.g. `512MiB`. Default `1GiB`. |
+| `--domain NAME` | Match a label as the leftmost label of a name under `NAME`, in the `Host` and in DNS. Every flag below needs it; without it none of them is active. At most 226 characters, so that `<label>.NAME` is a host name. |
+| `--dns ADDR:PORT` | The DNS listener, UDP and TCP on this one address. The address rules of `--http` apply. Needs `--ns` and `--public-ip`. |
+| `--ns NAME` | A name server of the domain, repeatable: the apex NS answer. The first is the SOA's primary. Needs `--dns`. |
+| `--public-ip IP` | The address the A or AAAA answer gives for every name at or under the domain, repeatable. Needs `--dns`. Not a wildcard. |
+| `--https ADDR:PORT` | The HTTPS interaction listener. The address rules of `--http` apply. Needs `--https-cert` and `--https-key`. |
+| `--https-cert FILE` | Its certificate chain, PEM, leaf first (for example a `*.oob.example.net` certificate). |
+| `--https-key FILE` | Its private key, PEM. It must belong to the user `serve` runs as and must not be readable by its group or by others (`chmod 600`), or `serve` exits 2 with the fix. No certificate is made or fetched. |
 
 One `serve` per data directory: it holds an exclusive lock, and a second one
 exits 2 (`oob-in-use`).
@@ -82,11 +102,91 @@ recorded:
 
 - its id (a ULID; ids sort in arrival order) and the label;
 - when its first byte arrived, in UTC with microseconds;
-- the source and local address and port, and the protocol (`http`);
+- the source and local address and port, and the protocol (`http`, `https`
+  or `dns`);
 - the method, the target and the `Host`;
 - the head as received and the body (chunk framing removed), each with a
   truncated flag;
-- the raw bytes exactly as read for that request, and their SHA-256.
+- the raw bytes exactly as read for that request, and their SHA-256;
+- over HTTPS, the TLS server name (SNI) the client sent, if any.
+
+### Label host names
+
+With `--domain`, the label can also be the leftmost label of the `Host`:
+`<label>.oob.example.net`, in any case, with or without a port. When the
+path and the `Host` both carry a label and they differ, the interaction is
+recorded under the `Host` label, and its `note` says so. A `Host` under the
+domain whose leftmost label is a label that was never minted is unmatched,
+whatever the path says. A `Host` under the domain whose leftmost label is no
+label (`www.oob.example.net`, or the domain itself) leaves the path to
+decide. Only the `Host` header is read, not the authority of an
+absolute-form target.
+
+### DNS
+
+`--dns` answers for the domain only, and asks no one anything: no
+recursion, no forwarding.
+
+| Query | Answer |
+| --- | --- |
+| A or AAAA, at or under the domain | the `--public-ip` addresses of that family, TTL 0 |
+| NS or SOA at the domain itself | `--ns`; an SOA with the first `--ns` and `hostmaster.<domain>`; TTL 300 |
+| any other type or class at or under the domain | an empty `NOERROR` |
+| any name outside the domain | `REFUSED`, no records |
+| unreadable (two questions, a pointer loop, a cut name) | `FORMERR` (`NOTIMP` for another opcode), a bare header |
+| shorter than a header, longer than 512 bytes, or a response | dropped |
+
+No name under the domain is `NXDOMAIN`. Answers are authoritative (`AA`).
+A query whose leftmost label is a minted label is recorded before it is
+answered, in any case (resolvers mix the case): protocol `dns`, the `dns`
+question (the name as received, type, class, `udp` or `tcp`), the source,
+and the DNS message as received as the raw bytes (over TCP, without its
+two-byte length). Any other query at or under the domain goes the unmatched
+path.
+
+A UDP reply is at most twice the size of the query that caused it, and at
+most 512 bytes. A longer answer is sent with `TC` and the question alone,
+which is never longer than the query, and the resolver asks again over TCP,
+where it gets every record. This holds for every reply over UDP, `REFUSED`,
+`FORMERR` and `NOTIMP` included. So a spoofed UDP query reflects at most
+twice its own size to the address it names. A single A or AAAA answer to a
+short query fits: `x.oob.example.net` asking for AAAA is 35 bytes, and its
+answer with one address is 63. Larger record sets go over TCP. A query for
+a minted label is recorded when it arrives, whichever transport the
+answer then takes. An answer holds at most 256 bytes of records beside the
+question it repeats, and `serve` refuses `--ns` and `--public-ip` lists that
+would make one longer. That bounds the TCP answer; the size bound above is
+what limits reflection over UDP.
+
+### HTTPS
+
+`--https` is the interaction listener over TLS (1.2 or 1.3, `http/1.1`),
+with the certificate and key you give. Requests are matched and answered as
+on `--http`. A connection that ends after the handshake, with no request,
+is not recorded.
+
+### The delegation check
+
+With `--dns`, `serve` asks the system resolver (the `nameserver` lines of
+`/etc/resolv.conf`, at most three) for the NS records of the domain, and
+compares them with `--ns`. It also asks for the A and AAAA records of each
+`--ns` name, and says whether one of them is a `--public-ip` address. It
+checks when it starts, after its listeners run, and again on a
+`/v1/health` request when the last result is more than a minute old. A
+check takes at most 5 s in all: each step of each lookup (the UDP receive,
+the TCP connect, each partial write and read) waits only for the time left
+until that one deadline, so a resolver that answers slowly, or one byte at
+a time, cannot hold `serve` starting or a health request past it. A TCP
+answer longer than 8 KiB is refused before it is read. These lookups are the only DNS queries the server
+sends.
+
+The result is `delegated` (the NS records are exactly `--ns`, in any order
+and case), `not-delegated` (no such domain, no NS records, or other ones: it
+names the ones found, the missing and the extra), or `unresolvable` (no
+answer, and why). Each problem comes with its fix, for example "at the
+registrar or parent zone of oob.example.net, set its NS records to
+ns1.oob.example.net, with glue A/AAAA records for the ones under
+oob.example.net (203.0.113.5)". `serve` prints them when it starts.
 
 Every request gets the same answer: `200`, `text/plain`, `ok`. Nothing of the
 request is ever in it, so the listener is neither a reflection nor an open
@@ -104,10 +204,10 @@ interaction, an unknown one, and a spelling that is neither all get the same
 
 | Endpoint | Returns |
 | --- | --- |
-| `POST /v1/labels` with `{"purpose": "..."}` or an empty body | `201`: the label, the purpose (at most 128 bytes), when it was made, and `urls.http` (`http://<public-http>/<label>/`). At the store cap: `507` with `{"error": "store-full", ...}`, and nothing is written. |
+| `POST /v1/labels` with `{"purpose": "..."}` or an empty body | `201`: the label, the purpose (at most 128 bytes), when it was made, and `urls.http` (`http://<public-http>/<label>/`). With `--domain`, also `urls.host` (`http://<label>.<domain>/`, with the port of `--public-http`, else of `--http`, unless it is 80); with `--https`, `urls.https`; with `--dns`, `urls.dns` (`<label>.<domain>`). At the store cap: `507` with `{"error": "store-full", ...}`, and nothing is written. |
 | `GET /v1/interactions?label=L&since=T&until=T&after=ID&limit=N` | The caller's interactions, oldest first. All parameters are optional. `since` is inclusive and `until` exclusive (RFC 3339; percent-encode a `+`). `limit` is 1 to 1000, default 100. Pass `next_after` as `after` for the next page. `head` and `body` are base64. |
 | `GET /v1/interactions/ID/raw` | The raw bytes, `application/octet-stream`, with their SHA-256 in `teapot-raw-sha256` |
-| `GET /v1/health` | The listeners and their classes, the callback base and warnings, the store use, every limit with how often it was reached, unmatched counts, and the server clock |
+| `GET /v1/health` | The listeners and their classes (`https` and `dns` too, when they run), the callback base and warnings, the store use, every limit with how often it was reached, unmatched counts, and the server clock. With `--domain`, a `dns` section: the domain, the DNS listener's address and class, `--ns`, `--public-ip`, the query counts (answered, refused, malformed, truncated) and the last result of the delegation check. |
 
 The JSON types are `teapot_oob::wire`.
 
@@ -125,6 +225,12 @@ The JSON types are `teapot_oob::wire`.
 | Interactions per label | 1000 | counted, not stored |
 | Store | `--max-store`, default 1 GiB, counting interactions, labels with their purpose, and kept unmatched requests | the write is refused and counted under `store-bytes`, never evicted; a mint gets `507 store-full` |
 | API request | 16 KiB head, 4 KiB body, 10 s, TLS handshake 10 s | `400` or `413`, or closed |
+| HTTPS interactions | 256 connections at once, TLS handshake 10 s, then as HTTP | closed unread, counted |
+| DNS rate | 50 queries a second from one IPv4 address or IPv6 /64, 500 a second in all | dropped unanswered (over TCP, the connection is closed), counted under `dns-per-source` or `dns-global` |
+| DNS query | 512 bytes, one question | dropped and counted under `dns-query-bytes`; more questions get `FORMERR` |
+| DNS over TCP | 64 connections, 16 queries each, 10 s for the next query and 10 s for each one | closed, counted |
+| DNS reply over UDP | twice the query, at most 512 bytes | sent with `TC` and the question alone, counted as `truncated`; the resolver asks over TCP |
+| Delegation check | 5 s in all, one deadline for every step; a TCP answer of at most 8 KiB | `unresolvable`, with why |
 
 `GET /v1/health` lists each limit and how often it was reached: per label and
 store refusals since the data directory was made, the others since this

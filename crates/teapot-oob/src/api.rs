@@ -275,17 +275,23 @@ fn mint(shared: &Shared, client: i64, body: &[u8]) -> Answer {
     );
     match minted {
         Ok(store::Minted::StoreFull) => Answer::store_full(),
-        Ok(store::Minted::Label(label)) => Answer::json(
-            201,
-            &wire::Minted {
-                label: label.to_string(),
-                purpose: request.purpose,
-                created_at: store::rfc3339(now),
-                urls: wire::CallbackUrls {
-                    http: format!("{}/{label}/", shared.public_http),
+        Ok(store::Minted::Label(label)) => {
+            let (host, https, dns) = shared.host_urls(label);
+            Answer::json(
+                201,
+                &wire::Minted {
+                    label: label.to_string(),
+                    purpose: request.purpose,
+                    created_at: store::rfc3339(now),
+                    urls: wire::CallbackUrls {
+                        http: format!("{}/{label}/", shared.public_http),
+                        host,
+                        https,
+                        dns,
+                    },
                 },
-            },
-        ),
+            )
+        }
         Err(e) => failed(&e),
     }
 }
@@ -373,13 +379,10 @@ fn health(shared: &Shared) -> Answer {
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return failed(&e),
     };
     drop(store);
+    // The delegation check may ask the system resolver (at most once a
+    // minute, within its budget); never with the store locked.
+    let dns = dns_health(shared);
     let bound = shared.bound.load(Ordering::Acquire);
-    let listener = |role: &str, addr: SocketAddr| wire::Listener {
-        role: role.to_owned(),
-        addr: addr.to_string(),
-        class: class_of(addr).as_str().to_owned(),
-        bound,
-    };
     let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let limit = |name: &str, value: u64, reached: u64| wire::Limit {
@@ -392,7 +395,7 @@ fn health(shared: &Shared) -> Answer {
         &wire::Health {
             server_time: store::rfc3339(OffsetDateTime::now_utc()),
             started_at: store::rfc3339(shared.started_at),
-            listeners: vec![listener("http", shared.http), listener("api", shared.api)],
+            listeners: listeners(shared, bound),
             public_http: shared.public_http.clone(),
             warnings: shared.warnings.clone(),
             store: usage,
@@ -439,11 +442,134 @@ fn health(shared: &Shared) -> Answer {
                     store::UNMATCHED_SOURCES,
                     load(&c.unmatched_sources),
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(domain_limits(shared))
+            .collect(),
             unmatched: wire::Unmatched {
                 requests: load(&c.unmatched),
                 sources,
             },
+            dns,
         },
     )
+}
+
+/// Every bound listener: `http`, `api`, and `https` and `dns` when they run.
+fn listeners(shared: &Shared, bound: bool) -> Vec<wire::Listener> {
+    let listener = |role: &str, addr: SocketAddr| wire::Listener {
+        role: role.to_owned(),
+        addr: addr.to_string(),
+        class: class_of(addr).as_str().to_owned(),
+        bound,
+    };
+    let mut all = vec![listener("http", shared.http), listener("api", shared.api)];
+    if let Some(domain) = &shared.domain {
+        if let Some((addr, _)) = domain.https {
+            all.push(listener("https", addr));
+        }
+        if let Some(dns) = &domain.dns {
+            all.push(listener("dns", dns.addr));
+        }
+    }
+    all
+}
+
+/// The limits of the bn-bze7 listeners, when they run.
+fn domain_limits(shared: &Shared) -> Vec<wire::Limit> {
+    let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let limit = |name: &str, value: u64, reached: u64| wire::Limit {
+        name: name.to_owned(),
+        value,
+        reached,
+    };
+    let mut out = Vec::new();
+    let Some(domain) = &shared.domain else {
+        return out;
+    };
+    let c = &shared.counters;
+    if domain.https.is_some() {
+        out.push(limit(
+            "https-connections",
+            as_u64(shared.limits.max_connections),
+            load(&c.https_connections),
+        ));
+        out.push(limit(
+            "https-handshake-ms",
+            ms(shared.limits.handshake_timeout),
+            load(&c.https_handshake),
+        ));
+    }
+    if let Some(dns) = &domain.dns {
+        let d = &dns.counters;
+        let l = dns.limits;
+        out.extend([
+            limit(
+                "dns-per-source",
+                u64::from(l.per_source),
+                load(&d.per_source),
+            ),
+            limit("dns-global", u64::from(l.global), load(&d.global)),
+            limit(
+                "dns-query-bytes",
+                as_u64(crate::dns::MAX_QUERY),
+                load(&d.oversized),
+            ),
+            limit(
+                "dns-tcp-connections",
+                as_u64(l.tcp_connections),
+                load(&d.tcp_connections),
+            ),
+            limit(
+                "dns-tcp-queries",
+                as_u64(l.tcp_queries),
+                load(&d.tcp_queries),
+            ),
+            limit("dns-tcp-idle-ms", ms(l.tcp_idle), load(&d.tcp_timeout)),
+        ]);
+    }
+    out
+}
+
+/// The `dns` section of health (bn-bze7).
+fn dns_health(shared: &Shared) -> Option<wire::DnsHealth> {
+    let domain = shared.domain.as_ref()?;
+    let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    let mut health = wire::DnsHealth {
+        domain: domain.name.presentation(),
+        addr: None,
+        class: None,
+        ns: Vec::new(),
+        public_ip: Vec::new(),
+        queries: wire::DnsQueries {
+            answered: 0,
+            refused: 0,
+            malformed: 0,
+            truncated: 0,
+        },
+        delegation: None,
+    };
+    let Some(dns) = &domain.dns else {
+        return Some(health);
+    };
+    let c = &dns.counters;
+    health.addr = Some(dns.addr.to_string());
+    health.class = Some(class_of(dns.addr).as_str().to_owned());
+    health.ns = dns
+        .zone
+        .ns()
+        .iter()
+        .map(crate::dns::Name::presentation)
+        .collect();
+    health.public_ip = dns.public_ip.iter().map(ToString::to_string).collect();
+    health.queries = wire::DnsQueries {
+        answered: load(&c.answered),
+        refused: load(&c.refused),
+        malformed: load(&c.malformed),
+        truncated: load(&c.truncated),
+    };
+    health.delegation = dns.delegations.current();
+    Some(health)
 }

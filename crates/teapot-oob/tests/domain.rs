@@ -1,0 +1,1322 @@
+//! bn-bze7 on loopback: the DNS listener over UDP and TCP, label host names
+//! under `--domain` over HTTP and HTTPS, the supplied certificate and its
+//! key check, the rate and store bounds, and the delegation check with an
+//! injected resolver. Nothing leaves this machine: every resolver here is a
+//! test's, or the server's own listener on loopback.
+
+#![allow(clippy::assert_is_empty, reason = "tests")]
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+use teapot_oob::cert::{Pin, SERVER_NAME, SuppliedError, pinned_client_config};
+use teapot_oob::delegation::{Lookup, Resolve, SystemResolver};
+use teapot_oob::dns::{self, Name};
+use teapot_oob::dns_listener::DnsLimits;
+use teapot_oob::server::{self, Config, DomainConfig, HttpsConfig, Limits, Server, StartError};
+use teapot_oob::store::Store;
+use teapot_oob::wire;
+
+const OK_KEEP: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
+
+/// The second loopback address the target "lives" on.
+const TARGET: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+const OTHER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
+
+const DOMAIN: &str = "oob.test";
+
+/// A resolver that says the domain does not exist, and counts its calls.
+#[derive(Default)]
+struct NoSuch(AtomicU64);
+
+impl Resolve for NoSuch {
+    fn ns(&self, _: &Name, _: Instant) -> Lookup<Vec<Name>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Lookup::NoName
+    }
+    fn addrs(&self, _: &Name, _: Instant) -> Lookup<Vec<IpAddr>> {
+        Lookup::NoName
+    }
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    server: Option<Server>,
+    a: String,
+}
+
+fn domain_config() -> DomainConfig {
+    DomainConfig {
+        dns: Some("127.0.0.1:0".parse().expect("addr")),
+        ns: vec!["ns1.oob.test".to_owned(), "ns2.elsewhere.test".to_owned()],
+        public_ip: vec!["127.0.0.1".parse().expect("ip"), "::1".parse().expect("ip")],
+        ..DomainConfig::new(DOMAIN)
+    }
+}
+
+fn data_dir() -> (tempfile::TempDir, PathBuf, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("oob");
+    let mut store = Store::open(&data, true).expect("store");
+    let a = store
+        .add_client("alpha", time::OffsetDateTime::now_utc())
+        .expect("alpha");
+    (dir, data, a)
+}
+
+fn config(data: &Path, limits: Limits) -> Config {
+    Config {
+        data: data.to_owned(),
+        http: "127.0.0.1:0".parse().expect("addr"),
+        api: "127.0.0.1:0".parse().expect("addr"),
+        public_http: None,
+        limits,
+    }
+}
+
+fn fixture_with(limits: Limits, domain: &DomainConfig, resolver: Arc<dyn Resolve>) -> Fixture {
+    let (dir, data, a) = data_dir();
+    let server = server::start_with(&config(&data, limits), Some(domain), resolver).expect("start");
+    Fixture {
+        dir,
+        server: Some(server),
+        a,
+    }
+}
+
+fn fixture() -> Fixture {
+    fixture_with(
+        Limits::default(),
+        &domain_config(),
+        Arc::new(NoSuch::default()),
+    )
+}
+
+impl Fixture {
+    const fn server(&self) -> &Server {
+        self.server.as_ref().expect("running")
+    }
+
+    fn dns(&self) -> SocketAddr {
+        self.server().dns().expect("dns")
+    }
+
+    fn api(
+        &self,
+        method: &str,
+        target: &str,
+        body: &[u8],
+    ) -> (u16, Vec<u8>, Vec<(String, String)>) {
+        let mut bytes = format!(
+            "{method} {target} HTTP/1.1\r\nHost: oob\r\nAuthorization: Bearer {}\r\n\
+             Content-Length: {}\r\n\r\n",
+            self.a,
+            body.len()
+        )
+        .into_bytes();
+        bytes.extend_from_slice(body);
+        let config = Arc::new(pinned_client_config(self.server().pin()).expect("config"));
+        let name = rustls::pki_types::ServerName::try_from(SERVER_NAME).expect("name");
+        let reply = tls_exchange(self.server().api(), config, name, &bytes, usize::MAX);
+        let (head, body) = split_reply(&reply);
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|l| l.split(' ').nth(1))
+            .and_then(|s| s.parse().ok())
+            .expect("status");
+        let headers = lines
+            .filter_map(|l| l.split_once(": "))
+            .map(|(n, v)| (n.to_ascii_lowercase(), v.to_owned()))
+            .collect();
+        (status, body, headers)
+    }
+
+    fn mint(&self) -> wire::Minted {
+        let (status, body, _) = self.api("POST", "/v1/labels", b"");
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        serde_json::from_slice(&body).expect("minted")
+    }
+
+    fn list(&self) -> Vec<wire::Interaction> {
+        let (status, body, _) = self.api("GET", "/v1/interactions", b"");
+        assert_eq!(status, 200);
+        serde_json::from_slice::<wire::Page>(&body)
+            .expect("page")
+            .interactions
+    }
+
+    fn raw(&self, id: &str) -> (Vec<u8>, String) {
+        let (status, body, headers) = self.api("GET", &format!("/v1/interactions/{id}/raw"), b"");
+        assert_eq!(status, 200);
+        let digest = headers
+            .into_iter()
+            .find(|(n, _)| n == wire::RAW_SHA256_HEADER)
+            .map(|(_, v)| v)
+            .expect("digest");
+        (body, digest)
+    }
+
+    fn health(&self) -> wire::Health {
+        let (status, body, _) = self.api("GET", "/v1/health", b"");
+        assert_eq!(status, 200);
+        serde_json::from_slice(&body).expect("health")
+    }
+
+    fn reached(&self, name: &str) -> u64 {
+        self.health()
+            .limits
+            .iter()
+            .find(|l| l.name == name)
+            .unwrap_or_else(|| panic!("no limit {name}"))
+            .reached
+    }
+}
+
+/// One TLS exchange from [`TARGET`]: reads `want` bytes, or until closed.
+fn tls_exchange(
+    addr: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    name: rustls::pki_types::ServerName<'static>,
+    request: &[u8],
+    want: usize,
+) -> Vec<u8> {
+    let conn = rustls::ClientConnection::new(config, name).expect("client");
+    let sock = target_tcp(addr);
+    let mut tls = rustls::StreamOwned::new(conn, sock);
+    tls.write_all(request).expect("send");
+    tls.flush().expect("flush");
+    let mut out = Vec::new();
+    let mut buf = [0_u8; 4096];
+    while out.len() < want {
+        match tls.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    out
+}
+
+fn split_reply(reply: &[u8]) -> (String, Vec<u8>) {
+    let end = reply
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a reply head");
+    (
+        String::from_utf8(reply[..end].to_vec()).expect("ascii"),
+        reply[end + 4..].to_vec(),
+    )
+}
+
+/// A TCP socket from [`TARGET`].
+fn target_tcp(to: SocketAddr) -> TcpStream {
+    let socket =
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).expect("socket");
+    socket
+        .bind(&SocketAddr::new(TARGET, 0).into())
+        .expect("bind 127.0.0.2");
+    socket.connect(&to.into()).expect("connect");
+    let stream: TcpStream = socket.into();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    stream
+}
+
+fn interact(http: SocketAddr, bytes: &[u8]) -> Vec<u8> {
+    let mut stream = target_tcp(http);
+    stream.write_all(bytes).expect("send");
+    let mut out = Vec::new();
+    let mut buf = [0_u8; 4096];
+    while out.len() < OK_KEEP.len() {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    out
+}
+
+/// A query for `name` (dots between labels, case kept), id 0xbeef.
+fn query(name: &str, qtype: u16) -> Vec<u8> {
+    let mut out = vec![0xbe, 0xef, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        out.push(u8::try_from(label.len()).expect("label"));
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+    out
+}
+
+fn udp_from(from: IpAddr) -> UdpSocket {
+    let socket = UdpSocket::bind(SocketAddr::new(from, 0)).expect("bind");
+    socket
+        .set_read_timeout(Some(Duration::from_millis(1500)))
+        .expect("timeout");
+    socket
+}
+
+/// One UDP exchange from [`TARGET`]; `None` when nothing came back.
+fn udp(to: SocketAddr, msg: &[u8]) -> Option<Vec<u8>> {
+    udp_within(to, msg, Duration::from_millis(1500))
+}
+
+/// A UDP message the server should drop: a short wait for no answer.
+fn udp_dropped(to: SocketAddr, msg: &[u8]) -> Option<Vec<u8>> {
+    udp_within(to, msg, Duration::from_millis(300))
+}
+
+fn udp_within(to: SocketAddr, msg: &[u8], wait: Duration) -> Option<Vec<u8>> {
+    let socket = udp_from(TARGET);
+    socket.set_read_timeout(Some(wait)).expect("timeout");
+    socket.send_to(msg, to).expect("send");
+    let mut buf = vec![0_u8; 65_536];
+    socket.recv(&mut buf).ok().map(|n| buf[..n].to_vec())
+}
+
+/// One TCP exchange from [`TARGET`]; `None` when the server closed.
+fn tcp(to: SocketAddr, msg: &[u8]) -> Option<Vec<u8>> {
+    let mut stream = target_tcp(to);
+    tcp_on(&mut stream, msg)
+}
+
+fn tcp_on(stream: &mut TcpStream, msg: &[u8]) -> Option<Vec<u8>> {
+    let mut framed = u16::try_from(msg.len())
+        .expect("len")
+        .to_be_bytes()
+        .to_vec();
+    framed.extend_from_slice(msg);
+    stream.write_all(&framed).ok()?;
+    let mut len = [0_u8; 2];
+    stream.read_exact(&mut len).ok()?;
+    let mut reply = vec![0_u8; usize::from(u16::from_be_bytes(len))];
+    stream.read_exact(&mut reply).ok()?;
+    Some(reply)
+}
+
+const fn rcode(reply: &[u8]) -> u8 {
+    reply[3] & 0x0f
+}
+
+const fn ancount(reply: &[u8]) -> u16 {
+    u16::from_be_bytes([reply[6], reply[7]])
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    teapot_oob::hex(&Sha256::digest(bytes))
+}
+
+#[test]
+fn a_dns_query_for_a_label_is_recorded_byte_exact_over_udp_and_tcp() {
+    let f = fixture();
+    let minted = f.mint();
+    let label = minted.label.clone();
+    assert_eq!(
+        minted.urls.dns.as_deref(),
+        Some(format!("{label}.oob.test").as_str())
+    );
+    let http = f.server().http();
+    assert_eq!(
+        minted.urls.host.as_deref(),
+        Some(format!("http://{label}.oob.test:{}/", http.port()).as_str())
+    );
+    // Resolvers vary the case (0x20): matched without it, kept as received.
+    let name = format!("{}.OOB.Test", label.to_ascii_uppercase());
+    let sent = query(&name, dns::rtype::A);
+    let reply = udp(f.dns(), &sent).expect("an answer");
+    assert_eq!(rcode(&reply), 0);
+    assert_eq!(ancount(&reply), 1);
+    assert_eq!(&reply[reply.len() - 4..], &[127, 0, 0, 1]);
+    assert_eq!(&reply[12..sent.len()], &sent[12..], "the question as sent");
+
+    let sent_tcp = query(&format!("{label}.oob.test"), dns::rtype::AAAA);
+    let reply = tcp(f.dns(), &sent_tcp).expect("an answer");
+    assert_eq!(ancount(&reply), 1);
+    assert_eq!(
+        &reply[reply.len() - 16..],
+        &"::1".parse::<std::net::Ipv6Addr>().expect("ip").octets()
+    );
+
+    let got = f.list();
+    assert_eq!(got.len(), 2, "{got:?}");
+    let (u, t) = (&got[0], &got[1]);
+    for (i, raw, transport, qtype, shown) in [
+        (u, &sent, "udp", dns::rtype::A, name.as_str()),
+        (
+            t,
+            &sent_tcp,
+            "tcp",
+            dns::rtype::AAAA,
+            &*format!("{label}.oob.test"),
+        ),
+    ] {
+        assert_eq!(i.label, label);
+        assert_eq!(i.protocol, "dns");
+        assert!(i.source.starts_with("127.0.0.2:"), "{}", i.source);
+        assert_eq!(i.local, f.dns().to_string());
+        let q = i.dns.as_ref().expect("question");
+        assert_eq!(q.name, shown);
+        assert_eq!(q.qtype, qtype);
+        assert_eq!(q.qclass, dns::CLASS_IN);
+        assert_eq!(q.transport, transport);
+        assert_eq!(i.method, "");
+        assert_eq!(i.raw_len, raw.len() as u64);
+        assert_eq!(i.raw_sha256, sha_hex(raw));
+        let (bytes, digest) = f.raw(&i.id);
+        assert_eq!(&bytes, raw, "byte-exact");
+        assert_eq!(digest, sha_hex(raw));
+    }
+    assert_eq!(u.dns.as_ref().expect("q").type_name, "A");
+    assert_eq!(t.dns.as_ref().expect("q").type_name, "AAAA");
+}
+
+#[test]
+fn unknown_labels_are_unmatched_and_other_names_refused() {
+    let f = fixture();
+    let _ = f.mint();
+    let before = f.health();
+    let stray = teapot_oob::label::Label::random().expect("random");
+    for name in [
+        format!("{stray}.oob.test"),
+        "www.oob.test".to_owned(),
+        DOMAIN.to_owned(),
+    ] {
+        let reply = udp(f.dns(), &query(&name, dns::rtype::A)).expect("an answer");
+        assert_eq!(rcode(&reply), 0, "{name}");
+    }
+    assert!(f.list().is_empty(), "nothing recorded for any client");
+    let health = f.health();
+    assert_eq!(health.unmatched.requests, before.unmatched.requests + 3);
+    assert_eq!(health.unmatched.sources, 1);
+    // Out of the zone: REFUSED, no records, no longer than the query.
+    for name in ["example.com", "test", "xoob.test", "oob.test.evil"] {
+        let sent = query(name, dns::rtype::A);
+        let reply = udp(f.dns(), &sent).expect("an answer");
+        assert_eq!(rcode(&reply), dns::rcode::REFUSED, "{name}");
+        assert_eq!(ancount(&reply), 0);
+        assert_eq!(reply.len(), sent.len());
+        assert_eq!(reply[2] & 0x04, 0, "not authoritative");
+    }
+    let dns = f.health().dns.expect("dns");
+    assert_eq!(dns.queries.refused, 4);
+    assert_eq!(dns.queries.answered, 3);
+    assert_eq!(f.health().unmatched.requests, before.unmatched.requests + 3);
+}
+
+#[test]
+fn the_apex_answers_ns_and_soa_and_a_udp_reply_is_at_most_twice_the_query() {
+    let f = fixture();
+    let label = f.mint().label;
+    // Two NS records pass twice the 26-byte query: UDP says TC, TCP answers.
+    let sent = query(DOMAIN, dns::rtype::NS);
+    let reply = udp(f.dns(), &sent).expect("ns");
+    assert_ne!(reply[2] & 0x02, 0, "TC");
+    assert_eq!(reply.len(), sent.len(), "the question alone");
+    let reply = tcp(f.dns(), &sent).expect("ns over tcp");
+    let ns = dns::parse_response(
+        &reply,
+        0xbeef,
+        &Name::host(DOMAIN).expect("n"),
+        dns::rtype::NS,
+    )
+    .expect("parse");
+    assert_eq!(
+        ns.records,
+        vec![
+            dns::Record::Ns(Name::host("ns1.oob.test").expect("n")),
+            dns::Record::Ns(Name::host("ns2.elsewhere.test").expect("n")),
+        ]
+    );
+    let long = format!(
+        "{}.{}.{}.{label}.oob.test",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63)
+    );
+    for name in [
+        DOMAIN,
+        &format!("{label}.oob.test"),
+        &long,
+        "x.oob.test",
+        "example.com",
+    ] {
+        for qtype in [
+            dns::rtype::A,
+            dns::rtype::AAAA,
+            dns::rtype::NS,
+            dns::rtype::SOA,
+            dns::rtype::ANY,
+            dns::rtype::TXT,
+        ] {
+            let sent = query(name, qtype);
+            let reply = udp(f.dns(), &sent).expect("an answer");
+            assert!(reply.len() <= 2 * sent.len(), "{name} {qtype}");
+            assert!(reply.len() <= dns::MAX_UDP_ANSWER, "{name} {qtype}");
+        }
+    }
+    drop(f);
+
+    // A zone near the bound: nine AAAA answers (252 bytes of records) for
+    // a long name pass 512 bytes, so UDP gets the question alone with TC,
+    // and TCP gets every record.
+    let long_domain = format!("{}.{}.test", "d".repeat(60), "e".repeat(60));
+    let domain = DomainConfig {
+        public_ip: (1..=9_u16)
+            .map(|i| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)))
+            .collect(),
+        ns: vec![format!("ns1.{long_domain}")],
+        ..DomainConfig {
+            dns: Some("127.0.0.1:0".parse().expect("addr")),
+            ..DomainConfig::new(&long_domain)
+        }
+    };
+    let f = fixture_with(Limits::default(), &domain, Arc::new(NoSuch::default()));
+    let label = f.mint().label;
+    // 255 octets, the most a name holds: a 271-byte query.
+    let name = format!(
+        "{}.{}.{label}.{long_domain}",
+        "f".repeat(60),
+        "g".repeat(38)
+    );
+    let sent = query(&name, dns::rtype::AAAA);
+    let reply = udp(f.dns(), &sent).expect("an answer");
+    assert!(reply.len() <= dns::MAX_UDP_ANSWER, "{}", reply.len());
+    assert_eq!(reply.len(), sent.len(), "the question alone");
+    assert_ne!(reply[2] & 0x02, 0, "TC");
+    assert_eq!(ancount(&reply), 0);
+    let full = tcp(f.dns(), &sent).expect("over tcp");
+    assert_eq!(ancount(&full), 9);
+    assert!(full.len() > dns::MAX_UDP_ANSWER);
+    assert!(full.len() <= sent.len() + dns::ANSWER_EXTRA);
+    assert_eq!(f.health().dns.expect("dns").queries.truncated, 1);
+}
+
+/// `x.oob.test` and the apex: the shortest names that get records.
+fn shortest_queries() -> Vec<(&'static str, Vec<u8>, u16)> {
+    let mut root = query("x", dns::rtype::A);
+    root.truncate(12);
+    root.extend_from_slice(&[0, 0, 1, 0, 1]);
+    let mut notimp = query("x.oob.test", dns::rtype::A);
+    notimp[2] |= 0x10;
+    let mut formerr = query("x.oob.test", dns::rtype::A);
+    formerr.truncate(12);
+    vec![
+        ("A", query("x.oob.test", dns::rtype::A), dns::rtype::A),
+        (
+            "AAAA",
+            query("x.oob.test", dns::rtype::AAAA),
+            dns::rtype::AAAA,
+        ),
+        ("NS", query(DOMAIN, dns::rtype::NS), dns::rtype::NS),
+        ("SOA", query(DOMAIN, dns::rtype::SOA), dns::rtype::SOA),
+        (
+            "empty",
+            query("x.oob.test", dns::rtype::TXT),
+            dns::rtype::TXT,
+        ),
+        ("REFUSED", root, dns::rtype::A),
+        ("NOTIMP", notimp, 0),
+        ("FORMERR", formerr, 0),
+    ]
+}
+
+#[test]
+fn the_largest_record_sets_get_tc_over_udp_and_every_record_over_tcp() {
+    // The largest sets the configuration bound allows: 16 A (256 bytes),
+    // 9 AAAA (252) and NS records of 252 bytes.
+    let ns: Vec<String> = ["a", "b", "c"]
+        .iter()
+        .map(|c| format!("{}.example", c.repeat(50)))
+        .chain(["ns1.oob.test".to_owned(), "ns2.oob.test".to_owned()])
+        .collect();
+    let v4 = (1..=16_u8).map(|i| IpAddr::V4(Ipv4Addr::new(192, 0, 2, i)));
+    let v6 =
+        (1..=9_u16).map(|i| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)));
+    let domain = DomainConfig {
+        ns,
+        public_ip: v4.chain(v6).collect(),
+        ..domain_config()
+    };
+    let f = fixture_with(Limits::default(), &domain, Arc::new(NoSuch::default()));
+    let want: &[(&str, u16)] = &[
+        ("A", 16),
+        ("AAAA", 9),
+        ("NS", 5),
+        ("SOA", 1),
+        ("empty", 0),
+        ("REFUSED", 0),
+        ("NOTIMP", 0),
+        ("FORMERR", 0),
+    ];
+    for ((what, sent, qtype), (_, records)) in shortest_queries().into_iter().zip(want) {
+        let reply = udp(f.dns(), &sent).expect("an answer");
+        assert!(
+            reply.len() <= 2 * sent.len(),
+            "{what}: {} > 2 x {}",
+            reply.len(),
+            sent.len()
+        );
+        assert!(reply.len() <= dns::MAX_UDP_ANSWER);
+        assert_eq!(&reply[..2], &sent[..2], "{what}: the id");
+        if *records > 0 {
+            assert_ne!(reply[2] & 0x02, 0, "{what}: TC");
+            assert_eq!(ancount(&reply), 0, "{what}");
+            assert_eq!(reply.len(), sent.len(), "{what}: the question alone");
+        }
+        let full = tcp(f.dns(), &sent).expect("over tcp");
+        assert_eq!(reply[3] & 0x0f, full[3] & 0x0f, "{what}: the same code");
+        assert_eq!(full[2] & 0x02, 0, "{what}: never TC over TCP");
+        assert_eq!(ancount(&full), *records, "{what}: every record over TCP");
+        if matches!(qtype, dns::rtype::A | dns::rtype::AAAA | dns::rtype::NS) && *records > 0 {
+            let name = if qtype == dns::rtype::NS {
+                DOMAIN
+            } else {
+                "x.oob.test"
+            };
+            let got = dns::parse_response(&full, 0xbeef, &Name::host(name).expect("n"), qtype)
+                .expect("parse");
+            assert_eq!(got.records.len(), usize::from(*records), "{what}");
+        }
+    }
+    drop(f);
+
+    // One address each: a single A or AAAA answer to the shortest name
+    // fits twice the query, so UDP gets it whole.
+    let f = fixture();
+    for qtype in [dns::rtype::A, dns::rtype::AAAA] {
+        let sent = query("x.oob.test", qtype);
+        let reply = udp(f.dns(), &sent).expect("an answer");
+        assert_eq!(reply[2] & 0x02, 0, "{qtype}: whole");
+        assert_eq!(ancount(&reply), 1, "{qtype}");
+        assert!(reply.len() <= 2 * sent.len());
+    }
+}
+
+#[test]
+fn malformed_queries_never_stop_the_server() {
+    let f = fixture();
+    let label = f.mint().label;
+    let good = query(&format!("{label}.oob.test"), dns::rtype::A);
+    // Truncated: dropped or FORMERR, never a panic.
+    for cut in [0, 5, 11] {
+        assert_eq!(udp_dropped(f.dns(), &good[..cut]), None, "{cut}");
+    }
+    for cut in [12, 13, good.len() - 3] {
+        let reply = udp(f.dns(), &good[..cut]).expect("formerr");
+        assert_eq!(rcode(&reply), dns::rcode::FORMERR, "{cut}");
+        assert_eq!(reply.len(), 12);
+    }
+    // A compression loop, a forward pointer, a pointer into the header.
+    for name in [[0xc0, 12], [0xc0, 40], [0xc0, 2]] {
+        let mut m = good[..12].to_vec();
+        m.extend_from_slice(&name);
+        m.extend_from_slice(&[0, 1, 0, 1]);
+        let reply = udp(f.dns(), &m).expect("formerr");
+        assert_eq!(rcode(&reply), dns::rcode::FORMERR);
+    }
+    // Many questions.
+    let mut many = good.clone();
+    many[5] = 50;
+    for _ in 0..49 {
+        many.extend_from_slice(&good[12..]);
+    }
+    many.truncate(dns::MAX_QUERY);
+    let reply = udp(f.dns(), &many).expect("formerr");
+    assert_eq!(rcode(&reply), dns::rcode::FORMERR);
+    assert_eq!(reply.len(), 12);
+    // Oversized: dropped unread, over UDP and over TCP.
+    let mut big = good.clone();
+    big.resize(600, 0);
+    assert_eq!(udp_dropped(f.dns(), &big), None);
+    assert_eq!(tcp(f.dns(), &big), None);
+    // A response: never answered.
+    let mut response = good.clone();
+    response[2] |= 0x80;
+    assert_eq!(udp_dropped(f.dns(), &response), None);
+    // Random bytes, from another source: 200 of them pass the per-source
+    // rate bound, which is right, and would drop the good query below.
+    let mut seed = 7_u64;
+    for _ in 0..200 {
+        let len = usize::from(seed.to_be_bytes()[0]) + 1;
+        let msg: Vec<u8> = (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                seed.to_be_bytes()[0]
+            })
+            .collect();
+        let socket = udp_from(OTHER);
+        socket.send_to(&msg, f.dns()).expect("send");
+    }
+    // Still answering, and the good query is recorded.
+    let reply = udp(f.dns(), &good).expect("an answer");
+    assert_eq!(rcode(&reply), 0);
+    let reply = tcp(f.dns(), &good).expect("an answer over tcp");
+    assert_eq!(rcode(&reply), 0);
+    assert_eq!(f.list().len(), 2);
+    let health = f.health();
+    let dns = health.dns.expect("dns");
+    assert!(dns.queries.malformed >= 12, "{:?}", dns.queries);
+    assert!(f.reached("dns-query-bytes") >= 2);
+}
+
+#[test]
+fn the_rate_bounds_drop_and_count() {
+    let domain = DomainConfig {
+        dns_limits: DnsLimits {
+            per_source: 5,
+            ..DnsLimits::default()
+        },
+        ..domain_config()
+    };
+    let f = fixture_with(Limits::default(), &domain, Arc::new(NoSuch::default()));
+    let socket = udp_from(TARGET);
+    let msg = query("example.com", dns::rtype::A);
+    for _ in 0..20 {
+        socket.send_to(&msg, f.dns()).expect("send");
+    }
+    let mut answered = 0;
+    let mut buf = [0_u8; 512];
+    socket
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("timeout");
+    while socket.recv(&mut buf).is_ok() {
+        answered += 1;
+    }
+    // 5 a second: the 20 sent at once cannot all pass.
+    let dropped = f.reached("dns-per-source");
+    assert!(
+        answered >= 5 && dropped > 0,
+        "{answered} answered, {dropped} dropped"
+    );
+    assert_eq!(dropped + answered, 20);
+    // Another source has its own count.
+    let other = udp_from(OTHER);
+    other.send_to(&msg, f.dns()).expect("send");
+    assert!(other.recv(&mut buf).is_ok());
+    drop(f);
+
+    let domain = DomainConfig {
+        dns_limits: DnsLimits {
+            global: 6,
+            ..DnsLimits::default()
+        },
+        ..domain_config()
+    };
+    let f = fixture_with(Limits::default(), &domain, Arc::new(NoSuch::default()));
+    let (a, b) = (udp_from(TARGET), udp_from(OTHER));
+    for _ in 0..10 {
+        a.send_to(&msg, f.dns()).expect("send");
+        b.send_to(&msg, f.dns()).expect("send");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let global = f.reached("dns-global");
+    assert!(global > 0, "{global}");
+    assert_eq!(f.reached("dns-per-source"), 0);
+    // Over TCP, a query past the bound closes the connection.
+    let mut stream = target_tcp(f.dns());
+    let mut closed = false;
+    for _ in 0..20 {
+        if tcp_on(&mut stream, &msg).is_none() {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "the global bound closes TCP too");
+}
+
+#[test]
+fn the_store_cap_refuses_dns_records_and_never_evicts() {
+    // Room for one label (26 bytes and 128 of overhead) and no interaction.
+    let limits = Limits {
+        store_bytes: 200,
+        ..Limits::default()
+    };
+    let f = fixture_with(limits, &domain_config(), Arc::new(NoSuch::default()));
+    let label = f.mint().label;
+    let reply = udp(f.dns(), &query(&format!("{label}.oob.test"), dns::rtype::A)).expect("answer");
+    assert_eq!(rcode(&reply), 0, "answered even when not stored");
+    assert!(f.list().is_empty());
+    assert_eq!(f.reached("store-bytes"), 1);
+    let health = f.health();
+    assert!(health.store.bytes <= health.store.cap);
+    assert_eq!(health.store.labels, 1, "the label is kept");
+    assert_eq!(
+        health.unmatched.requests, 0,
+        "refused as a record, not unmatched"
+    );
+}
+
+#[test]
+fn the_host_label_matches_over_http_in_any_case_and_wins_over_the_path() {
+    let f = fixture();
+    let a = f.mint().label;
+    let b = f.mint().label;
+    let http = f.server().http();
+    let upper = a.to_ascii_uppercase();
+    let sent = format!(
+        "GET /x HTTP/1.1\r\nHost: {upper}.OOB.TEST:{}\r\n\r\n",
+        http.port()
+    );
+    assert_eq!(interact(http, sent.as_bytes()), OK_KEEP);
+    // Both carry a label and they differ: the Host's wins, noted.
+    let both = format!("GET /{b}/ HTTP/1.1\r\nHost: {a}.oob.test\r\n\r\n");
+    assert_eq!(interact(http, both.as_bytes()), OK_KEEP);
+    // The same label in both: no note.
+    let same = format!("GET /{a}/ HTTP/1.1\r\nHost: {a}.oob.test\r\n\r\n");
+    assert_eq!(interact(http, same.as_bytes()), OK_KEEP);
+    // A Host under the domain that is no label: the path still matches.
+    let www = format!("GET /{b}/ HTTP/1.1\r\nHost: www.oob.test\r\n\r\n");
+    assert_eq!(interact(http, www.as_bytes()), OK_KEEP);
+    // A Host label never minted: unmatched, even with a known path label.
+    let stray = teapot_oob::label::Label::random().expect("random");
+    let unknown = format!("GET /{b}/ HTTP/1.1\r\nHost: {stray}.oob.test\r\n\r\n");
+    let before = f.health().unmatched.requests;
+    assert_eq!(interact(http, unknown.as_bytes()), OK_KEEP);
+
+    let got = f.list();
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert_eq!(
+        (got[0].label.as_str(), got[0].note.as_deref()),
+        (a.as_str(), None)
+    );
+    assert_eq!(got[0].protocol, "http");
+    assert_eq!(got[1].label, a);
+    let note = got[1].note.as_deref().expect("a note");
+    assert!(note.contains(&b) && note.contains("Host label"), "{note}");
+    assert_eq!(
+        (got[2].label.as_str(), got[2].note.as_deref()),
+        (a.as_str(), None)
+    );
+    assert_eq!(
+        (got[3].label.as_str(), got[3].note.as_deref()),
+        (b.as_str(), None)
+    );
+    assert_eq!(f.health().unmatched.requests, before + 1);
+}
+
+/// A test certificate for `*.oob.test` and its key, written as PEM files;
+/// the key with `mode`.
+fn test_cert(dir: &Path, mode: u32) -> (PathBuf, PathBuf, Pin) {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+    let params = rcgen::CertificateParams::new(vec!["*.oob.test".to_owned(), DOMAIN.to_owned()])
+        .expect("params");
+    let cert = params.self_signed(&key).expect("cert");
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.pem()).expect("cert");
+    std::fs::write(&key_path, key.serialize_pem()).expect("key");
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(mode)).expect("mode");
+    (cert_path, key_path, Pin::of(cert.der()))
+}
+
+#[test]
+fn https_with_a_supplied_certificate_records_the_sni() {
+    let certs = tempfile::tempdir().expect("tempdir");
+    let (cert, key, pin) = test_cert(certs.path(), 0o600);
+    let domain = DomainConfig {
+        https: Some(HttpsConfig {
+            addr: "127.0.0.1:0".parse().expect("addr"),
+            cert,
+            key,
+        }),
+        ..domain_config()
+    };
+    let f = fixture_with(Limits::default(), &domain, Arc::new(NoSuch::default()));
+    let minted = f.mint();
+    let label = minted.label;
+    let https = f.server().https().expect("https");
+    assert_eq!(
+        minted.urls.https.as_deref(),
+        Some(format!("https://{label}.oob.test:{}/", https.port()).as_str())
+    );
+    let sni = format!("{label}.oob.test");
+    let config = Arc::new(pinned_client_config(pin).expect("config"));
+    let name = rustls::pki_types::ServerName::try_from(sni.clone()).expect("name");
+    let upper = label.to_ascii_uppercase();
+    let sent = format!("GET /hook HTTP/1.1\r\nHost: {upper}.Oob.Test\r\n\r\n");
+    let reply = tls_exchange(https, config, name, sent.as_bytes(), OK_KEEP.len());
+    assert_eq!(reply, OK_KEEP);
+    let got = f.list();
+    assert_eq!(got.len(), 1, "{got:?}");
+    let i = &got[0];
+    assert_eq!(i.label, label);
+    assert_eq!(i.protocol, "https");
+    assert_eq!(i.sni.as_deref(), Some(sni.as_str()));
+    assert_eq!(i.local, https.to_string());
+    assert_eq!(
+        f.raw(&i.id).0,
+        sent.as_bytes(),
+        "the decrypted request, byte-exact"
+    );
+    // The path label matches over HTTPS too, with no SNI at all.
+    let config = Arc::new(pinned_client_config(pin).expect("config"));
+    let ip = rustls::pki_types::ServerName::IpAddress(rustls::pki_types::IpAddr::from(
+        Ipv4Addr::LOCALHOST,
+    ));
+    let sent = format!("GET /{label}/ HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert_eq!(
+        tls_exchange(https, config, ip, sent.as_bytes(), OK_KEEP.len()),
+        OK_KEEP
+    );
+    let got = f.list();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[1].sni, None);
+    let health = f.health();
+    assert!(
+        health
+            .listeners
+            .iter()
+            .any(|l| l.role == "https" && l.addr == https.to_string())
+    );
+}
+
+#[test]
+fn a_key_others_can_read_is_refused_with_the_fix() {
+    for mode in [0o640, 0o604, 0o644] {
+        let certs = tempfile::tempdir().expect("tempdir");
+        let (cert, key, _) = test_cert(certs.path(), mode);
+        let domain = DomainConfig {
+            https: Some(HttpsConfig {
+                addr: "127.0.0.1:0".parse().expect("addr"),
+                cert,
+                key: key.clone(),
+            }),
+            ..DomainConfig::new(DOMAIN)
+        };
+        let (_dir, data, _) = data_dir();
+        let err = server::start_with(
+            &config(&data, Limits::default()),
+            Some(&domain),
+            Arc::new(NoSuch::default()),
+        )
+        .expect_err("refused");
+        let StartError::Https(supplied @ SuppliedError::KeyMode { .. }) = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(supplied.fix(), format!("chmod 600 {}", key.display()));
+        assert!(err.to_string().contains("can read"), "{err}");
+    }
+    // A key that does not belong to the certificate.
+    let certs = tempfile::tempdir().expect("tempdir");
+    let (cert, _, _) = test_cert(certs.path(), 0o600);
+    let other = tempfile::tempdir().expect("tempdir");
+    let (_, key, _) = test_cert(other.path(), 0o600);
+    let domain = DomainConfig {
+        https: Some(HttpsConfig {
+            addr: "127.0.0.1:0".parse().expect("addr"),
+            cert,
+            key,
+        }),
+        ..DomainConfig::new(DOMAIN)
+    };
+    let (_dir, data, _) = data_dir();
+    let err = server::start_with(
+        &config(&data, Limits::default()),
+        Some(&domain),
+        Arc::new(NoSuch::default()),
+    )
+    .expect_err("refused");
+    assert!(
+        matches!(err, StartError::Https(SuppliedError::Tls(_))),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn flags_are_checked_before_anything_is_bound() {
+    let (_dir, data, _) = data_dir();
+    let start = |d: DomainConfig| {
+        server::start_with(
+            &config(&data, Limits::default()),
+            Some(&d),
+            Arc::new(NoSuch::default()),
+        )
+        .map(|_| ())
+    };
+    let base = DomainConfig::new(DOMAIN);
+    let err = start(DomainConfig {
+        ns: vec!["ns1.oob.test".to_owned()],
+        ..base.clone()
+    });
+    assert!(
+        matches!(err, Err(StartError::Needs { flag: "--ns", .. })),
+        "{err:?}"
+    );
+    let err = start(DomainConfig {
+        public_ip: vec!["192.0.2.1".parse().expect("ip")],
+        ..base
+    });
+    assert!(
+        matches!(
+            err,
+            Err(StartError::Needs {
+                flag: "--public-ip",
+                ..
+            })
+        ),
+        "{err:?}"
+    );
+    let long = format!("{0}.{0}.{0}.{0}.test", "a".repeat(55));
+    for domain in ["", "-x.test", "a..b", &long] {
+        let err = start(DomainConfig::new(domain));
+        assert!(
+            matches!(err, Err(StartError::Domain(_))),
+            "{domain}: {err:?}"
+        );
+    }
+    let err = start(DomainConfig {
+        ns: Vec::new(),
+        ..domain_config()
+    });
+    assert!(
+        matches!(err, Err(StartError::Zone(dns::ZoneError::NoNs))),
+        "{err:?}"
+    );
+    let err = start(DomainConfig {
+        public_ip: vec!["0.0.0.0".parse().expect("ip")],
+        ..domain_config()
+    });
+    assert!(matches!(err, Err(StartError::PublicIp(_))), "{err:?}");
+    let err = start(DomainConfig {
+        ns: vec!["not a name".to_owned()],
+        ..domain_config()
+    });
+    assert!(matches!(err, Err(StartError::Ns(_))), "{err:?}");
+    // The DNS listener's TCP side may not take the API's address.
+    let api = "127.0.0.1:47123".parse().expect("addr");
+    let mut c = config(&data, Limits::default());
+    c.api = api;
+    let err = server::start_with(
+        &c,
+        Some(&DomainConfig {
+            dns: Some(api),
+            ..domain_config()
+        }),
+        Arc::new(NoSuch::default()),
+    );
+    assert!(
+        matches!(err, Err(StartError::SameAddresses("api", "dns"))),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn without_a_domain_nothing_new_is_active() {
+    let (_dir, data, a) = data_dir();
+    let server = server::start(&config(&data, Limits::default())).expect("start");
+    assert_eq!(
+        (server.dns(), server.https(), server.domain()),
+        (None, None, None)
+    );
+    let f = Fixture {
+        dir: tempfile::tempdir().expect("tempdir"),
+        server: Some(server),
+        a,
+    };
+    let minted = f.mint();
+    assert_eq!(
+        (minted.urls.host, minted.urls.https, minted.urls.dns),
+        (None, None, None)
+    );
+    let health = f.health();
+    assert_eq!(health.dns, None);
+    assert_eq!(health.listeners.len(), 2);
+    assert!(!health.limits.iter().any(|l| l.name.starts_with("dns-")));
+    // A Host that would carry the label under some domain is not matched.
+    let sent = format!("GET / HTTP/1.1\r\nHost: {}.oob.test\r\n\r\n", minted.label);
+    assert_eq!(interact(f.server().http(), sent.as_bytes()), OK_KEEP);
+    assert!(f.list().is_empty());
+    drop(f.dir);
+}
+
+/// A resolver that names another name server, and counts its calls.
+struct Elsewhere(AtomicU64);
+impl Resolve for Elsewhere {
+    fn ns(&self, _: &Name, _: Instant) -> Lookup<Vec<Name>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Lookup::Found(vec![Name::host("ns1.registrar.example").expect("n")])
+    }
+    fn addrs(&self, _: &Name, _: Instant) -> Lookup<Vec<IpAddr>> {
+        Lookup::Found(vec!["198.51.100.1".parse().expect("ip")])
+    }
+}
+
+/// A free loopback port on both UDP and TCP.
+fn free_dns_port() -> SocketAddr {
+    loop {
+        let udp = UdpSocket::bind("127.0.0.1:0").expect("udp");
+        let addr = udp.local_addr().expect("addr");
+        if std::net::TcpListener::bind(addr).is_ok() {
+            return addr;
+        }
+    }
+}
+
+#[test]
+fn the_delegation_check_asks_the_resolver_and_names_the_fix() {
+    // The server's own listener as the "system" resolver: it answers the
+    // apex NS with --ns, ns1.oob.test with --public-ip, and refuses
+    // ns2.elsewhere.test. The real UDP client, on loopback only.
+    let addr = free_dns_port();
+    let resolver = SystemResolver::with_servers(vec![addr], Duration::from_secs(2));
+    let domain = DomainConfig {
+        dns: Some(addr),
+        ..domain_config()
+    };
+    let f = fixture_with(Limits::default(), &domain, Arc::new(resolver));
+    let health = f.health();
+    let dns = health.dns.expect("dns");
+    assert_eq!(dns.domain, DOMAIN);
+    assert_eq!(dns.addr.as_deref(), Some(addr.to_string().as_str()));
+    assert_eq!(dns.class.as_deref(), Some("loopback"));
+    assert_eq!(dns.ns, ["ns1.oob.test", "ns2.elsewhere.test"]);
+    assert_eq!(dns.public_ip, ["127.0.0.1", "::1"]);
+    let d = dns.delegation.expect("checked at start");
+    assert_eq!(d.status, wire::DELEGATED, "{d:?}");
+    assert_eq!(d.found, ["ns1.oob.test", "ns2.elsewhere.test"]);
+    assert_eq!(d.problem, None);
+    assert!(d.ns[0].resolves_to_public_ip, "{:?}", d.ns[0]);
+    assert_eq!(d.ns[0].addresses, ["127.0.0.1", "::1"]);
+    assert!(!d.ns[1].resolves_to_public_ip);
+    let problem = d.ns[1].problem.as_deref().expect("problem");
+    assert!(problem.contains("REFUSED"), "{problem}");
+    assert!(
+        d.ns[1]
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("127.0.0.1, ::1"))
+    );
+    // The check's own queries reached the listener: apex NS (unmatched),
+    // ns1 A and AAAA (unmatched: ns1 is no label), ns2 refused twice.
+    assert_eq!(dns.queries.refused, 2);
+    drop(f);
+
+    // Not delegated, and cached: two health requests, one check.
+    let resolver = Arc::new(Elsewhere(AtomicU64::new(0)));
+    let f = fixture_with(
+        Limits::default(),
+        &domain_config(),
+        Arc::clone(&resolver) as Arc<dyn Resolve>,
+    );
+    let first = f.health().dns.and_then(|d| d.delegation).expect("result");
+    let second = f.health().dns.and_then(|d| d.delegation).expect("result");
+    assert_eq!(first, second);
+    assert_eq!(
+        resolver.0.load(Ordering::Relaxed),
+        1,
+        "at most once a minute"
+    );
+    assert_eq!(first.status, wire::NOT_DELEGATED);
+    assert_eq!(first.found, ["ns1.registrar.example"]);
+    assert!(
+        first
+            .problem
+            .as_deref()
+            .is_some_and(|p| p.contains("ns1.registrar.example"))
+    );
+    assert!(
+        first
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("set its NS records to ns1.oob.test, ns2.elsewhere.test"))
+    );
+    assert_eq!(f.server().delegation(), Some(first));
+
+    // A resolver that does not answer: unresolvable, within the budget.
+    let dead = free_dns_port();
+    let resolver = SystemResolver::with_servers(vec![dead], Duration::from_millis(300));
+    let started = Instant::now();
+    let f = fixture_with(Limits::default(), &domain_config(), Arc::new(resolver));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let d = f.server().delegation().expect("result");
+    assert_eq!(d.status, wire::UNRESOLVABLE, "{d:?}");
+    assert!(d.problem.is_some() && d.fix.is_some());
+}
+
+/// A hostile resolver on loopback: it answers every UDP query with TC set,
+/// so the client asks again over TCP, where it declares `declared` bytes
+/// and sends one byte a second for at most 12 seconds (with `drip_length`,
+/// the second length byte only after 3 seconds).
+struct Dripper {
+    addr: SocketAddr,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Dripper {
+    fn start(declared: u16, drip_length: bool) -> Self {
+        use std::sync::atomic::AtomicBool;
+        let addr = free_dns_port();
+        let udp = UdpSocket::bind(addr).expect("udp");
+        let tcp = std::net::TcpListener::bind(addr).expect("tcp");
+        tcp.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let tick = Duration::from_millis(100);
+        let udp_stop = Arc::clone(&stop);
+        let udp_thread = std::thread::spawn(move || {
+            udp.set_read_timeout(Some(tick)).expect("timeout");
+            let mut buf = [0_u8; 512];
+            while !udp_stop.load(Ordering::Relaxed) {
+                let Ok((n, peer)) = udp.recv_from(&mut buf) else {
+                    continue;
+                };
+                // The query back as a response with TC: the question only.
+                let mut reply = buf[..n].to_vec();
+                reply[2] |= 0x82;
+                let _ = udp.send_to(&reply, peer);
+            }
+        });
+        let tcp_stop = Arc::clone(&stop);
+        let tcp_thread = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !tcp_stop.load(Ordering::Relaxed) {
+                let Ok((stream, _)) = tcp.accept() else {
+                    std::thread::sleep(tick);
+                    continue;
+                };
+                let stop = Arc::clone(&tcp_stop);
+                conns.push(std::thread::spawn(move || {
+                    drip(stream, declared, drip_length, &stop);
+                }));
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+        Self {
+            addr,
+            stop,
+            threads: vec![udp_thread, tcp_thread],
+        }
+    }
+}
+
+/// Waits `gap`, or until the stop; false at the stop.
+fn wait(gap: Duration, stop: &std::sync::atomic::AtomicBool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < gap {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+fn drip(
+    mut stream: TcpStream,
+    declared: u16,
+    drip_length: bool,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    stream.set_nonblocking(false).expect("blocking");
+    let [high, low] = declared.to_be_bytes();
+    // With `drip_length`, the second length byte comes after the budget.
+    let length_gap = Duration::from_secs(if drip_length { 3 } else { 0 });
+    if stream.write_all(&[high]).is_err()
+        || !wait(length_gap, stop)
+        || stream.write_all(&[low]).is_err()
+    {
+        return;
+    }
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(12) {
+        if stream.write_all(&[0]).is_err() || !wait(Duration::from_secs(1), stop) {
+            return;
+        }
+    }
+}
+
+impl Drop for Dripper {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+#[test]
+fn a_resolver_dripping_its_tcp_answer_cannot_hold_the_check_past_its_budget() {
+    let budget = Duration::from_secs(2);
+    // Some slack over the budget for a loaded machine; the dripper goes on
+    // for 12 seconds, so a per-read timeout would blow far past it.
+    let margin = Duration::from_millis(1500);
+    let domain = Name::host(DOMAIN).expect("domain");
+    let ns = [Name::host("ns1.oob.test").expect("ns")];
+    let public: [IpAddr; 1] = ["127.0.0.1".parse().expect("ip")];
+    std::thread::scope(|scope| {
+        let cases = [
+            // 65535 declared: refused before any of it is read.
+            (u16::MAX, false, "more than 8192"),
+            // A length the cap allows, its body one byte a second.
+            (600, false, "no answer in time"),
+            // The length itself cut: its second byte after the budget.
+            (600, true, "no answer length in time"),
+        ];
+        let runs: Vec<_> = cases
+            .into_iter()
+            .map(|(declared, drip_length, why)| {
+                let (domain, ns, public) = (&domain, &ns, &public);
+                scope.spawn(move || {
+                    let dripper = Dripper::start(declared, drip_length);
+                    // A per-query timeout past the budget: only the deadline
+                    // can stop the lookup in time.
+                    let resolver =
+                        SystemResolver::with_servers(vec![dripper.addr], Duration::from_secs(30));
+                    let started = Instant::now();
+                    let d = teapot_oob::delegation::check(
+                        domain,
+                        ns,
+                        public,
+                        &resolver,
+                        time::OffsetDateTime::now_utc(),
+                        budget,
+                    );
+                    let took = started.elapsed();
+                    (declared, drip_length, why, took, d)
+                })
+            })
+            .collect();
+        for run in runs {
+            let (declared, drip_length, why, took, d) = run.join().expect("case");
+            let case = format!("declared {declared}, drip length {drip_length}");
+            assert!(took < budget + margin, "{case}: took {took:?}");
+            assert_eq!(d.status, wire::UNRESOLVABLE, "{case}: {d:?}");
+            let problem = d.problem.as_deref().expect("problem");
+            assert!(problem.contains(why), "{case}: {problem}");
+            if declared == u16::MAX {
+                assert!(took < budget, "{case}: refused at once, took {took:?}");
+            }
+        }
+        // serve starts within the budget too: its first check is the
+        // dripper's.
+        scope.spawn(|| {
+            let dripper = Dripper::start(600, false);
+            let resolver =
+                SystemResolver::with_servers(vec![dripper.addr], Duration::from_secs(30));
+            let domain = DomainConfig {
+                dns_limits: DnsLimits {
+                    delegation_budget: budget,
+                    ..DnsLimits::default()
+                },
+                ..domain_config()
+            };
+            let started = Instant::now();
+            let f = fixture_with(Limits::default(), &domain, Arc::new(resolver));
+            let took = started.elapsed();
+            assert!(took < budget + margin, "serve took {took:?} to start");
+            let d = f.server().delegation().expect("result");
+            assert_eq!(d.status, wire::UNRESOLVABLE, "{d:?}");
+        });
+    });
+}

@@ -71,6 +71,17 @@ pub struct Minted {
 pub struct CallbackUrls {
     /// `http://<public-http>/<label>/`.
     pub http: String,
+    /// With `--domain` (bn-bze7): `http://<label>.<domain>[:port]/`, the
+    /// port of `--public-http` (else of `--http`) unless it is 80.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// With `--https` (bn-bze7): `https://<label>.<domain>[:port]/`, the
+    /// port of `--https` unless it is 443.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https: Option<String>,
+    /// With `--dns` (bn-bze7): the DNS name `<label>.<domain>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<String>,
 }
 
 /// One recorded request.
@@ -82,7 +93,7 @@ pub struct Interaction {
     pub label: String,
     /// When its first byte arrived (RFC 3339, UTC, microseconds).
     pub received_at: String,
-    /// `http`.
+    /// `http`, `https` (bn-bze7) or `dns` (bn-bze7).
     pub protocol: String,
     /// The sender's address and port.
     pub source: String,
@@ -106,6 +117,36 @@ pub struct Interaction {
     pub raw_len: u64,
     /// SHA-256 of the raw export, lowercase hex.
     pub raw_sha256: String,
+    /// For `https` (bn-bze7): the TLS server name the client sent, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    /// For `dns` (bn-bze7): the question. `method`, `target`, `head` and
+    /// `body` are empty; the raw export is the DNS message as received
+    /// (over TCP, without its two-byte length).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsQuestion>,
+    /// What the server noticed while matching (bn-bze7): the request's path
+    /// carried another label than its `Host`, and it is recorded under the
+    /// `Host` label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// The question of a recorded DNS query (bn-bze7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsQuestion {
+    /// The query name as received, case kept, in master-file form: a `.`
+    /// or `\` in a label is escaped with `\`, any byte outside `!` to `~`
+    /// is `\DDD`. The exact bytes are in the raw export.
+    pub name: String,
+    /// The type, as a number.
+    pub qtype: u16,
+    /// The type's mnemonic (`A`, `AAAA`, ...; `TYPE<n>` for the others).
+    pub type_name: String,
+    /// The class, as a number (1 is `IN`).
+    pub qclass: u16,
+    /// `udp` or `tcp`.
+    pub transport: String,
 }
 
 /// One page of `GET /v1/interactions`.
@@ -136,12 +177,93 @@ pub struct Health {
     pub limits: Vec<Limit>,
     /// Requests that carried no known label (kept for the operator).
     pub unmatched: Unmatched,
+    /// With `--domain` (bn-bze7): the domain, its DNS listener and the
+    /// delegation check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsHealth>,
+}
+
+/// [`Delegation::status`]: the domain's NS records are exactly `--ns`.
+pub const DELEGATED: &str = "delegated";
+
+/// [`Delegation::status`]: the domain has no NS records, does not exist, or
+/// has other ones than `--ns` ([`Delegation::found`]).
+pub const NOT_DELEGATED: &str = "not-delegated";
+
+/// [`Delegation::status`]: the system resolver gave no answer.
+pub const UNRESOLVABLE: &str = "unresolvable";
+
+/// The `dns` section of `GET /v1/health` (bn-bze7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsHealth {
+    /// `--domain`, lowercase.
+    pub domain: String,
+    /// The DNS listener's bound address (UDP and TCP), with `--dns`.
+    pub addr: Option<String>,
+    /// Its address class.
+    pub class: Option<String>,
+    /// `--ns`.
+    pub ns: Vec<String>,
+    /// `--public-ip`.
+    pub public_ip: Vec<String>,
+    /// DNS queries since this `serve` started, by what became of them.
+    pub queries: DnsQueries,
+    /// The delegation check, with `--dns`: the last result (at most a
+    /// minute old when the server could check).
+    pub delegation: Option<Delegation>,
+}
+
+/// DNS queries since this `serve` started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsQueries {
+    /// Answered for a name at or under the domain.
+    pub answered: u64,
+    /// Answered `REFUSED`: a name outside the domain.
+    pub refused: u64,
+    /// Answered `FORMERR` or `NOTIMP`, or dropped as unreadable (shorter
+    /// than a header, longer than 512 bytes, or a response).
+    pub malformed: u64,
+    /// Sent truncated over UDP (`TC`) because the answer passed 512 bytes.
+    pub truncated: u64,
+}
+
+/// The result of the NS delegation check (bn-bze7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delegation {
+    /// [`DELEGATED`], [`NOT_DELEGATED`] or [`UNRESOLVABLE`].
+    pub status: String,
+    /// When it was checked (RFC 3339, UTC, microseconds).
+    pub checked_at: String,
+    /// The NS names the system resolver gave, lowercase as received.
+    pub found: Vec<String>,
+    /// What is wrong, when the status is not [`DELEGATED`].
+    pub problem: Option<String>,
+    /// How to fix it.
+    pub fix: Option<String>,
+    /// Each `--ns` name and whether it resolves to a `--public-ip` address.
+    pub ns: Vec<NsCheck>,
+}
+
+/// One `--ns` name in the delegation check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NsCheck {
+    /// The name.
+    pub name: String,
+    /// The A and AAAA addresses the system resolver gave.
+    pub addresses: Vec<String>,
+    /// One of them is a `--public-ip` address.
+    pub resolves_to_public_ip: bool,
+    /// What is wrong, if anything.
+    pub problem: Option<String>,
+    /// How to fix it.
+    pub fix: Option<String>,
 }
 
 /// One bound listener.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listener {
-    /// `http` (interactions) or `api`.
+    /// `http` (interactions), `api`, and from bn-bze7 `https`
+    /// (interactions over TLS) and `dns` (UDP and TCP on one address).
     pub role: String,
     /// The bound address and port.
     pub addr: String,

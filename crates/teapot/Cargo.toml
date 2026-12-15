@@ -61,6 +61,8 @@ ring.workspace = true
 rustls.workspace = true
 sha2.workspace = true
 socket2 = "=0.6.5"
+# bn-bze7: a test certificate for `oob serve --https` (already in the tree).
+rcgen.workspace = true
 schemars.workspace = true
 # bn-6vy: an origin to proxy a real request to in the CLI process tests.
 teapot-testbed.workspace = true

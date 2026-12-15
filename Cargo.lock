@@ -3518,6 +3518,7 @@ dependencies = [
  "insta",
  "proptest",
  "qrcodegen",
+ "rcgen",
  "ring",
  "rqrr",
  "rustls",

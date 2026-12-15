@@ -99,9 +99,95 @@ pub fn in_target(target: &[u8]) -> Option<Label> {
     Label::parse(&segment[..end])
 }
 
+/// What a `Host` says about the label (bn-bze7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InHost {
+    /// The host is not `domain` or a name under it (or there is no `Host`).
+    Outside,
+    /// The domain itself, or a name under it whose leftmost label is not a
+    /// label's spelling.
+    NoLabel,
+    /// A name under the domain whose leftmost label is a label's spelling
+    /// (minted or not), read case-insensitively.
+    Label(Label),
+}
+
+/// The label a `Host` value carries as its leftmost label under `domain`:
+/// `<label>.<domain>`, any case, with an optional port and trailing dot.
+/// An IP literal is [`InHost::Outside`].
+#[must_use]
+pub fn in_host(host: &[u8], domain: &crate::dns::Name) -> InHost {
+    let host = host.trim_ascii();
+    if host.first() == Some(&b'[') {
+        return InHost::Outside;
+    }
+    let host = match host.iter().rposition(|&b| b == b':') {
+        Some(at) if host[at + 1..].iter().all(u8::is_ascii_digit) => &host[..at],
+        Some(_) => return InHost::Outside,
+        None => host,
+    };
+    let host = host.strip_suffix(b".").unwrap_or(host);
+    let labels: Vec<&[u8]> = host.split(|&b| b == b'.').collect();
+    let zone = domain.labels();
+    let Some(n) = labels.len().checked_sub(zone.len()) else {
+        return InHost::Outside;
+    };
+    let under = labels[n..]
+        .iter()
+        .zip(zone)
+        .all(|(a, b)| a.eq_ignore_ascii_case(b));
+    if !under {
+        return InHost::Outside;
+    }
+    match labels.first() {
+        Some(first) if n > 0 => Label::parse(first).map_or(InHost::NoLabel, InHost::Label),
+        _ => InHost::NoLabel,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_leftmost_host_label_under_the_domain_is_the_label() {
+        let domain = crate::dns::Name::host("oob.example.net").expect("domain");
+        let label = Label::random().expect("random");
+        let text = label.to_string();
+        let up = text.to_ascii_uppercase();
+        for host in [
+            format!("{text}.oob.example.net"),
+            format!("{up}.OOB.Example.NET"),
+            format!("{text}.oob.example.net:8080"),
+            format!("{text}.oob.example.net."),
+            format!("{text}.deeper.oob.example.net"),
+            format!(" {text}.oob.example.net "),
+        ] {
+            assert_eq!(
+                in_host(host.as_bytes(), &domain),
+                InHost::Label(label),
+                "{host}"
+            );
+        }
+        for host in [
+            "oob.example.net".to_owned(),
+            "www.oob.example.net".to_owned(),
+            format!("x.{text}.oob.example.net"),
+        ] {
+            assert_eq!(in_host(host.as_bytes(), &domain), InHost::NoLabel, "{host}");
+        }
+        for host in [
+            format!("{text}.example.net"),
+            format!("{text}.xoob.example.net"),
+            format!("{text}.oob.example.net.evil.test"),
+            "[::1]:80".to_owned(),
+            "127.0.0.1".to_owned(),
+            format!("{text}.oob.example.net:http"),
+            String::new(),
+        ] {
+            assert_eq!(in_host(host.as_bytes(), &domain), InHost::Outside, "{host}");
+        }
+    }
 
     #[test]
     fn a_label_round_trips_and_reads_in_any_case() {

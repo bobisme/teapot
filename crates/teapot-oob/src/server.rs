@@ -16,9 +16,17 @@
 //! - each request is written to the store (or counted as unmatched) before
 //!   its answer is sent, and the answer is always the same fixed bytes:
 //!   `200`, `text/plain`, `ok`. Nothing of the request is ever in it.
+//!
+//! With `--domain` ([`DomainConfig`], bn-bze7; notes/oob-layout.md section
+//! 8), the label can also be the leftmost label of a `Host` under the domain
+//! (any case). When the path and the `Host` carry different labels, the
+//! `Host`'s wins and the record says so in its note; a `Host` under the
+//! domain whose label was never minted is unmatched. `--https` serves the
+//! same listener over TLS with the operator's certificate, and records the
+//! SNI name. `--dns` adds [`crate::dns_listener`].
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -27,17 +35,21 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::channel::oneshot;
-use asupersync::net::TcpListener;
+use asupersync::io::{AsyncRead, AsyncWrite};
+use asupersync::net::{TcpListener, UdpSocket};
 use asupersync::runtime::{RuntimeBuilder, TaskHandle};
 use asupersync::tls::TlsAcceptor;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol as SockProtocol, Socket, Type};
 use teapot_core::listen_addr::{self, AddressClass, NotListenable};
 use time::OffsetDateTime;
 
-use crate::cert::Pin;
+use crate::cert::{Pin, SuppliedError};
+use crate::delegation::{Delegations, Resolve, SystemResolver};
+use crate::dns::{Name, Zone, ZoneError};
+use crate::dns_listener::{DnsCounters, DnsLimits, DnsState, Rate};
 use crate::http::{Conn, Next, ReadLimits, Request};
-use crate::label;
-use crate::store::{Bounds, Record, Recorded, ServeLock, Store, StoreError, Tallied};
+use crate::label::{self, InHost, Label};
+use crate::store::{Bounds, Protocol, Record, Recorded, ServeLock, Store, StoreError, Tallied};
 
 /// The fixed answer to every request.
 const OK_KEEP: &[u8] =
@@ -122,6 +134,50 @@ pub struct Config {
     pub limits: Limits,
 }
 
+/// Everything under `--domain` (bn-bze7). Without it none of this is
+/// active, and the server is the bn-gwy8 one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainConfig {
+    /// `--domain`: labels at or under it are matched in `Host` and DNS.
+    pub domain: String,
+    /// `--dns`: the DNS listener, UDP and TCP on this address.
+    pub dns: Option<SocketAddr>,
+    /// `--ns`: the apex NS names (and the SOA's first), for `--dns`.
+    pub ns: Vec<String>,
+    /// `--public-ip`: the A and AAAA answers, for `--dns`.
+    pub public_ip: Vec<IpAddr>,
+    /// `--https`, `--https-cert`, `--https-key`.
+    pub https: Option<HttpsConfig>,
+    /// The DNS listener's bounds.
+    pub dns_limits: DnsLimits,
+}
+
+impl DomainConfig {
+    /// `domain` with nothing else.
+    #[must_use]
+    pub fn new(domain: &str) -> Self {
+        Self {
+            domain: domain.to_owned(),
+            dns: None,
+            ns: Vec::new(),
+            public_ip: Vec::new(),
+            https: None,
+            dns_limits: DnsLimits::default(),
+        }
+    }
+}
+
+/// The HTTPS interaction listener (bn-bze7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpsConfig {
+    /// Its address.
+    pub addr: SocketAddr,
+    /// The PEM certificate chain, leaf first.
+    pub cert: PathBuf,
+    /// The PEM private key: this user's, not group- or world-readable.
+    pub key: PathBuf,
+}
+
 /// Why the server did not start.
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -158,7 +214,40 @@ pub enum StartError {
     /// The runtime could not start.
     #[error("the server runtime: {0}")]
     Runtime(String),
+    /// `--domain` is not a host name, or leaves no room for a label.
+    #[error(
+        "--domain must be a host name of at most {MAX_DOMAIN} characters (a 26-character \
+         label goes in front of it): {0}"
+    )]
+    Domain(String),
+    /// An `--ns` name is not a host name.
+    #[error("--ns {0} is not a host name")]
+    Ns(String),
+    /// A `--public-ip` that is no host's address.
+    #[error("--public-ip {0} is not one host's address")]
+    PublicIp(IpAddr),
+    /// A flag that needs another.
+    #[error("{flag} needs {needs}")]
+    Needs {
+        /// The flag given.
+        flag: &'static str,
+        /// What it needs.
+        needs: &'static str,
+    },
+    /// Two listeners were given the same address.
+    #[error("--{0} and --{1} must be different addresses")]
+    SameAddresses(&'static str, &'static str),
+    /// The zone cannot be served.
+    #[error(transparent)]
+    Zone(#[from] ZoneError),
+    /// The supplied certificate or key.
+    #[error(transparent)]
+    Https(#[from] SuppliedError),
 }
+
+/// Most characters of `--domain`: `<26-character label>.<domain>` must fit
+/// the 253 of a host name.
+pub const MAX_DOMAIN: usize = 253 - 27;
 
 /// The callback base for `--public-http`: `http://host[:port]`.
 ///
@@ -203,6 +292,23 @@ pub struct Counters {
     pub unmatched_sources: AtomicU64,
     /// Writes the store failed.
     pub store_errors: AtomicU64,
+    /// HTTPS connections closed unread at the cap (bn-bze7).
+    pub https_connections: AtomicU64,
+    /// HTTPS handshakes that did not finish in time (bn-bze7).
+    pub https_handshake: AtomicU64,
+}
+
+/// What `--domain` sets up (bn-bze7).
+#[derive(Debug)]
+pub struct DomainState {
+    /// The domain, lowercase.
+    pub name: Name,
+    /// The port part of the `Host` callback URL (`:8080`, or empty for 80).
+    pub host_port: String,
+    /// The HTTPS listener's bound address and its URL port part.
+    pub https: Option<(SocketAddr, String)>,
+    /// The DNS listener.
+    pub dns: Option<DnsState>,
 }
 
 /// What both listeners share.
@@ -225,12 +331,36 @@ pub struct Shared {
     pub started_at: OffsetDateTime,
     /// The listeners accept.
     pub bound: AtomicBool,
+    /// With `--domain` (bn-bze7).
+    pub domain: Option<DomainState>,
 }
 
 impl Shared {
     /// The store, locked.
     pub fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The DNS listener's state, with `--dns`.
+    #[must_use]
+    pub fn dns(&self) -> Option<&DnsState> {
+        self.domain.as_ref().and_then(|d| d.dns.as_ref())
+    }
+
+    /// The callback URLs of `label` beside the path one (bn-bze7).
+    #[must_use]
+    pub fn host_urls(&self, label: Label) -> (Option<String>, Option<String>, Option<String>) {
+        let Some(d) = &self.domain else {
+            return (None, None, None);
+        };
+        let host = format!("{label}.{}", d.name.presentation());
+        (
+            Some(format!("http://{host}{}/", d.host_port)),
+            d.https
+                .as_ref()
+                .map(|(_, port)| format!("https://{host}{port}/")),
+            d.dns.as_ref().map(|_| host.clone()),
+        )
     }
 }
 
@@ -284,6 +414,33 @@ impl Server {
         &self.shared.warnings
     }
 
+    /// `--domain`, lowercase (bn-bze7).
+    #[must_use]
+    pub fn domain(&self) -> Option<String> {
+        self.shared.domain.as_ref().map(|d| d.name.presentation())
+    }
+
+    /// The DNS listener's address, UDP and TCP (bn-bze7).
+    #[must_use]
+    pub fn dns(&self) -> Option<SocketAddr> {
+        self.shared.dns().map(|d| d.addr)
+    }
+
+    /// The HTTPS listener's address (bn-bze7).
+    #[must_use]
+    pub fn https(&self) -> Option<SocketAddr> {
+        self.shared
+            .domain
+            .as_ref()
+            .and_then(|d| d.https.as_ref().map(|(a, _)| *a))
+    }
+
+    /// The last delegation check, with `--dns` (bn-bze7).
+    #[must_use]
+    pub fn delegation(&self) -> Option<crate::wire::Delegation> {
+        self.shared.dns().and_then(|d| d.delegations.current())
+    }
+
     /// Stops both listeners, cancels the open connections and joins the
     /// runtime. The data directory's lock is released last.
     pub fn shutdown(mut self) {
@@ -312,11 +469,56 @@ fn checked(flag: &'static str, addr: SocketAddr) -> Result<(SocketAddr, AddressC
     listen_addr::classify(addr).map_err(|source| StartError::Address { flag, source })
 }
 
+/// A UDP socket on exactly `addr`; `IPV6_V6ONLY` for IPv6. No
+/// `SO_REUSEADDR`: on UDP it would let another socket share the port.
+fn listen_udp(addr: SocketAddr) -> Result<std::net::UdpSocket, StartError> {
+    let fail = |source: io::Error| StartError::Bind { addr, source };
+    let socket = Socket::new(
+        Domain::for_address(addr),
+        Type::DGRAM,
+        Some(SockProtocol::UDP),
+    )
+    .map_err(fail)?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true).map_err(fail)?;
+    }
+    socket.bind(&addr.into()).map_err(fail)?;
+    socket.set_nonblocking(true).map_err(fail)?;
+    Ok(socket.into())
+}
+
+/// The DNS listener's UDP and TCP sockets on one address. With port 0 the
+/// TCP socket takes the port the UDP one was given, and both are tried
+/// again on another port when that one is taken on TCP.
+fn listen_dns(
+    addr: SocketAddr,
+) -> Result<(std::net::UdpSocket, std::net::TcpListener, SocketAddr), StartError> {
+    let mut tries = if addr.port() == 0 { 8 } else { 1 };
+    loop {
+        let udp = listen_udp(addr)?;
+        let bound = udp
+            .local_addr()
+            .map_err(|source| StartError::Bind { addr, source })?;
+        match listen(bound) {
+            Ok(tcp) => return Ok((udp, tcp, bound)),
+            Err(e) if tries > 1 => {
+                tries -= 1;
+                tracing::debug!(error = %e, "the DNS port is taken on TCP; another");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// A listening socket on exactly `addr`; `IPV6_V6ONLY` for IPv6.
 fn listen(addr: SocketAddr) -> Result<std::net::TcpListener, StartError> {
     let fail = |source: io::Error| StartError::Bind { addr, source };
-    let socket =
-        Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP)).map_err(fail)?;
+    let socket = Socket::new(
+        Domain::for_address(addr),
+        Type::STREAM,
+        Some(SockProtocol::TCP),
+    )
+    .map_err(fail)?;
     if addr.is_ipv6() {
         socket.set_only_v6(true).map_err(fail)?;
     }
@@ -333,61 +535,124 @@ pub const fn class_of(addr: SocketAddr) -> AddressClass {
     AddressClass::of(addr.ip())
 }
 
-/// Starts the server (module docs).
+/// Starts the server (module docs), without `--domain`.
 ///
 /// # Errors
 ///
 /// [`StartError`]; nothing is left bound or running.
 pub fn start(config: &Config) -> Result<Server, StartError> {
-    let (http_want, http_class) = checked("http", config.http)?;
-    let (api_want, _) = checked("api", config.api)?;
-    if http_want == api_want && http_want.port() != 0 {
-        return Err(StartError::SameAddress);
-    }
-    let public = config.public_http.as_deref().map(public_http).transpose()?;
-    // The directory first, then its lock, then the store in it.
-    let store = Store::open(&config.data, true)?;
-    let lock = ServeLock::take(&config.data)?;
-    let cert = store.api_cert()?;
-    let pin = cert.pin();
-    let acceptor = TlsAcceptor::new(cert.server_config()?);
-    let http_std = listen(http_want)?;
-    let api_std = listen(api_want)?;
-    let local = |l: &std::net::TcpListener, want| {
-        l.local_addr()
-            .map_err(|source| StartError::Bind { addr: want, source })
-    };
-    let http = local(&http_std, http_want)?;
-    let api = local(&api_std, api_want)?;
-    let mut warnings = Vec::new();
-    if public.is_none() {
-        warnings.push(format!(
-            "no --public-http: callback URLs use the bound address {http}, which a target on \
-             another network or behind NAT may not reach"
-        ));
-        if http_class == AddressClass::Wildcard {
-            warnings.push(
-                "the interaction listener is on every interface: give --public-http with the \
-                 address targets reach"
-                    .to_owned(),
-            );
+    start_with(config, None, Arc::new(SystemResolver::system()))
+}
+
+/// `--domain`, checked: everything the operator can fix is refused here,
+/// before anything is made or bound.
+struct CheckedDomain {
+    name: Name,
+    dns: Option<(SocketAddr, Zone, Vec<IpAddr>, Vec<Name>)>,
+    https: Option<(SocketAddr, rustls::ServerConfig)>,
+    limits: DnsLimits,
+}
+
+fn check_domain(
+    d: &DomainConfig,
+    tcp: &[(&'static str, SocketAddr)],
+    serial: u32,
+) -> Result<CheckedDomain, StartError> {
+    let name = Name::host(&d.domain)
+        .ok()
+        .filter(|n| n.presentation().len() <= MAX_DOMAIN)
+        .ok_or_else(|| StartError::Domain(d.domain.clone()))?;
+    let mut tcp = tcp.to_vec();
+    let mut distinct = |flag: &'static str, addr: SocketAddr| {
+        for &(other, at) in &tcp {
+            if at == addr && addr.port() != 0 {
+                return Err(StartError::SameAddresses(other, flag));
+            }
         }
+        tcp.push((flag, addr));
+        Ok(())
+    };
+    let dns = match d.dns {
+        None => {
+            if !d.ns.is_empty() {
+                return Err(StartError::Needs {
+                    flag: "--ns",
+                    needs: "--dns",
+                });
+            }
+            if !d.public_ip.is_empty() {
+                return Err(StartError::Needs {
+                    flag: "--public-ip",
+                    needs: "--dns",
+                });
+            }
+            None
+        }
+        Some(addr) => {
+            let (addr, _) = checked("dns", addr)?;
+            distinct("dns", addr)?;
+            let ns =
+                d.ns.iter()
+                    .map(|n| Name::host(n).map_err(|_| StartError::Ns(n.clone())))
+                    .collect::<Result<Vec<_>, _>>()?;
+            let mut public = Vec::new();
+            for &ip in &d.public_ip {
+                let ip = ip.to_canonical();
+                match listen_addr::classify(SocketAddr::new(ip, 0)) {
+                    Ok((_, AddressClass::Wildcard)) | Err(_) => {
+                        return Err(StartError::PublicIp(ip));
+                    }
+                    Ok(_) if !public.contains(&ip) => public.push(ip),
+                    Ok(_) => {}
+                }
+            }
+            let zone = Zone::new(name.clone(), ns.clone(), &public, serial)?;
+            Some((addr, zone, public, ns))
+        }
+    };
+    let https = match &d.https {
+        None => None,
+        Some(h) => {
+            let (addr, _) = checked("https", h.addr)?;
+            distinct("https", addr)?;
+            let config = crate::cert::supplied_server_config(&h.cert, &h.key)?;
+            Some((addr, config))
+        }
+    };
+    Ok(CheckedDomain {
+        name,
+        dns,
+        https,
+        limits: d.dns_limits,
+    })
+}
+
+/// The port part of a URL: empty for the scheme's default.
+fn port_part(port: u16, default: u16) -> String {
+    if port == default {
+        String::new()
+    } else {
+        format!(":{port}")
     }
-    let public_http = public.unwrap_or_else(|| format!("http://{http}"));
-    let shared = Arc::new(Shared {
-        store: Mutex::new(store),
-        limits: config.limits,
-        counters: Counters::default(),
-        http,
-        api,
-        public_http,
-        warnings,
-        started_at: OffsetDateTime::now_utc(),
-        bound: AtomicBool::new(false),
-    });
+}
+
+/// The sockets bound before the runtime starts.
+struct Sockets {
+    http: std::net::TcpListener,
+    api: std::net::TcpListener,
+    https: Option<(std::net::TcpListener, TlsAcceptor)>,
+    dns: Option<(std::net::UdpSocket, std::net::TcpListener)>,
+}
+
+/// Runs the listeners on a runtime of their own, on a thread of their own;
+/// returns once they accept, with the stop sender and the thread.
+fn run_thread(
+    shared: Arc<Shared>,
+    sockets: Sockets,
+    acceptor: TlsAcceptor,
+) -> Result<(oneshot::Sender<()>, JoinHandle<()>), StartError> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
     let (stop, stop_rx) = oneshot::channel::<()>();
-    let run_shared = Arc::clone(&shared);
     let thread = std::thread::Builder::new()
         .name("oob-main".to_owned())
         .spawn(move || {
@@ -403,9 +668,7 @@ pub fn start(config: &Config) -> Result<Server, StartError> {
                     return;
                 }
             };
-            runtime.block_on(run(
-                run_shared, http_std, api_std, acceptor, ready_tx, stop_rx,
-            ));
+            runtime.block_on(run(shared, sockets, acceptor, ready_tx, stop_rx));
             drop(runtime);
         })
         .map_err(|e| StartError::Runtime(e.to_string()))?;
@@ -420,7 +683,142 @@ pub fn start(config: &Config) -> Result<Server, StartError> {
             return Err(StartError::Runtime("the server thread ended".to_owned()));
         }
     }
+    Ok((stop, thread))
+}
+
+/// Binds the `--https` and `--dns` listeners of a checked `--domain`.
+fn bind_domain(
+    d: CheckedDomain,
+    resolver: Arc<dyn Resolve>,
+    public_port: u16,
+    sockets: &mut Sockets,
+) -> Result<DomainState, StartError> {
+    let https = match d.https {
+        None => None,
+        Some((want, tls)) => {
+            let listener = listen(want)?;
+            let bound = listener
+                .local_addr()
+                .map_err(|source| StartError::Bind { addr: want, source })?;
+            sockets.https = Some((listener, TlsAcceptor::new(tls)));
+            Some((bound, port_part(bound.port(), 443)))
+        }
+    };
+    let dns = match d.dns {
+        None => None,
+        Some((want, zone, public_ip, ns)) => {
+            let (udp, tcp, bound) = listen_dns(want)?;
+            sockets.dns = Some((udp, tcp));
+            let delegations = Delegations::new(
+                resolver,
+                d.name.clone(),
+                ns,
+                public_ip.clone(),
+                d.limits.delegation_budget,
+            );
+            Some(DnsState {
+                addr: bound,
+                zone,
+                public_ip,
+                limits: d.limits,
+                rate: Rate::new(d.limits.per_source, d.limits.global),
+                counters: DnsCounters::default(),
+                delegations,
+            })
+        }
+    };
+    Ok(DomainState {
+        name: d.name,
+        host_port: port_part(public_port, 80),
+        https,
+        dns,
+    })
+}
+
+/// Starts the server (module docs), with `domain` when given; `resolver`
+/// is the delegation check's (tests inject one).
+///
+/// # Errors
+///
+/// [`StartError`]; nothing is left bound or running.
+pub fn start_with(
+    config: &Config,
+    domain: Option<&DomainConfig>,
+    resolver: Arc<dyn Resolve>,
+) -> Result<Server, StartError> {
+    let (http_want, http_class) = checked("http", config.http)?;
+    let (api_want, _) = checked("api", config.api)?;
+    if http_want == api_want && http_want.port() != 0 {
+        return Err(StartError::SameAddress);
+    }
+    let public = config.public_http.as_deref().map(public_http).transpose()?;
+    let started_at = OffsetDateTime::now_utc();
+    let serial = u32::try_from(started_at.unix_timestamp()).unwrap_or(1);
+    let checked_domain = domain
+        .map(|d| check_domain(d, &[("http", http_want), ("api", api_want)], serial))
+        .transpose()?;
+    // The directory first, then its lock, then the store in it.
+    let store = Store::open(&config.data, true)?;
+    let lock = ServeLock::take(&config.data)?;
+    let cert = store.api_cert()?;
+    let pin = cert.pin();
+    let acceptor = TlsAcceptor::new(cert.server_config()?);
+    let http_std = listen(http_want)?;
+    let api_std = listen(api_want)?;
+    let local = |l: &std::net::TcpListener, want| {
+        l.local_addr()
+            .map_err(|source| StartError::Bind { addr: want, source })
+    };
+    let http = local(&http_std, http_want)?;
+    let api = local(&api_std, api_want)?;
+    let mut sockets = Sockets {
+        http: http_std,
+        api: api_std,
+        https: None,
+        dns: None,
+    };
+    let mut warnings = Vec::new();
+    if public.is_none() {
+        warnings.push(format!(
+            "no --public-http: callback URLs use the bound address {http}, which a target on \
+             another network or behind NAT may not reach"
+        ));
+        if http_class == AddressClass::Wildcard {
+            warnings.push(
+                "the interaction listener is on every interface: give --public-http with the \
+                 address targets reach"
+                    .to_owned(),
+            );
+        }
+    }
+    let public_port = public
+        .as_deref()
+        .and_then(|p| url::Url::parse(p).ok())
+        .and_then(|u| u.port_or_known_default())
+        .unwrap_or_else(|| http.port());
+    let public_http = public.unwrap_or_else(|| format!("http://{http}"));
+    let domain_state = checked_domain
+        .map(|d| bind_domain(d, resolver, public_port, &mut sockets))
+        .transpose()?;
+    let shared = Arc::new(Shared {
+        store: Mutex::new(store),
+        limits: config.limits,
+        counters: Counters::default(),
+        http,
+        api,
+        public_http,
+        warnings,
+        started_at,
+        bound: AtomicBool::new(false),
+        domain: domain_state,
+    });
+    let (stop, thread) = run_thread(Arc::clone(&shared), sockets, acceptor)?;
     shared.bound.store(true, Ordering::Release);
+    // After the listeners run: a working delegation sends the resolver back
+    // here.
+    if let Some(dns) = shared.dns() {
+        dns.delegations.refresh();
+    }
     tracing::info!(%http, %api, %pin, "oob server started");
     Ok(Server {
         shared,
@@ -431,11 +829,10 @@ pub fn start(config: &Config) -> Result<Server, StartError> {
     })
 }
 
-/// The root task: both accept loops until the stop message.
+/// The root task: every listener until the stop message.
 async fn run(
     shared: Arc<Shared>,
-    http: std::net::TcpListener,
-    api: std::net::TcpListener,
+    sockets: Sockets,
     acceptor: TlsAcceptor,
     ready: mpsc::Sender<Result<(), String>>,
     mut stop: oneshot::Receiver<()>,
@@ -444,27 +841,11 @@ async fn run(
         let _ = ready.send(Err("no task context".to_owned()));
         return;
     };
-    let (http, api) = match (TcpListener::from_std(http), TcpListener::from_std(api)) {
-        (Ok(h), Ok(a)) => (h, a),
-        (Err(e), _) | (_, Err(e)) => {
-            let _ = ready.send(Err(e.to_string()));
-            return;
-        }
-    };
     let mut tasks: Vec<TaskHandle<()>> = Vec::new();
-    let s = Arc::clone(&shared);
-    match cx.spawn(move |cx| serve_http(cx, http, s)) {
-        Ok(task) => tasks.push(task),
+    match spawn_all(&cx, &shared, sockets, acceptor, &mut tasks) {
+        Ok(()) => {}
         Err(e) => {
-            let _ = ready.send(Err(e.to_string()));
-            return;
-        }
-    }
-    let s = Arc::clone(&shared);
-    match cx.spawn(move |cx| crate::api::serve(cx, api, acceptor, s)) {
-        Ok(task) => tasks.push(task),
-        Err(e) => {
-            let _ = ready.send(Err(e.to_string()));
+            let _ = ready.send(Err(e));
             abort_and_join(&cx, tasks).await;
             return;
         }
@@ -475,6 +856,53 @@ async fn run(
     }
     let _ = stop.recv(&cx).await;
     abort_and_join(&cx, tasks).await;
+}
+
+/// Spawns one task per listener into `tasks`.
+fn spawn_all(
+    cx: &Cx,
+    shared: &Arc<Shared>,
+    sockets: Sockets,
+    acceptor: TlsAcceptor,
+    tasks: &mut Vec<TaskHandle<()>>,
+) -> Result<(), String> {
+    let e = |e: io::Error| e.to_string();
+    let http = TcpListener::from_std(sockets.http).map_err(e)?;
+    let api = TcpListener::from_std(sockets.api).map_err(e)?;
+    let s = Arc::clone(shared);
+    let local = shared.http;
+    tasks.push(
+        cx.spawn(move |cx| serve_http(cx, http, s, local))
+            .map_err(|e| e.to_string())?,
+    );
+    let s = Arc::clone(shared);
+    tasks.push(
+        cx.spawn(move |cx| crate::api::serve(cx, api, acceptor, s))
+            .map_err(|e| e.to_string())?,
+    );
+    if let Some((listener, tls)) = sockets.https {
+        let listener = TcpListener::from_std(listener).map_err(e)?;
+        let s = Arc::clone(shared);
+        tasks.push(
+            cx.spawn(move |cx| serve_https(cx, listener, tls, s))
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    if let Some((udp, tcp)) = sockets.dns {
+        let udp = UdpSocket::from_std(udp).map_err(e)?;
+        let tcp = TcpListener::from_std(tcp).map_err(e)?;
+        let s = Arc::clone(shared);
+        tasks.push(
+            cx.spawn(move |cx| crate::dns_listener::serve_udp(cx, udp, s))
+                .map_err(|e| e.to_string())?,
+        );
+        let s = Arc::clone(shared);
+        tasks.push(
+            cx.spawn(move |cx| crate::dns_listener::serve_tcp(cx, tcp, s))
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(())
 }
 
 async fn abort_and_join(cx: &Cx, tasks: Vec<TaskHandle<()>>) {
@@ -536,8 +964,7 @@ pub async fn accept_loop<F, Fut>(
     }
 }
 
-async fn serve_http(cx: Cx, listener: TcpListener, shared: Arc<Shared>) {
-    let local = shared.http;
+async fn serve_http(cx: Cx, listener: TcpListener, shared: Arc<Shared>, local: SocketAddr) {
     let max = shared.limits.max_connections;
     let counted = Arc::clone(&shared);
     accept_loop(
@@ -549,18 +976,105 @@ async fn serve_http(cx: Cx, listener: TcpListener, shared: Arc<Shared>) {
         },
         move |cx, stream, peer| {
             let shared = Arc::clone(&shared);
-            async move { interactions(&cx, stream, peer, local, &shared).await }
+            async move {
+                let origin = Origin {
+                    protocol: Protocol::Http,
+                    local,
+                    sni: None,
+                };
+                interactions(&cx, stream, peer, origin, &shared).await;
+            }
         },
     )
     .await;
 }
 
-/// Serves one interaction connection.
-async fn interactions(
-    cx: &Cx,
-    stream: asupersync::net::TcpStream,
-    peer: SocketAddr,
+/// The HTTPS interaction listener (bn-bze7): the TLS handshake within
+/// [`Limits::handshake_timeout`], then the same requests as `--http`.
+async fn serve_https(cx: Cx, listener: TcpListener, tls: TlsAcceptor, shared: Arc<Shared>) {
+    let max = shared.limits.max_connections;
+    let Some(local) = shared
+        .domain
+        .as_ref()
+        .and_then(|d| d.https.as_ref().map(|(a, _)| *a))
+    else {
+        return;
+    };
+    let counted = Arc::clone(&shared);
+    accept_loop(
+        cx,
+        listener,
+        max,
+        move || {
+            counted
+                .counters
+                .https_connections
+                .fetch_add(1, Ordering::Relaxed);
+        },
+        move |cx, stream, peer| {
+            let shared = Arc::clone(&shared);
+            let tls = tls.clone();
+            async move {
+                let limit = shared.limits.handshake_timeout;
+                let stream =
+                    match asupersync::time::timeout(cx.now(), limit, tls.accept(stream)).await {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(e)) => {
+                            tracing::debug!(error = %e, "an HTTPS handshake failed");
+                            return;
+                        }
+                        Err(_) => {
+                            shared
+                                .counters
+                                .https_handshake
+                                .fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                    };
+                let origin = Origin {
+                    protocol: Protocol::Https,
+                    local,
+                    sni: stream.sni_hostname().map(str::to_owned),
+                };
+                interactions(&cx, stream, peer, origin, &shared).await;
+            }
+        },
+    )
+    .await;
+}
+
+/// Where a connection arrived.
+struct Origin {
+    protocol: Protocol,
     local: SocketAddr,
+    sni: Option<String>,
+}
+
+/// The label of `request` and the note to keep (module docs).
+fn match_label(shared: &Shared, request: &Request) -> (Option<Label>, Option<String>) {
+    let path = label::in_target(&request.target);
+    let host = match (&shared.domain, request.host()) {
+        (Some(d), Some(host)) => label::in_host(host, &d.name),
+        _ => InHost::Outside,
+    };
+    match (host, path) {
+        (InHost::Label(host), Some(path)) if host != path => (
+            Some(host),
+            Some(format!(
+                "the path carries the label {path}; recorded under the Host label {host}"
+            )),
+        ),
+        (InHost::Label(host), _) => (Some(host), None),
+        (InHost::Outside | InHost::NoLabel, path) => (path, None),
+    }
+}
+
+/// Serves one interaction connection.
+async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
+    cx: &Cx,
+    stream: S,
+    peer: SocketAddr,
+    origin: Origin,
     shared: &Arc<Shared>,
 ) {
     let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
@@ -593,7 +1107,33 @@ async fn interactions(
         }
         let answer = request.head_ended && !request.timed_out;
         let head = request.method == b"HEAD";
-        save(Arc::clone(shared), request, peer, local).await;
+        let (label, note) = match_label(shared, &request);
+        let pending = match label {
+            Some(label) => {
+                let request = *request;
+                let host = request.host().map(<[u8]>::to_vec);
+                Ok(Record {
+                    label,
+                    received_at: request.started,
+                    source: peer,
+                    local: origin.local,
+                    method: request.method,
+                    target: request.target,
+                    host,
+                    head: request.head,
+                    head_truncated: request.head_truncated,
+                    body: request.body,
+                    body_truncated: request.body_truncated,
+                    raw: request.raw,
+                    protocol: origin.protocol,
+                    sni: origin.sni.clone(),
+                    dns: None,
+                    note,
+                })
+            }
+            None => Err(request.raw),
+        };
+        save(Arc::clone(shared), pending, peer).await;
         if answer {
             let bytes = match (head, keep_alive) {
                 (false, true) => OK_KEEP,
@@ -612,9 +1152,13 @@ async fn interactions(
     conn.close(cx, WRITE_TIMEOUT).await;
 }
 
-/// Writes one request to the store, on the blocking pool, before it is
+/// Writes one interaction to the store, on the blocking pool, before it is
 /// answered.
-async fn save(shared: Arc<Shared>, request: Box<Request>, peer: SocketAddr, local: SocketAddr) {
+///
+/// `Ok` is a record under a label spelled in it, `Err` the raw bytes of one
+/// that carried none. A record whose label was never minted goes the
+/// unmatched path too.
+pub async fn save(shared: Arc<Shared>, pending: Result<Record, Vec<u8>>, peer: SocketAddr) {
     asupersync::runtime::spawn_blocking::spawn_blocking(move || {
         let bounds = Bounds {
             per_label: shared.limits.per_label,
@@ -623,34 +1167,17 @@ async fn save(shared: Arc<Shared>, request: Box<Request>, peer: SocketAddr, loca
         let counters = &shared.counters;
         let now = OffsetDateTime::now_utc();
         let mut store = shared.store();
-        let outcome = match label::in_target(&request.target) {
-            Some(label) => {
-                let host = request.host().map(<[u8]>::to_vec);
-                let record = Record {
-                    label,
-                    received_at: request.started,
-                    source: peer,
-                    local,
-                    method: request.method,
-                    target: request.target,
-                    host,
-                    head: request.head,
-                    head_truncated: request.head_truncated,
-                    body: request.body,
-                    body_truncated: request.body_truncated,
-                    raw: request.raw,
-                };
-                match store.record(&record, bounds) {
-                    Ok(Recorded::UnknownLabel) => Err(record.raw),
-                    Ok(_) => Ok(()),
-                    Err(e) => {
-                        counters.store_errors.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(error = %e, "an interaction was not stored");
-                        Ok(())
-                    }
+        let outcome = match pending {
+            Ok(record) => match store.record(&record, bounds) {
+                Ok(Recorded::UnknownLabel) => Err(record.raw),
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    counters.store_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(error = %e, "an interaction was not stored");
+                    Ok(())
                 }
-            }
-            None => Err(request.raw),
+            },
+            Err(raw) => Err(raw),
         };
         if let Err(raw) = outcome {
             counters.unmatched.fetch_add(1, Ordering::Relaxed);

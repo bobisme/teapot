@@ -215,6 +215,160 @@ pub fn pinned_client_config(pin: Pin) -> Result<rustls::ClientConfig, rustls::Er
     Ok(config)
 }
 
+/// Most bytes read from a supplied certificate or key file.
+pub const MAX_PEM: u64 = 1024 * 1024;
+
+/// Why the supplied HTTPS certificate cannot be served (bn-bze7). Each one
+/// names the file, and [`SuppliedError::fix`] says what to do.
+#[derive(Debug, thiserror::Error)]
+pub enum SuppliedError {
+    /// The file cannot be read.
+    #[error("{path}: {source}")]
+    Read {
+        /// The file.
+        path: std::path::PathBuf,
+        /// Why.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Not a regular file, or longer than [`MAX_PEM`].
+    #[error("{0} is not a regular file of at most 1 MiB")]
+    NotAFile(std::path::PathBuf),
+    /// The key belongs to another user.
+    #[error("the --https-key file {path} belongs to user {owner}, not to the server's user {me}")]
+    KeyOwner {
+        /// The file.
+        path: std::path::PathBuf,
+        /// Its owner.
+        owner: u32,
+        /// This process's user.
+        me: u32,
+    },
+    /// The key is readable by its group or by everyone.
+    #[error(
+        "the --https-key file {path} has mode {mode:04o}: its group or other users can read it"
+    )]
+    KeyMode {
+        /// The file.
+        path: std::path::PathBuf,
+        /// Its mode bits.
+        mode: u32,
+    },
+    /// No certificate in the chain file.
+    #[error("{0} holds no PEM certificate")]
+    NoCertificate(std::path::PathBuf),
+    /// No key, or a PEM block that cannot be read.
+    #[error("{path}: {why}")]
+    Pem {
+        /// The file.
+        path: std::path::PathBuf,
+        /// Why.
+        why: String,
+    },
+    /// rustls refused the pair (the key does not match the certificate, for
+    /// one).
+    #[error("the --https-cert and --https-key pair: {0}")]
+    Tls(#[from] rustls::Error),
+}
+
+impl SuppliedError {
+    /// What the operator should do.
+    #[must_use]
+    pub fn fix(&self) -> String {
+        match self {
+            Self::KeyMode { path, .. } => format!("chmod 600 {}", path.display()),
+            Self::KeyOwner { path, me, .. } => format!(
+                "chown {me} {} (or run serve as the key's owner), then chmod 600 it",
+                path.display()
+            ),
+            Self::Read { .. } | Self::NotAFile(_) => {
+                "give --https-cert and --https-key the paths of readable PEM files".to_owned()
+            }
+            Self::NoCertificate(_) | Self::Pem { .. } => {
+                "give --https-cert the PEM certificate chain \
+                 (leaf first) and --https-key its PEM private key"
+                    .to_owned()
+            }
+            Self::Tls(_) => "give the key that belongs to the --https-cert certificate".to_owned(),
+        }
+    }
+}
+
+/// Reads at most [`MAX_PEM`] bytes of the regular file `path`; for a key,
+/// first checks it is this user's and not group- or world-readable.
+fn read_pem(path: &std::path::Path, key: bool) -> Result<Vec<u8>, SuppliedError> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let read = |source| SuppliedError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let file = std::fs::File::open(path).map_err(read)?;
+    // The opened file's own metadata: what is checked is what is read.
+    let meta = file.metadata().map_err(read)?;
+    if !meta.file_type().is_file() || meta.len() > MAX_PEM {
+        return Err(SuppliedError::NotAFile(path.to_owned()));
+    }
+    if key {
+        let me = rustix::process::getuid().as_raw();
+        if meta.uid() != me {
+            return Err(SuppliedError::KeyOwner {
+                path: path.to_owned(),
+                owner: meta.uid(),
+                me,
+            });
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(SuppliedError::KeyMode {
+                path: path.to_owned(),
+                mode: meta.mode() & 0o7777,
+            });
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PEM).read_to_end(&mut bytes).map_err(read)?;
+    Ok(bytes)
+}
+
+/// The TLS configuration of the HTTPS interaction listener (bn-bze7).
+///
+/// The operator's PEM certificate chain and key, ring, the safe default
+/// versions, no client certificates, `http/1.1` only. Nothing is made or
+/// fetched: there are no automatic certificates.
+///
+/// # Errors
+///
+/// [`SuppliedError`], with its fix.
+pub fn supplied_server_config(
+    cert: &std::path::Path,
+    key: &std::path::Path,
+) -> Result<ServerConfig, SuppliedError> {
+    use rustls_pki_types::pem::PemObject as _;
+    let key_pem = read_pem(key, true)?;
+    let cert_pem = read_pem(cert, false)?;
+    let pem = |path: &std::path::Path| {
+        let path = path.to_owned();
+        move |e: rustls_pki_types::pem::Error| SuppliedError::Pem {
+            path: path.clone(),
+            why: e.to_string(),
+        }
+    };
+    let chain = CertificateDer::pem_slice_iter(&cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(pem(cert))?;
+    if chain.is_empty() {
+        return Err(SuppliedError::NoCertificate(cert.to_owned()));
+    }
+    let key_der = PrivateKeyDer::from_pem_slice(&key_pem).map_err(pem(key))?;
+    let mut config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(chain, key_der)?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
