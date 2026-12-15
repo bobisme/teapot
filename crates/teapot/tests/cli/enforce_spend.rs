@@ -59,6 +59,7 @@ use teapot_engine::runtime::{self, RuntimeSettings};
 use teapot_engine::stop::StopController;
 use teapot_store::config::hosts::Hosts;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::procs;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -112,43 +113,6 @@ fn ledger(pass: &Path) -> Option<u64> {
 }
 
 // ---------------------------------------------------- remaining units in status
-
-/// Processes whose command line names `dir`, other than this one.
-fn processes_mentioning(dir: &Path) -> Vec<(u32, String)> {
-    let needle = dir.to_string_lossy().into_owned();
-    let mut found = Vec::new();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if pid == std::process::id() {
-            continue;
-        }
-        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-        let line = String::from_utf8_lossy(&raw).replace('\0', " ");
-        if line.contains(&needle) {
-            found.push((pid, line));
-        }
-    }
-    found
-}
-
-fn kill_processes_mentioning(dir: &Path) {
-    for (pid, _) in processes_mentioning(dir) {
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .status();
-    }
-}
 
 struct World {
     tmp: tempfile::TempDir,
@@ -233,7 +197,7 @@ impl World {
 impl Drop for World {
     fn drop(&mut self) {
         let _ = self.run(&["proxy", "stop", "--timeout", "10"]);
-        kill_processes_mentioning(self.root());
+        procs::kill_mentioning(self.root());
     }
 }
 
@@ -283,15 +247,7 @@ fn remaining_units_are_in_pass_show_and_proxy_status() {
     assert_eq!(exit, 0, "{value:#}");
     assert_eq!(ledger(&w.pass()), Some(8), "the engine spent nothing");
 
-    let began = Instant::now();
-    while !processes_mentioning(w.root()).is_empty() {
-        assert!(
-            began.elapsed() < GUARD,
-            "{:?}",
-            processes_mentioning(w.root())
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    procs::wait_none_left(w.root(), GUARD).expect("no process of the test is left");
 }
 
 // ------------------------------------------------- a real spend inside playpen
@@ -455,7 +411,7 @@ fn wait_child(child: &mut Child, dir: &Path) {
         if began.elapsed() > GUARD {
             let _ = child.kill();
             let _ = child.wait();
-            kill_processes_mentioning(dir);
+            procs::kill_mentioning(dir);
             panic!("the lab run did not end\n{}", logs(dir));
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -563,10 +519,6 @@ fn real_playpen_spend_writes_the_ledger_and_the_witness() {
     // hallpass 0.2.0 keeps the witness in one `<pass id>.state`.
     let witness = state.join("hallpass").join(format!("{PASS_ID}.state"));
     assert!(witness.is_file(), "no state file at {}", witness.display());
-    let began = Instant::now();
-    while !processes_mentioning(&dir).is_empty() {
-        assert!(began.elapsed() < GUARD, "{:?}", processes_mentioning(&dir));
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    procs::wait_none_left(&dir, GUARD).expect("no process of the test is left");
     drop(tmp);
 }

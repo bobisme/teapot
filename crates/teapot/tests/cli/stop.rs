@@ -176,33 +176,9 @@ impl World {
             .collect()
     }
 
-    /// Processes whose command line names this test's directory.
-    fn leftovers(&self) -> Vec<String> {
-        let needle = self.root().to_string_lossy().into_owned();
-        let me = std::process::id().to_string();
-        let mut out = Vec::new();
-        for entry in fs::read_dir("/proc").expect("proc").flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.bytes().all(|b| b.is_ascii_digit()) || name == me {
-                continue;
-            }
-            let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
-                continue;
-            };
-            let line = String::from_utf8_lossy(&raw).replace('\0', " ");
-            if line.contains(&needle) && !line.trim().is_empty() {
-                out.push(format!("{name}: {line}"));
-            }
-        }
-        out
-    }
-
     fn assert_no_leftovers(&self) {
-        let began = Instant::now();
-        while !self.leftovers().is_empty() {
-            assert!(began.elapsed() < GUARD, "left: {:?}", self.leftovers());
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        teapot_test_support::procs::wait_none_left(self.root(), GUARD)
+            .expect("no process of the test is left");
     }
 }
 
@@ -211,11 +187,7 @@ impl Drop for World {
         // Best effort after a failed assertion: stop the engine this test
         // started, then kill only processes that name this test's directory.
         let _ = self.command(&["proxy", "stop", "--timeout", "10"]).output();
-        for line in self.leftovers() {
-            if let Some(pid) = line.split(':').next() {
-                let _ = Command::new("kill").args(["-KILL", pid]).status();
-            }
-        }
+        teapot_test_support::procs::kill_mentioning(self.root());
     }
 }
 

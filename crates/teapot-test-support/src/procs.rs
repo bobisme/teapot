@@ -18,14 +18,36 @@
 //! dropped its locks. It waits on a pidfd, so it is an event and not a poll,
 //! and it works for a process that is not the caller's child (the wrapper is
 //! the launcher's child, and init reaps it).
+//!
+//! # The scan for a test's processes (bn-e09fy)
+//!
+//! A CLI test starts an engine, a launcher, a browser: processes that are not
+//! its children, and each names the test's scratch directory on its command
+//! line. [`mentioning`] is the one scan for them, [`kill_mentioning`] ends
+//! them after a failed assertion, and [`wait_none_left`] is the wait for them
+//! to end.
+//!
+//! The mechanism of [`wait_none_left`]: it scans, takes the pids the scan
+//! saw (their command lines were known), and waits on each with
+//! [`wait_gone`], an event, then scans again for what those started. It
+//! never takes "the scan came up empty" as proof that a process is gone while
+//! the process may still be ending. There is no poll and no sleep.
+//!
+//! What it cannot see: a process that already reads an empty command line
+//! (ending, or a zombie) when the first scan runs. Its pid was never known,
+//! so the helper cannot wait on it. A test that asserts on a lock or a file
+//! after the stop must note the holders' pids while they run and call
+//! [`wait_gone`] on them (the `proxy.rs` lock test does).
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Waits until process `pid` has exited, or `within` has passed.
 ///
 /// `Ok` means the process is gone, or a zombie waiting to be reaped: either
 /// way its files are closed and its locks are free. A pid that is already
-/// gone is `Ok`.
+/// gone is `Ok`. A process that has already exited is `Ok` whatever `within`
+/// is, a zero budget included: the process is checked before the time is.
 ///
 /// The one weakness is pid reuse: a pid that is reaped and given to a new
 /// process between the test noting it and this call makes the wait last for
@@ -53,10 +75,9 @@ pub fn wait_gone(pid: u32, within: Duration) -> Result<(), String> {
     };
     let end = Instant::now() + within;
     loop {
+        // Poll before the time is judged: with nothing left of the budget the
+        // poll has a zero timeout, and it still reports an exited process.
         let left = end.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(format!("process {pid} still running after {within:?}"));
-        }
         let timeout = Timespec {
             tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
             tv_nsec: i64::from(left.subsec_nanos()),
@@ -64,7 +85,8 @@ pub fn wait_gone(pid: u32, within: Duration) -> Result<(), String> {
         let mut fds = [PollFd::new(&fd, PollFlags::IN)];
         match poll(&mut fds, Some(&timeout)) {
             Ok(n) if n > 0 => return Ok(()),
-            Ok(_) | Err(Errno::INTR) => {}
+            Ok(_) => return Err(format!("process {pid} still running after {within:?}")),
+            Err(Errno::INTR) => {}
             Err(e) => return Err(format!("cannot wait on process {pid} ({e})")),
         }
     }
@@ -91,4 +113,73 @@ pub fn wait_all_gone(pids: &[u32], within: Duration) -> Result<(), String> {
         wait_gone(*pid, end.saturating_duration_since(Instant::now()))?;
     }
     Ok(())
+}
+
+/// Processes, other than the caller, whose command line names `dir`: pid and
+/// command line (arguments joined by spaces).
+///
+/// A process that is ending reads an empty command line and is not listed,
+/// whatever it still holds. See the module docs for what to do about that.
+///
+/// # Panics
+///
+/// When `/proc` cannot be read.
+#[must_use]
+pub fn mentioning(dir: &Path) -> Vec<(u32, String)> {
+    let needle = dir.to_string_lossy().into_owned();
+    let me = std::process::id();
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").expect("read /proc").flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let line = String::from_utf8_lossy(&raw).replace('\0', " ");
+        if line.contains(&needle) && !line.trim().is_empty() {
+            found.push((pid, line));
+        }
+    }
+    found
+}
+
+/// Sends SIGKILL to every process [`mentioning`] `dir`. For a test's `Drop`
+/// after a failed assertion; it does not wait.
+pub fn kill_mentioning(dir: &Path) {
+    #[cfg(target_os = "linux")]
+    for (pid, _) in mentioning(dir) {
+        use rustix::process::{Pid, Signal, kill_process};
+        if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+            let _ = kill_process(pid, Signal::KILL);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+}
+
+/// Waits until no process [`mentioning`] `dir` is left, or `within` has
+/// passed. See the module docs for how.
+///
+/// # Errors
+///
+/// The processes still running when the time is up, or a failed wait.
+pub fn wait_none_left(dir: &Path, within: Duration) -> Result<(), String> {
+    let end = Instant::now() + within;
+    loop {
+        let live = mentioning(dir);
+        if live.is_empty() {
+            return Ok(());
+        }
+        let pids: Vec<u32> = live.iter().map(|(pid, _)| *pid).collect();
+        wait_all_gone(&pids, end.saturating_duration_since(Instant::now()))
+            .map_err(|e| format!("{e}; of {}: {live:?}", dir.display()))?;
+    }
 }

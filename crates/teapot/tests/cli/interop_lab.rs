@@ -79,7 +79,7 @@ const SENT_LOWER_BOUND: &str = "request-sent-lower-bound";
 use teapot_testbed::server::{Options, Testbed};
 
 use crate::exit_codes::{code, stderr, stdout};
-use crate::interop::{World, json_lines, pid_listens_on, processes_mentioning, wait_for};
+use crate::interop::{GUARD, World, json_lines, pid_listens_on, wait_for};
 
 /// Set to `interop-lab` in the role process.
 const ROLE_ENV: &str = "TEAPOT_INTEROP_ROLE";
@@ -925,7 +925,7 @@ fn lab_body(dir: &Path) -> Value {
         std::thread::sleep(Duration::from_millis(100));
     }
     let after_watch = testbed.recorder().request_count();
-    let left_processes: Vec<String> = processes_mentioning(&profile)
+    let left_processes: Vec<String> = teapot_test_support::procs::mentioning(&profile)
         .into_iter()
         .map(|(pid, line)| format!("{pid}: {}", tail(&line, 160)))
         .collect();
@@ -954,11 +954,7 @@ fn lab_body(dir: &Path) -> Value {
     let profile_left = profile.exists();
     let swept_run = browse(&world, &format!("https://{https}/interop/page"));
     let profile_after_next_launch = profile.exists();
-    for (pid, _) in processes_mentioning(&profile) {
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .status();
-    }
+    teapot_test_support::procs::kill_mentioning(&profile);
     world.engine_gone();
 
     let stun_count = stun.finish();
@@ -1346,9 +1342,7 @@ fn real_chromium_in_a_private_network() {
     );
 
     // Nothing left: no process of the run, no profile.
-    wait_for("no process of the lab left", || {
-        processes_mentioning(&dir).is_empty()
-    });
+    teapot_test_support::procs::wait_none_left(&dir, GUARD).expect("no process of the lab is left");
     let profiles = dir.join(".cache/teapot/browser-profiles");
     assert_eq!(
         fs::read_dir(&profiles).map_or(0, Iterator::count),
@@ -1738,9 +1732,7 @@ fn real_chromium_under_playpen() {
             .is_some_and(|e| e.contains("no-display")),
         "{headed:#}"
     );
-    wait_for("no process of the lab left", || {
-        processes_mentioning(&dir).is_empty()
-    });
+    teapot_test_support::procs::wait_none_left(&dir, GUARD).expect("no process of the lab is left");
     let profiles = dir.join(".cache/teapot/browser-profiles");
     assert_eq!(
         fs::read_dir(&profiles).map_or(0, Iterator::count),

@@ -144,35 +144,17 @@ impl World {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
     }
 
-    fn leftovers(&self) -> Vec<String> {
-        let needle = self.root().to_string_lossy().into_owned();
-        let me = std::process::id().to_string();
-        let mut out = Vec::new();
-        for entry in fs::read_dir("/proc").expect("proc").flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.bytes().all(|b| b.is_ascii_digit()) || name == me {
-                continue;
-            }
-            let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
-                continue;
-            };
-            let line = String::from_utf8_lossy(&raw).replace('\0', " ");
-            if line.contains(&needle) && !line.trim().is_empty() {
-                out.push(format!("{name}: {line}"));
-            }
-        }
-        out
-    }
-
     /// Stops the engine and waits until nothing of this test is left.
     fn finish(&self) {
         let (exit, value) = self.json(&["proxy", "stop"]);
         assert_eq!(exit, 0, "{value:#}");
-        let began = Instant::now();
-        while !self.leftovers().is_empty() {
-            assert!(began.elapsed() < GUARD, "{:?}", self.leftovers());
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        self.assert_no_leftovers();
+    }
+
+    /// Waits until no process of this test is left.
+    fn assert_no_leftovers(&self) {
+        teapot_test_support::procs::wait_none_left(self.root(), GUARD)
+            .expect("no process of the test is left");
     }
 }
 
@@ -180,11 +162,7 @@ impl Drop for World {
     fn drop(&mut self) {
         // Best effort after a failed assertion: nothing outlives the test.
         let _ = self.command(&["proxy", "stop", "--timeout", "10"]).output();
-        for line in self.leftovers() {
-            if let Some(pid) = line.split(':').next() {
-                let _ = Command::new("kill").args(["-KILL", pid]).status();
-            }
-        }
+        teapot_test_support::procs::kill_mentioning(self.root());
     }
 }
 
@@ -328,7 +306,7 @@ fn keep_host_without_a_reverse_mode_is_a_usage_error() {
     );
     let fix = value["error"]["fix"].as_str().expect("fix");
     assert!(fix.contains("--mode reverse:"), "{fix}");
-    assert!(world.leftovers().is_empty(), "{:?}", world.leftovers());
+    world.assert_no_leftovers();
 }
 
 #[test]
@@ -366,6 +344,6 @@ fn a_reverse_target_the_pass_does_not_list_stops_the_start_before_anything_binds
             .contains("teapot pass show"),
         "{value:#}"
     );
-    assert!(world.leftovers().is_empty(), "{:?}", world.leftovers());
+    world.assert_no_leftovers();
     testbed.shutdown();
 }

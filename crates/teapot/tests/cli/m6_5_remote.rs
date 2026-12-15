@@ -41,7 +41,6 @@ use teapot_test_support::pipe::PipeReader;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::fake_ssh::FakeSsh;
-use crate::interop::processes_mentioning;
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
@@ -210,13 +209,8 @@ impl Drop for World {
         if self.holder().is_some() {
             let _ = self.local(&["proxy", "stop", "--timeout", "10"]);
         }
-        let mut leftover = processes_mentioning(self.root());
-        leftover.extend(processes_mentioning(self.tui_tmp.path()));
-        for (pid, _) in leftover {
-            let _ = Command::new("kill")
-                .args(["-KILL", &pid.to_string()])
-                .status();
-        }
+        teapot_test_support::procs::kill_mentioning(self.root());
+        teapot_test_support::procs::kill_mentioning(self.tui_tmp.path());
     }
 }
 

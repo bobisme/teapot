@@ -210,10 +210,8 @@ fn socks_listener_defaults_to_ipv4_loopback_and_accepts_only_explicit_other_bind
     assert_eq!(code(&out), 1, "{}\n{}", stdout(&out), stderr(&out));
     let error = json_lines(&stderr(&out)).pop().expect("listen refusal");
     assert_eq!(error["error"]["reason"], "invalid-listen");
-    assert!(
-        world.leftovers().is_empty(),
-        "an invalid bind started a process"
-    );
+    // An invalid bind starts no process.
+    world.assert_no_leftovers();
 
     let world = World::new();
     let engine = world.start_engine(&[], &["--mode", "socks5", "--listen", "127.0.0.2:0"]);

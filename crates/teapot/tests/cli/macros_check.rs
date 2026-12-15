@@ -322,37 +322,13 @@ impl World {
             .unwrap_or_else(|e| panic!("not JSON ({e}): {text} / {}", stderr(&out)));
         (code(&out), value, printed)
     }
-
-    fn leftovers(&self) -> Vec<String> {
-        let needle = self.tmp.path().to_string_lossy().into_owned();
-        let me = std::process::id().to_string();
-        let mut out = Vec::new();
-        for entry in fs::read_dir("/proc").expect("proc").flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.bytes().all(|b| b.is_ascii_digit()) || name == me {
-                continue;
-            }
-            let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
-                continue;
-            };
-            let line = String::from_utf8_lossy(&raw).replace('\0', " ");
-            if line.contains(&needle) && !line.trim().is_empty() {
-                out.push(format!("{name}: {line}"));
-            }
-        }
-        out
-    }
 }
 
 impl Drop for World {
     fn drop(&mut self) {
         // Best effort: nothing outlives the test.
         let _ = self.run(&["proxy", "stop", "--timeout", "10"]);
-        for line in self.leftovers() {
-            if let Some(pid) = line.split(':').next() {
-                let _ = Command::new("kill").args(["-KILL", pid]).status();
-            }
-        }
+        teapot_test_support::procs::kill_mentioning(self.tmp.path());
     }
 }
 
@@ -955,11 +931,8 @@ fn nothing_is_sent_offline_or_through_an_engine() {
     assert_eq!(listed["flows"]["matched"], 2, "{listed:#}");
     let (exit, stopped, _) = world.json(&["proxy", "stop"]);
     assert_eq!(exit, 0, "{stopped:#}");
-    let began = Instant::now();
-    while !world.leftovers().is_empty() {
-        assert!(began.elapsed() < GUARD, "{:?}", world.leftovers());
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    teapot_test_support::procs::wait_none_left(world.tmp.path(), GUARD)
+        .expect("no process of the test is left");
 }
 
 // ---- bn-36pg: a value a response issued that the file writes literally ---------------

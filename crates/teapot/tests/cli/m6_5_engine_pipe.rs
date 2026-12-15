@@ -25,7 +25,6 @@ use teapot_store::project::ProjectDir;
 use teapot_test_support::pipe::{DRAIN_BOUND, join_within, read_all};
 
 use crate::exit_codes::{code, stderr, stdout};
-use crate::interop::processes_mentioning;
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
@@ -126,9 +125,8 @@ impl World {
 
     fn assert_no_engine(&self) {
         wait_for("the engine to be gone", || self.holder().is_none());
-        wait_for("no process of the test", || {
-            processes_mentioning(self.root()).is_empty()
-        });
+        teapot_test_support::procs::wait_none_left(self.root(), GUARD)
+            .expect("no process of the test is left");
     }
 
     /// `teapot engine pipe --project p` with its standard streams piped.
@@ -163,11 +161,7 @@ impl Drop for World {
         if self.holder().is_some() {
             let _ = self.json(&["proxy", "stop", "--timeout", "10"]);
         }
-        for (pid, _) in processes_mentioning(self.root()) {
-            let _ = Command::new("kill")
-                .args(["-KILL", &pid.to_string()])
-                .status();
-        }
+        teapot_test_support::procs::kill_mentioning(self.root());
     }
 }
 
@@ -727,7 +721,10 @@ fn with_no_engine_the_pipe_refuses_before_reading_and_starts_nothing() {
     assert!(!world.project().exists(), "the pipe created the project");
     assert!(!world.root().join("run/teapot").exists());
     assert!(world.holder().is_none());
-    assert_eq!(processes_mentioning(world.root()), Vec::new());
+    assert_eq!(
+        teapot_test_support::procs::mentioning(world.root()),
+        Vec::new()
+    );
 
     // Text: the same error, and a project path with a quote and a space,
     // given through a real shell as `teapot --remote` quotes it (bn-1n7m),

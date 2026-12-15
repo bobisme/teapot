@@ -70,6 +70,7 @@ use teapot_store::config::hosts::Hosts;
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
 use teapot_store::verify::{VerifyOptions, verify};
+use teapot_test_support::procs;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -538,16 +539,8 @@ impl Lab {
     fn assert_nothing_left(&mut self, result: &Value) {
         // Processes: everything this run started has the scratch path in its
         // command line. playpen's teardown is quick; the guard is generous.
-        let deadline = Instant::now() + STEP_GUARD;
-        loop {
-            let left = processes_mentioning(&self.dir);
-            if left.is_empty() {
-                break;
-            }
-            if Instant::now() > deadline {
-                self.fail(&format!("processes left: {left:?}"));
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if let Err(left) = procs::wait_none_left(&self.dir, STEP_GUARD) {
+            self.fail(&format!("processes left: {left}"));
         }
         if let Some(dir) = result["socket_dir"].as_str() {
             assert!(
@@ -570,7 +563,7 @@ impl Lab {
     fn fail(&mut self, what: &str) -> ! {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        kill_processes_mentioning(&self.dir);
+        procs::kill_mentioning(&self.dir);
         let mut logs = String::new();
         for name in [
             "lab.out",
@@ -583,44 +576,6 @@ impl Lab {
             let _ = writeln!(logs, "--- {name}\n{text}");
         }
         panic!("{what} ({})\n{logs}", self.dir.display());
-    }
-}
-
-/// Live processes whose command line mentions `dir`.
-fn processes_mentioning(dir: &Path) -> Vec<(u32, String)> {
-    let needle = dir.to_string_lossy().into_owned();
-    let mut found = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if pid == std::process::id() {
-            continue;
-        }
-        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-        let cmdline = String::from_utf8_lossy(&raw).replace('\0', " ");
-        // A zombie has an empty command line; it is gone once reaped.
-        if cmdline.contains(&needle) {
-            found.push((pid, cmdline));
-        }
-    }
-    found
-}
-
-fn kill_processes_mentioning(dir: &Path) {
-    for (pid, _) in processes_mentioning(dir) {
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .status();
     }
 }
 

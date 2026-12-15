@@ -116,35 +116,17 @@ impl World {
         value["proxy"]["engine"].clone()
     }
 
-    fn leftovers(&self) -> Vec<String> {
-        let needle = self.root().to_string_lossy().into_owned();
-        let me = std::process::id().to_string();
-        let mut out = Vec::new();
-        for entry in fs::read_dir("/proc").expect("proc").flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.bytes().all(|b| b.is_ascii_digit()) || name == me {
-                continue;
-            }
-            let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
-                continue;
-            };
-            let line = String::from_utf8_lossy(&raw).replace('\0', " ");
-            if line.contains(&needle) && !line.trim().is_empty() {
-                out.push(format!("{name}: {line}"));
-            }
-        }
-        out
-    }
-
     /// Stops the engine and waits until nothing of this test is left.
     fn finish(&self) {
         let (exit, value) = self.json(&["proxy", "stop"]);
         assert_eq!(exit, 0, "{value:#}");
-        let began = Instant::now();
-        while !self.leftovers().is_empty() {
-            assert!(began.elapsed() < GUARD, "{:?}", self.leftovers());
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        self.assert_no_leftovers();
+    }
+
+    /// Waits until no process of this test is left.
+    fn assert_no_leftovers(&self) {
+        teapot_test_support::procs::wait_none_left(self.root(), GUARD)
+            .expect("no process of the test is left");
     }
 }
 
@@ -152,11 +134,7 @@ impl Drop for World {
     fn drop(&mut self) {
         // Best effort after a failed assertion: nothing outlives the test.
         let _ = self.run(&["proxy", "stop", "--timeout", "10"]);
-        for line in self.leftovers() {
-            if let Some(pid) = line.split(':').next() {
-                let _ = Command::new("kill").args(["-KILL", pid]).status();
-            }
-        }
+        teapot_test_support::procs::kill_mentioning(self.root());
     }
 }
 
@@ -176,7 +154,7 @@ fn an_unknown_mode_word_is_exit_1_and_lists_the_valid_forms() {
     let (exit, value) = world.json(&["proxy", "start", "--mode", "sideways"]);
     assert_eq!(exit, 1, "{value:#}");
     assert_eq!(value["error"]["reason"], "invalid-mode", "{value:#}");
-    assert_eq!(world.leftovers().len(), 0, "{:?}", world.leftovers());
+    world.assert_no_leftovers();
 }
 
 #[test]
@@ -193,7 +171,7 @@ fn a_malformed_mode_url_names_the_form_expected() {
         assert_eq!(code(&out), 1, "{mode}: {}", stderr(&out));
         assert!(stderr(&out).contains(says), "{mode}: {}", stderr(&out));
     }
-    assert_eq!(world.leftovers().len(), 0, "{:?}", world.leftovers());
+    world.assert_no_leftovers();
 }
 
 #[test]
@@ -597,7 +575,7 @@ fn six_failed_starts_after_the_log_opened_leave_at_most_five_dead_engine_sets() 
             assert_eq!(logs, 5, "the failed starts did log: {names:?}");
         }
     }
-    assert_eq!(world.leftovers().len(), 0, "{:?}", world.leftovers());
+    world.assert_no_leftovers();
 }
 
 /// bn-3mc2 (item 3 of bn-mnt4's follow-ups): the bind failure again, with the
@@ -643,5 +621,5 @@ fn six_failed_starts_on_a_configured_port_leave_at_most_five_dead_engine_sets() 
             assert_eq!(logs, 5, "the failed starts did log: {names:?}");
         }
     }
-    assert_eq!(world.leftovers().len(), 0, "{:?}", world.leftovers());
+    world.assert_no_leftovers();
 }

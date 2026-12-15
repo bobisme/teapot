@@ -190,27 +190,6 @@ exec "$TEAPOT_TEST_TUI_BIN" --project "$TEAPOT_TEST_TUI_PROJECT" "$@"
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-
-    /// Processes whose command line names this test's directory.
-    fn leftovers(&self) -> Vec<String> {
-        let needle = self.root().to_string_lossy().into_owned();
-        let me = std::process::id().to_string();
-        let mut out = Vec::new();
-        for entry in fs::read_dir("/proc").expect("proc").flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.bytes().all(|b| b.is_ascii_digit()) || name == me {
-                continue;
-            }
-            let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
-                continue;
-            };
-            let line = String::from_utf8_lossy(&raw).replace('\0', " ");
-            if line.contains(&needle) && !line.trim().is_empty() {
-                out.push(format!("{name}: {line}"));
-            }
-        }
-        out
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -356,9 +335,10 @@ fn attached_pass_starts_an_owned_engine_through_playpen() {
     assert_eq!(tui.exit_code(), Some(0));
     assert!(!alive(&world), "quitting the owner stopped its engine");
     no_leftovers(&world);
-    // `no_leftovers` scans command lines, and an ending process reads an
-    // empty one while it is still there (bn-7v4mk): wait for each to be
-    // reaped, the real event, instead of asserting at once.
+    // `no_leftovers` waits for the processes its scan saw, and an ending
+    // process reads an empty command line while it is still there, so the
+    // scan never saw it (bn-7v4mk): wait for each to be reaped, the real
+    // event, instead of asserting at once.
     for (name, path) in &process_paths {
         let began = Instant::now();
         while Path::new(path).exists() {
@@ -518,11 +498,7 @@ impl Drop for World {
         // Best effort after a failed assertion: stop the engine, then kill
         // only processes that name this test's directory.
         let _ = self.command(&["proxy", "stop", "--timeout", "10"]).output();
-        for line in self.leftovers() {
-            if let Some(pid) = line.split(':').next() {
-                let _ = Command::new("kill").args(["-KILL", pid]).status();
-            }
-        }
+        teapot_test_support::procs::kill_mentioning(self.root());
     }
 }
 
@@ -676,11 +652,8 @@ fn alive(world: &World) -> bool {
 }
 
 fn no_leftovers(world: &World) {
-    let began = Instant::now();
-    while !world.leftovers().is_empty() {
-        assert!(began.elapsed() < GUARD, "left: {:?}", world.leftovers());
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    teapot_test_support::procs::wait_none_left(world.root(), GUARD)
+        .expect("no process of the test is left");
 }
 
 fn read_head(stream: &mut TcpStream) -> Vec<u8> {

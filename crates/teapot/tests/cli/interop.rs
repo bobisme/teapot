@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::procs;
 use teapot_testbed::endpoints::plain::HELLO;
 use teapot_testbed::server::Testbed;
 use time::OffsetDateTime;
@@ -216,13 +217,11 @@ impl World {
 
     /// Processes whose command line names this world's directory.
     pub fn leftovers(&self) -> Vec<(u32, String)> {
-        processes_mentioning(self.root())
+        procs::mentioning(self.root())
     }
 
     pub fn assert_no_leftovers(&self) {
-        wait_for("no process of the test left", || {
-            self.leftovers().is_empty()
-        });
+        procs::wait_none_left(self.root(), GUARD).expect("no process of the test is left");
     }
 
     /// `proxy start --detach --json` with `env`; the engine object.
@@ -256,39 +255,8 @@ impl Drop for World {
             return;
         }
         let _ = self.run(&["proxy", "stop"]);
-        for (pid, _) in self.leftovers() {
-            let _ = Command::new("kill")
-                .args(["-KILL", &pid.to_string()])
-                .status();
-        }
+        procs::kill_mentioning(self.root());
     }
-}
-
-/// Processes (other than this one) whose command line contains `dir`.
-pub fn processes_mentioning(dir: &Path) -> Vec<(u32, String)> {
-    let needle = dir.to_string_lossy().into_owned();
-    let me = std::process::id();
-    let mut out = Vec::new();
-    for entry in fs::read_dir("/proc").expect("proc").flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if pid == me {
-            continue;
-        }
-        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-        let line = String::from_utf8_lossy(&raw).replace('\0', " ");
-        if line.contains(&needle) && !line.trim().is_empty() {
-            out.push((pid, line));
-        }
-    }
-    out
 }
 
 // ------------------------------------------------------------ CLI clients

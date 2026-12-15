@@ -52,6 +52,10 @@
 //! `/proc/*/cmdline` to come up empty: an ending process reads an empty
 //! command line while it still holds its locks. See the module docs.
 //!
+//! One scan serves every test that looks for the processes of its own
+//! directory (bn-e09fy): [`procs::mentioning`], [`procs::kill_mentioning`]
+//! and [`procs::wait_none_left`], which waits on the pids the scan saw.
+//!
 //! # A port that refuses
 //!
 //! [`refused::RefusedPort`]: a loopback port nothing listens on and nothing

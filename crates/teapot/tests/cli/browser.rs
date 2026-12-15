@@ -211,30 +211,9 @@ impl World {
         );
     }
 
-    fn leftovers(&self) -> Vec<String> {
-        let needle = self.root().to_string_lossy().into_owned();
-        let me = std::process::id().to_string();
-        let mut out = Vec::new();
-        for entry in fs::read_dir("/proc").expect("proc").flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.bytes().all(|b| b.is_ascii_digit()) || name == me {
-                continue;
-            }
-            let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
-                continue;
-            };
-            let line = String::from_utf8_lossy(&raw).replace('\0', " ");
-            if line.contains(&needle) && !line.trim().is_empty() {
-                out.push(format!("{name}: {line}"));
-            }
-        }
-        out
-    }
-
     fn assert_no_leftovers(&self) {
-        wait_for("no process of the test left", || {
-            self.leftovers().is_empty()
-        });
+        teapot_test_support::procs::wait_none_left(self.root(), GUARD)
+            .expect("no process of the test is left");
     }
 }
 
