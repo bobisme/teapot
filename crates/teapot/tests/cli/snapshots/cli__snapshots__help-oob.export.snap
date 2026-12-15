@@ -1,0 +1,70 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Write one out-of-band interaction's raw bytes
+
+Usage: teapot oob export [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The interaction id.
+
+Options:
+  -o, --output <FILE>  The file to write the raw bytes to (mode 0600; a regular
+                       file there is replaced, only once the new one is whole).
+                       A relative path is relative to where you run teapot.
+                       Without it, the bytes are in the result as `raw`
+                       (base64).
+  -h, --help           Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
+
+Writes the exact bytes the server read for one interaction (head and the bounded
+body, chunk framing kept) to --output, mode 0600, through a temporary file and a
+rename. The SHA-256 of what is written is checked against the digest stored at
+the poll, which is the server's, so the file is byte-exact and digest-stable.
+
+Without --output the bytes are in the result as base64 (`raw`). It reads the
+project alone and works with no engine running. The audit log records the
+export.
+
+Examples:
+  # Keep the exact bytes
+  teapot oob export 01JFZ8K3W4XQ0B6V9T2N5R7M1C --output request.bin
+
+  # The bytes as base64 in JSON
+  teapot oob export 01JFZ8K3W4XQ0B6V9T2N5R7M1C --json
+
+Agent workflow:
+  # Find the id
+  teapot oob poll --json
+
+  # Write its bytes
+  teapot oob export 01JFZ8K3W4XQ0B6V9T2N5R7M1C --output request.bin --json
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

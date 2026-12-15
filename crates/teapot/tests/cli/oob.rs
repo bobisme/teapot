@@ -330,7 +330,16 @@ fn bad_flags_and_names_are_usage_errors() {
     // Help names the commands and says there is no public server.
     let out = w.run(&["oob", "--help"]);
     assert_eq!(code(&out), 0);
-    let help = stdout(&out);
-    assert!(help.contains("serve") && help.contains("client"), "{help}");
+    // bn-a4rr: one noun, the front-end verbs and the registry's, as
+    // `teapot oob --help` is the registry's help now; words, not wrapping.
+    let help = stdout(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for verb in [
+        "client", "export", "mint", "poll", "serve", "show", "status",
+    ] {
+        assert!(help.contains(&format!(" {verb} ")), "{verb}: {help}");
+    }
     assert!(help.contains("no default public server"), "{help}");
 }

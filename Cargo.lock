@@ -3513,6 +3513,7 @@ name = "teapot"
 version = "0.1.0"
 dependencies = [
  "asupersync",
+ "base64",
  "clap",
  "flate2",
  "getrandom 0.4.3",
@@ -3631,6 +3632,7 @@ dependencies = [
  "teapot-impersonate",
  "teapot-lab",
  "teapot-lua",
+ "teapot-oob",
  "teapot-store",
  "teapot-test-support",
  "teapot-testbed",
@@ -3640,8 +3642,10 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "url",
  "veilway-hpack",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

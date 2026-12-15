@@ -37,6 +37,9 @@
 //! Version 14 is `sql/v14_run_baselines.sql` (bn-i3c1, notes/m6-5-layout.md):
 //! `run_baselines` and `run_baseline_items`, the CI run baselines `teapot
 //! baselines` saves and imports.
+//! Version 15 is `sql/v15_oob.sql` (bn-a4rr, plan 9.12): `oob_labels` and
+//! `oob_interactions`, the out-of-band labels this project minted and the
+//! interactions `teapot oob poll` copied ([`crate::oob`]).
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -147,6 +150,11 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 14,
         sql: &[include_str!("../sql/v14_run_baselines.sql")],
+    },
+    // bn-a4rr (plan 9.12): oob_labels, oob_interactions (tests/schema_v15.rs).
+    Migration {
+        version: 15,
+        sql: &[include_str!("../sql/v15_oob.sql")],
     },
 ];
 

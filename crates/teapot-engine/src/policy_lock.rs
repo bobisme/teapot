@@ -656,6 +656,19 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "demo",
         "the command channel handler launches nothing; the CLI creates a separate throwaway project and starts an immutable loopback-contained engine",
     ),
+    // bn-a4rr: the oob binding.
+    (
+        "oob.mint",
+        "asks the configured oob server for a label and records it in the project store; the gate checks the server's address against the pass first, and it changes no pass, scope or config",
+    ),
+    (
+        "oob.poll",
+        "copies this project's interactions from the configured oob server into the project store; the gate checks the server's address against the pass first, and it changes no pass, scope or config",
+    ),
+    (
+        "oob.export",
+        "writes one stored interaction's bytes to a private file; it sends nothing and changes no pass, scope or config",
+    ),
 ];
 
 /// The [`LOCKED`] entry for `command`.

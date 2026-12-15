@@ -34,6 +34,19 @@ pub const DEFAULT_PAGE: usize = 100;
 /// Most interactions in one page.
 pub const MAX_PAGE: usize = 1000;
 
+/// Most bytes of an interaction's head: past it the interaction listener
+/// cuts the head (`head_truncated`). `server::Limits` uses it, and a client
+/// refuses a listed head longer than this.
+pub const MAX_HEAD: usize = 32 * 1024;
+
+/// Most bytes of an interaction's body on the wire: past it the listener
+/// cuts the body (`body_truncated`). The stored body (chunk framing
+/// removed) is never longer.
+pub const MAX_BODY: usize = 64 * 1024;
+
+/// Most raw bytes of one interaction: its head and its body on the wire.
+pub const MAX_RAW: usize = MAX_HEAD + MAX_BODY;
+
 /// The status of `POST /v1/labels` at the store cap (`--max-store`).
 ///
 /// Like an interaction at the cap, the label is not written and the

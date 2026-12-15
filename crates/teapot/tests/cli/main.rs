@@ -166,6 +166,8 @@ mod m6_5_params_discovered;
 mod oob;
 // bn-bze7: oob serve --domain, --https and --dns flags.
 mod oob_domain;
+// bn-a4rr: oob status|mint|poll|show|export, the engine binding.
+mod oob_binding;
 // bn-1wcr: proxy setup.
 mod m6_5_proxy_setup;
 // bn-2id7: proxy qr.

@@ -1,0 +1,385 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "NoArgs": {
+        "additionalProperties": false,
+        "description": "Arguments of a command that takes none.",
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/NoArgs"
+  },
+  "command": "oob status",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "oob.status",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "OobCheck": {
+        "description": "One check of `oob status`.",
+        "properties": {
+          "check": {
+            "description": "`config`, `resolve`, `connect`, `pin`, `credential`, `listener` or\n`delegation` (the server's NS delegation check), in the order\nthey run.",
+            "type": "string"
+          },
+          "detail": {
+            "description": "What was found.",
+            "type": "string"
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What to run about a failure."
+          },
+          "state": {
+            "description": "`ok`, `failed`, `warn`, `skipped` (an earlier check failed) or\n`not-applicable` (`delegation` on a server with no DNS listener).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "check",
+          "state",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "OobListener": {
+        "description": "One listener the server reports in `/v1/health`.",
+        "properties": {
+          "addr": {
+            "description": "The bound address and port.",
+            "type": "string"
+          },
+          "bound": {
+            "description": "True while the listener accepts.",
+            "type": "boolean"
+          },
+          "class": {
+            "description": "`loopback`, `private`, `public` or `wildcard`.",
+            "type": "string"
+          },
+          "role": {
+            "description": "`http` (interactions) or `api`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "addr",
+          "class",
+          "bound"
+        ],
+        "type": "object"
+      },
+      "OobStatusReport": {
+        "description": "What `oob status` found.",
+        "properties": {
+          "addresses": {
+            "description": "The addresses the server resolved to.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "checks": {
+            "description": "Each check, in order.",
+            "items": {
+              "$ref": "#/$defs/OobCheck"
+            },
+            "type": "array"
+          },
+          "client": {
+            "description": "`oob.client`: the session secret that holds the client secret (`SESSION.NAME`), never its value.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "connected": {
+            "description": "The address the checks used.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interactions": {
+            "description": "Interactions this project holds from them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "labels": {
+            "description": "Labels this project minted on this server.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "listeners": {
+            "description": "The server's listeners, from `/v1/health`.",
+            "items": {
+              "$ref": "#/$defs/OobListener"
+            },
+            "type": "array"
+          },
+          "pin": {
+            "description": "`oob.pin`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "public_http": {
+            "description": "The base of the callback URLs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server": {
+            "description": "`oob.server`, as configured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server_time": {
+            "description": "The server's clock (RFC 3339).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "warnings": {
+            "description": "What the server's operator should fix.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "addresses",
+          "checks",
+          "listeners",
+          "warnings",
+          "labels",
+          "interactions"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "status": {
+        "$ref": "#/$defs/OobStatusReport"
+      }
+    },
+    "required": [
+      "status",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Check the project's out-of-band interaction server"
+}

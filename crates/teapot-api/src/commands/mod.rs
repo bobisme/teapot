@@ -328,6 +328,12 @@ pub const ALL: &[Describe] = &[
     // bn-2zg9: upstream override list|clear.
     CommandInfo::of::<upstream_override::UpstreamOverrideList>,
     CommandInfo::of::<upstream_override::UpstreamOverrideClear>,
+    // M7 (plan 9.12): bn-a4rr: oob status|mint|poll|show|export.
+    CommandInfo::of::<oob::OobStatus>,
+    CommandInfo::of::<oob::OobMint>,
+    CommandInfo::of::<oob::OobPoll>,
+    CommandInfo::of::<oob::OobShow>,
+    CommandInfo::of::<oob::OobExport>,
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2m4t: exact-host clearance revocation.
     CommandInfo::of::<clearances::ClearancesDrop>,
@@ -1129,3 +1135,5 @@ pub mod proxy_setup;
 pub mod proxy_qr;
 // bn-2zg9: upstream override list|clear.
 pub mod upstream_override;
+// bn-a4rr (plan 9.12): oob status|mint|poll|show|export.
+pub mod oob;

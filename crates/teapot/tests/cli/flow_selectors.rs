@@ -107,6 +107,9 @@ const CASES: &[(&str, &[&str])] = &[
             "/nonexistent",
         ],
     ),
+    // bn-a4rr: the flow a label is minted for. The engine of this test
+    // names no oob server, so mint refuses after the selector resolved.
+    ("oob.mint.flow", &["oob", "mint", "--flow", HOLE]),
     // bn-2bvs: params discover takes one flow, as minimise does.
     (
         "params.discover.flow",

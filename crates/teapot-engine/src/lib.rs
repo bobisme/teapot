@@ -47,6 +47,8 @@ pub mod modes;
 // bn-272e: noise classification at capture.
 pub mod noise;
 pub mod obs;
+// bn-a4rr: the out-of-band interaction server's one client.
+pub mod oob;
 mod operator_edit;
 pub mod passthrough;
 pub mod pipeline;

@@ -2,10 +2,12 @@
 //! interaction server and its clients (bn-gwy8, plan 9.12,
 //! `notes/oob-layout.md`, `docs/oob.md`).
 //!
-//! A front-end command, not a registry command, like `engine pipe`: these
-//! commands never start, find or talk to an engine, and need no project.
-//! They work on the data directory alone (`--data`, default the state
-//! directory's `oob/`). The server is `teapot_oob::server`.
+//! Front-end commands, not registry commands, like `engine pipe`: these
+//! never start, find or talk to an engine, and need no project. They work
+//! on the data directory alone (`--data`, default the state directory's
+//! `oob/`). The server is `teapot_oob::server`. The noun's other verbs
+//! (`status`, `mint`, `poll`, `show`, `export`, bn-a4rr) are registry
+//! commands that go through the engine; [`merged`] puts both in one help.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -30,7 +32,10 @@ use crate::globals::{self, Env};
 /// The noun.
 pub const NOUN: &str = "oob";
 
-const SUMMARY: &str = "Run the out-of-band interaction server, and manage its clients";
+/// The verbs this module runs; the noun's others are registry commands.
+const VERBS: [&str; 2] = ["client", "serve"];
+
+const SUMMARY: &str = "Run the out-of-band interaction server, manage its clients, and catch interactions in a project";
 
 const HELP: &str = "\
 The out-of-band interaction server catches the requests a target makes \
@@ -47,9 +52,13 @@ fingerprint). With --domain, a label is also matched as the leftmost label \
 of the Host (LABEL.DOMAIN), --dns answers DNS for the domain and records \
 queries for LABEL.DOMAIN, and --https serves the interaction listener over \
 TLS with your certificate. `client add` makes a client and prints its \
-secret once.
+secret once. `serve` and `client` never start or reach an engine.
 
-These commands never start or reach an engine. See docs/oob.md.";
+A project uses one server, named by oob.server, oob.pin and oob.client \
+(a session secret that holds the client secret). `status`, `mint` and \
+`poll` reach the server through the engine, under the pass; `show` and \
+`export` read the interactions `poll` copied into the project. See \
+docs/oob.md.";
 
 const SERVE_HELP: &str = "\
 Serves until interrupted (Ctrl-C or SIGTERM). Prints the bound addresses, \
@@ -77,21 +86,8 @@ Exit codes: 0 stopped by a signal, 1 a bad flag, 2 the data directory is \
 in use or unsafe, the HTTPS key or certificate is refused, or an address \
 cannot be bound.";
 
-/// The `oob` noun, for help.
-#[must_use]
-pub fn command() -> Command {
-    let data = Arg::new("data")
-        .long("data")
-        .value_name("DIR")
-        .value_parser(clap::value_parser!(PathBuf))
-        .global(true)
-        .help("Data directory [default: the state directory's oob/]");
-    let name = || {
-        Arg::new("name")
-            .value_name("NAME")
-            .required(true)
-            .help("Client name: 1 to 64 of a-z, 0-9, - and _")
-    };
+/// The `oob` noun as this module parses it: `serve` and `client`.
+fn command() -> Command {
     // As every noun in the root help: its verbs. The summary heads the
     // noun's own help.
     Command::new(NOUN)
@@ -100,8 +96,58 @@ pub fn command() -> Command {
         .after_help(HELP)
         .subcommand_required(true)
         .arg_required_else_help(true)
-        .arg(data)
-        .subcommand(
+        .arg(data_arg())
+        .subcommands(verbs())
+}
+
+/// The registry's `oob` noun with this module's verbs added, for the help
+/// tree: one noun, every verb, sorted, its about the list of verbs.
+#[must_use]
+pub fn merged(registry: &Command) -> Command {
+    // `--data` belongs to `serve` and `client` only: on the noun it would
+    // reach the registry verbs, which do not take it.
+    let mut subs: Vec<Command> = registry.get_subcommands().cloned().collect();
+    subs.extend(verbs().into_iter().map(|v| v.arg(data_arg())));
+    subs.sort_by(|a, b| a.get_name().cmp(b.get_name()));
+    // A registry verb keeps the place it had among the registry's: give
+    // each its place in the sorted list.
+    let subs: Vec<Command> = subs
+        .into_iter()
+        .enumerate()
+        .map(|(at, c)| c.display_order(at))
+        .collect();
+    let names: Vec<&str> = subs
+        .iter()
+        .filter(|c| !c.is_hide_set())
+        .map(Command::get_name)
+        .collect();
+    Command::new(NOUN)
+        .about(names.join(", "))
+        .before_help(SUMMARY)
+        .after_help(HELP)
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommands(subs)
+}
+
+fn data_arg() -> Arg {
+    Arg::new("data")
+        .long("data")
+        .value_name("DIR")
+        .value_parser(clap::value_parser!(PathBuf))
+        .global(true)
+        .help("Data directory [default: the state directory's oob/]")
+}
+
+/// `serve` and `client`.
+fn verbs() -> Vec<Command> {
+    let name = || {
+        Arg::new("name")
+            .value_name("NAME")
+            .required(true)
+            .help("Client name: 1 to 64 of a-z, 0-9, - and _")
+    };
+    vec![
             Command::new("serve")
                 .about("Run the interaction server in the foreground")
                 .after_help(SERVE_HELP)
@@ -135,8 +181,6 @@ pub fn command() -> Command {
                         .help("Most bytes stored, e.g. 512MiB [default: 1GiB]"),
                 )
                 .args(domain_args()),
-        )
-        .subcommand(
             Command::new("client")
                 .about("Add, list and remove API clients")
                 .subcommand_required(true)
@@ -152,7 +196,7 @@ pub fn command() -> Command {
                         .about("Remove a client; its secret is refused at once")
                         .arg(name()),
                 ),
-        )
+    ]
 }
 
 /// The bn-bze7 flags of `serve`: everything under `--domain`.
@@ -247,14 +291,19 @@ fn parser() -> Command {
         .subcommand(command())
 }
 
-/// Whether `args` run `teapot oob ...`: the first word that is neither a
-/// flag nor a global flag's value is `oob`.
+/// Whether `args` run `teapot oob serve|client ...`: the first word that is
+/// neither a flag nor a flag's value is `oob`, and the next is `serve` or
+/// `client`. `teapot oob` alone, its help and its other verbs are the
+/// registry's.
 #[must_use]
 pub fn wanted(args: &[OsString]) -> bool {
     let mut words = args.iter().skip(1).map(|a| a.to_string_lossy());
+    let mut noun = false;
     while let Some(word) = words.next() {
         if let Some(long) = word.strip_prefix("--") {
-            if !long.contains('=') && argv::global_flag(long).is_some_and(|g| g.takes_value) {
+            let takes_value =
+                (noun && long == "data") || argv::global_flag(long).is_some_and(|g| g.takes_value);
+            if !long.contains('=') && takes_value {
                 words.next();
             }
             continue;
@@ -262,7 +311,13 @@ pub fn wanted(args: &[OsString]) -> bool {
         if word.starts_with('-') {
             continue;
         }
-        return word == NOUN;
+        if noun {
+            return VERBS.contains(&word.as_ref());
+        }
+        if word != NOUN {
+            return false;
+        }
+        noun = true;
     }
     false
 }
@@ -624,7 +679,19 @@ mod tests {
         assert!(wanted(&args(&[
             "teapot", "--json", "oob", "client", "list"
         ])));
+        assert!(wanted(&args(&["teapot", "oob", "--data", "d", "serve"])));
         assert!(!wanted(&args(&["teapot", "flows", "oob"])));
         assert!(!wanted(&args(&["teapot"])));
+        // bn-a4rr: the noun's other verbs and its help are the registry's.
+        assert!(!wanted(&args(&["teapot", "oob"])));
+        assert!(!wanted(&args(&["teapot", "oob", "--help"])));
+        assert!(!wanted(&args(&["teapot", "oob", "poll", "--json"])));
+        assert!(!wanted(&args(&[
+            "teapot",
+            "--project",
+            "serve",
+            "oob",
+            "status"
+        ])));
     }
 }

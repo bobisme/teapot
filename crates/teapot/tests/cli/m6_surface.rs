@@ -48,6 +48,9 @@ pub const SURFACES: &[&Surface] = &[
     &crate::m6_5_proxy_qr::SURFACE,
     // bn-2zg9: upstream override list|clear.
     &crate::m6_5_override::SURFACE,
+    // M7 (plan 9.12): bn-a4rr: oob status|mint|poll|show|export
+    // (`oob_binding.rs`).
+    &crate::oob_binding::SURFACE,
     // M6 (notes/m6-layout.md): one surface per owning bone.
     // bn-2m4t: clearance revocation.
     CLEARANCES,

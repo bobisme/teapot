@@ -1,0 +1,70 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Check the project's out-of-band interaction server
+
+Usage: teapot oob status [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
+
+Checks the interaction server named in `[oob]` of config.toml, in order: the
+configuration, the address resolves (pinned hosts first, as for any upstream),
+the pass allows it, a TCP connection opens, the TLS certificate matches
+`oob.pin`, the client secret is accepted, and the server's interaction listener
+is bound.
+
+Each check is its own result with a fix; the first one that fails ends the run,
+and the command exits 3. A destination the pass does not allow is refused (exit
+4) with the pass's reason: under `--enforce` this is playpen's policy, and
+teapot never widens it. The client secret is read from project.db and never
+printed.
+
+Runs in the engine: with none running it says so.
+
+Examples:
+  # Check the server
+  teapot oob status
+
+  # The same as JSON
+  teapot oob status --json
+
+Agent workflow:
+  # Check the server
+  teapot oob status --json
+
+  # Mint a label for a check
+  teapot oob mint --purpose ssrf --json
+
+  # Collect what arrived
+  teapot oob poll --json
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

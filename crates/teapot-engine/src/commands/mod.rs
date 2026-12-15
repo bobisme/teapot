@@ -346,6 +346,10 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::baselines_diff::BaselinesDiff>,
     // bn-2zg9: upstream override list.
     Registry::register::<teapot_api::commands::upstream_override::UpstreamOverrideList>,
+    // bn-a4rr: oob status (says it needs an engine), show, export.
+    Registry::register::<teapot_api::commands::oob::OobStatus>,
+    Registry::register::<teapot_api::commands::oob::OobShow>,
+    Registry::register::<teapot_api::commands::oob::OobExport>,
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2m4t: exact-host clearance revocation.
     Registry::register::<teapot_api::commands::clearances::ClearancesDrop>,
@@ -611,6 +615,12 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-2zg9: upstream override list|clear.
     Registry::register::<teapot_api::commands::upstream_override::UpstreamOverrideList>,
     Registry::register::<teapot_api::commands::upstream_override::UpstreamOverrideClear>,
+    // bn-a4rr: oob status|mint|poll|show|export.
+    Registry::register::<teapot_api::commands::oob::OobStatus>,
+    Registry::register::<teapot_api::commands::oob::OobMint>,
+    Registry::register::<teapot_api::commands::oob::OobPoll>,
+    Registry::register::<teapot_api::commands::oob::OobShow>,
+    Registry::register::<teapot_api::commands::oob::OobExport>,
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2m4t: exact-host clearance revocation.
     Registry::register::<teapot_api::commands::clearances::ClearancesDrop>,
@@ -737,3 +747,5 @@ pub mod proxy_setup;
 pub mod proxy_qr;
 // bn-2zg9: upstream override list|clear.
 pub mod upstream_override;
+// bn-a4rr: oob status|mint|poll|show|export.
+pub mod oob;

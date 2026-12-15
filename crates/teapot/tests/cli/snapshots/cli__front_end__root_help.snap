@@ -38,7 +38,7 @@ Commands:
   leads       dismiss, list, promote, show, status
   lua         eval
   macros      check, create, list, record, remove, run, show, stop, verify
-  oob         client, serve
+  oob         client, export, mint, poll, serve, show, status
   params      discover, list
   pass        attach, check, detach, show
   projects    backup, init, list, remove, show, verify

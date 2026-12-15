@@ -1,0 +1,412 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "OobShowArgs": {
+        "description": "Arguments of `teapot oob show`.",
+        "properties": {
+          "id": {
+            "description": "The interaction id, as `oob poll` lists it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/OobShowArgs"
+  },
+  "command": "oob show",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "oob.show",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "OobInteraction": {
+        "description": "One interaction, as the project holds it. `head` and `body` are\nstandard base64; `method`, `target` and `host` are for display, and the\nexact bytes are in `head` and in `oob export`.",
+        "properties": {
+          "body": {
+            "description": "The body, chunk framing removed, base64.",
+            "type": "string"
+          },
+          "body_truncated": {
+            "description": "The body was cut.",
+            "type": "boolean"
+          },
+          "head": {
+            "description": "The head as received, base64.",
+            "type": "string"
+          },
+          "head_truncated": {
+            "description": "The head was cut.",
+            "type": "boolean"
+          },
+          "host": {
+            "description": "The `Host` header, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The server's id (a ULID; ids sort in arrival order).",
+            "type": "string"
+          },
+          "label": {
+            "description": "The label it carried.",
+            "type": "string"
+          },
+          "local": {
+            "description": "The listener's address and port.",
+            "type": "string"
+          },
+          "method": {
+            "description": "The method.",
+            "type": "string"
+          },
+          "new": {
+            "description": "True when this poll copied it; false when the project held it.",
+            "type": "boolean"
+          },
+          "protocol": {
+            "description": "`http`.",
+            "type": "string"
+          },
+          "raw_len": {
+            "description": "Bytes in the raw export.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "raw_sha256": {
+            "description": "SHA-256 of the raw export, lowercase hex (checked against the\nserver's when it was copied).",
+            "type": "string"
+          },
+          "received_at": {
+            "description": "When its first byte arrived (RFC 3339, UTC, microseconds).",
+            "type": "string"
+          },
+          "source": {
+            "description": "The sender's address and port.",
+            "type": "string"
+          },
+          "target": {
+            "description": "The request target.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "received_at",
+          "protocol",
+          "source",
+          "local",
+          "method",
+          "target",
+          "head",
+          "head_truncated",
+          "body",
+          "body_truncated",
+          "raw_len",
+          "raw_sha256",
+          "new"
+        ],
+        "type": "object"
+      },
+      "OobLabel": {
+        "description": "A label this project minted.",
+        "properties": {
+          "callback_http": {
+            "description": "Where a target sends it: `http://<public-http>/<label>/`.",
+            "type": "string"
+          },
+          "check": {
+            "description": "The check it is for.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flow": {
+            "description": "The flow it is for.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "job": {
+            "description": "The job it is for.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "label": {
+            "description": "The label: 26 lowercase base32 characters.",
+            "type": "string"
+          },
+          "minted_at": {
+            "description": "When the server minted it (RFC 3339, UTC).",
+            "type": "string"
+          },
+          "point": {
+            "description": "The insertion point it is for.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "purpose": {
+            "description": "What it is for.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server": {
+            "description": "The API it was minted on.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "callback_http",
+          "server",
+          "minted_at"
+        ],
+        "type": "object"
+      },
+      "OobShown": {
+        "description": "One interaction with its label's record.",
+        "properties": {
+          "interaction": {
+            "$ref": "#/$defs/OobInteraction",
+            "description": "The interaction."
+          },
+          "label": {
+            "$ref": "#/$defs/OobLabel",
+            "description": "Its label as this project minted it."
+          }
+        },
+        "required": [
+          "interaction",
+          "label"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "shown": {
+        "$ref": "#/$defs/OobShown"
+      }
+    },
+    "required": [
+      "shown",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Show one out-of-band interaction this project holds"
+}

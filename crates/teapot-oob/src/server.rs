@@ -100,8 +100,8 @@ impl Default for Limits {
             max_api_connections: 32,
             requests_per_connection: 100,
             http: ReadLimits {
-                head_bytes: 32 * 1024,
-                body_bytes: 64 * 1024,
+                head_bytes: crate::wire::MAX_HEAD,
+                body_bytes: crate::wire::MAX_BODY,
                 read_timeout: Duration::from_secs(10),
                 idle_timeout: Duration::from_secs(30),
             },

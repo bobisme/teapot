@@ -1467,6 +1467,13 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     // bn-3bhm: a read-back page's target split at the `#` and `?` found.
     ("teapot-engine/src/scan/readback.rs", "origin_form", SLICE),
     ("teapot-engine/src/scan/readback.rs", "path_of", SLICE),
+    // bn-a4rr: the oob client reads the server's answer head at the blank
+    // line it found and the status at its fixed place; the server's minted
+    // time and an interaction's listed fields are its data, capped to the
+    // store's column bounds.
+    ("teapot-engine/src/oob.rs", "read_answer", SLICE),
+    ("teapot-engine/src/commands/oob.rs", "mint", CAP),
+    ("teapot-engine/src/commands/oob.rs", "fetched", CAP),
 ];
 
 /// [`cut_sites`] of every guarded source, [`CUTS_ALLOWED`] left out:

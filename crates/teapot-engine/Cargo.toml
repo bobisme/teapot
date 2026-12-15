@@ -52,6 +52,8 @@ teapot-core.workspace = true
 teapot-lua.workspace = true
 teapot-impersonate.workspace = true
 teapot-store.workspace = true
+# bn-a4rr: the out-of-band API's wire types and pin verifier.
+teapot-oob.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 # bn-lxs: key-level edits of config.toml (same version as teapot-store).
@@ -62,6 +64,10 @@ tracing.workspace = true
 veilway-hpack = "=0.3.1-veilway.1"
 tracing-subscriber.workspace = true
 x509-parser.workspace = true
+# bn-a4rr: the out-of-band API's query strings.
+url.workspace = true
+# bn-a4rr: the request that carries the out-of-band client secret is wiped.
+zeroize.workspace = true
 
 # teapot-lab depends on this crate, so this is a dev-dependency cycle. Cargo
 # allows it, but only integration tests (tests/) see one copy of the engine;

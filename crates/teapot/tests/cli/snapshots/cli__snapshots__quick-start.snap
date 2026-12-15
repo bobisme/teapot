@@ -126,6 +126,11 @@ Commands:
   teapot macros show                Show a macro: its steps, what each reads and substitutes, and its references
   teapot macros stop                Stop recording and write the macro
   teapot macros verify              Run a macro twice and confirm it still works the second time
+  teapot oob export                 Write one out-of-band interaction's raw bytes
+  teapot oob mint                   Mint an out-of-band label and its callback URL
+  teapot oob poll                   Copy this project's out-of-band interactions into the project
+  teapot oob show                   Show one out-of-band interaction this project holds
+  teapot oob status                 Check the project's out-of-band interaction server
   teapot params discover            Find hidden query parameters, body fields, headers and cookies of one flow
   teapot params list                List every parameter seen, with where it appears and sample values
   teapot pass attach                Attach a hallpass pass to this project

@@ -145,16 +145,24 @@ impl Catalog {
             .arg_required_else_help(true);
         let root = globals::add(root);
         let tree = self.tree();
+        // bn-gwy8, bn-a4rr: `oob serve` and `oob client` are front-end
+        // commands like `engine pipe` (`oob::wanted`); they join the
+        // registry's `oob` noun for help.
         let mut commands: Vec<Command> = tree
             .children
             .iter()
             .map(|(segment, node)| build(segment, node))
+            .map(|cmd| {
+                if cmd.get_name() == crate::oob::NOUN {
+                    crate::oob::merged(&cmd)
+                } else {
+                    cmd
+                }
+            })
             .collect();
         // bn-3czy: `engine pipe` is a front-end command, run before this
         // tree parses anything (`engine_pipe::wanted`); listed for help.
         commands.push(crate::engine_pipe::command());
-        // bn-gwy8: `oob` likewise (`oob::wanted`).
-        commands.push(crate::oob::command());
         commands.sort_by(|a, b| a.get_name().cmp(b.get_name()));
         root.subcommands(commands)
     }

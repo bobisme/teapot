@@ -30,6 +30,7 @@ pub mod jobs;
 pub mod leads;
 pub mod lock;
 pub mod macros;
+pub mod oob;
 pub mod open;
 pub mod param_discoveries;
 pub mod project;

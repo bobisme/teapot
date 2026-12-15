@@ -1526,6 +1526,50 @@ pub const TOPICS: &[Topic] = &[
             ),
         ],
     },
+    // M7 (plan 9.12): bn-a4rr: `oob`.
+    Topic {
+        name: "oob",
+        title: "Catch blind callbacks with an out-of-band server",
+        summary: "mint a label on your own interaction server, put its URL in a payload, and copy what calls it into the project",
+        steps: &[
+            step(
+                "On a host you control, outside the target's network: `teapot oob client add verifier` prints a client secret once and the pin; `teapot oob serve --http 0.0.0.0:80 --api 0.0.0.0:8443` serves. There is no default public server. Here, store the secret as a session secret that may go only to the API",
+                "teapot sessions create oob --origin https://oob.example.test:8443 --secret client=@client.secret",
+            ),
+            step(
+                "Name the server, its pin (from serve or client add) and the session secret. These apply when the engine starts; the secret itself never goes in config",
+                "teapot config set oob.server https://oob.example.test:8443",
+            ),
+            step(
+                "The pin is the API certificate's sha256: fingerprint; there is no other trust",
+                "teapot config set oob.pin sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            ),
+            step(
+                "oob.client is SESSION.NAME: the session secret that holds the client secret",
+                "teapot config set oob.client oob.client",
+            ),
+            step(
+                "Check each part: resolve, the pass, connect, the pin, the client secret and the interaction listener. Each failed check has its fix. The pass must list the API's address and port, as for any host the engine reaches",
+                "teapot oob status",
+            ),
+            step(
+                "Mint a label for one probe and put its callback URL in the payload. --job, --check, --flow and --point record what it is for",
+                "teapot oob mint --purpose ssrf --flow @last --json",
+            ),
+            step(
+                "Copy this project's interactions into the project. Run it again at any time: an interaction is copied once, and only one of this project's labels is kept, even when another project shares the client",
+                "teapot oob poll --json",
+            ),
+            step(
+                "Show one interaction: when it came, from where, the request line and its SHA-256",
+                "teapot oob show 01JFZ8K3W4XQ0B6V9T2N5R7M1C",
+            ),
+            step(
+                "Write its exact bytes to a private file; their SHA-256 is the one the server recorded",
+                "teapot oob export 01JFZ8K3W4XQ0B6V9T2N5R7M1C --output request.bin",
+            ),
+        ],
+    },
     // M6 (notes/m6-layout.md): one topic under its owner’s slot.
     // bn-2ytv: `http2`.
     Topic {

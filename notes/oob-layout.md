@@ -146,7 +146,7 @@ project's config.
 | Token, UTC sub-second time, source address and port, protocol, head, bounded body, raw bytes with SHA-256 | Section 3 |
 | Poll by token and by time window, through the engine socket | `teapot oob poll` (bn-a4rr), on top of `/v1/interactions` |
 | Isolation by project | One client per project; labels are bound to the client (section 4) |
-| Raw bytes exportable, byte-exact and digest-stable | `teapot oob export ID --raw` and `/v1/interactions/ID/raw` |
+| Raw bytes exportable, byte-exact and digest-stable | `teapot oob export ID --output FILE` (section 9) and `/v1/interactions/ID/raw` |
 | A health probe that says whether the listener is bound and where | `/v1/health` and `teapot oob status` |
 
 ## 7. As built (bn-gwy8)
@@ -301,8 +301,86 @@ server is section 7's.
   not a guess), asks over UDP from a connected socket with a random id, and
   over TCP when the answer is truncated. The resolver is a trait, so tests
   inject one (the server's own loopback listener, or fakes). The result is
-  in `/v1/health` (`dns.delegation`) and in `serve`'s start output; it is
-  not in `teapot oob status` yet: that is a follow-up once bn-a4rr is in.
+  in `/v1/health` (`dns.delegation`), in `serve`'s start output and, since
+  bn-a4rr, in `teapot oob status` (the `delegation` check, section 9).
 - **URLs.** `urls.host` uses the port of `--public-http` (else `--http`),
   omitted when 80; `urls.https` the bound `--https` port, omitted when 443.
   There is no `--public-https`.
+
+## 9. As built (bn-a4rr)
+
+Where the build adds to or departs from section 5:
+
+- **The secret's place.** `[oob]` holds `server`, `pin` and `client`.
+  `client` is `SESSION.NAME`: the session secret that holds the client
+  secret (`teapot sessions create oob --origin https://HOST:PORT --secret
+  client=@FILE`). The key is not `secret`: `config set` refuses any key
+  named like a credential. The session's origins must admit the API, as for
+  every session secret (`oob-secret-origin`). The value is read from
+  `project.db` per command and registered with `redact::literal` before it
+  is used; a value the masker cannot hold is never sent
+  (`oob-secret-unmaskable`). All three keys apply at engine start.
+- **One client.** `teapot_engine::oob::Api` is the only one. It resolves
+  through the pin table and the system resolver as upstream does, checks
+  each address with `Gate::check_address` (the upstream path's address
+  check) immediately before every dial, in `Api::dial`, so no admission is
+  kept between calls and a window that ends mid-poll refuses the next
+  request (review cr-2jrq9s), dials with `TcpDialer`, and runs TLS with `PinnedVerifier` and no
+  resumption. A pin mismatch is `oob-pin-mismatch`, a `401` is
+  `oob-credential-refused`; there is no other trust and no plain HTTP. It
+  does not go through `[upstream]` and spends no pass unit.
+- **`status`** reports seven checks in order: `config`, `resolve`, `connect`,
+  `pin`, `credential`, `listener`, and (since bn-bze7 merged) `delegation`:
+  the server's `Health.dns.delegation`, `ok` when delegated, `warn` with the
+  NS names found and the server's fix when not delegated or unresolvable,
+  `not-applicable` with no DNS listener. The first failure ends the run with exit 3
+  and marks the later ones `skipped`. A pass refusal is not a check: like
+  `mint` and `poll`, `status` refuses with exit 4 and the pass's reason.
+- **`mint`** takes `--purpose`, `--job`, `--check`, `--flow` (a flow
+  selector, resolved before the server is asked) and `--point`, in place of
+  section 5's `--for`.
+- **Store.** Schema v15 adds `oob_labels` (the label, the server origin and
+  pin it was minted on, what it is for, the callback URL) and
+  `oob_interactions` (the server's ULID, the label, times, addresses, request
+  line, head, body, raw bytes and their SHA-256). An interaction row names
+  its label by foreign key.
+- **Isolation.** A poll asks only for this project's labels on this server
+  and pin. A listed interaction of another label (a client shared by two
+  projects) is counted as `foreign`, warned about (`oob-shared-client`) and
+  never copied; `store::oob::insert_interaction` refuses one whose label is
+  not the project's, and the foreign key refuses it again. `show` and
+  `export` read only the project's store.
+- **Byte-exact.** Each new interaction's raw bytes are fetched from
+  `/v1/interactions/ID/raw`; their SHA-256 must match the header and the
+  listing, and their length the listing, before the row is written
+  (`oob-digest-mismatch`). `export` checks the digest again. A listed id
+  the project holds is held only when `store::oob::Held::matches` (label,
+  SHA-256, length) says so; otherwise it is `changed` (exit 3,
+  `oob-interaction-changed`) and never fetched or overwritten.
+  `insert_interaction` uses the same comparison for a race. `--raw` is a
+  global teapot flag (no escaping), so `export` writes the bytes with
+  `--output FILE` (0600) or carries them in base64 as `raw`.
+- **Bounds (review cr-2jrq9s).** Every size the server controls is bounded
+  before it is used: a page past `limit=100` (`oob-page-too-long`); a
+  listed `raw_len`, head or body past `teapot_oob::wire::MAX_RAW`,
+  `MAX_HEAD`, `MAX_BODY`, the limits the capture listener itself enforces
+  (`oob-interaction-too-large`); every answer read with a cap and refused
+  past it (`oob-answer-too-large`). The cap follows the status, in
+  `read_answer`: a success is capped by its caller (the list at
+  `MAX_ANSWER`, a `200` from `/raw` at the listed length), any other
+  status at `MAX_ERROR_ANSWER` (64 KiB) and mapped as every call's error
+  is, so a `401` after a short listed length is still
+  `oob-credential-refused` (review th-3fzykk). Fetched rows are written in
+  batches of `POLL_BATCH_BYTES` (4 MiB), so a poll never holds more than
+  one batch.
+- **Engine.** `status`, `mint` and `poll` need a running engine. `show` and
+  `export` run offline too. None of them is under the policy lock: they
+  change no pass, scope or config.
+- **The noun.** `oob serve` and `oob client` stay front-end commands
+  (`teapot/src/oob.rs`); `teapot oob --help` is the registry's noun with
+  both added (`oob::merged`).
+- **Not done.** No poll cursor: each poll pages from the start of the window
+  (at most 1000 pages of 100) and skips held ids without fetching them. The
+  client does not go through an upstream proxy. Command replies are not
+  masked: the masker covers logs, audit rows and stored flows, and no reply
+  of these commands formats the secret.

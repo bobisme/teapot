@@ -1,0 +1,69 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Mint an out-of-band label and its callback URL
+
+Usage: teapot oob mint [OPTIONS]
+
+Options:
+      --check <CHECK>   The check it is for (a check ID).
+      --flow <FLOW>     The flow it is for: an ID, `@last`, `@-n` or `@sel`.
+      --job <JOB>       The job it is for.
+      --point <POINT>   The insertion point it is for (a point ID).
+      --purpose <TEXT>  What the label is for, at most 128 bytes. It is sent to
+                        the server and stored as data.
+  -h, --help            Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
+
+Asks the project's interaction server for a new label (128 random bits, never
+reused) and records it in the project with what it is for: --purpose, and the
+--job, --check, --flow and --point it belongs to, when given. Returns the label
+and the callback URL to put in a payload.
+
+The server binds the label to this project's client, and the project keeps it,
+so `oob poll` collects its interactions for this project only. A server at its
+store cap refuses with `oob-store-full` and nothing is recorded. Runs in the
+engine; the pass decides whether the server may be reached, as for `oob status`.
+
+Examples:
+  # A label for a blind SSRF probe
+  teapot oob mint --purpose ssrf
+
+  # A label tied to a job and a point
+  teapot oob mint --job 3 --point p1:query:url --json
+
+Agent workflow:
+  # Mint a label
+  teapot oob mint --purpose ssrf --json
+
+  # Collect its interactions
+  teapot oob poll --label 7q3vxm2kd4hp6rt5wjc2bne4aa --json
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -1,0 +1,574 @@
+//! The out-of-band labels this project minted and the interactions it
+//! copied (`oob_labels`, `oob_interactions`, schema version 15;
+//! notes/oob-layout.md section 5).
+//!
+//! The project binding: an interaction is written only under a label of
+//! this project ([`insert_interaction`] refuses any other), so a project
+//! reads only what its own labels caught, even when two projects share a
+//! server or a client. Rows are written once: a second copy of the same id
+//! changes nothing, and one whose bytes differ is refused
+//! ([`OobStoreError::Changed`]).
+//!
+//! The functions take the connection that writes (the engine runs them on
+//! the store writer's connection). Reads work on a read-only connection.
+//!
+//! Owner: bn-a4rr.
+
+use rusqlite::{Connection, OptionalExtension as _, params};
+
+/// Why a store call failed.
+#[derive(Debug, thiserror::Error)]
+pub enum OobStoreError {
+    /// The label is not one of this project's.
+    #[error("the label is not one this project minted")]
+    UnknownLabel,
+    /// An interaction with this id is stored with other bytes.
+    #[error("interaction {0} is stored already with other bytes")]
+    Changed(String),
+    /// A label with this text is stored already.
+    #[error("the label is stored already")]
+    LabelExists,
+    /// SQLite.
+    #[error("oob store: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+type Result<T> = std::result::Result<T, OobStoreError>;
+
+/// One label row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelRow {
+    /// The label.
+    pub label: String,
+    /// The API origin it was minted on.
+    pub server: String,
+    /// The pin in force then.
+    pub pin: String,
+    /// What it is for.
+    pub purpose: Option<String>,
+    /// The job it is for.
+    pub job: Option<u64>,
+    /// The check it is for.
+    pub check: Option<String>,
+    /// The flow it is for.
+    pub flow: Option<u64>,
+    /// The insertion point it is for.
+    pub point: Option<String>,
+    /// The HTTP callback URL.
+    pub callback_http: String,
+    /// When the server minted it (RFC 3339).
+    pub minted_at: String,
+    /// When this project recorded it (Unix nanos).
+    pub created_at: i64,
+}
+
+/// One interaction row. `raw` is empty when read without it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractionRow {
+    /// The server's id.
+    pub id: String,
+    /// Its label.
+    pub label: String,
+    /// When its first byte arrived (RFC 3339, as the server wrote it).
+    pub received_at: String,
+    /// The same instant, Unix nanos.
+    pub received_ns: i64,
+    /// `http`.
+    pub protocol: String,
+    /// The sender's address and port.
+    pub source: String,
+    /// The listener's address and port.
+    pub local: String,
+    /// For display.
+    pub method: String,
+    /// For display.
+    pub target: String,
+    /// For display.
+    pub host: Option<String>,
+    /// The head as received.
+    pub head: Vec<u8>,
+    /// The head was cut.
+    pub head_truncated: bool,
+    /// The body, chunk framing removed.
+    pub body: Vec<u8>,
+    /// The body was cut.
+    pub body_truncated: bool,
+    /// The exact bytes (empty when read without them).
+    pub raw: Vec<u8>,
+    /// Their length.
+    pub raw_len: u64,
+    /// Their SHA-256, lowercase hex.
+    pub raw_sha256: String,
+    /// When this project copied it (Unix nanos).
+    pub polled_at: i64,
+}
+
+/// Which stored interactions to read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// Only this label's.
+    pub label: Option<String>,
+    /// Received at or after (Unix nanos).
+    pub since_ns: Option<i64>,
+    /// Received before (Unix nanos).
+    pub until_ns: Option<i64>,
+    /// Only these ids (none: all).
+    pub ids: Option<Vec<String>>,
+}
+
+fn opt_u64(v: Option<i64>) -> Option<u64> {
+    v.and_then(|n| u64::try_from(n).ok())
+}
+
+fn opt_i64(v: Option<u64>) -> Option<i64> {
+    v.and_then(|n| i64::try_from(n).ok())
+}
+
+/// Records a label this project minted.
+///
+/// # Errors
+///
+/// [`OobStoreError::LabelExists`] for a label stored already, SQLite errors.
+pub fn insert_label(conn: &Connection, row: &LabelRow) -> Result<()> {
+    let written = conn.execute(
+        "INSERT INTO oob_labels (label, server, pin, purpose, job, check_id, flow, point, \
+         callback_http, minted_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT (label) DO NOTHING",
+        params![
+            row.label,
+            row.server,
+            row.pin,
+            row.purpose,
+            opt_i64(row.job),
+            row.check,
+            opt_i64(row.flow),
+            row.point,
+            row.callback_http,
+            row.minted_at,
+            row.created_at,
+        ],
+    )?;
+    if written == 0 {
+        return Err(OobStoreError::LabelExists);
+    }
+    Ok(())
+}
+
+const LABEL_COLUMNS: &str = "label, server, pin, purpose, job, check_id, flow, point, \
+                             callback_http, minted_at, created_at";
+
+fn label_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LabelRow> {
+    Ok(LabelRow {
+        label: r.get(0)?,
+        server: r.get(1)?,
+        pin: r.get(2)?,
+        purpose: r.get(3)?,
+        job: opt_u64(r.get(4)?),
+        check: r.get(5)?,
+        flow: opt_u64(r.get(6)?),
+        point: r.get(7)?,
+        callback_http: r.get(8)?,
+        minted_at: r.get(9)?,
+        created_at: r.get(10)?,
+    })
+}
+
+/// The label `label`, if this project minted it.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn label(conn: &Connection, label: &str) -> Result<Option<LabelRow>> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT {LABEL_COLUMNS} FROM oob_labels WHERE label = ?1"
+        ))?
+        .query_row([label], label_row)
+        .optional()?)
+}
+
+/// This project's labels minted on `server` with `pin`, oldest first.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn labels_on(conn: &Connection, server: &str, pin: &str) -> Result<Vec<LabelRow>> {
+    let rows = conn
+        .prepare_cached(&format!(
+            "SELECT {LABEL_COLUMNS} FROM oob_labels WHERE server = ?1 AND pin = ?2 \
+             ORDER BY created_at, label"
+        ))?
+        .query_map([server, pin], label_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Writes one interaction under one of this project's labels, once.
+/// `Ok(true)`: written now; `Ok(false)`: the same bytes were stored already.
+///
+/// # Errors
+///
+/// [`OobStoreError::UnknownLabel`] when its label is not this project's
+/// (the project binding: nothing is written), [`OobStoreError::Changed`]
+/// when the id is stored with another digest, SQLite errors.
+pub fn insert_interaction(conn: &Connection, row: &InteractionRow) -> Result<bool> {
+    let ours = conn
+        .prepare_cached("SELECT 1 FROM oob_labels WHERE label = ?1")?
+        .exists([&row.label])?;
+    if !ours {
+        return Err(OobStoreError::UnknownLabel);
+    }
+    // Checked again here, in the write: a poll's earlier look at the id
+    // (`held_interaction`) may have raced another poll.
+    if let Some(held) = held_interaction(conn, &row.id)? {
+        if held.matches(&row.label, &row.raw_sha256, row.raw.len() as u64) {
+            return Ok(false);
+        }
+        return Err(OobStoreError::Changed(row.id.clone()));
+    }
+    conn.execute(
+        "INSERT INTO oob_interactions (id, label, received_at, received_ns, protocol, source, \
+         local, method, target, host, head, head_truncated, body, body_truncated, raw, \
+         raw_sha256, polled_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, \
+         ?14, ?15, ?16, ?17)",
+        params![
+            row.id,
+            row.label,
+            row.received_at,
+            row.received_ns,
+            row.protocol,
+            row.source,
+            row.local,
+            row.method,
+            row.target,
+            row.host,
+            row.head,
+            row.head_truncated,
+            row.body,
+            row.body_truncated,
+            row.raw,
+            row.raw_sha256,
+            row.polled_at,
+        ],
+    )?;
+    Ok(true)
+}
+
+/// What identifies a stored interaction's evidence: its label, and the
+/// SHA-256 and length of its raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    /// The label it came to.
+    pub label: String,
+    /// The SHA-256 of the raw bytes, lowercase hex.
+    pub raw_sha256: String,
+    /// The length of the raw bytes.
+    pub raw_len: u64,
+}
+
+impl Held {
+    /// Whether a listing of the same id still describes this row: the same
+    /// label, digest and length. Anything else is a changed interaction,
+    /// never one held already. The one comparison: a poll's look before
+    /// it fetches and [`insert_interaction`]'s check in the write both use
+    /// it.
+    #[must_use]
+    pub fn matches(&self, label: &str, raw_sha256: &str, raw_len: u64) -> bool {
+        self.label == label && self.raw_sha256 == raw_sha256 && self.raw_len == raw_len
+    }
+}
+
+/// The stored interaction `id`'s label, digest and length, when it is
+/// stored.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn held_interaction(conn: &Connection, id: &str) -> Result<Option<Held>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT label, raw_sha256, length(raw) FROM oob_interactions WHERE id = ?1",
+        )?
+        .query_row([id], |r| {
+            Ok(Held {
+                label: r.get(0)?,
+                raw_sha256: r.get(1)?,
+                raw_len: opt_u64(r.get(2)?).unwrap_or(0),
+            })
+        })
+        .optional()?)
+}
+
+const INTERACTION_COLUMNS: &str = "id, label, received_at, received_ns, protocol, source, local, \
+     method, target, host, head, head_truncated, body, body_truncated, length(raw), raw_sha256, \
+     polled_at";
+
+fn interaction_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<InteractionRow> {
+    Ok(InteractionRow {
+        id: r.get(0)?,
+        label: r.get(1)?,
+        received_at: r.get(2)?,
+        received_ns: r.get(3)?,
+        protocol: r.get(4)?,
+        source: r.get(5)?,
+        local: r.get(6)?,
+        method: r.get(7)?,
+        target: r.get(8)?,
+        host: r.get(9)?,
+        head: r.get(10)?,
+        head_truncated: r.get(11)?,
+        body: r.get(12)?,
+        body_truncated: r.get(13)?,
+        raw: Vec::new(),
+        raw_len: opt_u64(r.get(14)?).unwrap_or(0),
+        raw_sha256: r.get(15)?,
+        polled_at: r.get(16)?,
+    })
+}
+
+/// The interaction `id` with its raw bytes.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn interaction(conn: &Connection, id: &str) -> Result<Option<InteractionRow>> {
+    let found = conn
+        .prepare_cached(&format!(
+            "SELECT {INTERACTION_COLUMNS}, raw FROM oob_interactions WHERE id = ?1"
+        ))?
+        .query_row([id], |r| {
+            let mut row = interaction_row(r)?;
+            row.raw = r.get(17)?;
+            Ok(row)
+        })
+        .optional()?;
+    Ok(found)
+}
+
+/// Stored interactions matching `filter`, oldest first, at most `limit`
+/// (without raw bytes), and how many matched in all.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn interactions(
+    conn: &Connection,
+    filter: &Filter,
+    limit: usize,
+) -> Result<(Vec<InteractionRow>, u64)> {
+    let mut clauses = vec!["1 = 1".to_owned()];
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(label) = &filter.label {
+        values.push(label.clone().into());
+        clauses.push(format!("label = ?{}", values.len()));
+    }
+    if let Some(since) = filter.since_ns {
+        values.push(since.into());
+        clauses.push(format!("received_ns >= ?{}", values.len()));
+    }
+    if let Some(until) = filter.until_ns {
+        values.push(until.into());
+        clauses.push(format!("received_ns < ?{}", values.len()));
+    }
+    if let Some(ids) = &filter.ids {
+        if ids.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut marks = Vec::new();
+        for id in ids {
+            values.push(id.clone().into());
+            marks.push(format!("?{}", values.len()));
+        }
+        clauses.push(format!("id IN ({})", marks.join(", ")));
+    }
+    let condition = clauses.join(" AND ");
+    let total: i64 = conn.query_row(
+        &format!("SELECT count(*) FROM oob_interactions WHERE {condition}"),
+        rusqlite::params_from_iter(values.iter()),
+        |r| r.get(0),
+    )?;
+    values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+    let rows = conn
+        .prepare(&format!(
+            "SELECT {INTERACTION_COLUMNS} FROM oob_interactions WHERE {condition} \
+             ORDER BY received_ns, id LIMIT ?{}",
+            values.len()
+        ))?
+        .query_map(rusqlite::params_from_iter(values.iter()), interaction_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((rows, opt_u64(Some(total)).unwrap_or(0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.pragma_update(None, "foreign_keys", true).expect("fk");
+        crate::schema::migrate(&mut conn).expect("migrate");
+        conn
+    }
+
+    fn label_row(label: &str) -> LabelRow {
+        LabelRow {
+            label: label.to_owned(),
+            server: "https://127.0.0.1:8443".to_owned(),
+            pin: format!("sha256:{}", "a".repeat(64)),
+            purpose: Some("ssrf".to_owned()),
+            job: Some(3),
+            check: Some("ssrf.blind".to_owned()),
+            flow: None,
+            point: Some("p1:query:url".to_owned()),
+            callback_http: format!("http://127.0.0.1:80/{label}/"),
+            minted_at: "2026-12-15T10:00:00.000001Z".to_owned(),
+            created_at: 1,
+        }
+    }
+
+    fn interaction_row(id: &str, label: &str, raw: &[u8], at: i64) -> InteractionRow {
+        InteractionRow {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            received_at: "2026-12-15T10:00:01.000002Z".to_owned(),
+            received_ns: at,
+            protocol: "http".to_owned(),
+            source: "127.0.0.2:5000".to_owned(),
+            local: "127.0.0.1:80".to_owned(),
+            method: "GET".to_owned(),
+            target: format!("/{label}/"),
+            host: None,
+            head: raw.to_vec(),
+            head_truncated: false,
+            body: Vec::new(),
+            body_truncated: false,
+            raw: raw.to_vec(),
+            raw_len: raw.len() as u64,
+            // Stands in for the digest: the store compares, never computes.
+            raw_sha256: format!("{:064x}", raw.len()),
+            polled_at: 2,
+        }
+    }
+
+    const L1: &str = "abcdefghijklmnopqrstuvwxyz";
+    const L2: &str = "zyxwvutsrqponmlkjihgfedcba";
+    const ID1: &str = "01JFZ0000000000000000000A1";
+    const ID2: &str = "01JFZ0000000000000000000A2";
+
+    #[test]
+    fn an_interaction_is_written_once_and_only_under_a_label_of_the_project() {
+        let conn = db();
+        insert_label(&conn, &label_row(L1)).expect("label");
+        assert!(matches!(
+            insert_label(&conn, &label_row(L1)),
+            Err(OobStoreError::LabelExists)
+        ));
+        let raw = b"GET /x/ HTTP/1.1\r\n\r\n\xff\x00";
+        assert!(insert_interaction(&conn, &interaction_row(ID1, L1, raw, 10)).expect("new"));
+        assert!(!insert_interaction(&conn, &interaction_row(ID1, L1, raw, 10)).expect("again"));
+        assert!(matches!(
+            insert_interaction(&conn, &interaction_row(ID1, L1, b"other", 10)),
+            Err(OobStoreError::Changed(_))
+        ));
+        assert!(matches!(
+            insert_interaction(&conn, &interaction_row(ID2, L2, raw, 11)),
+            Err(OobStoreError::UnknownLabel)
+        ));
+        let got = interaction(&conn, ID1).expect("read").expect("there");
+        assert_eq!(got.raw, raw);
+        assert_eq!(got.raw_len, raw.len() as u64);
+        let (rows, total) = interactions(&conn, &Filter::default(), 10).expect("list");
+        assert_eq!((rows.len(), total), (1, 1));
+        assert_eq!(rows[0].raw.len(), 0);
+        assert_eq!(
+            labels_on(&conn, "https://127.0.0.1:8443", &label_row(L1).pin)
+                .expect("on")
+                .len(),
+            1
+        );
+        assert_eq!(
+            labels_on(&conn, "https://127.0.0.1:9", &label_row(L1).pin)
+                .expect("on")
+                .len(),
+            0
+        );
+    }
+
+    /// bn-a4rr review th-2btivc: a stored id is held only when its label,
+    /// digest and length all still match; the write refuses the rest.
+    #[test]
+    fn a_stored_id_is_held_only_when_label_digest_and_length_match() {
+        let conn = db();
+        insert_label(&conn, &label_row(L1)).expect("label");
+        insert_label(&conn, &label_row(L2)).expect("label");
+        let raw = b"GET /x/ HTTP/1.1\r\n\r\n";
+        let row = interaction_row(ID1, L1, raw, 10);
+        assert!(insert_interaction(&conn, &row).expect("new"));
+        let held = held_interaction(&conn, ID1).expect("read").expect("held");
+        assert!(held.matches(L1, &row.raw_sha256, raw.len() as u64));
+        assert!(
+            !held.matches(L2, &row.raw_sha256, raw.len() as u64),
+            "another label"
+        );
+        assert!(
+            !held.matches(L1, &"0".repeat(64), raw.len() as u64),
+            "another digest"
+        );
+        assert!(!held.matches(L1, &row.raw_sha256, 1), "another length");
+        assert_eq!(held_interaction(&conn, ID2).expect("read"), None);
+        // The write's own check: the same id under another owned label.
+        assert!(matches!(
+            insert_interaction(&conn, &interaction_row(ID1, L2, raw, 10)),
+            Err(OobStoreError::Changed(_))
+        ));
+        let got = interaction(&conn, ID1).expect("read").expect("there");
+        assert_eq!(got.label, L1, "nothing was overwritten");
+    }
+
+    #[test]
+    fn windows_are_since_inclusive_and_until_exclusive() {
+        let conn = db();
+        insert_label(&conn, &label_row(L1)).expect("label");
+        insert_interaction(&conn, &interaction_row(ID1, L1, b"a", 10)).expect("1");
+        insert_interaction(&conn, &interaction_row(ID2, L1, b"b", 20)).expect("2");
+        let ids = |f: Filter| {
+            interactions(&conn, &f, 10)
+                .expect("list")
+                .0
+                .into_iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(Filter {
+                since_ns: Some(10),
+                until_ns: Some(20),
+                ..Filter::default()
+            }),
+            [ID1]
+        );
+        assert_eq!(
+            ids(Filter {
+                since_ns: Some(11),
+                ..Filter::default()
+            }),
+            [ID2]
+        );
+        assert_eq!(
+            ids(Filter {
+                label: Some(L2.into()),
+                ..Filter::default()
+            }),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            ids(Filter {
+                ids: Some(vec![ID2.into()]),
+                ..Filter::default()
+            }),
+            [ID2]
+        );
+        let (rows, total) = interactions(&conn, &Filter::default(), 1).expect("cut");
+        assert_eq!((rows.len(), total), (1, 2));
+    }
+}

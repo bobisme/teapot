@@ -82,6 +82,7 @@ pub mod jobs;
 pub mod log;
 pub mod lua;
 pub mod noise;
+pub mod oob;
 pub mod pass;
 pub mod proxy;
 pub mod report;
@@ -361,6 +362,8 @@ pub static SECTIONS: &[SectionEntry] = &[
     entry::<writer::Writer>(),      // bn-2m6
     entry::<log::Log>(),            // bn-1du
     // M6 (notes/m6-layout.md): only sections newly required by the owning bone.
+    // M7 (plan 9.12): bn-a4rr: oob::Oob, the out-of-band interaction server.
+    entry::<oob::Oob>(),
     entry::<upstream::Upstream>(), // bn-x7lj: per-host upstream backend.
                                    // bn-1ym2: Any separate native HTTP/2 limits section. Prefer the existing proxy section.
                                    // bn-2f58: Any separate WebSocket section. Prefer the existing intercept section for its rules.

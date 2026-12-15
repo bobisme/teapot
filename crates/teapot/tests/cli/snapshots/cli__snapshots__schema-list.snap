@@ -1286,6 +1286,46 @@ expression: pretty(&listing)
       "summary": "Return one host from its runtime override to native"
     },
     {
+      "command": "oob status",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "oob.status",
+      "streaming": false,
+      "summary": "Check the project's out-of-band interaction server"
+    },
+    {
+      "command": "oob mint",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "oob.mint",
+      "streaming": false,
+      "summary": "Mint an out-of-band label and its callback URL"
+    },
+    {
+      "command": "oob poll",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "oob.poll",
+      "streaming": false,
+      "summary": "Copy this project's out-of-band interactions into the project"
+    },
+    {
+      "command": "oob show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "oob.show",
+      "streaming": false,
+      "summary": "Show one out-of-band interaction this project holds"
+    },
+    {
+      "command": "oob export",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "oob.export",
+      "streaming": false,
+      "summary": "Write one out-of-band interaction's raw bytes"
+    },
+    {
       "command": "clearances drop",
       "destructive": 1,
       "effect": "mutating",

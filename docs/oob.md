@@ -12,9 +12,10 @@ control.
 What ships now: the HTTP interaction listener, the store, the clients and
 labels, and the pinned API (bn-gwy8); with `--domain`, label host names, a
 DNS listener, an HTTPS interaction listener with your certificate, and the
-NS delegation check (bn-bze7). The engine binding (`[oob]` in a project,
-`teapot oob status`, `mint`, `poll`, `export`) is bn-a4rr; `teapot oob status`
-does not show the delegation check yet. The design is
+NS delegation check (bn-bze7); and the engine binding: `[oob]` in a project
+and `teapot oob status`, `mint`, `poll`, `show` and `export` (bn-a4rr,
+[Use it from a project](#use-it-from-a-project)), where `status` also shows
+the delegation check. The design is
 [notes/oob-layout.md](../notes/oob-layout.md).
 
 ## Run it
@@ -46,7 +47,7 @@ directory, both listeners with their address class (`loopback`, `private`,
 `public` or `wildcard`), the API pin and the callback URL shape. Add `--json`
 for one JSON object instead.
 
-These commands never start or reach an engine, and need no project.
+`serve` and `client` never start or reach an engine, and need no project.
 
 ## Flags
 
@@ -84,6 +85,92 @@ Use one client per project. A client reads only the interactions of the
 labels it minted. A removed client's labels stay bound to it: a client added
 again under the same name sees none of them, and their interactions stay
 recorded where no client can read them.
+
+## Use it from a project
+
+A project uses one server. Its engine is the only client: `teapot oob
+status`, `mint` and `poll` run in the engine, and `show` and `export` read
+what `poll` copied into the project, with or without an engine.
+`teapot guide oob` lists the steps.
+
+1. Store the client secret `client add` printed as a session secret. Its
+   origin must be the API, because a session secret goes only to its
+   session's origins:
+   `teapot sessions create oob --origin https://203.0.113.5:8443 --secret
+   client=@client.secret`.
+2. Name the server in the project config. The keys apply when the engine
+   starts:
+
+   ```toml
+   [oob]
+   server = "https://203.0.113.5:8443"   # the --api listener
+   pin = "sha256:..."                    # as serve and client add print it
+   client = "oob.client"                 # SESSION.NAME of the session secret
+   ```
+
+   `oob.client` names where the secret is. The secret itself never goes in
+   config.toml, and `config set` refuses a key named like a credential.
+3. List the API's address and port in the engine's pass. The engine reaches
+   the server only where the pass allows it, through the same address check
+   as every upstream connection; under `--enforce`, playpen's policy holds
+   too. When the pass does not allow it, `status`, `mint` and `poll` refuse
+   (exit 4) with the pass's reason. The pass is asked again before every
+   connection to the server, so a window that ends or a stop that latches
+   in the middle of a poll refuses its next request (exit 4), and nothing
+   more is sent. teapot never widens the pass or the sandbox for the
+   server. With no pass the gate is unbound and admits the
+   server, as it admits every address (`pass.required` refuses all of
+   them).
+
+| Command | Does |
+| --- | --- |
+| `teapot oob status` | Checks, in order: `config`, `resolve` (a pinned host first, as for any upstream), `connect`, `pin`, `credential`, `listener` and `delegation` (both from `/v1/health`). Each is its own result with a fix. The first that fails ends the run with exit 3; the ones after it are `skipped`. `delegation` is the server's NS delegation check: `ok` when the domain is delegated, `warn` with the NS names found and the server's fix when it is not delegated or unresolvable (DNS callbacks will not arrive; HTTP ones still do), and `not-applicable` on a server with no DNS listener. |
+| `teapot oob mint [--purpose TEXT] [--job N] [--check ID] [--flow FLOW] [--point ID]` | Mints a label and records it with what it is for. `--flow` takes an ID, `@last`, `@-n` or `@sel`. Returns the label and the callback URL. |
+| `teapot oob poll [--label L] [--since T] [--until T]` | Copies this project's new interactions into the project and lists what it holds that matches, oldest first. |
+| `teapot oob show ID` | One stored interaction and the label it came to. |
+| `teapot oob export ID [--output FILE]` | The exact bytes: to `FILE` (mode 0600), or in base64 as `raw` without `--output`. Their SHA-256 is checked again before they are written. |
+
+What `poll` keeps:
+
+- An interaction is copied once. Its id is the server's, so a second poll
+  copies nothing and counts it under `held`: held means the same id, label,
+  SHA-256 and length as the stored row. The raw bytes are stored byte for
+  byte after their SHA-256 is checked against both the listing and the
+  `teapot-raw-sha256` header. A mismatch refuses (`oob-digest-mismatch`) and
+  stores nothing.
+- An id the project holds that the server lists with another label, digest
+  or length is changed evidence. `poll` counts it under `changed` (the first
+  32 ids in `changed_ids`), never fetches it or writes over the stored row,
+  and ends with exit 3 (`oob-interaction-changed`).
+- The server is not trusted for sizes, even when pinned. A page with more
+  than the 100 interactions asked for is refused (`oob-page-too-long`). An
+  interaction whose listed length, head or body is past the server's own
+  capture limits (a 32 KiB head, a 64 KiB body) is refused
+  (`oob-interaction-too-large`). The raw bytes are read up to the listed
+  length and refused past it (`oob-answer-too-large`). An error answer is
+  read under its own 64 KiB bound whatever the listed length, so a client
+  removed between the list and the fetch is still `oob-credential-refused`. Fetched interactions
+  are written in batches of at most 4 MiB, so a poll holds no more than
+  that. Each refusal is exit 2 and keeps the rows written before it.
+- Only interactions of labels this project minted on this server, with this
+  pin, are copied. When the client is shared with another project, the
+  server returns that project's interactions too: `poll` counts them under
+  `foreign`, warns (`oob-shared-client`) and copies none. The store refuses
+  an interaction whose label is not the project's, and the foreign key
+  refuses it again. Give each project its own client.
+- `show` and `export` read only the project's store, so another project's
+  ids are unknown here (`no-such-interaction`).
+
+The client secret is read from `project.db` when a command needs it, is
+registered with the masker before it is used, and goes only into the
+`Authorization` header of a request to the pinned API. It is not in any
+output, audit row, log or error. A refused secret (a removed client) is
+`oob-credential-refused`; the fix is to remove the session and create it
+again with a new client's secret.
+
+The client dials the API directly: it does not go through an upstream
+proxy (`[upstream]`), and its requests spend no unit of the pass. Scope does
+not apply to the server: it is not a target.
 
 ## The pin
 
