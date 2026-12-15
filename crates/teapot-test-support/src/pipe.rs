@@ -25,7 +25,9 @@
 //!   sends chunks down a channel and [`ChunkReader::recv_until`] waits for
 //!   the next one against an overall deadline, so a child that stops writing
 //!   without exiting fails the test with the output so far (bn-csp5). A
-//!   blocking `read` loop on the test thread has no such bound.
+//!   blocking `read` loop on the test thread has no such bound. After the
+//!   child is killed or gone, [`ChunkReader::drain`] takes the rest (bounded)
+//!   in place of a `join_within` on a reader thread of the test's own.
 //!
 //! A reader that sends lines down a channel and is read until
 //! `RecvTimeoutError::Disconnected` (or `rx.iter()`) needs neither: the
@@ -190,6 +192,32 @@ impl ChunkReader {
             Err(RecvTimeoutError::Timeout) => Chunk::TimedOut,
         }
     }
+
+    /// Everything the pipe still delivers until end of file, in at most
+    /// `bound`: call it after the child is killed or has exited, so the
+    /// reader thread has ended and its last bytes are in hand (bn-16vk).
+    /// Returns at once when end of file was already seen.
+    ///
+    /// # Panics
+    ///
+    /// When the pipe is still open after `bound` (something else holds it);
+    /// the message has the bytes that did arrive.
+    #[must_use]
+    pub fn drain(&self, bound: Duration) -> Vec<u8> {
+        let deadline = Instant::now() + bound;
+        let mut rest = Vec::new();
+        loop {
+            match self.recv_until(deadline) {
+                Chunk::Data(bytes) => rest.extend(bytes),
+                Chunk::Eof => return rest,
+                Chunk::TimedOut => panic!(
+                    "the child's output did not reach end of file within {bound:?} \
+                     (something still holds the pipe); collected so far: {:?}",
+                    String::from_utf8_lossy(&rest)
+                ),
+            }
+        }
+    }
 }
 
 /// Everything `pipe` delivers until end of file, in at most [`DRAIN_BOUND`].
@@ -336,6 +364,40 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(began.elapsed() < Duration::from_secs(10), "bounded");
+    }
+
+    /// `drain` takes what is left once the child is gone, and fails (with
+    /// the bytes so far) a pipe that something still holds open.
+    #[test]
+    fn chunk_reader_drain_takes_the_rest_and_is_bounded() {
+        let mut child = writes_and_exits();
+        let reader = ChunkReader::spawn(child.stdout.take().expect("stdout"));
+        child.wait().expect("the child exits");
+        assert_eq!(reader.drain(Duration::from_secs(20)), b"hello world");
+        // After end of file a second drain is empty and instant.
+        assert_eq!(reader.drain(Duration::from_millis(1)), Vec::<u8>::new());
+
+        let mut child = Command::new("sh")
+            .args(["-c", "printf partial; exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh runs");
+        let reader = ChunkReader::spawn(child.stdout.take().expect("stdout"));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = reader.drain(Duration::from_millis(200));
+        }));
+        let _ = child.kill();
+        let _ = child.wait();
+        let message = failed
+            .expect_err("a pipe still open must fail the drain")
+            .downcast::<String>()
+            .expect("a formatted message");
+        assert!(
+            message.contains("did not reach end of file") && message.contains("partial"),
+            "{message}"
+        );
     }
 
     /// Eof arrives after the last chunk, never before it.

@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use teapot_api::registry::ArgClass;
-use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
+use teapot_test_support::pipe::{Chunk, ChunkReader, DRAIN_BOUND};
 
 use serde_json::{Value, json};
 use teapot_api::commands::crawl::{CrawlAuth, CrawlCut, CrawlReport, CrawlSettings, ReasonCount};
@@ -1789,9 +1789,8 @@ fn race_pty_child() {
 
 #[test]
 fn race_grid_accepts_keyboard_and_mouse_on_a_pty() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::process::Stdio;
-    use std::sync::mpsc;
     use std::time::Instant;
     for (width, height, click) in [(80, 24, "64;18"), (160, 48, "151;17")] {
         let exe = std::env::current_exe().expect("test executable");
@@ -1808,23 +1807,13 @@ fn race_grid_accepts_keyboard_and_mouse_on_a_pty() {
             .spawn()
             .expect("script");
         let mut input = child.stdin.take().expect("stdin");
-        let mut output = child.stdout.take().expect("stdout");
-        let (tx, rx) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            let mut buf = [0; 4096];
-            while let Ok(n) = output.read(&mut buf) {
-                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
+        let output = ChunkReader::spawn(child.stdout.take().expect("stdout"));
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut seen = String::new();
         let mut stage = 0;
-        while Instant::now() < deadline {
-            if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(100)) {
-                seen.push_str(&String::from_utf8_lossy(&bytes));
-            }
+        // `Eof` (the child is gone) and `TimedOut` both end the loop.
+        while let Chunk::Data(bytes) = output.recv_until(deadline) {
+            seen.push_str(&String::from_utf8_lossy(&bytes));
             if stage == 0 && seen.contains("race-pty-0-0") {
                 input.write_all(b"\tjl").expect("keyboard");
                 input.flush().expect("flush");
@@ -1841,7 +1830,7 @@ fn race_grid_accepts_keyboard_and_mouse_on_a_pty() {
         drop(input);
         let _ = child.kill();
         let _ = child.wait();
-        join_within(reader, DRAIN_BOUND, "the pty reader");
+        let _ = output.drain(DRAIN_BOUND);
         assert_eq!(stage, 3, "{width} columns: {seen:?}");
     }
 }

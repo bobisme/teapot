@@ -1,12 +1,11 @@
 //! A real terminal key reaches the diff overlay and switches its request form.
 use serde_json::json;
 use std::borrow::Cow;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::Stdio;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use teapot_api::registry::{CommandError, Envelope, Exit, ItemSink};
-use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
+use teapot_test_support::pipe::{Chunk, ChunkReader, DRAIN_BOUND};
 use teapot_tui::app::client::{Call, CommandClient, SharedClient};
 use teapot_tui::app::{App, Msg};
 use teapot_tui::overlays::diff;
@@ -76,23 +75,13 @@ fn u_switches_request_form_on_a_real_pty() {
         .spawn()
         .expect("script");
     let mut input = child.stdin.take().expect("stdin");
-    let mut output = child.stdout.take().expect("stdout");
-    let (tx, rx) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        let mut buf = [0; 4096];
-        while let Ok(n) = output.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
+    let output = ChunkReader::spawn(child.stdout.take().expect("stdout"));
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut seen = String::new();
     let mut sent = false;
-    while Instant::now() < deadline {
-        if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(100)) {
-            seen.push_str(&String::from_utf8_lossy(&bytes));
-        }
+    // `Eof` (the child is gone) and `TimedOut` both end the loop.
+    while let Chunk::Data(bytes) = output.recv_until(deadline) {
+        seen.push_str(&String::from_utf8_lossy(&bytes));
         if !sent && seen.contains("sent-upstream-witness") {
             input.write_all(b"u").expect("key");
             input.flush().expect("flush");
@@ -107,7 +96,7 @@ fn u_switches_request_form_on_a_real_pty() {
     drop(input);
     let _ = child.kill();
     let _ = child.wait();
-    join_within(reader, DRAIN_BOUND, "the pty reader");
+    let _ = output.drain(DRAIN_BOUND);
     assert!(
         sent && seen.contains("client-original-witness"),
         "PTY did not switch forms: {seen:?}"

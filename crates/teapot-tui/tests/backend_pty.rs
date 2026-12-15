@@ -6,9 +6,8 @@
 //! pty (the native backend opens `/dev/tty`), and checks that the app entered
 //! the alternate screen, painted a frame and exited cleanly.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::Stdio;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ftui_core::event::{Event, KeyCode};
@@ -17,7 +16,7 @@ use ftui_render::frame::Frame;
 use ftui_runtime::{App, Cmd, Model, ScreenMode};
 use ftui_widgets::Widget;
 use ftui_widgets::paragraph::Paragraph;
-use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
+use teapot_test_support::pipe::{Chunk, ChunkReader, DRAIN_BOUND};
 
 /// Env var that tells the re-executed test binary to run the app.
 const CHILD_ENV: &str = "TEAPOT_TUI_PTY_CHILD";
@@ -208,24 +207,22 @@ fn a_key_buffered_after_a_capability_reply_is_acted_on() {
         .spawn()
         .expect("script(1) is needed for the pty test");
     let mut stdin = child.stdin.take().expect("piped stdin");
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let mut reader = Some(std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = stdout.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    }));
+    let output = ChunkReader::spawn(child.stdout.take().expect("piped stdout"));
 
     let deadline = Instant::now() + GUARD;
     let mut seen = Vec::new();
     let mut sent_probe = false;
     let mut recovered = false;
-    while Instant::now() < deadline {
-        if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
-            seen.extend_from_slice(&chunk);
+    loop {
+        match output.recv_until(deadline) {
+            Chunk::Data(chunk) => seen.extend_from_slice(&chunk),
+            // The child is gone and the reader took every byte it wrote
+            // (bn-16vk): the last look at what it drew.
+            Chunk::Eof => {
+                recovered = contains_bytes(&seen, PROBE_KEY_MARKER.as_bytes());
+                break;
+            }
+            Chunk::TimedOut => break,
         }
         if !sent_probe && contains_bytes(&seen, SYNC_QUERY) {
             // This one write is the regression: BufReader used to return the
@@ -240,25 +237,11 @@ fn a_key_buffered_after_a_capability_reply_is_acted_on() {
             recovered = true;
             break;
         }
-        if child.try_wait().ok().flatten().is_some() {
-            // The child is gone; the reader may not have sent its last
-            // chunk yet. Wait for it before the last drain (bn-16vk).
-            if let Some(reader) = reader.take() {
-                join_within(reader, DRAIN_BOUND, "the pty reader");
-            }
-            while let Ok(chunk) = rx.try_recv() {
-                seen.extend_from_slice(&chunk);
-            }
-            recovered = contains_bytes(&seen, PROBE_KEY_MARKER.as_bytes());
-            break;
-        }
     }
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    if let Some(reader) = reader {
-        join_within(reader, DRAIN_BOUND, "the pty reader");
-    }
+    let _ = output.drain(DRAIN_BOUND);
     let output = String::from_utf8_lossy(&seen);
     assert!(sent_probe, "sync-output probe was not observed: {output:?}");
     assert!(

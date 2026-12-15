@@ -11,12 +11,11 @@
 //!
 //! Owner: bn-2ws.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::Stdio;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
+use teapot_test_support::pipe::{Chunk, ChunkReader, DRAIN_BOUND};
 use teapot_tui::render_backend::hit::{Wheel, wheel_over};
 use teapot_tui::render_backend::{
     Cmd, Event, Model, MouseButton, MouseKind, Rect, Style, Surface, run,
@@ -115,24 +114,26 @@ fn mouse_reports_on_a_pty_reach_update_with_the_region() {
         .spawn()
         .expect("script(1) is needed for the pty test");
     let mut stdin = child.stdin.take().expect("piped stdin");
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let mut reader = Some(std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = stdout.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    }));
+    let output = ChunkReader::spawn(child.stdout.take().expect("piped stdout"));
 
     let deadline = Instant::now() + GUARD;
     let mut seen = String::new();
     let mut sent = false;
     let mut result = Err("no output");
-    while Instant::now() < deadline {
-        if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
-            seen.push_str(&String::from_utf8_lossy(&chunk));
+    loop {
+        match output.recv_until(deadline) {
+            Chunk::Data(chunk) => seen.push_str(&String::from_utf8_lossy(&chunk)),
+            // The child is gone and the reader took every byte it wrote
+            // (bn-16vk): the last look at what it drew.
+            Chunk::Eof => {
+                result = if seen.contains("Some(2) wheeled=Some(1)") {
+                    Ok(())
+                } else {
+                    Err("child exited without the expected state")
+                };
+                break;
+            }
+            Chunk::TimedOut => break,
         }
         if !sent && seen.contains("mouse-pty-ready") {
             // SGR reports are 1-based: column 3, row 4 is cell (2, 3), the
@@ -147,28 +148,10 @@ fn mouse_reports_on_a_pty_reach_update_with_the_region() {
             result = Ok(());
             break;
         }
-        if sent && child.try_wait().ok().flatten().is_some() {
-            // The child is gone; the reader may not have sent its last
-            // chunk yet. Wait for it before the last drain (bn-16vk).
-            if let Some(reader) = reader.take() {
-                join_within(reader, DRAIN_BOUND, "the pty reader");
-            }
-            while let Ok(chunk) = rx.try_recv() {
-                seen.push_str(&String::from_utf8_lossy(&chunk));
-            }
-            result = if seen.contains("Some(2) wheeled=Some(1)") {
-                Ok(())
-            } else {
-                Err("child exited without the expected state")
-            };
-            break;
-        }
     }
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    if let Some(reader) = reader {
-        join_within(reader, DRAIN_BOUND, "the pty reader");
-    }
+    let _ = output.drain(DRAIN_BOUND);
     assert!(result.is_ok(), "{result:?}; pty output: {seen:?}");
 }
