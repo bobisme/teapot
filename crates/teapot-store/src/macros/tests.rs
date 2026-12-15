@@ -391,36 +391,265 @@ fn a_literal_authorization_is_refused_on_load() {
     ));
 }
 
-/// bn-14k3 (th-2j54c8): the rules that mask what is shown are the ones that
-/// decide whether a macro holds a literal credential: an encoded credential in
-/// a URL is refused, and a `@handle` after a port, an encoded `@` in a path
-/// and an address in a query are not taken for one.
+/// bn-14k3 (th-2j54c8), bn-2i78q: a credential a URL parser reads in a macro
+/// URL is refused, as written or decoded once (a server decodes a path or a
+/// query once): a password, an IPv6 host, a port after the host, and a user
+/// name alone in the URL's own authority.
 #[test]
-fn a_macro_url_with_an_encoded_credential_is_refused_and_an_address_is_not() {
+fn a_macro_url_with_a_credential_is_refused() {
     let with = |url: &str| CHECKOUT.replacen("https://shop.test/cart", url, 1);
     for url in [
         "https://alice:hunter2@shop.test/cart",
+        "https://alice:hunter2@shop.test:8443/cart",
+        "https://alice:hunter2@[::1]:8443/cart",
+        "https://alice:hunter2@[2001:db8::1]/cart",
+        "https://alice@shop.test/cart",
+        "https://alice%3Ahunter2%40shop.test/cart",
         "https://shop.test/r/https:%2F%2Falice%3Ahunter2%40host/x",
+        "https://shop.test/r/https%3A%2F%2Falice%3Ahunter2%40host:8443/x",
         "https://shop.test/r/https:%2F%2Falice%3Ahunter2%253Fx%40host/x",
         "https://shop.test/r/https:%2F%2Falice%3A123%252Fhunter2%40host/x",
         "https://shop.test/r/https:%2F%2Falice%3Ahunter2%2520x%40host/x",
         "https://shop.test/r/http://alice:hunter2/ss%40host",
+        "https://shop.test/r/http://alice:hunter2@[::1]/x",
+        "https://shop.test/r?next=https%3A%2F%2Falice%3Ahunter2%40host",
+        "https://shop.test/r?next=https://alice:hunter2@host:8443/x",
+        "https://shop.test/r?next=https%3A%2F%2Falice%40host",
     ] {
         match load_text(&with(url)) {
             Err(MacroError::LiteralSecret { .. }) => {}
             other => panic!("{url}: {other:?}"),
         }
     }
-    // bn-wgw2 (rounds 4, 5): `https://shop.test:8443/@user` and
-    // `https://shop.test:8443/cart?email=a@b.c` are refused too, a colon
-    // before an `@` in one word is read as a credential whatever lies between
-    // them. Over-masking on purpose; follow-up th-3rtq9u.
+}
+
+/// bn-2i78q (th-oq5er3, th-3rtq9u): what no URL parser reads as user
+/// information loads, though masking over-masks it: a port before an address
+/// in the query, an encoded URL with an address in its path, a `@handle` in a
+/// path after a port, an encoded `@` in a path, `mailto:`.
+#[test]
+fn a_macro_url_with_an_address_and_no_credential_loads() {
+    let with = |url: &str| CHECKOUT.replacen("https://shop.test/cart", url, 1);
     for url in [
+        // th-oq5er3.
+        "https://shop.test:8443/cart?email=a@b.c",
+        // th-3rtq9u.
+        "https://shop.test/r/https:%2F%2Fhost%2Fusers%2Falice%40example.test",
+        "https://shop.test:8443/@user",
+        "https://localhost:3000/@user",
+        "https://shop.test/r/localhost:3000/@user",
+        "https://shop.test:8443/u/%40handle",
         "https://shop.test/users/alice%40example.test/cart",
         "https://shop.test/cart?email=a@b.c",
+        "https://shop.test:8443/cart?email=a%40b.c&at=12:30",
+        "https://shop.test/contact?to=mailto:a@b.c",
+        "https://shop.test/contact?to=mailto%3Aa%40b.c",
+        "https://[::1]:8443/@user",
+        "https://shop.test:8443/r?next=https%3A%2F%2Fhost%2F%40user",
     ] {
         load_text(&with(url)).unwrap_or_else(|e| panic!("{url}: {e:?}"));
     }
+}
+
+/// bn-2i78q: the same reading in a body, a header and a substitution: a URL
+/// with a port beside an address loads, a password in a `scheme://`
+/// authority is refused.
+#[test]
+fn a_body_header_or_substitution_is_judged_by_the_parsed_reading() {
+    const BODY: &str = r#"{"item": 7, "qty": 1, "csrf": "{{csrf}}"}"#;
+    let body = |b: &str| CHECKOUT.replacen(BODY, b, 1);
+    let header = |v: &str| {
+        CHECKOUT.replacen(
+            r#"["Content-Type", "application/json"],
+]"#,
+            &format!(
+                r#"["Content-Type", "application/json"],
+    ["X-Callback", "{v}"],
+]"#
+            ),
+            1,
+        )
+    };
+    let substitute = |v: &str| {
+        CHECKOUT.replacen(
+            "at = \"header:X-Nonce\"\nvalue = \"{{nonce}}\"",
+            &format!("at = \"header:X-Nonce\"\nvalue = \"{v}\""),
+            1,
+        )
+    };
+    for (what, text) in [
+        (
+            "body",
+            body(r#"{"cb": "https://shop.test:8443", "email": "a@b.c", "at": "12:30"}"#),
+        ),
+        (
+            "body",
+            body(r#"{"cb":"https://shop.test:8443","email":"a@b.c","at":"12:30"}"#),
+        ),
+        (
+            "body",
+            body(r#"{"to": "mailto:a@b.c", "u": "localhost:3000/@user"}"#),
+        ),
+        ("header", header("https://shop.test:8443/cart?email=a@b.c")),
+        ("header", header("localhost:3000/@user")),
+        ("substitute", substitute("https://shop.test:8443/@user")),
+    ] {
+        assert_ne!(text, CHECKOUT, "{what}: the fixture changed");
+        load_text(&text).unwrap_or_else(|e| panic!("{what}: {text}: {e:?}"));
+    }
+    for (what, text) in [
+        ("body", body(r#"{"dsn": "postgres://u:hunter2@db/x"}"#)),
+        ("body", body(r#"{"cb": "https%3A%2F%2Fu%3Ahunter2%40h"}"#)),
+        ("header", header("https://u:hunter2@shop.test:8443/x")),
+        ("substitute", substitute("https://u:hunter2@[::1]/x")),
+    ] {
+        assert_ne!(text, CHECKOUT, "{what}: the fixture changed");
+        match load_text(&text) {
+            Err(MacroError::LiteralSecret { .. }) => {}
+            other => panic!("{what}: {text}: {other:?}"),
+        }
+    }
+}
+
+/// th-dyzz6c: a scheme-relative authority (`//` or `\\` and no scheme) holds
+/// a credential a browser or server reads against its page: refused raw and
+/// encoded once in a JSON callback, a header, a query value, a form value, a
+/// substitution, an extract expression and markup text.
+#[test]
+fn a_scheme_relative_credential_is_refused_everywhere() {
+    for (what, text) in scheme_relative_credentials() {
+        assert_ne!(text, CHECKOUT, "{what}: the fixture changed");
+        match load_text(&text) {
+            Err(MacroError::LiteralSecret { .. }) => {}
+            other => panic!("{what}: {text}: {other:?}"),
+        }
+    }
+    // With no user information, a scheme-relative URL loads.
+    for (what, text) in [
+        (
+            "json callback",
+            CHECKOUT.replacen(
+                CHECKOUT_BODY,
+                r#"{"csrf":"{{csrf}}","callback":"//host.test:8443/u/@me"}"#,
+                1,
+            ),
+        ),
+        (
+            "query value",
+            CHECKOUT.replacen(
+                "https://shop.test/cart",
+                "https://shop.test/cart?cb=//host.test/u/@me",
+                1,
+            ),
+        ),
+    ] {
+        assert_ne!(text, CHECKOUT, "{what}: the fixture changed");
+        load_text(&text).unwrap_or_else(|e| panic!("{what}: {text}: {e:?}"));
+    }
+}
+
+/// The JSON body of [`CHECKOUT`]'s second step.
+const CHECKOUT_BODY: &str = r#"{"item": 7, "qty": 1, "csrf": "{{csrf}}"}"#;
+
+/// The reproducers of th-dyzz6c: [`CHECKOUT`] with a scheme-relative
+/// credential in one place, named.
+fn scheme_relative_credentials() -> Vec<(&'static str, String)> {
+    const BODY: &str = CHECKOUT_BODY;
+    const JSON_TYPE: &str = r#"["Content-Type", "application/json"],
+]"#;
+    vec![
+        (
+            "json callback",
+            CHECKOUT.replacen(
+                BODY,
+                r#"{"item":7,"qty":1,"csrf":"{{csrf}}","callback":"//alice:hunter2@host.test/path"}"#,
+                1,
+            ),
+        ),
+        (
+            "json callback, encoded",
+            CHECKOUT.replacen(
+                BODY,
+                r#"{"item":7,"csrf":"{{csrf}}","callback":"%2F%2Falice%3Ahunter2%40host.test"}"#,
+                1,
+            ),
+        ),
+        (
+            "json callback, backslashes",
+            CHECKOUT.replacen(
+                BODY,
+                r#"{"item":7,"csrf":"{{csrf}}","callback":"\\\\alice:hunter2@host.test"}"#,
+                1,
+            ),
+        ),
+        (
+            "header",
+            CHECKOUT.replacen(
+                JSON_TYPE,
+                r#"["Content-Type", "application/json"],
+    ["X-Callback", "//alice:hunter2@host.test/path"],
+]"#,
+                1,
+            ),
+        ),
+        (
+            "query value",
+            CHECKOUT.replacen(
+                "https://shop.test/cart",
+                "https://shop.test/cart?cb=//alice:hunter2@host.test",
+                1,
+            ),
+        ),
+        (
+            "query value, encoded",
+            CHECKOUT.replacen(
+                "https://shop.test/cart",
+                "https://shop.test/cart?cb=%2F%2Falice%3Ahunter2%40host.test",
+                1,
+            ),
+        ),
+        (
+            "form value",
+            CHECKOUT.replacen(
+                "user=alice&password",
+                "cb=//alice:hunter2@host.test&user=alice&password",
+                1,
+            ),
+        ),
+        (
+            "form value, encoded",
+            CHECKOUT.replacen(
+                "user=alice&password",
+                "cb=%2F%2Falice%3Ahunter2%40host.test&user=alice&password",
+                1,
+            ),
+        ),
+        (
+            "substitution",
+            CHECKOUT.replacen(
+                "at = \"header:X-Nonce\"\nvalue = \"{{nonce}}\"",
+                "at = \"header:X-Nonce\"\nvalue = \"//alice:hunter2@host.test\"",
+                1,
+            ),
+        ),
+        (
+            "extract expression",
+            CHECKOUT.replacen(
+                r#"expr = 'nonce="([0-9a-f]+)"'"#,
+                "expr = '//alice:hunter2@host.test'",
+                1,
+            ),
+        ),
+        (
+            "markup text",
+            CHECKOUT.replacen(BODY, "<p>{{csrf}} //alice:hunter2@host.test</p>", 1).replacen(
+                JSON_TYPE,
+                r#"["Content-Type", "text/html"],
+]"#,
+                1,
+            ),
+        ),
+    ]
 }
 
 #[test]

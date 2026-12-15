@@ -15,6 +15,14 @@
 //! literal value, and the [`Site`] names the step and field. The value is
 //! never put in a message.
 //!
+//! bn-2i78q: the check asks the refusal rules ([`Redactor::for_refusal`]),
+//! not the masking ones. Masking reads user information by a word rule that
+//! over-masks on purpose; a refusal reads it as a URL parser does
+//! ([`teapot_core::url_credential`]): a password in a `scheme://` authority,
+//! as written or decoded once. So `https://shop.test:8443/cart?email=a@b.c`,
+//! `localhost:3000/@user` and `/users/alice%40example.test` load, and
+//! `https://alice:pw@host` or `/r/https:%2F%2Falice%3Apw%40host` is refused.
+//!
 //! Owner: bn-3k9g.
 
 use std::fmt;
@@ -216,6 +224,8 @@ fn first_difference(a: &[u8], b: &[u8]) -> usize {
 /// The first place in `mac` that holds a literal sensitive value, if any.
 #[must_use]
 pub fn find_literal(mac: &Macro, rules: &Redactor) -> Option<Site> {
+    // bn-2i78q: a refusal, so the refusal rules (module docs).
+    let rules = &rules.clone().for_refusal();
     mac.steps
         .iter()
         .enumerate()

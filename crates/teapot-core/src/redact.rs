@@ -192,6 +192,36 @@ pub fn strip_userinfo(text: &[u8]) -> Vec<u8> {
     out
 }
 
+impl Redactor {
+    /// `text` with its user-information secrets masked: by the word rule
+    /// ([`mask_userinfo`]), or for a refusal by the parsed reading
+    /// ([`Redactor::for_refusal`]).
+    fn mask_userinfo(&self, text: &[u8]) -> Vec<u8> {
+        if self.parsed_userinfo {
+            if !work::charge(2 * text.len()) {
+                return MASK.to_vec();
+            }
+            crate::url_credential::replace(text, crate::url_credential::passwords(text), MASK)
+        } else {
+            mask_userinfo(text)
+        }
+    }
+
+    /// `text` with its user information removed ([`strip_userinfo`]), or for
+    /// a refusal masked as the parser reads it, a user name alone too
+    /// ([`Redactor::for_refusal`]).
+    fn strip_userinfo(&self, text: &[u8]) -> Vec<u8> {
+        if self.parsed_userinfo {
+            if !work::charge(2 * text.len()) {
+                return MASK.to_vec();
+            }
+            crate::url_credential::replace(text, crate::url_credential::userinfos(text), MASK)
+        } else {
+            strip_userinfo(text)
+        }
+    }
+}
+
 /// `text` with the secret of every `user:secret@host` token masked.
 ///
 /// `user:[REDACTED]@host` (bn-3jfd): the one free-text rule of user
@@ -557,6 +587,9 @@ pub struct Redactor {
     formats: Option<Regex>,
     clearance_identity: bool,
     ambiguous_request: bool,
+    /// User information read as a URL parser reads it
+    /// ([`Redactor::for_refusal`]), not by the masking word rule.
+    parsed_userinfo: bool,
 }
 
 fn normalise(name: &[u8]) -> String {
@@ -605,6 +638,20 @@ impl Redactor {
     #[must_use]
     pub const fn with_ambiguous_request(mut self) -> Self {
         self.ambiguous_request = true;
+        self
+    }
+
+    /// The rules a refusal judges by (bn-2i78q): the same rules, but user
+    /// information is read as a URL parser reads it
+    /// ([`crate::url_credential`]: a password in a `scheme://` authority, as
+    /// written or decoded once), not by the word rule that masking uses
+    /// ([`mask_userinfo`]), which over-masks on purpose
+    /// (`https://shop.test:8443/cart?email=a@b.c`). A caller that refuses,
+    /// rejects or gates on "the rules would change this" uses these; one
+    /// that shows or writes the text keeps [`Redactor::standard`].
+    #[must_use]
+    pub const fn for_refusal(mut self) -> Self {
+        self.parsed_userinfo = true;
         self
     }
 
@@ -963,22 +1010,28 @@ impl Redactor {
         // wherever it stands, read by the same reader (its work counted with
         // the keys') as a stream, merged with the values' regions in one
         // pass: nothing is kept or sorted per secret.
-        scan::merged(
-            &scan::union(&ranges),
-            reader.userinfo_secrets(),
-            |region, first, count| {
-                out.extend_from_slice(&text[last..region.start]);
-                match first.map(|first| &spans[first]) {
-                    Some((_, _, written, _)) if count == 1 => out.extend_from_slice(written),
-                    // th-27rme1: values that overlap are one, masked as the
-                    // first key's bare value is, as a second pass reads it.
-                    Some((_, _, _, json)) => out.extend_from_slice(&bare_mask(*json, region.end)),
-                    None if count == 1 => out.extend_from_slice(MASK),
-                    None => out.extend_from_slice(&bare_mask(None, region.end)),
-                }
-                last = region.end;
-            },
-        );
+        let secrets: Box<dyn Iterator<Item = std::ops::Range<usize>> + '_> = if self.parsed_userinfo
+        {
+            // Two readings, the text as written and decoded once.
+            if !work::charge(2 * text.len()) {
+                return MASK.to_vec();
+            }
+            Box::new(crate::url_credential::passwords(text))
+        } else {
+            Box::new(reader.userinfo_secrets())
+        };
+        scan::merged(&scan::union(&ranges), secrets, |region, first, count| {
+            out.extend_from_slice(&text[last..region.start]);
+            match first.map(|first| &spans[first]) {
+                Some((_, _, written, _)) if count == 1 => out.extend_from_slice(written),
+                // th-27rme1: values that overlap are one, masked as the
+                // first key's bare value is, as a second pass reads it.
+                Some((_, _, _, json)) => out.extend_from_slice(&bare_mask(*json, region.end)),
+                None if count == 1 => out.extend_from_slice(MASK),
+                None => out.extend_from_slice(&bare_mask(None, region.end)),
+            }
+            last = region.end;
+        });
         out.extend_from_slice(&text[last..]);
         out
     }
@@ -1155,7 +1208,7 @@ impl Redactor {
             }
             decoded = next;
         }
-        let plain = strip_userinfo(&decoded);
+        let plain = self.strip_userinfo(&decoded);
         let inner =
             if plain.contains(&b'=') && !plain.iter().any(|b| matches!(b, b'?' | b'#' | b'/')) {
                 // A bare query (`a=1&token=x`), as a value of its own.

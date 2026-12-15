@@ -103,6 +103,22 @@ Everything else stays strict at every length: a password, a hidden field,
 a token, an `Authorization` value. A password of three bytes still refuses
 the capture.
 
+## Credentials in a macro URL
+
+A macro file that holds a literal credential is refused when it is loaded
+or recorded. In a URL, header, body or substitution, a credential is user
+information that a URL parser reads: a password in an authority
+(`https://alice:pw@shop.test`, an IPv6 host or a port too), or a user name
+alone in the authority of the step's own URL. Two or more `/` or `\` start an
+authority with or without a scheme before them, because a browser or server
+reads a scheme-relative `//alice:pw@host` against its page. The text is read as written
+and decoded once, because a server decodes a path or a query once
+(`/r/https:%2F%2Falice%3Apw%40host` is refused). An address elsewhere is no
+credential: `https://shop.test:8443/cart?email=a@b.c`, `localhost:3000/@user`,
+`/users/alice%40example.test` and `mailto:a@b.c` load. Masking in logs and
+exports is wider on purpose: it hides anything after a colon up to a later
+`@` in the same word, so those examples still show masked there.
+
 ## Reference values that change a request's shape
 
 A macro reference (`{{secret:s.password}}`, `{{session.cookie.sid}}`,

@@ -300,6 +300,9 @@ impl RunBaseline {
     /// Class (a): an ID-like value that the export rules would change is
     /// refused, whatever its grammar allows.
     fn refuse_secret_ids(&self, redactor: &Redactor) -> Result<(), FileError> {
+        // bn-2i78q: a refusal judges by the refusal rules, not the masking
+        // ones ([`Redactor::for_refusal`]).
+        let redactor = &redactor.clone().for_refusal();
         if !plain(redactor, &self.name) {
             return Err(invalid(
                 "$.name",

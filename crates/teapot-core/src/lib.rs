@@ -72,3 +72,5 @@ pub mod param_candidates;
 pub mod token;
 // bn-14k3: the one segment rule for URL user information (log, mode errors, recorder).
 pub mod userinfo;
+// bn-2i78q: the user information a URL parser reads, for refusals only.
+pub mod url_credential;

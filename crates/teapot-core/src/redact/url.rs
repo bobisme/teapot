@@ -140,7 +140,7 @@ impl Redactor {
         // the parts read after are the same. bn-3jfd: so is the secret of
         // every `user:secret@host` token, wherever it stands in the URL (a
         // secret may hold `;`, `&` or `=`, which split the parts below).
-        let url_formatted = super::mask_userinfo(&self.formats(url));
+        let url_formatted = self.mask_userinfo(&self.formats(url));
         let Some(parts) = parse(&url_formatted) else {
             // bn-14k3: the text read here has its user-information secrets
             // masked already, by the one reader ([`super::mask_userinfo`]):

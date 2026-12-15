@@ -8,6 +8,11 @@
 //! picks how a span is shown (`[redacted]`, `***`, the secret only); none
 //! reads the text on its own.
 //!
+//! This reading is for what is shown, and over-masks on purpose. A site that
+//! refuses, rejects or gates on user information (a macro's literal
+//! credential, a baseline's secret ID) reads it as a URL parser does instead:
+//! [`crate::url_credential`], through `Redactor::for_refusal` (bn-2i78q).
+//!
 //! # Decode, judge, map back
 //!
 //! A rule that reads raw bytes is bypassed by every encoding it does not
@@ -142,6 +147,24 @@ pub fn read(bytes: &[u8]) -> Reading<'_> {
 /// allocated: a text with more escapes is [runaway](Reading::runaway).
 #[must_use]
 pub fn read_within(bytes: &[u8], map_bytes: usize) -> Reading<'_> {
+    read_rounds(bytes, map_bytes, MAX_ROUNDS, true)
+}
+
+/// Reads `bytes` through one round of escapes (bn-2i78q).
+///
+/// A server decodes a path, a query or a form value once before it reads a
+/// URL in it ([`crate::url_credential`]). An escape the round leaves (`%2540`
+/// reads as `%40`) stays as it is: that is not runaway. Runaway only when too
+/// long ([`MAX_BYTES`]) or its map is past [`memory_budget`].
+#[must_use]
+pub fn read_once(bytes: &[u8]) -> Reading<'_> {
+    read_rounds(bytes, memory_budget(bytes.len()), 1, false)
+}
+
+/// Reads `bytes` through at most `rounds` rounds of escapes. With
+/// `to_fixed_point`, a text that still holds an escape after them is
+/// runaway.
+fn read_rounds(bytes: &[u8], map_bytes: usize, rounds: usize, to_fixed_point: bool) -> Reading<'_> {
     let mut reading = Reading {
         original: bytes,
         decoded: Cow::Borrowed(bytes),
@@ -158,13 +181,13 @@ pub fn read_within(bytes: &[u8], map_bytes: usize) -> Reading<'_> {
             map_bytes.saturating_sub(bytes.len().div_ceil(8)) / std::mem::size_of::<u32>();
         // Decoded in place: one copy of the text, whatever the rounds.
         let mut buf = bytes.to_vec();
-        for _ in 0..MAX_ROUNDS {
+        for round_number in 1..=rounds {
             let Some(round) = decode_in_place(&mut buf, room) else {
                 break;
             };
             room -= round.escapes.len();
             reading.rounds.push(round);
-            if !has_escape(&buf) {
+            if !has_escape(&buf) || (!to_fixed_point && round_number == rounds) {
                 reading.decoded_bits = decoded_bits(bytes.len(), &reading.rounds);
                 reading.decoded = Cow::Owned(buf);
                 return reading;

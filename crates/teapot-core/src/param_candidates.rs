@@ -369,9 +369,10 @@ fn alphabet(name: &[u8]) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Rule 5: the redaction rule masks something in `name`.
+/// Rule 5: the redaction rule masks something in `name`. A refusal, so the
+/// refusal rules (bn-2i78q, [`Redactor::for_refusal`]).
 fn is_secret(name: &[u8]) -> bool {
-    static REDACTOR: LazyLock<Redactor> = LazyLock::new(Redactor::standard);
+    static REDACTOR: LazyLock<Redactor> = LazyLock::new(|| Redactor::standard().for_refusal());
     REDACTOR.scrub(name) != name
 }
 
