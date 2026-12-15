@@ -84,6 +84,12 @@
 //!   first, then give the other side its number. Never read a port at one
 //!   address and bind it at the other: the testbed's callbacks leave
 //!   `127.0.0.2` ports in `TIME_WAIT`, and the bind fails.
+//! - An IPv6 socket and a client at another family on its port (an
+//!   `IPV6_V6ONLY` test: a socket on `[::]:P`, an IPv4 client at
+//!   `127.0.0.1:P`): the kernel counts a v6-only socket and an IPv4 socket
+//!   as different ports, so another process can hold `127.0.0.1:P` and
+//!   answer the client. Hold the IPv4 side first with [`pair::beside`], so
+//!   the test owns what answers there (bn-35axj).
 //! - Something that cannot bind port 0 (OpenSSH's `sshd`): it is handed the
 //!   bound socket (`sshd -i`).
 

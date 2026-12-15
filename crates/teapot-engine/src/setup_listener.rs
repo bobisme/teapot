@@ -813,13 +813,41 @@ mod tests {
         // `listen` on the IPv6 wildcard ([`one_address`] never asks for it):
         // dual-stack by Linux's default, so without IPV6_V6ONLY an IPv4
         // client would reach it.
-        let listener = listen("[::]:0".parse().expect("addr")).expect("bind [::]");
-        let port = listener.local_addr().expect("addr").port();
+        //
+        // First the option itself, read from the socket the product made.
+        // A missing option fails here with its own message.
+        let probe = listen("[::]:0".parse().expect("addr")).expect("bind [::]");
+        assert!(
+            socket2::SockRef::from(&probe)
+                .only_v6()
+                .expect("IPV6_V6ONLY"),
+            "an IPv6 setup socket is dual-stack"
+        );
+        drop(probe);
+
+        // Then what a client sees. The test holds the IPv4 side of the port
+        // first (`beside`), so nothing else answers at 127.0.0.1:port: the
+        // IPv4 client must reach the test's own listener, and the IPv6 one
+        // the setup socket. A dual-stack socket could not bind the port at
+        // all while the IPv4 listener holds it.
+        let (v4_side, setup) = teapot_test_support::pair::beside(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            |port| {
+                listen(SocketAddr::new(
+                    IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                    port,
+                ))
+            },
+            |e| matches!(e, SetupError::InUse(_)),
+        );
+        let port = setup.local_addr().expect("addr").port();
         let v4 = std::net::TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], port)),
             Duration::from_secs(2),
-        );
-        assert!(v4.is_err(), "an IPv4 client reached an IPv6 setup socket");
+        )
+        .expect("the test's own IPv4 listener takes the connection");
+        let (_, from) = v4_side.accept().expect("the IPv4 listener got the client");
+        assert_eq!(from, v4.local_addr().expect("client addr"));
         let v6 = std::net::TcpStream::connect_timeout(
             &SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
             Duration::from_secs(2),
