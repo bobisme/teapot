@@ -17,6 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
 use teapot_oob::cert::{Pin, SERVER_NAME, pinned_client_config};
+use teapot_oob::limits::{Bound, Scope};
 use teapot_oob::server::{self, Config, Limits, Server, StartError};
 use teapot_oob::store::{Store, StoreError};
 use teapot_oob::wire;
@@ -114,13 +115,17 @@ impl Fixture {
     }
 
     fn reached(&self, name: &str) -> u64 {
-        self.health()
-            .limits
-            .iter()
-            .find(|l| l.name == name)
-            .unwrap_or_else(|| panic!("no limit {name}"))
-            .reached
+        limit(&self.health(), name).1
     }
+}
+
+/// A limit of `health`: its value and how often it was reached.
+fn limit(health: &wire::Health, name: &str) -> (u64, u64) {
+    health
+        .limits
+        .iter()
+        .find(|l| l.name == name)
+        .map_or_else(|| panic!("no limit {name}"), |l| (l.value, l.reached))
 }
 
 struct Reply {
@@ -820,30 +825,179 @@ fn health_shows_the_listeners_and_every_limit() {
     assert_eq!(h.listeners[0].addr, f.server().http().to_string());
     assert_eq!(h.public_http, format!("http://{}", f.server().http()));
     assert!(h.warnings.iter().any(|w| w.contains("--public-http")));
+    // Every bound of the one table that applies without --domain
+    // (bn-3fzd).
     let names: Vec<_> = h.limits.iter().map(|l| l.name.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "connections",
-            "api-connections",
-            "requests-per-connection",
-            "head-bytes",
-            "body-bytes",
-            "read-timeout-ms",
-            "idle-timeout-ms",
-            "per-label",
-            "store-bytes",
-            "unmatched-sources",
-        ]
-    );
-    let value = |n: &str| h.limits.iter().find(|l| l.name == n).expect("limit").value;
-    assert_eq!(value("connections"), 256);
-    assert_eq!(value("head-bytes"), 32 * 1024);
-    assert_eq!(value("body-bytes"), 64 * 1024);
-    assert_eq!(value("per-label"), 1000);
-    assert_eq!(value("store-bytes"), 1024 * 1024 * 1024);
+    let always: Vec<_> = Bound::ALL
+        .iter()
+        .filter(|b| b.scope() == Scope::Always)
+        .map(|b| b.name())
+        .collect();
+    assert_eq!(names, always);
+    let value = |n: &str| limit(&h, n).0;
+    for (name, want) in [
+        ("connections", 256),
+        ("requests-per-connection", 100),
+        ("head-bytes", 32 * 1024),
+        ("header-lines", 256),
+        ("start-line-bytes", 16 * 1024),
+        ("body-bytes", 64 * 1024),
+        ("chunk-extension-bytes", 4 * 1024),
+        ("trailer-bytes", 32 * 1024),
+        ("read-timeout-ms", 10_000),
+        ("idle-timeout-ms", 30_000),
+        ("api-connections", 32),
+        ("api-head-bytes", 16 * 1024),
+        ("api-header-lines", 256),
+        ("api-start-line-bytes", 16 * 1024),
+        ("api-body-bytes", 4 * 1024),
+        ("api-read-timeout-ms", 10_000),
+        ("api-idle-timeout-ms", 10_000),
+        ("api-handshake-ms", 10_000),
+        ("api-purpose-bytes", 128),
+        ("api-page-size", 1000),
+        ("write-timeout-ms", 10_000),
+        ("linger-ms", 1000),
+        ("linger-bytes", 256 * 1024),
+        ("per-label", 1000),
+        ("store-bytes", 1024 * 1024 * 1024),
+        ("unmatched-sources", 4096),
+        ("unmatched-keep-bytes", 4 * 1024),
+    ] {
+        assert_eq!(value(name), want, "{name}");
+    }
     assert!(h.limits.iter().all(|l| l.reached == 0));
     assert_eq!(h.store.cap, 1024 * 1024 * 1024);
+    assert_eq!(h.store.errors, 0);
+}
+
+/// Review cr-1hjuov th-3uwrjw: an authenticated mint with a 4097-byte body
+/// gets 413, and health shows the API body limit reached.
+#[test]
+fn an_api_body_past_its_limit_is_counted() {
+    let f = fixture(Limits::default());
+    let body = vec![b' '; 4097];
+    let reply = f.api(Some(&f.a), "POST", "/v1/labels", &body);
+    assert_eq!(reply.status, 413, "{}", reply.text());
+    let h = f.health();
+    assert_eq!(limit(&h, "api-body-bytes"), (4096, 1));
+    assert_eq!(limit(&h, "body-bytes").1, 0);
+}
+
+/// th-3uwrjw: a head over 256 lines counts under the line limit, not the
+/// byte limit; a start line over its limit under its own; on both
+/// listeners.
+#[test]
+fn each_head_limit_is_counted_apart() {
+    let f = fixture(Limits::default());
+    let label = f.mint(&f.a, None).label;
+    let mut lines = format!("GET /{label}/lines HTTP/1.1\r\nHost: x\r\n");
+    for i in 0..300 {
+        let _ = write!(lines, "X-{i}: y\r\n");
+    }
+    lines.push_str("\r\n");
+    assert!(lines.len() < 8 * 1024, "far under the byte limit");
+    let reply = interact(f.server().http(), lines.as_bytes(), usize::MAX);
+    assert_eq!(reply, OK_CLOSE);
+    let got = f.list(&f.a, "");
+    assert!(only(&got).head_truncated);
+    let long = format!(
+        "GET /{label}/{} HTTP/1.1\r\nHost: x\r\n\r\n",
+        "a".repeat(17 * 1024)
+    );
+    let reply = interact(f.server().http(), long.as_bytes(), usize::MAX);
+    assert_eq!(reply, OK_CLOSE);
+    let h = f.health();
+    assert_eq!(limit(&h, "header-lines"), (256, 1));
+    assert_eq!(limit(&h, "start-line-bytes"), (16 * 1024, 1));
+    assert_eq!(limit(&h, "head-bytes").1, 0);
+    // The API: answered 400, counted under its own line limit.
+    let mut head = format!(
+        "GET /v1/health HTTP/1.1\r\nHost: oob\r\nAuthorization: Bearer {}\r\n",
+        f.a
+    );
+    for i in 0..300 {
+        let _ = write!(head, "X-{i}: y\r\n");
+    }
+    head.push_str("\r\n");
+    assert_eq!(f.api_raw(head.as_bytes()).status, 400);
+    let h = f.health();
+    assert_eq!(limit(&h, "api-header-lines"), (256, 1));
+    assert_eq!(limit(&h, "api-head-bytes").1, 0);
+    assert_eq!(limit(&h, "header-lines").1, 1);
+}
+
+/// A chunk extension over its limit, and an unmatched first request kept
+/// cut, each reach their own entry.
+#[test]
+fn a_chunk_extension_and_a_cut_unmatched_request_are_counted() {
+    let f = fixture(Limits::default());
+    let label = f.mint(&f.a, None).label;
+    let sent = format!(
+        "POST /{label}/ HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n\
+         1;{}\r\na\r\n0\r\n\r\n",
+        "e".repeat(5000)
+    );
+    let reply = interact(f.server().http(), sent.as_bytes(), usize::MAX);
+    assert_eq!(reply, OK_CLOSE);
+    assert_eq!(f.reached("chunk-extension-bytes"), 1);
+    assert_eq!(f.reached("body-bytes"), 0);
+    // No label, and longer than the 4 KiB kept of a new source's first
+    // request; the second from the same source is only counted.
+    let big = format!(
+        "GET / HTTP/1.1\r\nHost: x\r\nX-Pad: {}\r\n\r\n",
+        "p".repeat(5000)
+    );
+    for _ in 0..2 {
+        let reply = interact(f.server().http(), big.as_bytes(), OK_KEEP.len());
+        assert_eq!(reply, OK_KEEP);
+    }
+    let h = f.health();
+    assert_eq!(limit(&h, "unmatched-keep-bytes"), (4096, 1));
+    assert_eq!(h.unmatched.requests, 2);
+}
+
+/// bn-2gse item 3: a store error is counted in health, from the
+/// interaction listener and from the API alike.
+#[test]
+fn a_store_error_is_counted_in_health() {
+    let f = fixture(Limits::default());
+    assert_eq!(f.health().store.errors, 0);
+    let db = rusqlite::Connection::open(f.data().join("oob.db")).expect("db");
+    db.execute_batch("DROP TABLE unmatched; DROP TABLE interactions;")
+        .expect("drop");
+    drop(db);
+    // An unmatched request: its count cannot be written.
+    let reply = interact(
+        f.server().http(),
+        b"GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+        OK_KEEP.len(),
+    );
+    assert_eq!(reply, OK_KEEP);
+    assert_eq!(f.health().store.errors, 1);
+    // A listing cannot be read.
+    let reply = f.api(Some(&f.a), "GET", "/v1/interactions", b"");
+    assert_eq!(reply.status, 500);
+    assert_eq!(f.health().store.errors, 2);
+}
+
+/// An API TLS handshake that never starts is counted at its timeout.
+#[test]
+fn an_api_handshake_past_its_time_is_counted() {
+    let limits = Limits {
+        handshake_timeout: Duration::from_secs(1),
+        ..Limits::default()
+    };
+    let f = fixture(limits);
+    let mut stream = TcpStream::connect(f.server().api()).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let started = Instant::now();
+    let mut buf = [0_u8; 16];
+    assert!(matches!(stream.read(&mut buf), Ok(0) | Err(_)));
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    assert_eq!(f.reached("api-handshake-ms"), 1);
 }
 
 #[test]
@@ -888,6 +1042,7 @@ fn api_input_is_checked() {
     let long = "p".repeat(wire::MAX_PURPOSE + 1);
     let body = serde_json::to_vec(&serde_json::json!({ "purpose": long })).expect("json");
     assert_eq!(f.api(Some(&f.a), "POST", "/v1/labels", &body).status, 400);
+    assert_eq!(f.reached("api-purpose-bytes"), 1);
     assert_eq!(
         f.api(Some(&f.a), "POST", "/v1/labels", b"{\"other\":1}")
             .status,
@@ -907,6 +1062,16 @@ fn api_input_is_checked() {
         let reply = f.api(Some(&f.a), "GET", &format!("/v1/interactions{query}"), b"");
         assert_eq!(reply.status, 400, "{query}");
     }
+    // Over a page, however many digits; 0 is no number of the range, not
+    // over it.
+    let reply = f.api(
+        Some(&f.a),
+        "GET",
+        "/v1/interactions?limit=99999999999999999999999",
+        b"",
+    );
+    assert_eq!(reply.status, 400);
+    assert_eq!(f.reached("api-page-size"), 2);
     // A time window.
     let label = f.mint(&f.a, None).label;
     let sent = format!("GET /{label}/ HTTP/1.1\r\nHost: x\r\n\r\n");

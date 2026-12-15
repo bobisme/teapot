@@ -8,27 +8,34 @@
 //! This module only moves bytes and keeps every byte it took, in order, as
 //! the request's raw bytes:
 //!
-//! - The head is at most `head_bytes` long; past it the head is cut
-//!   (`head_truncated`), the request is answered and the connection closed.
+//! - The head is at most `head_bytes` long, with at most `header_lines`
+//!   header lines and a start line of at most `start_line_bytes`; past any
+//!   of them the head is cut (`head_truncated`), the request is answered and
+//!   the connection closed.
 //! - The body is at most `body_bytes` on the wire; past it the body is cut
-//!   (`body_truncated`) and the connection closed. A body whose framing is
-//!   ambiguous is not read at all and is marked cut.
+//!   (`body_truncated`) and the connection closed. Chunk extensions are at
+//!   most `chunk_extension_bytes` a line, and trailers are bounded by the
+//!   head limits. A body whose framing is ambiguous is not read at all and
+//!   is marked cut.
 //! - A request must arrive whole within `read_timeout` of its first byte;
 //!   the first byte must arrive within `idle_timeout`. A request cut by the
 //!   timeout or by the peer closing is still returned, with what arrived.
+//! - [`Request::cut`] says which of these bounds ended a request early, so
+//!   each is counted apart (`crate::limits`). A request the peer stopped
+//!   sending is cut but reached no bound.
 //! - Bytes read past one request (pipelining) start the next one, so each
 //!   request's raw bytes are exactly its own.
 
-use std::io;
 use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use teapot_core::codec::body::{BodyReader, Outcome};
+use teapot_core::codec::body::{BodyError, BodyReader, Outcome};
+use teapot_core::codec::chunked::ChunkError;
 use teapot_core::codec::event::Event;
 use teapot_core::codec::framing::{Framing, decide_request};
 use teapot_core::codec::head::{Feed, HeadParser, MessageKind, StartLine};
-use teapot_core::codec::limits::Limits as CodecLimits;
+use teapot_core::codec::limits::{LimitExceeded, Limits as CodecLimits};
 use teapot_core::codec::scan::scan_head;
 use teapot_core::flow::{Headers, HttpVersion};
 use time::OffsetDateTime;
@@ -47,12 +54,79 @@ pub const LINGER_BYTES: usize = 256 * 1024;
 pub struct ReadLimits {
     /// Most bytes of a head.
     pub head_bytes: usize,
+    /// Most header lines of a head.
+    pub header_lines: usize,
+    /// Most bytes of a start line.
+    pub start_line_bytes: usize,
     /// Most bytes of a body, on the wire.
     pub body_bytes: usize,
+    /// Most bytes of chunk extensions on one chunk-size line.
+    pub chunk_extension_bytes: usize,
     /// Time from a request's first byte to its end.
     pub read_timeout: Duration,
     /// Time to wait for a request's first byte.
     pub idle_timeout: Duration,
+}
+
+impl ReadLimits {
+    /// The codec's limits for these: the head's, also bounding trailers.
+    fn codec(&self) -> CodecLimits {
+        CodecLimits::default()
+            .with_max_head_bytes(self.head_bytes)
+            .with_max_header_lines(self.header_lines)
+            .with_max_start_line_bytes(self.start_line_bytes)
+            .with_max_chunk_extension_bytes(self.chunk_extension_bytes)
+    }
+}
+
+/// The bound that ended a request early (module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// The head reached `head_bytes`.
+    HeadBytes,
+    /// The head had more than `header_lines` lines.
+    HeaderLines,
+    /// The start line was longer than `start_line_bytes`.
+    StartLineBytes,
+    /// The body reached `body_bytes`.
+    BodyBytes,
+    /// A chunk-size line had more than `chunk_extension_bytes` of
+    /// extensions.
+    ChunkExtensionBytes,
+    /// The trailers were over the head limits.
+    TrailerBytes,
+    /// The request was not whole within `read_timeout`.
+    ReadTimeout,
+}
+
+impl Cut {
+    const fn of_head(limit: LimitExceeded) -> Self {
+        match limit {
+            LimitExceeded::HeadBytes { .. } => Self::HeadBytes,
+            LimitExceeded::HeaderLines { .. } => Self::HeaderLines,
+            LimitExceeded::StartLineBytes { .. } => Self::StartLineBytes,
+        }
+    }
+}
+
+/// Why [`Conn::send`] wrote nothing more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsent {
+    /// The write time passed.
+    TimedOut,
+    /// The write failed.
+    Failed,
+}
+
+/// How [`Conn::close`] ended, when a bound ended it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseBound {
+    /// The write side did not close within its time.
+    WriteTimeout,
+    /// The peer still sent at [`LINGER`].
+    LingerTime,
+    /// The peer still sent at [`LINGER_BYTES`].
+    LingerBytes,
 }
 
 /// One request, as far as it arrived.
@@ -86,6 +160,8 @@ pub struct Request {
     pub body_truncated: bool,
     /// The read timeout ended it.
     pub timed_out: bool,
+    /// The bound that ended it early, if one did.
+    pub cut: Option<Cut>,
     /// Another request may follow on the connection.
     pub keep_alive: bool,
 }
@@ -143,15 +219,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     ///
     /// # Errors
     ///
-    /// The write error, or `TimedOut`.
-    pub async fn send(&mut self, cx: &Cx, bytes: &[u8], limit: Duration) -> io::Result<()> {
+    /// [`Unsent`].
+    pub async fn send(&mut self, cx: &Cx, bytes: &[u8], limit: Duration) -> Result<(), Unsent> {
         let io = &mut self.io;
-        asupersync::time::timeout(cx.now(), limit, async move {
+        match asupersync::time::timeout(cx.now(), limit, async move {
             io.write_all(bytes).await?;
             io.flush().await
         })
         .await
-        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(Unsent::Failed),
+            Err(_) => Err(Unsent::TimedOut),
+        }
     }
 
     /// Closes the write side, within `limit`.
@@ -160,13 +240,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// [`LINGER`] and [`LINGER_BYTES`]: closing a socket with unread bytes
     /// resets the connection, and a reset can destroy the answer before
     /// the peer reads it (a cut head or body leaves bytes unread).
-    pub async fn close(&mut self, cx: &Cx, limit: Duration) {
+    ///
+    /// Returns the bound that ended it, if one did.
+    pub async fn close(&mut self, cx: &Cx, limit: Duration) -> Option<CloseBound> {
         let io = &mut self.io;
         if asupersync::time::timeout(cx.now(), limit, io.shutdown())
             .await
             .is_err()
         {
-            return;
+            return Some(CloseBound::WriteTimeout);
         }
         let until = Instant::now() + LINGER;
         let mut dropped = 0;
@@ -174,9 +256,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             let wait = until.saturating_duration_since(Instant::now());
             match asupersync::time::timeout(cx.now(), wait, io.read(&mut self.buf)).await {
                 Ok(Ok(n)) if n > 0 => dropped += n,
-                _ => return,
+                Ok(_) => return None,
+                Err(_) => return Some(CloseBound::LingerTime),
             }
         }
+        Some(CloseBound::LingerBytes)
     }
 
     /// The pending bytes, else one read within `wait`.
@@ -206,14 +290,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
 
     /// Reads the next request (module docs).
     pub async fn next(&mut self, cx: &Cx, limits: &ReadLimits) -> Next {
-        let head_limits = CodecLimits::default()
-            .with_max_head_bytes(limits.head_bytes)
-            .with_max_start_line_bytes(
-                limits
-                    .head_bytes
-                    .min(CodecLimits::default().max_start_line_bytes),
-            );
-        let mut parser = HeadParser::new(MessageKind::Request, head_limits);
+        let mut parser = HeadParser::new(MessageKind::Request, limits.codec());
         let mut raw = Vec::new();
         let mut started = None;
         let mut deadline = None;
@@ -262,6 +339,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                     body: Vec::new(),
                     body_truncated: false,
                     timed_out: false,
+                    cut: None,
                     keep_alive: true,
                 };
                 self.body(cx, limits, framing, deadline, &mut request).await;
@@ -283,6 +361,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                     body: Vec::new(),
                     body_truncated: false,
                     timed_out: false,
+                    cut: Some(Cut::of_head(over.limit)),
                     keep_alive: false,
                 }
             }
@@ -313,7 +392,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         let reader = match &framing {
             Framing::Empty => None,
             Framing::FixedLength(_) | Framing::Chunked => {
-                BodyReader::for_framing(&framing, CodecLimits::default())
+                BodyReader::for_framing(&framing, limits.codec())
             }
             // No single end: nothing after the head is read.
             Framing::Ambiguous(_) | Framing::Tunnel | Framing::UntilClose => {
@@ -348,6 +427,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 Got::Bytes(input, at) => (input, at),
                 end @ (Got::End | Got::TimedOut) => {
                     request.timed_out = matches!(end, Got::TimedOut);
+                    request.cut = request.timed_out.then_some(Cut::ReadTimeout);
                     request.body_truncated = true;
                     return;
                 }
@@ -363,11 +443,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                     self.keep(input[read.consumed..].to_vec(), at);
                     return;
                 }
-                Some(Outcome::Malformed(_)) => {
+                Some(Outcome::Malformed(malformed)) => {
+                    request.cut = match malformed.error {
+                        BodyError::Chunk(ChunkError::ExtensionTooLong { .. }) => {
+                            Some(Cut::ChunkExtensionBytes)
+                        }
+                        BodyError::Chunk(ChunkError::TrailersTooLarge) => Some(Cut::TrailerBytes),
+                        _ => None,
+                    };
                     request.body_truncated = true;
                     return;
                 }
                 None if taken >= limits.body_bytes => {
+                    request.cut = Some(Cut::BodyBytes);
                     request.body_truncated = true;
                     return;
                 }
@@ -394,6 +482,7 @@ fn cut_head(raw: Vec<u8>, started: OffsetDateTime, timed_out: bool) -> Request {
         body: Vec::new(),
         body_truncated: false,
         timed_out,
+        cut: timed_out.then_some(Cut::ReadTimeout),
         keep_alive: false,
     }
 }

@@ -419,32 +419,97 @@ interaction, an unknown one, and a spelling that is neither all get the same
 | `POST /v1/labels` with `{"purpose": "..."}` or an empty body | `201`: the label, the purpose (at most 128 bytes), when it was made, and `urls.http` (`http://<public-http>/<label>/`). With `--domain`, also `urls.host` (`http://<label>.<domain>/`, with the port of `--public-http`, else of `--http`, unless it is 80); with `--https`, `urls.https`; with `--dns`, `urls.dns` (`<label>.<domain>`). At the store cap: `507` with `{"error": "store-full", ...}`, and nothing is written. |
 | `GET /v1/interactions?label=L&since=T&until=T&after=ID&limit=N` | The caller's interactions, oldest first. All parameters are optional. `since` is inclusive and `until` exclusive (RFC 3339; percent-encode a `+`). `limit` is 1 to 1000, default 100. Pass `next_after` as `after` for the next page. `head` and `body` are base64. An HTTPS handshake with no request has `"no_request": true`; other interactions omit the field. Every interaction has `source_verified`: `true` over TCP, `false` for DNS over UDP ([Sources](#sources)). |
 | `GET /v1/interactions/ID/raw` | The raw bytes, `application/octet-stream`, with their SHA-256 in `teapot-raw-sha256` |
-| `GET /v1/health` | The listeners and their classes (`https` and `dns` too, when they run), the callback base and warnings, the store use, every limit with how often it was reached, unmatched counts (`requests`, the `sources` kept, and `unverified`: the UDP queries only counted), and the server clock. With `--domain`, a `dns` section: the domain, the DNS listener's address and class, `--ns`, `--public-ip`, the query counts (answered, refused, malformed, truncated), the UDP bytes received and sent (`udp_bytes_in`, `udp_bytes_out`) and the last result of the delegation check. |
+| `GET /v1/health` | The listeners and their classes (`https` and `dns` too, when they run), the callback base and warnings, the store use and `store.errors` (store reads and writes that failed since `serve` started; each is also logged), every limit with its value and how often it was reached ([Limits](#limits)), unmatched counts (`requests`, the `sources` kept, and `unverified`: the UDP queries only counted), and the server clock. With `--domain`, a `dns` section: the domain, the DNS listener's address and class, `--ns`, `--public-ip`, the query counts (answered, refused, malformed, truncated), the UDP bytes received and sent (`udp_bytes_in`, `udp_bytes_out`) and the last result of the delegation check. |
 
 The JSON types are `teapot_oob::wire`.
 
 ## Limits
 
-| Limit | Value | Past it |
-| --- | --- | --- |
-| Interaction connections | 256 at once | closed unread, counted |
-| API connections | 32 at once | closed unread, counted |
-| Requests per connection | 100 | the connection is closed after the answer |
-| Request head | 32 KiB (256 header lines) | the head is cut, recorded with `head_truncated`, answered, closed |
-| Request body | 64 KiB on the wire | the body is cut, recorded with `body_truncated`, answered, closed |
-| Read timeout | 10 s from a request's first byte | what arrived is recorded as cut; no answer |
-| Idle timeout | 30 s for the next request | closed |
-| Interactions per label | 1000 | counted, not stored |
-| Store | `--max-store`, default 1 GiB, counting interactions, labels with their purpose, and kept unmatched requests | the write is refused and counted under `store-bytes`, never evicted; a mint gets `507 store-full` |
-| API request | 16 KiB head, 4 KiB body, 10 s, TLS handshake 10 s | `400` or `413`, or closed |
-| HTTPS interactions | 256 connections at once, TLS handshake 10 s (the `ClientHello` read ahead within it, at most 65,535 bytes), then as HTTP | closed unread, counted; a longer `ClientHello` gives no handshake row |
-| DNS rate | 50 queries a second from one IPv4 address or IPv6 /64, 500 a second in all | dropped unanswered (over TCP, the connection is closed), counted under `dns-per-source` or `dns-global` |
-| DNS query | 512 bytes, one question | dropped and counted under `dns-query-bytes`; more questions get `FORMERR` |
-| DNS over TCP | 64 connections, 16 queries each, 10 s for the next query and 10 s for each one | closed, counted |
-| DNS reply over UDP | twice the query, at most 512 bytes | sent with `TC` and the question alone, counted as `truncated`; the resolver asks over TCP. Bytes in and out are in `dns.queries` |
-| Unmatched sources | 4096 addresses, verified (TCP) sources only | counted under `unmatched-sources`, first bytes not kept; a UDP source is never kept |
-| Delegation check | 5 s in all, one deadline for every step; a TCP answer of at most 8 KiB | `unresolvable`, with why |
+`GET /v1/health` lists every limit the server enforces, one entry each
+(`limits[]`: `name`, `value`, `reached`). A name ending in `-bytes` is in
+bytes, one ending in `-ms` in milliseconds; the others are counts. `reached`
+counts since this `serve` started, except `per-label` and `store-bytes`,
+which count since the data directory was made. Each cause has its own
+entry: a head cut at its byte limit, at its line limit and at its start-line
+limit are three entries, and a request that stopped arriving is counted only
+under the timeout that ended it. The `https-` entries show with `--https`,
+the `dns-` entries with `--dns`.
 
-`GET /v1/health` lists each limit and how often it was reached: per label and
-store refusals since the data directory was made, the others since this
-`serve` started.
+The interaction listener (`--http`, and `--https` after its handshake):
+
+| Entry | Value | Past it |
+| --- | --- | --- |
+| `connections` | 256 at once | closed unread |
+| `requests-per-connection` | 100 | the connection is closed after the answer |
+| `head-bytes` | 32 KiB | the head is cut, recorded with `head_truncated`, answered, closed |
+| `header-lines` | 256 header lines | as `head-bytes` |
+| `start-line-bytes` | 16 KiB | as `head-bytes` |
+| `body-bytes` | 64 KiB on the wire | the body is cut, recorded with `body_truncated`, answered, closed |
+| `chunk-extension-bytes` | 4 KiB on one chunk-size line | as `body-bytes` |
+| `trailer-bytes` | the head limits (32 KiB, 256 lines) for trailers | as `body-bytes`; the value is the byte limit |
+| `read-timeout-ms` | 10 s from a request's first byte | what arrived is recorded as cut; no answer |
+| `idle-timeout-ms` | 30 s for the next request | closed |
+
+The API (`--api`), one request per connection:
+
+| Entry | Value | Past it |
+| --- | --- | --- |
+| `api-connections` | 32 at once | closed unread |
+| `api-handshake-ms` | 10 s for the TLS handshake | closed |
+| `api-head-bytes`, `api-header-lines`, `api-start-line-bytes` | 16 KiB, 256 lines, 16 KiB | `400` |
+| `api-body-bytes` | 4 KiB | `413` (`401` without a valid secret) |
+| `api-chunk-extension-bytes`, `api-trailer-bytes` | 4 KiB, the API head limits | `413` (`401` without a valid secret) |
+| `api-read-timeout-ms` | 10 s from the first byte | closed, no answer |
+| `api-idle-timeout-ms` | 10 s for the request to start | closed |
+| `api-purpose-bytes` | 128 bytes of `purpose` | `400` |
+| `api-page-size` | `limit` at most 1000 | `400` |
+
+Every TCP listener:
+
+| Entry | Value | Past it |
+| --- | --- | --- |
+| `write-timeout-ms` | 10 s to write an answer or close | closed |
+| `linger-ms`, `linger-bytes` | 1 s and 256 KiB read and dropped after the server closes its side | the socket is closed; this keeps a reset from destroying the answer |
+
+The store:
+
+| Entry | Value | Past it |
+| --- | --- | --- |
+| `per-label` | 1000 interactions per label | counted, not stored |
+| `store-bytes` | `--max-store`, default 1 GiB, counting interactions, labels with their purpose, and kept unmatched requests | the write is refused, never evicted; a mint gets `507 store-full` |
+| `unmatched-sources` | 4096 addresses, verified (TCP) sources only | counted, first bytes not kept; a UDP source is never kept |
+| `unmatched-keep-bytes` | 4 KiB of a new source's first unmatched request | the rest is not kept |
+
+With `--https`:
+
+| Entry | Value | Past it |
+| --- | --- | --- |
+| `https-connections` | 256 at once | closed unread |
+| `https-handshake-ms` | 10 s for the `ClientHello` and the TLS handshake | closed; a hello with a minted label is still one row |
+| `https-hello-bytes` | 65,535 bytes of `ClientHello`, record headers included | no handshake row; the TLS library refuses it too |
+
+With `--dns`:
+
+| Entry | Value | Past it |
+| --- | --- | --- |
+| `dns-per-source` | 50 queries a second from one IPv4 address or IPv6 /64 | dropped unanswered (over TCP, the connection is closed) |
+| `dns-global` | 500 queries a second in all | as `dns-per-source` |
+| `dns-query-bytes` | 512 bytes | dropped, also counted as malformed; more than one question gets `FORMERR` |
+| `dns-tcp-connections` | 64 at once | closed unread |
+| `dns-tcp-queries` | 16 queries on one connection | closed |
+| `dns-tcp-idle-ms` | 10 s for the next query | closed |
+| `dns-tcp-read-ms` | 10 s for each query, from its length | closed |
+| `dns-udp-reply-bytes` | 512 bytes | sent with `TC` and the question alone; the resolver asks over TCP |
+| `dns-udp-reply-ratio` | twice the query's length | as `dns-udp-reply-bytes`; a reply is cut at whichever of the two is smaller, and counted under that one |
+| `dns-delegation-budget-ms` | 5 s for one delegation check, one deadline for every step | `unresolvable`, with why |
+
+The UDP reply counts are also in `dns.queries.truncated`, and the bytes in
+and out in `dns.queries`. Some bounds have no entry because nothing a peer
+sends reaches them as a limit: DNS name and label lengths and compression
+pointers (a longer name is malformed, counted in `dns.queries.malformed`),
+the delegation check's own lookups (2 s per query, a TCP answer of at most
+8 KiB, three name servers; a lookup they stop fails the check, with why), the
+size of an answer's records (refused when `serve` starts), and SQLite's 5 s
+wait for its own lock (a statement past it fails, counted in
+`store.errors`). The test `every_constant_is_a_bound_or_says_why_not`
+(`crates/teapot-oob/src/limits.rs`) fails on a new constant that is neither.

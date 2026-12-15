@@ -69,6 +69,10 @@ pub const UNMATCHED_SOURCES: u64 = 4096;
 /// Most bytes of a client name.
 pub const MAX_CLIENT_NAME: usize = 64;
 
+/// How long SQLite waits for its own lock before a statement fails (a
+/// store error, counted in health's `store.errors`).
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Bytes counted for a row beside its byte fields.
 const ROW_OVERHEAD: u64 = 128;
 
@@ -472,6 +476,9 @@ pub enum Minted {
 pub enum Tallied {
     /// Counted; its source is kept (now or before).
     Counted,
+    /// A new source, kept with only the first [`UNMATCHED_KEEP`] bytes of
+    /// its request.
+    KeptCut,
     /// A new source, not kept: [`UNMATCHED_SOURCES`] are kept already.
     SourcesFull,
     /// A new source, not kept: the store holds its most bytes already.
@@ -681,7 +688,7 @@ impl Store {
         };
         check_file(&db)?;
         let mut conn = Connection::open(&db)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -1064,7 +1071,11 @@ impl Store {
             return Ok(Tallied::StoreFull);
         }
         self.unmatched_sources += 1;
-        Ok(Tallied::Counted)
+        Ok(if first.len() < raw.len() {
+            Tallied::KeptCut
+        } else {
+            Tallied::Counted
+        })
     }
 
     /// One page of `client`'s interactions, oldest first.
@@ -1185,6 +1196,8 @@ impl Store {
             cap,
             interactions: self.interactions,
             labels: to_u64(labels),
+            // The server's count, which health fills in.
+            errors: 0,
         })
     }
 

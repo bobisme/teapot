@@ -25,6 +25,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::http::{Conn, Next, Request};
 use crate::label::Label;
+use crate::limits::{Bound, Reader};
 use crate::server::{Shared, WRITE_TIMEOUT, accept_loop, class_of};
 use crate::store::{self, Query, StoreError};
 use crate::ulid::Ulid;
@@ -126,12 +127,7 @@ pub async fn serve(cx: Cx, listener: TcpListener, acceptor: TlsAcceptor, shared:
         cx,
         listener,
         max,
-        move || {
-            counted
-                .counters
-                .api_connections
-                .fetch_add(1, Ordering::Relaxed);
-        },
+        move || counted.reach(Bound::ApiConnections),
         move |cx, stream, peer| {
             let shared = Arc::clone(&shared);
             let acceptor = acceptor.clone();
@@ -149,16 +145,33 @@ async fn connection(
     shared: Arc<Shared>,
 ) {
     let limits = shared.limits;
-    let Ok(Ok(tls)) =
-        asupersync::time::timeout(cx.now(), limits.handshake_timeout, acceptor.accept(stream))
-            .await
-    else {
-        return;
+    let tls = match asupersync::time::timeout(
+        cx.now(),
+        limits.handshake_timeout,
+        acceptor.accept(stream),
+    )
+    .await
+    {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(_)) => return,
+        Err(_) => {
+            shared.reach(Bound::ApiHandshake);
+            return;
+        }
     };
     let mut conn = Conn::new(tls);
-    let Next::Request(request) = conn.next(cx, &limits.api).await else {
-        return;
+    let request = match conn.next(cx, &limits.api).await {
+        Next::Request(request) => request,
+        Next::Closed => return,
+        Next::Idle => {
+            shared.reach(Bound::ApiIdleTimeout);
+            return;
+        }
     };
+    // Counted whether or not the request is authenticated.
+    if let Some(cut) = request.cut {
+        shared.reach(Bound::of_cut(cut, Reader::Api));
+    }
     let answer = if !request.head_ended || request.timed_out {
         None
     } else {
@@ -171,9 +184,9 @@ async fn connection(
         )
     };
     if let Some(answer) = answer {
-        let _ = conn.send(cx, &answer.to_bytes(), WRITE_TIMEOUT).await;
+        shared.sent(conn.send(cx, &answer.to_bytes(), WRITE_TIMEOUT).await);
     }
-    conn.close(cx, WRITE_TIMEOUT).await;
+    shared.closed(conn.close(cx, WRITE_TIMEOUT).await);
 }
 
 /// The bearer secret of a request: exactly one `Authorization` header.
@@ -198,7 +211,7 @@ fn handle(shared: &Shared, request: &Request, peer: SocketAddr) -> Answer {
     let client = match store.authenticate(secret) {
         Ok(Some(client)) => client,
         Ok(None) => return Answer::unauthorized(),
-        Err(e) => return failed(&e),
+        Err(e) => return failed(shared, &e),
     };
     if request.body_truncated {
         return Answer::error(413, "too-large", "the request body is too long");
@@ -241,8 +254,9 @@ fn not_allowed(allow: &'static str) -> Answer {
     answer
 }
 
-fn failed(e: &StoreError) -> Answer {
-    tracing::warn!(error = %e, "an API request failed in the store");
+/// A store error: counted in health's `store.errors`, answered `500`.
+fn failed(shared: &Shared, e: &StoreError) -> Answer {
+    shared.store_error(e, "an API request failed in the store");
     Answer::internal()
 }
 
@@ -267,6 +281,7 @@ fn mint(shared: &Shared, client: i64, body: &[u8], peer: SocketAddr) -> Answer {
         .as_ref()
         .is_some_and(|p| p.len() > wire::MAX_PURPOSE)
     {
+        shared.reach(Bound::ApiPurposeBytes);
         return Answer::bad_request("the purpose is longer than 128 bytes");
     }
     let now = OffsetDateTime::now_utc();
@@ -297,7 +312,7 @@ fn mint(shared: &Shared, client: i64, body: &[u8], peer: SocketAddr) -> Answer {
                 },
             )
         }
-        Err(e) => failed(&e),
+        Err(e) => failed(shared, &e),
     }
 }
 
@@ -330,7 +345,16 @@ fn list(shared: &Shared, client: i64, query: &[u8]) -> Answer {
             },
             "limit" => match value.parse::<usize>() {
                 Ok(n) if (1..=wire::MAX_PAGE).contains(&n) => asked.limit = n,
-                _ => return Answer::bad_request("limit is a number from 1 to 1000"),
+                _ => {
+                    // More than a page holds, however many digits.
+                    if !value.is_empty()
+                        && value.bytes().all(|b| b.is_ascii_digit())
+                        && value.parse::<usize>().map_or(true, |n| n > wire::MAX_PAGE)
+                    {
+                        shared.reach(Bound::ApiPageSize);
+                    }
+                    return Answer::bad_request("limit is a number from 1 to 1000");
+                }
             },
             _ => return Answer::bad_request("an unknown query parameter"),
         }
@@ -344,12 +368,12 @@ fn list(shared: &Shared, client: i64, query: &[u8]) -> Answer {
         match store.owns(client, label) {
             Ok(true) => asked.label = Some(label),
             Ok(false) => return Answer::not_found(),
-            Err(e) => return failed(&e),
+            Err(e) => return failed(shared, &e),
         }
     }
     match store.page(client, &asked) {
         Ok(page) => Answer::json(200, &page),
-        Err(e) => failed(&e),
+        Err(e) => failed(shared, &e),
     }
 }
 
@@ -366,35 +390,34 @@ fn raw(shared: &Shared, client: i64, id: &[u8]) -> Answer {
             extra: vec![(wire::RAW_SHA256_HEADER, crate::hex(&digest))],
         },
         Ok(None) => Answer::not_found(),
-        Err(e) => failed(&e),
+        Err(e) => failed(shared, &e),
     }
 }
 
 fn health(shared: &Shared) -> Answer {
-    let limits = shared.limits;
     let c = &shared.counters;
     let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
     let store = shared.store();
-    let (usage, per_label, store_bytes, sources) = match (
-        store.usage(limits.store_bytes),
-        store.counter(store::PER_LABEL),
-        store.counter(store::STORE_BYTES),
-    ) {
-        (Ok(u), Ok(p), Ok(s)) => (u, p, s, store.unmatched_sources()),
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return failed(&e),
+    let mut usage = match store.usage(shared.limits.store_bytes) {
+        Ok(u) => u,
+        Err(e) => return failed(shared, &e),
     };
+    let mut persistent = Vec::new();
+    for &bound in Bound::ALL {
+        if let Some(key) = bound.persistent() {
+            match store.counter(key) {
+                Ok(n) => persistent.push((bound, n)),
+                Err(e) => return failed(shared, &e),
+            }
+        }
+    }
+    let sources = store.unmatched_sources();
     drop(store);
+    usage.errors = load(&c.store_errors);
     // The delegation check may ask the system resolver (at most once a
     // minute, within its budget); never with the store locked.
     let dns = dns_health(shared);
     let bound = shared.bound.load(Ordering::Acquire);
-    let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-    let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-    let limit = |name: &str, value: u64, reached: u64| wire::Limit {
-        name: name.to_owned(),
-        value,
-        reached,
-    };
     Answer::json(
         200,
         &wire::Health {
@@ -404,53 +427,7 @@ fn health(shared: &Shared) -> Answer {
             public_http: shared.public_http.clone(),
             warnings: shared.warnings.clone(),
             store: usage,
-            limits: vec![
-                limit(
-                    "connections",
-                    as_u64(limits.max_connections),
-                    load(&c.connections),
-                ),
-                limit(
-                    "api-connections",
-                    as_u64(limits.max_api_connections),
-                    load(&c.api_connections),
-                ),
-                limit(
-                    "requests-per-connection",
-                    as_u64(limits.requests_per_connection),
-                    load(&c.requests_per_connection),
-                ),
-                limit(
-                    "head-bytes",
-                    as_u64(limits.http.head_bytes),
-                    load(&c.head_bytes),
-                ),
-                limit(
-                    "body-bytes",
-                    as_u64(limits.http.body_bytes),
-                    load(&c.body_bytes),
-                ),
-                limit(
-                    "read-timeout-ms",
-                    ms(limits.http.read_timeout),
-                    load(&c.read_timeout),
-                ),
-                limit(
-                    "idle-timeout-ms",
-                    ms(limits.http.idle_timeout),
-                    load(&c.idle_timeout),
-                ),
-                limit("per-label", limits.per_label, per_label),
-                limit("store-bytes", limits.store_bytes, store_bytes),
-                limit(
-                    "unmatched-sources",
-                    store::UNMATCHED_SOURCES,
-                    load(&c.unmatched_sources),
-                ),
-            ]
-            .into_iter()
-            .chain(domain_limits(shared))
-            .collect(),
+            limits: limits(shared, &persistent),
             unmatched: wire::Unmatched {
                 requests: load(&c.unmatched),
                 sources,
@@ -459,6 +436,26 @@ fn health(shared: &Shared) -> Answer {
             dns,
         },
     )
+}
+
+/// Every bound of the listeners that run, from the one table
+/// ([`crate::limits`]); `persistent` holds the store's own counts.
+fn limits(shared: &Shared, persistent: &[(Bound, u64)]) -> Vec<wire::Limit> {
+    let https = shared.domain.as_ref().is_some_and(|d| d.https.is_some());
+    let dns = shared.dns().map(|d| d.limits);
+    let dns_limits = dns.unwrap_or_default();
+    Bound::ALL
+        .iter()
+        .filter(|b| b.active(https, dns.is_some()))
+        .map(|&b| wire::Limit {
+            name: b.name().to_owned(),
+            value: b.value(&shared.limits, &dns_limits),
+            reached: persistent
+                .iter()
+                .find(|(p, _)| *p == b)
+                .map_or_else(|| shared.reached.get(b), |&(_, n)| n),
+        })
+        .collect()
 }
 
 /// Every bound listener: `http`, `api`, and `https` and `dns` when they run.
@@ -479,64 +476,6 @@ fn listeners(shared: &Shared, bound: bool) -> Vec<wire::Listener> {
         }
     }
     all
-}
-
-/// The limits of the bn-bze7 listeners, when they run.
-fn domain_limits(shared: &Shared) -> Vec<wire::Limit> {
-    let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
-    let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-    let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-    let limit = |name: &str, value: u64, reached: u64| wire::Limit {
-        name: name.to_owned(),
-        value,
-        reached,
-    };
-    let mut out = Vec::new();
-    let Some(domain) = &shared.domain else {
-        return out;
-    };
-    let c = &shared.counters;
-    if domain.https.is_some() {
-        out.push(limit(
-            "https-connections",
-            as_u64(shared.limits.max_connections),
-            load(&c.https_connections),
-        ));
-        out.push(limit(
-            "https-handshake-ms",
-            ms(shared.limits.handshake_timeout),
-            load(&c.https_handshake),
-        ));
-    }
-    if let Some(dns) = &domain.dns {
-        let d = &dns.counters;
-        let l = dns.limits;
-        out.extend([
-            limit(
-                "dns-per-source",
-                u64::from(l.per_source),
-                load(&d.per_source),
-            ),
-            limit("dns-global", u64::from(l.global), load(&d.global)),
-            limit(
-                "dns-query-bytes",
-                as_u64(crate::dns::MAX_QUERY),
-                load(&d.oversized),
-            ),
-            limit(
-                "dns-tcp-connections",
-                as_u64(l.tcp_connections),
-                load(&d.tcp_connections),
-            ),
-            limit(
-                "dns-tcp-queries",
-                as_u64(l.tcp_queries),
-                load(&d.tcp_queries),
-            ),
-            limit("dns-tcp-idle-ms", ms(l.tcp_idle), load(&d.tcp_timeout)),
-        ]);
-    }
-    out
 }
 
 /// The `dns` section of health (bn-bze7).

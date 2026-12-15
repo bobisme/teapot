@@ -348,6 +348,10 @@ pub struct StoreUse {
     pub interactions: u64,
     /// Labels minted.
     pub labels: u64,
+    /// Store operations that failed since this `serve` started, reads and
+    /// writes alike (each is also logged). An older server sends none: 0.
+    #[serde(default)]
+    pub errors: u64,
 }
 
 /// One limit.
@@ -360,7 +364,8 @@ pub struct Limit {
     /// How often it was reached. For `per-label` and `store-bytes` it
     /// counts since the data directory was made; for the others, since this
     /// `serve` started. `store-bytes` counts every write refused at the cap:
-    /// interactions, mints and new unmatched sources.
+    /// interactions, mints and new unmatched sources. Each cause has its own
+    /// entry (`teapot_oob::limits`, notes/oob-layout.md section 14).
     pub reached: u64,
 }
 

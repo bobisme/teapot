@@ -20,6 +20,7 @@ use teapot_oob::client_hello;
 use teapot_oob::delegation::{Lookup, Resolve, SystemResolver};
 use teapot_oob::dns::{self, Name};
 use teapot_oob::dns_listener::DnsLimits;
+use teapot_oob::limits::Bound;
 use teapot_oob::server::{self, Config, DomainConfig, HttpsConfig, Limits, Server, StartError};
 use teapot_oob::store::Store;
 use teapot_oob::wire;
@@ -502,6 +503,14 @@ fn the_apex_answers_ns_and_soa_and_a_udp_reply_is_at_most_twice_the_query() {
     let reply = udp(f.dns(), &sent).expect("ns");
     assert_ne!(reply[2] & 0x02, 0, "TC");
     assert_eq!(reply.len(), sent.len(), "the question alone");
+    // Cut at twice the query, not at 512 bytes: counted as that (bn-3fzd).
+    assert_eq!(
+        (
+            f.reached("dns-udp-reply-ratio"),
+            f.reached("dns-udp-reply-bytes")
+        ),
+        (1, 0)
+    );
     let reply = tcp(f.dns(), &sent).expect("ns over tcp");
     let ns = dns::parse_response(
         &reply,
@@ -579,6 +588,14 @@ fn the_apex_answers_ns_and_soa_and_a_udp_reply_is_at_most_twice_the_query() {
     assert!(full.len() > dns::MAX_UDP_ANSWER);
     assert!(full.len() <= sent.len() + dns::ANSWER_EXTRA);
     assert_eq!(f.health().dns.expect("dns").queries.truncated, 1);
+    // Cut at 512 bytes, not at twice the query (bn-3fzd).
+    assert_eq!(
+        (
+            f.reached("dns-udp-reply-bytes"),
+            f.reached("dns-udp-reply-ratio")
+        ),
+        (1, 0)
+    );
 }
 
 /// `x.oob.test` and the apex: the shortest names that get records.
@@ -1373,6 +1390,8 @@ fn a_malformed_or_oversized_hello_gives_no_row() {
     assert_eq!(got_after.len(), 1, "{got_after:?}");
     assert_eq!(got, got_after);
     assert!(got[0].no_request);
+    // Only the hello past the limit reached it (bn-3fzd).
+    assert_eq!(f.reached("https-hello-bytes"), 1);
 }
 
 /// bn-qmt1: a client that stalls in the handshake is cut at the handshake
@@ -1838,6 +1857,8 @@ fn a_resolver_dripping_its_tcp_answer_cannot_hold_the_check_past_its_budget() {
             assert!(took < budget + margin, "serve took {took:?} to start");
             let d = f.server().delegation().expect("result");
             assert_eq!(d.status, wire::UNRESOLVABLE, "{d:?}");
+            // The check used its whole budget: health counts it (bn-3fzd).
+            assert_eq!(f.reached("dns-delegation-budget-ms"), 1);
         });
     });
 }
@@ -2052,4 +2073,51 @@ fn health_counts_udp_bytes_in_and_out() {
     assert_eq!(q.udp_bytes_in, sent as u64);
     assert_eq!(q.udp_bytes_out, received as u64);
     assert!(q.udp_bytes_out <= 2 * q.udp_bytes_in);
+}
+
+/// bn-3fzd: with every listener running, health lists every bound of the
+/// one table, each with its value.
+#[test]
+fn health_lists_every_bound_with_every_listener() {
+    let (f, _, _) = https_fixture(Limits::default());
+    let h = f.health();
+    let names: Vec<&str> = h.limits.iter().map(|l| l.name.as_str()).collect();
+    let all: Vec<&str> = Bound::ALL.iter().map(|b| b.name()).collect();
+    assert_eq!(names, all);
+    let value = |n: &str| h.limits.iter().find(|l| l.name == n).expect(n).value;
+    assert_eq!(value("https-hello-bytes"), 0xffff);
+    assert_eq!(value("dns-tcp-idle-ms"), 10_000);
+    assert_eq!(value("dns-tcp-read-ms"), 10_000);
+    assert_eq!(value("dns-udp-reply-bytes"), 512);
+    assert_eq!(value("dns-udp-reply-ratio"), 2);
+    assert_eq!(value("dns-delegation-budget-ms"), 5_000);
+}
+
+/// bn-3fzd: a DNS TCP connection that sends nothing and one that stops
+/// inside a message are counted under their own timeouts.
+#[test]
+fn dns_tcp_idle_and_read_timeouts_are_counted_apart() {
+    let domain = DomainConfig {
+        dns_limits: DnsLimits {
+            tcp_idle: Duration::from_millis(300),
+            tcp_read: Duration::from_millis(300),
+            ..DnsLimits::default()
+        },
+        ..domain_config()
+    };
+    let f = fixture_with(Limits::default(), &domain, Arc::new(NoSuch::default()));
+    let mut idle = target_tcp(f.dns());
+    closed_within(&mut idle, Duration::from_secs(5));
+    assert_eq!(
+        (f.reached("dns-tcp-idle-ms"), f.reached("dns-tcp-read-ms")),
+        (1, 0)
+    );
+    // A length of 30, then 3 of its bytes.
+    let mut part = target_tcp(f.dns());
+    part.write_all(&[0, 30, 1, 2, 3]).expect("send");
+    closed_within(&mut part, Duration::from_secs(5));
+    assert_eq!(
+        (f.reached("dns-tcp-idle-ms"), f.reached("dns-tcp-read-ms")),
+        (1, 1)
+    );
 }

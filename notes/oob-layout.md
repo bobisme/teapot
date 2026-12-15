@@ -566,3 +566,64 @@ The four medium follow-ups of review cr-anhhk8 (bn-bze7).
   a UDP callback does not say its source is a claim. That is a follow-up
   for bn-gg3q (crates/teapot-engine and teapot-store were out of scope
   here).
+
+## 14. As built (bn-3fzd)
+
+Review cr-1hjuov thread th-3uwrjw (health omitted several enforced
+limits), and bn-2gse item 3 (store errors in health).
+
+- **One table.** `crates/teapot-oob/src/limits.rs` holds `Bound`: every
+  bound the server enforces, with its health name and its scope (always,
+  `--https`, `--dns`), made by one macro so the list, the names and the
+  scopes cannot drift. `Reached` is one counter per bound, in
+  `Shared::reached`. A bound is counted only through `Shared::reach` (or
+  `Reached::add`) with its `Bound`, and `/v1/health` renders `Bound::ALL`
+  filtered by the listeners that run, so a counted bound always has its
+  entry. `per-label` and `store-bytes` keep their persistent store counters
+  (`Bound::persistent`). `Counters` and `DnsCounters` now hold only what is
+  no bound (unmatched counts, store errors, DNS query and byte counts).
+- **No bound left out.** `Bound::value` destructures `Limits`, both
+  `ReadLimits` and `DnsLimits` field by field, without `..`: a new field
+  fails the build until it is bound, and a field taken but not used is an
+  unused variable, which the lints refuse. Constants are checked by the
+  unit test `every_constant_is_a_bound_or_says_why_not`: it reads every
+  numeric and `Duration` constant in `src/` and fails on one that is neither
+  mapped to a `Bound` (with its value checked) nor listed with why it is
+  none. The inline 5 s SQLite busy timeout became `store::BUSY_TIMEOUT` so
+  the test sees it.
+- **Each cause apart.** `http::Request::cut` (`http::Cut`) says which
+  bound ended a request: the head's bytes, lines or start line (from the
+  codec's `LimitExceeded`), the body's bytes, a chunk extension, the
+  trailers (the codec does not say bytes or lines: one entry), or the read
+  timeout. A head that never ended because the read timeout passed counts
+  only under `read-timeout-ms`; one the peer stopped sending reaches no
+  bound. Before, `head-bytes` counted every cut head, by line count and by
+  timeout too, and `body-bytes` every cut body. `ReadLimits` gained
+  `header_lines`, `start_line_bytes` and `chunk_extension_bytes` (the
+  codec's defaults: 256, 16 KiB, 4 KiB), and the body reader now takes the
+  listener's limits, so trailers are bounded by its own head limits rather
+  than the codec's 64 KiB default. DNS TCP's one timeout counter is now
+  `dns-tcp-idle-ms` and `dns-tcp-read-ms`; the UDP reply cut is
+  `dns-udp-reply-bytes` or `dns-udp-reply-ratio`, whichever bound was the
+  smaller.
+- **Newly counted.** The API's head, line, start-line, body, chunk and
+  trailer limits, its read and idle timeouts and its TLS handshake (counted
+  before authentication, so an unauthenticated request past a limit counts
+  too); `api-purpose-bytes` and `api-page-size`; `write-timeout-ms`,
+  `linger-ms` and `linger-bytes` on every TCP listener (`Conn::send` returns
+  `Unsent`, `Conn::close` the bound that ended it); `https-hello-bytes`
+  (`client_hello::Hello::over_limit`); `unmatched-keep-bytes`
+  (`Tallied::KeptCut`); `dns-delegation-budget-ms` (a check that used its
+  whole budget; `Delegations` takes the `Reached`).
+- **Store errors.** `Shared::store_error` counts and logs every failed store
+  operation: interaction and handshake writes, unmatched counts, and every
+  API request the store fails (`api::failed`, answered `500`). Health shows
+  it as `store.errors` (`wire::StoreUse::errors`, `serde(default)`).
+- **Not bounds.** Listed in the test with why: wire-format sizes and codes;
+  DNS name, label and pointer bounds (malformed, counted as such); the
+  delegation check's own lookup bounds (`QUERY_TIMEOUT`, `MAX_TCP_ANSWER`,
+  `MAX_SERVERS`: the failure is the check's reason in health);
+  start-time checks (`MAX_PEM`, `MAX_DOMAIN`, `ANSWER_EXTRA`,
+  `MAX_CLIENT_NAME`); the kernel's listen backlog; the socket read size.
+  The API's one request per connection is its design (`Connection: close`),
+  not a counted bound.

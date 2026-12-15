@@ -46,6 +46,7 @@ use time::OffsetDateTime;
 use crate::delegation::Delegations;
 use crate::dns::{self, Dropped, Parsed, Place, Transport, Zone};
 use crate::label::Label;
+use crate::limits::Bound;
 use crate::server::{Shared, Unmatched, WRITE_TIMEOUT, accept_loop};
 use crate::store::{DnsFields, Protocol, Record};
 
@@ -157,33 +158,23 @@ impl Rate {
     }
 }
 
-/// Counters of the DNS listener since this `serve` started.
+/// Counters of the DNS listener since this `serve` started that are no
+/// bound; its bounds are counted in [`Shared::reached`].
 #[derive(Debug, Default)]
 pub struct DnsCounters {
     /// Answered for a name at or under the domain.
     pub answered: AtomicU64,
     /// Answered `REFUSED`.
     pub refused: AtomicU64,
-    /// Unreadable: answered `FORMERR`/`NOTIMP`, or dropped.
+    /// Unreadable: answered `FORMERR`/`NOTIMP`, or dropped; one longer than
+    /// 512 bytes also reaches `dns-query-bytes`.
     pub malformed: AtomicU64,
-    /// Longer than 512 bytes, dropped (also counted as malformed).
-    pub oversized: AtomicU64,
     /// Sent truncated over UDP.
     pub truncated: AtomicU64,
     /// Bytes of every UDP datagram received, dropped ones included.
     pub udp_bytes_in: AtomicU64,
     /// Bytes of every UDP reply sent.
     pub udp_bytes_out: AtomicU64,
-    /// Dropped at the per-source bound.
-    pub per_source: AtomicU64,
-    /// Dropped at the global bound.
-    pub global: AtomicU64,
-    /// TCP connections closed unread at the cap.
-    pub tcp_connections: AtomicU64,
-    /// TCP connections closed at the message cap.
-    pub tcp_queries: AtomicU64,
-    /// TCP connections closed by the idle or read timeout.
-    pub tcp_timeout: AtomicU64,
 }
 
 /// The DNS listener's state.
@@ -223,11 +214,11 @@ async fn answer(
     match dns.rate.admit(peer.ip()) {
         Admit::Yes => {}
         Admit::Source => {
-            add(&c.per_source);
+            shared.reach(Bound::DnsPerSource);
             return None;
         }
         Admit::Global => {
-            add(&c.global);
+            shared.reach(Bound::DnsGlobal);
             return None;
         }
     }
@@ -240,7 +231,7 @@ async fn answer(
         Parsed::Dropped(why) => {
             add(&c.malformed);
             if why == Dropped::Oversized {
-                add(&c.oversized);
+                shared.reach(Bound::DnsQueryBytes);
             }
             return None;
         }
@@ -318,6 +309,14 @@ pub async fn serve_udp(cx: Cx, mut socket: UdpSocket, shared: Arc<Shared>) {
             continue;
         };
         // The one place every UDP reply passes: at most twice the query.
+        let bound = dns::udp_bound(msg.len());
+        if reply.len() > bound {
+            shared.reach(if bound < dns::MAX_UDP_ANSWER {
+                Bound::DnsUdpReplyRatio
+            } else {
+                Bound::DnsUdpReplyBytes
+            });
+        }
         let Some(reply) = dns::udp_reply(&msg, reply) else {
             continue;
         };
@@ -343,11 +342,7 @@ pub async fn serve_tcp(cx: Cx, listener: TcpListener, shared: Arc<Shared>) {
         cx,
         listener,
         dns.limits.tcp_connections,
-        move || {
-            if let Some(dns) = counted.dns() {
-                add(&dns.counters.tcp_connections);
-            }
-        },
+        move || counted.reach(Bound::DnsTcpConnections),
         move |cx, stream, peer| {
             let shared = Arc::clone(&shared);
             async move { tcp_connection(&cx, stream, peer, &shared).await }
@@ -366,7 +361,7 @@ async fn tcp_connection(cx: &Cx, mut stream: TcpStream, peer: SocketAddr, shared
     let mut served = 0;
     loop {
         if served == limits.tcp_queries {
-            add(&c.tcp_queries);
+            shared.reach(Bound::DnsTcpQueries);
             break;
         }
         let mut len = [0_u8; 2];
@@ -376,14 +371,14 @@ async fn tcp_connection(cx: &Cx, mut stream: TcpStream, peer: SocketAddr, shared
             Ok(Ok(())) => {}
             Ok(Err(_)) => break,
             Err(_) => {
-                add(&c.tcp_timeout);
+                shared.reach(Bound::DnsTcpIdle);
                 break;
             }
         }
         let len = usize::from(u16::from_be_bytes(len));
         if len > dns::MAX_QUERY {
             add(&c.malformed);
-            add(&c.oversized);
+            shared.reach(Bound::DnsQueryBytes);
             break;
         }
         let mut msg = vec![0_u8; len];
@@ -393,7 +388,7 @@ async fn tcp_connection(cx: &Cx, mut stream: TcpStream, peer: SocketAddr, shared
             Ok(Ok(())) => {}
             Ok(Err(_)) => break,
             Err(_) => {
-                add(&c.tcp_timeout);
+                shared.reach(Bound::DnsTcpRead);
                 break;
             }
         }
@@ -411,16 +406,24 @@ async fn tcp_connection(cx: &Cx, mut stream: TcpStream, peer: SocketAddr, shared
             stream.flush().await
         })
         .await;
-        if !matches!(sent, Ok(Ok(()))) {
-            return;
+        match sent {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return,
+            Err(_) => {
+                shared.reach(Bound::WriteTimeout);
+                return;
+            }
         }
     }
-    let _ = asupersync::time::timeout(
+    let shut = asupersync::time::timeout(
         cx.now(),
         WRITE_TIMEOUT,
         asupersync::io::AsyncWriteExt::shutdown(&mut stream),
     )
     .await;
+    if shut.is_err() {
+        shared.reach(Bound::WriteTimeout);
+    }
 }
 
 #[cfg(test)]

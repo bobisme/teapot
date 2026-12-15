@@ -523,6 +523,7 @@ pub struct Delegations {
     last: Mutex<Option<(Instant, wire::Delegation)>>,
     running: Mutex<()>,
     checks: AtomicU64,
+    reached: Arc<crate::limits::Reached>,
 }
 
 impl std::fmt::Debug for Delegations {
@@ -535,7 +536,8 @@ impl std::fmt::Debug for Delegations {
 }
 
 impl Delegations {
-    /// For `domain` served by `ns` at `public`, each check within `budget`.
+    /// For `domain` served by `ns` at `public`, each check within `budget`;
+    /// a check that uses all of it is counted in `reached`.
     #[must_use]
     pub fn new(
         resolver: Arc<dyn Resolve>,
@@ -543,6 +545,7 @@ impl Delegations {
         ns: Vec<Name>,
         public: Vec<IpAddr>,
         budget: Duration,
+        reached: Arc<crate::limits::Reached>,
     ) -> Self {
         Self {
             resolver,
@@ -553,6 +556,7 @@ impl Delegations {
             last: Mutex::new(None),
             running: Mutex::new(()),
             checks: AtomicU64::new(0),
+            reached,
         }
     }
 
@@ -564,6 +568,7 @@ impl Delegations {
 
     fn run(&self) -> wire::Delegation {
         self.checks.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
         let result = check(
             &self.domain,
             &self.ns,
@@ -572,6 +577,9 @@ impl Delegations {
             OffsetDateTime::now_utc(),
             self.budget,
         );
+        if started.elapsed() >= self.budget {
+            self.reached.add(crate::limits::Bound::DnsDelegationBudget);
+        }
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) =
             Some((Instant::now(), result.clone()));
         result
@@ -732,6 +740,7 @@ mod tests {
             vec![name("ns.oob.test")],
             vec!["192.0.2.1".parse().expect("ip")],
             CHECK_BUDGET,
+            Arc::default(),
         );
         assert!(d.current().is_some());
         assert!(d.current().is_some());

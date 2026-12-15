@@ -76,6 +76,8 @@ pub struct Reader {
     left: usize,
     /// The handshake bytes of the fragments so far.
     message: Vec<u8>,
+    /// It gave up at [`MAX_HELLO`].
+    over_limit: bool,
 }
 
 impl Reader {
@@ -88,6 +90,12 @@ impl Reader {
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
         self.raw
+    }
+
+    /// Whether it gave up because the hello is longer than [`MAX_HELLO`].
+    #[must_use]
+    pub const fn over_limit(&self) -> bool {
+        self.over_limit
     }
 
     /// What the bytes so far make of the hello.
@@ -120,11 +128,13 @@ impl Reader {
                 let len = u32::from_be_bytes([0, header[1], header[2], header[3]]);
                 let need = usize::try_from(len).unwrap_or(usize::MAX) + MESSAGE_HEADER;
                 if need > MAX_HELLO {
+                    self.over_limit = true;
                     return Step::Done(None);
                 }
                 if let Some(message) = self.message.get(MESSAGE_HEADER..need) {
                     // `at` is the hello's bytes on the wire, headers included.
                     if self.at > MAX_HELLO {
+                        self.over_limit = true;
                         return Step::Done(None);
                     }
                     return Step::Done(server_name(message));
@@ -134,9 +144,12 @@ impl Reader {
     }
 
     /// `want` more bytes, bounded by [`MAX_HELLO`].
-    fn more(&self, want: usize) -> Step {
+    fn more(&mut self, want: usize) -> Step {
         match MAX_HELLO.saturating_sub(self.raw.len()).min(want) {
-            0 => Step::Done(None),
+            0 => {
+                self.over_limit = true;
+                Step::Done(None)
+            }
             n => Step::More(n),
         }
     }
@@ -149,6 +162,8 @@ pub struct Hello {
     pub bytes: Vec<u8>,
     /// The host name of the `server_name` extension, lowercase.
     pub sni: Option<String>,
+    /// The reader gave up at [`MAX_HELLO`].
+    pub over_limit: bool,
 }
 
 /// Reads one `ClientHello` from `stream`, at most [`MAX_HELLO`] bytes and
@@ -170,6 +185,7 @@ pub async fn read<S: AsyncRead + Unpin>(stream: &mut S) -> Hello {
         }
     };
     Hello {
+        over_limit: reader.over_limit(),
         bytes: reader.into_bytes(),
         sni,
     }

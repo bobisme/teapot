@@ -16,6 +16,8 @@
 //! - [`http`]: requests read off a socket with teapot-core's codec, bounded.
 //! - [`wire`]: the API's JSON types, shared with the engine binding
 //!   (bn-a4rr).
+//! - [`limits`]: every bound the server enforces, the table `/v1/health`
+//!   renders (bn-3fzd).
 //!
 //! With `--domain` (bn-bze7, notes/oob-layout.md section 8):
 //!
@@ -37,6 +39,7 @@ pub mod dns;
 pub mod dns_listener;
 pub mod http;
 pub mod label;
+pub mod limits;
 pub mod secret;
 pub mod server;
 pub mod store;

@@ -49,6 +49,9 @@ use asupersync::net::{TcpListener, UdpSocket};
 use asupersync::runtime::{RuntimeBuilder, TaskHandle};
 use asupersync::tls::TlsAcceptor;
 use socket2::{Domain, Protocol as SockProtocol, Socket, Type};
+use teapot_core::codec::limits::{
+    DEFAULT_MAX_CHUNK_EXTENSION_BYTES, DEFAULT_MAX_HEADER_LINES, DEFAULT_MAX_START_LINE_BYTES,
+};
 use teapot_core::listen_addr::{self, AddressClass, NotListenable};
 use time::OffsetDateTime;
 
@@ -57,8 +60,9 @@ use crate::client_hello;
 use crate::delegation::{Delegations, Resolve, SystemResolver};
 use crate::dns::{Name, Zone, ZoneError};
 use crate::dns_listener::{DnsCounters, DnsLimits, DnsState, Rate};
-use crate::http::{Conn, Next, ReadLimits, Request};
+use crate::http::{CloseBound, Conn, Next, ReadLimits, Request, Unsent};
 use crate::label::{self, InHost, Label};
+use crate::limits::{Bound, Reached, Reader};
 use crate::store::{Bounds, Protocol, Record, Recorded, ServeLock, Store, StoreError, Tallied};
 
 /// The fixed answer to every request.
@@ -78,8 +82,11 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The listen backlog.
 const BACKLOG: i32 = 256;
 
-/// Every bound of the server (notes/oob-layout.md, section 3). The defaults
-/// are the documented values; only `store_bytes` is a flag (`--max-store`).
+/// Every bound of the server (notes/oob-layout.md, sections 3 and 14).
+///
+/// The defaults are the documented values; only `store_bytes` is a flag
+/// (`--max-store`). Each field is a bound in [`crate::limits`], which
+/// health lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Interaction connections at once.
@@ -112,13 +119,19 @@ impl Default for Limits {
             requests_per_connection: 100,
             http: ReadLimits {
                 head_bytes: crate::wire::MAX_HEAD,
+                header_lines: DEFAULT_MAX_HEADER_LINES,
+                start_line_bytes: DEFAULT_MAX_START_LINE_BYTES,
                 body_bytes: crate::wire::MAX_BODY,
+                chunk_extension_bytes: DEFAULT_MAX_CHUNK_EXTENSION_BYTES,
                 read_timeout: Duration::from_secs(10),
                 idle_timeout: Duration::from_secs(30),
             },
             api: ReadLimits {
                 head_bytes: 16 * 1024,
+                header_lines: DEFAULT_MAX_HEADER_LINES,
+                start_line_bytes: DEFAULT_MAX_START_LINE_BYTES,
                 body_bytes: 4 * 1024,
+                chunk_extension_bytes: DEFAULT_MAX_CHUNK_EXTENSION_BYTES,
                 read_timeout: Duration::from_secs(10),
                 idle_timeout: Duration::from_secs(10),
             },
@@ -280,36 +293,18 @@ pub fn public_http(given: &str) -> Result<String, StartError> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-/// Counters of the limits reached since this `serve` started.
+/// Counters since this `serve` started that are no bound; the bounds are
+/// counted in [`Shared::reached`].
 #[derive(Debug, Default)]
 pub struct Counters {
-    /// Interaction connections closed unread at the cap.
-    pub connections: AtomicU64,
-    /// API connections closed unread at the cap.
-    pub api_connections: AtomicU64,
-    /// Interaction connections closed at the request cap.
-    pub requests_per_connection: AtomicU64,
-    /// Heads cut at the limit or never ended.
-    pub head_bytes: AtomicU64,
-    /// Bodies cut at the limit or never ended.
-    pub body_bytes: AtomicU64,
-    /// Requests ended by the read timeout.
-    pub read_timeout: AtomicU64,
-    /// Connections closed by the idle timeout.
-    pub idle_timeout: AtomicU64,
     /// Requests that carried no known label.
     pub unmatched: AtomicU64,
-    /// Unmatched sources not kept: the source cap or the store cap.
-    pub unmatched_sources: AtomicU64,
     /// Unmatched requests from an unverified source (DNS over UDP,
     /// bn-1at0): counted only.
     pub unmatched_unverified: AtomicU64,
-    /// Writes the store failed.
+    /// Store operations that failed, reads and writes alike: health's
+    /// `store.errors`.
     pub store_errors: AtomicU64,
-    /// HTTPS connections closed unread at the cap (bn-bze7).
-    pub https_connections: AtomicU64,
-    /// HTTPS handshakes that did not finish in time (bn-bze7).
-    pub https_handshake: AtomicU64,
 }
 
 /// What `--domain` sets up (bn-bze7).
@@ -331,8 +326,10 @@ pub struct Shared {
     pub store: Mutex<Store>,
     /// The bounds.
     pub limits: Limits,
-    /// The counters.
+    /// The counters that are no bound.
     pub counters: Counters,
+    /// How often each bound was reached ([`crate::limits`]).
+    pub reached: Arc<Reached>,
     /// The interaction listener's address.
     pub http: SocketAddr,
     /// The API listener's address.
@@ -353,6 +350,40 @@ impl Shared {
     /// The store, locked.
     pub fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `bound` was reached once more.
+    pub fn reach(&self, bound: Bound) {
+        self.reached.add(bound);
+    }
+
+    /// Counts the bound a send reached; true when it was sent.
+    pub fn sent(&self, sent: Result<(), Unsent>) -> bool {
+        match sent {
+            Ok(()) => true,
+            Err(Unsent::TimedOut) => {
+                self.reach(Bound::WriteTimeout);
+                false
+            }
+            Err(Unsent::Failed) => false,
+        }
+    }
+
+    /// Counts the bound a close reached.
+    pub fn closed(&self, closed: Option<CloseBound>) {
+        if let Some(bound) = closed {
+            self.reach(match bound {
+                CloseBound::WriteTimeout => Bound::WriteTimeout,
+                CloseBound::LingerTime => Bound::LingerTime,
+                CloseBound::LingerBytes => Bound::LingerBytes,
+            });
+        }
+    }
+
+    /// Counts a store error, logged as `what`.
+    pub fn store_error(&self, e: &StoreError, what: &str) {
+        self.counters.store_errors.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(error = %e, "{what}");
     }
 
     /// The DNS listener's state, with `--dns`.
@@ -709,6 +740,7 @@ fn bind_domain(
     resolver: Arc<dyn Resolve>,
     public_port: u16,
     sockets: &mut Sockets,
+    reached: &Arc<Reached>,
 ) -> Result<DomainState, StartError> {
     let https = match d.https {
         None => None,
@@ -732,6 +764,7 @@ fn bind_domain(
                 ns,
                 public_ip.clone(),
                 d.limits.delegation_budget,
+                Arc::clone(reached),
             );
             Some(DnsState {
                 addr: bound,
@@ -814,13 +847,15 @@ pub fn start_with(
         .and_then(|u| u.port_or_known_default())
         .unwrap_or_else(|| http.port());
     let public_http = public.unwrap_or_else(|| format!("http://{http}"));
+    let reached = Arc::new(Reached::default());
     let domain_state = checked_domain
-        .map(|d| bind_domain(d, resolver, public_port, &mut sockets))
+        .map(|d| bind_domain(d, resolver, public_port, &mut sockets, &reached))
         .transpose()?;
     let shared = Arc::new(Shared {
         store: Mutex::new(store),
         limits: config.limits,
         counters: Counters::default(),
+        reached,
         http,
         api,
         public_http,
@@ -988,9 +1023,7 @@ async fn serve_http(cx: Cx, listener: TcpListener, shared: Arc<Shared>, local: S
         cx,
         listener,
         max,
-        move || {
-            counted.counters.connections.fetch_add(1, Ordering::Relaxed);
-        },
+        move || counted.reach(Bound::Connections),
         move |cx, stream, peer| {
             let shared = Arc::clone(&shared);
             async move {
@@ -1026,12 +1059,7 @@ async fn serve_https(cx: Cx, listener: TcpListener, tls: TlsAcceptor, shared: Ar
         cx,
         listener,
         max,
-        move || {
-            counted
-                .counters
-                .https_connections
-                .fetch_add(1, Ordering::Relaxed);
-        },
+        move || counted.reach(Bound::HttpsConnections),
         move |cx, stream, peer| {
             let shared = Arc::clone(&shared);
             let tls = tls.clone();
@@ -1042,12 +1070,12 @@ async fn serve_https(cx: Cx, listener: TcpListener, tls: TlsAcceptor, shared: Ar
                 let limit = shared.limits.handshake_timeout;
                 let read = client_hello::read(&mut stream);
                 let Ok(hello) = asupersync::time::timeout(start, limit, read).await else {
-                    shared
-                        .counters
-                        .https_handshake
-                        .fetch_add(1, Ordering::Relaxed);
+                    shared.reach(Bound::HttpsHandshake);
                     return;
                 };
+                if hello.over_limit {
+                    shared.reach(Bound::HttpsHelloBytes);
+                }
                 let seen = hello.sni.map(|sni| (sni, OffsetDateTime::now_utc()));
                 let stream = client_hello::Replay::new(hello.bytes, stream);
                 let handshake = asupersync::time::timeout(start, limit, tls.accept(stream)).await;
@@ -1065,10 +1093,7 @@ async fn serve_https(cx: Cx, listener: TcpListener, tls: TlsAcceptor, shared: Ar
                         0
                     }
                     Err(_) => {
-                        shared
-                            .counters
-                            .https_handshake
-                            .fetch_add(1, Ordering::Relaxed);
+                        shared.reach(Bound::HttpsHandshake);
                         0
                     }
                 };
@@ -1155,8 +1180,7 @@ async fn handshake_only(
         // unmatched one: a random SNI leaves no trace.
         let recorded = shared.store().record(&record, bounds);
         if let Err(e) = recorded {
-            shared.counters.store_errors.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(error = %e, "an HTTPS handshake was not stored");
+            shared.store_error(&e, "an HTTPS handshake was not stored");
         }
     })
     .await;
@@ -1172,7 +1196,6 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> usize {
     let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
     let limits = shared.limits;
-    let counters = &shared.counters;
     let mut conn = Conn::new(stream);
     let mut read = 0;
     for served in 1..=limits.requests_per_connection {
@@ -1180,25 +1203,17 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
             Next::Request(request) => request,
             Next::Closed => break,
             Next::Idle => {
-                counters.idle_timeout.fetch_add(1, Ordering::Relaxed);
+                shared.reach(Bound::IdleTimeout);
                 break;
             }
         };
         read = served;
-        if request.head_truncated {
-            counters.head_bytes.fetch_add(1, Ordering::Relaxed);
-        }
-        if request.body_truncated {
-            counters.body_bytes.fetch_add(1, Ordering::Relaxed);
-        }
-        if request.timed_out {
-            counters.read_timeout.fetch_add(1, Ordering::Relaxed);
+        if let Some(cut) = request.cut {
+            shared.reach(Bound::of_cut(cut, Reader::Interaction));
         }
         let keep_alive = request.keep_alive && served < limits.requests_per_connection;
         if request.keep_alive && !keep_alive {
-            counters
-                .requests_per_connection
-                .fetch_add(1, Ordering::Relaxed);
+            shared.reach(Bound::RequestsPerConnection);
         }
         let answer = request.head_ended && !request.timed_out;
         let head = request.method == b"HEAD";
@@ -1242,7 +1257,7 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
                 (true, true) => HEAD_KEEP,
                 (true, false) => HEAD_CLOSE,
             };
-            if conn.send(cx, bytes, WRITE_TIMEOUT).await.is_err() {
+            if !shared.sent(conn.send(cx, bytes, WRITE_TIMEOUT).await) {
                 return read;
             }
         }
@@ -1250,7 +1265,7 @@ async fn interactions<S: AsyncRead + AsyncWrite + Unpin>(
             break;
         }
     }
-    conn.close(cx, WRITE_TIMEOUT).await;
+    shared.closed(conn.close(cx, WRITE_TIMEOUT).await);
     read
 }
 
@@ -1290,8 +1305,7 @@ pub async fn save(shared: Arc<Shared>, pending: Result<Record, Unmatched>) {
                 }),
                 Ok(_) => Ok(()),
                 Err(e) => {
-                    counters.store_errors.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(error = %e, "an interaction was not stored");
+                    shared.store_error(&e, "an interaction was not stored");
                     Ok(())
                 }
             },
@@ -1307,13 +1321,9 @@ pub async fn save(shared: Arc<Shared>, pending: Result<Record, Unmatched>) {
                         .unmatched_unverified
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(Tallied::SourcesFull) => {
-                    counters.unmatched_sources.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    counters.store_errors.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(error = %e, "an unmatched request was not counted");
-                }
+                Ok(Tallied::KeptCut) => shared.reach(Bound::UnmatchedKeepBytes),
+                Ok(Tallied::SourcesFull) => shared.reach(Bound::UnmatchedSources),
+                Err(e) => shared.store_error(&e, "an unmatched request was not counted"),
             }
         }
     })
